@@ -1,0 +1,329 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:synth_mobile/brand.dart';
+import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/main.dart';
+
+import 'factory_fixture.dart';
+import 'overflow_actions.dart';
+
+const _overview = '/api/v1/factory/overview';
+const _work = '/api/v1/factory/work-items';
+const _teams = '/api/v1/agent-teams/presets';
+const _campaigns = '/api/v1/factory/campaigns';
+
+final class _Wire implements FactoryTransport {
+  final visits = <Uri>[];
+  FutureOr<FactoryResponse>? Function(Uri)? intercept;
+
+  @override
+  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+    if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    visits.add(uri);
+    final replacement = intercept?.call(uri);
+    if (replacement != null) return replacement;
+    switch (uri.path) {
+      case _overview:
+        return ok(fixture('overview', 'normal'));
+      case _teams:
+        return ok({
+          'presets': [
+            {'id': 1, 'name': 'Roster at ${uri.host}'},
+          ],
+        });
+      case '$_teams/1/summary':
+        return ok({'preset_id': 1, 'supervisor_observation': null});
+      case _work:
+        final data = fixture('work-items', 'first_page');
+        final category = uri.queryParameters['category']!;
+        final row = data['items'][0] as Map<String, dynamic>;
+        return ok({
+          ...data,
+          'filters': {'category': category, 'team_id': null},
+          'total': 24,
+          'next_cursor': null,
+          'has_more': false,
+          'items': [
+            for (var id = 1; id <= 24; id++)
+              {
+                ...row,
+                'category': category == 'all' ? 'active' : category,
+                'item': {
+                  ...row['item'] as Map,
+                  'id': id,
+                  'issue_title': 'Item $id',
+                },
+              },
+          ],
+        });
+      case '$_work/12':
+        final detail = fixture('work-item', 'pending');
+        detail['work_item']['item']['id'] = 12;
+        detail['work_item']['item']['issue_title'] = 'Detail twelve';
+        return ok(detail);
+      case _campaigns:
+        return _campaignPage();
+      default:
+        throw StateError('Unexpected read: $uri');
+    }
+  }
+
+  @override
+  void close() {}
+}
+
+FactoryResponse _campaignPage({int finished = 0}) => ok({
+  'schema_version': 1,
+  'generated_at': '2026-01-01T10:00:00Z',
+  'total': 0,
+  'counts': {'live': 0, 'finished': finished},
+  'campaigns': [],
+  'next_cursor': null,
+  'has_more': false,
+});
+
+Finder _key(String value) => find.byKey(ValueKey(value));
+
+Future<void> _open(WidgetTester t, _Wire wire) async {
+  t.view.devicePixelRatio = 1;
+  t.view.physicalSize = const Size(390, 844);
+  addTearDown(t.view.reset);
+  await t.pumpWidget(
+    SynthMobile(
+      client: FactoryClient(transport: wire, now: t.binding.clock.now),
+    ),
+  );
+  await t.pumpAndSettle();
+}
+
+Future<void> _tab(WidgetTester t, String label) async {
+  await t.tap(_key('nav-$label'));
+  await t.pumpAndSettle();
+}
+
+Future<void> _back(WidgetTester t) async {
+  await t.binding.handlePopRoute();
+  await t.pumpAndSettle();
+}
+
+void main() {
+  testWidgets('drill-down and both detail stacks retain filter and position', (
+    t,
+  ) async {
+    final wire = _Wire();
+    await _open(t, wire);
+    final tile = _key('tile-attention');
+    await t.ensureVisible(tile);
+    await t.tap(tile);
+    await t.pumpAndSettle();
+    expect(wire.visits.last.queryParameters['category'], 'attention');
+
+    final scroll = find.descendant(
+      of: _key('work-list'),
+      matching: find.byType(Scrollable),
+    );
+    final row = _key('work-item-12');
+    await t.scrollUntilVisible(row.hitTestable(), 350, scrollable: scroll);
+    final position = t.state<ScrollableState>(scroll).position.pixels;
+    expect(position, greaterThan(0));
+    await t.tap(row);
+    await t.pumpAndSettle();
+    await _tab(t, 'teams');
+    await t.tap(_key('team-1'));
+    await t.pumpAndSettle();
+    await _tab(t, 'work');
+    expect(find.text('Detail twelve'), findsOneWidget);
+    await _back(t);
+    expect(t.state<ScrollableState>(scroll).position.pixels, position);
+    expect(row.hitTestable(), findsOneWidget);
+    await _back(t);
+    expect(tile, findsOneWidget);
+    await _tab(t, 'teams');
+    expect(_key('team-detail'), findsOneWidget);
+    await _back(t);
+    expect(_key('team-1'), findsOneWidget);
+    expect(wire.visits.map((u) => u.path), [
+      _overview,
+      _campaigns, // Overview headline discovery
+      _campaigns, // Work scope discovery
+      _work,
+      '$_work/12',
+      _teams,
+      '$_teams/1/summary',
+    ]);
+  });
+
+  testWidgets(
+    'picker back cancels without mutating Work or the Teams destination',
+    (t) async {
+      final wire = _Wire();
+      await _open(t, wire);
+      await _tab(t, 'work');
+      await t.tap(_key('work-team'));
+      await t.pumpAndSettle();
+      await _tab(t, 'teams');
+      expect(find.text('Filter by team'), findsNothing);
+      await _tab(t, 'work');
+      expect(find.text('Filter by team'), findsOneWidget);
+      await _back(t);
+      expect(find.text('All teams'), findsOneWidget);
+      expect(wire.visits.map((u) => u.path), [
+        _overview,
+        _campaigns,
+        _campaigns,
+        _work,
+        _teams,
+        _teams,
+      ]);
+      await _back(t);
+      expect(_key('tile-total'), findsOneWidget);
+    },
+  );
+
+  testWidgets('overflow, About and controller dialog pause all due reads', (
+    t,
+  ) async {
+    final wire = _Wire();
+    await _open(t, wire);
+    await _tab(t, 'teams');
+    await t.tap(find.byTooltip('More options'));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(minutes: 2));
+    await t.tap(find.text('About'));
+    await t.pumpAndSettle();
+    expect(find.byType(AboutScreen), findsOneWidget);
+    await t.pump(const Duration(minutes: 2));
+    expect(wire.visits.map((u) => u.path), [_overview, _campaigns, _teams]);
+    await _back(t);
+    expect(wire.visits.map((u) => u.path), [
+      _overview,
+      _campaigns,
+      _teams,
+      _teams,
+    ]);
+    await chooseOverflow(t, 'Change controller');
+    await t.pump(const Duration(minutes: 2));
+    expect(wire.visits.length, 4);
+    await t.enterText(find.byType(TextField), 'https://other.invalid');
+    await t.tap(find.text('Connect'));
+    await t.pumpAndSettle();
+    expect(wire.visits.last.host, 'other.invalid');
+    expect(wire.visits.last.path, _campaigns);
+    expect(find.text('Roster at 127.0.0.1', skipOffstage: false), findsNothing);
+    await _tab(t, 'teams');
+    expect(find.text('Roster at other.invalid'), findsOneWidget);
+    expect(wire.visits.length, 7);
+  });
+
+  testWidgets(
+    'an interrupted live-to-finished campaign chain waits for its tab',
+    (t) async {
+      final wire = _Wire();
+      final pending = Completer<FactoryResponse>();
+      await _open(t, wire);
+      wire.intercept = (uri) => uri.path == _campaigns && !pending.isCompleted
+          ? pending.future
+          : null;
+      await t.tap(_key('nav-campaigns'));
+      await t.pump();
+      await t.pump();
+      expect(wire.visits.last.path, _campaigns);
+      await t.tap(_key('nav-teams'));
+      await t.pump();
+      pending.complete(_campaignPage(finished: 1));
+      await t.pumpAndSettle();
+      expect(wire.visits.map((u) => u.path), [
+        _overview,
+        _campaigns,
+        _campaigns,
+        _teams,
+      ]);
+      await _tab(t, 'campaigns');
+      expect(find.text('No campaigns'), findsOneWidget);
+      expect(wire.visits.last.queryParameters['status'], 'live');
+      expect(wire.visits.length, 5);
+    },
+  );
+
+  testWidgets(
+    'busy and 429 disable refresh across tabs; hidden 401 revokes every tab',
+    (t) async {
+      final wire = _Wire();
+      final pending = Completer<FactoryResponse>();
+      var throttled = true;
+      wire.intercept = (uri) {
+        if (uri.path == _teams && throttled) {
+          throttled = false;
+          return const FactoryResponse(429, [], retryAfter: '60');
+        }
+        return null;
+      };
+      await _open(t, wire);
+      await _tab(t, 'work');
+      await _tab(t, 'teams');
+      await _tab(t, 'overview');
+      await expectRefreshDisabled(t);
+      expect(wire.visits.length, 5);
+      await t.pump(const Duration(seconds: 61));
+      await t.pumpAndSettle();
+      expect(wire.visits.last.path, _campaigns);
+      wire.intercept = (uri) => uri.path == _campaigns ? pending.future : null;
+      await t.tap(_key('nav-campaigns'));
+      await t.pump();
+      await t.pump();
+      await expectRefreshDisabled(t);
+      await t.tap(_key('nav-work'));
+      await t.pump();
+      pending.complete(const FactoryResponse(401, []));
+      await t.pumpAndSettle();
+      expect(find.text('Sign-in required'), findsOneWidget);
+      expect(find.text('Item 1', skipOffstage: false), findsNothing);
+      expect(
+        find.byKey(const ValueKey('tile-total'), skipOffstage: false),
+        findsNothing,
+      );
+      expect(wire.visits.map((u) => u.path), [
+        _overview,
+        _campaigns,
+        _campaigns,
+        _work,
+        _teams,
+        _overview,
+        _campaigns,
+        _campaigns,
+      ]);
+      await t.tap(_key('nav-teams'));
+      await t.pump(const Duration(minutes: 2));
+      expect(find.text('Sign-in required'), findsOneWidget);
+      expect(wire.visits.length, 8);
+    },
+  );
+
+  testWidgets(
+    'reduced motion presents the destination and About without transitional frames',
+    (t) async {
+      t.platformDispatcher.accessibilityFeaturesTestValue =
+          FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      final wire = _Wire();
+      await _open(t, wire);
+      await t.tap(_key('nav-teams'));
+      await t.pump();
+      expect(_key('teams-roster'), findsOneWidget);
+      expect(
+        t.widget<NavigationBar>(find.byType(NavigationBar)).animationDuration,
+        Duration.zero,
+      );
+      await t.pumpAndSettle();
+      await chooseOverflow(t, 'About');
+      final route = ModalRoute.of(t.element(find.byType(AboutScreen)))!;
+      expect(route.transitionDuration, Duration.zero);
+      expect(route.reverseTransitionDuration, Duration.zero);
+      await _back(t);
+      expect(_key('team-1'), findsOneWidget);
+      expect(wire.visits.map((u) => u.path), [_overview, _campaigns, _teams]);
+    },
+  );
+}

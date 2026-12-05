@@ -3,7 +3,7 @@ import { supervisorWords, unansweredWords, type SupervisorChip } from './supervi
 
 const CHIP_STYLE: Record<SupervisorChip, string> = {
   None: 'border-border text-muted-foreground',
-  Healthy: 'border-primary/60 text-primary',
+  Healthy: 'border-success/60 text-success',
   Late: 'border-amber-500/70 text-amber-800 dark:text-amber-300',
   Absent: 'border-destructive/70 text-destructive',
 }

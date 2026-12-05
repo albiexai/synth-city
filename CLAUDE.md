@@ -26,7 +26,7 @@ bash backend/test_commands_api.sh                         # Curl-based API tests
 cd frontend && npm run lint      # ESLint
 
 # Version
-./scripts/bump-version.sh <X.Y.Z>  # Set the version in VERSION, package.json, pyproject.toml and the lock files
+./scripts/bump-version.sh <X.Y.Z>  # Set the version in VERSION, package.json, pyproject.toml and the lock files; sync docs/changelog.md
 ```
 
 ## Architecture
@@ -76,7 +76,8 @@ All under `/api/v1/`: health, config, projects, cli, mcp, commands, plugins, hoo
 
 ## UI Conventions
 
-- **Clickable cards**: All clickable Card components must use the `CLICKABLE_CARD` constant from `@/lib/constants`. This gives a consistent `border-2 hover:border-primary/50` green border hover effect, plus `cursor-pointer`, `transition-colors`, and `focus-visible:ring-2` for keyboard a11y. Action buttons inside clickable cards must use `e.stopPropagation()` and keyboard handlers must support Enter/Space.
+- **Clickable cards**: All clickable Card components must use the `CLICKABLE_CARD` constant from `@/lib/constants`. This gives a consistent `border-2 hover:border-primary/50` Signal Orange border hover effect, plus `cursor-pointer`, `transition-colors`, and `focus-visible:ring-2` for keyboard a11y. Action buttons inside clickable cards must use `e.stopPropagation()` and keyboard handlers must support Enter/Space.
+- **Theme colour roles**: Use `--primary` (Signal Orange) for user actions, links, active navigation indicators, and armed `Interactive` bridge controls; `--success` (AI Teal) for healthy, running, in-progress, or completed states and safe `Read-only` bridge mode; `--warning` (Director Amber) for Director attention and review; and `--accent` for quiet tinted raised surfaces (warm stone in light mode, Blue-Hour navy in dark mode).
 - **Modal sizes**: Use `MODAL_SIZES.SM`, `MODAL_SIZES.MD`, or `MODAL_SIZES.LG` from `@/lib/constants` for dialog sizing.
 - **Markdown rendering**: Use `<MarkdownRenderer>` from `@/components/shared/MarkdownRenderer` for read-only markdown display. Use `<MarkdownPreviewToggle>` from `@/components/shared/MarkdownPreviewToggle` for editable markdown with Edit/Preview tabs.
 
@@ -86,7 +87,8 @@ GitHub Actions workflows in `.github/workflows/`:
 - `codeql.yml` — CodeQL security analysis
 - `release.yml` — Manual release (builds frontend, creates GitHub release)
 - The Claude Code workflow (`claude.yml`, which ran on `@claude` mentions) was removed on 2026-11-13, until the Claude GitHub App is installed on the `albiexai` organisation. Restore it from git history (`git log -- .github/workflows/claude.yml`) when the app is installed.
-- Docs-only pull requests (every changed file under `docs/` or root Markdown) skip the expensive steps of the backend, frontend and e2e jobs. The jobs still finish `success`, because Synth City's delivery policy requires that conclusion. Detection: `scripts/ci/docs_only.py`; any doubt runs the suites. Pushes to `master` always run everything.
+- Pull requests limited to `docs/`, root Markdown, `clients/mobile/`, or `clients/synth/` skip the expensive backend, frontend and e2e steps. The required jobs still finish `success`. The detector in `scripts/ci/docs_only.py` checks both sides of renames. Pushes, workflow edits and uncertainty run the product suites.
+- `mobile.yml` runs the Android checks and `tui.yml` vets, race-tests and builds the Go client. Each workflow runs when its client or workflow file changes.
 
 ## Gotchas
 
@@ -96,3 +98,4 @@ GitHub Actions workflows in `.github/workflows/`:
 - Run `npm ci` in `frontend/` before `npm test`. This installs the locked test dependencies.
 - Backend dependencies are locked in `backend/uv.lock` and exported to `backend/requirements.txt`.
 - Backups stored in `~/.albiex-synth-city/backups/`
+- Release steps: add the `## [X.Y.Z]` section to `CHANGELOG.md` first, then run `./scripts/bump-version.sh X.Y.Z`. It sets every version field and regenerates `docs/changelog.md`, so the release-version test (`VERSION` must match the newest changelog section) and the docs changelog check both pass with no other edit. Bumping first only warns: add the section, then run the script again.

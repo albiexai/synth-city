@@ -1,5 +1,30 @@
 import { defineConfig } from 'vitepress'
 
+const guideSidebar = [
+  {
+    text: 'Guide',
+    items: [
+      { text: 'Introduction', link: '/guide/' },
+      { text: 'Start here: how Synth City works', link: '/guide/how-it-works' },
+      { text: 'Configure the factory', link: '/guide/configure-the-factory' },
+      { text: 'Installation', link: '/guide/installation' },
+      { text: 'Quick Start', link: '/guide/quick-start' },
+      { text: 'Moving to v4.0.0', link: '/guide/migration-v4' },
+      { text: 'Autonomous GitHub Dispatch', link: '/autonomy' },
+      { text: 'Factory Operating Model', link: '/guide/operating-model' },
+      { text: 'Supervised Factory Playbook', link: '/guide/supervised-factory-playbook' },
+      { text: 'Supervisor guide', link: '/guide/supervisor-guide' },
+      { text: 'Architecture', link: '/guide/architecture' },
+      { text: 'Multi-Provider & Codex CLI', link: '/guide/multi-provider-codex-v2' },
+      { text: 'Factory Audit & Metrics', link: '/guide/factory-audit-and-metrics' },
+      { text: 'Isolated Runtime Kit', link: '/guide/isolated-runtime-kit' },
+      { text: 'Contributing', link: '/guide/contributing' },
+      { text: 'Glossary', link: '/guide/glossary' },
+      { text: 'Changelog', link: '/changelog' },
+    ],
+  },
+]
+
 export default defineConfig({
   title: 'Albiex Synth City',
   description: 'Documentation for Albiex Synth City — run teams of AI coding agents on your GitHub backlog, with review built in',
@@ -19,6 +44,8 @@ export default defineConfig({
     siteTitle: false,
 
     nav: [
+      // The docs are served under albiex.org/docs; this is the way back to the main site.
+      { text: '← albiex.org', link: 'https://albiex.org/', target: '_self', noIcon: true },
       { text: 'Guide', link: '/guide/' },
       { text: 'Features', link: '/features/dashboard' },
       { text: 'API Reference', link: '/api/' },
@@ -29,26 +56,11 @@ export default defineConfig({
     ],
 
     sidebar: {
-      '/guide/': [
-        {
-          text: 'Guide',
-          items: [
-            { text: 'Introduction', link: '/guide/' },
-            { text: 'Installation', link: '/guide/installation' },
-            { text: 'Quick Start', link: '/guide/quick-start' },
-            { text: 'Moving to v4.0.0', link: '/guide/migration-v4' },
-            { text: 'Autonomous GitHub Dispatch', link: '/autonomy' },
-            { text: 'Factory Operating Model', link: '/guide/operating-model' },
-            { text: 'Supervised Factory Playbook', link: '/guide/supervised-factory-playbook' },
-            { text: 'Architecture', link: '/guide/architecture' },
-            { text: 'Multi-Provider & Codex CLI', link: '/guide/multi-provider-codex-v2' },
-            { text: 'Factory Audit & Metrics', link: '/guide/factory-audit-and-metrics' },
-            { text: 'Isolated Runtime Kit', link: '/guide/isolated-runtime-kit' },
-            { text: 'Contributing', link: '/guide/contributing' },
-            { text: 'Changelog', link: '/changelog' },
-          ],
-        },
-      ],
+      '/guide/': guideSidebar,
+      // autonomy.md and changelog.md live at the docs root, so no prefix above matches them;
+      // without these keys VitePress renders both pages with no sidebar.
+      '/autonomy': guideSidebar,
+      '/changelog': guideSidebar,
       '/features/': [
         {
           text: 'Features',
@@ -71,6 +83,7 @@ export default defineConfig({
             { text: 'Agent Bridge', link: '/features/agent-bridge' },
             { text: 'Agent Mail', link: '/features/agent-mail' },
             { text: 'Agent Teams', link: '/features/agent-teams' },
+            { text: 'Charter Templates', link: '/features/charter-templates' },
             { text: 'External Agent Orchestration', link: '/features/external-agent-orchestration' },
             { text: 'CC Bridge', link: '/features/cc-bridge' },
             { text: 'Usage Tracking', link: '/features/usage' },

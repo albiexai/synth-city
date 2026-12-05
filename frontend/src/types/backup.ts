@@ -1,5 +1,7 @@
 // Backup TypeScript types matching backend schemas
 
+import { formatServerTime } from "@/lib/serverTime";
+
 export type BackupScope = "full" | "user" | "project" | "codex";
 
 export interface Backup {
@@ -197,14 +199,7 @@ export function formatBytes(bytes: number, decimals = 2): string {
 
 // Helper function to format date
 export function formatDate(dateString: string): string {
-  const date = new Date(dateString);
-  return date.toLocaleDateString("en-US", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return formatServerTime(dateString);
 }
 
 // Scope display info

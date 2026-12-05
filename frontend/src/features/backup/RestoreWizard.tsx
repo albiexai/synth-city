@@ -187,16 +187,22 @@ export function RestoreWizard({
         skip_skills: skipSkills,
       };
 
-      const result = await apiClient<RestoreResult>(
-        `backup/${backup.id}/restore`,
-        {
-          method: "POST",
-          body: JSON.stringify(options),
-        }
-      );
+      // #1739 review: the restore goes to the same registered project the plan was read for.
+      const restoreUrl = projectPath
+        ? `backup/${backup.id}/restore?project_path=${encodeURIComponent(projectPath)}`
+        : `backup/${backup.id}/restore`;
+      const result = await apiClient<RestoreResult>(restoreUrl, {
+        method: "POST",
+        body: JSON.stringify(options),
+      });
 
       setRestoreResult(result);
       setStep(5); // Go to results step
+
+      // A refused restore is a successful response with success: false. Nothing follows it.
+      if (!result.success) {
+        return;
+      }
 
       // Install dependencies if requested and not dry run
       if (installDependencies && !dryRun && plan?.has_dependencies) {
@@ -697,7 +703,11 @@ export function RestoreWizard({
                   )}
                   <div>
                     <h4 className="font-medium">
-                      {restoreResult.dry_run ? "Dry Run Complete" : "Restore Complete"}
+                      {!restoreResult.success
+                        ? "Restore Refused"
+                        : restoreResult.dry_run
+                          ? "Dry Run Complete"
+                          : "Restore Complete"}
                     </h4>
                     <p className="text-sm mt-1">{restoreResult.message}</p>
                   </div>

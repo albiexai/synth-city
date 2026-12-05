@@ -9,6 +9,259 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.3] - 2026-12-05
+
+Albiex Synth City 4.4.3 is a short cleanup release. It finishes work left open by earlier campaigns, so that 4.5 can focus on sharing a factory.
+
+- **Campaign retrospectives** are easier to read and gain a pace summary.
+- **Campaign progress** means the same thing on every screen.
+- **Work** opens on the active campaign.
+- **Fewer runs need a Supervisor:** routing and merge dead ends are closed.
+- **Two client previews:** a terminal client (Go TUI) and a read-only Android app.
+
+The backend test baseline is about 7,500 cases. The planned cut to 5,600 was dropped (#1577).
+
+**Not in this release:** idle backend memory growth (#1576, reproduced live, planned for 4.5); further test-suite folds (#1694, #1710, moved to the Backlog).
+
+### Added
+
+- **A "Pace at a glance" card on a finished campaign's Overview.** After the freeze, the team's Supervisor (or the Leader when there is no Supervisor) writes a short, numbered distillation of the campaign's pace with a structured tool. The controller checks every quoted figure against the frozen snapshot and refuses any submission whose numbers don't match. Only checked summaries are stored. The card is marked as judgement, names its author and shows its snapshot version (#1995).
+
+- **A terminal client (preview).** The Go TUI observes a controller's teams, work and Supervisor status from the terminal, including a team's Supervisor that runs outside tmux, and can watch an agent's pane read-only (#1919, #1954, #1966).
+
+- **An Android app (preview).** A read-only Android prototype shows a factory's Overview dashboard, Work and item details with GitHub links, Teams and Supervisor status, and campaign progress, in the Blue-Hour theme. Until sign-in lands in 4.5 it is meant for a disposable controller only (#1973, #1977, #1978, #1982, #1983, #1987, #1988, #1989, #1990).
+
+- **Groundwork for managed Supervisor runs.** The controller can own and observe a Supervisor run on the factory's own machine. It is not enabled in this release; launching managed Supervisors arrives with 4.6 (#1958).
+
+- **Work opens on the active campaign.** When the team has an active campaign, the Work view shows that campaign's items by default, with an explicit "All time" choice. Counts always name their scope. The work-items read accepts a `campaign_id` filter (#2020).
+
+### Changed
+
+- **The controller UI and documentation adopt the Blue-Hour Control Room and Transit Enamel theme**, replacing the legacy near-black and green palette with Blue-Hour navy dark surfaces, warm fog light surfaces, and Signal Orange interactive accents (#1974).
+
+- **Healthy, running, active and completed states now use `--success` (AI Teal)** instead of sharing `--primary` with buttons, links and active navigation, reserving Signal Orange for user actions and armed Interactive terminals (#1974).
+
+- **Documentation typography uses self-hosted SIL OFL 1.1 fonts (`Newsreader`, `Hanken Grotesk`, `JetBrains Mono`)** bundled with their licence, removing the external Google Fonts request for private-network factories (#1974).
+
+- **The retrospective's Details tab is split into Quality (CI, Friction, Design reviews) and Lessons (agents' views, applied changes, unacted suggestions).** Agents' replies, lessons and suggestions render as Markdown. Each agent's views appear once, with replies frozen in the final snapshot marked, and long or older replies collapse. Old `?tab=details` links open Quality (#1992).
+
+- **One definition of campaign progress.** Issues closed without delivery, such as duplicates or not-planned issues, are left out of the campaign's scope and reported separately. The web Overview and the campaigns read now agree on "done of in scope" (#2019).
+
+- **`bump-version.sh` syncs `docs/changelog.md`, and the release-version test reads the version from the newest `CHANGELOG.md` section** instead of a pinned value. The release step is: add the version's changelog section, then run `bump-version.sh` (#1957).
+
+- **Mobile-only and TUI-only pull requests skip the product test suites.** The Go TUI client has its own CI workflow (#1971).
+
+### Fixed
+
+- **Dispatch routes an area's item to any free builder with that area,** not only the first one listed, so a second builder in an area is no longer idle while items queue (#1864).
+
+- **Auto-merge proceeds when only optional checks are unstable** and every required check is green (#1955).
+
+- **Amendment, recovery and handoff dead ends are closed:** a revision active when the first PR opens can be submitted; a base conflict after a settled accepted revision has a route at the amendment cap; and a new owner after a handoff can amend (#1379).
+
+- **An in-progress dispatch report that names a lease must name the item's current one.** A stale or foreign lease is refused and recorded, instead of silently accepted. A report without a lease still counts as activity (#1910).
+
+- **The retrospective's CI section reads end sizes and recent timings,** not only start sizes (#1952).
+
+- **The Work view shows deferred, split and waiting items like the other categories, and remembers its filters per tab,** including when the sidebar reopens the current page (#1937, #1938, #2014).
+
+- **The Overview keeps its seven status tiles in one row on desktop** (#2015).
+
+- **Dates and joined lists use one consistent format**, including backup dates. The Work and Repository pages show an item's title once, harness headings are no longer doubled, and the Codex CLI harness has its correct name (#1167).
+
+## [4.4.2] - 2026-12-03
+
+Albiex Synth City 4.4.2 covers four themes: a substantially richer campaign retrospective, a summary-first Overview, reduced server load, and test-suite reform. The retrospective gains three tabs with a dedicated CI detail page, CI suite-size tracking with per-repository growth and daily trend, review rounds with blocking-cause data by size band, queue-split analysis at the dispatch limit, unaccounted time by reason, change-marker before-and-after evidence, a design-review gate, and finish lesson requests from each role. The Director can now start a second campaign and adjust an active campaign's start date. The Overview is redesigned to answer the morning questions in about two screens; split items and holds no longer raise false attention alerts. Polling cadence drops, identical heavy reads are shared and budget-capped, write-lock contention is reduced, and the most expensive queries are eliminated. The backend test suite falls from 11,220 to 7,506 collected cases, and end-to-end flows for every major UI feature are enforced by a feature map in CI.
+
+**Not in this release (planned for 4.5):** the rest of the test-suite cut, to at most 5,600 backend cases (#1577); idle backend memory growth (#1576); stale continuation context (#1379); date-format corrections (#1167); a push-based change feed instead of polling (#1903); the dispatch-status lease check (#1910); audited required-check change markers (#1885); Work and Overview category and filter corrections (#1937, #1938).
+
+### Added
+
+- **The campaign retrospective page has three tabs—Overview, Analysis, Details—with a dedicated CI detail page.** Sections are visually distinct and URL-driven; the CI detail page has its own route and deep links from the retrospective (#1571 parts 1–7b).
+
+- **CI suite size, timing and trend appear in the retrospective.** Suites are configurable per repository scope with bounded JUnit evidence. The retrospective shows total size, a daily trend, growth versus review rounds, a per-repository breakdown, and a headline tile and trend chart (#1580 parts 1–4b-ii).
+
+- **Review rounds and blocking-cause data are recorded and shown by size band.** The cause of each blocking finding is captured at review; the retrospective shows rounds per item, first-pass acceptance rate, and a cause breakdown (#1573 parts 1–2).
+
+- **Queue time is split at the dispatch limit.** Using a proven-occupancy rule, the time queued items waited is split into time at the dispatch limit, time with a builder free, paused time and unknown time. The measure and its split appear on the Analysis tab, and Bottlenecks names "Waiting for dispatch (a builder was free)" with the time at the limit as context (#1569 parts 1–4, #1906, #1923).
+
+- **Unaccounted time is broken down by reason** on the campaign page (#1564, #1845).
+
+- **"Where the time went" labels its totals as summed across items** and shows per-item averages (#1563).
+
+- **Change markers show stage waits and CI share before and after**, and a Copy evidence control copies a marker's full evidence, including stages hidden by the threshold (#1570, #1883, #1916).
+
+- **A design review against the mockup is required before the campaign can finish.** Settings, reference admission, verifier verdicts and evidence, and the finish gate are wired up; screenshots are not stored (#1578 parts 1–3).
+
+- **Finish lesson requests are visible until and after the freeze.** The Supervisor's request shows as pending before Freeze now. The Leader is asked only about what it saw (plans, reassignments, splits, escalations). The Director's ask stays after the finish; Agents' views lists every ask, not only the latest (#1572, #1574, #1575).
+
+- **The Director can start a second campaign and adjust an active campaign's start date.** The team's first-dispatch time is offered as the default (#1589, #1637 parts A–B).
+
+- **The Overview is redesigned as a summary-first page.** A factory status line now reports scheduler-stopped, recovery-only, and intake-blocked states in amber with a details link. Each team appears as a compact row: name, run state, campaign progress bar, attention badge, next actor. The full campaign card, full team summary cards, Active work, and the Repositories section are removed; filters collapse to a Filter button with removable chips (#1647 parts 1–6, 3a–3b).
+
+- **A Documentation link in the sidebar and in-app links point to the documentation site** (#1818).
+
+- **Slot changes (model and member rotations) are recorded** so retrospectives can count them (#1455).
+
+### Changed
+
+- **The backend test suite fell from 11,220 to 7,506 collected cases (−33%).** Five batches covered core dispatch and GitHub, harnesses and sessions, retrospectives and Agent Mail, and frontend unit tests (#1584–#1588). The ≤5,600 target was not fully met; the remaining cuts move to 4.5 (#1577). End-to-end flows for every major UI feature are now enforced by a feature map in CI (#1579 parts 1–8b).
+
+- **Split items and deliberate holds no longer appear as attention items.** They are shown as "Split into N parts" or "Waiting for #N" (#1904, #1905).
+
+- **Factory pages poll every 15–30 seconds, pause when hidden, and refresh after an action.** One live-campaign list is shared across the page (#1648, #1760).
+
+- **Identical heavy reads are shared across clients** with a short cache and ETag/304 support. Per-client read budgets return 429 with Retry-After when a client overruns its limit (#1901, #1902).
+
+- **Team summary observations use a single shared flight with a 10-second cache**, with a health finding when overloaded (#1515, #1651).
+
+- **ESLint errors are resolved and `npm run lint` runs as a required CI check** (#1661, #1744, #1746).
+
+### Performance
+
+- **SQLite write-lock contention is reduced.** The write lock is no longer held across GitHub calls or workspace provisioning, and the owner-observation pause closes its write transaction on every exit. Hot lookups for request authentication, Mail audience, campaign ask, check-run scope and context keys are indexed (#1717, #1718, #1719).
+
+- **The most expensive backend queries are eliminated.** N+1 queries in the attempt collector and snapshot builder, full-snapshot JSON round-trips, empty-set JOINs, watcher deferral queries, per-poll historical scans, and redundant dispatch and approval reads are removed. The snapshot build reads PR facts and starts instrumentation once per build (#1656, #1658, #1659, #1660, #1678, #1679, #1680, #1685, #1928, #1946).
+
+- **The first campaign page load after a restart is no longer held up by a cold cost-reader cache** (#1568).
+
+### Fixed
+
+- **Settling a merged revision no longer fails and rolls back the whole GitHub poll** (#1770).
+
+- **A scope amendment is no longer refused as `amendment_baseline_unverifiable`** when the approved plan stored its paths as intended paths (#1793).
+
+- **A scoped summary read no longer fails with `source_changed` or `fence_changed` whenever another item writes** (#1875).
+
+- **A failed non-required check run no longer blocks promotion** when required checks are configured (#1847).
+
+- **Item size excludes generated, vendored and lock files** (#1874).
+
+- **CI timing also counts commit statuses, not only check runs**; source labels tell them apart (#1582, #1764, #1765).
+
+- **A gate check's workflow run is keyed on its run id**, so CI timing no longer merges two runs of the same workflow on the same head (#1567).
+
+- **One cost reader serves every member**, and file descriptors are closed on cache hits (#1655).
+
+- **Auto-merge final authority checks are deduplicated**, fixing initial-fence drift and CI-signal guard behaviour (#1657).
+
+- **MCP server headers and environment variables are masked in API responses.** Storing a masked placeholder leaves the credential unchanged; connection tests use the raw stored value. Project and global entries are kept distinct when names collide (#1740, #1820).
+
+- **The Teams page no longer shows an empty roster while loading or after a failed read** (#1833).
+
+- **Unattributed campaign cost evidence is now shown in the UI** (#1509).
+
+- **The campaign page's reason codes, stage labels, item-time bands and cost details share one set of formatters, and the UI has one API client**, removing drift between pages (#1662, #1663, #1756, #1757).
+
+- **The "recording began" label shows the date**, not the Synth City version (#1583).
+
+## [4.4.1] - 2026-11-30
+
+Albiex Synth City 4.4.1 fixes the campaign retrospective. In 4.4.0 a campaign page could hold gigabytes of memory, and on the v4.4 campaign it showed numbers that were wrong: item time in hundreds of days, no merged pull requests, unknown cost for every member and the dispatch queue as the top bottleneck. Upgrading recalculates every snapshot (calculation version `campaign-snapshot-v14`). A campaign frozen on 4.4.0 keeps its stored numbers; recompute it to apply the fixes.
+
+### Fixed
+
+- **A campaign page no longer exhausts the server's memory.** Every snapshot build read every agent session log whole and parsed it again, about 1 GB per build and 2.8 GB for four page loads at once. Each log is now read once per version of the file, line by line, and kept as compact facts. Concurrent page loads share one build, and the snapshot cache is keyed on the team's own records, so unrelated factory activity no longer empties it (#1565).
+- **An automatic merge ends its attempt.** Synth City records its own merges without a merge time; the attempt then ran on to the snapshot time, so item time and "unaccounted" time grew without end, and the reviewer's time with it. Such a merge now ends the attempt, is dated from the pull request facts or the item's merge time, and is joined to its pull request, so Size counts the merged pull requests and their lines and files, and item time is split by size.
+- **Item time starts at the first dispatch,** not when the issue was admitted; time waiting in the queue before then is not item time. Only a wait between a failed attempt and its next dispatch is "Waiting for dispatch".
+- **Required checks count the jobs they wait for.** A required gate check is measured from the first job of its workflow run on that head, so test shards are part of its time. Skipped check runs are not CI measures.
+- **Cost is read for Codex members again, and the current models are priced.** The current Claude and GPT models are priced from the published API price lists (as of 2026-11-29), including OpenAI's long-context tier and provider-prefixed model ids; Claude Sonnet 5 is priced at its current $2 / $10. Agent logs writable only by the agent's own private group are read. The cost tile says that only each member's current session is covered.
+- **Waits on a decision count decisions:** a wait for a Mail reply or an answer on screen is "waiting on someone" in where the time went, not a decision. The tile adds the median and the longest wait.
+- **A measured zero is shown, marked partial,** when the only gap is that recording began during the campaign; any other gap stays unknown. The last four hours say when nothing is above the thresholds.
+- **Before and after each change** shows each change's before and after values, treats saves less than a second apart as one change, and says "No item dispatched and merged since" when nothing followed. Pausing and resuming the team are shown as paused periods, not as changes.
+- **Readable names:** reviewers and other members are shown by their slot's name instead of "Member #57", required checks by their check name, and an unexpanded workflow expression never appears in a check name.
+- **Clearer page:** throughput is counted per day for a campaign shorter than three weeks; non-required checks are grouped by workflow; each unknown reason is listed once; the recording notice says in one sentence when recording began; "Where the time went" says how often review asked for changes; the questions sent to agents include item time, the time split and hand merges.
+
+## [4.4.0] - 2026-11-29
+
+Albiex Synth City 4.4.0 delivers four themes: multi-team dispatch, campaign retrospectives, settings hardening, and operator tooling for the Supervisor. Teams now route work by GitHub milestone and capability tier, and dispatch worktrees are provisioned automatically as scope capacity grows. The Director can pause new dispatch for a team, and the Leader can reroute an initial plan to another builder and withdraw a queued handoff. The Audit page is renamed Insights and gains a Retrospectives tab that shows a campaign from first dispatch through cost, bottleneck diagnosis and asks, with a live campaign page from which the Director asks agents for their views and finishes and freezes the campaign. Repository settings, including the review hold label, effort ceiling, required checks, the other delivery-policy fields, amendment safety bounds, continuation reasons and verifier roles, are editable in the UI with change history. The Director can list external Agent Mail actors and revoke, rotate or restore their credentials. The Supervisor gains a check-in script, a split helper and a merge audit.
+
+**Not in this release (planned for 4.5):** the installation programme (#979); the Antigravity harness, whose Agent Mail gate stays closed (#740); the TypeScript 7 and mcp 2.3 upgrades (#1159, #1161); the live `tools/list_changed` notification (#1321); a structured needs-split escalation (#1287); tier escalation after repeated failed reviews or at the amendment cap (#1288); external-actor route hardening beyond Mail (#1292); read-only session history for Codex CLI (#1169); member queue at-a-glance cards (#1413); acting on a bottleneck from the Retrospectives page (#1259); a read-only view of the server settings in force (#1280); a saved team's charter text with its scope's current plan limit (#1420); recording slot changes for retrospectives (#1455); the unattributed cost line and its reason on the live campaign page, which the Overview card already shows (#1509); and four correctness fixes (#1379, #1513, #1515, #1555).
+
+### Added
+
+- **The Audit page is renamed Insights and gains Retrospectives and Audit log tabs.** The existing audit log moves unchanged to its own tab, and the old `/audit` link still works. The Retrospectives tab holds the new campaign retrospectives feature (#1322). On the first start of 4.4, each existing team with a backlog milestone or a parent issue gets a campaign, and the Director can adjust its start (#1383).
+
+- **Campaign data recorders.** Synth City records a team's campaign across its repositories (#1360). It records PR facts at merge (#1314), each Synth City merge attempt, so a merged PR is classified as merged automatically, merged outside Synth City, or unknown (#1369), completed GitHub check runs (#1308) and exhausted GitHub rate-limit windows (#1313) for the retrospective. Decision waits are recorded for plan approvals and continuation decisions (#1320), effort extensions and scope amendments (#1334), Supervisor decisions beyond the effort ceiling (#1342), and checkpoint holds and observation pauses (#1347). Unanswered Mail requests and input waits count as "waiting on someone" (#1325). Attempt windows with the waiting-on-someone and active collectors (#1446), and process collectors that split required-check time per check and review time per verifier (#1450), feed the retrospective.
+
+- **Campaign snapshot with "where the time went", size, throughput and cost.** A campaign snapshot service builds the campaign record; every number carries its sample count, coverage and calculation version, and a short cache serves polling reads (#1393). Missing delivery history reads as unknown, never as a non-delivery (#1422). The snapshot includes a "where the time went" section: a stage engine (#1435) feeds the section in the snapshot (#1461, #1473). Item time from first dispatch to merge is broken down by size band (#1456). Throughput and before-and-after comparisons appear at change markers (#1477). The snapshot records campaign size: PRs merged, lines and files changed, team size, model and member changes, and Agent Mail messages by sender role (#1480). Cost reporting covers Claude Code spend with a dated price table (#1397), Codex spend via a Codex cost reader (#1490), and the total campaign cost with per-member coverage at calculation version 12 (#1499, #1524). CI and friction measures are recorded in the snapshot (#1478, #1487). Per-repository metrics are included (#1529).
+
+- **Bottleneck diagnosis and starter rules.** The snapshot ranks bottlenecks in two labelled windows, the whole campaign and the last four hours (#1476). Each ranked stage carries a diagnosis: the outcome of every rule that applies, with its evidence and the kind of change it points to, or "Investigate" with the responsible actor when no rule fires (#1498). Five starter rules shipped: small correction batches waiting on a decision (rule 1, #1516), an effort limit or ceiling reached for factory reasons (rule 2, #1525), one required check dominating item time (rule 3, #1505), a flaky check (rule 4, #1498), and queue time doubling when several PRs run checks at once (rule 5, #1505).
+
+- **Live campaign page.** A new live campaign page shows headline tiles and the top bottlenecks with their evidence (#1507, #1511), backed by a read-only snapshot route (#1503). The Overview campaign card shows campaign health (#1486) and links to the campaign's page (#1517). The page includes "where the time went" (#1518), flow and size (#1514), and CI and friction (#1522) sections. A repository picker with URL state recalculates every section for one repository (#1523, #1527), and a table compares repositories (#1540). Read-only cards show the agents' views: the latest ask of the Leader, the Supervisor and each verifier, with each reply marked as judgement (#1538). Finish readiness and the lessons frozen at the finish are exposed (#1526).
+
+- **Campaign finish workflow.** Finishing a campaign is a Director action. A "Ready to finish" prompt appears when every member issue is done, and Finish, with confirmation, lists any issues still open, which are frozen as open (#1532). Finishing takes a final snapshot and asks the Leader, any bound Supervisor and each verifier for their views once (#1504, #1510). The campaign freezes when every view has arrived, when the Director's time limit passes (two hours by default), when no member session is live, or when the Director selects Freeze now (#1510). The page shows the finishing status, the deadline and who has answered (#1542, #1545). Freezing publishes the snapshot and the finished status in one transaction (#1504) and records the campaign's lessons (#1526). The frozen page shows the lessons and the snapshot versions, and a Director recompute appends a version on the original cutoff (#1528, #1533). Finish, Freeze now, the time limit and recompute all require the Director key.
+
+- **Campaign asks.** The Director can ask the Leader or the Supervisor about a campaign from the campaign page; the question goes by Agent Mail and the reply comes back in its thread (#1485, #1549). Asking a verifier requires acknowledging a warning, and a pending send stops if the campaign or the recipient becomes unavailable while the Director key prompt is open (#1553, #1556). Bottleneck cards offer an Ask that carries the card's evidence (#1557). Each ask pins a snapshot version, which opens from the ask card (#1539, #1551). The Director can record an answered ask's diagnosis as a lesson (#1552). Ask polling reuses a campaign's membership read for up to 30 seconds, which reduces GitHub reads (#1548).
+
+- **Retrospectives list page.** The Retrospectives list shows all campaigns with repository, team and status filters and grouping (#1459, #1467).
+
+- **Dispatch by milestone and capability tier.** Work items are routed to teams by GitHub milestone (#1318). Roster slots have a capability tier, and an issue's difficulty label decides which slots may take it, at routing and at handoff (#1406). Dispatch worktrees are provisioned automatically when GitHub scope capacity grows (#1354). New dispatch branches use a public attempt number, and the dispatch binding stays private (#1402). The Director can pause new dispatch for a team while work already in flight continues, and resume it (#1401). A handoff to a busy builder is queued and reserves its target until it can proceed or its 30-minute deadline expires (#1350). Milestone waits are stamped with their repository (#1438), a returning milestone-routed issue gets a fresh work item that keeps its previous attempt (#1339), and Work and Teams show items deferred by a milestone move and issues waiting for a team (#1424). The Leader can reroute a pending initial plan to a capable builder, with an audit record (#1451).
+
+- **Settings UI: delivery policy and scope controls.** The review hold label and effort ceiling are editable with range checks and change history (#1348). The delivery policy's required checks are editable (#1445), along with its other fields: broad checks, accepted base update, owner contact, its timers and two switches (#1449). The team Supervisor can be bound, have its grace period set or reset to the default, and be removed, with a full binding history (#1356). The merge-check wait and the two effort-extension bounds become per-scope settings with audited history (#1448). The Director manages the four amendment safety bounds, and an increase must be confirmed (#1457). The escalation reasons that permit a continuation and the roles that may give an independent verdict are configurable per scope (#1469). Team work settings can override the unanswered Mail timeout, team idle timeout and automatic GitHub summary publication (#1394), owner idle timeout and nudge grace (#1398), and wake follow-up (#1399). Scope settings are validated on save and their audit history is written in the same transaction (#1326).
+
+- **Charter templates.** Editable charter templates for the Leader, builder and reviewer are added, each with the team rules and a reason for each, plus a docs page (#1311). Guided team setup offers the templates (#1315). The templates fill in the scope's plan limit (#1411).
+
+- **Supervisor tools.** A shared helper module and a read-only check-in script are available for the Supervisor's own automation (#1333). The split helper splits an issue into parts; it runs dry by default and never ends the original item (#1341). A Supervisor merge audit checks whether each merged PR had an active acceptance from a current independent verifier on the merged head; it is read-only unless a flag asks it to add the review hold to an eligible open PR (#1400). A Supervisor guide is added to the documentation, and the Supervisor skill is renamed (#1470).
+
+- **External Agent Mail actors: management and credentials.** The Director can list external Agent Mail actors and revoke, rotate or restore their credentials from Agent Mail; a new token is shown once (#1489, #1474). Issue difficulty writes now require authentication: the Leader sets difficulty from Mail, the Director and the bound Supervisor can override it, and Work shows who set it (#1444).
+
+- **Work page improvements.** Work shows the admitted plan estimate next to the scope's plan limit (#1411). The first-plan path comparison shows which changed files are in scope, approved companions or outside scope, in Work and for the assigned verifier (#1423). Work can be filtered by owner and shows that owner's queued work in expected dispatch order (#1447). Plan-limit refusals are recorded and shown on the work item with a split suggestion (#1425). Workspace readiness and the reason an item waits for a workspace are shown on each repository scope's page, linked from Teams (#1370, #1389).
+
+- **Dispatch and merge-gate hardening.** A scope's initial plan-size limit is enforced when a plan is submitted: an estimate above it is refused with a split suggestion (#1364). The approved first plan's file scope is enforced before automatic merge: a PR that touches files outside it, or lacks the proof, is held from automatic merge (#1371). Owners see the first-plan path check when their PR enters verification, and an audited setting can require a file list before the Leader approves an initial plan (#1381). Optional e2e runs move out of routine pull-request CI, and the time each required job waited for a runner is reported (#1373). The known-flakes registry is added, and its expiry dates are enforced in the required gates (#1375). The Leader can withdraw a queued handoff, and Teams and the Work item show its target, age and expiry (#1376).
+
+- **Teams: workspace trust, launch observation and roster tools badge.** A member's launch reports whether its PATH includes the factory tools directory, and a new Codex session is observed without a restart (#1377). Folder trust is prepared through a restricted helper when a slot is created, duplicated or changes harness or folder (#1319, #1327); a root-controlled policy configures the helper (#1362). A ready issue whose milestone has no matching team is recorded, and the record persists across restarts (#1361). The Harnesses page and the header distinguish installed from missing harnesses, and the header alerts when the selected harness is missing (#1437). The Teams roster shows "Mail tools out of date: restart to load" on a member whose Mail tool list is stale (#1323).
+
+- **Documentation.** A "Start here: how Synth City works" page and a glossary are added to the guide (#1427). A "Configure the factory" guide page says what to set, and in which order, after installation (#1441). "Repository scope" is defined to separate it from other meanings of "scope", and the glossary is extended (#1439). "Grooming" is replaced with "backlog refinement" in the README, the operating model and its figures (#1434).
+
+- **CI: Playwright shards and flake registry.** End-to-end tests run across four Playwright shards behind the required check (#1324). Registered backend flake signatures and registered Playwright failure signatures are matched, so known transient failures stop blocking the gate (#1380, #1382). The required-gate tooling uses the workflow's own revision (#1330).
+
+### Changed
+
+- **The header tagline reads "Self-directing AI product teams"** instead of "Your local agent command centre" (#1432).
+
+- **Overview reads team summaries every 15 seconds and refreshes them after a write.** Summaries were read every 5 seconds. They are now read every 15 seconds while the tab is visible, not at all while it is hidden, and immediately after a successful write (#1316).
+
+- **Director actions refuse Agent Mail sessions.** Director actions and team edits require the Director key through the UI or the operator API; a request from a live Agent Mail session gets a 403 and an attributed audit record (#1312).
+
+- **Operator writes are attributed; a shared OS user shows a warning.** Operator audit events record how the write arrived (`ui`, `api` or `mail_tool`). When the controller and the agents share an OS user, Teams and the Director key prompts warn that agents can read the Director key (#1462).
+
+- **Campaign `Progress` on Overview shows only active campaigns.** A team's card shows while its campaign is active or finishing. Finished campaigns collapse into one "N finished campaigns" link to the team's finished work. Previously every team that had ever done work kept a card (#1443).
+
+- **The instance badge defaults to the backend host's short name.** When `SYNTH_CITY_INSTANCE_NAME` is not set, the header badge shows the backend host's short name instead of "This machine"; a configured name still shows unchanged. The docs recommend setting the name on shared and remote factories (#1414).
+
+- **Screen-reader timestamps are contained in the main scroller.** Overview could scroll the whole page into empty space below the content; the main scroller now contains the screen-reader timestamps (#1429).
+
+### Fixed
+
+- **Observation waits close and provider stalls pause the effort clock.** Owner progress and fresh native contact now close waiting observation records, and the extension check uses only the current unexpired wait. A Codex usage-limit event pauses the item's effort clock and records a provider-blocked interval (#1482).
+
+- **Bounded recovery opens at the amendment caps.** A negative review settled after the last approved amendment (#1384) or after the amendment request cap (#1390) opens the bounded continuation route. A capped negative review of a continuation does the same, so the owner can still request a continuation under the existing budget (#1468).
+
+- **Team coverage keeps safe observation reasons.** A completed Claude Code turn stays idle when the harness appends a validated recap, and when member activity stays unknown, the team summary shows the observer's safe reason (#1472).
+
+- **Settled-head verification and CI warnings.** An unchanged settled head can use its accepted revision review, and a stale "unreadable CI" warning clears on a readable check run or a verified head change; the work item shows only its own warnings (#1452).
+
+- **Quiet unassigned members no longer block team coverage.** A live, unassigned member whose activity is stale now counts as idle for team-summary coverage instead of leaving verifier coverage unknown (#1335).
+
+- **Issues are closed after verified factory merges.** After Synth City records a merged code delivery in an auto-merge scope, it closes the linked issue once it has verified the merge evidence (#1343).
+
+- **Fresh progress on long Codex turns is observed.** When a Codex turn started outside the bounded rollout read, recent progress events from the verified process now keep delivery coverage complete (#1388).
+
+- **The last complete campaign backlog is retained on Overview.** During a due refresh or a failed poll, Overview keeps the last complete backlog for up to three poll intervals and shows when it was observed (#1396).
+
+- **GitHub campaign pagination handles multi-page backlogs.** Overview now follows GitHub's next-page links for a campaign backlog that spans several pages, and a refused link records a reason (#1442).
+
+- **Cost reader attribution handles shared project folders.** When two workspaces share one Claude Code project folder, each transcript is attributed to the workspace it ran in, and a folder that cannot be listed is reported as a coverage gap (#1440).
+
+- **Campaign asks are read from the registered route.** The campaign page read asks from `factory/campaigns/{id}/asks`, which does not exist; it now reads the registered `/api/v1/agent-teams/campaigns/{id}/asks` route (#1546).
+
+- **Approvals without a plan estimate get the scope ceiling as their limit.** An initial plan approved without an estimate stored no effort limit, so the item was outside effort enforcement and the Leader's extensions were refused. It now takes the scope's `max_item_effort_minutes` in effect at approval as its limit; the estimate stays empty (#1378).
+
+- **A timed-out native observation no longer rolls back its dispatch poll.** The timed read runs in its own session, so the poll keeps its staged work (#1463).
+
+- **Teams can be deleted once their work is terminal.** Team deletion is allowed once the team's work and revisions are terminal, and stale revisions left on merged, completed or cancelled items are repaired at startup (#1307).
+
 ## [4.3.0] - 2026-11-18
 
 Albiex Synth City 4.3.0 is a correctness release: it makes existing features work as they say. The factory now observes long Codex turns and split Claude Code replies, so team coverage and merge guards stop stalling; stopped work can be ended as deferred or superseded; the merge guard ignores other items' problems; GitHub rate limits are reported and backed off; and the harness pages say whose data they read. It also completes the OpenCode runtime-kit teardown and the Antigravity fail-closed checks, and verifies Muse first-session discovery across users.

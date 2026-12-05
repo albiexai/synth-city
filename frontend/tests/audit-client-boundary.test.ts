@@ -11,7 +11,7 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-describe("audit browser clients at the HTTP boundary", () => {
+describe("audit browser clients at the HTTP boundary", () => { // invariant
   afterEach(() => {
     globalThis.fetch = realFetch;
     vi.restoreAllMocks();

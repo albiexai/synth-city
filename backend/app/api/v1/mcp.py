@@ -1,5 +1,5 @@
 """MCP server management endpoints."""
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -24,7 +24,7 @@ from app.models.schemas import (
     MCPRegistryInstallRequest,
     MCPRegistryInstallResponse,
 )
-from app.services.mcp_service import MCPService
+from app.services.mcp_service import MCPConfigConflict, MCPService
 from app.services.mcp_registry_service import MCPRegistryService
 from app.services.credentials_service import CredentialsService
 from app.services.oauth_service import MCPOAuthService
@@ -52,7 +52,7 @@ async def get_mcp_server(
     project_path: Optional[str] = Query(None, description="Optional project path"),
 ):
     """Get a specific MCP server configuration."""
-    server = await mcp_service.get_server(name, scope)
+    server = await mcp_service.get_server(name, scope, project_path)
     if not server:
         raise HTTPException(status_code=404, detail=f"Server '{name}' not found in '{scope}' scope")
     return server
@@ -93,6 +93,7 @@ async def update_mcp_server(
     server: MCPServerUpdate,
     scope: str = Query(..., description="Server scope (user or project)"),
     project_path: Optional[str] = Query(None, description="Optional project path"),
+    config_origin: Optional[Literal["global", "project"]] = Query(None, description="Displayed user config location"),
 ):
     """Update an existing MCP server configuration."""
     # Validate scope
@@ -100,10 +101,12 @@ async def update_mcp_server(
         raise HTTPException(status_code=400, detail="Server scope must be 'user' or 'project'")
 
     try:
-        updated_server = await mcp_service.update_server(name, server, scope, project_path)
+        updated_server = await mcp_service.update_server(name, server, scope, project_path, config_origin=config_origin)
         if not updated_server:
             raise HTTPException(status_code=404, detail=f"Server '{name}' not found in '{scope}' scope")
         return updated_server
+    except MCPConfigConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
     except HTTPException:
         raise
     except Exception as e:
@@ -113,15 +116,19 @@ async def update_mcp_server(
 @router.delete("/servers/{name}", status_code=204)
 async def delete_mcp_server(
     name: str,
-    scope: str = Query(..., description="Server scope (user or project)"),
-    project_path: Optional[str] = Query(None, description="Optional project path"),
+    scope: str = Query(..., description="Server scope (user, project, or local)"),
+    project_path: Optional[str] = Query(None, description="Exact directory for project or local entries"),
+    config_origin: Optional[Literal["global", "project"]] = Query(None, description="Server configuration origin"),
 ):
-    """Remove an MCP server from configuration."""
-    # Validate scope
-    if scope not in ["user", "project"]:
-        raise HTTPException(status_code=400, detail="Server scope must be 'user' or 'project'")
-
-    success = await mcp_service.remove_server(name, scope, project_path)
+    """Remove one MCP server from its specified configuration origin."""
+    try:
+        success = await mcp_service.remove_server(name, scope, project_path, config_origin=config_origin)
+    except MCPConfigConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    except OSError:
+        raise HTTPException(status_code=500, detail="Failed to write the MCP server configuration") from None
     if not success:
         raise HTTPException(status_code=404, detail=f"Server '{name}' not found in '{scope}' scope")
 

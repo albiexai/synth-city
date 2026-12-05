@@ -1,13 +1,18 @@
 """External local Agent Mail orchestration endpoints."""
-from typing import Optional
+import logging
+from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.agent_mail import require_mail_director
+from app.api.v1.deps import enforce_director_access_path, operator_audit_actor, operator_write_context, require_director_action, require_operator
 from app.database import get_db
 from app.models.database import MailExternalActor
 from app.models.schemas import (
+    IssueDifficultyProvenance,
+    IssueDifficultyWrite,
     ExternalAgentMailContextRequest,
     ExternalAgentMailHandoffRequest,
     ExternalAgentMailMessageRequest,
@@ -15,21 +20,31 @@ from app.models.schemas import (
     ExternalAgentMailSendResponse,
     MailExternalActorCreate,
     MailExternalActorCreateResponse,
+    MailExternalActorInventoryEntry,
     MailExternalActorResponse,
     MailThreadResponse,
     MailMessageResponse,
     TeamListResponse,
     SupervisorCheckinRequest,
-    SupervisorObservation,
+    SupervisorReportObservation,
 )
 from app.services.external_agent_mail_service import (
     ExternalAgentMailAuthError,
+    ExternalAgentMailCredentialError,
     ExternalAgentMailRateLimitError,
     external_agent_mail_service,
 )
+from app.services.factory_audit_service import AuditWriteError
+from app.services import campaign_pace_service as pace
+from app.services.campaign_pace_catalog import Submission
 from app.services.mail_redaction import redact_lease_thread
+from app.services.sqlite_busy_retry import SqliteBusyExhausted
+
+from app.services.github_coordination_service import CoordinationError
+from app.services.github_issue_difficulty_service import set_issue_difficulty
 
 router = APIRouter()
+ActorId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 
 
 def _bearer_token(authorization: Optional[str]) -> Optional[str]:
@@ -58,6 +73,8 @@ async def external_actor(
         )
     except ExternalAgentMailAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except SqliteBusyExhausted as exc:
+        raise HTTPException(status_code=503, detail="external_actor_busy") from exc
 
 
 def _rate_limit_response(exc: ExternalAgentMailRateLimitError) -> HTTPException:
@@ -72,20 +89,91 @@ def _rate_limit_response(exc: ExternalAgentMailRateLimitError) -> HTTPException:
     )
 
 
+async def _change_actor_credential(
+    db: AsyncSession, actor_id: int, action: Literal["revoke", "rotate", "restore"],
+    write_context: dict, profile_request: MailExternalActorCreate | None = None,
+):
+    try:
+        return await external_agent_mail_service.change_actor_credential(
+            db, actor_id, action, operator_audit_actor(write_context), profile_request)
+    except ExternalAgentMailCredentialError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except SqliteBusyExhausted as exc:
+        raise HTTPException(status_code=503, detail="external_actor_busy") from exc
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail="external_actor_audit_unavailable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/actors", response_model=MailExternalActorCreateResponse,
              dependencies=[Depends(require_mail_director)])
 async def create_external_actor(
     request: Request,
     actor_request: MailExternalActorCreate,
+    response: Response,
+    x_synth_city_operator_token: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
+    write_context: dict = Depends(operator_write_context),
 ):
-    """Create or rotate a local external actor token."""
+    """Preserve local registration while requiring direct authority for any existing key."""
     if not _is_loopback_request(request):
         raise HTTPException(status_code=403, detail="External actor tokens can only be created locally")
+    response.headers["Cache-Control"] = "no-store"
+    actor_id = await external_agent_mail_service.actor_id_for_key(db, actor_request.actor_key)
+    if actor_id is not None:
+        await enforce_director_access_path(db, write_context, operator_token=x_synth_city_operator_token,
+                                           source="director_action.create_external_actor")
+        await require_operator(x_synth_city_operator_token)
+        return await _change_actor_credential(db, actor_id, "rotate", write_context, actor_request)
     try:
         return await external_agent_mail_service.create_actor(db, actor_request)
+    except ExternalAgentMailCredentialError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except SqliteBusyExhausted as exc:
+        raise HTTPException(status_code=503, detail="external_actor_busy") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/actors/{actor_id}/revoke", response_model=MailExternalActorResponse,
+             dependencies=[Depends(require_director_action())])
+async def revoke_external_actor(
+    actor_id: ActorId, db: AsyncSession = Depends(get_db), write_context: dict = Depends(operator_write_context),
+):
+    return await _change_actor_credential(db, actor_id, "revoke", write_context)
+
+
+@router.post("/actors/{actor_id}/rotate", response_model=MailExternalActorCreateResponse,
+             dependencies=[Depends(require_director_action())])
+async def rotate_external_actor(
+    actor_id: ActorId, response: Response, db: AsyncSession = Depends(get_db),
+    write_context: dict = Depends(operator_write_context),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await _change_actor_credential(db, actor_id, "rotate", write_context)
+
+
+@router.post("/actors/{actor_id}/restore", response_model=MailExternalActorCreateResponse,
+             dependencies=[Depends(require_director_action())])
+async def restore_external_actor(
+    actor_id: ActorId, response: Response, db: AsyncSession = Depends(get_db),
+    write_context: dict = Depends(operator_write_context),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await _change_actor_credential(db, actor_id, "restore", write_context)
+
+
+@router.get("/actors", response_model=list[MailExternalActorInventoryEntry],
+            dependencies=[Depends(require_operator)])
+async def list_external_actors(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    fields = MailExternalActor
+    rows = await db.execute(select(
+        fields.id, fields.actor_key, fields.display_name, fields.kind,
+        fields.created_at, fields.last_used_at, fields.revoked_at,
+    ).order_by(fields.actor_key))
+    return [MailExternalActorInventoryEntry.model_validate(row) for row in rows.mappings()]
 
 
 @router.get("/actors/me", response_model=MailExternalActorResponse)
@@ -93,13 +181,54 @@ async def get_external_actor_me(actor: MailExternalActor = Depends(external_acto
     return external_agent_mail_service.actor_response(actor)
 
 
-@router.post("/supervisor-checkin", response_model=SupervisorObservation)
-async def checkin_supervisor(request: SupervisorCheckinRequest,
-    actor: MailExternalActor = Depends(external_actor), db: AsyncSession = Depends(get_db)):
-    from app.services.agent_team_supervisor_service import supervisor_checkin
+async def _checkin_credential(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> MailExternalActor | str:
+    """Authenticate untagged Mail reports before FastAPI validates the report fields."""
+    from app.services.supervisor_runner.store import digest
+
     try:
-        return await supervisor_checkin(db, actor, request.preset_id, request.next_check_at, request.note)
+        payload = await request.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict) or payload.get("run_id") is None:
+        return await external_actor(authorization, db)
+
+    token = _bearer_token(authorization)
+    if not token:
+        logging.getLogger(__name__).warning("managed_report_denied: missing credential")
+        raise HTTPException(status_code=401, detail="report_credential_required")
+    return digest(token)
+
+
+@router.post("/supervisor-checkin", response_model=SupervisorReportObservation)
+async def checkin_supervisor(
+    request: SupervisorCheckinRequest,
+    credential: MailExternalActor | str = Depends(_checkin_credential),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.agent_team_supervisor_service import supervisor_checkin
+    from app.services.supervisor_runner.store import report_authority
+
+    managed = None
+    if isinstance(credential, MailExternalActor):
+        actor = credential
+    else:
+        managed = (request.run_id, credential)
+        actor_id = await db.scalar(report_authority(*managed, request.preset_id))
+        if actor_id is None:
+            logging.getLogger(__name__).warning("managed_report_denied: authority mismatch")
+            raise HTTPException(status_code=403, detail="managed_report_refused")
+        actor = await db.get(MailExternalActor, actor_id)
+        if actor is None:
+            raise HTTPException(status_code=403, detail="managed_report_refused")
+    try:
+        return await supervisor_checkin(db, actor, request.preset_id, request.next_check_at, request.note, managed=managed)
     except PermissionError as exc:
+        if managed:
+            logging.getLogger(__name__).warning("managed_report_denied: binding changed before write")
         raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
     except ValueError as exc:
         code = str(exc)
@@ -139,6 +268,18 @@ async def read_supervisor_inbox(limit: int = 50, actor: MailExternalActor = Depe
         return [redact_lease_message(message) for message in await supervisor_inbox(db, actor, limit=limit)]
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
+
+
+@router.post("/campaign-summaries/{request_id}")
+async def submit_supervisor_campaign_pace(
+    request_id: Annotated[int, Path(gt=0, lt=2**63)], request: Submission,
+    actor: MailExternalActor = Depends(external_actor), db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await pace.submit(db, request_id, request, actor_id=actor.id)
+    except pace.PaceError as error:
+        await db.rollback()
+        raise HTTPException(error.status, error.detail()) from None
 
 
 @router.post("/broadcasts", response_model=ExternalAgentMailSendResponse)
@@ -206,6 +347,19 @@ async def reply_external_agent_mail_thread(
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/work-items/{work_item_id}/difficulty", response_model=IssueDifficultyProvenance)
+async def set_supervisor_issue_difficulty(
+    work_item_id: int,
+    request: IssueDifficultyWrite,
+    actor: MailExternalActor = Depends(external_actor),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await set_issue_difficulty(db, work_item_id, request.difficulty, source="supervisor", external_actor=actor)
+    except CoordinationError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
 
 
 @router.get("/threads/{message_id}", response_model=MailThreadResponse)

@@ -47,6 +47,8 @@ vi.mock("../src/features/agent-teams/api", async (importOriginal) => {
 vi.mock("../src/features/agent-teams/BacklogCoordination", () => ({ BacklogCoordination: () => null }));
 // The summary card has its own tests. Its network read would change the timing of these route tests.
 vi.mock("../src/features/agent-teams/TeamSummaryCard", () => ({ TeamSummaryCard: () => null, TeamSummaries: () => null }));
+// The milestone list has its own tests (#1337). Its read would add a second alert to the refresh test.
+vi.mock("../src/features/factory/components/MilestoneStates", () => ({ MilestoneStates: () => null }));
 
 vi.mock("../src/hooks/useProviders", async (importOriginal) => {
   const actual =
@@ -138,7 +140,7 @@ beforeEach(() => {
   vi.mocked(launchAgentTeam).mockResolvedValue(result);
 });
 
-describe("Autonomy refresh and recurring polling", () => {
+describe("Autonomy refresh and recurring polling", () => { // invariant
   const retained: GithubWorkItem = {
     id: 91, scope_id: 2, repo_owner: "synthetic", repo_name: "retained",
     issue_number: 91, issue_title: "Retained synthetic issue", issue_url: "https://example.test/issues/91",
@@ -251,7 +253,7 @@ describe("Autonomy refresh and recurring polling", () => {
   });
 });
 
-describe("AgentTeamsPage launch authorization", () => {
+describe("AgentTeamsPage launch authorization", () => { // invariant
   it("shows only the token dialog before the first plan request", async () => {
     const user = userEvent.setup();
     render(
@@ -376,7 +378,7 @@ describe("AgentTeamsPage launch authorization", () => {
   });
 });
 
-describe("Teams current route and stale reads", () => {
+describe("Teams current route and stale reads", () => { // invariant
   function Navigation() {
     const navigate = useNavigate();
     return (

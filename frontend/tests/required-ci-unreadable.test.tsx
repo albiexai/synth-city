@@ -45,7 +45,7 @@ function summary(overrides: Partial<AgentTeamSummary> = {}): AgentTeamSummary {
   }
 }
 
-describe('team summary card', () => {
+describe('team summary card', () => { // invariant
   it('lists the item with its reason and next step, and links to it', async () => {
     fixtureFetch(() => jsonResponse(summary({
       required_ci_unreadable: [{ ...signal, work_item_id: 12, scope_id: 3, issue_number: 102 }],
@@ -59,16 +59,20 @@ describe('team summary card', () => {
     expect(screen.queryByText('None open.')).not.toBeInTheDocument()
   })
 
-  it.each([undefined, []])('shows nothing about CI when the list is %j', async (value) => {
-    fixtureFetch(() => jsonResponse(summary({ required_ci_unreadable: value })))
-    renderRoute(<TeamSummaryCard presetId={1} />, '/', '/')
-    await settle()
-    expect(screen.queryByText(/Required CI cannot be read/)).not.toBeInTheDocument()
-    expect(screen.getByText('None open.')).toBeInTheDocument()
+  it('shows nothing about CI when the list is undefined or empty', async () => {
+    for (const value of [undefined, []]) {
+      cleanup()
+      resetFactoryReads()
+      fixtureFetch(() => jsonResponse(summary({ required_ci_unreadable: value })))
+      renderRoute(<TeamSummaryCard presetId={1} />, '/', '/')
+      await settle()
+      expect(screen.queryByText(/Required CI cannot be read/)).not.toBeInTheDocument()
+      expect(screen.getByText('None open.')).toBeInTheDocument()
+    }
   })
 })
 
-describe('Work item page', () => {
+describe('Work item page', () => { // invariant
   const base = detail.awaiting_human_review.response
   const serve = (item: Record<string, unknown>) =>
     fixtureFetch((path) => path.startsWith('factory/work-items/')
@@ -95,7 +99,7 @@ describe('Work item page', () => {
   })
 })
 
-describe('Work list', () => {
+describe('Work list', () => { // invariant
   const page = work.first_page.response
   it('adds a CI unreadable badge to that item only, and keeps the state word', async () => {
     const items = page.items.map((row, index) => index === 0
@@ -117,9 +121,11 @@ describe('Work list', () => {
   })
 })
 
-describe('reason text', () => {
-  it.each(['permission_missing', 'workflow_missing', 'api_error', 'unknown'] as const)('has fixed text for %s', (reason) => {
-    expect(requiredCiReason(reason)).toMatch(/\.$/)
+describe('reason text', () => { // invariant
+  it('has fixed text for each of the four reasons', () => {
+    for (const reason of ['permission_missing', 'workflow_missing', 'api_error', 'unknown'] as const) {
+      expect(requiredCiReason(reason), reason).toMatch(/\.$/)
+    }
   })
 
   it('never shows a raw server string', () => {

@@ -37,7 +37,7 @@ window.fetch = async (input) => {
   })
   throw new Error('No live request is allowed in this fixture')
 }
-function Preview() {
+export function Preview() {
   const [selected, setSelected] = useState('ahead')
   return <main className="mx-auto max-w-3xl space-y-5 p-5">
     <h1 className="text-xl font-semibold">Progress and publication fixture</h1>

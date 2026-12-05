@@ -12,14 +12,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { fetchAgentMailTeam } from '@/features/agent-mail/api'
+import { useNow } from '@/features/factory/sessionEvidence'
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { MODAL_SIZES } from '@/lib/constants'
+import { DOC_PATHS, MODAL_SIZES, docsUrl } from '@/lib/constants'
 import { cn } from '@/lib/utils'
 import type {
   AgentTeamPreset,
@@ -28,7 +30,10 @@ import type {
   TeamGithubScope,
 } from '@/types/agentTeams'
 import { BacklogCoordination } from './BacklogCoordination'
+import { QueuedHandoffDetails } from './QueuedHandoffDetails'
+import { hasLiveQueuedHandoff } from './queuedHandoff'
 import { workItemAttention } from './workItemAttention'
+import { isOperatorTokenRequired } from './operatorAuth'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 import { fetchGithubRecoveryGate, fetchGithubRecoveryGateActive } from './api'
 
@@ -50,6 +55,7 @@ export function AutonomyPanel({
   loadError,
   onRefresh,
   onToggleAutonomy,
+  onSetDispatchPause,
 }: {
   preset: AgentTeamPreset
   scopes: TeamGithubScope[]
@@ -61,9 +67,13 @@ export function AutonomyPanel({
   loadError: string | null
   onRefresh: () => Promise<void>
   onToggleAutonomy: (enabled: boolean, operatorToken: string) => Promise<void>
+  onSetDispatchPause: (paused: boolean, reason: string, operatorToken: string) => Promise<void>
 }) {
   const enableTriggerRef = useRef<HTMLButtonElement | null>(null)
   const [toggleSaving, setToggleSaving] = useState(false)
+  const [pauseEditor, setPauseEditor] = useState(false)
+  const [pauseReason, setPauseReason] = useState('')
+  const [pauseSaving, setPauseSaving] = useState(false)
   const [enableConfirmOpen, setEnableConfirmOpen] = useState(false)
   const [enableWarnings, setEnableWarnings] = useState<string[]>([])
   const [gateOpen, setGateOpen] = useState(false)
@@ -101,6 +111,8 @@ export function AutonomyPanel({
     [workItems]
   )
   const countsLimited = workItemTotal != null && workItemTotal > workItems.length
+  const now = useNow()
+  const queuedHandoffs = workItems.filter((item) => hasLiveQueuedHandoff(item, now))
   const inspectGate = async () => {
     setGateOpen(false)
     setGateLoading(true)
@@ -110,7 +122,7 @@ export function AutonomyPanel({
     try {
       setGate(await withOperatorToken(fetchGithubRecoveryGate))
     } catch (error) {
-      if (error instanceof Error && error.message === 'The Director key is required for this action.') {
+      if (isOperatorTokenRequired(error)) {
         cancelled = true
       } else {
         setGateError(error instanceof Error ? error.message : 'Failed to read recovery gate')
@@ -137,6 +149,21 @@ export function AutonomyPanel({
       // Parent handlers surface the error toast; keep the controlled switch stable.
     } finally {
       setToggleSaving(false)
+    }
+  }
+
+  const applyDispatchPause = async () => {
+    const reason = pauseReason.trim()
+    if (!reason || pauseSaving) return
+    setPauseSaving(true)
+    try {
+      await withOperatorToken((token) => onSetDispatchPause(!preset.dispatch_paused, reason, token))
+      setPauseEditor(false)
+      setPauseReason('')
+    } catch {
+      // Keep the reason available when the Director key dialog or save fails.
+    } finally {
+      setPauseSaving(false)
     }
   }
 
@@ -201,6 +228,30 @@ export function AutonomyPanel({
         </CardContent>
       </Card>
       {enableError && <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{enableError}</p>}
+      <Card>
+        <CardContent className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-muted-foreground">Pause new assignments while reviews, checks and merges continue.</p>
+            {!pauseEditor && <Button variant="outline" onClick={() => setPauseEditor(true)}>
+              {preset.dispatch_paused ? 'Resume new dispatch' : 'Pause new dispatch'}
+            </Button>}
+          </div>
+          {pauseEditor && (
+            <form className="space-y-2" onSubmit={(event) => { event.preventDefault(); void applyDispatchPause() }}>
+              <Label htmlFor="dispatch-pause-reason">Reason</Label>
+              <Input id="dispatch-pause-reason" maxLength={500} required disabled={pauseSaving}
+                value={pauseReason} onChange={(event) => setPauseReason(event.target.value)} />
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" disabled={pauseSaving || !pauseReason.trim()}>
+                  {preset.dispatch_paused ? 'Resume dispatch' : 'Pause dispatch'}
+                </Button>
+                <Button type="button" variant="outline" disabled={pauseSaving}
+                  onClick={() => { setPauseEditor(false); setPauseReason('') }}>Cancel</Button>
+              </div>
+            </form>
+          )}
+        </CardContent>
+      </Card>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -240,7 +291,7 @@ export function AutonomyPanel({
           <div className="rounded-lg border p-5 text-sm text-muted-foreground">
             <h3 className="font-semibold text-foreground">Before you enable autonomy</h3>
             <ol className="mt-2 list-decimal space-y-1 pl-5">
-              <li>Add <code>github_token</code> to the <a className="underline" href="https://github.com/albiexai/synth-city/blob/master/docs/guide/installation.md#configuration" target="_blank" rel="noreferrer">backend environment file</a> for GitHub polling, then restart Synth City. For App-backed dispatch, also configure the GitHub App settings. Synth City selects the dispatch mode when work becomes eligible.</li>
+              <li>Add <code>github_token</code> to the <a className="underline" href={docsUrl(DOC_PATHS.installationConfiguration)} target="_blank" rel="noreferrer">backend environment file</a> for GitHub polling, then restart Synth City. For App-backed dispatch, also configure the GitHub App settings. Synth City selects the dispatch mode when work becomes eligible.</li>
               <li>Add a repository with an existing primary checkout under your home directory and labels to watch. Use Add a repository above.</li>
               <li>In Roster, assign and launch the Leader slot. It approves plans.</li>
               <li>On GitHub, label an issue for dispatch; add an area label to route it to a particular owner.</li>
@@ -259,13 +310,34 @@ export function AutonomyPanel({
                     {!scope.enabled ? 'Off' : preset.autonomy_enabled ? 'On' : 'Off · team autonomy off'}
                   </Badge>
                 </div>
-                <Link className="font-medium underline underline-offset-4" to={`/repositories/${scope.id}`} aria-label={`Manage ${scope.repo_owner}/${scope.repo_name}`}>Manage ›</Link>
+                <div className="flex flex-wrap gap-x-3 gap-y-1">
+                  <Link className="font-medium underline underline-offset-4" to={`/repositories/${scope.id}`} aria-label={`Manage ${scope.repo_owner}/${scope.repo_name}`}>Manage ›</Link>
+                  <Link className="font-medium underline underline-offset-4" to={`/repositories/${scope.id}#workspaces`} aria-label={`Workspaces for ${scope.repo_owner}/${scope.repo_name}`}>Workspaces ›</Link>
+                </div>
               </div>
               <BacklogCoordination scopeId={scope.id} withOperatorToken={withOperatorToken} />
             </CardContent>
           </Card>
         ))}
       </div>
+
+      {queuedHandoffs.length > 0 && (
+        <section aria-label="Queued handoffs" className="min-w-0 space-y-3 rounded-lg border p-4">
+          <h3 className="font-semibold">Queued handoffs</h3>
+          <ul className="space-y-3">
+            {queuedHandoffs.map((item) => (
+              <li key={item.id} className="min-w-0 space-y-1">
+                <p className="wrap-anywhere text-sm font-medium">
+                  <Link className="underline underline-offset-4" to={`/work/${item.id}`}>#{item.issue_number}</Link>{' '}
+                  {item.issue_title}
+                </p>
+                <QueuedHandoffDetails item={item} now={now}
+                  targetName={preset.slots.find((slot) => slot.id === item.handoff_target_slot_id)?.display_name} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <Card className="min-w-0">
         <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4 text-sm">

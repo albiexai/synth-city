@@ -49,6 +49,7 @@ def _process(tmp_path, monkeypatch, *targets, uid=None):
     return root
 
 
+@pytest.mark.invariant
 def test_a_held_session_is_discovered_and_nothing_else_is_reported(probe, tmp_path, monkeypatch):
     root = tmp_path / "owner-data"
     folder = _session(root)
@@ -60,6 +61,7 @@ def test_a_held_session_is_discovered_and_nothing_else_is_reported(probe, tmp_pa
     assert facts["target_present"] is True and facts["target_uid_differs"] is False
 
 
+@pytest.mark.invariant
 def test_an_expected_id_that_does_not_match_is_reported_as_a_mismatch(probe, tmp_path, monkeypatch):
     folder = _session(tmp_path / "owner-data")
     _process(tmp_path, monkeypatch, folder / ".session.lock")
@@ -67,18 +69,21 @@ def test_an_expected_id_that_does_not_match_is_reported_as_a_mismatch(probe, tmp
     assert facts["discovered"] is True and facts["matches_expected"] is False
 
 
+@pytest.mark.invariant
 def test_without_an_expected_id_there_is_no_match_fact(probe, tmp_path, monkeypatch):
     folder = _session(tmp_path / "owner-data")
     _process(tmp_path, monkeypatch, folder / ".session.lock")
     assert probe.observe(4100, CWD)["matches_expected"] is None
 
 
+@pytest.mark.invariant
 def test_a_process_of_another_user_is_reported_as_a_different_owner(probe, tmp_path, monkeypatch):
     folder = _session(tmp_path / "owner-data")
     _process(tmp_path, monkeypatch, folder / ".session.lock", uid=os.getuid() + 1)
     assert probe.observe(4100, CWD)["target_uid_differs"] is True
 
 
+@pytest.mark.invariant
 def test_two_held_locks_are_counted_and_nothing_is_discovered(probe, tmp_path, monkeypatch):
     root = tmp_path / "owner-data"
     first, second = _session(root), _session(root, OTHER)
@@ -88,6 +93,7 @@ def test_two_held_locks_are_counted_and_nothing_is_discovered(probe, tmp_path, m
     assert facts["discovered"] is False
 
 
+@pytest.mark.invariant
 def test_a_lock_outside_the_sessions_root_is_counted_apart(probe, tmp_path, monkeypatch):
     folder = _session(tmp_path / "elsewhere")
     _process(tmp_path, monkeypatch, folder / ".session.lock")
@@ -96,6 +102,7 @@ def test_a_lock_outside_the_sessions_root_is_counted_apart(probe, tmp_path, monk
     assert facts["discovered"] is False
 
 
+@pytest.mark.invariant
 def test_another_workspace_is_not_discovered(probe, tmp_path, monkeypatch):
     folder = _session(tmp_path / "owner-data", cwd="/tmp/another-workspace")
     _process(tmp_path, monkeypatch, folder / ".session.lock")
@@ -103,6 +110,7 @@ def test_another_workspace_is_not_discovered(probe, tmp_path, monkeypatch):
     assert facts["lock_descriptors"] == 1 and facts["discovered"] is False
 
 
+@pytest.mark.invariant
 def test_an_unreadable_log_is_not_discovered(probe, tmp_path, monkeypatch):
     folder = _session(tmp_path / "owner-data")
     (folder / "session.jsonl").unlink()
@@ -110,26 +118,30 @@ def test_an_unreadable_log_is_not_discovered(probe, tmp_path, monkeypatch):
     assert probe.observe(4100, CWD)["discovered"] is False
 
 
-@pytest.mark.parametrize("error,failure", [
-    (PermissionError("xyzzy /proc/9/fd"), "permission_denied"),
-    (FileNotFoundError("xyzzy /proc/9/fd"), "not_found"),
-    (OSError("xyzzy /proc/9/fd"), "unreadable"),
-])
-def test_a_descriptor_directory_that_cannot_be_listed_is_reported_by_kind_only(
-        probe, tmp_path, monkeypatch, error, failure):
-    _process(tmp_path, monkeypatch)
+@pytest.mark.invariant
+def test_a_descriptor_directory_that_cannot_be_listed_is_reported_by_kind_only(probe, tmp_path_factory, monkeypatch):
+    cases = [
+        (PermissionError("xyzzy /proc/9/fd"), "permission_denied"),
+        (FileNotFoundError("xyzzy /proc/9/fd"), "not_found"),
+        (OSError("xyzzy /proc/9/fd"), "unreadable"),
+    ]
+    for error, failure in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with monkeypatch.context() as patch:
+            _process(tmp_path, patch)
 
-    def refuse(path):
-        raise error
+            def refuse(path):
+                raise error
 
-    monkeypatch.setattr(probe, "_scandir", refuse)
-    facts = probe.observe(4100, CWD)
-    assert facts["fd_listable"] is False and facts["fd_failure"] == failure
-    assert facts["lock_descriptors"] == 0 and facts["discovered"] is False
-    assert facts["target_present"] is (failure != "not_found")
-    assert "/proc" not in json.dumps(facts) and "xyzzy" not in json.dumps(facts)
+            patch.setattr(probe, "_scandir", refuse)
+            facts = probe.observe(4100, CWD)
+            assert facts["fd_listable"] is False and facts["fd_failure"] == failure
+            assert facts["lock_descriptors"] == 0 and facts["discovered"] is False
+            assert facts["target_present"] is (failure != "not_found")
+            assert "/proc" not in json.dumps(facts) and "xyzzy" not in json.dumps(facts)
 
 
+@pytest.mark.invariant
 def test_the_capability_names_come_from_the_status_masks(probe):
     both = "Name:\tx\nCapInh:\t0\nCapPrm:\t0000000000080004\nCapEff:\t0000000000080004\nCapBnd:\tff\nCapAmb:\t0000000000080004\n"
     none = "CapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"
@@ -141,6 +153,7 @@ def test_the_capability_names_come_from_the_status_masks(probe):
     assert probe.capabilities("garbage") == {"effective": [], "ambient": []}
 
 
+@pytest.mark.invariant
 def test_the_output_never_holds_a_path_an_id_or_command_text(probe, tmp_path, monkeypatch, capsys):
     folder = _session(tmp_path / "owner-data")
     _process(tmp_path, monkeypatch, folder / ".session.lock")
@@ -152,6 +165,7 @@ def test_the_output_never_holds_a_path_an_id_or_command_text(probe, tmp_path, mo
     assert parsed["discovered"] is True and parsed["matches_expected"] is True
 
 
+@pytest.mark.invariant
 def test_a_usage_error_is_the_only_nonzero_exit(probe, capsys):
     with pytest.raises(SystemExit) as caught:
         probe.main(["--pid", "not-a-number", "--cwd", CWD])
@@ -161,6 +175,7 @@ def test_a_usage_error_is_the_only_nonzero_exit(probe, capsys):
     assert caught.value.code != 0
 
 
+@pytest.mark.invariant
 def test_an_unexpected_failure_still_exits_zero_and_names_only_its_kind(probe, tmp_path, monkeypatch, capsys):
     _process(tmp_path, monkeypatch)
 
@@ -173,6 +188,7 @@ def test_an_unexpected_failure_still_exits_zero_and_names_only_its_kind(probe, t
     assert json.loads(out)["discovered"] is False and "secret" not in out and SID not in out
 
 
+@pytest.mark.invariant
 def test_the_probe_writes_nothing_and_signals_nothing():
     source = SCRIPT.read_text()
     for forbidden in ("os.kill", "signal.", "subprocess", "socket", "urllib", "requests", 'open(', "write(", "unlink",
@@ -182,6 +198,7 @@ def test_the_probe_writes_nothing_and_signals_nothing():
 
 # --- #1014 review 5928160001: no traceback, and so no path or session name, can leave the probe -----------------------
 
+@pytest.mark.invariant
 def test_a_symlink_loop_in_a_lock_target_never_escapes_main(probe, tmp_path, monkeypatch, capsys):
     """A real loop of symlinks in a descriptor target, driven through main()."""
     first, second = tmp_path / "loop-a", tmp_path / "loop-b"
@@ -196,6 +213,7 @@ def test_a_symlink_loop_in_a_lock_target_never_escapes_main(probe, tmp_path, mon
     assert parsed["discovered"] is False and parsed["fd_listable"] is True
 
 
+@pytest.mark.invariant
 def test_an_unexpected_error_while_counting_locks_is_reported_by_kind_with_conservative_facts(
         probe, tmp_path, monkeypatch, capsys):
     _process(tmp_path, monkeypatch)
@@ -210,6 +228,7 @@ def test_an_unexpected_error_while_counting_locks_is_reported_by_kind_with_conse
     assert "secret" not in json.dumps(facts) and SID not in json.dumps(facts)
 
 
+@pytest.mark.invariant
 def test_main_prints_a_fixed_shape_object_and_exits_zero_when_observe_itself_fails(probe, monkeypatch, capsys):
     def explode(pid, cwd, expect=None):
         raise RuntimeError("secret /proc/9/fd " + SID)
@@ -221,6 +240,7 @@ def test_main_prints_a_fixed_shape_object_and_exits_zero_when_observe_itself_fai
     assert "secret" not in out and SID not in out and "Traceback" not in out
 
 
+@pytest.mark.invariant
 def test_main_has_no_unguarded_observation_call(probe):
     import inspect
     source = inspect.getsource(probe.main)

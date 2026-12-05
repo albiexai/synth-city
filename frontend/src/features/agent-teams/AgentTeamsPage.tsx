@@ -43,7 +43,7 @@ import { fetchCCSessions } from '@/features/cc-bridge/api'
 import type { AgentSession } from '@/features/cc-bridge/types'
 import { TeamMemberPicker } from './TeamMemberPicker'
 import { TeamHeader } from './TeamHeader'
-import { EditTeamPanel } from './EditTeamPanel'
+import { EditTeamPanel, TeamWorkSettingsEditor } from './EditTeamPanel'
 import { TeamMemberRow } from './TeamMemberRow'
 import { TeamProgress } from './TeamProgress'
 import { PROVIDER_IDS, isHiddenByDefault, memberItems, sessionItems, sessionKey, sessionsToSlots, usableSessions } from './teamSources'
@@ -70,9 +70,11 @@ import {
   fetchAgentTeamPresets,
   fetchGithubWorkItems,
   fetchTeamGithubScopes,
+  fetchTeamWorkSettings,
   launchAgentTeam,
   planAgentTeamLaunch,
   reorderAgentTeamSlots,
+  setTeamDispatchPause,
   updateAgentTeamPreset,
   updateAgentTeamLeader,
   updateAgentTeamSlot,
@@ -83,6 +85,8 @@ import type { MailMemberResponse } from '@/types/agentMail'
 import { AgentTeamsHelpDialog } from './AgentTeamsHelpDialog'
 import { ProviderLaunchOptionsFields } from '@/features/providers/ProviderLaunchOptionsFields'
 import { AutonomyPanel, OperatorTokenDialog } from './AutonomyPanel'
+import { SharedOperatorUserWarning } from './SharedOperatorUserWarning'
+import { MilestoneStates } from '@/features/factory/components/MilestoneStates'
 import { HumanActionSummary } from './HumanActionSummary'
 import { TeamSummaryCard } from './TeamSummaryCard'
 import { useAgentActivity } from './useAgentActivity'
@@ -181,6 +185,7 @@ function slotToInput(slot: AgentTeamSlot): AgentTeamSlotInput {
     launch_options: slot.launch_options ?? {},
     area_labels: slot.area_labels ?? [],
     expertise: slot.expertise ?? '',
+    capability_tier: slot.capability_tier ?? null,
     enabled: slot.enabled,
     position: slot.position,
   }
@@ -594,6 +599,23 @@ function SlotDialog({
               </p>
             </div>
             <div className="grid gap-2">
+              <Label htmlFor="slot-capability-tier">Capability tier</Label>
+              <Select
+                value={form.capability_tier ?? 'default'}
+                onValueChange={(tier) => update({
+                  capability_tier: tier === 'default' ? null : tier as AgentTeamSlotInput['capability_tier'],
+                })}
+              >
+                <SelectTrigger id="slot-capability-tier"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="default">Default (high)</SelectItem>
+                  <SelectItem value="low">Low</SelectItem>
+                  <SelectItem value="medium">Medium</SelectItem>
+                  <SelectItem value="high">High</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-2">
               <Label htmlFor="slot-expertise">Expertise</Label>
               <Textarea
                 id="slot-expertise"
@@ -812,6 +834,9 @@ export function AgentTeamsPage() {
   const selectedPresetId = requestedTeamId ?? (hasTeamParam ? null : selectedPresetIdState)
   const presetRequestIdRef = useRef(0)
   const [loading, setLoading] = useState(true)
+  // #1833: a read that has not answered, or that failed, is not "no teams". ``loaded`` is true once a read has answered.
+  const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [presetDialog, setPresetDialog] = useState<PresetDialogState>(null)
   const [slotDialog, setSlotDialog] = useState<SlotDialogState>(null)
@@ -927,6 +952,8 @@ export function AgentTeamsPage() {
       const response = await fetchAgentTeamPresets()
       if (requestId !== presetRequestIdRef.current) return
       setPresets(response.presets)
+      setLoaded(true)
+      setLoadError(null)
       setSelectedPresetId((current) => {
         if (hasTeamParam) return requestedTeamId
         if (current && response.presets.some((preset) => preset.id === current)) return current
@@ -946,7 +973,9 @@ export function AgentTeamsPage() {
       }
 
     } catch (error) {
-      if (requestId === presetRequestIdRef.current) toast.error(error instanceof Error ? error.message : 'Failed to load teams')
+      // The page says so inline, with Retry, and keeps a roster that was shown before.
+      // A blank message still counts as a failure: the alert always has text.
+      if (requestId === presetRequestIdRef.current) setLoadError((error instanceof Error && error.message.trim()) || 'Failed to load teams')
     } finally {
       if (requestId === presetRequestIdRef.current) setLoading(false)
     }
@@ -1203,6 +1232,18 @@ export function AgentTeamsPage() {
     }
   }
 
+  const setDispatchPause = async (paused: boolean, reason: string, operatorToken: string) => {
+    if (!selectedPreset) return
+    try {
+      const updated = await setTeamDispatchPause(selectedPreset.id, paused, reason, operatorToken)
+      replacePreset(updated)
+      toast.success(paused ? 'Dispatch paused' : 'Dispatch resumed')
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to change dispatch pause')
+      throw error
+    }
+  }
+
   const removeSlot = async (slot: AgentTeamSlot) => {
     try {
       const updated = await withOperatorToken((token) => deleteAgentTeamSlot(slot.id, token))
@@ -1331,7 +1372,8 @@ export function AgentTeamsPage() {
             <BookOpen className="mr-2 h-4 w-4" />
             How it works
           </Button>
-          <Button variant="outline" onClick={async () => {
+          {/* Initial team selection retires pending Director key prompts. */}
+          <Button variant="outline" disabled={loading && !hasTeamParam && selectedPresetId === null} onClick={async () => {
             try {
               if (!getOperatorToken()) {
                 const mode = await fetchAgentMailAuthenticationStatus()
@@ -1361,9 +1403,20 @@ export function AgentTeamsPage() {
         </div>
       </div>
 
+      <SharedOperatorUserWarning />
       <div className="space-y-4">
+        {loadError && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded border border-destructive p-3 text-sm">
+            <span className="min-w-0 wrap-anywhere">
+              {loaded ? 'Data may be out of date. The latest read of the teams failed. ' : 'The teams could not be read. '}
+              {loadError}
+            </span>
+            <Button variant="outline" size="sm" onClick={loadPresets} disabled={loading}>Retry</Button>
+          </div>
+        )}
         <nav aria-label="Saved teams" className="flex flex-wrap items-center gap-2">
-          {presets.length === 0 && <span className="text-sm text-muted-foreground">No teams saved.</span>}
+          {!loaded && !loadError && <span role="status" className="text-sm text-muted-foreground">Loading teams…</span>}
+          {loaded && presets.length === 0 && <span className="text-sm text-muted-foreground">No teams saved.</span>}
           {presets.map((preset) => (
             <button
               key={preset.id}
@@ -1378,7 +1431,7 @@ export function AgentTeamsPage() {
             >
               {preset.name}
               <Badge variant="secondary">{preset.slots.length}</Badge>
-              {preset.autonomy_enabled && <span className="text-xs text-primary">⚡ Autonomy</span>}
+              {preset.autonomy_enabled && <span className="text-xs text-success">⚡ Autonomy</span>}
             </button>
           ))}
         </nav>
@@ -1386,7 +1439,9 @@ export function AgentTeamsPage() {
         <div className="min-w-0 rounded-lg border">
           {!selectedPreset ? (
             <div className="p-8 text-sm text-muted-foreground">
-              {teamId ? 'This team does not exist. Select a team from the list.' : 'Select or create a team.'}
+              {!loaded
+                ? (loadError ? 'The team is not shown because the teams could not be read.' : 'Loading the team…')
+                : teamId ? 'This team does not exist. Select a team from the list.' : 'Select or create a team.'}
             </div>
           ) : (
             <div className="space-y-6 p-5">
@@ -1411,6 +1466,14 @@ export function AgentTeamsPage() {
                 onSave={savePreset}
                 onDuplicate={duplicatePreset}
                 onDelete={removePreset}
+                workSettings={<TeamWorkSettingsEditor
+                  key={selectedPreset.id}
+                  load={(beforeId) => withOperatorToken((token) => fetchTeamWorkSettings(selectedPreset.id, token, beforeId))}
+                  save={(input) => withOperatorToken(async (token) => {
+                    await updateAgentTeamPreset(selectedPreset.id, input, token)
+                    return fetchTeamWorkSettings(selectedPreset.id, token)
+                  })}
+                />}
               />
 
               <HumanActionSummary key={selectedPreset.id} presetId={selectedPreset.id} onInspectAutonomy={() => setAutonomyTab('autonomy')} />
@@ -1469,7 +1532,8 @@ export function AgentTeamsPage() {
                       </div>
                     </details>
                 </TabsContent>
-                <TabsContent value="autonomy" className="mt-5">
+                <TabsContent value="autonomy" className="mt-5 space-y-5">
+                  <MilestoneStates key={`milestones-${selectedPreset.id}`} teamId={selectedPreset.id} />
                   <AutonomyPanel
                     key={selectedPreset.id}
                     preset={selectedPreset}
@@ -1482,6 +1546,7 @@ export function AgentTeamsPage() {
                     loadError={autonomyDataPresetId === selectedPreset.id ? autonomyLoadError : null}
                     onRefresh={refreshAutonomy}
                     onToggleAutonomy={toggleAutonomy}
+                    onSetDispatchPause={setDispatchPause}
                   />
                 </TabsContent>
               </Tabs>

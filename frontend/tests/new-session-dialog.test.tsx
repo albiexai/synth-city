@@ -24,6 +24,7 @@ vi.mock('../src/hooks/useProviders', () => ({
   fetchProviderLaunchOptions: vi.fn().mockResolvedValue({ provider: 'claude-code', bedrock_supported: false, fields: [] }),
 }))
 vi.mock('../src/contexts/ProviderContext', () => ({
+  useOptionalProviderContext: () => undefined,
   useProviderContext: () => ({
     selectedProviderId: 'claude-code',
     providers: [{ id: 'claude-code', display_name: 'Claude Code', installed: true }, { id: 'codex-cli', display_name: 'Codex CLI', installed: true }, { id: 'muse-cli', display_name: 'Muse Code', installed: true }, { id: 'antigravity-cli', display_name: 'Antigravity CLI', installed: true }, { id: 'opencode-cli', display_name: 'OpenCode CLI', installed: true }],
@@ -50,7 +51,7 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); clearOperatorToken() })
 
-describe('KillSessionDialog', () => {
+describe('KillSessionDialog', () => { // invariant
   it('names the full product name first when the Director key is rejected', async () => {
     setOperatorToken('token-123')
     vi.mocked(killSession).mockRejectedValue(new ApiHttpError('unauthorized', 401))
@@ -61,7 +62,7 @@ describe('KillSessionDialog', () => {
 })
 
 describe('NewSessionDialog', () => {
-  it('has no token field and says that the session is not part of a team', () => {
+  it('has no token field and says that the session is not part of a team', () => { // invariant
     open()
 
     expect(screen.queryByLabelText(/token/i)).toBeNull()
@@ -71,7 +72,7 @@ describe('NewSessionDialog', () => {
     expect(screen.getByRole('heading', { name: 'New session' })).toBeInTheDocument()
   })
 
-  it('uses plain names for the start choices', () => {
+  it('uses plain names for the start choices', () => { // invariant
     open()
 
     expect(within(selects()[1]).getByRole('option', { name: 'New session' })).toBeInTheDocument()
@@ -80,7 +81,7 @@ describe('NewSessionDialog', () => {
     expect(screen.queryByText('Plain')).toBeNull()
   })
 
-  it('lists team checkouts first and launches without typing a path', async () => {
+  it('lists team checkouts first and launches without typing a path', async () => { // invariant
     setOperatorToken('stored-key')
     const { onSpawned, onOpenChange } = open()
 
@@ -98,7 +99,7 @@ describe('NewSessionDialog', () => {
     expect(onOpenChange).toHaveBeenCalledWith(false)
   })
 
-  it('offers Muse Code only a new or resumed session and sends no remembered platform', async () => {
+  it('offers Muse Code only a new or resumed session and sends no remembered platform', async () => { // invariant
     localStorage.setItem('cc-bridge.platform', JSON.stringify({ platform: 'bedrock', aws_region: 'eu-west-1' }))
     setOperatorToken('stored-key')
     open()
@@ -114,7 +115,7 @@ describe('NewSessionDialog', () => {
     expect(JSON.stringify(request)).not.toMatch(/bedrock|aws_region/)
   })
 
-  it('starts an Antigravity CLI session with only its own modes and no platform', async () => {
+  it('starts an Antigravity CLI session with only its own modes and no platform', async () => { // invariant
     setOperatorToken('stored-key')
     open()
     fireEvent.change(selects()[0], { target: { value: 'antigravity-cli' } })
@@ -130,7 +131,7 @@ describe('NewSessionDialog', () => {
     expect(JSON.stringify(request)).not.toMatch(/bedrock|aws_region|platform|use_last/)
   })
 
-  it('resumes an Antigravity CLI member only by its exact conversation id', async () => {
+  it('resumes an Antigravity CLI member only by its exact conversation id', async () => { // invariant
     setOperatorToken('stored-key')
     open()
     fireEvent.change(selects()[0], { target: { value: 'antigravity-cli' } })
@@ -153,7 +154,7 @@ describe('NewSessionDialog', () => {
     expect(request).not.toHaveProperty('use_last')
   })
 
-  it('resumes an OpenCode member only by its exact ses… session id, never "use last"', async () => {
+  it('resumes an OpenCode member only by its exact ses… session id, never "use last"', async () => { // invariant
     setOperatorToken('stored-key')
     open()
     fireEvent.change(selects()[0], { target: { value: 'opencode-cli' } })
@@ -175,7 +176,7 @@ describe('NewSessionDialog', () => {
     expect(request).not.toHaveProperty('use_last')
   })
 
-  it('shows the path field only for "Other folder…" or when no folder is known', () => {
+  it('shows the path field only for "Other folder…" or when no folder is known', () => { // invariant
     open()
     fireEvent.change(selects()[2], { target: { value: '__other_folder__' } })
     expect(screen.getByLabelText('Folder path')).toBeInTheDocument()
@@ -186,7 +187,7 @@ describe('NewSessionDialog', () => {
     expect(screen.getByLabelText('Folder path')).toBeInTheDocument()
   })
 
-  it('asks for the Director key in the shared dialog only when Start needs it, then launches with it', async () => {
+  it('asks for the Director key in the shared dialog only when Start needs it, then launches with it', async () => { // invariant
     const user = userEvent.setup()
     open()
     fireEvent.change(selects()[2], { target: { value: TEAM } })
@@ -203,7 +204,7 @@ describe('NewSessionDialog', () => {
     expect(getOperatorToken()).toBe('new-key')
   })
 
-  it('asks again once after a rejected key and shows no key in an error', async () => {
+  it('asks again once after a rejected key and shows no key in an error', async () => { // invariant
     const user = userEvent.setup()
     setOperatorToken('old-key')
     vi.mocked(spawnSession).mockRejectedValueOnce(new ApiHttpError('operator_token_invalid', 401))
@@ -220,7 +221,7 @@ describe('NewSessionDialog', () => {
     expect(document.body.textContent).not.toContain('old-key')
   })
 
-  it('keeps "Skip permission prompts" off by default with its warning', () => {
+  it('keeps "Skip permission prompts" off by default with its warning', () => { // invariant
     open()
 
     expect(screen.getByRole('checkbox', { name: 'Skip permission prompts' })).not.toBeChecked()

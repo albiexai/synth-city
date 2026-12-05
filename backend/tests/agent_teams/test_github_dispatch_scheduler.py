@@ -7,10 +7,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-import app.models.database  # noqa: F401
-from app.database import Base
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
@@ -23,17 +20,13 @@ from app.services.github_dispatch_scheduler import GithubDispatchScheduler
 from app.services.github_client import GithubClient
 from app.services.github_watcher_service import github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
+from tests.agent_teams.test_github_verification_service import _database
 
 
 @pytest_asyncio.fixture
 async def db():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
+    async with _database() as session:
         yield session
-    await engine.dispose()
 
 
 async def _scope(db, *, repo_owner="o", repo_name="r", autonomy=True, enabled=True):
@@ -205,6 +198,7 @@ class _FakeScheduler:
         self.running = False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_run_repo_once_only_processes_enabled_autonomy_scopes(db):
     active = await _scope(db, repo_owner="o", repo_name="r", autonomy=True, enabled=True)
@@ -314,22 +308,27 @@ async def test_scheduler_orders_disjoint_monitors_around_verification(db):
     ]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stop_after",
-    [
-        "watcher",
-        "dispatch",
-        "initial_monitor",
-        "continuation_monitor",
-        "verification",
-        "recovery_monitor",
-    ],
-)
-async def test_scheduler_stops_after_autonomy_is_disabled_between_stages(
-    db,
-    stop_after,
-):
+async def test_scheduler_stops_after_autonomy_is_disabled_between_stages():
+    stop_after_rows = (
+        'watcher',
+        'dispatch',
+        'initial_monitor',
+        'continuation_monitor',
+        'verification',
+        'recovery_monitor',
+    )
+    for stop_after in stop_after_rows:
+        try:
+            async with _database() as db:
+                await _check_scheduler_stops_after_autonomy_is_disabled_between_stages(db, stop_after)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {stop_after=}")
+            raise
+
+
+async def _check_scheduler_stops_after_autonomy_is_disabled_between_stages(db, stop_after):
     scope = await _scope(db, autonomy=True, enabled=True)
     order = []
 
@@ -384,6 +383,7 @@ async def test_scheduler_stops_after_autonomy_is_disabled_between_stages(
     assert order == stages[: stages.index(stop_after) + 1]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scheduler_reloads_then_recovers_new_verification_escalation(db):
     scope = await _scope(db, autonomy=True, enabled=True)
@@ -544,6 +544,7 @@ async def test_scheduler_reloads_then_recovers_new_verification_escalation(db):
     assert items[4].continuation_nudged_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scheduler_escalates_pending_item_after_dispatch_label_is_removed(db):
     scope = await _scope(db, autonomy=True, enabled=True)
@@ -578,6 +579,41 @@ async def test_scheduler_escalates_pending_item_after_dispatch_label_is_removed(
     assert item.escalation_reason == "dispatch_label_removed"
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_scheduler_blocks_launch_after_fresh_milestone_move():
+    prepared_rows = (False, True)
+    for prepared in prepared_rows:
+        try:
+            async with _database() as db:
+                await _check_scheduler_blocks_launch_after_fresh_milestone_move(db, prepared)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {prepared=}")
+            raise
+
+
+async def _check_scheduler_blocks_launch_after_fresh_milestone_move(db, prepared):
+    scope = await _scope(db, autonomy=True, enabled=True)
+    preset = await db.get(AgentTeamPreset, scope.preset_id)
+    preset.backlog_milestone = "V1"
+    item = GithubWorkItem(scope_id=scope.id, issue_number=2, issue_title="Moved issue", issue_url="u",
+                          github_updated_at=datetime.utcnow(), dispatch_status="pending",
+                          dispatch_nonce="0123456789abcdef" if prepared else None)
+    db.add(item)
+    await db.commit()
+    service = GithubDispatchScheduler(scheduler=_FakeScheduler(), watcher=_FakeWatcher(),
+                                      dispatch=_RoutingDispatch(), verification=_FakeVerification())
+
+    await service.run_repo_once(db, "o", "r", client=_RetryFlowClient({
+        "number": 2, "state": "open", "milestone": {"title": "V2"},
+        "labels": [{"name": scope.dispatch_label}],
+    }))
+
+    await db.refresh(item)
+    assert item.dispatch_status == "cancelled"
+    assert item.launch_id is None
+
+
 @pytest.mark.asyncio
 async def test_scheduler_checks_held_leases_with_no_enabled_slots(db):
     scope = await _scope(db, autonomy=True, enabled=True)
@@ -604,6 +640,7 @@ async def test_scheduler_checks_held_leases_with_no_enabled_slots(db):
     assert dispatch.remind_calls == [scope.id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_torn_attempt_does_not_skip_scope_monitoring(db, monkeypatch):
     monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 999_999)
@@ -652,6 +689,7 @@ async def test_torn_attempt_does_not_skip_scope_monitoring(db, monkeypatch):
     assert verification.calls == [scope.id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scheduler_promotes_retry_before_fetching_labels_and_routes_by_label(
     db, monkeypatch

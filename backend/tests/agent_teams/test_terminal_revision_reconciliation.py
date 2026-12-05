@@ -1,4 +1,5 @@
 """Terminal revision maintenance preserves attempt authority and delivery evidence."""
+from contextlib import asynccontextmanager
 from datetime import datetime
 
 import httpx
@@ -17,18 +18,26 @@ from app.models.database import (
 from app.services.github_watcher_service import github_watcher_service
 
 
-@pytest_asyncio.fixture
-async def db():
+@asynccontextmanager
+async def _reconciliation_database():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     @event.listens_for(engine.sync_engine, "connect")
     def foreign_keys(connection, _):
         connection.execute("PRAGMA foreign_keys=ON")
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        async with maker() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db():
+    async with _reconciliation_database() as session:
         yield session
-    await engine.dispose()
 
 
 async def seed(db, *, item_status="merged", revision_status="active", current=True):
@@ -67,6 +76,7 @@ async def seed(db, *, item_status="merged", revision_status="active", current=Tr
     return scope, item, revision, workspace
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_issue_closure_completes_current_revision_without_proving_delivery(db):
     scope, item, revision, workspace = await seed(db, item_status="dispatched")
@@ -86,6 +96,7 @@ async def test_issue_closure_completes_current_revision_without_proving_delivery
     assert facts[0].delivery_outcome == "unknown"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_terminal_report_is_read_only_and_excludes_private_authority(db):
     from app.services.github_terminal_revision_service import terminal_revision_report
@@ -105,6 +116,7 @@ async def test_terminal_report_is_read_only_and_excludes_private_authority(db):
     assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("current,status,outcome", [(True,"active","completed"),
     (True,"submitted","completed"), (True,"approved","superseded"), (False,"active","superseded")])
@@ -133,6 +145,7 @@ async def test_operator_reconciles_only_selected_revision_and_records_actor(db, 
     assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["retry", "nonce", "status", "revision"])
 async def test_reconcile_refuses_changed_context(db, change):
@@ -156,6 +169,7 @@ async def test_reconcile_refuses_changed_context(db, change):
     assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reconcile_audit_failure_rolls_back_revision(db, monkeypatch):
     from app.services import factory_audit_service as audit
@@ -172,6 +186,7 @@ async def test_reconcile_audit_failure_rolls_back_revision(db, monkeypatch):
     assert revision.status == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reconcile_replay_refuses_a_different_request(db):
     from app.services.github_terminal_revision_service import terminal_revision_report, reconcile_terminal_revision
@@ -199,6 +214,7 @@ async def test_report_is_bounded_and_does_not_modify_old_attempts(db):
                            .where(GithubAttemptScopeRevision.status == "active")) == 102
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_foreign_revision_cannot_be_reconciled(db):
     from app.services.github_terminal_revision_service import terminal_revision_report, reconcile_terminal_revision
@@ -213,6 +229,7 @@ async def test_foreign_revision_cannot_be_reconciled(db):
     assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_changed_attempt_cannot_complete_from_a_stale_merge_object(db):
     from app.services.github_terminal_revision_service import TerminalRevisionContextChanged
@@ -231,6 +248,7 @@ async def test_changed_attempt_cannot_complete_from_a_stale_merge_object(db):
     assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["item", "revision"])
 async def test_reconciliation_refuses_a_concurrent_committed_change(tmp_path, monkeypatch, change):
@@ -270,6 +288,7 @@ async def test_reconciliation_refuses_a_concurrent_committed_change(tmp_path, mo
     await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_merge_revision_audit_failure_rolls_back_delivery_and_terminal_state(db, monkeypatch):
     from app.services import factory_audit_service as audit
@@ -288,9 +307,16 @@ async def test_merge_revision_audit_failure_rolls_back_delivery_and_terminal_sta
     assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("header", [None, "wrong", "synthetic-operator"])
-async def test_maintenance_routes_require_operator_for_reads_and_writes(db, monkeypatch, header):
+async def test_maintenance_routes_require_operator_for_reads_and_writes():
+    for header in (None, 'wrong', 'synthetic-operator'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _reconciliation_database() as db:
+                await _check_maintenance_routes_require_operator_for_reads_and_writes(db, monkeypatch, header)
+
+
+async def _check_maintenance_routes_require_operator_for_reads_and_writes(db, monkeypatch, header):
     from app.api.v1.factory_maintenance import router
     scope, item, revision, _workspace = await seed(db)
     monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
@@ -299,7 +325,9 @@ async def test_maintenance_routes_require_operator_for_reads_and_writes(db, monk
     async def database():
         yield db
     app.dependency_overrides[get_db] = database
-    headers = {"X-Synth-City-Operator-Token": header} if header else {}
+    headers = {"Origin": "http://localhost:5173"}
+    if header:
+        headers["X-Synth-City-Operator-Token"] = header
     root = f"/api/v1/agent-teams/presets/{scope.preset_id}"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         report = await client.get(root + "/terminal-revisions", headers=headers)
@@ -313,5 +341,9 @@ async def test_maintenance_routes_require_operator_for_reads_and_writes(db, monk
         if expected == 200:
             assert report.headers["cache-control"] == "no-store"
             assert response.headers["cache-control"] == "no-store"
+            audit = (await db.scalars(select(FactoryAuditEvent).where(
+                FactoryAuditEvent.operation_id == "terminal_revision_reconcile:test-api",
+            ))).one()
+            assert (audit.actor_kind, audit.via) == ("operator", "ui")
         await db.refresh(revision)
         assert revision.status == ("completed" if expected == 200 else "active")

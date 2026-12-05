@@ -9,12 +9,12 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.database import Base
-from app.models.database import MailMessage, MailReceipt, MailTeamMember, MailWakeAttempt
+from app.models.database import AgentTeamPreset, MailMessage, MailReceipt, MailTeamMember, MailWakeAttempt
 from app.services.agent_mail_service import MailWakeError, agent_mail_service
 from app.services.agent_status_service import agent_status_service
 from app.services.wake_followup_service import wake_followup_service
@@ -63,9 +63,9 @@ def native(monkeypatch):
     return states
 
 
-async def member(db, name="b2"):
+async def member(db, name="b2", *, preset_id=None):
     row = MailTeamMember(identity_key=f"slot:{name}", repo_id="r", repo_path=f"/tmp/{name}",
-                         repo_name=name, display_name=name)
+                         repo_name=name, display_name=name, team_preset_id=preset_id)
     db.add(row)
     await db.commit()
     return row
@@ -99,6 +99,7 @@ async def rewake_rows(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_known_idle_before_the_wake_gets_exactly_one_rewake(db, rewakes, native):
     b2 = await member(db)
     wake = await delivered_wake(db, b2.id)
@@ -111,6 +112,7 @@ async def test_known_idle_before_the_wake_gets_exactly_one_rewake(db, rewakes, n
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_second_tick_adds_no_second_wake(db, rewakes, native):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -124,6 +126,7 @@ async def test_a_second_tick_adds_no_second_wake(db, rewakes, native):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["read_at", "acked_at"])
+@pytest.mark.invariant
 async def test_mail_read_or_acked_after_the_wake_means_the_member_acted(db, rewakes, native, field):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -148,6 +151,7 @@ async def test_mail_read_before_the_wake_is_not_activity_after_it(db, rewakes, n
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_message_sent_after_the_wake_means_the_member_acted(db, rewakes, native):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -162,6 +166,7 @@ async def test_a_message_sent_after_the_wake_means_the_member_acted(db, rewakes,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_native_working_means_the_member_acted(db, rewakes, native):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -173,6 +178,7 @@ async def test_native_working_means_the_member_acted(db, rewakes, native):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_native_idle_since_after_the_wake_means_a_turn_finished_after_it(db, rewakes, native):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -190,6 +196,7 @@ async def test_native_idle_since_after_the_wake_means_a_turn_finished_after_it(d
     SimpleNamespace(activity_state="idle", idle_since=None),
     None,
 ])
+@pytest.mark.invariant
 async def test_unknown_native_evidence_stays_unknown_and_wakes_nobody(db, rewakes, native, status):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -202,6 +209,7 @@ async def test_unknown_native_evidence_stays_unknown_and_wakes_nobody(db, rewake
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_unknown_attempt_stays_a_candidate_and_wakes_once_when_the_state_becomes_known(db, rewakes, native):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -224,6 +232,7 @@ async def test_an_unknown_attempt_stays_a_candidate_and_wakes_once_when_the_stat
     {"result": "refused"},                               # never delivered
     {"unread": 0, "pending": 0},                         # nothing was waiting for the member
 ])
+@pytest.mark.invariant
 async def test_attempts_outside_the_rule_are_not_candidates(db, rewakes, native, options):
     b2 = await member(db)
     await delivered_wake(db, b2.id, **options)
@@ -235,6 +244,7 @@ async def test_attempts_outside_the_rule_are_not_candidates(db, rewakes, native,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_follow_up_can_be_switched_off(db, rewakes, native, monkeypatch):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -247,6 +257,72 @@ async def test_the_follow_up_can_be_switched_off(db, rewakes, native, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("installation_enabled", [False, True])
+@pytest.mark.invariant
+async def test_teams_use_their_own_wake_policy_and_clear_to_defaults(
+    db, rewakes, native, monkeypatch, installation_enabled,
+):
+    monkeypatch.setattr(settings, "wake_followup_enabled", installation_enabled)
+    monkeypatch.setattr(settings, "wake_followup_delay_seconds", 120)
+    enabled = AgentTeamPreset(name="Enabled", wake_followup_enabled=True, wake_followup_delay_seconds=60)
+    disabled = AgentTeamPreset(name="Disabled", wake_followup_enabled=False, wake_followup_delay_seconds=30)
+    delayed = AgentTeamPreset(name="Delayed", wake_followup_delay_seconds=180)
+    inherited = AgentTeamPreset(name="Inherited")
+    presets = [enabled, disabled, delayed, inherited]
+    db.add_all(presets)
+    await db.commit()
+    expected = {}
+    for preset in presets:
+        candidate = await member(db, preset.name, preset_id=preset.id)
+        await delivered_wake(db, candidate.id)
+        newest = await delivered_wake(db, candidate.id, at=NOW - timedelta(seconds=60))
+        native[candidate.id] = idle(aware(WAKE_AT - timedelta(minutes=10)))
+        expected[preset.name] = (candidate.id, "rewake", f"rewake:{newest.id}")
+
+    await wake_followup_service.tick(db, NOW - timedelta(seconds=1))
+    assert rewakes == []
+    await wake_followup_service.tick(db, NOW)
+    assert rewakes == [expected["Enabled"]]
+    await wake_followup_service.tick(db, NOW + timedelta(seconds=60))
+    assert rewakes == ([expected["Enabled"], expected["Inherited"]]
+                       if installation_enabled else [expected["Enabled"]])
+
+    disabled.wake_followup_enabled = None
+    delayed.wake_followup_delay_seconds = None
+    await db.commit()
+    await wake_followup_service.tick(db, NOW + timedelta(seconds=60))
+    assert set(rewakes[1:]) == ({expected[name] for name in ("Disabled", "Delayed", "Inherited")}
+                                if installation_enabled else set())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [("wake_followup_enabled", False), ("wake_followup_delay_seconds", 301)])
+@pytest.mark.invariant
+async def test_policy_change_during_delivery_guard_cancels_the_rewake(db, rewakes, monkeypatch, field, value):
+    preset = AgentTeamPreset(name="Team", wake_followup_enabled=True)
+    db.add(preset)
+    await db.commit()
+    candidate = await member(db, preset_id=preset.id)
+    await delivered_wake(db, candidate.id)
+    reads = []
+
+    async def changes_policy(session, members, *, activities=None):
+        reads.append(1)
+        if len(reads) == 2:
+            await session.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == preset.id)
+                                  .values({field: value}).execution_options(synchronize_session=False))
+            await session.commit()
+        return {candidate.id: idle(aware(WAKE_AT - timedelta(minutes=10)))}
+
+    monkeypatch.setattr(agent_status_service, "for_members", changes_policy)
+    await wake_followup_service.tick(db, NOW)
+
+    assert len(reads) == 2
+    assert rewakes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_refused_rewake_is_recorded_and_not_repeated(db, native, monkeypatch):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -270,6 +346,7 @@ async def test_a_refused_rewake_is_recorded_and_not_repeated(db, native, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_failure_while_reading_native_state_does_not_raise_or_wake(db, rewakes, monkeypatch):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -302,6 +379,7 @@ async def test_the_scheduler_runs_the_follow_up_after_its_stages(db, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_two_concurrent_ticks_send_one_follow_up(tmp_path, rewakes, monkeypatch):
     """Two repo jobs sweep at once. Both see the attempt unclaimed unless the claim is serialized and durable."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/mail.db")
@@ -329,6 +407,7 @@ async def test_two_concurrent_ticks_send_one_follow_up(tmp_path, rewakes, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_mail_read_while_native_state_is_read_cancels_the_follow_up(db, rewakes, monkeypatch):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -346,6 +425,7 @@ async def test_mail_read_while_native_state_is_read_cancels_the_follow_up(db, re
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_native_work_that_starts_before_delivery_cancels_the_follow_up(db, rewakes, monkeypatch):
     b2 = await member(db)
     await delivered_wake(db, b2.id)
@@ -366,6 +446,7 @@ async def test_native_work_that_starts_before_delivery_cancels_the_follow_up(db,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_newest_wake_sets_the_delay_not_an_older_unanswered_one(db, rewakes, native):
     b2 = await member(db)
     await delivered_wake(db, b2.id, at=WAKE_AT)
@@ -380,6 +461,7 @@ async def test_the_newest_wake_sets_the_delay_not_an_older_unanswered_one(db, re
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_claim_is_taken_once_even_when_the_first_read_was_stale(db):
     """Another process can claim between this sweep's read and its claim. Only one claimant gets a row."""
     b2 = await member(db)
@@ -395,6 +477,7 @@ async def test_a_claim_is_taken_once_even_when_the_first_read_was_stale(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_mail_read_during_the_guards_own_native_read_cancels_the_follow_up(db, rewakes, monkeypatch):
     """The guard awaits a second native read. Mail read during it must still cancel the follow-up."""
     b2 = await member(db)
@@ -420,6 +503,7 @@ async def test_mail_read_during_the_guards_own_native_read_cancels_the_follow_up
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_mail_activity_check_is_one_statement_over_receipts_and_messages(db):
     """Two statements leave a gap: a read committed between them is missed. One statement has none."""
     b2 = await member(db)
@@ -447,6 +531,7 @@ async def test_the_mail_activity_check_is_one_statement_over_receipts_and_messag
     ("read_before_only", False),
     ("sent_by_other_member", False),
 ])
+@pytest.mark.invariant
 async def test_the_mail_activity_check_answers_each_kind_of_activity(db, setup, expected):
     b2 = await member(db)
     other = await member(db, "b1")

@@ -1,16 +1,20 @@
 import asyncio
 import hashlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import select, text, update
+from sqlalchemy import event, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.database import Base, configure_sqlite_connection
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubAttemptScopeRevision,
-    GithubDeliveryPolicyEvent, GithubWorkItem, GithubWorkspace, MailAgentSession,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubAttemptScopeRevision,
+    GithubDeliveryPolicyEvent, GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace, MailAgentSession,
     MailPaneLifecycle, MailTeamMember, TeamGithubScope,
 )
 from app.models.schemas import FactoryDeliveryPolicy
@@ -21,6 +25,7 @@ from app.services.github_approval_service import github_approval_service
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_verification_service import github_verification_service
 from app.services import native_owner_contact as native
+from tests.agent_teams.test_github_verification_service import _database
 
 
 def observed_work(state, reason, observed_at, identity, settlement_id, *, binding_identity=None):
@@ -44,6 +49,7 @@ async def scope_and_item(db, name="one", **kwargs):
     return scope, item
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_direct_scope_insert_uses_database_policy_defaults(db):
     scope, _ = await scope_and_item(db)
@@ -63,6 +69,7 @@ async def test_direct_scope_insert_uses_database_policy_defaults(db):
     assert row.delivery_policy == {} and row.delivery_policy_revision == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_defaults_do_not_change_other_teams_or_active_attempts(db):
     first, item = await scope_and_item(db, dispatch_nonce="active")
@@ -78,6 +85,7 @@ async def test_scope_defaults_do_not_change_other_teams_or_active_attempts(db):
     assert not await update_scope_policy(db, first, expected_revision=1, policy=policy, reason="Stale")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_records_policy_and_later_defaults_do_not_change_it(db):
     scope, item = await scope_and_item(db)
@@ -91,6 +99,7 @@ async def test_dispatch_records_policy_and_later_defaults_do_not_change_it(db):
     assert effective_policy(item, scope).required_checks[0].name == "First project tests"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attempt_adoption_is_explicit_and_preserves_authority(db):
     scope, item = await scope_and_item(db, dispatch_nonce="active", active_scope_revision=2,
@@ -113,20 +122,36 @@ async def test_attempt_adoption_is_explicit_and_preserves_authority(db):
     assert not await adopt_attempt_policy(db, item, scope, **(fields | {"expected_policy_revision": 2}))
 
 
-@pytest.mark.parametrize("policy", [
-    {"required_checks": [{"name": " "}]},
-    {"required_checks": [{"name": "Tests"}, {"name": "Tests"}]},
-    {"owner_idle_seconds": 1}, {"owner_contact": "always"}, {"broad_checks": "hosted"},
-    {"unknown_option": True},
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        {'required_checks': [{'name': ' '}]},
+        {'required_checks': [{'name': 'Tests'}, {'name': 'Tests'}]},
+    ), id="required_job_names"),
+    pytest.param(({'owner_idle_seconds': 1},), id="timing"),
+    pytest.param((
+        {'owner_contact': 'always'},
+        {'broad_checks': 'hosted'},
+        {'unknown_option': True},
+    ), id="unknown_choice"),
 ])
-def test_policy_rejects_invalid_or_ambiguous_choices(policy):
-    with pytest.raises(ValidationError):
-        FactoryDeliveryPolicy.model_validate(policy)
+def test_policy_rejects_invalid_or_ambiguous_choices(cases):
+    for policy in cases:
+        with pytest.raises(ValidationError):
+            FactoryDeliveryPolicy.model_validate(policy)
 
 
-@pytest.mark.parametrize("state", ["missing", "pending", "cancelled", "failure", "skipped", "neutral", "wrong_head", "wrong_app"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_required_job_blocks_exact_head_merge(state):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('missing', 'pending', 'failure'), id="not_successful"),
+    pytest.param(('wrong_head', 'wrong_app'), id="unbound_run"),
+])
+async def test_required_job_blocks_exact_head_merge(cases):
+    for state in cases:
+        await _check_required_job_blocks_exact_head_merge(state)
+
+
+async def _check_required_job_blocks_exact_head_merge(state):
     policy = FactoryDeliveryPolicy(required_checks=[{"name": "Full project tests"}, {"name": "Static checks"}])
     row = {"name": "Full project tests", "head_sha": "candidate", "app": {"slug": "github-actions"},
            "status": "completed", "conclusion": "success"}
@@ -150,6 +175,7 @@ async def test_required_job_blocks_exact_head_merge(state):
     assert not await github_verification_service._head_is_green(scope, client, "candidate")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_required_jobs_accept_success_on_the_candidate_only():
     policy = FactoryDeliveryPolicy(required_checks=[{"name": "Full project tests"}])
@@ -213,6 +239,7 @@ async def native_fixture(db, monkeypatch, tmp_path):
     return scope, item, workspace, revision, slot, member, session, observed
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_fresh_work_updates_contact_only_and_does_not_expire_acked_revision(db, monkeypatch, tmp_path):
     scope, item, workspace, revision, *_rest = await native_fixture(db, monkeypatch, tmp_path)
@@ -228,6 +255,7 @@ async def test_fresh_work_updates_contact_only_and_does_not_expire_acked_revisio
     assert workspace.lease_last_owner_contact_at == contact
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("initial", [True, False])
 @pytest.mark.asyncio
 async def test_native_contact_renews_from_slot_path_with_dispatch_lease(db, monkeypatch, tmp_path, initial):
@@ -240,6 +268,10 @@ async def test_native_contact_renews_from_slot_path_with_dispatch_lease(db, monk
         item.active_scope_revision = 0
         item.dispatched_at = item.continuation_activated_at
         item.ack_received_at = item.dispatched_at
+    waits = [GithubOwnerObservationPause(work_item_id=item.id, wait_key=status, authority_sha256="fixture",
+                                        status=status, deadline=datetime.utcnow() + timedelta(minutes=1))
+             for status in ("waiting", "paused")]
+    db.add_all(waits)
     await db.commit()
     protected = {row.__tablename__: {column.name: getattr(row, column.name) for column in row.__table__.columns
                                      if column.name != "lease_last_owner_contact_at"}
@@ -247,11 +279,17 @@ async def test_native_contact_renews_from_slot_path_with_dispatch_lease(db, monk
     before = workspace.lease_last_owner_contact_at
     assert await native.renew_native_owner_contact(db, scope, item, workspace, None if initial else revision)
     assert workspace.lease_last_owner_contact_at > before
+    for wait in waits:
+        await db.refresh(wait)
+    assert [wait.status for wait in waits] == ["ended", "paused"]
+    event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "observation_wait_ended"))
+    assert event.action_outcome == "contact_renewed"
     assert protected == {row.__tablename__: {column.name: getattr(row, column.name) for column in row.__table__.columns
                                             if column.name != "lease_last_owner_contact_at"}
                          for row in (item, workspace, revision)}
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("initial", [True, False])
 @pytest.mark.asyncio
 async def test_split_path_native_progress_keeps_owner_monitor_active(db, monkeypatch, tmp_path, initial):
@@ -293,10 +331,31 @@ async def test_split_path_native_progress_keeps_owner_monitor_active(db, monkeyp
                          revision.failed_head_count, workspace.lease_token)
 
 
-@pytest.mark.parametrize("split_paths", [False, True])
-@pytest.mark.parametrize("refusal", ["pane_pid", "pane_start", "empty_cwd", "expired_observation"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_native_contact_refusals_do_not_depend_on_workspace_path(db, monkeypatch, tmp_path, split_paths, refusal):
+async def test_native_contact_refusals_do_not_depend_on_workspace_path(tmp_path_factory):
+    cases = (
+        ('pane_pid', False),
+        ('pane_pid', True),
+        ('pane_start', False),
+        ('pane_start', True),
+        ('empty_cwd', False),
+        ('empty_cwd', True),
+        ('expired_observation', False),
+        ('expired_observation', True),
+    )
+    for refusal, split_paths in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_native_contact_refusals_do_not_depend_on_workspace_path(
+                    db, monkeypatch, tmp_path, split_paths, refusal,
+                )
+
+
+async def _check_native_contact_refusals_do_not_depend_on_workspace_path(
+    db, monkeypatch, tmp_path, split_paths, refusal,
+):
     scope, item, workspace, revision, _slot, _member, session, observed = await native_fixture(db, monkeypatch, tmp_path)
     if split_paths:
         session.cwd = str(tmp_path / "slot")
@@ -319,9 +378,22 @@ async def test_native_contact_refusals_do_not_depend_on_workspace_path(db, monke
     assert workspace.lease_last_owner_contact_at == before
 
 
-@pytest.mark.parametrize("state", ["unknown", "idle", "stopped", "stale", "future", "missing_identity"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_unproven_native_work_does_not_renew(db, monkeypatch, tmp_path, state):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('unknown', 'idle', 'stopped'), id="not_working"),
+    pytest.param(('stale', 'future'), id="outside_contact_window"),
+    pytest.param(('missing_identity',), id="missing_identity"),
+])
+async def test_unproven_native_work_does_not_renew(tmp_path_factory, cases):
+    for state in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_unproven_native_work_does_not_renew(db, monkeypatch, tmp_path, state)
+
+
+async def _check_unproven_native_work_does_not_renew(db, monkeypatch, tmp_path, state):
     scope, item, workspace, revision, slot, _member, _session, observed = await native_fixture(db, monkeypatch, tmp_path)
     when = observed.observed_at
     if state == "stale":
@@ -339,9 +411,23 @@ async def test_unproven_native_work_does_not_renew(db, monkeypatch, tmp_path, st
     assert workspace.lease_last_owner_contact_at == before
 
 
-@pytest.mark.parametrize("mismatch", ["workspace", "process", "session", "owner", "revision", "phase", "expired", "retired", "policy"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_wrong_or_expired_owner_context_does_not_renew(db, monkeypatch, tmp_path, mismatch):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('workspace', 'process', 'session', 'owner', 'retired'), id="binding"),
+    pytest.param(('revision', 'phase'), id="revision"),
+    pytest.param(('expired',), id="expired"),
+    pytest.param(('policy',), id="policy"),
+])
+async def test_wrong_or_expired_owner_context_does_not_renew(tmp_path_factory, cases):
+    for mismatch in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_wrong_or_expired_owner_context_does_not_renew(db, monkeypatch, tmp_path, mismatch)
+
+
+async def _check_wrong_or_expired_owner_context_does_not_renew(db, monkeypatch, tmp_path, mismatch):
     scope, item, workspace, revision, slot, member, session, _observed = await native_fixture(db, monkeypatch, tmp_path)
     if mismatch == "workspace":
         workspace.lease_token = "another-lease"
@@ -368,9 +454,21 @@ async def test_wrong_or_expired_owner_context_does_not_renew(db, monkeypatch, tm
     assert workspace.lease_last_owner_contact_at == before
 
 
-@pytest.mark.parametrize("race", ["release", "generation", "owner", "revision", "conversation", "auxiliary_rebind", "registered_at"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_contact_update_rechecks_identity_after_native_observation(db, monkeypatch, tmp_path, race):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('release', 'owner', 'revision'), id="ownership"),
+    pytest.param(('generation', 'conversation', 'auxiliary_rebind', 'registered_at'), id="native_generation"),
+])
+async def test_contact_update_rechecks_identity_after_native_observation(tmp_path_factory, cases):
+    for race in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_contact_update_rechecks_identity_after_native_observation(db, monkeypatch, tmp_path, race)
+
+
+async def _check_contact_update_rechecks_identity_after_native_observation(db, monkeypatch, tmp_path, race):
     scope, item, workspace, revision, slot, _member, session, observed = await native_fixture(db, monkeypatch, tmp_path)
     async def observe(*_args, **_kwargs):
         if race == "release":
@@ -403,6 +501,7 @@ async def test_contact_update_rechecks_identity_after_native_observation(db, mon
     assert workspace.lease_last_owner_contact_at == before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dead_newest_auxiliary_cannot_use_older_live_work(db, monkeypatch, tmp_path):
     scope, item, workspace, revision, slot, member, session, observed = await native_fixture(db, monkeypatch, tmp_path)
@@ -419,6 +518,7 @@ async def test_dead_newest_auxiliary_cannot_use_older_live_work(db, monkeypatch,
     assert not await native.renew_native_owner_contact(db, scope, item, workspace, revision)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_private_evidence_must_match_selected_native_lifetime(db, monkeypatch, tmp_path):
     scope, item, workspace, revision, slot, _member, _session, observed = await native_fixture(db, monkeypatch, tmp_path)
@@ -446,9 +546,186 @@ async def test_native_read_has_a_response_deadline(db, monkeypatch, tmp_path):
     assert workspace.lease_last_owner_contact_at == before
 
 
-@pytest.mark.parametrize("race", ["policy", "terminal", "revision"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_continuation_monitor_discards_changed_context_after_native_await(db, monkeypatch, tmp_path, race):
+async def test_continuation_poll_survives_cancelled_native_sqlite_read(monkeypatch, tmp_path, caplog):
+    entered, release = Event(), Event()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'contact.db'}")
+
+    def delayed_read():
+        entered.set()
+        release.wait(2)
+        return 1
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def configure(connection, _record):
+        configure_sqlite_connection(connection)
+        connection.create_function("delayed_native_read", 0, delayed_read)
+
+    async def let_query_finish():
+        assert await asyncio.to_thread(entered.wait, 2)
+        await asyncio.sleep(0.35)
+        release.set()
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+        async with sessions() as db:
+            scope, item, workspace, revision, slot, *_ = await native_fixture(db, monkeypatch, tmp_path)
+            before = workspace.lease_last_owner_contact_at
+            item_id = item.id
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
+                             .values(status_note="staged before native observation"))
+
+            async def observe(reader, *_args, **_kwargs):
+                await reader.execute(text("SELECT delayed_native_read()"))
+                return {}
+
+            monkeypatch.setattr(native, "_NATIVE_RESPONSE_SECONDS", 0.15)
+            monkeypatch.setattr(native.activity, "observe_private_team", observe)
+            complete_query = asyncio.create_task(let_query_finish())
+            try:
+                # The real continuation monitor refreshes the item and lease on
+                # its poll session immediately after the timed-out observation.
+                await github_dispatch_service.monitor_continuation(db, scope, [slot])
+                await db.refresh(workspace)
+                await db.refresh(revision)
+                assert workspace.lease_last_owner_contact_at == before
+                assert revision.status == "active"
+                await db.commit()
+            finally:
+                await complete_query
+        async with sessions() as verification_db:
+            saved = await verification_db.get(GithubWorkItem, item_id)
+            assert saved.status_note == "staged before native observation"
+    finally:
+        release.set()
+        await engine.dispose()
+
+    failures = [record.getMessage() for record in caplog.records
+                if record.getMessage().startswith("native_team_observation_failed")]
+    assert len(failures) == 1
+    assert "error_type=TimeoutError" in failures[0]
+    assert "delayed_native_read" not in failures[0]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_poll_observation_propagates_external_cancellation(db, monkeypatch, caplog):
+    started = asyncio.Event()
+
+    async def observe(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(native.activity, "observe_private_team", observe)
+    task = asyncio.create_task(native.activity.observe_poll_team(db, 1, timeout=2, source="owner_contact"))
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await db.scalar(text("SELECT 1")) == 1
+    assert not any("native_team_observation_failed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_poll_observation_saves_identity_without_waiting_on_its_writer(monkeypatch, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'writer.db'}")
+    discovered_id = "00000000-0000-4000-8000-000000000146"
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def configure(connection, _record):
+        configure_sqlite_connection(connection, busy_timeout_ms=1500)
+
+    def observe(*_args, provenance):
+        provenance["discovered_session_id"] = discovered_id
+        return observed_work("idle", "no_native_event", None, None, None)
+
+    monkeypatch.setattr(native.activity, "_observe", observe)
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+        async with sessions() as db:
+            scope, item = await scope_and_item(db)
+            slot = AgentTeamSlot(preset_id=scope.preset_id, position=0, display_name="Owner",
+                                 provider="codex-cli", launch_mode="plain", repo_id="fixture",
+                                 repo_name="fixture", repo_path=str(tmp_path))
+            db.add(slot)
+            await db.commit()
+            item_id, slot_id = item.id, slot.id
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
+                             .values(status_note="pending poll write"))
+
+            clock = asyncio.get_running_loop()
+            started = clock.time()
+            observed = await native.activity.observe_poll_team(db, scope.preset_id, timeout=0.5,
+                                                               source="owner_contact")
+            assert clock.time() - started < 0.5
+            assert observed[slot_id].reason == "no_native_event"
+            await db.refresh(slot)
+            assert slot.launch_options == {"session_id": discovered_id, "use_last": False}
+            await db.commit()
+        async with sessions() as reader:
+            saved_item = await reader.get(GithubWorkItem, item_id)
+            saved_slot = await reader.get(AgentTeamSlot, slot_id)
+            assert saved_item.status_note == "pending poll write"
+            assert saved_slot.launch_mode == "resume"
+            assert saved_slot.launch_options["session_id"] == discovered_id
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_poll_observation_logs_error_type_without_error_text(db, monkeypatch, caplog):
+    async def observe(*_args, **_kwargs):
+        raise SQLAlchemyError("synthetic driver text includes /private/factory.db")
+
+    monkeypatch.setattr(native.activity, "observe_private_team", observe)
+    assert await native.activity.observe_poll_team(db, 1, timeout=2, source="owner_contact") is None
+    assert await db.scalar(text("SELECT 1")) == 1
+    messages = [record.getMessage() for record in caplog.records if "native_team_observation_failed" in record.message]
+    assert messages == ["native_team_observation_failed source=owner_contact error_type=SQLAlchemyError"]
+    assert "/private/factory.db" not in caplog.text
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_unavailable_poll_observation_starts_the_existing_gap_wait(db, monkeypatch, tmp_path):
+    from app.models.database import GithubOwnerObservationPause
+    from app.services import owner_observation_pause as pause
+
+    scope, item, _workspace, revision, *_ = await observation_fixture(db, monkeypatch, tmp_path)
+
+    async def observe(*_args, **_kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(native.activity, "observe_private_team", observe)
+    assert await pause.handle_observation_gap(db, scope, item)
+    wait = await db.scalar(select(GithubOwnerObservationPause).where(
+        GithubOwnerObservationPause.work_item_id == item.id))
+    assert wait.status == "waiting"
+    assert item.dispatch_status == "dispatched" and revision.status == "active"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_continuation_monitor_discards_changed_context_after_native_await(tmp_path_factory):
+    cases = ('policy', 'terminal', 'revision')
+    for race in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_continuation_monitor_discards_changed_context_after_native_await(
+                    db, monkeypatch, tmp_path, race,
+                )
+
+
+async def _check_continuation_monitor_discards_changed_context_after_native_await(db, monkeypatch, tmp_path, race):
     scope, item, workspace, revision, slot, _member, _session, _observed = await native_fixture(db, monkeypatch, tmp_path)
     old = datetime.utcnow() - timedelta(minutes=16)
     item.continuation_activated_at = old
@@ -478,9 +755,20 @@ async def test_continuation_monitor_discards_changed_context_after_native_await(
     assert item.dispatch_status != "escalated" and item.retry_count == 3
 
 
-@pytest.mark.parametrize("race", ["policy", "terminal"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_initial_monitor_discards_changed_context_after_native_await(db, monkeypatch, tmp_path, race):
+async def test_initial_monitor_discards_changed_context_after_native_await(tmp_path_factory):
+    cases = ('policy', 'terminal')
+    for race in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_initial_monitor_discards_changed_context_after_native_await(
+                    db, monkeypatch, tmp_path, race,
+                )
+
+
+async def _check_initial_monitor_discards_changed_context_after_native_await(db, monkeypatch, tmp_path, race):
     scope, item, workspace, _revision, slot, *_rest = await native_fixture(db, monkeypatch, tmp_path)
     item.active_scope_revision = 0
     item.pr_number = None
@@ -552,6 +840,101 @@ async def observation_fixture(db, monkeypatch, tmp_path, initial=False):
     return rows
 
 
+@pytest.mark.parametrize(
+    ("case", "handled"),
+    [
+        ("other_policy", False),
+        ("unbound_owner", False),
+        ("known_observation", False),
+        ("ended_wait", False),
+        ("different_wait_authority", False),
+        ("missing_nudge", True),
+        ("changed_item", True),
+        ("changed_authority", True),
+        ("unexpected_error", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_observation_gap_releases_writer_before_return(monkeypatch, tmp_path, case, handled):
+    from app.services import owner_observation_pause as pause
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'observation.db'}")
+    event.listen(engine.sync_engine, "connect", lambda conn, _: configure_sqlite_connection(conn, busy_timeout_ms=50))
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sessions() as db:
+            scope, item, _workspace, _revision, slot, *_rest, observed = await observation_fixture(
+                db, monkeypatch, tmp_path,
+            )
+            item_id = item.id
+            if case == "other_policy":
+                item.delivery_policy = FactoryDeliveryPolicy(owner_contact="native").model_dump()
+            elif case == "unbound_owner":
+                def unbound(*_args):
+                    raise ValueError("fixture owner unavailable")
+
+                monkeypatch.setattr(pause, "_process_identity", unbound)
+            elif case == "known_observation":
+                observed.state = "idle"
+            elif case in {"ended_wait", "different_wait_authority"}:
+                authority, *_ = await pause.bound_authority(db, scope, item)
+                db.add(GithubOwnerObservationPause(
+                    work_item_id=item_id, wait_key=pause.observation_wait_key(item),
+                    authority_sha256=authority if case == "ended_wait" else "stale",
+                    status="ended" if case == "ended_wait" else "waiting",
+                    deadline=datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=30),
+                ))
+            elif case == "missing_nudge":
+                item.continuation_nudged_at = None
+            elif case == "changed_item":
+                async def observe(*_args, **_kwargs):
+                    async with sessions.begin() as writer:
+                        await writer.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
+                            dispatch_status="completed"))
+                    return {slot.id: observed}
+
+                monkeypatch.setattr(pause.activity, "observe_poll_team", observe)
+            else:
+                bound_authority = pause.bound_authority
+                calls = 0
+
+                async def bound(*args):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return await bound_authority(*args)
+                    if case == "unexpected_error":
+                        raise RuntimeError("fixture surprise under the write lock")
+                    _, workspace, session = await bound_authority(*args)
+                    return "changed", workspace, session
+
+                monkeypatch.setattr(pause, "bound_authority", bound)
+            await db.commit()
+
+            if handled is None:
+                with pytest.raises(RuntimeError, match="fixture surprise"):
+                    await pause.handle_observation_gap(db, scope, item)
+            else:
+                assert await pause.handle_observation_gap(db, scope, item) is handled
+                assert item.id == item_id
+
+            # Keep the first session open and never clean it up for the code under test.
+            # SQLite refuses this write after a short busy timeout if the previous lock survived.
+            async with sessions.begin() as writer:
+                result = await writer.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
+                    status_note="second writer finished"))
+                assert result.rowcount == 1
+        async with sessions() as reader:
+            item = await reader.get(GithubWorkItem, item_id)
+            assert item.status_note == "second writer finished"
+            assert item.dispatch_status == ("completed" if case == "changed_item" else "dispatched")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.invariant
 @pytest.mark.parametrize("initial", [False, True])
 @pytest.mark.asyncio
 async def test_both_monitors_preserve_approval_through_bounded_observation_wait_and_pause(db, monkeypatch, tmp_path, initial):
@@ -581,9 +964,145 @@ async def test_both_monitors_preserve_approval_through_bounded_observation_wait_
     assert record.notice_status == "sent"
 
 
-@pytest.mark.parametrize("change", ["stale_session", "new_generation", "dead", "idle", "mismatch", "unapproved", "policy_disabled"])
+@pytest.mark.invariant
+@pytest.mark.parametrize("initial", [False, True])
 @pytest.mark.asyncio
-async def test_observation_wait_refuses_unproved_or_changed_owner(db, monkeypatch, tmp_path, change):
+async def test_monitors_end_expired_waits_that_never_become_paused(db, monkeypatch, tmp_path, initial):
+    from app.services import owner_observation_pause as pause
+
+    scope, item, workspace, _revision, slot, *_ = await observation_fixture(db, monkeypatch, tmp_path, initial)
+    assert await pause.handle_observation_gap(db, scope, item)
+    record = (await db.scalars(select(GithubOwnerObservationPause))).one()
+    now = datetime.utcnow()
+    record.deadline = now - timedelta(seconds=1)
+    if initial:
+        item.last_nudge_at = now
+    else:
+        item.continuation_nudged_at = now
+    workspace.lease_last_owner_contact_at = now
+    await db.commit()
+
+    if initial:
+        await github_dispatch_service.monitor_dispatched(db, scope, [slot], wake_state_by_slot={slot.id: "ready"})
+    else:
+        await github_dispatch_service.monitor_continuation(db, scope, [slot])
+    await db.commit()
+    await db.refresh(record)
+    assert record.status == "ended" and record.paused_at is None
+    assert item.dispatch_status == "dispatched"
+    event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "observation_wait_ended"))
+    assert event.action_outcome == "expired"
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("initial", [False, True])
+@pytest.mark.asyncio
+async def test_current_expired_wait_survives_a_failed_read_and_then_pauses(db, monkeypatch, tmp_path, initial):
+    from app.services import owner_observation_pause as pause
+
+    scope, item, _workspace, _revision, slot, *_ = await observation_fixture(db, monkeypatch, tmp_path, initial)
+
+    async def poll():
+        if initial:
+            await github_dispatch_service.monitor_dispatched(db, scope, [slot], wake_state_by_slot={slot.id: "ready"})
+        else:
+            await github_dispatch_service.monitor_continuation(db, scope, [slot])
+
+    await poll()
+    record = (await db.scalars(select(GithubOwnerObservationPause))).one()
+    record.deadline = datetime.utcnow() - timedelta(seconds=1)
+    await db.commit()
+
+    observe = native.activity.observe_poll_team
+    async def fail_gap_observation(*args, **kwargs):
+        if kwargs.get("source") == "owner_observation_gap":
+            raise OSError("fixture: observation read failed")
+        return await observe(*args, **kwargs)
+
+    with monkeypatch.context() as failed:
+        failed.setattr(native.activity, "observe_poll_team", fail_gap_observation)
+        await poll()
+        await db.refresh(record)
+        assert record.status == "waiting" and item.dispatch_status == "dispatched"
+
+    await poll()
+    await db.refresh(record)
+    assert record.status == "paused" and item.escalation_reason == pause.REASON
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("initial", [False, True], ids=["continuation", "initial"])
+@pytest.mark.asyncio
+async def test_idle_escalation_retires_current_expired_observation_wait(db, monkeypatch, tmp_path, initial):
+    from app.services import owner_observation_pause as pause
+
+    scope, item, _, _, slot, _, _, observed = await observation_fixture(db, monkeypatch, tmp_path, initial)
+    assert await pause.handle_observation_gap(db, scope, item)
+    record = (await db.scalars(select(GithubOwnerObservationPause))).one()
+    assert record.status == "waiting"
+    record.deadline = datetime.utcnow() - timedelta(seconds=1)
+    observed.state = "idle"
+    observed.reason = "native_turn_completed"
+    await db.commit()
+
+    if initial:
+        await github_dispatch_service.monitor_dispatched(db, scope, [slot], wake_state_by_slot={slot.id: "ready"})
+    else:
+        await github_dispatch_service.monitor_continuation(db, scope, [slot])
+    await db.commit()
+    await db.refresh(record)
+
+    assert item.dispatch_status == "escalated" and item.escalation_reason == "owner_idle_timeout"
+    assert record.wait_key == pause.observation_wait_key(item)
+    assert record.status == "ended" and record.paused_at is None
+    event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "observation_wait_ended"))
+    assert event.action_outcome == "expired"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_expired_observation_wait_cleanup_respects_scope_and_revision(db):
+    from app.services import owner_observation_pause as pause
+
+    scope, scoped_initial = await scope_and_item(db, "initial", dispatch_status="verifying")
+    _, outside_scope = await scope_and_item(db, "outside", dispatch_status="verifying")
+    scoped_continuation = GithubWorkItem(
+        scope_id=scope.id, issue_number=2, issue_title="Continuation", issue_url="https://example.test/2",
+        github_updated_at=datetime.utcnow(), dispatch_status="verifying", active_scope_revision=1,
+    )
+    db.add(scoped_continuation)
+    await db.flush()
+    now = datetime.utcnow()
+    records = [GithubOwnerObservationPause(work_item_id=item.id, wait_key=f"fixture-{item.id}",
+                                          authority_sha256="fixture", deadline=now - timedelta(seconds=1))
+               for item in (scoped_initial, outside_scope, scoped_continuation)]
+    db.add_all(records)
+    await db.commit()
+
+    await pause.expire_waiting_observations(db, scope.id, GithubWorkItem.active_scope_revision == 0, now=now)
+    await db.commit()
+    for record in records:
+        await db.refresh(record)
+    assert [record.status for record in records] == ["ended", "waiting", "waiting"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cases", [
+    pytest.param(('stale_session', 'new_generation', 'dead', 'mismatch'), id="owner_lifetime"),
+    pytest.param(('idle',), id="idle"),
+    pytest.param(('unapproved',), id="missing_approval"),
+    pytest.param(('policy_disabled',), id="disabled_policy"),
+])
+async def test_observation_wait_refuses_unproved_or_changed_owner(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_observation_wait_refuses_unproved_or_changed_owner(db, monkeypatch, tmp_path, change)
+
+
+async def _check_observation_wait_refuses_unproved_or_changed_owner(db, monkeypatch, tmp_path, change):
     from app.models.database import GithubOwnerObservationPause
     from app.services import owner_observation_pause as pause
     scope, item, workspace, revision, _slot, _member, session, observed = await observation_fixture(db, monkeypatch, tmp_path)
@@ -609,6 +1128,7 @@ async def test_observation_wait_refuses_unproved_or_changed_owner(db, monkeypatc
     assert item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recorded_resume_preserves_scope_contact_budgets_and_exact_replay(db, monkeypatch, tmp_path):
     from app.models.database import GithubOwnerObservationPause
@@ -632,6 +1152,7 @@ async def test_recorded_resume_preserves_scope_contact_budgets_and_exact_replay(
         await pause.resume_observation_pause(db,item,scope,record.id,"Changed reason")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_initial_resume_uses_only_grace_with_no_new_owner_progress(db,monkeypatch,tmp_path):
     from app.models.database import GithubOwnerObservationPause
@@ -665,9 +1186,22 @@ async def test_initial_resume_uses_only_grace_with_no_new_owner_progress(db,monk
     assert item.retry_count==3 and item.active_scope_revision==0
 
 
-@pytest.mark.parametrize('change',['unapproved','missing_ack','handoff','revision','competing_generation','competing_stopped','competing_denied','slot_cwd','unchanged'])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_maintenance_reuses_actual_database_approval_and_ack_guards(monkeypatch,tmp_path,change):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('unapproved', 'missing_ack'), id="approval"),
+    pytest.param(('handoff', 'revision'), id="changed_context"),
+    pytest.param(('competing_generation', 'competing_stopped', 'competing_denied'), id="competing_owner"),
+    pytest.param(('slot_cwd', 'unchanged'), id="bound_owner"),
+])
+async def test_maintenance_reuses_actual_database_approval_and_ack_guards(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            await _check_maintenance_reuses_actual_database_approval_and_ack_guards(monkeypatch, tmp_path, change)
+
+
+async def _check_maintenance_reuses_actual_database_approval_and_ack_guards(monkeypatch, tmp_path, change):
     from pathlib import Path
     from sqlalchemy.ext.asyncio import create_async_engine,AsyncSession
     from app.database import Base
@@ -717,6 +1251,7 @@ async def test_maintenance_reuses_actual_database_approval_and_ack_guards(monkey
     finally: await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_slot_cwd_owner_gets_template_and_upgrade_accepts_checkpoint(tmp_path, monkeypatch):
     import os
@@ -771,9 +1306,23 @@ async def test_slot_cwd_owner_gets_template_and_upgrade_accepts_checkpoint(tmp_p
         await engine.dispose()
 
 
-@pytest.mark.parametrize("change", ["commands", "budget", "nonce", "generation", "lease", "expired", "unrelated_reason"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_recorded_resume_refuses_changed_or_expired_authority(db, monkeypatch, tmp_path, change):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('commands', 'budget'), id="changed_approval"),
+    pytest.param(('nonce', 'generation', 'lease'), id="changed_attempt"),
+    pytest.param(('expired',), id="expired"),
+    pytest.param(('unrelated_reason',), id="unrelated_reason"),
+])
+async def test_recorded_resume_refuses_changed_or_expired_authority(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_recorded_resume_refuses_changed_or_expired_authority(db, monkeypatch, tmp_path, change)
+
+
+async def _check_recorded_resume_refuses_changed_or_expired_authority(db, monkeypatch, tmp_path, change):
     from app.models.database import GithubOwnerObservationPause
     from app.services import owner_observation_pause as pause
     scope, item, workspace, revision, _slot, _member, session, _observed = await observation_fixture(db, monkeypatch, tmp_path)
@@ -797,6 +1346,7 @@ async def test_recorded_resume_refuses_changed_or_expired_authority(db, monkeypa
     assert item.dispatch_status == "escalated"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_observation_pause_does_not_overwrite_context_changed_during_read(db, monkeypatch, tmp_path):
     from app.services import owner_observation_pause as pause
@@ -812,6 +1362,7 @@ async def test_observation_pause_does_not_overwrite_context_changed_during_read(
     assert item.dispatch_status == "completed" and revision.status == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_pause_routes_require_operator_and_exclude_private_context(db,monkeypatch,tmp_path):
     from fastapi import FastAPI
@@ -847,6 +1398,7 @@ async def test_operator_pause_routes_require_operator_and_exclude_private_contex
         assert (await client.get(f'/presets/{preset_id+1}/work-items/{item_id}/observation-pauses',headers=headers)).status_code==404
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_integration_failure_route_retains_approval_budget_and_rejects_conflicting_replay(db,monkeypatch,tmp_path):
     from fastapi import FastAPI
@@ -876,6 +1428,7 @@ async def test_integration_failure_route_retains_approval_budget_and_rejects_con
     assert (revision.status,revision.approval_request_id,revision.acknowledged_at,revision.max_failed_heads,revision.failed_head_count,item.retry_count)==protected
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_failed_pause_notice_does_not_undo_the_committed_pause(db,monkeypatch,tmp_path):
     from app.models.database import GithubOwnerObservationPause

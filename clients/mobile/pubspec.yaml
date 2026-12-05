@@ -1,0 +1,25 @@
+name: synth_mobile
+description: Read-only Synth City Factory Overview for Android.
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.10.0
+  flutter: '>=3.38.5'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  xterm2: 5.6.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/brand/albiex-logo-compact.png
+    - assets/brand/albiex-logo-compact-dark.png

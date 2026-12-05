@@ -14,6 +14,8 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 DECK_URL = os.environ.get("SYNTH_CITY_URL", "http://127.0.0.1:8000").rstrip("/")
+# Managed runs use the existing actor identity with a report-only grant. Never register a slot session.
+_MANAGED_RUN = os.environ.get("SYNTH_CITY_SUPERVISOR_RUN_ID")
 PROVIDER = os.environ.get("SYNTH_CITY_PROVIDER", "unknown")
 DECK_API = f"{DECK_URL}/api/v1"
 API = f"{DECK_API}/agent-mail"
@@ -31,6 +33,8 @@ class _UpgradeSafeFastMCP(FastMCP):
         # tools/call dispatch centrally, including tools without registration.
         if _UPGRADE_PROBE:
             return {"ok": False, "error": {"code": "upgrade_probe_read_only"}}
+        if _MANAGED_RUN and name != "synth_city_supervisor_checkin":
+            return {"ok": False, "error": {"code": "supervisor_reporting_only"}}
         return await super().call_tool(name, arguments)
 
 
@@ -96,6 +100,9 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
     }
     if block_code:
         error["block_code"] = block_code
+    if detail_code in {"campaign_summary_path_unknown", "campaign_summary_figure_unknown",
+                       "campaign_summary_figure_mismatch"} and isinstance(detail, dict):
+        error["figures"] = detail.get("figures", [])
     return {
         "ok": False,
         "error": error,
@@ -194,13 +201,22 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
     """Promise the next supervisor check with an ISO 8601 UTC time.
     Only the bound external actor can call this tool. The promise grants no authority.
     The controller derives health. The next check must be within 24 hours."""
-    credential = os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
+    payload = {"preset_id": preset_id, "next_check_at": next_check_at, "note": note}
+    if _MANAGED_RUN:
+        from pathlib import Path
+        try:
+            credential = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "report").read_text(encoding="ascii").strip()
+        except (KeyError, OSError, UnicodeError):
+            return {"ok": False, "error": {"code": "supervisor_actor_credential_missing"}}
+        payload["run_id"] = _MANAGED_RUN
+    else:
+        credential = os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
     if not credential:
         return {"ok": False, "error": {"code": "supervisor_actor_credential_missing"}}
     try:
         response = httpx.request("POST", f"{DECK_API}/external/agent-mail/supervisor-checkin",
             headers={"Authorization": f"Bearer {credential}"}, timeout=DECK_HTTP_TIMEOUT,
-            json={"preset_id": preset_id, "next_check_at": next_check_at, "note": note})
+            json=payload)
         if not response.is_success:
             return {"ok": False, "error": {"code": "supervisor_checkin_refused",
                                             "status_code": response.status_code}}
@@ -532,6 +548,19 @@ def synth_city_reply(thread_root_id: int, body: str) -> dict:
 
 
 @mcp.tool()
+def synth_city_set_issue_difficulty(work_item_id: int, difficulty: Literal["low", "medium", "high"]) -> dict:
+    """Set the GitHub issue difficulty during triage as the current Leader.
+
+    A Director, bound Supervisor, or direct GitHub selection is protected.
+    Successful writes return the difficulty and its Factory actor provenance.
+    """
+    err = _guard()
+    if err:
+        return err
+    return _request("PUT", f"/work-items/{work_item_id}/difficulty", json={"difficulty": difficulty})
+
+
+@mcp.tool()
 def synth_city_watch_required_checks(work_item_id: int, dispatch_nonce: str, scope_revision: int,
                                     head_sha: str, reviewer_member_id: Optional[int]) -> dict:
     """Register or clear the current head's independent reviewer for scheduled CI notices.
@@ -639,11 +668,14 @@ def synth_city_approve_work_item(
     decision: str,
     reason: str,
     approval_request_id: int,
+    reassign_to_slot_id: Optional[int] = None,
 ) -> dict:
     """Approve or reject a normalized initial-plan request as its designated Leader.
 
     Pass approval_request_id from synth_city_request_work_item_approval. A rejection opens
-    the next round automatically when one remains.
+    the next round automatically when one remains. To reroute a pending plan, reject it
+    with reassign_to_slot_id set to an eligible slot. The target accepts the handoff
+    before submitting its own plan.
     """
     if decision not in {"approved", "rejected"}:
         return {
@@ -665,6 +697,7 @@ def synth_city_approve_work_item(
             "approval_request_id": approval_request_id,
             "decision": decision,
             "reason": reason,
+            **({"reassign_to_slot_id": reassign_to_slot_id} if reassign_to_slot_id is not None else {}),
         },
     )
     if not result["ok"]:
@@ -776,8 +809,9 @@ def synth_city_extend_effort_limit(
 ) -> dict:
     """Leader only: extend a work item's effort limit, and extend again up to the scope ceiling.
 
-    Each step adds at most 30 minutes or 25 percent of the original limit, whichever is smaller. The limit plus all
-    extensions may not pass the scope ceiling (max_item_effort_minutes); a step beyond it is refused with
+    The scope sets the minutes and percentage bounds for one step. The default is the smaller of 30 minutes and
+    25 percent of the original limit. The limit plus all extensions must stay within the scope ceiling
+    (max_item_effort_minutes). An extension beyond the ceiling is refused with
     extension_exceeds_ceiling and notifies the Supervisor once per attempt, because beyond the ceiling the Supervisor
     decides. The item's effort shows the room left as extension_cap_minutes.
 
@@ -1082,7 +1116,7 @@ def synth_city_create_team(
     slots: Optional[list[dict[str, Any]]] = None,
     parent_issue_url: Optional[str] = None,
 ) -> dict:
-    """Create an Agent Team preset.
+    """Team creation is a Director action. Create teams from the UI or operator API.
 
     parent_issue_url is an HTTPS GitHub issue URL.
 
@@ -1110,7 +1144,7 @@ def synth_city_create_team(
       aws_profile, prompt. A first launch saves an exact ses… session id;
       --continue (use_last) and reasoning_effort are not supported. On
       Bedrock the model must be amazon-bedrock/….
-    Use synth_city_plan_team_launch before launch.
+    Eligible Mail sessions can use synth_city_plan_team_launch to prepare a plan.
     """
     payload = {
         "name": name,
@@ -1144,44 +1178,36 @@ def synth_city_update_team_campaign(
     planned_decisions: Optional[list[dict[str, Any]]],
     director_key: Optional[str] = None,
 ) -> dict:
-    """Replace campaign metadata. Use null to clear either field.
+    """Campaign metadata must be updated from the UI.
 
-    backlog_milestone is an exact GitHub milestone title.
-    Each planned decision has text and state: later, now, or done.
-    The caller supplies the Director key for this call.
-    The tool never loads, stores, logs, returns, or publishes the key.
-    A session key grants no authority for this write.
+    This tool sends the request as Agent Mail for an audited refusal. The legacy
+    Director key argument is ignored.
     """
-    if not director_key:
-        return {"ok": False, "error": {"code": "operator_token_required"}}
     result = _team_request("PATCH", f"/presets/{preset_id}",
-        headers={"X-Synth-City-Operator-Token": director_key},
-        json={"backlog_milestone": backlog_milestone, "planned_decisions": planned_decisions})
-    if not result["ok"]:
-        # Keep credential-bearing request details out of the returned error.
-        error = result.get("error")
-        allowed = {"operator_token_required", "operator_token_invalid", "operator_token_unconfigured",
-                   "synth_city_http_error", "synth_city_unreachable", "mail_generation_closing", "mail_startup_expired"}
-        code = error.get("code") if isinstance(error, dict) else None
-        failure = {"ok": False, "error": {"code": code if code in allowed else "campaign_update_failed"}}
-        if result.get("outcome") == "unknown":
-            failure.update(outcome="unknown",
-                suggestion="Do not repeat this mutation blindly; reconcile its outcome first.")
-        return failure
-    value = result["data"]
-    return {"ok": True, "preset": {field: value.get(field) for field in
-        ("id", "backlog_milestone", "planned_decisions")}}
+                           json={"backlog_milestone": backlog_milestone, "planned_decisions": planned_decisions})
+    error = result.get("error")
+    message = "Use the UI to update campaign metadata."
+    if isinstance(error, dict) and error.get("code") == "director_action_not_via_mail":
+        return {"ok": False, "error": {"code": "director_action_not_via_mail", "status_code": 403, "message": message}}
+    return {"ok": False, "error": {"code": "campaign_update_failed", "message": message}}
 
 
 @mcp.tool()
-def synth_city_get_team_summary(preset_id: int, work_item_id: int | None = None) -> dict:
+def synth_city_get_team_summary(
+    preset_id: int, work_item_id: int | None = None, force: bool | None = None,
+) -> dict:
     """Read a team's outcome, parent link, existing attention signals, effort total and next actors.
 
     For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep
     only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.
+    Scoped reads ask to bypass the cache by default. Set force=True to ask on any read; the server
+    allows one forced observation per team per ten seconds. Check the returned observation timestamp.
     Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.
     """
-    filters = {"params": {"work_item_id": work_item_id}} if work_item_id is not None else {}
+    params = {} if work_item_id is None else {"work_item_id": work_item_id}
+    if force is True or (force is None and work_item_id is not None):
+        params["force"] = True
+    filters = {"params": params} if params else {}
     result = _team_request("GET", f"/presets/{preset_id}/summary", **filters)
     if not result["ok"]:
         return result
@@ -1195,9 +1221,11 @@ def synth_city_plan_team_launch(
     slot_ids: Optional[list[int]] = None,
     include_disabled: bool = False,
 ) -> dict:
-    """Plan an Agent Team launch and return the plan_hash required by
-    synth_city_launch_team. Agent sessions cannot include disabled slots or force
-    replacement of a running session; those options require an operator."""
+    """Prepare an Agent Team launch plan and return its plan_hash.
+
+    An eligible Mail session can plan. A Director reviews the plan and launches
+    from the UI or operator API. Disabled slots and forced respawn require an operator.
+    """
     if not reuse_existing or include_disabled:
         return {
             "ok": False,
@@ -1225,14 +1253,10 @@ def synth_city_launch_team(
     slot_ids: Optional[list[int]] = None,
     force_without_plan: bool = False,
 ) -> dict:
-    """Launch an Agent Team preset.
+    """Team launch is a Director action. Launch from the UI or operator API.
 
-    Call synth_city_plan_team_launch first and pass its plan_hash as
-    confirm_plan_hash. Forced respawn and force_without_plan require an
-    operator and are not available through this agent tool. Launch behavior
-    uses the per-provider launch_options accepted by synth_city_create_team;
-    validation errors include machine-readable
-    block_code values when available.
+    Eligible Mail sessions can call synth_city_plan_team_launch to prepare a
+    plan for the Director to review. The server refuses an Agent Mail launch.
     """
     if not reuse_existing or force_without_plan:
         return {
@@ -1410,15 +1434,16 @@ def synth_city_report_dispatch_status(
 
     status is one of: triaging, ack_received, in_progress, pr_ready (with
     head_ref), pr_opened (with pr_number), handoff_initiated (with
-    reassign_to_slot_id), handoff_accepted, blocked, continuation_completed,
+    reassign_to_slot_id), handoff_accepted, handoff_withdrawn, blocked, continuation_completed,
     diagnostic_completed, workspace_released. Both completion statuses require
     revision, dispatch_nonce, current_head_sha, summary, evidence, and lease_token.
     diagnostic_completed is accepted only after the PR tree is restored exactly to
     the approved diagnostic baseline. Never send both head_ref and pr_number. Report
     ack_received only after the designated
     leader records an explicit approved decision with synth_city_approve_work_item;
-    prose replies are not approval. Called by the owner slot the brain dispatched
-    the issue to. Include work_item_id and lease_token from your bootstrap prompt.
+    prose replies are not approval. The current Leader uses handoff_withdrawn
+    with the work item id to withdraw a queued handoff. Other reports use the
+    authorized owner or target and the lease token when required.
     """
     identity = _ensure_registered()
     if not identity.get("ok"):
@@ -1767,28 +1792,99 @@ def synth_city_leader_end_stopped(work_item_id: int, expected_dispatch_generatio
 
 @mcp.tool()
 def synth_city_record_revision_review(work_item_id: int, revision: int, dispatch_nonce: str,
-    head_sha: str, summary: str, evidence_url: str, verdict: str = "changes_required") -> dict:
+    head_sha: str, summary: str, evidence_url: str, verdict: str = "changes_required",
+    cause: str | None = None, corrections: list[dict[str, Any]] | None = None) -> dict:
     """Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.
 
     This fact grants no source, readiness or merge authority. Link the source review;
-    a separate current-Leader settlement must act on it.
+    a separate current-Leader settlement must act on it. For changes required,
+    choose a cause from the review binding. On acceptance, corrections can name
+    earlier findings with review_kind, review_id and an optional regression_test.
     """
     return _revision_review_request(f"/github-work-items/{work_item_id}/revision-reviews",
         {"revision": revision, "dispatch_nonce": dispatch_nonce, "head_sha": head_sha,
-         "summary": summary, "evidence_url": evidence_url, "verdict": verdict})
+         "summary": summary, "evidence_url": evidence_url, "verdict": verdict,
+         **_review_cause_fields(cause, corrections)})
 
 
 @mcp.tool()
 def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_sha: str, verdict: str,
-    summary: str, evidence_url: str) -> dict:
+    summary: str, evidence_url: str, cause: str | None = None,
+    corrections: list[dict[str, Any]] | None = None) -> dict:
     """Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.
 
     The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the
     current head. The fact grants no source or readiness authority; link the source review on this PR.
+    For changes required, use a cause from the review binding. An acceptance can
+    link earlier findings via corrections with review_kind, review_id and an
+    optional repository-relative regression_test.
     """
     return _revision_review_request(f"/github-work-items/{work_item_id}/head-reviews",
         {"dispatch_nonce": dispatch_nonce, "head_sha": head_sha, "verdict": verdict,
-         "summary": summary, "evidence_url": evidence_url})
+         "summary": summary, "evidence_url": evidence_url, **_review_cause_fields(cause, corrections)})
+
+
+def _review_cause_fields(cause, corrections) -> dict:
+    return {key: value for key, value in {"cause": cause, "corrections": corrections}.items() if value is not None}
+
+
+@mcp.tool()
+def synth_city_submit_campaign_summary(
+    request_id: int, snapshot_version: int, findings: list[dict[str, Any]],
+) -> dict:
+    """Submit checked findings to a campaign pace request addressed to you.
+
+    Send 1–12 findings with a title, Markdown reading, 1–6 figures and optional section anchor links.
+    A figure has a catalog path, value and unit. Use catalog units for exact values, or convert seconds
+    to minutes/hours and fractions to percent. Converted values may differ by at most half a unit of
+    the last written decimal digit, inclusive. Use a decimal string to preserve trailing zeros.
+    Unknown and mismatched figures are refused together. Replaying the same content is safe.
+    """
+    path = f"/campaign-summaries/{request_id}"
+    payload = {"snapshot_version": snapshot_version, "findings": findings}
+    if _MANAGED_RUN:
+        return {"ok": False, "error": {"code": "supervisor_reporting_only"}}
+    credential = os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
+    if credential:
+        result = _synth_city_request("POST", "external/agent-mail", path, json=payload,
+                                     headers={"Authorization": f"Bearer {credential}"})
+        return _redact_actor_credential(result, credential)
+    return _revision_review_request(path, payload)
+
+
+@mcp.tool()
+def synth_city_list_campaign_design_reviews() -> dict:
+    """List current campaign feature reviews for an independent verifier.
+
+    Use the repository's integration branch and preview instructions. If no recipe is set,
+    follow the repository's own instructions. Run the preview separately from this tool.
+    """
+    error = _guard()
+    if error:
+        return error
+    result = _dispatch_request("GET", "/campaign-design-reviews")
+    if not result["ok"]:
+        return result
+    return {"ok": True, "reviews": result["data"], **_counts()}
+
+
+@mcp.tool()
+def synth_city_record_campaign_design_verdict(
+    review_id: int, head_sha: str, verdict: Literal["matches", "differs", "missing"],
+    run_notes: str, evidence: list[dict], findings: list[dict] | None = None,
+) -> dict:
+    """Record a verdict for the exact integration build you reviewed.
+
+    Describe how you ran the preview. For each configured viewport use evidence with
+    kind screenshot, viewport width, and a stable HTTPS url. Use kind output and a
+    stable HTTPS url for nonvisual evidence. Findings have element, kind, severity
+    (minor, major, or blocking), and detail. Use a finding for each differs or missing
+    element. Evidence links and descriptions must be safe to share with the campaign.
+    """
+    return _revision_review_request(f"/campaign-design-reviews/{review_id}/verdict", {
+        "head_sha": head_sha, "verdict": verdict, "run_notes": run_notes,
+        "evidence": evidence, "findings": findings or [],
+    })
 
 
 @mcp.tool()
@@ -1796,7 +1892,9 @@ def synth_city_get_review_binding(work_item_id: int) -> dict:
     """Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).
 
     Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the
-    PR's exact current head. Returns only work_item_id, pr_number, dispatch_nonce and active_scope_revision.
+    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and
+    the optional current first-plan path comparison for the observed PR head and base.
+    Also returns the scope's review causes and recent findings with outstanding correction evidence.
     The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,
     and never publish it.
     """
@@ -1845,6 +1943,6 @@ if __name__ == "__main__":
     except ModuleNotFoundError:
         from environment_warning import warn_legacy_environment
     warn_legacy_environment()
-    if PROVIDER != "pi-cli" and not _UPGRADE_PROBE:
+    if PROVIDER != "pi-cli" and not _UPGRADE_PROBE and not _MANAGED_RUN:
         _start_heartbeat_thread()
     mcp.run()

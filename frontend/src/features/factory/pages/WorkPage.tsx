@@ -1,22 +1,78 @@
+import { useSearchParams } from "react-router-dom";
+import type { CampaignListResponse } from "@/types/factory";
+import { WaitingNotice } from "../components/MilestoneStates";
+import { ReadStatus } from "../components/ReadStatus";
 import { WorkResults } from "../components/WorkResults";
-import { factoryQuery } from "../filterHelpers";
+import { factoryQuery, isCampaignId } from "../filterHelpers";
 import { FactoryFilters } from "../filters";
 import { useFactoryFilters } from "../filterOptions";
+import { useObservation } from "../reads";
+import { useRememberedWorkFilters, WORK_FILTER_CHANGE } from "../rememberedWorkFilters";
 
 export function WorkPage() {
-  const { params, ready } = useFactoryFilters();
-  // Active work is the default: every item that is not finished.
+  const restoring = useRememberedWorkFilters();
+  const [, setParams] = useSearchParams();
+  const { params, ready, selectedTeam } = useFactoryFilters(true);
+  const choice = params.get("campaign_id");
+  const live = useObservation<CampaignListResponse>(
+    ready && !restoring && selectedTeam ? `factory/campaigns?status=live&team_id=${selectedTeam}&limit=1` : null,
+  );
+  const active = live.data?.campaigns?.find((row) => String(row.team?.id) === selectedTeam);
+  const activeId = active ? String(active.id) : null;
+  const campaignId = choice === "all" ? null : isCampaignId(choice) ? choice : activeId;
+  const waitingForCampaign = Boolean(selectedTeam) && !isCampaignId(choice) &&
+    (choice !== "all" || !params.get("category")) &&
+    live.data === null && live.error === null;
+  const canList = ready && !restoring && !waitingForCampaign;
+  // A campaign view starts with the complete progress scope. An unscoped visit still shows Active work by default.
+  const defaultCategory = activeId || campaignId ? "all" : "open";
   const withDefault = new URLSearchParams(params);
-  if (!withDefault.get("category")) withDefault.set("category", "open");
+  const category = params.get("category") || defaultCategory;
+  withDefault.set("category", category);
+  if (campaignId) withDefault.set("campaign_id", campaignId);
+  else withDefault.delete("campaign_id");
   const query = factoryQuery(withDefault, true);
+  const owner = params.get("owner_slot_id");
   return (
     <section className="space-y-5">
       <h2 className="text-2xl font-semibold">Work</h2>
       <p className="text-muted-foreground">
         Work across your teams. Open an item to see its history and actions.
       </p>
-      <FactoryFilters work />
-      {ready && <WorkResults key={query} query={query} />}
+      {(active || campaignId) && (
+        <label className="grid w-fit min-w-0 max-w-full gap-1 text-sm">
+          Work scope
+          <select
+            className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2"
+            value={campaignId ?? "all"}
+            onChange={(event) => {
+              const next = new URLSearchParams(params);
+              next.set("campaign_id", event.target.value);
+              next.set("category", category);
+              next.delete("cursor");
+              setParams(next, { state: WORK_FILTER_CHANGE });
+            }}
+          >
+            {active && <option value={String(active.id)}>{`This campaign (${active.selector})`}</option>}
+            {campaignId && campaignId !== activeId && <option value={campaignId}>Campaign #{campaignId}</option>}
+            <option value="all">All time</option>
+          </select>
+        </label>
+      )}
+      <FactoryFilters work defaultWorkCategory={defaultCategory} />
+      {waitingForCampaign && <p role="status" className="text-sm text-muted-foreground">Checking campaign scope…</p>}
+      {live.error && <ReadStatus state={live} />}
+      {canList && !owner && (
+        <WaitingNotice
+          teamId={Number(params.get("team_id")) || undefined}
+          scopeId={Number(params.get("scope_id")) || undefined}
+        />
+      )}
+      {canList && (
+        <WorkResults key={query} query={query}
+          showCampaignTotal={!owner && category === "all"}
+          showOwnerQueue={Boolean(owner) && category === "queued"} />
+      )}
     </section>
   );
 }

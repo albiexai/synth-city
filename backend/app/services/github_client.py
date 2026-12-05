@@ -8,9 +8,14 @@ enforce that with a read-only token rather than relying on this module.
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+import json
 from dataclasses import dataclass
 import re
-from urllib.parse import parse_qs, quote, urlsplit
+from time import monotonic
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 import httpx
 
@@ -32,9 +37,23 @@ class GithubClientResponseError(RuntimeError):
     """GitHub returned a response Albiex Synth City cannot safely interpret."""
 
 
+class GithubCampaignPaginationError(GithubClientResponseError):
+    """A campaign page was refused for a reason safe to log."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"GitHub campaign pagination refused: {reason}")
+
+
+_CAMPAIGN_REPOSITORY_ID_TTL = 300
+_CAMPAIGN_REPOSITORY_CACHE_LIMIT = 128
+
+
 # Explicit bound for shared GitHub list pagination. Exceeding it is an
 # incomplete observation, not a complete list.
 MAX_LIST_PAGES = 10
+MAX_PULL_FILES = 3000
+MAX_ATTRIBUTE_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -51,12 +70,19 @@ class GithubTreeEntry:
     sha: str
 
 
+@dataclass(frozen=True)
+class GithubPullFile:
+    path: str
+    lines: int
+
+
 class GithubClient:
     """Thin async wrapper over the GitHub calls dispatch needs."""
 
     def __init__(self, http: httpx.AsyncClient | None = None, token: str | None = None):
         self._http = http
         self._token = token if token is not None else settings.github_token
+        self._campaign_repository_ids: dict[str, tuple[str, float]] = {}
 
     def _client(self) -> httpx.AsyncClient:
         client = self._http if self._http is not None else github_http_client(_GITHUB_API, settings)
@@ -238,21 +264,46 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
-    async def _campaign_list(self, endpoint: str, params: dict[str, str]) -> list[dict]:
+    async def _campaign_repository_id(self, client: httpx.AsyncClient, endpoint: str) -> str:
+        cached = self._campaign_repository_ids.get(endpoint)
+        if cached is not None and cached[1] > monotonic():
+            return cached[0]
+        try:
+            response = await client.get(endpoint, headers=self._headers(), follow_redirects=False)
+            response.raise_for_status()
+            self._require_expected_response(response, endpoint=endpoint, label="campaign repository")
+            repository = self._json_object(response, "repository")
+        except (httpx.HTTPError, GithubClientResponseError) as exc:
+            raise GithubCampaignPaginationError("repository identity unavailable") from exc
+
+        repo_id, full_name = repository.get("id"), repository.get("full_name")
+        if (type(repo_id) is not int or repo_id < 1 or not isinstance(full_name, str)
+                or full_name.casefold() != endpoint.removeprefix("/repos/").casefold()):
+            raise GithubCampaignPaginationError("repository identity invalid")
+        cache = self._campaign_repository_ids
+        if endpoint not in cache and len(cache) >= _CAMPAIGN_REPOSITORY_CACHE_LIMIT:
+            cache.pop(next(iter(cache)))
+        cache[endpoint] = (str(repo_id), monotonic() + _CAMPAIGN_REPOSITORY_ID_TTL)
+        return str(repo_id)
+
+    async def _campaign_list(
+        self, endpoint: str, params: dict[str, str], *, repository_endpoint: str | None = None,
+    ) -> list[dict]:
         """Read complete campaign pages. Reject changed queries and unsafe links."""
         client = self._client()
-        values, seen_urls = [], set()
-        next_url, first = endpoint, True
+        if repository_endpoint is None:
+            repository_endpoint, tail = endpoint.rsplit("/", 1)
+        else:
+            tail = endpoint.removeprefix(f"{repository_endpoint}/")
+        values, seen_pages = [], {("1", None)}
+        next_url, expected_path, request_params = endpoint, endpoint, params
         try:
             for _ in range(MAX_LIST_PAGES):
-                response = await client.get(next_url, params=params if first else None, headers=self._headers())
-                first = False
+                response = await client.get(next_url, params=request_params, headers=self._headers(),
+                                            follow_redirects=False)
+                request_params = None
                 response.raise_for_status()
-                self._require_expected_response(response, endpoint=endpoint, label="campaign list")
-                current_url = str(response.request.url)
-                if current_url in seen_urls:
-                    raise GithubClientResponseError("GitHub campaign pagination cycle detected")
-                seen_urls.add(current_url)
+                self._require_expected_response(response, endpoint=expected_path, label="campaign list")
                 body = self._json_list(response, "campaign list")
                 if not all(isinstance(value, dict) for value in body):
                     raise GithubClientResponseError("GitHub campaign list contained an invalid object")
@@ -260,21 +311,40 @@ class GithubClient:
                 link = response.links.get("next", {}).get("url")
                 if not link:
                     return values
-                candidate = response.request.url.join(link)
-                parsed = urlsplit(str(candidate))
+
+                # Validate before httpx can normalize an explicit default port.
+                try:
+                    candidate = urljoin(str(response.request.url), link)
+                    parsed = urlsplit(candidate)
+                except ValueError:
+                    raise GithubCampaignPaginationError("invalid URL") from None
+                if parsed.scheme != "https" or parsed.netloc.lower() != "api.github.com":
+                    raise GithubCampaignPaginationError("origin changed")
+                if "#" in link:
+                    raise GithubCampaignPaginationError("fragment present")
+
                 query = parse_qs(parsed.query, keep_blank_values=True)
-                page = query.get("page", [])
-                if (parsed.scheme != "https" or parsed.hostname != "api.github.com"
-                        or parsed.port is not None or parsed.username is not None or parsed.password is not None
-                        or parsed.path != endpoint or parsed.fragment
-                        or any(query.get(key) != [value] for key, value in params.items())
-                        or set(query) != set(params) | {"page"}
-                        or len(page) != 1 or not page[0].isdigit() or int(page[0]) < 1):
-                    raise GithubClientResponseError("Unsafe GitHub campaign pagination link")
-                next_url = str(candidate)
-                if next_url in seen_urls:
-                    raise GithubClientResponseError("GitHub campaign pagination cycle detected")
-            raise GithubClientResponseError("GitHub campaign pagination bound exceeded")
+                page, after = query.get("page", []), query.get("after", [])
+                if (any(query.get(key) != [value] for key, value in params.items())
+                        or query.keys() - params.keys() - {"page", "after"}
+                        or len(page) != 1 or re.fullmatch(r"0*[1-9][0-9]*", page[0]) is None
+                        or ("after" in query and (len(after) != 1 or not after[0]))):
+                    raise GithubCampaignPaginationError("query changed")
+
+                if parsed.path != endpoint:
+                    numeric = re.fullmatch(rf"/repositories/([1-9][0-9]*)/{re.escape(tail)}", parsed.path)
+                    if numeric is None:
+                        raise GithubCampaignPaginationError("path changed")
+                    repository_id = await self._campaign_repository_id(client, repository_endpoint)
+                    if numeric[1] != repository_id:
+                        raise GithubCampaignPaginationError("repository mismatch")
+
+                page_key = (page[0].lstrip("0"), after[0] if after else None)
+                if page_key in seen_pages:
+                    raise GithubCampaignPaginationError("cycle detected")
+                seen_pages.add(page_key)
+                next_url, expected_path = candidate, parsed.path
+            raise GithubCampaignPaginationError("bound exceeded")
         finally:
             if self._http is None:
                 await client.aclose()
@@ -306,6 +376,24 @@ class GithubClient:
             raise GithubClientResponseError("GitHub campaign pagination was inconsistent")
         return issues
 
+    async def list_label_issues(self, owner: str, repo: str, label: str) -> list[dict]:
+        """#1242: every issue carrying ``label`` in all states, across pages; pull requests are left out."""
+        values = await self._campaign_list(f"/repos/{owner}/{repo}/issues",
+            {"labels": label, "state": "all", "per_page": "100"})
+        issues = [value for value in values if "pull_request" not in value]
+        for issue in issues:
+            number, labels = issue.get("number"), issue.get("labels")
+            if (type(number) is not int or number <= 0 or not isinstance(issue.get("title"), str)
+                    or issue.get("state") not in {"open", "closed"}
+                    or issue.get("html_url") != f"https://github.com/{owner}/{repo}/issues/{number}"
+                    or not isinstance(labels, list)
+                    or not all(isinstance(value, dict) and isinstance(value.get("name"), str) for value in labels)
+                    or label not in {value["name"] for value in labels}):
+                raise GithubClientResponseError("GitHub campaign issue identity was invalid")
+        if len({issue["number"] for issue in issues}) != len(issues):
+            raise GithubClientResponseError("GitHub campaign pagination was inconsistent")
+        return issues
+
     async def get_issue(
         self, owner: str, repo: str, number: int, *, token: str | None = None,
     ) -> dict | None:
@@ -324,6 +412,72 @@ class GithubClient:
                     or issue.get("html_url") != f"https://github.com/{owner}/{repo}/issues/{number}"):
                 raise GithubClientResponseError("GitHub progress issue identity was invalid")
             return issue
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def get_issue_parent(self, owner: str, repo: str, number: int) -> dict | None:
+        """Read a native GitHub parent in the current repository scope."""
+        endpoint = f"/repos/{owner}/{repo}/issues/{number}/parent"
+        client = self._client()
+        try:
+            response = await client.get(endpoint, headers=self._headers())
+            self._require_expected_response(response, endpoint=endpoint, label="issue parent")
+            if response.status_code in {404, 410}:
+                return None
+            response.raise_for_status()
+            parent = self._json_object(response, "issue parent")
+            parent_number = parent.get("number")
+            url = parent.get("html_url")
+            if (
+                type(parent_number) is not int or parent_number <= 0 or parent_number == number
+                or not isinstance(url, str)
+                or re.fullmatch(r"https://github\.com/[^/]+/[^/]+/issues/[1-9][0-9]*", url) is None
+                or url.rsplit("/", 1)[-1] != str(parent_number) or "pull_request" in parent
+            ):
+                raise GithubClientResponseError("GitHub issue parent identity was invalid")
+            expected = f"https://github.com/{owner}/{repo}/issues/{parent_number}"
+            return parent if url.lower() == expected.lower() else None
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def update_issue_difficulty_labels(
+        self, owner: str, repo: str, number: int, *,
+        previous: set[str], requested: str, token: str | None = None,
+    ) -> None:
+        """Change only the difficulty labels observed on the exact issue."""
+        endpoint = f"/repos/{owner}/{repo}/issues/{number}/labels"
+        headers = self._headers(token)
+        client = self._client()
+        try:
+            if requested not in previous:
+                response = await client.post(endpoint, headers=headers, json={"labels": [requested]})
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint=endpoint, label="issue labels")
+            for name in sorted(previous - {requested}):
+                label_endpoint = f"{endpoint}/{quote(name, safe='')}"
+                response = await client.delete(label_endpoint, headers=headers)
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint=label_endpoint, label="issue label removal")
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def close_issue(self, owner: str, repo: str, number: int) -> None:
+        """Close the exact repository issue as completed."""
+        endpoint = f"/repos/{owner}/{repo}/issues/{number}"
+        client = self._client()
+        try:
+            response = await client.patch(endpoint, headers=self._headers(),
+                json={"state": "closed", "state_reason": "completed"})
+            response.raise_for_status()
+            self._require_expected_response(response, endpoint=endpoint, label="issue close")
+            issue = self._json_object(response, "issue close")
+            if (type(issue.get("number")) is not int or issue["number"] != number
+                    or "pull_request" in issue or issue.get("state") != "closed"
+                    or issue.get("html_url") != f"https://github.com/{owner}/{repo}/issues/{number}"):
+                raise GithubClientResponseError("GitHub issue close response was invalid")
         finally:
             if self._http is None:
                 await client.aclose()
@@ -348,13 +502,79 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
+    async def list_pull_files(
+        self, owner: str, repo: str, pr_number: int, changed_files: int, *, token: str | None = None,
+    ) -> list[GithubPullFile]:
+        """Only return a complete list, bounded by the aggregate count and GitHub's file limit."""
+        if type(changed_files) is not int or not 0 <= changed_files <= MAX_PULL_FILES:
+            raise GithubClientResponseError("GitHub pull file count is unavailable or above the limit")
+        endpoint = f"/repos/{owner}/{repo}/pulls/{pr_number}/files"
+        client = self._client()
+        files: dict[str, GithubPullFile] = {}
+        try:
+            for offset in range(0, changed_files, 100):
+                response = await client.get(endpoint, params={"per_page": 100, "page": offset // 100 + 1},
+                                            headers=self._headers(token))
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint=endpoint, label="pull files")
+                rows = self._json_list(response, "pull files")
+                if len(rows) != min(100, changed_files - offset):
+                    raise GithubClientResponseError("GitHub pull file list is incomplete")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise GithubClientResponseError("GitHub pull file was invalid")
+                    path = self._git_path(row.get("filename"))
+                    additions, deletions = row.get("additions"), row.get("deletions")
+                    if path in files or any(type(value) is not int or value < 0 for value in (additions, deletions)):
+                        raise GithubClientResponseError("GitHub pull file totals were invalid")
+                    files[path] = GithubPullFile(path, additions + deletions)
+            return list(files.values())
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def get_attribute_blob(
+        self, owner: str, repo: str, sha: str, *, token: str | None = None,
+    ) -> bytes:
+        """Read a bounded regular .gitattributes blob selected from the exact head tree."""
+        requested_sha = self._git_sha(sha, "attribute blob request")
+        endpoint = f"/repos/{owner}/{repo}/git/blobs/{requested_sha}"
+        client = self._client()
+        try:
+            async with client.stream("GET", endpoint, headers=self._headers(token)) as response:
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint=endpoint, label="attribute blob")
+                raw = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=8192):
+                    raw.extend(chunk)
+                    if len(raw) > 2 * MAX_ATTRIBUTE_BYTES:
+                        raise GithubClientResponseError("GitHub attribute blob response was too large")
+            return self._decode_attribute_blob(raw, requested_sha)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    @staticmethod
+    def _decode_attribute_blob(raw: bytearray, sha: str) -> bytes:
+        try:
+            body = json.loads(raw)
+            if (not isinstance(body, dict) or body.get("sha") != sha or body.get("encoding") != "base64"
+                    or type(body.get("size")) is not int or not 0 <= body["size"] <= MAX_ATTRIBUTE_BYTES):
+                raise ValueError
+            data = base64.b64decode("".join(body["content"].split()), validate=True)
+            if len(data) != body["size"]:
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise GithubClientResponseError("GitHub attribute blob was invalid") from None
+        return data
+
     async def get_ref(
         self,
         owner: str,
         repo: str,
         head: str,
         *,
-        token: str,
+        token: str | None,
     ) -> dict | None:
         client = self._client()
         encoded_ref = quote(f"heads/{head}", safe="")
@@ -371,43 +591,48 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
+    async def _read_git_object(
+        self, endpoint: str, *, token: str, label: str,
+        params: dict[str, int | str] | None = None, max_response_bytes: int | None = None,
+    ) -> dict:
+        if max_response_bytes is not None:
+            return await self.read_test_evidence_object(
+                endpoint, token=token, params=params, max_bytes=max_response_bytes,
+            )
+        client = self._client()
+        try:
+            response = await client.get(endpoint, params=params, headers=self._headers(token))
+            response.raise_for_status()
+            self._require_expected_response(response, endpoint=endpoint, label=label)
+            return self._json_object(response, label)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
     async def get_commit_snapshot(
         self,
         owner: str,
         repo: str,
         sha: str,
         *,
-        token: str,
+        token: str | None,
+        max_response_bytes: int | None = None,
     ) -> GithubCommitSnapshot:
         requested_sha = self._git_sha(sha, "commit request")
         endpoint = f"/repos/{owner}/{repo}/git/commits/{requested_sha}"
-        client = self._client()
-        try:
-            response = await client.get(endpoint, headers=self._headers(token))
-            response.raise_for_status()
-            self._require_expected_response(
-                response,
-                endpoint=endpoint,
-                label="commit",
-            )
-            body = self._json_object(response, "commit")
-            response_sha = self._git_sha(body.get("sha"), "commit response")
-            if response_sha != requested_sha:
-                raise GithubClientResponseError(
-                    "GitHub commit response did not match the requested SHA"
-                )
-            tree = body.get("tree")
-            if not isinstance(tree, dict):
-                raise GithubClientResponseError(
-                    "GitHub commit response did not contain tree metadata"
-                )
-            return GithubCommitSnapshot(
-                sha=response_sha,
-                tree_sha=self._git_sha(tree.get("sha"), "commit tree"),
-            )
-        finally:
-            if self._http is None:
-                await client.aclose()
+        body = await self._read_git_object(
+            endpoint, token=token, label="commit", max_response_bytes=max_response_bytes,
+        )
+        response_sha = self._git_sha(body.get("sha"), "commit response")
+        if response_sha != requested_sha:
+            raise GithubClientResponseError("GitHub commit response did not match the requested SHA")
+        tree = body.get("tree")
+        if not isinstance(tree, dict):
+            raise GithubClientResponseError("GitHub commit response did not contain tree metadata")
+        return GithubCommitSnapshot(
+            sha=response_sha,
+            tree_sha=self._git_sha(tree.get("sha"), "commit tree"),
+        )
 
     async def is_commit_ancestor(
         self, owner: str, repo: str, ancestor: str, descendant: str, *, token: str,
@@ -487,71 +712,59 @@ class GithubClient:
         repo: str,
         tree_sha: str,
         *,
-        token: str,
+        token: str | None,
+        max_response_bytes: int | None = None,
     ) -> dict[str, GithubTreeEntry]:
         requested_sha = self._git_sha(tree_sha, "tree request")
         endpoint = f"/repos/{owner}/{repo}/git/trees/{requested_sha}"
-        client = self._client()
-        try:
-            response = await client.get(
-                endpoint,
-                params={"recursive": "1"},
-                headers=self._headers(token),
+        body = await self._read_git_object(
+            endpoint, token=token, label="tree", params={"recursive": "1"},
+            max_response_bytes=max_response_bytes,
+        )
+        response_sha = self._git_sha(body.get("sha"), "tree response")
+        if response_sha != requested_sha:
+            raise GithubClientResponseError(
+                "GitHub tree response did not match the requested SHA"
             )
-            response.raise_for_status()
-            self._require_expected_response(
-                response,
-                endpoint=endpoint,
-                label="tree",
+        if body.get("truncated") is not False:
+            raise GithubClientResponseError(
+                "GitHub recursive tree response was truncated or inconclusive"
             )
-            body = self._json_object(response, "tree")
-            response_sha = self._git_sha(body.get("sha"), "tree response")
-            if response_sha != requested_sha:
+        raw_entries = body.get("tree")
+        if not isinstance(raw_entries, list):
+            raise GithubClientResponseError(
+                "GitHub tree response did not contain an entry list"
+            )
+        entries: dict[str, GithubTreeEntry] = {}
+        for raw_entry in raw_entries:
+            if not isinstance(raw_entry, dict):
                 raise GithubClientResponseError(
-                    "GitHub tree response did not match the requested SHA"
+                    "GitHub tree response contained a non-object entry"
                 )
-            if body.get("truncated") is not False:
+            path = self._git_path(raw_entry.get("path"))
+            mode = raw_entry.get("mode")
+            object_type = raw_entry.get("type")
+            if (
+                not isinstance(mode, str)
+                or not isinstance(object_type, str)
+                or mode not in _GIT_ENTRY_MODES.get(object_type, set())
+            ):
                 raise GithubClientResponseError(
-                    "GitHub recursive tree response was truncated or inconclusive"
+                    "GitHub tree entry mode or object type was invalid"
                 )
-            raw_entries = body.get("tree")
-            if not isinstance(raw_entries, list):
+            entry = GithubTreeEntry(
+                path=path,
+                mode=mode,
+                object_type=object_type,
+                sha=self._git_sha(raw_entry.get("sha"), "tree entry"),
+            )
+            existing = entries.get(path)
+            if existing is not None and existing != entry:
                 raise GithubClientResponseError(
-                    "GitHub tree response did not contain an entry list"
+                    "GitHub tree response contained conflicting duplicate paths"
                 )
-            entries: dict[str, GithubTreeEntry] = {}
-            for raw_entry in raw_entries:
-                if not isinstance(raw_entry, dict):
-                    raise GithubClientResponseError(
-                        "GitHub tree response contained a non-object entry"
-                    )
-                path = self._git_path(raw_entry.get("path"))
-                mode = raw_entry.get("mode")
-                object_type = raw_entry.get("type")
-                if (
-                    not isinstance(mode, str)
-                    or not isinstance(object_type, str)
-                    or mode not in _GIT_ENTRY_MODES.get(object_type, set())
-                ):
-                    raise GithubClientResponseError(
-                        "GitHub tree entry mode or object type was invalid"
-                    )
-                entry = GithubTreeEntry(
-                    path=path,
-                    mode=mode,
-                    object_type=object_type,
-                    sha=self._git_sha(raw_entry.get("sha"), "tree entry"),
-                )
-                existing = entries.get(path)
-                if existing is not None and existing != entry:
-                    raise GithubClientResponseError(
-                        "GitHub tree response contained conflicting duplicate paths"
-                    )
-                entries[path] = entry
-            return entries
-        finally:
-            if self._http is None:
-                await client.aclose()
+            entries[path] = entry
+        return entries
 
     async def get_repository(
         self,
@@ -568,6 +781,175 @@ class GithubClient:
             )
             response.raise_for_status()
             return self._json_object(response, "repository")
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    @asynccontextmanager
+    async def test_evidence_session(self):
+        """Share connections across the bounded reads of one suite observation."""
+        client = self._client()
+        try:
+            yield GithubClient(http=client, token=self._token)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    @staticmethod
+    def _test_evidence_path(endpoint: str) -> None:
+        if (
+            re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", endpoint) is None
+            or any(part in {".", ".."} for part in endpoint.split("/"))
+        ):
+            raise GithubClientResponseError("Invalid GitHub test evidence endpoint")
+
+    @staticmethod
+    async def _read_bounded_test_bytes(response: httpx.Response, max_bytes: int) -> bytes:
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise GithubClientResponseError("Unexpected content encoding for test evidence")
+        try:
+            declared_size = int(response.headers.get("content-length", "0"))
+        except ValueError:
+            raise GithubClientResponseError("Invalid test evidence content length") from None
+        if not 0 <= declared_size <= max_bytes:
+            raise GithubClientResponseError("Test evidence exceeds the byte limit")
+        body = bytearray()
+        async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+            if len(body) + len(chunk) > max_bytes:
+                raise GithubClientResponseError("Test evidence exceeds the byte limit")
+            body.extend(chunk)
+        return bytes(body)
+
+    async def read_test_evidence_object(
+        self, endpoint: str, *, token: str | None, max_bytes: int = 2 * 1024 * 1024,
+        params: dict[str, int | str] | None = None,
+    ) -> dict:
+        """Read a bounded JSON object from the indicated GitHub repository endpoint."""
+        value = await self._read_test_evidence_json(endpoint, token, max_bytes, params)
+        if not isinstance(value, dict):
+            raise GithubClientResponseError("GitHub test evidence is not an object")
+        return value
+
+    async def read_suite_commit_page(
+        self, owner: str, repo: str, head_sha: str, *, token: str | None,
+    ) -> list[dict]:
+        """Read one bounded history page anchored to an exact commit SHA."""
+        sha = self._git_sha(head_sha, "suite history head")
+        endpoint = f"/repos/{owner}/{repo}/commits"
+        value = await self._read_test_evidence_json(endpoint, token, 4 * 1024 * 1024, {"sha": sha, "per_page": 100})
+        if (not isinstance(value, list) or not 1 <= len(value) <= 100
+                or any(not isinstance(commit, dict) for commit in value)):
+            raise GithubClientResponseError("GitHub suite history page is invalid")
+        return value
+
+    async def _read_test_evidence_json(
+        self, endpoint: str, token: str | None, max_bytes: int, params: dict[str, int | str] | None,
+    ) -> object:
+        self._test_evidence_path(endpoint)
+        client = self._client()
+        try:
+            async with client.stream(
+                "GET", f"{_GITHUB_API}{endpoint}", params=params,
+                headers={**self._headers(token), "Accept-Encoding": "identity"},
+                follow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint=endpoint, label="test evidence")
+                body = await self._read_bounded_test_bytes(response, max_bytes)
+            return json.loads(body)
+        except (ValueError, RecursionError):
+            raise GithubClientResponseError("Invalid JSON in GitHub test evidence") from None
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def download_test_artifact_zip(
+        self, endpoint: str, *, token: str, max_bytes: int,
+    ) -> bytes:
+        """Follow one validated signed storage redirect without authentication."""
+        self._test_evidence_path(endpoint)
+        client = self._client()
+        try:
+            async with client.stream(
+                "GET", f"{_GITHUB_API}{endpoint}", headers={**self._headers(token), "Accept-Encoding": "identity"},
+                follow_redirects=False,
+            ) as response:
+                self._require_expected_response(response, endpoint=endpoint, label="test artifact")
+                if response.status_code != 302:
+                    response.raise_for_status()
+                    raise GithubClientResponseError("GitHub did not issue an artifact redirect")
+                location = response.headers.get("location", "")
+            try:
+                url = urlsplit(location)
+                host = url.hostname or ""
+                allowed_host = (
+                    re.fullmatch(r"[a-z0-9]{3,24}\.blob\.core\.windows\.net", host)
+                    or host.endswith(".actions.githubusercontent.com")
+                )
+                safe = (
+                    url.scheme == "https" and url.netloc.lower() == host
+                    and allowed_host and url.path.startswith("/") and not url.fragment
+                )
+            except ValueError:
+                safe = False
+            if not safe:
+                raise GithubClientResponseError("Unsafe GitHub artifact storage location")
+            # Construct a request without the API client's headers or cookies.
+            request = httpx.Request("GET", location, headers={"Accept-Encoding": "identity"})
+            download = await client.send(request, auth=None, stream=True, follow_redirects=False)
+            try:
+                if download.status_code != 200:
+                    raise GithubClientResponseError("GitHub artifact storage download failed")
+                return await self._read_bounded_test_bytes(download, max_bytes)
+            finally:
+                await download.aclose()
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def sample_workflow_jobs(
+        self, owner: str, repo: str, branch: str,
+    ) -> list[tuple[str, str]]:
+        """Observe a small job-name sample for optional setup suggestions."""
+        client = self._client()
+        prefix = f"/repos/{owner}/{repo}/actions"
+
+        async def sample(endpoint: str, key: str, params: dict[str, int | str]) -> list:
+            response = await client.get(endpoint, params=params, headers=self._headers())
+            response.raise_for_status()
+            self._require_expected_response(response, endpoint=endpoint, label="workflow sample")
+            values = self._json_object(response, "workflow sample").get(key)
+            if not isinstance(values, list):
+                raise GithubClientResponseError("GitHub workflow sample was not a list")
+            return values
+
+        try:
+            runs = await sample(f"{prefix}/runs", "workflow_runs", {
+                "branch": branch, "status": "completed", "per_page": 12,
+            })
+            workflows: dict[int, tuple[int, str]] = {}
+            for run in runs[:12]:
+                if not isinstance(run, dict):
+                    continue
+                run_id, workflow_id, name = run.get("id"), run.get("workflow_id"), run.get("name")
+                if type(run_id) is int and run_id > 0 and type(workflow_id) is int and isinstance(name, str):
+                    workflows.setdefault(workflow_id, (run_id, name))
+                if len(workflows) == 4:
+                    break
+            sources = list(workflows.values())
+            job_pages = await asyncio.gather(
+                *(sample(f"{prefix}/runs/{run_id}/jobs", "jobs", {"per_page": 50})
+                  for run_id, _ in sources),
+                return_exceptions=True,
+            )
+            return [
+                (workflow, job["name"])
+                for (_, workflow), jobs in zip(sources, job_pages, strict=True)
+                if isinstance(jobs, list)
+                for job in jobs[:50]
+                if isinstance(job, dict) and isinstance(job.get("name"), str)
+                and job.get("conclusion") in ("success", "failure")
+            ]
         finally:
             if self._http is None:
                 await client.aclose()
@@ -699,6 +1081,63 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
+    async def list_commit_statuses_for_ref(self, owner: str, repo: str, ref: str) -> list[dict]:
+        sha = self._git_sha(ref, "commit status request")
+        repository = f"/repos/{owner}/{repo}"
+        return await self._campaign_list(
+            f"{repository}/commits/{sha}/statuses", {"per_page": "100"},
+            repository_endpoint=repository,
+        )
+
+    async def get_commit_status_requirements(
+        self, owner: str, repo: str, ref: str, pr_number: int, contexts: dict[str, str],
+    ) -> dict[str, bool]:
+        """Return only requirement flags bound to the input status, commit and repository."""
+        sha = self._git_sha(ref, "commit status classification request")
+        repository = f"{owner}/{repo}".casefold()
+        node_ids = list(contexts)
+        required = {}
+        client = self._client()
+        try:
+            for start in range(0, len(node_ids), 100):
+                batch = node_ids[start:start + 100]
+                response = await client.post(
+                    "/graphql", headers=self._headers(), follow_redirects=False,
+                    json={
+                        "query": (
+                            "query($ids: [ID!]!, $pr: Int!) { nodes(ids: $ids) { ... on StatusContext { "
+                            "id context isRequired(pullRequestNumber: $pr) "
+                            "commit { oid repository { nameWithOwner } } } } }"
+                        ),
+                        "variables": {"ids": batch, "pr": pr_number},
+                    },
+                )
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint="/graphql", label="commit status classification")
+                body = self._json_object(response, "commit status classification")
+                data = body.get("data")
+                nodes = data.get("nodes") if isinstance(data, dict) else None
+                if body.get("errors") or not isinstance(nodes, list):
+                    continue
+                for node in nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    node_id, flag = node.get("id"), node.get("isRequired")
+                    if not isinstance(node_id, str) or node_id not in batch or type(flag) is not bool:
+                        continue
+                    commit = node.get("commit")
+                    if (not isinstance(commit, dict) or commit.get("oid") != sha
+                            or node.get("context") != contexts[node_id]):
+                        continue
+                    source = commit.get("repository")
+                    source_name = source.get("nameWithOwner") if isinstance(source, dict) else None
+                    if isinstance(source_name, str) and source_name.casefold() == repository:
+                        required[node_id] = flag
+            return required
+        finally:
+            if self._http is None:
+                await client.aclose()
+
     async def get_combined_status_for_ref(self, owner: str, repo: str, ref: str) -> dict:
         client = self._client()
         try:
@@ -740,15 +1179,20 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
-    async def list_issue_comments(self, owner: str, repo: str, number: int, *, token: str | None = None) -> list[dict]:
-        """The first 500 comments of a pull request, oldest first (five pages of 100)."""
+    async def list_issue_comments(
+        self, owner: str, repo: str, number: int, *, token: str | None = None, since: str | None = None,
+    ) -> list[dict]:
+        """The first 500 matching issue or pull request comments, oldest first."""
         client = self._client()
         try:
             comments: list[dict] = []
             for page in range(1, 6):
+                params = {"per_page": "100", "page": str(page)}
+                if since is not None:
+                    params["since"] = since
                 resp = await client.get(
                     f"/repos/{owner}/{repo}/issues/{number}/comments",
-                    headers=self._headers(token), params={"per_page": "100", "page": str(page)},
+                    headers=self._headers(token), params=params,
                 )
                 resp.raise_for_status()
                 batch = self._json_list(resp, "issue comments")
@@ -772,6 +1216,24 @@ class GithubClient:
                 return None
             resp.raise_for_status()
             return self._json_object(resp, "issue comment")
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def create_issue(
+        self, owner: str, repo: str, *, title: str, body: str,
+        labels: list[str], milestone: int | None, token: str | None = None,
+    ) -> dict:
+        payload: dict[str, str | list[str] | int] = {"title": title, "body": body, "labels": labels}
+        if milestone is not None:
+            payload["milestone"] = milestone
+        client = self._client()
+        try:
+            response = await client.post(
+                f"/repos/{owner}/{repo}/issues", headers=self._headers(token), json=payload,
+            )
+            response.raise_for_status()
+            return self._json_object(response, "design follow-up issue")
         finally:
             if self._http is None:
                 await client.aclose()

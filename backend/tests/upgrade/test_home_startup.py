@@ -16,6 +16,9 @@ from .test_home_move import OLD, NEW, files, put
 from .v31_fixture import build_v31_install
 
 
+pytestmark = pytest.mark.invariant
+
+
 BACKEND = Path(__file__).resolve().parents[2]
 
 
@@ -61,8 +64,17 @@ def test_supported_entrypoints_complete_home_moves_before_first_connection(tmp_p
     run_entrypoint(install, mode, home_audit=True)
 
 
-@pytest.mark.parametrize('dotenv', [False, True])
-def test_t_d6_explicit_attachment_env_and_dotenv_remain_identical_across_two_starts(tmp_path, dotenv):
+def test_t_d6_explicit_attachment_env_and_dotenv_remain_identical_across_two_starts(tmp_path_factory):
+    for dotenv in (False, True):
+        tmp_path = tmp_path_factory.mktemp('t_d6_explicit_attachment_env_a')
+        try:
+            _check_t_d6_explicit_attachment_env_and_dotenv_remain_identical_across_two_starts(tmp_path, dotenv)
+        except Exception as error:
+            error.add_note(f"Scenario {dotenv=}")
+            raise
+
+
+def _check_t_d6_explicit_attachment_env_and_dotenv_remain_identical_across_two_starts(tmp_path, dotenv):
     install = build_v31_install(tmp_path / 'install')
     old = str(install.home / OLD / 'bridge-attachments')
     for mode in ['uvicorn', 'factory']:
@@ -159,8 +171,17 @@ assert not (cwd/'.albiex-synth-city-db-upgrade.lock').exists()
     assert not list(cwd.iterdir())
 
 
-@pytest.mark.parametrize('anchor', ['home', 'default-database', 'custom-database'])
-def test_lock_creation_failure_names_the_lock_and_operation(tmp_path, anchor):
+def test_lock_creation_failure_names_the_lock_and_operation(tmp_path_factory):
+    for anchor in ('home', 'default-database', 'custom-database'):
+        tmp_path = tmp_path_factory.mktemp('lock_creation_failure_names_th')
+        try:
+            _check_lock_creation_failure_names_the_lock_and_operation(tmp_path, anchor)
+        except Exception as error:
+            error.add_note(f"Scenario {anchor=}")
+            raise
+
+
+def _check_lock_creation_failure_names_the_lock_and_operation(tmp_path, anchor):
     from app import upgrade_bootstrap as upgrade
     home, cwd, data = (tmp_path / name for name in ('home', 'backend', 'data'))
     source = put(home / OLD / 'backups/a.zip', b'backup')
@@ -273,8 +294,17 @@ def test_new_file_allocators_and_installer_use_only_new_home(tmp_path, monkeypat
     assert 'mkdir -p ~/.claude-registry/backups' not in installer
 
 
-@pytest.mark.parametrize('kind', ['references', 'home'])
-def test_journal_validation_is_enforced_with_python_optimization(tmp_path, kind):
+def test_journal_validation_is_enforced_with_python_optimization(tmp_path_factory):
+    for kind in ('references', 'home'):
+        tmp_path = tmp_path_factory.mktemp('journal_validation_is_enforced')
+        try:
+            _check_journal_validation_is_enforced_with_python_optimization(tmp_path, kind)
+        except Exception as error:
+            error.add_note(f"Scenario {kind=}")
+            raise
+
+
+def _check_journal_validation_is_enforced_with_python_optimization(tmp_path, kind):
     home = tmp_path / 'home'
     home.mkdir()
     identity, reference_id = str(uuid.uuid4()), str(uuid.uuid4())

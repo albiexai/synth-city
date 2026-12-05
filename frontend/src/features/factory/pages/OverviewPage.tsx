@@ -1,23 +1,28 @@
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
-import { TeamSummaries } from "@/features/agent-teams/TeamSummaryCard";
 import type { AgentTeamPresetListResponse, AgentTeamSummary } from "@/types/agentTeams";
-import type { OverviewResponse, RepositoryListResponse } from "@/types/factory";
-import { ActiveWork } from "../components/overview/ActiveWork";
-import { CampaignProgress } from "../components/overview/CampaignProgress";
+import type { CampaignHealthResponse, CampaignListResponse, OverviewResponse, RepositoryListResponse, WorkListResponse } from "@/types/factory";
+import type { CampaignHealthRead } from "../components/overview/CampaignProgress";
 import { NeedsYou } from "../components/overview/NeedsYou";
 import { OperationsFindings } from "../components/OperationsFindings";
 import { needsYouRows } from "../components/overview/needsYou";
 import { StatusLine } from "../components/overview/StatusLine";
 import { StatusTiles } from "../components/overview/StatusTiles";
+import { TeamRows } from "../components/overview/TeamRows";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor, destination, panel } from "../components/styles";
 import { Time } from "../components/Time";
-import { factoryQuery, workLink } from "../filterHelpers";
+import { factoryQuery } from "../filterHelpers";
 import { FactoryFilters } from "../filters";
 import { useFactoryFilters } from "../filterOptions";
 import { useObservation, useObservations } from "../reads";
+
+const PERSON_INPUT = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+// After every read that fills the sections above the details has answered, the last render needs a moment to land.
+const SETTLE_MS = 1500;
+const waiting = (read: { data: unknown; error: unknown }) => read.data === null && read.error === null;
 
 export function OverviewPage() {
   const { params, ready } = useFactoryFilters();
@@ -26,15 +31,43 @@ export function OverviewPage() {
     ready ? `factory/overview${query ? `?${query}` : ""}` : null,
   );
   const filtered = Boolean(query);
+  // The status line opens the Automation details and moves focus to their summary.
+  const [automationOpen, setAutomationOpen] = useState(false);
+  const [detailsAsked, setDetailsAsked] = useState(0);
+  const detailsSummary = useRef<HTMLElement>(null);
+  const stopKeepInView = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (detailsAsked === 0) return;
+    const summary = detailsSummary.current;
+    if (!summary) return;
+    summary.focus();
+    const reveal = () => summary.scrollIntoView?.({ block: "nearest" });
+    reveal();
+    // The sections above the summary load after the press and push it down. Keep it in view while they load. There is
+    // no clock: it stops when the person scrolls, touches or types, when focus leaves the summary, when the details
+    // close, when the page goes away, or a moment after the last read has answered (the effect below).
+    const area = summary.closest("section");
+    const observer = typeof ResizeObserver === "undefined" || !area ? null : new ResizeObserver(reveal);
+    if (observer && area) observer.observe(area);
+    const left = () => { if (document.activeElement !== summary) stop(); }; // not when only the window lost focus
+    const stop = () => {
+      observer?.disconnect();
+      summary.removeEventListener("blur", left);
+      for (const type of PERSON_INPUT) window.removeEventListener(type, stop);
+      stopKeepInView.current = null;
+    };
+    summary.addEventListener("blur", left);
+    for (const type of PERSON_INPUT) window.addEventListener(type, stop, { passive: true });
+    stopKeepInView.current = stop;
+    return stop;
+  }, [detailsAsked]);
   // The same reads as the team cards below, so they add no request.
   const teamId = params.get("team_id");
   const presetList = useObservation<AgentTeamPresetListResponse>("agent-teams/presets");
   const presets = (presetList.data?.presets ?? []).filter(
     (preset) => !teamId || String(preset.id) === teamId,
   );
-  // Repository and Assigned-harness filters (#1141, #1142). With either one set, Needs you, Progress and the team
-  // cards all read the same separately keyed, filtered summary of each matching team (one request for each team).
-  // Without them the page makes exactly the unfiltered reads it always made.
+  // Needs you, Progress and the team cards share the same filtered summaries.
   const needsQuery = new URLSearchParams();
   for (const key of ["scope_id", "provider"]) {
     const value = params.get(key);
@@ -58,21 +91,65 @@ export function OverviewPage() {
           (owningTeam === undefined || preset.id === owningTeam),
       )
     : presets;
-  const { states, refresh: refreshSummaries } = useObservations<AgentTeamSummary>(
-    needsFilter ? [] : presets.map((preset) => `agent-teams/presets/${preset.id}/summary`),
-  );
+  // Keep inactive team details on first load and Refresh. Pausing intake alone leaves recurring reads on.
   // A scoped read waits for the names, so a scope value that no repository has is never sent.
-  const { states: needsStates, refresh: refreshNeeds } = useObservations<AgentTeamSummary>(
-    needsFilter && ready ? matching.map((preset) => `agent-teams/presets/${preset.id}/summary?${needsFilter}`) : [],
+  const { states: needsReads, refresh: refreshSummaries } = useObservations<AgentTeamSummary>(
+    needsFilter && !ready ? [] : matching.map((preset) => ({
+      endpoint: `agent-teams/presets/${preset.id}/summary${needsFilter ? `?${needsFilter}` : ""}`,
+      poll: preset.autonomy_enabled,
+    })),
   );
-  const needsReads = needsFilter ? needsStates : states;
   const summaries = needsReads.map((item) => item.data);
-  const rows = needsYouRows(matching, summaries);
+  // Read campaign health only after the Overview loads. The first campaign for each team is the newest.
+  const liveList = useObservation<CampaignListResponse>(
+    state.data && matching.length ? "factory/campaigns?limit=100&status=live" : null,
+  );
+  const liveByTeam = new Map<number, number>();
+  for (const campaign of liveList.data?.campaigns ?? []) {
+    if (campaign.team && !liveByTeam.has(campaign.team.id)) liveByTeam.set(campaign.team.id, campaign.id);
+  }
+  // A team missing from a truncated global page may have a live campaign on a later page (review 489).
+  const fallbackTeams = liveList.data?.has_more ? matching.filter((preset) => !liveByTeam.has(preset.id)) : [];
+  const { states: fallbackStates, refresh: refreshFallback } = useObservations<CampaignListResponse>(
+    fallbackTeams.map((preset) => `factory/campaigns?status=live&team_id=${preset.id}&limit=5`),
+  );
+  fallbackTeams.forEach((preset, index) => {
+    const row = fallbackStates[index]?.data?.campaigns?.find((campaign) => campaign.team?.id === preset.id);
+    if (row) liveByTeam.set(preset.id, row.id);
+  });
+  const liveTeams = matching.flatMap((preset) => {
+    const campaignId = liveByTeam.get(preset.id);
+    return campaignId === undefined ? [] : [{ preset, campaignId }];
+  });
+  const { states: healthStates, refresh: refreshHealth } = useObservations<CampaignHealthResponse>(
+    liveTeams.map(({ campaignId }) => `factory/campaigns/${campaignId}/health`),
+  );
+  const health: Record<number, CampaignHealthRead> = {};
+  liveTeams.forEach(({ preset, campaignId }, index) => {
+    health[preset.id] = { campaignId, state: healthStates[index] };
+  });
+  const rows = needsYouRows(matching, summaries, liveByTeam);
+  const selectedTeam = teamId ? Number(teamId) : owningTeam;
+  const campaignId = selectedTeam === undefined ? undefined : liveByTeam.get(selectedTeam);
+  const tileQuery = new URLSearchParams(query);
+  if (campaignId !== undefined) tileQuery.set("campaign_id", String(campaignId));
+  tileQuery.set("limit", "1");
+  const campaignTiles = useObservation<WorkListResponse>(
+    campaignId === undefined ? null : `factory/work-items?${tileQuery}`,
+  );
   const summariesLoading =
     presetList.data === null || needsReads.some((item) => item.data === null && item.error === null);
+  // Every read that fills the sections above the Automation details. A read that failed has answered.
+  const layoutPending = summariesLoading ||
+    (matching.length > 0 && (waiting(liveList) || fallbackStates.some(waiting) || healthStates.some(waiting)));
+  useEffect(() => {
+    if (detailsAsked === 0 || layoutPending) return;
+    const timer = window.setTimeout(() => stopKeepInView.current?.(), SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [detailsAsked, layoutPending]);
   // A failed read is not an empty list: say so instead of "Nothing needs you right now."
   // A failed refresh keeps the earlier data and sets the error, so the error alone decides.
-  const needsFailed = needsFilter !== "" && needsStates.some((item) => item.error !== null);
+  const needsFailed = needsFilter !== "" && needsReads.some((item) => item.error !== null);
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -86,37 +163,52 @@ export function OverviewPage() {
         </div>
         <Button
           variant="outline"
-          onClick={() => void Promise.all([state.refresh(), presetList.refresh(), refreshSummaries(), refreshNeeds()])}
+          onClick={() => void Promise.all([
+            state.refresh(), presetList.refresh(), refreshSummaries(),
+            liveList.refresh(), refreshFallback(), refreshHealth(), campaignTiles.refresh(),
+          ])}
         >
           Refresh
         </Button>
       </div>
       <FactoryFilters />
       <ReadStatus state={state} />
+      {state.data && (
+        <StatusLine
+          data={state.data}
+          teams={presetList.data ? presets.length : null}
+          detailsOpen={automationOpen}
+          onDetails={() => { setAutomationOpen(true); setDetailsAsked((count) => count + 1); }}
+        />
+      )}
       {/* Read only after the overview itself loaded, so a failing overview stays one request. */}
       {state.data && <OperationsFindings />}
       {state.data && (
         <>
-          <StatusLine data={state.data} teams={presetList.data ? presets.length : null} />
           {needsFailed && (
             <p role="alert" className="rounded-lg border border-destructive px-4 py-2.5 text-sm">
               Could not read what needs you for these filters. Refresh to try again.
             </p>
           )}
           {!(needsFailed && rows.length === 0) && <NeedsYou rows={rows} loading={summariesLoading} />}
-          <CampaignProgress presets={matching} summaries={summaries} />
-          <StatusTiles counts={state.data.counts} params={params} />
-          {(!needsFilter || ready) && (
-            <TeamSummaries
-              teamId={teamId}
-              onOverview
-              filterQuery={needsFilter}
-              onlyIds={needsFilter ? matching.map((preset) => preset.id) : null}
-            />
+          <TeamRows presets={matching} reads={needsReads} health={health} />
+          <ReadStatus state={presetList} />
+          {presetList.data && !presetList.error && matching.length === 0 && <p>No teams to show.</p>}
+          {campaignId === undefined ? <StatusTiles counts={state.data.counts} params={params} /> : (
+            <>
+              <ReadStatus state={campaignTiles} />
+              {campaignTiles.data && (
+                <StatusTiles counts={campaignTiles.data.counts} params={params} campaignId={campaignId} />
+              )}
+            </>
           )}
-          <ActiveWork query={query} viewAll={workLink(params, "open")} />
-          <details className={`${panel} space-y-2 py-3`}>
-            <summary className="cursor-pointer font-semibold">Automation details</summary>
+          <details id="automation-details" open={automationOpen} onToggle={(event) => {
+              const open = event.currentTarget.open;
+              setAutomationOpen(open);
+              if (!open) stopKeepInView.current?.();
+            }}
+            className={`${panel} space-y-2 py-3`}>
+            <summary ref={detailsSummary} className="cursor-pointer font-semibold">Automation details</summary>
             <p>
               Runtime {state.data.automation.runtime.mode.replaceAll("_", " ")}{" "}
               · scheduler {state.data.automation.runtime.scheduler_state}
@@ -187,17 +279,6 @@ export function OverviewPage() {
               </p>
             </div>
           )}
-          <section className="flex flex-wrap items-baseline justify-between gap-3">
-            <h3 className="text-lg font-semibold">Repositories</h3>
-            <p>
-              {state.data.automation.configured_scopes} watched ·{" "}
-              {state.data.automation.enabled_scopes} on ·{" "}
-              {state.data.automation.intake_blocked_scopes} need attention
-            </p>
-            <Link className={anchor} to="/repositories">
-              View all ›
-            </Link>
-          </section>
         </>
       )}
     </section>

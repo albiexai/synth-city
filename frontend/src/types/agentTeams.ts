@@ -42,6 +42,8 @@ export interface SlotLaunchOptions {
   [key: string]: unknown
 }
 
+export type CapabilityTier = 'low' | 'medium' | 'high'
+
 export interface AgentTeamSlot {
   id: number
   preset_id: number
@@ -60,7 +62,9 @@ export interface AgentTeamSlot {
   launch_options: SlotLaunchOptions
   area_labels?: string[] | null
   expertise?: string | null
+  capability_tier?: CapabilityTier | null
   warnings?: string[]
+  workspace_trust_status?: 'pending' | 'ready' | 'failed' | null
   enabled: boolean
   created_at: string
   updated_at: string
@@ -75,6 +79,9 @@ export interface AgentTeamPreset {
   created_at: string
   updated_at: string
   autonomy_enabled: boolean
+  dispatch_paused?: boolean
+  dispatch_pause_reason?: string | null
+  dispatch_paused_by?: string | null
   leader_slot_id?: number | null
   slots: AgentTeamSlot[]
 }
@@ -82,7 +89,7 @@ export interface AgentTeamPreset {
 export type TeamSummaryAttentionCode =
   | 'attempt_stopped' | 'recovery_decision' | 'human_review' | 'owner_stalled'
   | 'observation_pause' | 'hold' | 'recovery_only' | 'hold_unavailable' | 'team_idle'
-  | 'unanswered_request' | 'unanswered_request_incomplete'
+  | 'unanswered_request' | 'unanswered_request_incomplete' | 'milestone_routing_conflict'
 
 // Why the unanswered-request view is not complete (#752). A fixed word, never free text.
 export type UnansweredRequestReason =
@@ -156,7 +163,11 @@ export interface CampaignDecision { text: string; state: 'later' | 'now' | 'done
 // The progress of one team's campaign (#548, #587). Counts come from the server.
 export interface TeamCampaignSummary {
   backlog_state: 'available' | 'backlog unavailable'
+  backlog_observed_at?: string | null
+  backlog_stale?: boolean
   done_count: number
+  in_scope_count?: number | null
+  closed_without_delivery_count?: number | null
   /** The part of done_count merged into a branch other than the scope's base (#1106). */
   done_on_other_branch_count?: number
   latest_done: CampaignDoneItem[]
@@ -170,12 +181,38 @@ export interface TeamCampaignSummary {
   not_started_count: number | null
   not_started_groups: { area: string; count: number }[]
   decisions_ahead: CampaignDecision[]
+  /** The team's recorded campaign: open, else finished; null without a record. Older responses omit it (#1415). */
+  campaign_status?: 'active' | 'finishing' | 'finished' | null
+  /** Every recorded finish in the team's current lifetime, for the finished-campaigns line (#1415). */
+  finished_campaign_count?: number
 }
 
 // The status that the controller derives from the clock and the stored promise (#549).
+export interface SupervisorAddress {
+  actor_id: number
+  address: string
+  display_name?: string | null
+}
+
+// PUT agent-teams/presets/{id}/supervisor. The actor id is always sent: null removes the supervisor.
+// Left out, the grace is unchanged; null returns it to the default; a number sets it.
+export interface SupervisorBindingUpdate {
+  actor_id: number | null
+  grace_seconds?: number | null
+  // The binding version that the operator reviewed. The server refuses the write (409) when the binding has changed since.
+  expected_binding_version?: number
+  // The team context key that the operator reviewed. It comes with the version: a numeric team id can be reused, a key is not.
+  expected_team_context_key?: string
+}
+
 export interface SupervisorObservation {
   status: 'none' | 'healthy' | 'late' | 'absent'
   actor_id: number | null
+  address?: SupervisorAddress | null
+  // Counts the binding writes of the team. Missing on an older server.
+  binding_version?: number
+  // The active context key of the team: it names the team lifetime. Missing on an older server; null means the team has none yet.
+  team_context_key?: string | null
   checked_at: string | null
   next_check_at: string | null
   grace_seconds: number
@@ -240,7 +277,10 @@ export interface TeamSummaryCoverageReason {
     | 'restart_needed_for_observation' | 'no_native_event' | 'completion_unconfirmed'
     | 'session_identity_unavailable' | 'native_identity_unavailable' | 'native_log_unavailable'
     | 'native_log_unreadable' | 'binding_changed' | 'session_mismatch' | 'observation_unavailable'
-    | 'history_window_exceeded' | 'no_current_binding' | 'ambiguous_binding' | 'duplicate_native_identity' | null
+    | 'history_window_exceeded' | 'no_current_binding' | 'ambiguous_binding' | 'duplicate_native_identity'
+    | 'native_event_before_process' | 'native_event_stale' | 'native_event_unsupported' | 'native_history_limit'
+    | 'native_identity_mismatch' | 'native_progress_without_start' | 'native_session_ended' | 'native_wait_unconfirmed'
+    | 'observation_incomplete' | 'observation_invalid' | 'provider_unsupported' | null
 }
 
 // GET agent-teams/presets/{id}/summary. A display-only read: it grants no action.
@@ -286,24 +326,13 @@ export interface AgentTeamSlotInput {
   launch_options?: SlotLaunchOptions
   area_labels?: string[] | null
   expertise?: string | null
+  capability_tier?: CapabilityTier | null
   enabled?: boolean
   position?: number | null
 }
 
-export interface AgentTeamSlotUpdate {
-  display_name?: string
-  provider?: AgentTeamProvider | string
-  repo_path?: string
-  role?: string | null
-  charter?: string | null
-  ui_color?: string | null
-  bootstrap_prompt?: string | null
-  controlled_language_enabled?: boolean
-  launch_mode?: string
-  launch_options?: SlotLaunchOptions
-  area_labels?: string[] | null
-  expertise?: string | null
-  enabled?: boolean
+// Every input field can change. A slot's position never clears, so it cannot be null here.
+export interface AgentTeamSlotUpdate extends Omit<Partial<AgentTeamSlotInput>, 'position'> {
   position?: number
 }
 
@@ -315,7 +344,17 @@ export interface AgentTeamPresetInput {
   slots?: AgentTeamSlotInput[]
 }
 
-export interface AgentTeamPresetUpdate {
+export interface TeamWorkSettings {
+  mail_request_unanswered_seconds: number | null
+  github_team_idle_timeout_seconds: number | null
+  github_publish_summaries_enabled: boolean | null
+  github_owner_idle_timeout_seconds: number | null
+  github_nudge_grace_seconds: number | null
+  wake_followup_enabled: boolean | null
+  wake_followup_delay_seconds: number | null
+}
+
+export interface AgentTeamPresetUpdate extends Partial<TeamWorkSettings> {
   name?: string
   description?: string | null
   autonomy_enabled?: boolean
@@ -347,7 +386,80 @@ export interface AgentTeamLaunchRequest {
 
 export type TeamGithubMergePolicy = 'human' | 'auto'
 
-export interface TeamGithubScope {
+/** One CI check that a merge needs. The identity is the name and the app together (#1345). */
+export interface DeliveryRequiredCheck { name: string; app_slug: string }
+/** The delivery policy of a repository. The server replaces the whole policy on every save. */
+export interface DeliveryPolicy {
+  required_checks: DeliveryRequiredCheck[]
+  owner_contact: 'reports' | 'native'
+  owner_idle_seconds: number | null
+  owner_nudge_grace_seconds: number | null
+  owner_observation_wait_seconds: number | null
+  owner_observation_resume_seconds: number
+  accepted_base_update: 'disabled' | 'fast_forward' | 'merge'
+  broad_checks: 'local' | 'hosted'
+  checkpoint_delay_report_seconds: number | null
+  caller_inventory_required: boolean
+  regression_proof_required: boolean
+}
+export interface DeliveryPolicyUpdate { expected_revision: number; policy: DeliveryPolicy; reason: string }
+export interface DeliveryPolicyEvent {
+  id: number
+  scope_id: number
+  work_item_id: number | null
+  revision: number
+  policy: DeliveryPolicy
+  reason: string | null
+  actor: string | null
+  created_at: string
+}
+export interface DeliveryPolicyHistoryResponse { events: DeliveryPolicyEvent[] }
+
+export interface TeamGithubScopeSafetyBounds {
+  continuation_allowed_reasons?: string[] | null
+  verifier_roles?: string[] | null
+  max_scope_amendments?: number
+  max_scope_amendment_requests?: number
+  max_amendment_added_paths?: number
+  max_companion_paths?: number
+}
+
+export type RepositoryTestDetector =
+  | 'pytest' | 'unittest' | 'javascript' | 'playwright' | 'google_test' | 'catch2'
+  | 'check' | 'go' | 'rust' | 'junit' | 'xunit' | 'regex'
+
+export interface RepositoryTestSuite {
+  name: string
+  workflow: string
+  job: string
+  report_glob?: string | null
+  artifact_glob?: string | null
+  source_globs?: string[]
+  detector?: RepositoryTestDetector | null
+  source_regex?: string | null
+}
+
+export interface RepositoryDesignReviewSettings {
+  reference_heading: string
+  reference_label: string | null
+  preview_command: string | null
+  seed_command: string | null
+  viewports: number[]
+}
+
+export const DEFAULT_REPOSITORY_DESIGN_REVIEW: RepositoryDesignReviewSettings = {
+  reference_heading: 'Design',
+  reference_label: null,
+  preview_command: null,
+  seed_command: null,
+  viewports: [1440, 390],
+}
+
+export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
+  test_suites?: RepositoryTestSuite[]
+  review_causes?: string[]
+  design_review?: RepositoryDesignReviewSettings
+  size_exclusion_globs?: string[]
   id: number
   preset_id: number
   repo_owner: string
@@ -375,6 +487,12 @@ export interface TeamGithubScope {
   max_failed_heads_per_revision: number
   max_scope_paths: number
   max_scope_commands: number
+  review_hold_label?: string | null
+  max_item_effort_minutes?: number
+  max_plan_estimate_minutes?: number
+  initial_paths_required?: boolean
+  delivery_policy?: DeliveryPolicy
+  delivery_policy_revision?: number
   enabled: boolean
   last_polled_at?: string | null
   created_at: string
@@ -382,6 +500,10 @@ export interface TeamGithubScope {
 }
 
 export interface TeamGithubScopeInput {
+  test_suites?: RepositoryTestSuite[]
+  review_causes?: string[] | null
+  design_review?: RepositoryDesignReviewSettings
+  size_exclusion_globs?: string[]
   repo_owner: string
   repo_name: string
   repo_path: string
@@ -392,6 +514,7 @@ export interface TeamGithubScopeInput {
   max_concurrent_dispatched?: number
   max_verification_retries?: number
   max_auto_merges_per_day?: number
+  initial_paths_required?: boolean
   base_ref?: string
   github_auth_mode?: 'unknown' | 'ambient' | 'app'
   builds_out_of_tree?: boolean
@@ -401,24 +524,38 @@ export interface TeamGithubScopeInput {
   enabled?: boolean
 }
 
-export interface TeamGithubScopeUpdate {
-  repo_owner?: string
-  repo_name?: string
-  repo_path?: string
-  dispatch_label?: string
-  design_label?: string
-  merge_policy?: TeamGithubMergePolicy
-  max_approval_rounds?: number
-  max_concurrent_dispatched?: number
-  max_verification_retries?: number
-  max_auto_merges_per_day?: number
-  base_ref?: string
-  github_auth_mode?: 'unknown' | 'ambient' | 'app'
-  builds_out_of_tree?: boolean
-  build_dir_template?: string
-  build_command_hint?: string | null
-  max_build_parallelism?: number
-  enabled?: boolean
+export interface TeamGithubScopeUpdate extends TeamGithubScopeSafetyBounds, Partial<TeamGithubScopeInput> {
+  // null clears the hold label; an empty string is invalid.
+  review_hold_label?: string | null
+  max_item_effort_minutes?: number
+  confirm?: string
+  reason?: string
+}
+
+export interface ScopeSettingDefinition { type?: string; minimum?: number; maximum?: number; default?: unknown; choices?: string[]; default_head_roles?: string[] }
+export interface ScopeSettingChange { before: unknown; after: unknown }
+export interface ScopeSettingsHistoryEntry {
+  event_id: number
+  occurred_at: string
+  actor_kind: string
+  actor_reference: string | null
+  via: string | null
+  reason: string | null
+  changes: Record<string, ScopeSettingChange>
+  redacted_fields: string[]
+}
+export interface ScopeSettingsResponse {
+  definitions: Record<string, ScopeSettingDefinition>
+  required: string[]
+  history: ScopeSettingsHistoryEntry[]
+  next_before_id: number | null
+}
+
+export interface TeamWorkSettingsResponse {
+  overrides: TeamWorkSettings
+  defaults: TeamWorkSettings
+  history: ScopeSettingsHistoryEntry[]
+  next_before_id: number | null
 }
 
 export interface TeamGithubScopeListResponse {
@@ -546,6 +683,8 @@ export interface GithubWorkItem {
   routing_method?: string | null
   handoff_state?: string | null
   handoff_target_slot_id?: number | null
+  handoff_queued_at?: string | null
+  handoff_expires_at?: string | null
   approval_round_count: number
   dispatch_nonce?: string | null
   dispatch_generation?: string | null

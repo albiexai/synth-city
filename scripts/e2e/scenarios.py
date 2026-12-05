@@ -94,7 +94,8 @@ def preset(s: Seeder, preset_id: int, name: str, description: str, *, autonomy: 
     s.insert(
         "agent_team_presets", id=preset_id, name=name, description=description,
         created_by="e2e-seed", created_at=at(days=20), updated_at=at(days=1),
-        autonomy_enabled=int(autonomy), leader_slot_id=leader_slot,
+        autonomy_enabled=int(autonomy), dispatch_paused=0,
+        leader_slot_id=leader_slot, supervisor_binding_version=0,
     )
 
 
@@ -133,7 +134,10 @@ def scope(s: Seeder, scope_id: int, preset_id: int, owner: str, name: str, repo:
         max_build_parallelism=2, github_auth_mode="token", github_app_installation_id=None,
         continuation_enabled=1, max_continuation_revisions=6,
         max_continuation_failed_heads=8, max_failed_heads_per_revision=2,
-        max_scope_paths=32, max_scope_commands=16, max_item_effort_minutes=120, enabled=int(enabled),
+        max_scope_paths=32, max_scope_commands=16, max_item_effort_minutes=120,
+        max_scope_amendments=3, max_scope_amendment_requests=8, max_amendment_added_paths=16, max_companion_paths=32,
+        merge_check_wait_minutes=60, effort_extension_cap_minutes=30, effort_extension_cap_percent=25,
+        initial_paths_required=0, enabled=int(enabled),
         last_polled_at=at(minutes=2), created_at=at(days=20), updated_at=at(days=1),
     )
 
@@ -159,7 +163,7 @@ def item(s: Seeder, item_id: int, scope_id: int, owner: str, repo: str, number: 
         last_nudge_at=None, retry_requested_at=None, brief_delivery_nudge_at=None,
         brief_delivery_nudge_count=None, brief_message_id=None,
         ack_approver_member_id=1 if owner_slot else None, ack_evidence_message_id=None,
-        dispatch_nonce=nonce, ack_enforcement_epoch=None,
+        dispatch_nonce=nonce, dispatch_attempt=0, ack_enforcement_epoch=None,
         ack_approval_round=1 if owner_slot else None,
         dispatch_head_ref=f"deck/slot-{owner_slot}/issue-{number}-{nonce}" if owner_slot else None,
         dispatch_base_ref="origin/main" if owner_slot else None,
@@ -652,14 +656,160 @@ def bind_mail_sessions(s: Seeder, root: Path) -> None:
     s.conn.commit()
 
 
+def seed_native_settings(root: Path) -> None:
+    home = root / "home"
+    claude = home / ".claude"
+    claude.mkdir(parents=True, exist_ok=True)
+    status_script = claude / "project-status.sh"
+    status_script.write_text("#!/bin/sh\nprintf '%s\\n' 'Sample app | local'\n", encoding="utf-8")
+    status_script.chmod(0o700)
+    (claude / "settings.json").write_text(json.dumps({
+        "language": "en",
+        "permissions": {"deny": ["Read(./private/*.md)"]},
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "Write",
+                "hooks": [{
+                    # The settings editor persists an ID when it creates a hook.
+                    "id": "0d2a5dee-0fc6-4df8-9114-edc47cc705fa",
+                    "type": "command",
+                    "command": "printf 'Check generated docs\\n'",
+                }],
+            }],
+        },
+        "statusLine": {"type": "command", "command": str(status_script), "padding": 1},
+    }), encoding="utf-8")
+    (home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {
+            "project-notes": {
+                "type": "stdio",
+                # The optional local indexer is absent so the connection fails without network I/O.
+                "command": str(root / "bin" / "project-notes-indexer"),
+                "args": ["--index", "./docs"],
+            },
+        },
+    }), encoding="utf-8")
+
+
+def seed_native_content(root: Path) -> None:
+    claude = root / "home" / ".claude"
+    files = {
+        "commands/draft-release-note.md": (
+            "---\ndescription: Draft a release note from the change list.\n---\n"
+            "Group the changes by area and call out any migrations.\n"
+        ),
+        "CLAUDE.md": "# Project notes\n\nUse the changelog to prepare release notes.\n",
+        "skills/release-checklist/SKILL.md": (
+            "---\nname: release-checklist\n"
+            "description: Check a draft release against the publishing checklist.\n"
+            "requires:\n  bins:\n    - synth-e2e-release-linter\n---\n"
+            "Compare the draft notes with the changelog before publishing.\n"
+        ),
+        "agents/release-editor.md": (
+            "---\nname: release-editor\n"
+            "description: Review release notes for accuracy.\n---\n"
+            "Check each note against the corresponding change.\n"
+        ),
+        "output-styles/release-brief.md": (
+            "---\nname: release-brief\ndescription: Write concise release summaries.\n---\n"
+            "Use short bullets and identify any required follow-up.\n"
+        ),
+    }
+    for relative_path, content in files.items():
+        path = claude / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def seed_native_workflows(s: Seeder, root: Path) -> None:
+    from app.utils.path_utils import convert_path_to_folder_name
+
+    (root / "home" / "release-playbook").mkdir(exist_ok=True)
+    claude = root / "home" / ".claude"
+    settings_path = claude / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    plugin_key = "release-notes@fixture-marketplace"
+    settings["enabledPlugins"] = {plugin_key: False}
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    plugin = claude / "plugins" / "cache" / "release-notes"
+    (plugin / "commands").mkdir(parents=True, exist_ok=True)
+    (plugin / "commands" / "summarize.md").write_text("Summarize the changelog.\n", encoding="utf-8")
+    (claude / "plugins" / "installed_plugins.json").write_text(json.dumps({
+        "version": 2,
+        "plugins": {plugin_key: [{"scope": "user", "installPath": str(plugin), "version": "1.0.0"}]},
+    }), encoding="utf-8")
+
+    sample = root / "repos" / "sample-app"
+    s.insert("projects", name="sample-app", path=str(sample), is_active=False,
+             last_accessed=at(), created_at=at(days=2))
+    sessions = [
+        (sample, "692ea03e-ebe5-44ff-86b3-31306a2ea18c", at(minutes=10), 4800, 200, 0.12,
+         "Check the release notes.", "The release notes need a migration entry."),
+        (root / "repos" / "quiet-lib", "39d41d46-9679-4e9b-b2b5-1bf238530201", at(days=35), 1800, 200, 0.03,
+         "Check the library readme.", "The usage example is still current."),
+    ]
+    for project, session_id, timestamp, input_tokens, output_tokens, cost, prompt, reply in sessions:
+        folder = claude / "projects" / convert_path_to_folder_name(str(project))
+        folder.mkdir(parents=True, exist_ok=True)
+        entries = [
+            {"type": "user", "sessionId": session_id, "timestamp": timestamp, "cwd": str(project),
+             "message": {"role": "user", "content": prompt}},
+            {"type": "assistant", "sessionId": session_id, "timestamp": timestamp, "cwd": str(project),
+             "costUSD": cost, "message": {
+                 "id": f"msg_{session_id}", "role": "assistant", "model": "claude-sonnet-4-20250514",
+                 "content": [{"type": "text", "text": reply}],
+                 "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+             }},
+        ]
+        (folder / f"{session_id}.jsonl").write_text(
+            "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
+        )
+
+    plans = claude / "plans"
+    plans.mkdir(exist_ok=True)
+    (plans / "release-verification.md").write_text(
+        "# Release verification\n\n## Rollback\n\nKeep the previous release artifact until checks pass.\n",
+        encoding="utf-8",
+    )
+
+
+async def seed_pace_campaign() -> None:
+    from app.database import AsyncSessionLocal
+    from app.models.database import Campaign, CampaignSnapshot
+    from app.services.campaign_snapshot_service import CALCULATION_VERSION
+    from app.services.factory_audit_service import context_key_for
+
+    start, end = SEED_NOW - timedelta(days=3), SEED_NOW - timedelta(days=1)
+    campaign_id = 2901
+    selector = "label:pace-summary-e2e"
+    async with AsyncSessionLocal() as db:
+        lifetime = await context_key_for(db, "team", RELEASE_TEAM)
+        db.add(Campaign(id=campaign_id, team_context_key=lifetime, preset_id=RELEASE_TEAM, selector=selector,
+                        status="finished", started_at=start, finished_at=end, finished_by="operator", created_at=start))
+        db.add(CampaignSnapshot(campaign_id=campaign_id, version=1, calculation_version=CALCULATION_VERSION,
+                                created_by="operator", created_at=end, payload={
+            "campaign_id": campaign_id, "selector": selector, "started_at": start.isoformat(), "as_of": end.isoformat(),
+            "calculation_version": CALCULATION_VERSION, "metrics": [], "recorded_coverage": [],
+            "flow": {"coverage": "partial", "merges": 7, "unknown_merges": 2, "weeks": [], "markers": [],
+                     "marker_coverage": "full", "unknown_reasons": [],
+                     "queued": {"median_seconds": 542, "p85_seconds": None, "items": 5, "small_sample": True,
+                                "open": 2, "unknown": 1, "coverage": "partial", "unknown_reasons": []}},
+        }))
+        await db.commit()
+
+
 def seed_all(s: Seeder, *, root: Path) -> None:
     seed_core(s, root)
+    seed_native_settings(root)
+    seed_native_content(root)
+    seed_native_workflows(s, root)
     s.conn.commit()
     asyncio.run(reconcile_lane_g_revision())
     asyncio.run(seed_history())
     delete_retired_team(s)
     seed_campaign_backlogs(s, root)
     s.conn.commit()
+    asyncio.run(seed_pace_campaign())
     if os.environ.get("E2E_NO_PANES") != "1":
         start_panes(root)
         bind_mail_sessions(s, root)

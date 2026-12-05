@@ -4,27 +4,74 @@ Pricing logic adapted from ccusage by ryoppippi
 https://github.com/ryoppippi/ccusage
 Licensed under MIT
 """
+from datetime import date
 from typing import Optional
 
 
 class PricingService:
     """Service for model pricing and cost calculation."""
 
-    # Bump when MODEL_PRICING changes so cached usage aggregates are recalculated.
-    PRICING_VERSION = "2026-07-02"
+    # Update the dated price reference when MODEL_PRICING changes so cached usage is recalculated.
+    PRICES_AS_OF = date(2026, 11, 29)
+    PRICING_VERSION = PRICES_AS_OF.isoformat()
 
     # Default token threshold for tiered pricing (200k tokens)
     TIERED_THRESHOLD = 200_000
+    # OpenAI's long-context tier starts above 272K input tokens (the _above_272k keys)
+    OPENAI_LONG_CONTEXT_THRESHOLD = 272_000
 
     # Model pricing data (costs per token)
     # Based on LiteLLM pricing data
     MODEL_PRICING = {
-        # Claude Sonnet 5 (June 2026)
+        # v4.4.1 (#1565 follow-up): checked against the published API price lists on 2026-11-29, USD per token.
+        # Claude: platform.claude.com/docs/en/about-claude/pricing. cache_creation is the 5-minute cache write. These
+        # models price the full context window at one rate (no tier).
+        "claude-opus-5-5": {
+            "input": 4.00 / 1_000_000,
+            "output": 20.00 / 1_000_000,
+            "cache_creation": 5.00 / 1_000_000,
+            "cache_read": 0.20 / 1_000_000,
+        },
+        "claude-sonnet-5-5": {
+            "input": 2.00 / 1_000_000,
+            "output": 10.00 / 1_000_000,
+            "cache_creation": 2.50 / 1_000_000,
+            "cache_read": 0.10 / 1_000_000,
+        },
+        "claude-opus-5": {
+            "input": 5.00 / 1_000_000,
+            "output": 25.00 / 1_000_000,
+            "cache_creation": 6.25 / 1_000_000,
+            "cache_read": 0.50 / 1_000_000,
+        },
+        # Claude Sonnet 5: its introductory $2 / $10 became the standard price (the September increase was cancelled).
         "claude-sonnet-5": {
-            "input": 3.00 / 1_000_000,
-            "output": 15.00 / 1_000_000,
-            "cache_creation": 3.75 / 1_000_000,
-            "cache_read": 0.30 / 1_000_000,
+            "input": 2.00 / 1_000_000,
+            "output": 10.00 / 1_000_000,
+            "cache_creation": 2.50 / 1_000_000,
+            "cache_read": 0.20 / 1_000_000,
+        },
+        # OpenAI (Codex members): developers.openai.com/api/docs/pricing, standard tier. "Short context: <=272K input
+        # tokens. Long context: >272K input tokens." The long-context prices are the _above_272k keys.
+        "gpt-6.2-sol": {
+            "input": 2.00 / 1_000_000, "cache_read": 0.10 / 1_000_000, "output": 10.00 / 1_000_000,
+            "input_above_272k": 4.00 / 1_000_000, "cache_read_above_272k": 0.20 / 1_000_000,
+            "output_above_272k": 15.00 / 1_000_000,
+        },
+        "gpt-6.2-astra": {
+            "input": 8.00 / 1_000_000, "cache_read": 0.40 / 1_000_000, "output": 40.00 / 1_000_000,
+            "input_above_272k": 16.00 / 1_000_000, "cache_read_above_272k": 0.80 / 1_000_000,
+            "output_above_272k": 60.00 / 1_000_000,
+        },
+        "gpt-6.1-terra": {
+            "input": 1.00 / 1_000_000, "cache_read": 0.05 / 1_000_000, "output": 5.00 / 1_000_000,
+            "input_above_272k": 2.00 / 1_000_000, "cache_read_above_272k": 0.10 / 1_000_000,
+            "output_above_272k": 7.50 / 1_000_000,
+        },
+        "gpt-6.1-sol": {
+            "input": 2.00 / 1_000_000, "cache_read": 0.10 / 1_000_000, "output": 10.00 / 1_000_000,
+            "input_above_272k": 4.00 / 1_000_000, "cache_read_above_272k": 0.20 / 1_000_000,
+            "output_above_272k": 15.00 / 1_000_000,
         },
         # Claude Fable 5 (June 2026)
         "claude-fable-5": {
@@ -205,6 +252,19 @@ class PricingService:
             if key in model_name or model_name in key:
                 return self.MODEL_PRICING[key]
 
+        return None
+
+    def dated_price(self, model_name: str) -> Optional[dict]:
+        """#1249: the dated price of exactly this model, or None. Only a provider prefix is ignored.
+
+        Unlike get_model_pricing, no family prefix is stripped and no substring is matched: a newer model is never
+        priced as an older one, and an unpriced model reads unknown, never zero.
+        """
+        if model_name in self.MODEL_PRICING:
+            return self.MODEL_PRICING[model_name]
+        for prefix in ("anthropic/", "anthropic.", "openai/", "openai."):  # a provider-prefixed model id
+            if model_name.startswith(prefix) and model_name[len(prefix):] in self.MODEL_PRICING:
+                return self.MODEL_PRICING[model_name[len(prefix):]]
         return None
 
     def calculate_tiered_cost(

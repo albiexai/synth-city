@@ -1,0 +1,17 @@
+[Unit]
+Description=Inspect one managed Supervisor unit for reconciliation
+
+[Service]
+ExecStart=/opt/synth-supervisor-runner/venv/bin/python -I -m app.services.supervisor_runner.monitor
+User=root
+StandardInput=socket
+WorkingDirectory=/
+# Only AF_UNIX systemd/console operations. No DB settings or writable controller files.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_PTRACE
+RestrictAddressFamilies=AF_UNIX
+RuntimeMaxSec=25s
+LimitCORE=0

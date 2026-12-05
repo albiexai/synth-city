@@ -32,7 +32,7 @@ test('@active other screens link to Work with a filter instead of listing work i
     await expect(page.locator('main table'), `no work table on ${route}`).toHaveCount(0)
     await expect(page.locator('main a[href^="/work?"]').first(), `a filtered Work link on ${route}`).toBeVisible()
   }
-  // The Overview shows short previews only; each one links to the full, filtered list.
+  // The Overview lists no work table since #1647 part 3b. If it shows a preview again, that one links to the full, filtered list.
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
   await page.waitForLoadState('networkidle').catch(() => undefined)
@@ -40,6 +40,60 @@ test('@active other screens link to Work with a filter instead of listing work i
     const section = table.locator('xpath=ancestor::section[1]')
     await expect(section.locator('a[href^="/work?"]').first(), 'a "View all" link to filtered Work').toBeVisible()
   }
+
+  // #1938: Work keeps its filters for the tab when you return through the sidebar. The seed has no split items,
+  // so the Overview answers with two; the tile is the way into the filter.
+  const overview = await (await page.request.get('/api/v1/factory/overview')).json()
+  overview.counts = { ...overview.counts, split: 2 }
+  await page.route(/\/api\/v1\/factory\/overview(\?|$)/, route => route.fulfill({ json: overview }))
+  const sidebar = page.getByRole('navigation', { name: 'Main navigation' })
+  const chip = (name: RegExp) => page.locator('main').getByRole('button', { name })
+  const throughTheSidebar = async () => {
+    await sidebar.getByRole('link', { name: 'Teams' }).click()
+    await expect(page).toHaveURL(/\/teams/)
+    await sidebar.getByRole('link', { name: 'Work' }).click()
+    await expect(page.getByRole('heading', { name: 'Work', exact: true })).toBeVisible()
+  }
+  await page.goto('/')
+  await page.locator('main').getByRole('link', { name: /^Split/ }).click()
+  await expect(page).toHaveURL(/\/work\?category=split$/)
+  await expect(chip(/^Split/)).toHaveAttribute('aria-pressed', 'true')
+  await throughTheSidebar()
+  await expect(page, 'the Split filter is restored into the URL').toHaveURL(/\/work\?category=split$/)
+  await expect(chip(/^Split/)).toHaveAttribute('aria-pressed', 'true')
+
+  // #2014: the sidebar link on filtered Work is a visit to plain Work, not a reset. The filter stays.
+  await sidebar.getByRole('link', { name: 'Work' }).click()
+  await expect(page, 'the sidebar link keeps the Split filter').toHaveURL(/\/work\?category=split$/)
+  await expect(chip(/^Split/)).toHaveAttribute('aria-pressed', 'true')
+
+  // A link with explicit filters wins and becomes the remembered set.
+  await page.goto('/work?category=finished')
+  await throughTheSidebar()
+  await expect(page).toHaveURL(/\/work\?category=finished$/)
+  await expect(chip(/^Finished/)).toHaveAttribute('aria-pressed', 'true')
+
+  // Removing the last filter (the Active chip) is a deliberate clear: the remembered set goes too.
+  await chip(/^Active/).click()
+  await expect(page).toHaveURL(/\/work$/)
+  await throughTheSidebar()
+  await expect(page).toHaveURL(/\/work$/)
+  await expect(chip(/^Active/)).toHaveAttribute('aria-pressed', 'true')
+  await page.goto('/work?category=finished')
+
+  // A new tab starts with the default view: nothing is shared between tabs.
+  const other = await page.context().newPage()
+  await other.goto('/work')
+  await expect(other.locator('main').getByRole('button', { name: /^Active/ })).toHaveAttribute('aria-pressed', 'true')
+  expect(new URL(other.url()).search).toBe('')
+  await other.close()
+
+  // Reset filters forgets them: the default view is back after another page.
+  await page.getByRole('link', { name: 'Reset filters' }).click()
+  await expect(page).toHaveURL(/\/work$/)
+  await throughTheSidebar()
+  await expect(page).toHaveURL(/\/work$/)
+  await expect(chip(/^Active/)).toHaveAttribute('aria-pressed', 'true')
 })
 
 async function statusAndTime(page: Page, route: string): Promise<{ status: string; time: string | null }> {
@@ -57,7 +111,6 @@ test('@active one item shows the same status words and time on every screen that
   const views = {
     work: await statusAndTime(page, '/work'),
     item: await statusAndTime(page, '/work/2'),
-    overview: await statusAndTime(page, '/'),
   }
   const statuses = new Set(Object.values(views).map(view => view.status))
   expect(statuses.size, `status words: ${JSON.stringify(views)}`).toBe(1)

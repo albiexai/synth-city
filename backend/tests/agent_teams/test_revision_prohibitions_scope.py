@@ -41,6 +41,7 @@ async def _with_revision(db, tmp_path, *, item_status, revision_status):
     return item, workspace, revision, session
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("item_status", ["merged", "ready_for_review"])
 async def test_an_ended_revision_reports_no_prohibitions_in_the_owner_context(client, db, tmp_path, item_status):
@@ -54,6 +55,7 @@ async def test_an_ended_revision_reports_no_prohibitions_in_the_owner_context(cl
     assert stored.prohibited_actions == ENDED_TERMS  # the recorded terms are kept as history
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["active", "submitted"])
 async def test_an_active_or_submitted_revision_keeps_its_prohibitions_in_force(client, db, tmp_path, status):
@@ -64,6 +66,7 @@ async def test_an_active_or_submitted_revision_keeps_its_prohibitions_in_force(c
     assert body["active_revision"]["prohibitions_in_force"] is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", TERMINAL_REVISIONS)
 async def test_the_revision_history_keeps_the_recorded_terms_marked_not_in_force(client, db, tmp_path, status):
@@ -75,6 +78,7 @@ async def test_the_revision_history_keeps_the_recorded_terms_marked_not_in_force
     assert response.prohibited_actions == ENDED_TERMS and response.prohibitions_in_force is False
 
 
+@pytest.mark.invariant
 def test_the_guidance_says_a_merged_items_release_is_never_prohibited():
     from types import SimpleNamespace
 
@@ -86,6 +90,7 @@ def test_the_guidance_says_a_merged_items_release_is_never_prohibited():
     assert "only while it is active or submitted" in scoped
 
 
+@pytest.mark.invariant
 def test_the_workspace_release_path_reads_no_prohibitions():
     # Prohibitions are guidance for agents; the release path never consults them, so an ended revision's
     # "release_workspace" term cannot hold a merged item's workspace.

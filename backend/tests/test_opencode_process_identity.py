@@ -6,6 +6,9 @@ import pytest
 from app.services import opencode_process_identity as identity
 
 
+pytestmark = pytest.mark.invariant
+
+
 def test_new_session_id_has_the_native_shape():
     ids = {identity.new_session_id() for _ in range(50)}
     assert len(ids) == 50
@@ -14,19 +17,21 @@ def test_new_session_id_has_the_native_shape():
         assert identity.is_session_id(value)
 
 
-@pytest.mark.parametrize("value", [
-    "ses_e2e111c0dffe5XAqhRWBFFBZDf", "ses_abc", "ses_deck-slot-29_issue-729",
-])
-def test_session_ids_must_start_with_ses(value):
-    assert identity.is_session_id(value)
+def test_session_ids_must_start_with_ses():
+    value_cases = [
+        "ses_e2e111c0dffe5XAqhRWBFFBZDf", "ses_abc", "ses_deck-slot-29_issue-729",
+    ]
+    for value in value_cases:
+        assert identity.is_session_id(value)
 
 
-@pytest.mark.parametrize("value", [
-    None, "", "deck-slot-29", "0b5b3c1e-4c1d-4b6f-9f0e-0d4d6d1f2a3b", "ses", "ses_a b",
-    "ses_;rm", "SES_abc", "ses_" + "a" * 200, 42,
-])
-def test_other_values_are_not_session_ids(value):
-    assert not identity.is_session_id(value)
+def test_other_values_are_not_session_ids():
+    value_cases = [
+        None, "", "deck-slot-29", "0b5b3c1e-4c1d-4b6f-9f0e-0d4d6d1f2a3b", "ses", "ses_a b",
+        "ses_;rm", "SES_abc", "ses_" + "a" * 200, 42,
+    ]
+    for value in value_cases:
+        assert not identity.is_session_id(value)
 
 
 def test_member_argv_parses_the_v2_launch():
@@ -40,25 +45,26 @@ def test_member_argv_parses_the_v2_launch():
     ) == identity.OpenCodeMember("/work/repo", "ses_abc", False)
 
 
-@pytest.mark.parametrize("argv", [
-    [],
-    ["claude", "/work/repo", "--standalone", "--session", "ses_abc"],
-    ["opencode", "/work/repo", "--session", "ses_abc"],  # shared service mixes up members
-    ["opencode", "/work/repo", "--standalone"],
-    ["opencode", "/work/repo", "--standalone", "--continue"],
-    ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "--continue"],
-    ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "--session", "ses_abc"],
-    ["opencode", "/work/repo", "--standalone", "--session", "not-a-ses-id"],
-    ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "--model", "x/y"],
-    ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "--agent", "plan"],
-    ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "extra"],
-    ["opencode", "/work/repo", "--standalone", "--session"],
-    ["opencode", "--standalone", "--session", "ses_abc"],
-    ["opencode", "serve", "--stdio", "--port", "0"],
-    ["opencode", "serve", "--service"],
-])
-def test_other_argv_is_not_a_member(argv):
-    assert identity.parse_member_argv(argv) is None
+def test_other_argv_is_not_a_member():
+    argv_cases = [
+        [],
+        ["claude", "/work/repo", "--standalone", "--session", "ses_abc"],
+        ["opencode", "/work/repo", "--session", "ses_abc"],  # shared service mixes up members
+        ["opencode", "/work/repo", "--standalone"],
+        ["opencode", "/work/repo", "--standalone", "--continue"],
+        ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "--continue"],
+        ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "--session", "ses_abc"],
+        ["opencode", "/work/repo", "--standalone", "--session", "not-a-ses-id"],
+        ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "--model", "x/y"],
+        ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "--agent", "plan"],
+        ["opencode", "/work/repo", "--standalone", "--session", "ses_abc", "extra"],
+        ["opencode", "/work/repo", "--standalone", "--session"],
+        ["opencode", "--standalone", "--session", "ses_abc"],
+        ["opencode", "serve", "--stdio", "--port", "0"],
+        ["opencode", "serve", "--service"],
+    ]
+    for argv in argv_cases:
+        assert identity.parse_member_argv(argv) is None
 
 
 def test_private_server_and_shared_service_are_told_apart():
@@ -93,25 +99,34 @@ def test_config_content_carries_model_agent_and_provider_allowlist():
     }
 
 
-@pytest.mark.parametrize("model", [
-    "anthropic/claude-sonnet-4.6", "openai/gpt-5.5#high", "amazon-bedrock/anthropic.claude-sonnet-4-6-v1:0",
-    "openrouter/moonshotai/kimi-k3",
-])
-def test_models_need_a_provider_prefix(model):
-    assert identity.is_model(model)
+def test_models_need_a_provider_prefix():
+    model_cases = [
+        "anthropic/claude-sonnet-4.6", "openai/gpt-5.5#high", "amazon-bedrock/anthropic.claude-sonnet-4-6-v1:0",
+        "openrouter/moonshotai/kimi-k3",
+    ]
+    for model in model_cases:
+        assert identity.is_model(model)
 
 
-@pytest.mark.parametrize("model", [
-    "claude-sonnet-4.6", "/gpt-5.5", "openai/", "openai/gpt-5.5#", "openai/gpt 5.5", "openai/gpt-5.5#a#b",
-    "openai/gpt-5.5\n", "-x/y", "",
-])
-def test_models_without_the_v2_shape_are_refused(model):
-    assert not identity.is_model(model)
+def test_models_without_the_v2_shape_are_refused():
+    model_cases = [
+        "claude-sonnet-4.6", "/gpt-5.5", "openai/", "openai/gpt-5.5#", "openai/gpt 5.5", "openai/gpt-5.5#a#b",
+        "openai/gpt-5.5\n", "-x/y", "",
+    ]
+    for model in model_cases:
+        assert not identity.is_model(model)
 
 
-@pytest.mark.parametrize("agent,ok", [("plan", True), ("deck-member_2", True), ("", False), ("a b", False), ("-plan", False)])
-def test_agent_names(agent, ok):
-    assert identity.is_agent(agent) is ok
+def test_agent_names():
+    cases = [
+        ("plan", True),
+        ("deck-member_2", True),
+        ("", False),
+        ("a b", False),
+        ("-plan", False),
+    ]
+    for agent, ok in cases:
+        assert identity.is_agent(agent) is ok
 
 
 def test_duplicate_opencode_session_ids_are_flagged_like_uuids():

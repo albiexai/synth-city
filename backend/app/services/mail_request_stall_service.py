@@ -24,7 +24,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import aliased
 
 from app.config import settings
-from app.models.database import MailExternalActor, MailMessage, MailTeamMember
+from app.models.database import AgentTeamPreset, MailExternalActor, MailMessage, MailTeamMember
 from app.models.schemas import MAIL_REQUEST_KINDS, UnansweredRequestItem, UnansweredRequestView
 from app.services.factory_audit_service import sanitize_text
 
@@ -67,7 +67,7 @@ class MailRequestStallService:
 
         fence: dict = {}
         native = await observe_team(db, preset_id, include_agent_status=False, persist_identities=False,
-                                    max_input_rows=256, input_fence=fence)
+                                    max_input_rows=256, input_fence=fence, record_input_waits=False)
         return {entry.slot_id: entry.state for entry in native.slots}, True, dict(fence)
 
     @staticmethod
@@ -78,13 +78,14 @@ class MailRequestStallService:
             return "inputs_changing"
         return "native_unknown"
 
-    async def capture_baseline(self, db, preset_id, deadline):
+    async def capture_baseline(self, db, preset_id, deadline, *, work_item_id=None):
         """Capture the early binding fence within the caller's absolute budget."""
         try:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 raise TimeoutError
-            return await asyncio.wait_for(self._coherent_snapshot(db, preset_id), timeout=remaining), None
+            scoped = {"work_item_id": work_item_id} if work_item_id is not None else {}
+            return await asyncio.wait_for(self._coherent_snapshot(db, preset_id, **scoped), timeout=remaining), None
         except (TimeoutError, OSError, ValueError, OperationalError) as error:
             if db.in_transaction():
                 await db.rollback()
@@ -117,7 +118,7 @@ class MailRequestStallService:
     async def observe(self, db, preset_id, *, now: datetime, native_states: dict[int, str],
                       native_ok: bool, deadline: float | None = None,
                       native_fence: dict | None = None, native_baseline=_UNSET,
-                      native_failure: str | None = None) -> UnansweredRequestView:
+                      native_failure: str | None = None, work_item_id: int | None = None) -> UnansweredRequestView:
         """``deadline`` is an absolute monotonic loop time; omitted, the view gets its own full budget.
 
         ``native_fence`` is the native input fence the states were observed against. When given, it is
@@ -131,9 +132,10 @@ class MailRequestStallService:
             remaining = limit - loop.time()
             if remaining <= 0:
                 raise TimeoutError
+            scoped = {"work_item_id": work_item_id} if work_item_id is not None else {}
             return await asyncio.wait_for(
                 self._observe(db, preset_id, _naive_utc(now), native_states, native_ok, native_fence,
-                                native_baseline, native_failure),
+                                native_baseline, native_failure, **scoped),
                 timeout=remaining)
         except (TimeoutError, OSError, ValueError, OperationalError) as error:
             if db.in_transaction():
@@ -141,16 +143,38 @@ class MailRequestStallService:
             return UnansweredRequestView(items=[], complete=False, reason=self.failure_reason(error))
 
     @staticmethod
-    def _request_filters(preset_id):
+    def request_scope_filter(work_item_id):
+        linked_item = func.json_extract(MailMessage.payload, "$.work_item_id")
+        # Older requests without a proven item link can still affect the team.
+        return or_(linked_item.is_(None), func.json_type(MailMessage.payload, "$.work_item_id") != "integer",
+                   linked_item <= 0, linked_item == work_item_id)
+
+    @classmethod
+    def _request_filters(cls, preset_id, work_item_id=None):
         return (
             MailTeamMember.team_preset_id == preset_id,
             MailMessage.kind.in_(MAIL_REQUEST_KINDS),
             MailMessage.request_status == "pending",
             # Approval requests have their own window and timeout flow.
             func.json_extract(MailMessage.payload, "$.approval_request_id").is_(None),
+            *((cls.request_scope_filter(work_item_id),) if work_item_id is not None else ()),
         )
 
-    async def _candidates(self, db, preset_id, after=None):
+    async def request_fence(self, db, preset_id, work_item_id):
+        reply = aliased(MailMessage)
+        last_reply = select(func.max(reply.id)).where(
+            reply.thread_root_id == MailMessage.id, reply.sender_member_id == MailMessage.recipient_member_id,
+            reply.id > MailMessage.id, reply.kind.in_(("message", "answer")),
+            func.json_extract(reply.payload, "$.resolves_request_id").is_(None),
+        ).scalar_subquery()
+        rows = await db.execute(select(MailMessage.id, MailMessage.recipient_member_id,
+            func.json_extract(MailMessage.payload, "$.work_item_id"), last_reply)
+            .join(MailTeamMember, MailTeamMember.id == MailMessage.recipient_member_id)
+            .where(*self._request_filters(preset_id, work_item_id))
+            .order_by(MailMessage.id).limit(ANCESTRY_READ_BUDGET + 1))
+        return tuple(rows)
+
+    async def _candidates(self, db, preset_id, after=None, *, work_item_id=None):
         """One keyset page of pending roots, oldest first, strictly after the cursor ``after``.
 
         ``after`` is the (created_at, id) of the last root of the previous page. Returns the rows and
@@ -163,7 +187,7 @@ class MailRequestStallService:
                    MailTeamMember.display_name.label("recipient_name"),
                    MailTeamMember.team_slot_id.label("slot_id"), MailTeamMember.updated_at.label("member_updated"))
             .join(MailTeamMember, MailTeamMember.id == MailMessage.recipient_member_id)
-            .where(*self._request_filters(preset_id), MailMessage.thread_root_id.is_(None),
+            .where(*self._request_filters(preset_id, work_item_id), MailMessage.thread_root_id.is_(None),
                    # A plain reply by the addressed member in the request's own thread answers it.
                    # An answer that names another request (reserved resolves_request_id) does not.
                    ~exists().where(reply.sender_member_id == MailMessage.recipient_member_id,
@@ -178,13 +202,13 @@ class MailRequestStallService:
                                  .limit(CANDIDATE_PAGE))).all()
         return rows, len(rows) >= CANDIDATE_PAGE
 
-    async def _nested_ambiguous(self, db, preset_id, now, threshold_seconds) -> bool:
+    async def _nested_ambiguous(self, db, preset_id, now, threshold_seconds, *, work_item_id=None) -> bool:
         from datetime import timedelta
 
         found = await db.scalar(
             select(MailMessage.id)
             .join(MailTeamMember, MailTeamMember.id == MailMessage.recipient_member_id)
-            .where(*self._request_filters(preset_id), MailMessage.thread_root_id.is_not(None),
+            .where(*self._request_filters(preset_id, work_item_id), MailMessage.thread_root_id.is_not(None),
                    MailMessage.created_at <= now - timedelta(seconds=threshold_seconds))
             .limit(1))
         return found is not None
@@ -261,7 +285,7 @@ class MailRequestStallService:
         connection = await db.connection()
         return (await connection.get_raw_connection()).driver_connection
 
-    async def _coherent_snapshot(self, db, preset_id):
+    async def _coherent_snapshot(self, db, preset_id, *, work_item_id=None):
         """(native inputs by slot, identity by slot) proven to come from one unchanged database state.
 
         An attempt runs on one pinned physical connection that holds no open transaction (an open
@@ -276,6 +300,22 @@ class MailRequestStallService:
                 parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
             # A builder that cannot report identity cannot prove it: fail closed.
             raise _IncoherentRead("the native input builder does not report identity")
+        if work_item_id is not None:
+            # A short SQLite read transaction gives all native queries one committed snapshot.
+            # Independent progress commits do not invalidate it. Relevant binding changes are
+            # still compared against a fresh snapshot after the observation.
+            driver = await self._pinned_driver(db)
+            if driver.in_transaction:
+                raise _IncoherentRead("an open transaction can pin an old snapshot")
+            identity: dict = {}
+            await db.execute(text("BEGIN"))
+            try:
+                entries = await _team_inputs(db, preset_id, NATIVE_INPUT_ROWS, identity=identity)
+                if await self._pinned_driver(db) is not driver or not driver.in_transaction:
+                    raise _IncoherentRead("the observation was not pinned to one read transaction")
+                return {entry[0]: entry for entry in entries}, identity
+            finally:
+                await db.rollback()
         for _attempt in range(SNAPSHOT_ATTEMPTS):
             driver = await self._pinned_driver(db)
             if driver.in_transaction:
@@ -291,7 +331,7 @@ class MailRequestStallService:
                 return {entry[0]: entry for entry in entries}, identity
         raise _IncoherentRead("the native inputs kept changing")
 
-    async def _revalidate(self, db, preset_id, rows, native_fence, baseline, relevant_slots):
+    async def _revalidate(self, db, preset_id, rows, native_fence, baseline, relevant_slots, **scoped):
         """Entries still proven by ONE fresh coherent snapshot, and the reasons for dropping the rest.
 
         The snapshot is the last read of the view. Each entry needs: its addressee is the snapshot's
@@ -300,22 +340,26 @@ class MailRequestStallService:
         """
         if not relevant_slots:
             return [], set()
-        inputs, identity = await self._coherent_snapshot(db, preset_id)
+        inputs, identity = await self._coherent_snapshot(db, preset_id, **scoped)
         changed = {slot_id for slot_id in relevant_slots
                    if identity.get(slot_id) != baseline[1].get(slot_id)
                    or (native_fence is not None and inputs.get(slot_id) != native_fence.get(slot_id))}
         return [row for row in rows if row.slot_id not in changed], {"fence_changed"} if changed else set()
 
     async def _observe(self, db, preset_id, now, native_states, native_ok,
-                       native_fence=None, native_baseline=_UNSET, native_failure=None) -> UnansweredRequestView:
-        threshold = int(settings.mail_request_unanswered_seconds)
-        page, more = await self._candidates(db, preset_id)
+                       native_fence=None, native_baseline=_UNSET, native_failure=None,
+                       work_item_id=None) -> UnansweredRequestView:
+        scoped = {"work_item_id": work_item_id} if work_item_id is not None else {}
+        preset = await db.get(AgentTeamPreset, preset_id, populate_existing=True)
+        override = preset.mail_request_unanswered_seconds if preset is not None else None
+        threshold = override if override is not None else settings.mail_request_unanswered_seconds
+        page, more = await self._candidates(db, preset_id, **scoped)
         reasons: set[str] = {native_failure} if native_failure else set()
-        if await self._nested_ambiguous(db, preset_id, now, threshold):
+        if await self._nested_ambiguous(db, preset_id, now, threshold, **scoped):
             reasons.add("ambiguous_legacy_request")
         before = dict(await self._signatures(db, {row.recipient_member_id for row in page}))
         # None is a failed early capture: untrusted, and never replaced by a baseline taken now.
-        baseline = (await self._coherent_snapshot(db, preset_id)) if native_baseline is _UNSET else native_baseline
+        baseline = (await self._coherent_snapshot(db, preset_id, **scoped)) if native_baseline is _UNSET else native_baseline
 
         # Candidates are examined oldest first, page after page. A root proven answered is dropped: it is
         # neither evaluated nor counted. Every other examined root is unresolved, and the first
@@ -363,7 +407,7 @@ class MailRequestStallService:
                 if not more:
                     break
                 last = page[-1]
-                page, more = await self._candidates(db, preset_id, (last.created_at, last.id))
+                page, more = await self._candidates(db, preset_id, (last.created_at, last.id), **scoped)
                 for member_id, signature in (await self._signatures(
                         db, {row.recipient_member_id for row in page})).items():
                     before.setdefault(member_id, signature)
@@ -384,7 +428,8 @@ class MailRequestStallService:
         if baseline is None:
             stable, dropped = [], {native_failure or "native_unknown"}
         else:
-            stable, dropped = await self._revalidate(db, preset_id, stable, native_fence, baseline, relevant_slots)
+            stable, dropped = await self._revalidate(db, preset_id, stable, native_fence, baseline, relevant_slots,
+                                                     **scoped)
         reasons |= dropped
         omitted = max(0, len(stable) - ENTRY_LIMIT)
         if omitted:

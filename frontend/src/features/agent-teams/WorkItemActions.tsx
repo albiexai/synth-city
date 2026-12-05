@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertCircle, GitPullRequest, RotateCcw, XCircle } from 'lucide-react'
 import { formatServerTime } from '@/lib/serverTime'
+import { useNow } from '@/features/factory/sessionEvidence'
+import { QueuedHandoffDetails } from './QueuedHandoffDetails'
+import { hasLiveQueuedHandoff } from './queuedHandoff'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -165,6 +168,7 @@ export function WorkItemActions({
   const [actionSaving, setActionSaving] = useState(false)
   const [workspaceLoading, setWorkspaceLoading] = useState(false)
   const revisionRequestIdRef = useRef(0)
+  const now = useNow()
   const itemId = item?.id ?? null
   const revisionVersion = item
     ? JSON.stringify([
@@ -313,7 +317,13 @@ export function WorkItemActions({
                 </div>
               )}
               {actionResult && <p role="status" className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm">{actionResult}</p>}
-              {item.handoff_state && (
+              {hasLiveQueuedHandoff(item, now) && (
+                <section aria-label="Queued handoff" className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-4">
+                  <h3 className="mb-2 text-sm font-medium">Queued handoff</h3>
+                  <QueuedHandoffDetails item={item} now={now} targetName={handoffTargetName} />
+                </section>
+              )}
+              {item.handoff_state && item.handoff_state !== 'queued' && (
                 <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-4 text-sm">
                   <span className="font-medium">{ownerName ?? 'Current owner'}</span>
                   <span className="mx-2 text-muted-foreground">→ {readableCode(item.handoff_state)} handoff →</span>

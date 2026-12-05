@@ -1,0 +1,327 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' show SemanticsAction;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/main.dart';
+
+import 'overflow_actions.dart';
+import 'overview_campaign_fixture.dart';
+
+class _Transport implements FactoryTransport {
+  final replies = Queue<FutureOr<FactoryResponse> Function()>();
+  final visits = <Uri>[];
+  FutureOr<FactoryResponse> Function(Uri)? campaignRead;
+
+  @override
+  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+    if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path == campaignListPath || uri.path.endsWith('/summary')) {
+      if (campaignRead != null) return campaignRead!(uri);
+      if (uri.path == campaignListPath) return liveCampaignPage(const []);
+      throw StateError('Unexpected read: $uri');
+    }
+    visits.add(uri);
+    return replies.removeFirst()();
+  }
+
+  @override
+  void close() {}
+}
+
+FactoryResponse counts(int attention) => FactoryResponse(
+  200,
+  utf8.encode(
+    jsonEncode({
+      'schema_version': 1,
+      'generated_at': '2026-01-01T10:00:00Z',
+      'counts': {
+        'total': attention,
+        'attention': attention,
+        'queued': 0,
+        'active': 0,
+        'review': 0,
+        'unknown': 0,
+        'finished': 0,
+      },
+    }),
+  ),
+);
+
+Finder _tile(String category) => find.byKey(ValueKey('tile-$category'));
+
+void _expectAttention(int count) {
+  expect(
+    find.descendant(of: _tile('attention'), matching: find.text('$count')),
+    findsOneWidget,
+  );
+}
+
+Future<void> open(WidgetTester t, _Transport transport) async {
+  final start = t.binding.clock.now();
+  final observed = DateTime.utc(2026, 1, 1, 10);
+  await t.pumpWidget(
+    SynthMobile(
+      client: FactoryClient(
+        transport: transport,
+        now: () => observed.add(t.binding.clock.now().difference(start)),
+      ),
+    ),
+  );
+  await t.pumpAndSettle();
+}
+
+Future<void> switchTo(WidgetTester t, String origin) async {
+  await chooseOverflow(t, 'Change controller');
+  await t.pumpAndSettle();
+  await t.enterText(find.byType(TextField), origin);
+  await t.tap(find.text('Connect'));
+  await t.pumpAndSettle();
+}
+
+void main() {
+  for (final leaveTab in [true, false]) {
+    testWidgets('interrupted Overview discovery resumes ($leaveTab)', (t) async {
+      final page = Completer<FactoryResponse>();
+      final discoveries = <Uri>[];
+      final transport = _Transport()
+        ..replies.addAll([
+          () => counts(5),
+          if (leaveTab)
+            () => FactoryResponse(200, utf8.encode('{"presets":[]}')),
+          () => counts(7),
+        ])
+        ..campaignRead = (uri) {
+          discoveries.add(uri);
+          if (discoveries.length == 1) return page.future;
+          return liveCampaignPage([]);
+        };
+      await open(t, transport);
+      _expectAttention(5);
+      final lifecycle = t.binding.handleAppLifecycleStateChanged;
+      if (leaveTab) {
+        await t.tap(find.byKey(const ValueKey('nav-teams')));
+        await t.pumpAndSettle();
+      } else {
+        lifecycle(AppLifecycleState.paused);
+      }
+      page.complete(liveCampaignPage([liveCampaignRow(1, 1)], next: 'next'));
+      await t.pumpAndSettle();
+      expect(discoveries, hasLength(1));
+      if (leaveTab) {
+        await t.tap(find.byKey(const ValueKey('nav-overview')));
+      } else {
+        lifecycle(AppLifecycleState.resumed);
+      }
+      await t.pumpAndSettle();
+      expect(discoveries, hasLength(2));
+      expect(discoveries.last.queryParameters.containsKey('cursor'), isFalse);
+      _expectAttention(7);
+    });
+  }
+
+  testWidgets(
+    'overview actions and counts stay accessible at large scale after rotation',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(390, 844);
+      t.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(t.view.reset);
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+      final transport = _Transport()..replies.add(() => counts(5));
+      await open(t, transport);
+      addTearDown(t.platformDispatcher.clearPlatformBrightnessTestValue);
+      for (final mode in Brightness.values) {
+        t.platformDispatcher.platformBrightnessTestValue = mode;
+        await t.pumpAndSettle();
+        final overview = find.byKey(const ValueKey('nav-overview'));
+        expect(Theme.of(t.element(overview)).brightness, mode);
+        for (final size in [const Size(390, 844), const Size(844, 390)]) {
+          t.view.physicalSize = size;
+          await t.pumpAndSettle();
+          await t.ensureVisible(_tile('attention'));
+          await t.pumpAndSettle();
+          expect(t.takeException(), isNull);
+          expect(
+            find.bySemanticsLabel('Needs attention, 5, open work items'),
+            findsOneWidget,
+          );
+          await expectLater(t, meetsGuideline(labeledTapTargetGuideline));
+          // A scrolled viewport clips partial rows at its edges. Measure the
+          // complete targets, not the visible sliver of a neighbouring row.
+          for (final target in [
+            _tile('attention'),
+            find.byTooltip('More options'),
+            for (final tab in ['overview', 'work', 'teams', 'campaigns'])
+              find.byKey(ValueKey('nav-$tab')),
+          ]) {
+            final box = t.getSize(target);
+            expect(
+              box.shortestSide,
+              greaterThanOrEqualTo(48),
+              reason: '$target',
+            );
+          }
+          await expectLater(t, meetsGuideline(textContrastGuideline));
+        }
+      }
+      expect(transport.visits, hasLength(1));
+    },
+  );
+
+  testWidgets('pull, then automatic retry respect the factory deadline', (
+    t,
+  ) async {
+    final transport = _Transport()
+      ..replies.addAll([
+        () => counts(5),
+        () => const FactoryResponse(429, [], retryAfter: '7200'),
+        () => counts(7),
+      ]);
+    await open(t, transport);
+    await t.drag(find.byType(RefreshIndicator), const Offset(0, 360));
+    await t.pumpAndSettle();
+    expect(find.text('Stale'), findsOneWidget);
+    expect(find.textContaining('Rate limited'), findsOneWidget);
+    _expectAttention(5);
+    await t.drag(find.byType(RefreshIndicator), const Offset(0, 360));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(minutes: 59));
+    expect(transport.visits, hasLength(2));
+    await t.pump(const Duration(minutes: 1));
+    await t.pumpAndSettle();
+    expect(transport.visits, hasLength(3));
+    _expectAttention(7);
+    expect(find.textContaining('Rate limited'), findsNothing);
+  });
+
+  testWidgets('a zero observation is data; an unsuccessful first read is not', (
+    t,
+  ) async {
+    final transport = _Transport()
+      ..replies.addAll([() => FactoryResponse(503, []), () => counts(0)]);
+    await open(t, transport);
+    expect(find.text('Overview unavailable'), findsOneWidget);
+    expect(_tile('attention'), findsNothing);
+    await t.tap(find.text('Retry'));
+    await t.pumpAndSettle();
+    _expectAttention(0);
+    expect(find.text('Overview unavailable'), findsNothing);
+  });
+
+  testWidgets('a first-read backoff disables Retry until the shared deadline', (
+    t,
+  ) async {
+    final transport = _Transport()
+      ..replies.addAll([
+        () => const FactoryResponse(429, [], retryAfter: '60'),
+        () => counts(4),
+      ]);
+    await open(t, transport);
+    expect(find.textContaining('Rate limited'), findsOneWidget);
+    final retry = find.text('Retry');
+    expect(
+      t.getSemantics(retry).getSemanticsData().hasAction(SemanticsAction.tap),
+      isFalse,
+    );
+    await t.tap(retry);
+    await t.pump(const Duration(seconds: 59));
+    expect(transport.visits, hasLength(1));
+    await t.pump(const Duration(seconds: 1));
+    await t.pumpAndSettle();
+    _expectAttention(4);
+    expect(transport.visits, hasLength(2));
+  });
+
+  for (final failure in ['disconnect', '503']) {
+    testWidgets(
+      '$failure retains counts and original last successful read; refresh recovers',
+      (t) async {
+        final transport = _Transport()
+          ..replies.addAll([
+            () => counts(12),
+            () => failure == '503'
+                ? FactoryResponse(503, [])
+                : throw const SocketException('disconnected'),
+            () => counts(9),
+          ]);
+        await open(t, transport);
+        final read = find.byWidgetPredicate(
+          (w) =>
+              w is Tooltip &&
+              (w.message ?? '').startsWith('Last successful read:'),
+        );
+        final stamp = t.widget<Tooltip>(read).message!;
+        await t.pump(const Duration(seconds: 5));
+        await refreshVisible(t);
+        _expectAttention(12);
+        expect(find.text('Stale'), findsOneWidget);
+        expect(find.byTooltip(stamp), findsOneWidget);
+        await refreshVisible(t);
+        _expectAttention(9);
+        expect(find.text('Live'), findsOneWidget);
+      },
+    );
+  }
+
+  testWidgets(
+    'switch to protected origin clears data and cannot retry after 401',
+    (t) async {
+      final transport = _Transport()
+        ..replies.addAll([() => counts(12), () => FactoryResponse(401, [])]);
+      await open(t, transport);
+      _expectAttention(12);
+      await switchTo(t, 'https://second.invalid');
+      await t.pump(const Duration(hours: 2));
+      expect(find.text('Sign-in required'), findsOneWidget);
+      expect(_tile('attention'), findsNothing);
+      expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
+      expect(find.text('Overview unavailable'), findsNothing);
+      await expectRefreshDisabled(t);
+      await t.tap(find.text('Change controller'));
+      await t.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+      expect(transport.visits.map((uri) => uri.host), [
+        '127.0.0.1',
+        'second.invalid',
+      ]);
+    },
+  );
+
+  testWidgets('401 at the same origin also removes the last observation', (
+    t,
+  ) async {
+    final transport = _Transport()
+      ..replies.addAll([() => counts(2), () => FactoryResponse(401, [])]);
+    await open(t, transport);
+    await refreshVisible(t);
+    expect(find.text('Sign-in required'), findsOneWidget);
+    expect(_tile('attention'), findsNothing);
+    expect(find.textContaining('Stale'), findsNothing);
+  });
+
+  testWidgets('late response from old origin cannot replace new observation', (
+    t,
+  ) async {
+    final delayed = Completer<FactoryResponse>();
+    final transport = _Transport()
+      ..replies.addAll([
+        () => counts(12),
+        () => delayed.future,
+        () => counts(3),
+      ]);
+    await open(t, transport);
+    await chooseOverflow(t, 'Refresh');
+    await expectRefreshDisabled(t);
+    await switchTo(t, 'https://next.invalid');
+    delayed.complete(counts(99));
+    await t.pumpAndSettle();
+    _expectAttention(3);
+    expect(find.text('99'), findsNothing);
+    expect(transport.visits, hasLength(3));
+  });
+}

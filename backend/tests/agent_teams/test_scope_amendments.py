@@ -1,4 +1,6 @@
 """Healthy amendments and submitted-revision exits use disposable authority."""
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,19 +10,23 @@ import subprocess
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, select, update
+from sqlalchemy.sql.dml import Update
 
 from app.api.v1 import agent_mail
 from app.config import settings
 from app.models.database import (
-    AgentTeamPreset, GithubApprovalRequest, MailAgentSession, TeamGithubScope,
+    AgentTeamPreset, GithubApprovalRequest, GithubWorkItem, MailAgentSession, TeamGithubScope,
     GithubWorkspace, MailMessage,
 )
 from app.models.schemas import MailApprovalRequestCreate, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
-from app.services.github_client import GithubCommitSnapshot, github_client
+from app.services.github_app_auth_service import github_app_auth_service
+from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubTreeEntry, github_client
 from app.services.github_verification_service import github_verification_service
 from app.services.github_dispatch_service import github_dispatch_service
+from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.github_work_item_projection import _work_item_response
 from app.utils import peer_process
 from app.database import Base, configure_sqlite_connection
 from tests.agent_mail.test_api import _dispatch_approval_fixture
@@ -29,10 +35,9 @@ from tests.agent_teams.test_github_verification_service import (
 )
 
 
-@pytest_asyncio.fixture
-async def db(request, tmp_path):
+@asynccontextmanager
+async def _amendment_database(tmp_path, mode=None):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    mode = getattr(request, 'param', None)
     url = (f"sqlite+aiosqlite:///{tmp_path / 'authority.sqlite'}"
         if mode in {'concurrent', 'concurrent_wal'} else 'sqlite+aiosqlite:///:memory:')
     engine = create_async_engine(url)
@@ -41,15 +46,32 @@ async def db(request, tmp_path):
         def configure(dbapi_conn, _):
             configure_sqlite_connection(dbapi_conn)
 
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-        yield session
-    await engine.dispose()
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            yield session
+    finally:
+        await engine.dispose()
 
 
 @pytest_asyncio.fixture
-async def healthy_attempt(db, monkeypatch, tmp_path):
+async def db(request, tmp_path):
+    async with _amendment_database(tmp_path, getattr(request, "param", None)) as session:
+        yield session
+
+
+@asynccontextmanager
+async def _amendment_case(tmp_path_factory):
+    """Give each row the state that function-scoped fixtures provided."""
+    tmp_path = tmp_path_factory.mktemp("amendment")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(github_rate_limit_service, "_observations", OrderedDict())
+        async with _amendment_database(tmp_path) as db:
+            yield db, tmp_path, monkeypatch
+
+
+async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
@@ -76,9 +98,19 @@ async def healthy_attempt(db, monkeypatch, tmp_path):
     db.add(workspace)
     await db.commit()
     session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == members[1].id))
+    plan_metadata = {"allowed_paths": ["src/base.py"]}
+    if variant == "with_companion":
+        from app.services import companion_paths
+        monkeypatch.setattr(companion_paths, "load_map", lambda: {
+            "src/base.py": [{"path": "src/added.py", "kind": "test"}],
+        })
+    elif variant == "without_paths":
+        plan_metadata = {}
+    elif variant == "intended_paths":
+        plan_metadata = {"intended_paths": ["src/base.py"]}
     response = await agent_mail.request_work_item_approval(MailApprovalRequestCreate(
         work_item_id=item.id, dispatch_nonce=item.dispatch_nonce, summary="Initial closed scope",
-        plan_metadata={"allowed_paths": ["src/base.py"]}), session, db)
+        plan_metadata=plan_metadata), session, db)
     approval = await db.get(GithubApprovalRequest, response.id)
     await github_approval_service.decide(db, item, authenticated_leader_member_id=members[0].id,
         decision="approved", reason="Fixture initial decision", request_id=approval.id)
@@ -96,6 +128,11 @@ async def healthy_attempt(db, monkeypatch, tmp_path):
         workspace=workspace, head=head, tree=tree, pull=pull, repo=repo, approval=approval)
 
 
+@pytest_asyncio.fixture
+async def healthy_attempt(db, monkeypatch, tmp_path, request):
+    return await _make_healthy_attempt(db, monkeypatch, tmp_path, getattr(request, "param", None))
+
+
 def amendment(a, paths=None):
     return dict(authenticated_owner_member_id=a.owner.id, authenticated_owner_slot_id=a.item.owner_slot_id,
         dispatch_nonce=a.item.dispatch_nonce, phase="implementation", execution_target="workspace",
@@ -105,6 +142,7 @@ def amendment(a, paths=None):
         tool_fallbacks={}, lease_token="synthetic-lease")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_healthy_amendment_before_pr_is_a_new_pending_round_and_replays(db, healthy_attempt):
     a = healthy_attempt
@@ -125,22 +163,34 @@ async def test_healthy_amendment_before_pr_is_a_new_pending_round_and_replays(db
     assert before == (a.item.dispatch_nonce, a.item.owner_slot_id, a.workspace.lease_token)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("count,allowed", [(16, True), (17, False)])
-async def test_added_path_cap_is_enforced_on_unique_normalized_paths(db, healthy_attempt, count, allowed):
+async def test_added_path_cap_is_enforced_on_unique_normalized_paths(tmp_path_factory):
+    for limit, count, allowed in ((16, 16, True), (16, 17, False), (1, 1, True), (1, 2, False)):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_added_path_cap_is_enforced_on_unique_normalized_paths(
+                db, healthy_attempt, limit, count, allowed,
+            )
+
+
+async def _assert_added_path_cap_is_enforced_on_unique_normalized_paths(db, healthy_attempt, limit, count, allowed):
     a = healthy_attempt
+    a.scope.max_amendment_added_paths = limit
+    await db.commit()
     paths = ["src/base.py"] + [f"src/add-{n}.py" for n in range(count)]
     paths += paths  # Duplicate spellings consume no extra path budget.
     if allowed:
         revision, _, _ = await github_approval_service.create_scope_amendment_request(
             db, a.item, a.scope, **amendment(a, paths))
-        assert len(revision.allowed_paths) == 17
+        assert len(revision.allowed_paths) == limit + 1
     else:
         with pytest.raises(GithubApprovalError, match="amendment_added_path_limit"):
             await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a, paths))
         assert a.item.approval_round_count == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_amendment_approval_needs_separate_delivered_owner_activation_and_preserves_held_edits(
     db, healthy_attempt
@@ -171,6 +221,7 @@ async def test_amendment_approval_needs_separate_delivered_owner_activation_and_
     assert (a.repo / "src/base.py").read_text() == held and a.workspace.leased_item_id == a.item.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_amendment_cannot_be_approved_after_local_head_moves(db, healthy_attempt):
     a = healthy_attempt
@@ -187,6 +238,514 @@ async def test_scope_amendment_cannot_be_approved_after_local_head_moves(db, hea
             request_id=approval.id)
     await db.refresh(approval)
     assert approval.status == "pending" and a.item.active_scope_revision == 0
+
+
+async def initial_path_merge_case(db, a, monkeypatch, *, extra_file=False):
+    from app.services import github_head_acceptance_service
+
+    # This fixture exercises the ordinary auto-merge path after a green, accepted head.
+    monkeypatch.setattr(github_head_acceptance_service, "gate_note", AsyncMock(return_value=None))
+    a.scope.merge_policy = "auto"
+    a.item.dispatch_status = "ready_for_review"
+    a.item.dispatch_base_ref = "origin/release/v4.1"
+    a.item.pr_number = 5
+    a.item.last_verified_sha = a.head
+    base_tip, common_sha, common_tree = "a" * 40, "b" * 40, "c" * 40
+    a.pull["base"]["sha"] = base_tip
+    a.pull["draft"] = False
+    client = _Client(pull=a.pull, check_runs=green_runs(a.head), combined_status={"state": "success", "statuses": []})
+    # The PR already inherited integration.py, and the base tip has moved again. Only the
+    # merge base has the right contents for this comparison.
+    inherited = GithubTreeEntry("src/integration.py", "100644", "blob", "d" * 40)
+    owned = GithubTreeEntry("src/base.py", "100644", "blob", "e" * 40)
+    common = {inherited.path: inherited}
+    head = {**common, owned.path: owned}
+    if extra_file:
+        extra = GithubTreeEntry("src/added.py", "100644", "blob", "f" * 40)
+        head[extra.path] = extra
+    snapshots = {a.head: a.tree, common_sha: common_tree}
+    trees = {a.tree: head, common_tree: common}
+    client.get_merge_base = AsyncMock(return_value=common_sha)
+    client.get_commit_snapshot = AsyncMock(side_effect=lambda _, __, sha, **kw: GithubCommitSnapshot(sha, snapshots[sha]))
+    client.get_recursive_tree = AsyncMock(side_effect=lambda _, __, sha, **kw: trees[sha])
+    await db.commit()
+    return client, base_tip
+
+
+async def register_initial_pull(db, a, client, monkeypatch, route):
+    a.item.pr_number = a.item.last_verified_sha = None
+    a.item.dispatch_status = "dispatched"
+    client.pull["draft"] = True
+    if route == "pr_ready":
+        a.scope.github_auth_mode = "app"
+        a.scope.github_app_installation_id = 55
+        client.pull["user"] = {"login": "deck[bot]"}
+        monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
+        monkeypatch.setattr(github_app_auth_service, "require_configuration", lambda **kw: None)
+        monkeypatch.setattr(github_app_auth_service, "mint_repository_token", AsyncMock(return_value="app-token"))
+        client.get_ref = AsyncMock(return_value={"ref": f"refs/heads/{a.item.dispatch_head_ref}"})
+        client.list_pulls_for_head = AsyncMock(return_value=[])
+        client.create_pull = AsyncMock(return_value=client.pull)
+        client.get_pull = AsyncMock(return_value=client.pull)
+        await db.commit()
+        await github_verification_service.report_pr_ready(
+            db, a.item, a.scope, a.item.dispatch_head_ref, a.workspace.lease_token, client)
+    else:
+        await db.commit()
+        await github_verification_service.report_pr_opened(db, a.item, a.scope, client.pull["number"], client)
+
+
+@pytest.mark.asyncio
+async def test_pr_registration_shows_initial_paths_next_to_ci(tmp_path_factory):
+    for route in ('pr_opened', 'pr_ready'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_pr_registration_shows_initial_paths_next_to_ci(
+                db, healthy_attempt, monkeypatch, route,
+            )
+
+
+async def _assert_pr_registration_shows_initial_paths_next_to_ci(db, healthy_attempt, monkeypatch, route):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    await register_initial_pull(db, a, client, monkeypatch, route)
+    await db.refresh(a.item)
+    assert a.item.dispatch_status == "verifying"
+    assert _work_item_response(a.item, a.scope).status_note == "initial_paths_out_of_scope: 'src/added.py'"
+    a.item.status_note = "GitHub checks are still running."
+    note = _work_item_response(a.item, a.scope).status_note
+    assert "GitHub checks are still running." in note and "src/added.py" in note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("healthy_attempt", ["with_companion"], indirect=True)
+async def test_registration_groups_changed_files_by_approved_first_plan(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, base = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    read_tree = client.get_recursive_tree.side_effect
+    outside = GithubTreeEntry("src/outside.py", "100644", "blob", "c" * 40)
+
+    def tree_with_outside(owner, repo, sha, **kwargs):
+        tree = read_tree(owner, repo, sha, **kwargs)
+        return {**tree, outside.path: outside} if sha == a.tree else tree
+
+    client.get_recursive_tree.side_effect = tree_with_outside
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    expected = {
+        "head_sha": a.head, "base_sha": base, "in_scope": ["src/base.py"],
+        "approved_companions": ["src/added.py"], "outside_scope": ["src/outside.py"],
+        "note": "initial_paths_out_of_scope: 'src/outside.py'",
+    }
+    assert a.item.initial_paths_readiness["comparison"] == expected
+    # A record written before comparisons were stored must refresh at the same head.
+    a.item.initial_paths_readiness = {"head": a.head, "base": base, "note": expected["note"]}
+    await db.commit()
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    await db.refresh(a.item)
+    assert a.item.initial_paths_readiness["comparison"] == expected
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_pr_registration_reports_an_inconclusive_comparison_if_the_pr_changes(tmp_path_factory):
+    for side in ('head', 'base'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_pr_registration_reports_an_inconclusive_comparison_if_the_pr_changes(
+                db, healthy_attempt, monkeypatch, side,
+            )
+
+
+async def _assert_pr_registration_reports_an_inconclusive_comparison_if_the_pr_changes(
+    db, healthy_attempt, monkeypatch, side,
+):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    changed = {**client.pull, side: {**client.pull[side], "sha": "f" * 40}}
+    client.get_pull = AsyncMock(side_effect=[client.pull, changed])
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    assert _work_item_response(a.item, a.scope).status_note == (
+        "initial_paths_inconclusive: the PR changed during the comparison."
+    )
+    assert a.item.initial_paths_readiness.get("comparison") is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_pr_registration_cannot_publish_the_note_after_the_item_head_moves(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    original_pull = client.get_pull
+
+    async def advance_head(*args):
+        pull = await original_pull(*args)
+        if client.pull_calls == 2:
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == a.item.id)
+                             .values(verification_head_sha="1" * 40).execution_options(synchronize_session=False))
+            await db.commit()
+        return pull
+
+    client.get_pull = advance_head
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    await db.refresh(a.item)
+    assert a.item.verification_head_sha == "1" * 40
+    assert a.item.initial_paths_readiness is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_pr_registration_shows_inconclusive_note_for_unverifiable_plan(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    root = await db.get(MailMessage, a.approval.request_message_id)
+    root.payload = {**root.payload, "summary": "Changed after approval"}
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    assert _work_item_response(a.item, a.scope).status_note == (
+        "initial_paths_inconclusive: the approved first plan could not be verified."
+    )
+    client.get_merge_base.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_work_item_note_hides_readiness_for_an_older_verification_head(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    assert "src/added.py" in _work_item_response(a.item, a.scope).status_note
+    a.item.verification_head_sha = "1" * 40
+    a.item.status_note = "GitHub checks are still running."
+    assert _work_item_response(a.item, a.scope).status_note == "GitHub checks are still running."
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_verification_refreshes_the_readiness_note_for_the_new_head(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    new_head, new_tree = "1" * 40, "2" * 40
+    snapshot, tree = client.get_commit_snapshot.side_effect, client.get_recursive_tree.side_effect
+    client.get_commit_snapshot.side_effect = lambda owner, repo, sha, **kw: (
+        GithubCommitSnapshot(new_head, new_tree) if sha == new_head else snapshot(owner, repo, sha, **kw))
+    client.get_recursive_tree.side_effect = lambda owner, repo, sha, **kw: (
+        {p: e for p, e in tree(owner, repo, a.tree, **kw).items() if p != "src/added.py"}
+        if sha == new_tree else tree(owner, repo, sha, **kw))
+    client.pull["head"]["sha"] = new_head
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    await db.refresh(a.item)
+    assert a.item.verification_head_sha == a.item.initial_paths_readiness["head"] == new_head
+    assert a.item.initial_paths_readiness["note"] is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_verification_rechecks_a_moved_base_at_the_same_head(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    assert "src/added.py" in _work_item_response(a.item, a.scope).status_note
+
+    # The base now includes this commit, so there are no new PR paths to report.
+    client.pull["base"]["sha"] = "1" * 40
+    client.get_merge_base.return_value = a.head
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    await db.refresh(a.item)
+    assert a.item.initial_paths_readiness == {
+        "head": a.head, "base": "1" * 40, "note": None,
+        "comparison": {"head_sha": a.head, "base_sha": "1" * 40, "note": None,
+                       "in_scope": [], "approved_companions": [], "outside_scope": []},
+    }
+    assert "initial_paths_out_of_scope" not in (_work_item_response(a.item, a.scope).status_note or "")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_gate_merges_in_scope_head_with_base_only_files(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, base_tip = await initial_path_merge_case(db, a, monkeypatch)
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    client.get_merge_base.assert_awaited_once_with("o", "approval", base_tip, a.head, token=None)
+    assert a.item.dispatch_status == "merged" and client.merge_head_shas == [a.head]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_stale_initial_fence_refuses_recorded_attempt_before_fallback(db, healthy_attempt, monkeypatch):
+    from app.models.database import GithubMergeAttempt
+    from app.services import github_merge_attempt_service as merge_attempts
+
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    service = github_verification_service
+    begin = AsyncMock(wraps=merge_attempts.begin)
+    fallback = AsyncMock()
+    fence_read = AsyncMock(return_value=False)
+    read_approval = service._approval_gate_reason
+
+    async def approval_reason(*args):
+        if begin.await_count:
+            monkeypatch.setattr(db, "scalar", fence_read)
+            return "approval is no longer current"
+        return await read_approval(*args)
+
+    monkeypatch.setattr(merge_attempts, "begin", begin)
+    monkeypatch.setattr(service, "_approval_gate_reason", approval_reason)
+    monkeypatch.setattr(service, "_fallback_to_human_merge", fallback)
+
+    await service.process_scope(db, a.scope, client=client)
+
+    begin.assert_awaited_once()
+    fence_read.assert_awaited_once()
+    fallback.assert_not_awaited()
+    assert client.merge_calls == 0
+    (attempt,) = (await db.scalars(select(GithubMergeAttempt))).all()
+    assert (attempt.status, attempt.reason) == ("refused", "authority_changed")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_gate_holds_extra_file_until_approved_amendment(db, healthy_attempt, monkeypatch):
+    from app.services.github_ci_watch_service import github_ci_watch_service
+
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    first_plan_note = a.item.initial_paths_readiness.copy()
+    assert "src/added.py" in _work_item_response(a.item, a.scope).status_note
+    a.item.dispatch_status = "ready_for_review"
+    a.item.last_verified_sha = a.head
+    client.pull["draft"] = False
+    await db.commit()
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    assert client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
+    assert a.item.status_note == "initial_paths_out_of_scope: 'src/added.py'"
+
+    revision, approval, _ = await github_approval_service.create_scope_amendment_request(
+        db, a.item, a.scope, **amendment(a))
+    await github_approval_service.ensure_continuation_request_message(db, a.item, approval, revision)
+    await github_approval_service.decide_continuation(db, a.item, authenticated_leader_member_id=a.leader.id,
+        decision="approved", reason="Approve adding src/added.py", request_id=approval.id)
+    await github_approval_service.ensure_continuation_decision_message(db, a.item, approval, revision)
+    await github_approval_service.deliver_approved_continuation(db, a.item, approval, revision)
+    await github_dispatch_service.activate_continuation_revision(db, a.item, a.scope, revision,
+        authenticated_owner_member_id=a.owner.id, authenticated_owner_slot_id=a.owner.team_slot_id,
+        dispatch_nonce=a.item.dispatch_nonce, lease_token=a.workspace.lease_token)
+    assert "initial_paths_out_of_scope" not in _work_item_response(a.item, a.scope).status_note
+    monkeypatch.setattr(client, "get_pull", AsyncMock(return_value=client.pull))
+    await github_verification_service.submit_continuation_completion(
+        db, a.item, a.scope, authenticated_owner_member_id=a.owner.id,
+        authenticated_owner_slot_id=a.owner.team_slot_id, revision_number=revision.revision,
+        dispatch_nonce=a.item.dispatch_nonce, current_head_sha=a.head, result_summary="Reviewed the amended paths",
+        evidence={}, lease_token=a.workspace.lease_token, client=client)
+    assert a.item.initial_paths_readiness is None
+    # A stored first-plan result must stay hidden after the amendment submits for verification.
+    a.item.initial_paths_readiness = first_plan_note
+    assert "initial_paths_out_of_scope" not in (_work_item_response(a.item, a.scope).status_note or "")
+    await db.refresh(a.item)
+    await bind_submitted_review(db, a, revision)
+    await require_jobs(db, a, monkeypatch)
+    await settle_accepted(db, a, await record_accepted(db, a))
+
+    monkeypatch.setattr(github_ci_watch_service, "_wake", AsyncMock(return_value=True))
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    await db.refresh(a.item)
+    await db.refresh(revision)
+    assert a.item.active_scope_revision == revision.revision
+    assert a.item.dispatch_status == "merged", a.item.status_note
+    assert client.merge_head_shas == [a.head] and client.get_merge_base.await_count == 2
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_gate_uses_only_the_boundary_in_the_approved_plan(tmp_path_factory):
+    for variant in ('with_companion', 'without_paths'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path, variant=variant)
+            await _assert_initial_path_gate_uses_only_the_boundary_in_the_approved_plan(
+                db, healthy_attempt, monkeypatch,
+            )
+
+
+async def _assert_initial_path_gate_uses_only_the_boundary_in_the_approved_plan(db, healthy_attempt, monkeypatch):
+    from app.services import companion_paths
+
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+
+    def map_unavailable():
+        pytest.fail("Merge authority must come from the approved copy of the plan")
+
+    monkeypatch.setattr(companion_paths, "load_map", map_unavailable)
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    assert a.item.dispatch_status == "merged" and client.merge_head_shas == [a.head]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_gate_holds_when_the_comparison_cannot_be_proved(tmp_path_factory):
+    for missing in ('base', 'tree', 'plan', 'changed_base', 'changed_plan'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_initial_path_gate_holds_when_the_comparison_cannot_be_proved(
+                db, healthy_attempt, monkeypatch, missing,
+            )
+
+
+async def _assert_initial_path_gate_holds_when_the_comparison_cannot_be_proved(db, healthy_attempt, monkeypatch, missing):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    if missing == "base":
+        del client.pull["base"]["sha"]
+    elif missing == "tree":
+        client.get_recursive_tree.side_effect = GithubClientResponseError("recursive tree truncated")
+    elif missing in {"plan", "changed_plan"}:
+        root = await db.get(MailMessage, a.approval.request_message_id)
+        tampered = {**root.payload, "plan_metadata": {"allowed_paths": ["src/added.py"]}}
+        if missing == "plan":
+            root.payload = tampered
+            await db.commit()
+        else:
+            read_pull = client.get_pull
+
+            async def change_plan_on_final_read(*args):
+                if client.pull_calls == 1:
+                    await db.execute(update(MailMessage).where(MailMessage.id == root.id)
+                                     .values(payload=tampered).execution_options(synchronize_session=False))
+                    await db.commit()
+                return await read_pull(*args)
+
+            client.get_pull = change_plan_on_final_read
+    else:
+        moved = {**client.pull, "base": {**client.pull["base"], "sha": "1" * 40}}
+        client.get_pull = AsyncMock(side_effect=[client.pull, moved])
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    assert a.item.dispatch_status == "ready_for_review" and client.merge_calls == 0
+    assert a.item.status_note.startswith("initial_paths_inconclusive:")
+    if missing == "plan":
+        assert client.pull_calls == 1
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_gate_refuses_plan_with_unverifiable_authority(tmp_path_factory):
+    for mismatch in ('status', 'round', 'owner', 'leader'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_initial_path_gate_refuses_plan_with_unverifiable_authority(
+                db, healthy_attempt, monkeypatch, mismatch,
+            )
+
+
+async def _assert_initial_path_gate_refuses_plan_with_unverifiable_authority(db, healthy_attempt, monkeypatch, mismatch):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    approval = a.approval
+    root = await db.get(MailMessage, approval.request_message_id)
+    if mismatch == "status":
+        approval.status = "rejected"
+    elif mismatch == "round":
+        approval.approval_round += 1
+        root.payload = {**root.payload, "approval_round": approval.approval_round}
+    elif mismatch == "owner":
+        approval.owner_member_id = root.sender_member_id = a.leader.id
+    else:
+        approval.leader_member_id = root.recipient_member_id = a.owner.id
+    # The Mail still describes this persisted request. Each invalidity is in its merge authority.
+    assert github_approval_service.matches_linked_request_message(
+        approval, root, delivery_key=f"github-approval:{approval.id}:request")
+    await db.commit()
+
+    await github_verification_service.process_scope(db, a.scope, client=client)
+
+    assert client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
+    assert a.item.status_note == "initial_paths_inconclusive: the approved first plan could not be verified."
+    assert client.pull_calls == 1
+    client.get_merge_base.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_gate_refuses_a_different_valid_plan_on_the_final_read(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    root = await db.get(MailMessage, a.approval.request_message_id)
+    read_pull = client.get_pull
+
+    async def read_with_changed_plan(*args):
+        pull = await read_pull(*args)
+        if client.pull_calls == 2:
+            metadata = {"allowed_paths": ["src/base.py", "src/added.py"]}
+            root.payload = {**root.payload, "plan_metadata": metadata}
+            a.approval.request_fingerprint = github_approval_service.initial_request_fingerprint(
+                summary=root.payload["summary"], plan_metadata=metadata)
+            await db.commit()
+        return pull
+
+    client.get_pull = read_with_changed_plan
+    await github_verification_service.process_scope(db, a.scope, client=client)
+
+    assert client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
+    assert a.item.status_note == "initial_paths_inconclusive: the approved file list changed during the comparison."
+    client.get_merge_base.assert_awaited_once()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_gate_fences_readiness_when_context_changes_during_pr_read(tmp_path_factory):
+    for changed in ('item', 'scope'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_initial_path_gate_fences_readiness_when_context_changes_during_pr_read(
+                db, healthy_attempt, monkeypatch, changed,
+            )
+
+
+async def _assert_initial_path_gate_fences_readiness_when_context_changes_during_pr_read(
+    db, healthy_attempt, monkeypatch, changed,
+):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    a.item.status_note = "Current readiness note"
+    await db.commit()
+    read_pull = client.get_pull
+
+    async def read_with_changed_context(*args):
+        pull = await read_pull(*args)
+        if client.pull_calls == 2:
+            change = (update(GithubWorkItem).where(GithubWorkItem.id == a.item.id).values(last_verified_sha="1" * 40)
+                      if changed == "item"
+                      else update(TeamGithubScope).where(TeamGithubScope.id == a.scope.id).values(enabled=False))
+            await db.execute(change.execution_options(synchronize_session=False))
+            await db.commit()
+            pull["draft"] = True
+        return pull
+
+    client.get_pull = read_with_changed_context
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    await db.refresh(a.item)
+
+    # The late draft observation cannot rewrite readiness after the attempt or scope changed.
+    assert client.merge_calls == 0 and client.pull_calls == 2
+    assert a.item.status_note == "Current readiness note"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_gate_observes_hold_after_the_final_pr_read(db, healthy_attempt, monkeypatch):
+    from app.services import github_coordination_service
+
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    monkeypatch.setattr(github_coordination_service, "hold_code",
+                        lambda: "test_hold" if client.pull_calls >= 2 else None)
+
+    await github_verification_service.process_scope(db, a.scope, client=client)
+
+    assert client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
+    assert client.pull_calls == 2
+    client.get_merge_base.assert_awaited_once()
 
 
 async def prior_amendment(a, db, number, added, *, status="rejected", approved=False):
@@ -207,18 +766,29 @@ async def prior_amendment(a, db, number, added, *, status="rejected", approved=F
     return row
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior,allowed", [(2, True), (3, False)])
-async def test_per_attempt_amendment_count_has_an_exact_limit_and_no_replay_charge(
-    db, healthy_attempt, prior, allowed
+async def test_per_attempt_amendment_count_has_an_exact_limit_and_no_replay_charge(tmp_path_factory):
+    for limit, prior, allowed in ((3, 2, True), (3, 3, False), (1, 0, True), (1, 1, False)):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_per_attempt_amendment_count_has_an_exact_limit_and_no_replay_charge(
+                db, healthy_attempt, limit, prior, allowed,
+            )
+
+
+async def _assert_per_attempt_amendment_count_has_an_exact_limit_and_no_replay_charge(
+    db, healthy_attempt, limit, prior, allowed
 ):
     a = healthy_attempt
+    a.scope.max_scope_amendments = limit
+    await db.commit()
     for number in range(1, prior + 1):
         await prior_amendment(a, db, number, [], status="completed", approved=True)
     if allowed:
         revision, approval, _ = await github_approval_service.create_scope_amendment_request(
             db, a.item, a.scope, **amendment(a))
-        assert revision.revision == 3
+        assert revision.revision == limit
         replay = await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
         assert not replay[2] and replay[1].id == approval.id
     else:
@@ -226,9 +796,18 @@ async def test_per_attempt_amendment_count_has_an_exact_limit_and_no_replay_char
             await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("readd", [True, False])
-async def test_added_path_history_is_cumulative_and_removal_does_not_refund_it(db, healthy_attempt, readd):
+async def test_added_path_history_is_cumulative_and_removal_does_not_refund_it(tmp_path_factory):
+    for readd in (True, False):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_added_path_history_is_cumulative_and_removal_does_not_refund_it(
+                db, healthy_attempt, readd,
+            )
+
+
+async def _assert_added_path_history_is_cumulative_and_removal_does_not_refund_it(db, healthy_attempt, readd):
     a = healthy_attempt
     await prior_amendment(a, db, 1, [f"src/historical-{n}.py" for n in range(16)])
     wanted = ["src/base.py", "src/historical-0.py" if readd else "src/new.py"]
@@ -241,6 +820,7 @@ async def test_added_path_history_is_cumulative_and_removal_does_not_refund_it(d
             await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a, wanted))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_amendments_require_a_closed_file_set_instead_of_unbounded_directory_grants(db, healthy_attempt):
     a = healthy_attempt
@@ -249,10 +829,18 @@ async def test_amendments_require_a_closed_file_set_instead_of_unbounded_directo
             **amendment(a, ["src/"]))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conclusion", ["cancelled", "timed_out"])
-@pytest.mark.parametrize("continuation", [False, True])
-async def test_inconclusive_execution_never_charges_a_product_failed_head(db, conclusion, continuation):
+async def test_inconclusive_execution_never_charges_a_product_failed_head(tmp_path_factory):
+    for conclusion in ('cancelled', 'timed_out'):
+        for continuation in (False, True):
+            async with _amendment_case(tmp_path_factory) as (db, _, _):
+                await _assert_inconclusive_execution_never_charges_a_product_failed_head(
+                    db, conclusion, continuation,
+                )
+
+
+async def _assert_inconclusive_execution_never_charges_a_product_failed_head(db, conclusion, continuation):
     scope = await _scope(db)
     slot, member = await _owner(db, scope)
     item = await _item(db, scope, dispatch_status="verifying", pr_number=5, owner_slot_id=slot.id,
@@ -274,6 +862,7 @@ async def test_inconclusive_execution_never_charges_a_product_failed_head(db, co
     assert client.ready_calls == client.merge_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_mixed_real_failure_and_cancelled_execution_charges_only_once(db):
     scope = await _scope(db)
@@ -290,6 +879,7 @@ async def test_mixed_real_failure_and_cancelled_execution_charges_only_once(db):
     assert client.merge_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_escalated_closed_unmerged_supersedes_submitted_revision_without_retry(db):
     scope = await _scope(db)
@@ -342,6 +932,7 @@ async def submitted(a, db, *, diagnostic=False):
     return revision
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_can_cancel_submitted_draft_and_preserve_attempt(db, healthy_attempt):
     a = healthy_attempt
@@ -354,6 +945,7 @@ async def test_operator_can_cancel_submitted_draft_and_preserve_attempt(db, heal
     assert a.workspace.leased_item_id == a.item.id and revision.failed_head_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_restoration_uses_tree_even_when_restore_commit_differs_and_budget_exhausted(
     db, healthy_attempt, monkeypatch
@@ -375,11 +967,31 @@ async def test_diagnostic_restoration_uses_tree_even_when_restore_commit_differs
     assert ended.failed_head_count == 1 and a.workspace.leased_item_id == a.item.id
 
 
+async def _make_submitted_attempt(db, a, number_of_amendments=1):
+    for number in range(1, number_of_amendments):
+        await prior_amendment(a, db, number, [], status="completed", approved=True)
+    await submit_amendment_for_review(db, a)
+    return a
+
+
 @pytest_asyncio.fixture
-async def submitted_attempt(db, healthy_attempt):
-    a = healthy_attempt
+async def submitted_attempt(db, healthy_attempt, request):
+    return await _make_submitted_attempt(db, healthy_attempt, getattr(request, "param", 1))
+
+
+async def submit_amendment_for_review(db, a):
     revision, approval, _ = await github_approval_service.create_scope_amendment_request(
         db, a.item, a.scope, **amendment(a))
+    await approve_and_activate_revision(db, a, revision, approval)
+    revision.status = "submitted"
+    revision.submitted_head_sha = a.head
+    revision.submitted_at = datetime.utcnow()
+    a.item.pr_number = 5
+    a.item.dispatch_status = "verifying"
+    await bind_submitted_review(db, a, revision)
+
+
+async def approve_and_activate_revision(db, a, revision, approval):
     await github_approval_service.ensure_continuation_request_message(db, a.item, approval, revision)
     await github_approval_service.decide_continuation(db, a.item,
         authenticated_leader_member_id=a.leader.id, decision="approved", reason="Reviewed amendment",
@@ -389,13 +1001,45 @@ async def submitted_attempt(db, healthy_attempt):
     await github_dispatch_service.activate_continuation_revision(db, a.item, a.scope, revision,
         authenticated_owner_member_id=a.owner.id, authenticated_owner_slot_id=a.owner.team_slot_id,
         dispatch_nonce=a.item.dispatch_nonce, lease_token=a.workspace.lease_token)
-    revision.status = "submitted"
-    revision.submitted_head_sha = a.head
-    revision.submitted_at = datetime.utcnow()
-    a.item.pr_number = 5
-    a.item.dispatch_status = "verifying"
+
+
+async def submit_revision(db, a, revision, **overrides):
+    arguments = dict(authenticated_owner_member_id=a.owner.id, authenticated_owner_slot_id=a.owner.team_slot_id,
+        revision_number=revision.revision, dispatch_nonce=a.item.dispatch_nonce, current_head_sha=a.head,
+        result_summary="Submitted implementation for review", evidence={}, lease_token=a.workspace.lease_token)
+    await github_verification_service.submit_continuation_completion(db, a.item, a.scope, **(arguments | overrides))
+    await db.refresh(revision)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_first_pr_opened_under_an_amendment_can_be_submitted(db, healthy_attempt, monkeypatch):
+    from app.services.github_verification_service import ContinuationCompletionError
+
+    a = healthy_attempt
+    a.item.dispatch_base_ref = "origin/release/v4.1"
+    await db.commit()
+    monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
+    revision, approval, _ = await github_approval_service.create_scope_amendment_request(
+        db, a.item, a.scope, **amendment(a))
+    await approve_and_activate_revision(db, a, revision, approval)
+    assert a.item.pr_number is None
+    await github_verification_service.report_pr_opened(db, a.item, a.scope, 5, github_client)
+    assert (a.item.pr_number, a.item.dispatch_status) == (5, "dispatched")
+    await github_verification_service.report_pr_opened(db, a.item, a.scope, 5, github_client)
+    for fields, error in (
+        ({"revision_number": 0}, "scope_revision_not_found"),
+        ({"dispatch_nonce": "stale"}, "stale_nonce"),
+        ({"current_head_sha": "f" * 40}, "continuation_head_changed"),
+        ({"authenticated_owner_member_id": a.leader.id}, "not_item_owner"),
+    ):
+        with pytest.raises(ContinuationCompletionError, match=error):
+            await submit_revision(db, a, revision, **fields)
+    assert revision.status == "active"
+    await submit_revision(db, a, revision)
+    assert (a.item.pr_number, a.item.dispatch_status, revision.status) == (5, "verifying", "submitted")
     await bind_submitted_review(db, a, revision)
-    return a
+    assert (await record_accepted(db, a)).head_sha == a.head
 
 
 async def bind_submitted_review(db, a, revision):
@@ -403,16 +1047,18 @@ async def bind_submitted_review(db, a, revision):
     from app.services.factory_delivery_policy import effective_policy
     from app.services.github_ci_watch_service import _digest
 
-    slot = AgentTeamSlot(preset_id=a.preset.id, position=2, display_name="Reviewer", provider="codex-cli",
-        repo_id="approval", repo_path=str(a.repo), repo_name="approval", launch_mode="plain",
-        launch_options={}, enabled=True)
-    db.add(slot)
-    await db.flush()
-    reviewer = MailTeamMember(identity_key=f"reviewer:{slot.id}", repo_id="approval", repo_path=str(a.repo),
-        repo_name="approval", display_name="Reviewer", participant_kind="team_slot",
-        team_preset_id=a.preset.id, team_slot_id=slot.id)
-    db.add(reviewer)
-    await db.flush()
+    reviewer = getattr(a, "reviewer", None)
+    if reviewer is None:
+        slot = AgentTeamSlot(preset_id=a.preset.id, position=2, display_name="Reviewer", provider="codex-cli",
+            repo_id="approval", repo_path=str(a.repo), repo_name="approval", launch_mode="plain",
+            launch_options={}, enabled=True)
+        db.add(slot)
+        await db.flush()
+        reviewer = MailTeamMember(identity_key=f"reviewer:{slot.id}", repo_id="approval", repo_path=str(a.repo),
+            repo_name="approval", display_name="Reviewer", participant_kind="team_slot",
+            team_preset_id=a.preset.id, team_slot_id=slot.id)
+        db.add(reviewer)
+        await db.flush()
     watch = GithubRequiredCheckWatch(work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce,
         scope_revision=revision.revision, pr_number=5, head_sha=a.head, owner_slot_id=a.owner.team_slot_id,
         reviewer_member_id=reviewer.id, policy_digest=_digest(effective_policy(a.item, a.scope)),
@@ -422,9 +1068,14 @@ async def bind_submitted_review(db, a, revision):
     a.revision, a.reviewer, a.watch = revision, reviewer, watch
 
 
-@pytest_asyncio.fixture
-async def submitted_continuation(db, healthy_attempt, monkeypatch):
-    a = healthy_attempt
+async def _make_submitted_continuation(db, a, monkeypatch, history=(0, 0)):
+    approved, rejected = history
+    for number in range(1, approved + 1):
+        await prior_amendment(a, db, number, [], status="completed", approved=True)
+    if rejected:
+        a.scope.max_continuation_revisions = 10
+        for number in range(approved + 1, approved + rejected + 1):
+            await prior_amendment(a, db, number, [])
     monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
     a.item.pr_number = 5
     await github_dispatch_service.escalate_without_notification(db, a.item, "plan_blocked")
@@ -450,6 +1101,12 @@ async def submitted_continuation(db, healthy_attempt, monkeypatch):
     return a
 
 
+@pytest_asyncio.fixture
+async def submitted_continuation(db, healthy_attempt, monkeypatch, request):
+    history = getattr(request, "param", (0, 0))
+    return await _make_submitted_continuation(db, healthy_attempt, monkeypatch, history)
+
+
 async def record_changes(db, a, **overrides):
     from app.services.github_terminal_revision_service import record_revision_review
     args = dict(revision_number=a.revision.revision, dispatch_nonce=a.item.dispatch_nonce,
@@ -460,6 +1117,91 @@ async def record_changes(db, a, **overrides):
     return await record_revision_review(db, a.item, **args)
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["admission", "approval", "activation"])
+@pytest.mark.parametrize("during_write", [False, True], ids=["before_read", "at_write"])
+async def test_tightened_continuation_reasons_are_enforced_at_each_grant(
+    db, healthy_attempt, monkeypatch, stage, during_write,
+):
+    a = healthy_attempt
+    a.item.pr_number = 5
+    await github_dispatch_service.escalate_without_notification(db, a.item, "plan_blocked")
+    monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
+
+    refusal = "stale_continuation_context" if during_write else "continuation_reason_not_allowed"
+
+    async def tighten():
+        reasons = ["retry_count_exhausted"]
+        if not during_write:
+            a.scope.continuation_allowed_reasons = reasons
+            await db.commit()
+            return
+        execute = db.execute
+        scope_id = a.scope.id
+
+        async def execute_with_policy_change(statement, *args, **kwargs):
+            if isinstance(statement, Update) and statement.table.name == GithubWorkItem.__tablename__:
+                await execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id)
+                    .values(continuation_allowed_reasons=reasons).execution_options(synchronize_session=False))
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(db, "execute", execute_with_policy_change)
+
+    async def request():
+        return await github_approval_service.create_continuation_request(
+            db, a.item, a.scope, **amendment(a, ["src/base.py"]))
+
+    if stage == "admission":
+        await tighten()
+        with pytest.raises(GithubApprovalError, match=refusal):
+            await request()
+        return
+    revision, approval, _ = await request()
+    await github_approval_service.ensure_continuation_request_message(db, a.item, approval, revision)
+
+    async def approve():
+        return await github_approval_service.decide_continuation(
+            db, a.item, authenticated_leader_member_id=a.leader.id, decision="approved", reason="Reviewed",
+            request_id=approval.id)
+
+    if stage == "approval":
+        await tighten()
+        with pytest.raises(GithubApprovalError, match=refusal):
+            await approve()
+        return
+    await approve()
+    await github_approval_service.ensure_continuation_decision_message(db, a.item, approval, revision)
+    await github_approval_service.deliver_approved_continuation(db, a.item, approval, revision)
+    await tighten()
+    with pytest.raises(ValueError, match=refusal):
+        await github_dispatch_service.activate_continuation_revision(
+            db, a.item, a.scope, revision, authenticated_owner_member_id=a.owner.id,
+            authenticated_owner_slot_id=a.owner.team_slot_id, dispatch_nonce=a.item.dispatch_nonce,
+            lease_token=a.workspace.lease_token)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_explicit_verifier_roles_constrain_named_revision_verdicts(db, submitted_attempt):
+    from app.models.database import AgentTeamSlot
+
+    a = submitted_attempt
+    a.scope.verifier_roles = ["reviewer"]
+    await db.commit()
+    with pytest.raises(GithubApprovalError, match="current_independent_reviewer_required"):
+        await record_changes(db, a)
+    (await db.get(AgentTeamSlot, a.reviewer.team_slot_id)).role = "Reviewer"
+    await db.commit()
+    assert (await record_changes(db, a)).reviewer_member_id == a.reviewer.id
+    (await db.get(AgentTeamSlot, a.owner.team_slot_id)).role = "Reviewer"
+    a.watch.reviewer_member_id = a.owner.id
+    await db.commit()
+    with pytest.raises(GithubApprovalError, match="current_independent_reviewer_required"):
+        await record_changes(db, a, reviewer_member_id=a.owner.id)
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_current_independent_changes_required_needs_leader_settlement_and_fresh_amendment(db, submitted_attempt):
     from app.services.github_terminal_revision_service import end_submitted_revision
@@ -482,6 +1224,8 @@ async def test_current_independent_changes_required_needs_leader_settlement_and_
     with pytest.raises(GithubApprovalError):
         await end_submitted_revision(db, a.item, review_id=review.id, leader_member_id=a.leader.id,
             dispatch_nonce=a.item.dispatch_nonce, reason='A different settlement is not a replay')
+    with pytest.raises(GithubApprovalError, match="continuation_not_escalated"):
+        await github_approval_service.create_continuation_request(db, a.item, a.scope, **amendment(a))
     next_revision, next_request, _ = await github_approval_service.create_scope_amendment_request(
         db, a.item, a.scope, **amendment(a, ["src/base.py", "src/added.py", "src/followup.py"]))
     assert next_revision.status == "proposed" and next_revision.previous_scope_revision == a.revision.revision
@@ -501,20 +1245,314 @@ async def test_current_independent_changes_required_needs_leader_settlement_and_
     assert a.item.active_scope_revision == next_revision.revision
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", ["owner", "old_head", "wrong_verdict", "unassigned"])
-async def test_review_fact_rejects_unbound_or_positive_authority(db, submitted_attempt, invalid):
+@pytest.mark.parametrize("submitted_attempt", [3], indirect=True)
+async def test_third_amendment_settlement_opens_the_normal_continuation_route(db, submitted_attempt, monkeypatch):
+    from app.services.github_terminal_revision_service import end_submitted_revision
+
     a = submitted_attempt
-    kwargs = {"owner": {"reviewer_member_id": a.owner.id}, "old_head": {"head_sha": "a" * 40},
-        "wrong_verdict": {"verdict": "approved"}, "unassigned": {"reviewer_member_id": a.leader.id}}[invalid]
-    with pytest.raises(GithubApprovalError):
-        await record_changes(db, a, **kwargs)
-    assert a.revision.status == "submitted"
+    assert a.revision.revision == 3 and a.revision.status == "submitted"
+    a.item.retry_count = 2
+    a.item.effort_limit_minutes = 55
+    a.item.effort_elapsed_seconds = 1200
+    a.revision.failed_head_count = 1
+    await db.commit()
+    before = (a.item.dispatch_nonce, a.item.pr_number, a.item.approval_round_count,
+              a.item.retry_count, a.item.effort_limit_minutes, a.item.effort_elapsed_seconds,
+              a.revision.failed_head_count, a.workspace.lease_token)
+    fact = await record_changes(db, a)
+    decision = dict(review_id=fact.id, leader_member_id=a.leader.id, dispatch_nonce=a.item.dispatch_nonce,
+                    reason="Settle the capped amendment")
+    await end_submitted_revision(db, a.item, **decision)
+    await db.refresh(a.revision)
+    await db.refresh(fact)
+    assert a.item.dispatch_status == "escalated"
+    assert a.item.escalation_reason == "amendment_budget_exhausted"
+    assert a.item.active_scope_revision == 3 and a.item.ack_received_at is None
+    assert a.revision.status == "superseded" and fact.status == "consumed"
+    assert before == (a.item.dispatch_nonce, a.item.pr_number, a.item.approval_round_count,
+                      a.item.retry_count, a.item.effort_limit_minutes, a.item.effort_elapsed_seconds,
+                      a.revision.failed_head_count, a.workspace.lease_token)
+    settled_at = a.revision.completed_at
+    replay = await end_submitted_revision(db, a.item, **decision)
+    assert replay.id == a.revision.id and replay.completed_at == settled_at
+    with pytest.raises(GithubApprovalError, match="current_leader_and_review_required"):
+        await end_submitted_revision(db, a.item, **{**decision, "reason": "A different disposition"})
+
+    monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
+    a.scope.max_continuation_revisions = 3
+    await db.commit()
+    with pytest.raises(GithubApprovalError, match="continuation_budget_exhausted"):
+        await github_approval_service.create_continuation_request(db, a.item, a.scope, **amendment(a))
+    a.scope.max_continuation_revisions = 6
+    await db.commit()
+    revision, request, created = await github_approval_service.create_continuation_request(
+        db, a.item, a.scope, **amendment(a))
+    assert created and revision.revision == 4 and revision.status == "proposed"
+    assert revision.originating_escalation_reason == "amendment_budget_exhausted"
+    await github_approval_service.ensure_continuation_request_message(db, a.item, request, revision)
+    await github_approval_service.decide_continuation(db, a.item,
+        authenticated_leader_member_id=a.leader.id, decision="approved", reason="Normal bounded recovery",
+        request_id=request.id)
+    await github_approval_service.ensure_continuation_decision_message(db, a.item, request, revision)
+    await github_approval_service.deliver_approved_continuation(db, a.item, request, revision)
+    assert a.item.ack_received_at is None
+    assert await github_dispatch_service.activate_continuation_revision(
+        db, a.item, a.scope, revision, authenticated_owner_member_id=a.owner.id,
+        authenticated_owner_slot_id=a.owner.team_slot_id, dispatch_nonce=a.item.dispatch_nonce,
+        lease_token=a.workspace.lease_token)
+    assert a.item.active_scope_revision == revision.revision and a.item.dispatch_status == "dispatched"
+    assert a.item.effort_limit_minutes == 55 and a.item.effort_elapsed_seconds == 1200
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["withdraw", "reviewer", "head", "lease", "leader"])
-async def test_review_settlement_revalidates_exact_current_disposition(db, submitted_attempt, change):
+async def test_settlement_uses_the_amendment_request_cap(tmp_path_factory):
+    for request_count, excluded in (
+        (8, None),
+        (7, None),
+        (7, 'other_item'),
+        (7, 'prior_attempt'),
+        (7, 'continuation'),
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_settlement_uses_the_amendment_request_cap(
+                db, healthy_attempt, monkeypatch, request_count, excluded,
+            )
+
+
+async def _assert_settlement_uses_the_amendment_request_cap(
+    db, healthy_attempt, monkeypatch, request_count, excluded,
+):
+    from app.services.github_terminal_revision_service import end_submitted_revision
+
+    a = healthy_attempt
+    a.scope.max_continuation_revisions = 10
+    outcomes = ("rejected", "expired", "cancelled", "superseded")
+    for number in range(1, request_count):
+        await prior_amendment(a, db, number, [], status=outcomes[(number - 1) % len(outcomes)])
+    if excluded:
+        earlier = await prior_amendment(a, db, request_count, [], status="completed")
+        if excluded == "other_item":
+            other = await _item(db, a.scope, issue_number=99, dispatch_nonce=a.item.dispatch_nonce,
+                                ack_approver_member_id=a.leader.id, owner_slot_id=a.owner.team_slot_id)
+            earlier.work_item_id = other.id
+        elif excluded == "prior_attempt":
+            earlier.dispatch_nonce = "previous-attempt"
+        else:
+            earlier.origin_kind = "continuation"
+            earlier.approved_at = datetime.utcnow()
+        await db.commit()
+
+    await submit_amendment_for_review(db, a)
+    fact = await record_changes(db, a)
+    decision = dict(review_id=fact.id, leader_member_id=a.leader.id, dispatch_nonce=a.item.dispatch_nonce,
+                    reason="Settle after the amendment request history")
+    await end_submitted_revision(db, a.item, **decision)
+    await db.refresh(fact)
+    assert a.revision.status == "superseded" and fact.status == "consumed"
+    assert a.item.active_scope_revision == a.revision.revision and a.item.ack_received_at is None
+    assert a.item.pr_number == 5 and a.workspace.leased_item_id == a.item.id
+
+    if request_count == 8:
+        assert a.item.dispatch_status == "escalated"
+        assert a.item.escalation_reason == "amendment_budget_exhausted"
+        assert (await end_submitted_revision(db, a.item, **decision)).id == a.revision.id
+
+        monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
+        revision, _, created = await github_approval_service.create_continuation_request(
+            db, a.item, a.scope, **amendment(a))
+        assert created and revision.revision == 9 and revision.status == "proposed"
+        assert revision.originating_escalation_reason == "amendment_budget_exhausted"
+    else:
+        assert a.item.dispatch_status == "dispatched" and a.item.escalation_reason is None
+        with pytest.raises(GithubApprovalError, match="continuation_not_escalated"):
+            await github_approval_service.create_continuation_request(db, a.item, a.scope, **amendment(a))
+        revision, _, created = await github_approval_service.create_scope_amendment_request(
+            db, a.item, a.scope, **amendment(a, ["src/base.py", "src/added.py", "src/followup.py"]))
+        assert created and revision.origin_kind == "scope_amendment" and revision.status == "proposed"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_approved_continuation_does_not_count_towards_amendment_cap(db, submitted_continuation):
+    from app.services.github_terminal_revision_service import end_submitted_revision
+
+    a = submitted_continuation
+    assert a.revision.origin_kind == "continuation" and a.revision.approved_at is not None
+    for reason in ("Settle the approved continuation", "Settle the first amendment"):
+        fact = await record_changes(db, a)
+        await end_submitted_revision(db, a.item, review_id=fact.id, leader_member_id=a.leader.id,
+            dispatch_nonce=a.item.dispatch_nonce, reason=reason)
+        await submit_amendment_for_review(db, a)
+
+    assert a.revision.revision == 3 and a.revision.origin_kind == "scope_amendment"
+    fact = await record_changes(db, a)
+    await end_submitted_revision(db, a.item, review_id=fact.id, leader_member_id=a.leader.id,
+        dispatch_nonce=a.item.dispatch_nonce, reason="Settle the second approved amendment")
+    assert a.item.dispatch_status == "dispatched" and a.item.escalation_reason is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_capped_item_rejects_replay_of_an_older_consumed_review(db, submitted_attempt):
+    from app.services.github_terminal_revision_service import end_submitted_revision
+
+    a = submitted_attempt
+    old_fact = await record_changes(db, a)
+    old_decision = dict(review_id=old_fact.id, leader_member_id=a.leader.id,
+        dispatch_nonce=a.item.dispatch_nonce, reason="Settle the first amendment")
+    await end_submitted_revision(db, a.item, **old_decision)
+    await db.refresh(old_fact)
+    assert old_fact.status == "consumed"
+
+    for reason in ("Settle the second amendment", "Settle the capped amendment"):
+        await submit_amendment_for_review(db, a)
+        fact = await record_changes(db, a)
+        await end_submitted_revision(db, a.item, review_id=fact.id, leader_member_id=a.leader.id,
+            dispatch_nonce=a.item.dispatch_nonce, reason=reason)
+
+    assert a.item.active_scope_revision == 3 and a.item.dispatch_status == "escalated"
+    assert a.item.escalation_reason == "amendment_budget_exhausted"
+    with pytest.raises(GithubApprovalError, match="current_leader_and_review_required"):
+        await end_submitted_revision(db, a.item, **old_decision)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_settlement_counts_only_approved_amendments_of_this_attempt(tmp_path_factory):
+    for ignored in ('rejected', 'prior_attempt'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_attempt = await _make_submitted_attempt(db, attempt)
+            await _assert_settlement_counts_only_approved_amendments_of_this_attempt(
+                db, submitted_attempt, ignored,
+            )
+
+
+async def _assert_settlement_counts_only_approved_amendments_of_this_attempt(db, submitted_attempt, ignored):
+    from app.services.github_terminal_revision_service import end_submitted_revision
+
+    a = submitted_attempt
+    for number in (2, 3):
+        if ignored == "rejected":
+            await prior_amendment(a, db, number, [])
+        else:
+            earlier = await prior_amendment(a, db, number, [], status="completed", approved=True)
+            earlier.dispatch_nonce = "previous-attempt"
+            await db.commit()
+    fact = await record_changes(db, a)
+    await end_submitted_revision(db, a.item, review_id=fact.id, leader_member_id=a.leader.id,
+        dispatch_nonce=a.item.dispatch_nonce, reason="Settle an amendment below its cap")
+    assert a.item.dispatch_status == "dispatched" and a.item.escalation_reason is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_settling_a_continuation_uses_the_amendment_caps(tmp_path_factory):
+    for history, capped in (
+        ((3, 0), True),
+        ((2, 0), False),
+        ((0, 8), True),
+        ((0, 7), False),
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_continuation = await _make_submitted_continuation(db, attempt, monkeypatch, history=history)
+            await _assert_settling_a_continuation_uses_the_amendment_caps(
+                db, submitted_continuation, capped,
+            )
+
+
+async def _assert_settling_a_continuation_uses_the_amendment_caps(db, submitted_continuation, capped):
+    from app.services.github_terminal_revision_service import end_submitted_revision
+
+    a = submitted_continuation
+    fact = await record_changes(db, a)
+    decision = dict(review_id=fact.id, leader_member_id=a.leader.id,
+                    dispatch_nonce=a.item.dispatch_nonce, reason="Settle the submitted continuation")
+    await end_submitted_revision(db, a.item, **decision)
+    await db.refresh(fact)
+    assert a.revision.origin_kind == "continuation"
+    assert a.revision.status == "superseded" and fact.status == "consumed"
+    assert a.item.active_scope_revision == a.revision.revision and a.item.ack_received_at is None
+    assert a.workspace.leased_item_id == a.item.id
+
+    if capped:
+        assert a.item.dispatch_status == "escalated"
+        assert a.item.escalation_reason == "amendment_budget_exhausted"
+        settled_at = a.revision.completed_at
+        replay = await end_submitted_revision(db, a.item, **decision)
+        assert replay.id == a.revision.id and replay.completed_at == settled_at
+        revision, _, created = await github_approval_service.create_continuation_request(
+            db, a.item, a.scope, **amendment(a))
+        assert created and revision.status == "proposed" and revision.revision == a.revision.revision + 1
+        assert revision.originating_escalation_reason == "amendment_budget_exhausted"
+    else:
+        assert a.item.dispatch_status == "dispatched" and a.item.escalation_reason is None
+        with pytest.raises(GithubApprovalError, match="continuation_not_escalated"):
+            await github_approval_service.create_continuation_request(db, a.item, a.scope, **amendment(a))
+        revision, _, created = await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+        assert created and revision.origin_kind == "scope_amendment" and revision.status == "proposed"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submitted_attempt", [3], indirect=True)
+async def test_cap_escalation_rolls_back_if_hold_arrives_during_settlement(db, submitted_attempt, monkeypatch):
+    from app.services import github_coordination_service as coordination
+    from app.services import github_terminal_revision_service as terminal
+
+    a = submitted_attempt
+    fact = await record_changes(db, a)
+    original_audit = terminal._review_audit
+
+    async def audit_then_hold(*args, **kwargs):
+        await original_audit(*args, **kwargs)
+        monkeypatch.setattr(coordination, "hold_code", lambda: "factory_hold")
+
+    monkeypatch.setattr(terminal, "_review_audit", audit_then_hold)
+    with pytest.raises(GithubApprovalError, match="stale_revision_review"):
+        await terminal.end_submitted_revision(db, a.item, review_id=fact.id, leader_member_id=a.leader.id,
+            dispatch_nonce=a.item.dispatch_nonce, reason="Settle with a concurrent hold")
+    await db.refresh(a.item)
+    await db.refresh(a.revision)
+    await db.refresh(fact)
+    assert a.item.dispatch_status == "verifying" and a.item.escalation_reason is None
+    assert a.item.ack_received_at is not None
+    assert a.revision.status == "submitted" and fact.status == "active"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_review_fact_rejects_unbound_or_positive_authority(tmp_path_factory):
+    for invalid in ('owner', 'old_head', 'wrong_verdict', 'unassigned'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_attempt = await _make_submitted_attempt(db, attempt)
+            a = submitted_attempt
+            kwargs = {"owner": {"reviewer_member_id": a.owner.id}, "old_head": {"head_sha": "a" * 40},
+                "wrong_verdict": {"verdict": "approved"}, "unassigned": {"reviewer_member_id": a.leader.id}}[invalid]
+            with pytest.raises(GithubApprovalError):
+                await record_changes(db, a, **kwargs)
+            assert a.revision.status == "submitted"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_review_settlement_revalidates_exact_current_disposition(tmp_path_factory):
+    for change in ('withdraw', 'reviewer', 'head', 'lease', 'leader'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_attempt = await _make_submitted_attempt(db, attempt)
+            await _assert_review_settlement_revalidates_exact_current_disposition(
+                db, submitted_attempt, change,
+            )
+
+
+async def _assert_review_settlement_revalidates_exact_current_disposition(db, submitted_attempt, change):
     from app.services.github_terminal_revision_service import end_submitted_revision, withdraw_revision_review
     a = submitted_attempt
     review = await record_changes(db, a)
@@ -536,9 +1574,16 @@ async def test_review_settlement_revalidates_exact_current_disposition(db, submi
     assert a.revision.status == "submitted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["approved", "rejected", "active"])
-async def test_amendment_round_replay_never_consumes_another_unit(db, healthy_attempt, state):
+async def test_amendment_round_replay_never_consumes_another_unit(tmp_path_factory):
+    for state in ('approved', 'rejected', 'active'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_amendment_round_replay_never_consumes_another_unit(db, healthy_attempt, state)
+
+
+async def _assert_amendment_round_replay_never_consumes_another_unit(db, healthy_attempt, state):
     a = healthy_attempt
     revision, approval, _ = await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
     await github_approval_service.ensure_continuation_request_message(db, a.item, approval, revision)
@@ -555,6 +1600,7 @@ async def test_amendment_round_replay_never_consumes_another_unit(db, healthy_at
     assert replay[0].id == revision.id and not replay[2] and a.item.approval_round_count == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_cancellation_of_amendment_leaves_supported_recovery_reason(db, submitted_attempt):
     a = submitted_attempt
@@ -563,6 +1609,7 @@ async def test_operator_cancellation_of_amendment_leaves_supported_recovery_reas
     assert a.item.escalation_reason == "plan_blocked"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_already_charged_diagnostic_head_still_requires_restored_tree(db, healthy_attempt, monkeypatch):
     a = healthy_attempt
@@ -580,9 +1627,28 @@ async def test_already_charged_diagnostic_head_still_requires_restored_tree(db, 
     assert revision.status == "submitted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["leader", "owner", "lease", "scope", "team", "pause", "hold", "approval"])
-async def test_review_record_rechecks_authority_after_github_await(db, submitted_attempt, monkeypatch, change):
+async def test_review_record_rechecks_authority_after_github_await(tmp_path_factory):
+    for change in (
+        'leader',
+        'owner',
+        'lease',
+        'scope',
+        'team',
+        'pause',
+        'hold',
+        'approval',
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_attempt = await _make_submitted_attempt(db, attempt)
+            await _assert_review_record_rechecks_authority_after_github_await(
+                db, submitted_attempt, monkeypatch, change,
+            )
+
+
+async def _assert_review_record_rechecks_authority_after_github_await(db, submitted_attempt, monkeypatch, change):
     from app.models.database import GithubOwnerObservationPause
     from app.services import github_coordination_service
     a = submitted_attempt
@@ -616,6 +1682,7 @@ async def test_review_record_rechecks_authority_after_github_await(db, submitted
     assert a.revision.status == "submitted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_review_http_routes_derive_identity_and_hide_private_binding(db, submitted_attempt):
     from app.api.v1 import agent_teams
@@ -630,9 +1697,11 @@ async def test_review_http_routes_derive_identity_and_hide_private_binding(db, s
     await db.commit()
     response = await agent_teams.record_github_revision_review(a.item.id, GithubRevisionReviewCreate(
         dispatch_nonce=a.item.dispatch_nonce, revision=a.revision.revision, head_sha=a.head,
-        summary="Changes required", evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-123"),
+        summary="Changes required", evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-123",
+        cause="missing or wrong test"),
         reviewer_session, db)
     assert response.reviewer_member_id == a.reviewer.id
+    assert response.cause_label == "missing or wrong test" and response.cause in response.cause_options
     assert not {"expected_lease_token_hash", "dispatch_nonce", "watch_id"} & response.model_dump().keys()
     leader_session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == a.leader.id))
     ended = await agent_teams.end_github_submitted_revision(a.item.id, GithubSubmittedRevisionEnd(
@@ -640,9 +1709,63 @@ async def test_review_http_routes_derive_identity_and_hide_private_binding(db, s
     assert ended.status == "superseded" and ended.origin_kind == "scope_amendment"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", ["owner", "slot", "nonce", "lease", "phase", "disabled", "team", "hold"])
-async def test_amendment_entry_point_retains_authority_guards(db, healthy_attempt, monkeypatch, invalid):
+async def test_revision_review_records_custom_cause_and_links_a_prior_head_finding(db, submitted_attempt):
+    from app.models.database import GithubHeadReview
+    from app.models.schemas import GithubReviewCorrection
+    from app.services.github_review_causes import blocking_reviews
+
+    a = submitted_attempt
+    previous = GithubHeadReview(
+        work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce, pr_number=a.item.pr_number,
+        head_sha="e" * 40 if a.head != "e" * 40 else "f" * 40,
+        reviewer_member_id=a.reviewer.id, verdict="changes_required", summary="Prior finding",
+        evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-122",
+    )
+    a.scope.review_causes = ["Expected output differs", "Missing boundary case"]
+    db.add(previous)
+    await db.commit()
+    negative = await record_changes(db, a, cause="Expected output differs")
+    assert negative.cause_options == ["Expected output differs", "Missing boundary case"]
+    a.scope.review_causes = ["Changed for later reviews"]
+    await db.commit()
+    replay = await record_changes(db, a, cause=negative.cause)
+    assert replay.id == negative.id and replay.cause_options == ["Expected output differs", "Missing boundary case"]
+    findings = {(row.review_kind, row.review_id): row for row in await blocking_reviews(db, a.item)}
+    assert findings["revision", negative.id].cause_label == "Expected output differs"
+    assert findings["head", previous.id].cause_label == "cause not recorded"
+
+    correction = GithubReviewCorrection(review_kind="head", review_id=previous.id,
+                                        regression_test="tests/test_output.py::test_edge")
+    accepted = await record_accepted(db, a, corrections=[correction])
+    assert accepted.verdict == "accepted" and previous.corrected_head_sha == a.head
+    assert previous.regression_test == "tests/test_output.py::test_edge" and previous.cause_options is None
+    await db.refresh(negative)
+    assert negative.cause == "Expected output differs" and negative.corrected_head_sha is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_amendment_entry_point_retains_authority_guards(tmp_path_factory):
+    for invalid in (
+        'owner',
+        'slot',
+        'nonce',
+        'lease',
+        'phase',
+        'disabled',
+        'team',
+        'hold',
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_amendment_entry_point_retains_authority_guards(
+                db, healthy_attempt, monkeypatch, invalid,
+            )
+
+
+async def _assert_amendment_entry_point_retains_authority_guards(db, healthy_attempt, monkeypatch, invalid):
     from app.services import github_coordination_service
     a = healthy_attempt
     args = amendment(a)
@@ -660,9 +1783,18 @@ async def test_amendment_entry_point_retains_authority_guards(db, healthy_attemp
     assert a.item.approval_round_count == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["lease", "scope", "round", "head"])
-async def test_scope_amendment_fences_changes_during_remote_read(db, healthy_attempt, monkeypatch, change):
+async def test_scope_amendment_fences_changes_during_remote_read(tmp_path_factory):
+    for change in ('lease', 'scope', 'round', 'head', 'cap'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_scope_amendment_fences_changes_during_remote_read(
+                db, healthy_attempt, monkeypatch, change,
+            )
+
+
+async def _assert_scope_amendment_fences_changes_during_remote_read(db, healthy_attempt, monkeypatch, change):
     a = healthy_attempt
     a.item.pr_number = 5
     await db.commit()
@@ -670,6 +1802,9 @@ async def test_scope_amendment_fences_changes_during_remote_read(db, healthy_att
         if change == "lease": a.workspace.lease_token = "replacement"
         elif change == "scope": a.scope.enabled = False
         elif change == "round": a.item.approval_round_count += 1
+        elif change == "cap":
+            await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == a.scope.id)
+                .values(max_scope_amendments=0).execution_options(synchronize_session=False))
         else:
             (a.repo / "src/base.py").write_text("BASE = 'raced'\n")
             subprocess.run(["git", "-C", str(a.repo), "add", "."], check=True)
@@ -679,15 +1814,24 @@ async def test_scope_amendment_fences_changes_during_remote_read(db, healthy_att
         return a.pull
     monkeypatch.setattr(github_client, "get_pull", mutate)
     item_id = a.item.id
-    with pytest.raises(GithubApprovalError):
+    with pytest.raises(GithubApprovalError, match="amendment_count_limit" if change == "cap" else None):
         await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
     assert not await db.scalar(select(GithubApprovalRequest.id).where(
         GithubApprovalRequest.work_item_id == item_id, GithubApprovalRequest.request_kind == 'continuation'))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["tree", "lease", "owner", "hold", "scope"])
-async def test_submitted_cancellation_rejects_late_authority_or_tree_change(db, healthy_attempt, monkeypatch, change):
+async def test_submitted_cancellation_rejects_late_authority_or_tree_change(tmp_path_factory):
+    for change in ('tree', 'lease', 'owner', 'hold', 'scope'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_submitted_cancellation_rejects_late_authority_or_tree_change(
+                db, healthy_attempt, monkeypatch, change,
+            )
+
+
+async def _assert_submitted_cancellation_rejects_late_authority_or_tree_change(db, healthy_attempt, monkeypatch, change):
     from app.services import github_coordination_service
     a = healthy_attempt
     revision = await submitted(a, db, diagnostic=True)
@@ -716,6 +1860,7 @@ async def test_submitted_cancellation_rejects_late_authority_or_tree_change(db, 
     assert revision.status == 'submitted'
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_submitted_verification_replaces_stale_cached_head_with_observed_current_head(db):
     scope = await _scope(db)
@@ -730,6 +1875,7 @@ async def test_submitted_verification_replaces_stale_cached_head_with_observed_c
     assert item.verification_started_at and item.retry_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_amendment_http_entry_and_decided_replay_preserve_server_origin(db, healthy_attempt):
     from app.api.v1 import agent_teams
@@ -750,9 +1896,16 @@ async def test_amendment_http_entry_and_decided_replay_preserve_server_origin(db
     assert a.item.approval_round_count == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('limit', ['paths', 'commands', 'revisions', 'failures'])
-async def test_amendments_retain_all_stricter_shared_budgets(db, healthy_attempt, limit):
+async def test_amendments_retain_all_stricter_shared_budgets(tmp_path_factory):
+    for limit in ('paths', 'commands', 'revisions', 'failures'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_amendments_retain_all_stricter_shared_budgets(db, healthy_attempt, limit)
+
+
+async def _assert_amendments_retain_all_stricter_shared_budgets(db, healthy_attempt, limit):
     a = healthy_attempt
     args = amendment(a)
     if limit == 'paths':
@@ -772,6 +1925,7 @@ async def test_amendments_retain_all_stricter_shared_budgets(db, healthy_attempt
     assert a.item.approval_round_count == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_review_audit_retains_safe_disposition_identity(db, submitted_attempt):
     from app.models.database import FactoryAuditEvent
@@ -785,9 +1939,15 @@ async def test_review_audit_retains_safe_disposition_identity(db, submitted_atte
     assert 'expected_lease_token_hash' not in event.after_values
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('conclusion', ['cancelled', 'timed_out'])
-async def test_diagnostic_inconclusive_runs_are_visible_without_failure_charge(db, conclusion):
+async def test_diagnostic_inconclusive_runs_are_visible_without_failure_charge(tmp_path_factory):
+    for conclusion in ('cancelled', 'timed_out'):
+        async with _amendment_case(tmp_path_factory) as (db, _, _):
+            await _assert_diagnostic_inconclusive_runs_are_visible_without_failure_charge(db, conclusion)
+
+
+async def _assert_diagnostic_inconclusive_runs_are_visible_without_failure_charge(db, conclusion):
     from tests.agent_teams.test_github_verification_service import _diagnostic_revision
     scope = await _scope(db)
     slot, member = await _owner(db, scope)
@@ -804,9 +1964,17 @@ async def test_diagnostic_inconclusive_runs_are_visible_without_failure_charge(d
     assert client.merge_calls == client.ready_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['pause', 'hold', 'reopened', 'head', 'lease'])
-async def test_escalated_closed_pr_settlement_rechecks_after_second_read(db, monkeypatch, change):
+async def test_escalated_closed_pr_settlement_rechecks_after_second_read(tmp_path_factory):
+    for change in ('pause', 'hold', 'reopened', 'head', 'lease'):
+        async with _amendment_case(tmp_path_factory) as (db, _, monkeypatch):
+            await _assert_escalated_closed_pr_settlement_rechecks_after_second_read(
+                db, monkeypatch, change,
+            )
+
+
+async def _assert_escalated_closed_pr_settlement_rechecks_after_second_read(db, monkeypatch, change):
     from app.models.database import GithubOwnerObservationPause
     from app.services import github_coordination_service
     scope = await _scope(db)
@@ -844,6 +2012,7 @@ async def test_escalated_closed_pr_settlement_rechecks_after_second_read(db, mon
     assert client.merge_calls == client.ready_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('db', ['concurrent'], indirect=True)
 @pytest.mark.parametrize('operation', ['request', 'activate'])
@@ -907,9 +2076,18 @@ async def test_concurrent_amendment_writers_share_the_last_budget_unit(db, healt
         assert a.item.active_scope_revision == 3 and a.item.ack_received_at
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['session', 'pane', 'launch'])
-async def test_amendment_http_rechecks_authenticated_session_after_await(db, healthy_attempt, monkeypatch, change):
+async def test_amendment_http_rechecks_authenticated_session_after_await(tmp_path_factory):
+    for change in ('session', 'pane', 'launch'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_amendment_http_rechecks_authenticated_session_after_await(
+                db, healthy_attempt, monkeypatch, change,
+            )
+
+
+async def _assert_amendment_http_rechecks_authenticated_session_after_await(db, healthy_attempt, monkeypatch, change):
     from app.api.v1 import agent_teams
     from app.models.database import AgentTeamSlot
     from app.models.schemas import GithubScopeAmendmentCreate
@@ -938,9 +2116,18 @@ async def test_amendment_http_rechecks_authenticated_session_after_await(db, hea
         GithubApprovalRequest.work_item_id == item_id, GithubApprovalRequest.request_kind == 'continuation'))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('decision', [None, 'approved', 'rejected'])
-async def test_verification_does_not_advance_a_stopped_amendment_round(db, healthy_attempt, decision):
+async def test_verification_does_not_advance_a_stopped_amendment_round(tmp_path_factory):
+    for decision in (None, 'approved', 'rejected'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_verification_does_not_advance_a_stopped_amendment_round(
+                db, healthy_attempt, decision,
+            )
+
+
+async def _assert_verification_does_not_advance_a_stopped_amendment_round(db, healthy_attempt, decision):
     a = healthy_attempt
     a.item.pr_number = 5
     a.item.dispatch_base_ref = 'release/v4.1'
@@ -961,6 +2148,7 @@ async def test_verification_does_not_advance_a_stopped_amendment_round(db, healt
     assert client.pull_calls == client.ready_calls == client.merge_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_amendment_request_rolls_back_if_hold_arrives_during_audit(db, healthy_attempt, monkeypatch):
     from app.services import github_approval_service as module, github_coordination_service
@@ -981,9 +2169,18 @@ async def test_amendment_request_rolls_back_if_hold_arrives_during_audit(db, hea
         GithubApprovalRequest.work_item_id == item_id, GithubApprovalRequest.request_kind == 'continuation'))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('phase', ['decision', 'activation'])
-async def test_amendment_expiry_is_rechecked_after_remote_await(db, healthy_attempt, monkeypatch, phase):
+async def test_amendment_expiry_is_rechecked_after_remote_await(tmp_path_factory):
+    for phase in ('decision', 'activation'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_amendment_expiry_is_rechecked_after_remote_await(
+                db, healthy_attempt, monkeypatch, phase,
+            )
+
+
+async def _assert_amendment_expiry_is_rechecked_after_remote_await(db, healthy_attempt, monkeypatch, phase):
     from datetime import timedelta
     from app.services import github_approval_service as approvals, github_dispatch_service as dispatch
     a = healthy_attempt
@@ -1046,6 +2243,7 @@ async def open_pull(db, a, base):
     await db.commit()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_acknowledged_initial_plan_is_a_valid_amendment_baseline(db, healthy_attempt):
     a = healthy_attempt
@@ -1056,9 +2254,42 @@ async def test_acknowledged_initial_plan_is_a_valid_amendment_baseline(db, healt
     assert revision.allowed_paths == ["src/added.py", "src/base.py"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["superseded", "other_sender", "other_recipient", "other_nonce", "other_round"])
-async def test_acknowledged_root_still_needs_every_existing_baseline_check(db, healthy_attempt, change):
+@pytest.mark.parametrize("healthy_attempt", ["intended_paths"], indirect=True)
+async def test_amendment_accepts_an_acknowledged_plan_stored_with_intended_paths(db, healthy_attempt):
+    a = healthy_attempt
+    root = await acknowledge_initial_root(db, a)
+    assert root.payload["plan_metadata"] == {"intended_paths": ["src/base.py"]}
+    await open_pull(db, a, "release/v4.1")
+
+    revision, request, created = await github_approval_service.create_scope_amendment_request(
+        db, a.item, a.scope, **amendment(a))
+
+    assert created and request.status == "pending" and revision.status == "proposed"
+    assert revision.amendment_base_paths == ["src/base.py"]
+    assert revision.amendment_added_paths == ["src/added.py"]
+    assert revision.allowed_paths == ["src/added.py", "src/base.py"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_acknowledged_root_still_needs_every_existing_baseline_check(tmp_path_factory):
+    for change in (
+        'superseded',
+        'other_sender',
+        'other_recipient',
+        'other_nonce',
+        'other_round',
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_acknowledged_root_still_needs_every_existing_baseline_check(
+                db, healthy_attempt, change,
+            )
+
+
+async def _assert_acknowledged_root_still_needs_every_existing_baseline_check(db, healthy_attempt, change):
     a = healthy_attempt
     root = await acknowledge_initial_root(db, a)
     if change == "superseded":
@@ -1076,6 +2307,7 @@ async def test_acknowledged_root_still_needs_every_existing_baseline_check(db, h
         await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pending_request_still_accepts_only_a_pending_root(db):
     from app.models.database import GithubApprovalRequest as Request
@@ -1095,15 +2327,17 @@ async def test_pending_request_still_accepts_only_a_pending_root(db):
     assert not github_approval_service.matches_linked_request_message(request, root("superseded"), delivery_key="k")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("base", ["origin/release/v4.1", "release/v4.1"])
-async def test_amendment_on_an_open_pr_accepts_the_stored_base_with_or_without_the_remote_prefix(
-        db, healthy_attempt, base):
-    a = healthy_attempt
-    await open_pull(db, a, base)
-    _revision, request, created = await github_approval_service.create_scope_amendment_request(
-        db, a.item, a.scope, **amendment(a))
-    assert created and request.status == "pending"
+async def test_amendment_on_an_open_pr_accepts_the_stored_base_with_or_without_the_remote_prefix(tmp_path_factory):
+    for base in ('origin/release/v4.1', 'release/v4.1'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            a = healthy_attempt
+            await open_pull(db, a, base)
+            _revision, request, created = await github_approval_service.create_scope_amendment_request(
+                db, a.item, a.scope, **amendment(a))
+            assert created and request.status == "pending"
 
 
 @pytest.mark.asyncio
@@ -1116,18 +2350,33 @@ async def test_amendment_keeps_an_empty_stored_base_unchecked(db, healthy_attemp
     assert created and request.status == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("base", ["origin/other", "other", "origin/origin/release/v4.1", "origin/"])
-async def test_amendment_refuses_a_different_base_branch(db, healthy_attempt, base):
-    a = healthy_attempt
-    await open_pull(db, a, base)
-    with pytest.raises(GithubApprovalError, match="amendment_head_changed"):
-        await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+async def test_amendment_refuses_a_different_base_branch(tmp_path_factory):
+    for base in (
+        'origin/other',
+        'other',
+        'origin/origin/release/v4.1',
+        'origin/',
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            a = healthy_attempt
+            await open_pull(db, a, base)
+            with pytest.raises(GithubApprovalError, match="amendment_head_changed"):
+                await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["head", "number", "closed", "merged"])
-async def test_prefixed_base_does_not_relax_the_other_pull_checks(db, healthy_attempt, change):
+async def test_prefixed_base_does_not_relax_the_other_pull_checks(tmp_path_factory):
+    for change in ('head', 'number', 'closed', 'merged'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_prefixed_base_does_not_relax_the_other_pull_checks(db, healthy_attempt, change)
+
+
+async def _assert_prefixed_base_does_not_relax_the_other_pull_checks(db, healthy_attempt, change):
     a = healthy_attempt
     await open_pull(db, a, "origin/release/v4.1")
     if change == "head":
@@ -1142,6 +2391,7 @@ async def test_prefixed_base_does_not_relax_the_other_pull_checks(db, healthy_at
         await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_prefixed_base_does_not_relax_the_owner_check(db, healthy_attempt):
     a = healthy_attempt
@@ -1151,33 +2401,44 @@ async def test_prefixed_base_does_not_relax_the_owner_check(db, healthy_attempt)
         await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **wrong)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("github_ref, stored, expected", [
-    ("release/v4.1", "origin/release/v4.1", True),
-    ("release/v4.1", "release/v4.1", True),
-    ("origin/x", "origin/x", True),
-    ("origin/x", "origin/origin/x", True),
-    ("x", "origin/origin/x", False),
-    ("release/v4.1", "origin/release/v4.2", False),
-    ("release/v4.1", "origin/", False),
-    ("release/v4.1", "xorigin/release/v4.1", False),
-    ("origin/release/v4.1", "release/v4.1", False),
-    ("", "origin/release/v4.1", False),
-    ("anything", None, True),
-    ("anything", "", True),
-])
-async def test_base_ref_matches_is_exact_with_at_most_one_origin_prefix(github_ref, stored, expected):
-    assert github_approval_service.base_ref_matches(github_ref, stored) is expected
+async def test_base_ref_matches_is_exact_with_at_most_one_origin_prefix():
+    for github_ref, stored, expected in (
+        ('release/v4.1', 'origin/release/v4.1', True),
+        ('release/v4.1', 'release/v4.1', True),
+        ('origin/x', 'origin/x', True),
+        ('origin/x', 'origin/origin/x', True),
+        ('x', 'origin/origin/x', False),
+        ('release/v4.1', 'origin/release/v4.2', False),
+        ('release/v4.1', 'origin/', False),
+        ('release/v4.1', 'xorigin/release/v4.1', False),
+        ('origin/release/v4.1', 'release/v4.1', False),
+        ('', 'origin/release/v4.1', False),
+        ('anything', None, True),
+        ('anything', '', True),
+    ):
+        assert github_approval_service.base_ref_matches(github_ref, stored) is expected
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("base, error", [
-    ("origin/release/v4.1", None),
-    ("release/v4.1", None),
-    ("origin/other", "revision_review_head_changed"),
-    ("origin/origin/release/v4.1", "revision_review_head_changed"),
-])
-async def test_review_head_check_uses_the_same_base_comparison(db, submitted_attempt, base, error):
+async def test_review_head_check_uses_the_same_base_comparison(tmp_path_factory):
+    for base, error in (
+        ('origin/release/v4.1', None),
+        ('release/v4.1', None),
+        ('origin/other', 'revision_review_head_changed'),
+        ('origin/origin/release/v4.1', 'revision_review_head_changed'),
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_attempt = await _make_submitted_attempt(db, attempt)
+            await _assert_review_head_check_uses_the_same_base_comparison(
+                db, submitted_attempt, base, error,
+            )
+
+
+async def _assert_review_head_check_uses_the_same_base_comparison(db, submitted_attempt, base, error):
     a = submitted_attempt
     a.item.dispatch_base_ref = base
     await db.commit()
@@ -1189,6 +2450,7 @@ async def test_review_head_check_uses_the_same_base_comparison(db, submitted_att
         assert review.id and a.revision.status == "submitted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_healthy_amendment_accepts_a_settled_accepted_handoff(db, healthy_attempt):
     a = healthy_attempt
@@ -1201,9 +2463,18 @@ async def test_healthy_amendment_accepts_a_settled_accepted_handoff(db, healthy_
     assert a.item.handoff_state == "accepted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["pending", "declined", "cancelled", ""])
-async def test_healthy_amendment_still_refuses_an_unsettled_or_unknown_handoff(db, healthy_attempt, state):
+async def test_healthy_amendment_still_refuses_an_unsettled_or_unknown_handoff(tmp_path_factory):
+    for state in ('pending', 'declined', 'cancelled', ''):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_healthy_amendment_still_refuses_an_unsettled_or_unknown_handoff(
+                db, healthy_attempt, state,
+            )
+
+
+async def _assert_healthy_amendment_still_refuses_an_unsettled_or_unknown_handoff(db, healthy_attempt, state):
     a = healthy_attempt
     a.item.handoff_state = state
     if state == "pending":
@@ -1215,21 +2486,14 @@ async def test_healthy_amendment_still_refuses_an_unsettled_or_unknown_handoff(d
     assert a.item.active_scope_revision == 0 and a.item.dispatch_status == "dispatched"
 
 
-@pytest.mark.asyncio
-async def test_amendment_after_a_handoff_to_a_new_owner_needs_the_new_owners_fresh_approval(
-    db, healthy_attempt
-):
+async def new_amendment_owner(db, a):
     from app.models.database import AgentTeamSlot, MailTeamMember
-    a = healthy_attempt
-    old_owner_slot_id, old_owner_id, old_round = a.item.owner_slot_id, a.owner.id, a.item.approval_round_count
     new_slot = AgentTeamSlot(preset_id=a.preset.id, position=5, display_name="New owner", provider="codex-cli",
         repo_id="approval", repo_path="/tmp/approval", repo_name="approval", launch_mode="plain",
         launch_options={}, enabled=True)
     db.add(new_slot)
     await db.flush()
-    new_owner = MailTeamMember(identity_key=f"slot:approval:{new_slot.id}", repo_id="approval",
-        repo_path="/tmp/approval", repo_name="approval", display_name="New owner",
-        participant_kind="team_slot", team_preset_id=a.preset.id, team_slot_id=new_slot.id)
+    new_owner = MailTeamMember(**agent_mail_service._slot_member_values(new_slot))
     db.add(new_owner)
     await db.flush()
     new_session = MailAgentSession(member_id=new_owner.id, provider="codex-cli", source="mcp",
@@ -1238,6 +2502,17 @@ async def test_amendment_after_a_handoff_to_a_new_owner_needs_the_new_owners_fre
         capability_token_hash=agent_mail_service.hash_capability_token("token-new-owner"),
         bound_pane_pid=1999, bound_pane_proc_start="start-new-owner")
     db.add(new_session)
+    return new_slot, new_owner, new_session
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_amendment_after_a_handoff_to_a_new_owner_needs_the_new_owners_fresh_approval(
+    db, healthy_attempt
+):
+    a = healthy_attempt
+    old_owner_slot_id, old_owner_id, old_round = a.item.owner_slot_id, a.owner.id, a.item.approval_round_count
+    new_slot, new_owner, new_session = await new_amendment_owner(db, a)
     # The state accept_handoff leaves behind: new owner, accepted handoff, cleared acknowledgement.
     a.item.owner_slot_id = new_slot.id
     a.item.handoff_state, a.item.handoff_target_slot_id, a.item.routing_method = "accepted", None, "reassigned"
@@ -1278,6 +2553,62 @@ async def test_amendment_after_a_handoff_to_a_new_owner_needs_the_new_owners_fre
     assert request.owner_member_id != old_owner_id and revision.owner_slot_id != old_owner_slot_id
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff_case", ["reviewed", "no-review", "at-cap", "no-accepted-handoff"])
+async def test_post_review_handoff_reaches_a_fresh_amendment_for_the_new_owner(
+    db, submitted_attempt, monkeypatch, handoff_case,
+):
+    a = submitted_attempt
+    old_owner = a.owner
+    old_revision = a.revision
+    slot, new_owner, _ = await new_amendment_owner(db, a)
+    if handoff_case == "no-accepted-handoff":
+        a.item.owner_slot_id = slot.id
+        a.item.dispatch_status = "dispatched"
+        a.item.ack_received_at = None
+        old_revision.status = "superseded"
+        await db.commit()
+        a.owner = new_owner
+        with pytest.raises(GithubApprovalError, match="amendment_prior_revision_unsettled"):
+            await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+        return
+
+    if handoff_case != "no-review":
+        await record_changes(db, a)
+    if handoff_case == "at-cap":
+        a.scope.max_scope_amendments = 1
+    monkeypatch.setattr("app.services.github_workspace_service.github_workspace_service.revoke_push_token",
+                        AsyncMock(return_value=True))
+    a.workspace.kind = "primary"
+    await db.commit()
+    await github_dispatch_service.initiate_handoff(db, a.item, a.scope,
+        initiating_slot_id=old_owner.team_slot_id, target_slot_id=slot.id)
+    await github_dispatch_service.accept_handoff(db, a.item, slot.id,
+        accepting_pane_pid=1999, accepting_pane_proc_start="start-new-owner")
+    await db.refresh(old_revision)
+    assert old_revision.status == "superseded" and old_revision.owner_member_id == old_owner.id
+    assert a.item.ack_received_at is None
+    former_proposal = amendment(a) | {"authenticated_owner_slot_id": old_owner.team_slot_id}
+    a.owner = new_owner
+    if handoff_case != "reviewed":
+        assert a.item.dispatch_status == "escalated"
+        with pytest.raises(GithubApprovalError, match="amendment_context_unavailable"):
+            await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+        return
+
+    revision, approval, created = await github_approval_service.create_scope_amendment_request(
+        db, a.item, a.scope, **amendment(a))
+    assert created and approval.status == "pending" and revision.owner_member_id == new_owner.id
+    assert revision.amendment_base_paths == old_revision.allowed_paths
+    with pytest.raises(GithubApprovalError, match="not_item_owner"):
+        await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **former_proposal)
+    await approve_and_activate_revision(db, a, revision, approval)
+    assert a.item.active_scope_revision == revision.revision and revision.status == "active"
+    assert old_revision.status == "superseded" and old_revision.owner_member_id == old_owner.id
+    assert a.item.pr_number == 5
+
+
 REQUIRED_JOBS = ["Full backend regression tests", "e2e"]
 
 
@@ -1316,6 +2647,57 @@ async def settle_accepted(db, a, review, **overrides):
     return await settle_accepted_revision(db, a.item, **args)
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submitted_attempt", [3], indirect=True)
+async def test_settled_base_conflict_at_amendment_cap_reaches_fresh_exact_head_review(db, submitted_attempt, monkeypatch):
+    a = submitted_attempt
+    served_checks = await require_jobs(db, a, monkeypatch)
+    a.item.dispatch_base_ref = "origin/release/v4.1"
+    a.scope.max_continuation_revisions = 6
+    await db.commit()
+    settled = await settle_accepted(db, a, await record_accepted(db, a))
+    previous_head = a.head
+    a.pull.update(mergeable=False, mergeable_state="dirty")
+    a.scope.max_scope_amendments = 4
+    await db.commit()
+    await github_verification_service.process_scope(db, a.scope, client=github_client)
+    await db.refresh(a.item)
+    assert (a.item.dispatch_status, a.item.escalation_reason) == ("verifying", None)
+
+    a.scope.max_scope_amendments = 3
+    await db.commit()
+    with pytest.raises(GithubApprovalError, match="amendment_count_limit"):
+        await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+    await github_verification_service.process_scope(db, a.scope, client=github_client)
+    await db.refresh(a.item)
+    assert (a.item.dispatch_status, a.item.escalation_reason) == ("escalated", "integration_update_conflict")
+    monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
+    with pytest.raises(GithubApprovalError, match="allowed_paths_invalid"):
+        await github_approval_service.create_continuation_request(db, a.item, a.scope,
+            **amendment(a, [*settled.allowed_paths, "src/unapproved.py"]))
+    a.pull["head"]["sha"] = "f" * 40
+    with pytest.raises(GithubApprovalError, match="stale_continuation_context"):
+        await github_approval_service.create_continuation_request(db, a.item, a.scope, **amendment(a))
+    a.pull["head"]["sha"] = previous_head
+    revision, approval, created = await github_approval_service.create_continuation_request(
+        db, a.item, a.scope, **amendment(a))
+    assert created and revision.origin_kind != "scope_amendment" and revision.revision == 4
+    await approve_and_activate_revision(db, a, revision, approval)
+
+    a.head = "e" * 40
+    a.pull["head"]["sha"] = a.head
+    a.pull.update(mergeable=True, mergeable_state="clean")
+    github_client.get_commit_snapshot.return_value = GithubCommitSnapshot(sha=a.head, tree_sha=a.tree)
+    served_checks.return_value = green_runs(a.head)
+    await submit_revision(db, a, revision)
+    await bind_submitted_review(db, a, revision)
+    with pytest.raises(GithubApprovalError, match="submitted_revision_required"):
+        await record_accepted(db, a, head_sha=previous_head)
+    assert (await record_accepted(db, a)).head_sha == a.head
+    assert a.item.pr_number == 5 and settled.status == "completed" and settled.submitted_head_sha == previous_head
+
+
 async def attempt_facts(db, a):
     for row in (a.item, a.revision, a.workspace):
         await db.refresh(row)
@@ -1324,6 +2706,7 @@ async def attempt_facts(db, a):
             a.workspace.leased_item_id, a.workspace.lease_token, a.workspace.leased_at)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_bound_independent_reviewer_records_an_accepted_fact(db, submitted_attempt):
     a = submitted_attempt
@@ -1335,9 +2718,19 @@ async def test_the_bound_independent_reviewer_records_an_accepted_fact(db, submi
     assert (await record_accepted(db, a)).id == fact.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("escalated", [False, True], ids=["verifying", "recoverable_escalation"])
-async def test_review_records_accepted_at_a_submitted_continuation_head(db, submitted_continuation, escalated):
+async def test_review_records_accepted_at_a_submitted_continuation_head(tmp_path_factory):
+    for escalated in (False, True):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_continuation = await _make_submitted_continuation(db, attempt, monkeypatch)
+            await _assert_review_records_accepted_at_a_submitted_continuation_head(
+                db, submitted_continuation, escalated,
+            )
+
+
+async def _assert_review_records_accepted_at_a_submitted_continuation_head(db, submitted_continuation, escalated):
     from app.api.v1.agent_teams import _named_reviewer_binding
 
     a = submitted_continuation
@@ -1354,18 +2747,28 @@ async def test_review_records_accepted_at_a_submitted_continuation_head(db, subm
         assert a.item.escalation_reason == "plan_blocked"
         with pytest.raises(GithubApprovalError):
             await settle_accepted(db, a, fact)
-    binding = await _named_reviewer_binding(db, a.item, a.scope, a.reviewer.id)
+    binding, _ = await _named_reviewer_binding(db, a.item, a.scope, a.reviewer.id)
     assert binding.pr_number == a.item.pr_number and binding.active_scope_revision == a.revision.revision
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("stop", "error"), [
-    ("abandoned", "revision_review_context_unavailable"),
-    ("paused", "revision_review_context_unavailable"),
-    ("exhausted_revision", "submitted_revision_required"),
-    ("unacknowledged", "submitted_revision_required"),
-])
-async def test_escalated_review_recording_requires_current_submitted_authority(db, submitted_continuation, stop, error):
+async def test_escalated_review_recording_requires_current_submitted_authority(tmp_path_factory):
+    for stop, error in (
+        ('abandoned', 'revision_review_context_unavailable'),
+        ('paused', 'revision_review_context_unavailable'),
+        ('exhausted_revision', 'submitted_revision_required'),
+        ('unacknowledged', 'submitted_revision_required'),
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_continuation = await _make_submitted_continuation(db, attempt, monkeypatch)
+            await _assert_escalated_review_recording_requires_current_submitted_authority(
+                db, submitted_continuation, stop, error,
+            )
+
+
+async def _assert_escalated_review_recording_requires_current_submitted_authority(db, submitted_continuation, stop, error):
     from app.models.database import GithubOwnerObservationPause, GithubRevisionReview
 
     a = submitted_continuation
@@ -1386,9 +2789,19 @@ async def test_escalated_review_recording_requires_current_submitted_authority(d
     assert await db.scalar(select(GithubRevisionReview.id).where(GithubRevisionReview.work_item_id == item_id)) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["approval", "acknowledgement", "owner", "lease"])
-async def test_escalated_named_reviewer_binding_requires_submitted_authority(db, submitted_continuation, changed):
+async def test_escalated_named_reviewer_binding_requires_submitted_authority(tmp_path_factory):
+    for changed in ('approval', 'acknowledgement', 'owner', 'lease'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_continuation = await _make_submitted_continuation(db, attempt, monkeypatch)
+            await _assert_escalated_named_reviewer_binding_requires_submitted_authority(
+                db, submitted_continuation, changed,
+            )
+
+
+async def _assert_escalated_named_reviewer_binding_requires_submitted_authority(db, submitted_continuation, changed):
     from fastapi import HTTPException
     from app.api.v1.agent_teams import _named_reviewer_binding
 
@@ -1410,9 +2823,19 @@ async def test_escalated_named_reviewer_binding_requires_submitted_authority(db,
     assert (error.value.status_code, error.value.detail) == (409, "review_binding_unavailable")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["attempt", "pause", "hold"])
-async def test_named_reviewer_binding_rechecks_attempt_and_stops_before_return(
+async def test_named_reviewer_binding_rechecks_attempt_and_stops_before_return(tmp_path_factory):
+    for changed in ('attempt', 'pause', 'hold'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_continuation = await _make_submitted_continuation(db, attempt, monkeypatch)
+            await _assert_named_reviewer_binding_rechecks_attempt_and_stops_before_return(
+                db, submitted_continuation, monkeypatch, changed,
+            )
+
+
+async def _assert_named_reviewer_binding_rechecks_attempt_and_stops_before_return(
     db, submitted_continuation, monkeypatch, changed,
 ):
     from fastapi import HTTPException
@@ -1443,6 +2866,7 @@ async def test_named_reviewer_binding_rechecks_attempt_and_stops_before_return(
     assert (error.value.status_code, error.value.detail) == (409, "review_binding_unavailable")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", ["owner", "leader", "leader_named", "old_head", "bad_verdict", "bad_evidence",
                                     "empty_summary"])
@@ -1461,6 +2885,7 @@ async def test_an_accepted_fact_needs_the_same_binding_and_evidence_as_a_negativ
     assert a.revision.status == "submitted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_leader_settles_an_accepted_fact_when_every_required_job_succeeded(db, submitted_attempt, monkeypatch):
     from app.models.database import FactoryAuditEvent, GithubRevisionReview
@@ -1488,6 +2913,7 @@ async def test_the_leader_settles_an_accepted_fact_when_every_required_job_succe
     assert (await db.get(GithubRevisionReview, fact.id)).settlement_reason == "Accepted at the exact head"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("problem", [
     "missing_job", "pending_job", "failed_job", "skipped_job", "wrong_app", "wrong_head", "duplicate_run", "no_required_jobs",
@@ -1527,6 +2953,7 @@ async def test_settlement_needs_every_required_job_successful_with_github_action
     assert await attempt_facts(db, a) == before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("problem", [
     "owner_as_leader", "other_member", "pending_approval", "newer_negative", "withdrawn", "negative_fact_given",
@@ -1589,9 +3016,19 @@ async def test_settlement_refuses_stale_or_unbound_authority_before_any_mutation
     assert a.item.dispatch_status == "verifying" and a.item.active_scope_revision == a.revision.revision
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["check_read", "final_write"])
-async def test_a_head_or_authority_change_during_settlement_refuses_before_the_revision_changes(
+async def test_a_head_or_authority_change_during_settlement_refuses_before_the_revision_changes(tmp_path_factory):
+    for boundary in ('check_read', 'final_write'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_attempt = await _make_submitted_attempt(db, attempt)
+            await _assert_a_head_or_authority_change_during_settlement_refuses_before_the_revision_changes(
+                db, submitted_attempt, monkeypatch, boundary,
+            )
+
+
+async def _assert_a_head_or_authority_change_during_settlement_refuses_before_the_revision_changes(
         db, submitted_attempt, monkeypatch, boundary):
     from app.services.github_terminal_revision_service import settle_accepted_revision  # noqa: F401
     a = submitted_attempt
@@ -1631,6 +3068,7 @@ async def test_a_head_or_authority_change_during_settlement_refuses_before_the_r
     assert a.revision.status == "submitted" and a.revision.completed_at is None and fact.status == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_accepted_review_http_routes_derive_identity_and_settle(db, submitted_attempt, monkeypatch):
     from fastapi import HTTPException
@@ -1680,12 +3118,24 @@ async def require_jobs_from_apps(db, a, monkeypatch, apps):
     return served
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("apps", [
-    ("another-app", "another-app"), ("github-actions", "another-app"), ("another-app", "github-actions"),
-    ("github-actions-lookalike", "github-actions"),
-])
-async def test_settlement_requires_github_actions_for_every_required_check_even_with_a_matching_policy_and_runs(
+async def test_settlement_requires_github_actions_for_every_required_check_even_with_a_matching_policy_and_runs(tmp_path_factory):
+    for apps in (
+        ('another-app', 'another-app'),
+        ('github-actions', 'another-app'),
+        ('another-app', 'github-actions'),
+        ('github-actions-lookalike', 'github-actions'),
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_attempt = await _make_submitted_attempt(db, attempt)
+            await _assert_settlement_requires_github_actions_for_every_required_check_even_with_a_matching_policy_and_runs(
+                db, submitted_attempt, monkeypatch, apps,
+            )
+
+
+async def _assert_settlement_requires_github_actions_for_every_required_check_even_with_a_matching_policy_and_runs(
         db, submitted_attempt, monkeypatch, apps):
     a = submitted_attempt
     served = await require_jobs_from_apps(db, a, monkeypatch, apps)
@@ -1699,6 +3149,7 @@ async def test_settlement_requires_github_actions_for_every_required_check_even_
     served.assert_not_awaited()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_settlement_still_completes_when_every_required_check_is_from_github_actions(
         db, submitted_attempt, monkeypatch):
@@ -1713,6 +3164,7 @@ async def test_settlement_still_completes_when_every_required_check_is_from_gith
 # --- #906: only amendments the Leader approved count toward the limit of three ---------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_rejected_amendment_does_not_spend_the_correction_budget(db, healthy_attempt):
     a = healthy_attempt
@@ -1728,44 +3180,62 @@ async def test_a_rejected_amendment_does_not_spend_the_correction_budget(db, hea
     assert revision.status == "approved" and revision.approved_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["completed", "superseded", "expired", "cancelled", "active"])
-async def test_every_amendment_ever_approved_counts_once_whatever_it_became(db, healthy_attempt, status):
-    a = healthy_attempt
-    await prior_amendment(a, db, 1, [], status="completed", approved=True)
-    await prior_amendment(a, db, 2, [], status="completed", approved=True)
-    await prior_amendment(a, db, 3, [], status=status, approved=True)
-    with pytest.raises(GithubApprovalError, match="amendment_count_limit"):
-        await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+async def test_every_amendment_ever_approved_counts_once_whatever_it_became(tmp_path_factory):
+    for status in ('completed', 'superseded', 'expired', 'cancelled', 'active'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            a = healthy_attempt
+            await prior_amendment(a, db, 1, [], status="completed", approved=True)
+            await prior_amendment(a, db, 2, [], status="completed", approved=True)
+            await prior_amendment(a, db, 3, [], status=status, approved=True)
+            with pytest.raises(GithubApprovalError, match="amendment_count_limit"):
+                await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["rejected", "expired", "superseded", "cancelled"])
-async def test_amendments_that_were_never_approved_are_not_charged(db, healthy_attempt, status):
-    a = healthy_attempt
-    for number in range(1, 4):
-        await prior_amendment(a, db, number, [], status=status)
-    revision, _, created = await github_approval_service.create_scope_amendment_request(
-        db, a.item, a.scope, **amendment(a))
-    assert created and revision.revision == 4
+async def test_amendments_that_were_never_approved_are_not_charged(tmp_path_factory):
+    for status in ('rejected', 'expired', 'superseded', 'cancelled'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            a = healthy_attempt
+            for number in range(1, 4):
+                await prior_amendment(a, db, number, [], status=status)
+            revision, _, created = await github_approval_service.create_scope_amendment_request(
+                db, a.item, a.scope, **amendment(a))
+            assert created and revision.revision == 4
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior,allowed", [(7, True), (8, False)])
-async def test_the_total_request_cap_is_separate_named_and_leaves_its_final_slot(db, healthy_attempt, prior, allowed):
+async def test_the_total_request_cap_is_separate_named_and_leaves_its_final_slot(tmp_path_factory):
+    for limit, prior, allowed in ((8, 7, True), (8, 8, False), (1, 0, True), (1, 1, False)):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_the_total_request_cap_is_separate_named_and_leaves_its_final_slot(
+                db, healthy_attempt, limit, prior, allowed,
+            )
+
+
+async def _assert_the_total_request_cap_is_separate_named_and_leaves_its_final_slot(db, healthy_attempt, limit, prior, allowed):
     a = healthy_attempt
     a.scope.max_continuation_revisions = 10  # the production scope budget; the request cap is under test
+    a.scope.max_scope_amendment_requests = limit
+    await db.commit()
     for number in range(1, prior + 1):
         await prior_amendment(a, db, number, [])
     if allowed:
         revision, _, created = await github_approval_service.create_scope_amendment_request(
             db, a.item, a.scope, **amendment(a))
-        assert created and revision.revision == 8
+        assert created and revision.revision == limit
     else:
         with pytest.raises(GithubApprovalError, match="amendment_request_limit"):
             await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_two_limits_name_themselves_differently(db, healthy_attempt):
     a = healthy_attempt
@@ -1779,10 +3249,32 @@ async def test_the_two_limits_name_themselves_differently(db, healthy_attempt):
     with pytest.raises(GithubApprovalError) as refused:
         await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
     assert refused.value.detail in {"amendment_count_limit", "amendment_request_limit"}
-    from app.services import github_approval_service as approval_module
-    assert approval_module.MAX_SCOPE_AMENDMENTS == 3 and approval_module.MAX_SCOPE_AMENDMENT_REQUESTS == 8
+    assert (a.scope.max_scope_amendments, a.scope.max_scope_amendment_requests) == (3, 8)
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_revision_settlement_reads_current_scope_caps(tmp_path_factory):
+    for field in ('max_scope_amendments', 'max_scope_amendment_requests'):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            submitted_attempt = await _make_submitted_attempt(db, attempt)
+            await _assert_revision_settlement_reads_current_scope_caps(db, submitted_attempt, field)
+
+
+async def _assert_revision_settlement_reads_current_scope_caps(db, submitted_attempt, field):
+    from app.services.github_terminal_revision_service import end_submitted_revision
+
+    a = submitted_attempt
+    setattr(a.scope, field, 1)
+    await db.commit()
+    fact = await record_changes(db, a)
+    await end_submitted_revision(db, a.item, review_id=fact.id, leader_member_id=a.leader.id,
+        dispatch_nonce=a.item.dispatch_nonce, reason="Settle at the scope's changed cap")
+    assert a.item.dispatch_status == "escalated" and a.item.escalation_reason == "amendment_budget_exhausted"
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_decision_time_budget_charges_the_candidate_once(db, healthy_attempt):
     a = healthy_attempt
@@ -1790,12 +3282,44 @@ async def test_the_decision_time_budget_charges_the_candidate_once(db, healthy_a
     await prior_amendment(a, db, 2, [])
     revision, _, _ = await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
     await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)
-    await prior_amendment(a, db, 4, [], status="completed", approved=True)
-    await prior_amendment(a, db, 5, [], status="completed", approved=True)
+    a.scope.max_scope_amendments = 1
+    await db.commit()
     with pytest.raises(GithubApprovalError, match="amendment_count_limit"):
         await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_approval_rechecks_tightened_amendment_count_and_request_caps(tmp_path_factory):
+    for field, approved, code in (
+        ('max_scope_amendments', True, 'amendment_count_limit'),
+        ('max_scope_amendment_requests', False, 'amendment_request_limit'),
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_approval_rechecks_tightened_amendment_count_and_request_caps(
+                db, healthy_attempt, field, approved, code,
+            )
+
+
+async def _assert_approval_rechecks_tightened_amendment_count_and_request_caps(db, healthy_attempt, field, approved, code):
+    a = healthy_attempt
+    await prior_amendment(a, db, 1, [], status="completed" if approved else "rejected", approved=approved)
+    revision, request, _ = await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+    await github_approval_service.ensure_continuation_request_message(db, a.item, request, revision)
+    setattr(a.scope, field, 1)
+    await db.commit()
+    with pytest.raises(GithubApprovalError) as refused:
+        await github_approval_service.decide_continuation(
+            db, a.item, authenticated_leader_member_id=a.leader.id,
+            decision="approved", reason="Review the amendment", request_id=request.id)
+    assert refused.value.detail == code
+    await db.refresh(request)
+    await db.refresh(revision)
+    assert request.status == "pending" and revision.status == "proposed"
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_activation_time_budget_does_not_charge_an_approved_revision_twice(db, healthy_attempt):
     a = healthy_attempt
@@ -1807,21 +3331,34 @@ async def test_the_activation_time_budget_does_not_charge_an_approved_revision_t
     await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_decision_time_request_cap_names_itself_and_keeps_the_final_slot(db, healthy_attempt):
+async def test_the_decision_time_request_cap_names_itself_and_keeps_the_final_slot(tmp_path_factory):
+    for limit in (2, 8):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            await _assert_the_decision_time_request_cap_names_itself_and_keeps_the_final_slot(
+                db, healthy_attempt, limit,
+            )
+
+
+async def _assert_the_decision_time_request_cap_names_itself_and_keeps_the_final_slot(db, healthy_attempt, limit):
     a = healthy_attempt
     a.scope.max_continuation_revisions = 10
-    for number in range(1, 7):
+    a.scope.max_scope_amendment_requests = limit
+    await db.commit()
+    for number in range(1, limit - 1):
         await prior_amendment(a, db, number, [])
     revision, _, _ = await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
-    await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)  # the 7th request
-    await prior_amendment(a, db, 8, [])
-    await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)  # the 8th: still valid
-    await prior_amendment(a, db, 9, [])
+    await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)
+    await prior_amendment(a, db, limit, [])
+    await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)
+    await prior_amendment(a, db, limit + 1, [])
     with pytest.raises(GithubApprovalError, match="amendment_request_limit"):
         await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_rejected_history_does_not_block_the_decision_time_budget(db, healthy_attempt):
     a = healthy_attempt
@@ -1839,6 +3376,7 @@ async def _amendment_rows(db, item_id):
         GithubAttemptScopeRevision.work_item_id == item_id))).all()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_amendment_that_omits_a_base_path_is_refused_before_anything_is_stored(db, healthy_attempt):
     # #1055: the owner named only the added path, the approved base fell out of allowed_paths, and completion then
@@ -1855,6 +3393,7 @@ async def test_an_amendment_that_omits_a_base_path_is_refused_before_anything_is
     assert a.item.approval_round_count == round_before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_explicit_withdrawal_narrows_the_scope(db, healthy_attempt):
     a = healthy_attempt
@@ -1865,21 +3404,24 @@ async def test_an_explicit_withdrawal_narrows_the_scope(db, healthy_attempt):
     assert revision.amendment_base_paths == ["src/base.py"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("paths,withdrawn", [
-    (["src/added.py"], ["src/other.py"]),  # not a base path
-    (["src/base.py", "src/added.py"], ["src/base.py"]),  # still named
-    (["src/added.py"], ["src/base.py", "src/added.py"]),  # more than the omission
-])
-async def test_a_withdrawal_must_be_exactly_the_omitted_base_paths(db, healthy_attempt, paths, withdrawn):
-    a = healthy_attempt
-    item_id = a.item.id
-    with pytest.raises(GithubApprovalError) as refused:
-        await github_approval_service.create_scope_amendment_request(
-            db, a.item, a.scope, **amendment(a, paths), withdrawn_paths=withdrawn)
-    assert refused.value.detail == "amendment_withdrawn_paths_invalid"
-    await db.rollback()
-    assert await _amendment_rows(db, item_id) == []
+async def test_a_withdrawal_must_be_exactly_the_omitted_base_paths(tmp_path_factory):
+    for paths, withdrawn in (
+        (['src/added.py'], ['src/other.py']),
+        (['src/base.py', 'src/added.py'], ['src/base.py']),
+        (['src/added.py'], ['src/base.py', 'src/added.py']),
+    ):
+        async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            a = healthy_attempt
+            item_id = a.item.id
+            with pytest.raises(GithubApprovalError) as refused:
+                await github_approval_service.create_scope_amendment_request(
+                    db, a.item, a.scope, **amendment(a, paths), withdrawn_paths=withdrawn)
+            assert refused.value.detail == "amendment_withdrawn_paths_invalid"
+            await db.rollback()
+            assert await _amendment_rows(db, item_id) == []
 
 
 @pytest.mark.asyncio

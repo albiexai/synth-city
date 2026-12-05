@@ -12,9 +12,10 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 # Independent golden list: compatibility.md section 4.3 plus its v4.1 additive note.
 PUBLIC_SUFFIXES = {
+    "list_campaign_design_reviews", "record_campaign_design_verdict",
     "request_scope_amendment", "extend_effort_limit", "render_pull_summary", "publish_pull_summary",
     "leader_cancel_revision", "leader_end_stopped", "leader_finalize_merged", "leader_release_workspace", "preflight_request", "record_revision_review", "withdraw_revision_review", "end_submitted_revision",
-    "settle_accepted_revision", "record_head_review", "get_review_binding", "ack_continuation", "ack_message", "approve_work_item", "attach_image_to_bridge_session",
+    "set_issue_difficulty", "settle_accepted_revision", "record_head_review", "get_review_binding", "ack_continuation", "ack_message", "approve_work_item", "attach_image_to_bridge_session",
     "check_inbox", "create_handoff", "create_team", "decide_continuation",
     "get_backlog_coordination", "get_operator_action_contexts", "get_team_summary",
     "get_work_item_context", "launch_team", "list_bridge_attachments", "list_scope_revisions",
@@ -22,7 +23,7 @@ PUBLIC_SUFFIXES = {
     "prepare_operator_action_contexts", "prepare_work_remaining_summary", "render_github_summary",
     "reply", "report_backlog_assessment", "report_dispatch_status", "report_owner_followup",
     "request_context", "request_continuation", "request_work_item_approval", "retry_work_item",
-    "send_message", "supervisor_checkin", "watch_required_checks", "update_team_campaign", "update_team_parent_issue", "whoami",
+    "send_message", "submit_campaign_summary", "supervisor_checkin", "watch_required_checks", "update_team_campaign", "update_team_parent_issue", "whoami",
 }
 PUBLIC_NAMES = {"synth_city_" + suffix for suffix in PUBLIC_SUFFIXES}
 PRIVATE_NAME = "__synth_city_mail_close_generation"
@@ -49,11 +50,12 @@ def load_shim(monkeypatch, provider):
 
 
 @pytest.mark.parametrize("provider", ["codex-cli", "pi-cli"])
+@pytest.mark.invariant
 def test_t_t1_exact_public_and_pi_private_surface(monkeypatch, provider):
     shim = load_shim(monkeypatch, provider)
     tools = asyncio.run(shim.mcp.list_tools())
     expected = PUBLIC_NAMES | ({PRIVATE_NAME} if provider == "pi-cli" else set())
-    assert len(PUBLIC_NAMES) == 52
+    assert len(PUBLIC_NAMES) == 56
     assert {tool.name for tool in tools} == expected
     assert len(tools) == len(expected)
     for tool in tools:
@@ -61,6 +63,7 @@ def test_t_t1_exact_public_and_pi_private_surface(monkeypatch, provider):
 
 
 @pytest.mark.parametrize("provider", ["codex-cli", "pi-cli"])
+@pytest.mark.invariant
 def test_t_t1_old_names_and_historical_non_tools_are_unknown(monkeypatch, provider):
     shim = load_shim(monkeypatch, provider)
     refused = {"deck_" + suffix for suffix in PUBLIC_SUFFIXES}
@@ -77,6 +80,7 @@ def test_t_t1_old_names_and_historical_non_tools_are_unknown(monkeypatch, provid
     asyncio.run(check())
 
 
+@pytest.mark.invariant
 def test_t_t1_new_name_dispatches_through_real_mcp_server(monkeypatch):
     shim = load_shim(monkeypatch, "codex-cli")
     monkeypatch.setattr(shim, "_guard", lambda: None)
@@ -115,6 +119,7 @@ def test_url_helper_and_status_field_are_paired():
 
 
 @pytest.mark.parametrize("old_flag", [False, True])
+@pytest.mark.invariant
 def test_hook_url_flag_has_no_legacy_alias(monkeypatch, old_flag):
     from mcp_shim import agent_mail_hook as hook
 
@@ -138,6 +143,7 @@ def test_hook_url_flag_has_no_legacy_alias(monkeypatch, old_flag):
 
 
 @pytest.mark.parametrize("old_flag", [False, True])
+@pytest.mark.invariant
 def test_credential_url_flag_has_no_legacy_alias(monkeypatch, old_flag):
     from mcp_shim import git_credential_helper as helper
 

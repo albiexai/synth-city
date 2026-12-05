@@ -12,6 +12,7 @@ from app.models.database import (
     GithubApprovalRequest, GithubAttemptScopeRevision, GithubMaintenanceEvent,
     GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace,
 )
+from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_client import GithubClientResponseError, github_client
@@ -82,7 +83,20 @@ async def _assert_not_paused(db, item_id):
         raise ValueError("operator_hold")
 
 
-async def end_stopped_item(db, item, scope, request, *, actor, before_commit=None):
+async def end_pending_requests(db, item_id: int, *, now: datetime) -> None:
+    """Supersede the item's pending requests; #1239: their decision waits end with them."""
+    pending = (await db.scalars(select(GithubApprovalRequest.id).where(
+        GithubApprovalRequest.work_item_id == item_id, GithubApprovalRequest.status == "pending"))).all()
+    await db.execute(update(GithubApprovalRequest).where(
+        GithubApprovalRequest.work_item_id == item_id, GithubApprovalRequest.status == "pending")
+        .values(status="superseded", superseded_at=now))
+    await decision_waits.record_wait_ended(
+        db, pending, outcome="superseded", ended_at=now, source="github_end_stopped_item_service.end_stopped_item")
+
+
+async def end_stopped_item(
+    db, item, scope, request, *, actor, before_commit=None, allow_unstarted=False, observed_github_updated_at=None,
+):
     """Record the disposition and clear the same inspected acquisition in one transaction."""
     item_id, scope_id = item.id, item.scope_id
     operation_id = f"end_stopped_item:{request.operation_id}"
@@ -104,18 +118,28 @@ async def end_stopped_item(db, item, scope, request, *, actor, before_commit=Non
     generation = public_generation(item_id, item.dispatch_nonce) if item.dispatch_nonce else None
     if generation != request.expected_dispatch_generation or item.active_scope_revision != request.expected_scope_revision:
         raise ValueError("end_stopped_item_context_changed")
-    if item.dispatch_status not in ATTENTION_STATUSES:
+    # A reservation can leave preparation fields on a pending item without launching an agent.
+    unstarted = (allow_unstarted and request.outcome == "deferred" and item.dispatch_status == "pending"
+                 and not any((item.launch_id, item.pr_number, item.active_scope_revision,
+                              item.handoff_state, item.handoff_target_slot_id)))
+    if item.dispatch_status not in ATTENTION_STATUSES and not unstarted:
         raise ValueError("item_not_stopped")
 
     identity_fields = (
         "scope_id", "dispatch_nonce", "dispatch_status", "escalation_reason", "launch_id", "owner_slot_id",
         "handoff_state", "handoff_target_slot_id", "approval_round_count", "active_scope_revision",
-        "pr_number", "dispatch_base_ref", "retry_requested_at",
+        "pr_number", "dispatch_base_ref", "retry_requested_at", "dispatch_head_ref", "dispatched_at",
     )
+    if observed_github_updated_at is not None:
+        if observed_github_updated_at < item.github_updated_at:
+            raise ValueError("end_stopped_item_context_changed")
+        identity_fields += ("github_updated_at",)
     original_status = item.dispatch_status
     conditions = [GithubWorkItem.id == item_id, *(
         getattr(GithubWorkItem, field) == getattr(item, field) for field in identity_fields)]
     workspace = await github_workspace_service.get_leased_workspace(db, item_id)
+    if unstarted and workspace is not None:
+        raise ValueError("item_not_stopped")
     evidence = ({"target_milestone": request.target_milestone} if request.outcome == "deferred"
                 else await _delivery_evidence(scope, item, request.superseding_pr_number))
     reason = audit.sanitize_reason(request.reason)
@@ -138,7 +162,8 @@ async def end_stopped_item(db, item, scope, request, *, actor, before_commit=Non
             ~exists().where(GithubWorkspace.leased_item_id == item_id))
             .values(dispatch_status="cancelled", escalation_reason=None, pending_reason=None,
                     handoff_state=None, handoff_target_slot_id=None,
-                    status_note=f"{destination}. {reason}", updated_at=now)
+                    status_note=f"{destination}. {reason}", updated_at=now,
+                    github_updated_at=observed_github_updated_at or GithubWorkItem.github_updated_at)
             .execution_options(synchronize_session="fetch"))
         if claim.rowcount != 1:
             raise ValueError("end_stopped_item_context_changed")
@@ -147,9 +172,13 @@ async def end_stopped_item(db, item, scope, request, *, actor, before_commit=Non
         if workspace is not None and await github_workspace_service.delegated_release_blocker(scope, workspace, item):
             raise ValueError("workspace_not_clean")
 
-        await db.execute(update(GithubApprovalRequest).where(
-            GithubApprovalRequest.work_item_id == item_id, GithubApprovalRequest.status == "pending")
-            .values(status="superseded", superseded_at=now))
+        await end_pending_requests(db, item_id, now=now)
+        # #1300: stopping the work is one of the Supervisor's options. Whoever stopped it acted; the answerer is
+        # unknown.
+        await decision_waits.record_ceiling_wait_ended(
+            db, item_id=item_id, outcome="work_stopped", ended_at=now, actor=actor,
+            source="github_end_stopped_item_service.end_stopped_item",
+            correlation_id=operation_id, evidence={"outcome": request.outcome})
         await db.execute(update(GithubAttemptScopeRevision).where(
             GithubAttemptScopeRevision.work_item_id == item_id,
             GithubAttemptScopeRevision.status.not_in(TERMINAL_REVISIONS))

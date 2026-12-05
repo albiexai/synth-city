@@ -1,0 +1,75 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+import 'package:synth_mobile/main.dart' as app;
+
+void main() {
+  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('active campaign agrees across Overview, team detail and Work', (
+    tester,
+  ) async {
+    // Only the guarded host runner supplies these public projections. Use the
+    // real app transport over adb reverse; no injected controller or handler.
+    const raw = String.fromEnvironment('EXPECTED_CAMPAIGN_JOURNEY');
+    expect(raw, isNotEmpty, reason: 'Run tool/test_disposable_campaign.sh');
+    final expected = jsonDecode(raw) as Map<String, dynamic>;
+    final headline = find.text(
+      '${expected['done']} of ${expected['scope']} done',
+    );
+    final closed = find.text('${expected['closed']} closed without delivery');
+    Finder keyed(String id) => find.byKey(ValueKey(id));
+
+    Future<void> waitFor(Finder finder) async {
+      for (var i = 0; i < 100 && finder.evaluate().isEmpty; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(finder, findsOneWidget);
+    }
+
+    Future<void> tap(Finder finder) async {
+      await waitFor(finder);
+      await tester.ensureVisible(finder);
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> checkHeadline() async {
+      await waitFor(headline);
+      await tester.ensureVisible(closed);
+      expect(closed, findsOneWidget);
+      expect(find.text('scope unknown'), findsNothing);
+    }
+
+    app.main();
+    await checkHeadline();
+    await tap(keyed('nav-teams'));
+    await tap(keyed('team-${expected['team']}'));
+    await checkHeadline();
+
+    await tap(keyed('nav-work'));
+    final scope = keyed('work-scope');
+    Finder selected(String label) =>
+        find.descendant(of: scope, matching: find.text(label));
+    await waitFor(selected('This campaign'));
+    await waitFor(
+      find.text('${expected['scope']} items in ${expected['selector']}'),
+    );
+    await waitFor(keyed('work-item-${expected['mergedItem']}'));
+    final outside = keyed('work-item-${expected['outsideItem']}');
+    expect(outside, findsNothing);
+
+    await tap(scope);
+    await tap(keyed('work-scope-all'));
+    await waitFor(find.text('${expected['allTime']} items, all time'));
+    expect(selected('All time'), findsOneWidget);
+    final list = keyed('work-list');
+    await tester.scrollUntilVisible(
+      outside,
+      200,
+      scrollable: find.descendant(of: list, matching: find.byType(Scrollable)),
+    );
+    expect(outside, findsOneWidget);
+  });
+}

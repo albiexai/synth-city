@@ -28,6 +28,7 @@ from tests.upgrade.conftest import v31_install  # noqa: F401
 from tests.upgrade.v31_fixture import SemanticSnapshot, copy_database_set
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['operator', 'session'])
 async def test_t_h1_live_new_header_works_and_old_header_is_refused(client, db, slot, monkeypatch, kind):
@@ -47,6 +48,7 @@ async def test_t_h1_live_new_header_works_and_old_header_is_refused(client, db, 
     assert refused.status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_t_h1_terminal_header_is_paired_and_has_no_old_alias(client, monkeypatch):
     monkeypatch.setattr(settings, 'operator_token', 'synthetic-operator')
@@ -63,6 +65,7 @@ async def test_t_h1_terminal_header_is_paired_and_has_no_old_alias(client, monke
     assert (await client.get(endpoint, headers={'X-Synth-City-Terminal-Token': fresh_token})).status_code == 200
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('state', ['closed', 'offline', 'stale-pane'])
 async def test_t_h2_matching_hash_never_revives_an_ineligible_session(client, db, slot, monkeypatch, state):
@@ -84,6 +87,7 @@ async def test_t_h2_matching_hash_never_revives_an_ineligible_session(client, db
         assert session.closed_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_t_h2_stop_then_fresh_registration_gets_new_row_key_and_token(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
@@ -108,6 +112,7 @@ async def test_t_h2_stop_then_fresh_registration_gets_new_row_key_and_token(clie
     assert (await client.get('/api/v1/agent-mail/agent/inbox', headers={'X-Synth-City-Session-Token': new_token})).status_code == 200
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_t_l1_only_new_scopes_receive_new_orm_defaults(db):
     from app.models.database import AgentTeamPreset
@@ -136,6 +141,7 @@ async def test_t_l1_only_new_scopes_receive_new_orm_defaults(db):
     assert admitted.dispatch_status == 'pending'
 
 
+@pytest.mark.invariant
 def test_t_h1_every_runtime_header_declaration_has_only_new_names():
     app.openapi_schema = None
     names = {p['name'].lower() for path in app.openapi()['paths'].values() for operation in path.values()
@@ -144,6 +150,7 @@ def test_t_h1_every_runtime_header_declaration_has_only_new_names():
     assert not {'x-deck-operator-token', 'x-deck-session-token', 'x-claude-deck-terminal-token'} & names
 
 
+@pytest.mark.invariant
 def test_t_h1_shim_sends_new_session_header(monkeypatch):
     spec = importlib.util.spec_from_file_location('c3_shim', Path(__file__).parents[1] / 'mcp_shim/agent_mail_server.py')
     shim = importlib.util.module_from_spec(spec)
@@ -158,6 +165,7 @@ def test_t_h1_shim_sends_new_session_header(monkeypatch):
     assert calls == [{'X-Synth-City-Session-Token': 'synthetic-session'}]
 
 
+@pytest.mark.invariant
 def test_t_l1_api_defaults_and_new_git_identity_and_emitted_markers():
     from app.services.github_workspace_service import GithubWorkspaceService
     from app.services.agent_mail_service import INBOX_CHECK_PROMPT
@@ -168,6 +176,7 @@ def test_t_l1_api_defaults_and_new_git_identity_and_emitted_markers():
     assert INBOX_CHECK_PROMPT.startswith('Albiex Synth City Agent Mail: call `synth_city_check_inbox')
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_t_h2_pinned_v31_stop_then_current_fresh_session_preserves_history(v31_install, tmp_path, monkeypatch):
     """C3's auth segment uses the copied C0 fixture; C4 owns physical data movement."""

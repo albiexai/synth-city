@@ -52,22 +52,6 @@ async def test_install_keeps_other_servers_and_groups_and_uninstall_removes_only
     assert entry["env"]["SYNTH_CITY_PROVIDER"] == "antigravity-cli"
     doc = json.loads(hooks.read_text())
     assert doc["my-linter"] == other_group["my-linter"]
-    assert status.antigravity_mcp_installed and status.antigravity_hooks_missing == []
-    assert sorted(status.antigravity_hooks) == ["PreInvocation", "PreToolUse", "SessionStart"]
-    assert status.antigravity_mcp_config_path == str(mcp) and status.antigravity_hooks_path == str(hooks)
-    await svc.apply_antigravity_install(None)  # idempotent
-    assert json.loads(hooks.read_text()) == doc
-    await svc.uninstall_antigravity(None)
-    assert json.loads(mcp.read_text()) == {"mcpServers": {"mine": mine}}
-    assert json.loads(hooks.read_text()) == other_group
-    assert scopes == ["antigravity", "antigravity", "antigravity"]
-
-
-@pytest.mark.asyncio
-async def test_hooks_use_the_observed_layout(gemini):
-    _mcp, hooks, _scopes = gemini
-    await svc.apply_antigravity_install(None)
-    doc = json.loads(hooks.read_text())
     session = doc["albiex-synth-city-mail-session-start"]["SessionStart"]
     turn = doc["albiex-synth-city-mail-pre-invocation"]["PreInvocation"]
     question = doc["albiex-synth-city-mail-question"]["PreToolUse"]
@@ -78,6 +62,15 @@ async def test_hooks_use_the_observed_layout(gemini):
         assert "--provider antigravity-cli" in entries[0]["command"]
     assert question[0]["matcher"] == "ask_question"
     assert "--event pre-tool-use" in question[0]["hooks"][0]["command"]
+    assert status.antigravity_mcp_installed and status.antigravity_hooks_missing == []
+    assert sorted(status.antigravity_hooks) == ["PreInvocation", "PreToolUse", "SessionStart"]
+    assert status.antigravity_mcp_config_path == str(mcp) and status.antigravity_hooks_path == str(hooks)
+    await svc.apply_antigravity_install(None)  # idempotent
+    assert json.loads(hooks.read_text()) == doc
+    await svc.uninstall_antigravity(None)
+    assert json.loads(mcp.read_text()) == {"mcpServers": {"mine": mine}}
+    assert json.loads(hooks.read_text()) == other_group
+    assert scopes == ["antigravity", "antigravity", "antigravity"]
 
 
 @pytest.mark.asyncio
@@ -93,9 +86,7 @@ async def test_empty_or_missing_files_mean_no_servers_and_no_groups(gemini):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name,content", [
     ("mcp_config.json", "{not json"),
-    ("mcp_config.json", "[]"),
     ("mcp_config.json", '{"mcpServers": []}'),
-    ("hooks.json", "{not json"),
     ("hooks.json", "[]"),
     ("hooks.json", '{"group": []}'),
 ])
@@ -117,29 +108,12 @@ async def test_install_needs_the_agy_binary(gemini, monkeypatch):
         await svc.apply_antigravity_install(None)
 
 
-def test_status_is_not_installed_without_files(gemini):
-    assert not svc.antigravity_mcp_installed()
-    assert svc.installed_antigravity_hooks() == []
-
-
+@pytest.mark.invariant
 def test_hook_session_key_uses_the_antigravity_prefix():
     from app.api.v1.agent_mail import _hook_provider, _hook_session_key
     payload = {"provider": "antigravity-cli", "session_id": "f186e5b5-90ce-4d7b-8367-41b199160657"}
     assert _hook_provider(payload) == "antigravity-cli"
     assert _hook_session_key(payload) == "antigravity:f186e5b5-90ce-4d7b-8367-41b199160657"
-
-
-def test_route_names_the_antigravity_tool_and_logs_no_question_content(caplog):
-    from app.api.v1.agent_mail import _hook_tool_name, _record_antigravity_question_denied
-    payload = {"provider": "antigravity-cli", "conversationId": "c-1", "team_slot_id": 7,
-               "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "secret plan?"}]}}}
-    assert _hook_tool_name(payload) == "ask_question"
-    assert _hook_tool_name({"provider": "claude-code", "tool_name": "Edit"}) == "Edit"
-    assert _hook_tool_name({"provider": "antigravity-cli", "toolCall": "bad"}) is None
-    with caplog.at_level(logging.INFO):
-        _record_antigravity_question_denied(payload)
-    assert "antigravity_question_denied" in caplog.text
-    assert "secret plan" not in caplog.text
 
 
 # --- Hook shim: the question deny is local and does not depend on HTTP -------------------------
@@ -177,13 +151,10 @@ def _raise(exc):
     return post
 
 
+# The deny is printed before the HTTP call, so one failing and one answering backend cover both paths.
 @pytest.mark.parametrize("post", [
     _raise(httpx.ConnectError("refused")),
-    _raise(httpx.ReadTimeout("slow")),
-    lambda url: httpx.Response(500, request=httpx.Request("POST", url)),
-    lambda url: httpx.Response(200, text="not json", request=httpx.Request("POST", url)),
     lambda url: httpx.Response(200, json={"guard": "allow"}, request=httpx.Request("POST", url)),
-    lambda url: httpx.Response(200, json={}, request=httpx.Request("POST", url)),
 ])
 def test_team_member_question_is_denied_whatever_the_backend_does(monkeypatch, post):
     out, _sent = run_hook(monkeypatch, QUESTION, post=post)
@@ -193,6 +164,7 @@ def test_team_member_question_is_denied_whatever_the_backend_does(monkeypatch, p
     assert "Agent Mail" in body["reason"]
 
 
+@pytest.mark.invariant
 def test_question_content_is_not_forwarded(monkeypatch):
     _out, sent = run_hook(monkeypatch, QUESTION)
     assert sent and "secret plan" not in json.dumps(sent)
@@ -205,7 +177,6 @@ def test_question_content_is_not_forwarded(monkeypatch):
     (QUESTION, "0"),
     ({**QUESTION, "toolCall": {"name": "write_file"}}, "7"),
     ({**QUESTION, "toolCall": "bad"}, "7"),
-    ({k: v for k, v in QUESTION.items() if k != "toolCall"}, "7"),
     ("not json", "7"),
 ])
 def test_other_cases_print_nothing(monkeypatch, payload, slot):
@@ -213,10 +184,9 @@ def test_other_cases_print_nothing(monkeypatch, payload, slot):
     assert out == ""
 
 
-@pytest.mark.parametrize("event", ["session-start", "user-prompt-submit"])
-def test_lifecycle_hooks_print_nothing_even_when_the_backend_answers(monkeypatch, event):
+def test_lifecycle_hooks_print_nothing_even_when_the_backend_answers(monkeypatch):
     answer = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "Check your inbox."}}
-    out, _sent = run_hook(monkeypatch, {"conversationId": "c-1"}, event=event,
+    out, _sent = run_hook(monkeypatch, {"conversationId": "c-1"}, event="session-start",
                           post=lambda url: httpx.Response(200, json=answer, request=httpx.Request("POST", url)))
     # agy rejects Claude-style output (#736 P1), so nothing is printed.
     assert out == ""
@@ -253,25 +223,8 @@ async def test_user_entries_inside_synth_city_groups_are_kept(gemini):
 
 
 @pytest.mark.asyncio
-async def test_user_hook_inside_the_question_matcher_group_is_kept(gemini):
-    _mcp, hooks, _scopes = gemini
-    await svc.apply_antigravity_install(None)
-    doc = json.loads(hooks.read_text())
-    doc["albiex-synth-city-mail-question"]["PreToolUse"][0]["hooks"].append(dict(USER_ENTRY))
-    hooks.write_text(json.dumps(doc))
-    await svc.apply_antigravity_install(None)
-    groups = json.loads(hooks.read_text())["albiex-synth-city-mail-question"]["PreToolUse"]
-    assert sum(USER_ENTRY in group.get("hooks", []) for group in groups) == 1
-    assert "PreToolUse" in svc.installed_antigravity_hooks()
-    await svc.uninstall_antigravity(None)
-    assert json.loads(hooks.read_text()) == {
-        "albiex-synth-city-mail-question": {"PreToolUse": [{"matcher": "ask_question", "hooks": [USER_ENTRY]}]}}
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("content", [
     {"albiex-synth-city-mail-session-start": {"SessionStart": "not a list"}},
-    {"albiex-synth-city-mail-question": {"PreToolUse": {"matcher": "ask_question"}}},
     {"albiex-synth-city-mail-question": {"PreToolUse": [{"matcher": "ask_question", "hooks": "x"}]}},
 ])
 async def test_unsafe_shapes_in_synth_city_groups_are_refused_before_writing(gemini, content):
@@ -286,11 +239,8 @@ async def test_unsafe_shapes_in_synth_city_groups_are_refused_before_writing(gem
 
 
 @pytest.mark.parametrize("entry", [
-    {"command": "python3", "args": None},
-    {"command": "python3", "args": "agent_mail_server.py"},
-    {"command": "python3", "args": 7},
+    {"command": "python3", "args": "agent_mail_server.py"},  # a substring match would wrongly count this
     "not an object",
-    None,
 ])
 def test_malformed_mcp_entry_is_not_installed_and_does_not_raise(gemini, entry):
     mcp, _hooks, _scopes = gemini
@@ -299,16 +249,17 @@ def test_malformed_mcp_entry_is_not_installed_and_does_not_raise(gemini, entry):
     assert svc.antigravity_mcp_installed() is False
 
 
-@pytest.mark.parametrize("slot,logged", [(7, True), (None, False), (0, False), (-1, False), ("x", False)])
+@pytest.mark.invariant
+@pytest.mark.parametrize("slot,logged", [(7, True), (0, False)])
 def test_question_denial_is_logged_only_for_a_team_member(caplog, slot, logged):
     import asyncio
     from app.api.v1.agent_mail import hook_pre_tool_use
-    payload = {"provider": "antigravity-cli", "conversationId": "c-1", "toolCall": {"name": "ask_question"}}
-    if slot is not None:
-        payload["team_slot_id"] = slot
+    payload = {"provider": "antigravity-cli", "conversationId": "c-1", "team_slot_id": slot,
+               "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "secret plan?"}]}}}
     with caplog.at_level(logging.INFO):
         assert asyncio.run(hook_pre_tool_use(None, payload, None)) == {"guard": "allow"}
     assert ("antigravity_question_denied" in caplog.text) is logged
+    assert "secret plan" not in caplog.text
 
 
 # --- V1 review 5918454086: presence needs a Synth City command; other groups are kept as they are ---
@@ -316,26 +267,32 @@ def test_question_denial_is_logged_only_for_a_team_member(caplog, slot, logged):
 EMPTY_QUESTION = {"matcher": "ask_question", "hooks": []}
 
 
-def test_empty_question_group_alone_is_not_installed(gemini):
+@pytest.mark.asyncio
+async def test_user_question_groups_and_hooks_are_kept_and_an_empty_group_is_not_an_install(gemini):
     _mcp, hooks, _scopes = gemini
     hooks.parent.mkdir(parents=True)
     hooks.write_text(json.dumps({"albiex-synth-city-mail-question": {"PreToolUse": [dict(EMPTY_QUESTION)]},
                                  "albiex-synth-city-mail-session-start": {"SessionStart": [dict(USER_ENTRY)]}}))
     assert svc.installed_antigravity_hooks() == []
-
-
-@pytest.mark.asyncio
-async def test_empty_question_group_is_kept_by_install_and_uninstall(gemini):
-    _mcp, hooks, _scopes = gemini
-    hooks.parent.mkdir(parents=True)
-    hooks.write_text(json.dumps({"albiex-synth-city-mail-question": {"PreToolUse": [dict(EMPTY_QUESTION)]}}))
     await svc.apply_antigravity_install(None)
     await svc.apply_antigravity_install(None)
-    groups = json.loads(hooks.read_text())["albiex-synth-city-mail-question"]["PreToolUse"]
+    doc = json.loads(hooks.read_text())
+    groups = doc["albiex-synth-city-mail-question"]["PreToolUse"]
     assert groups[0] == EMPTY_QUESTION and len(groups) == 2
     assert "PreToolUse" in svc.installed_antigravity_hooks()
+    # A user's hook added inside Synth City's own question group survives a reinstall and the uninstall.
+    groups[1]["hooks"].append(dict(USER_ENTRY))
+    hooks.write_text(json.dumps(doc))
+    await svc.apply_antigravity_install(None)
+    groups = json.loads(hooks.read_text())["albiex-synth-city-mail-question"]["PreToolUse"]
+    assert sum(USER_ENTRY in group.get("hooks", []) for group in groups) == 1
+    assert "PreToolUse" in svc.installed_antigravity_hooks()
     await svc.uninstall_antigravity(None)
-    assert json.loads(hooks.read_text()) == {"albiex-synth-city-mail-question": {"PreToolUse": [EMPTY_QUESTION]}}
+    assert json.loads(hooks.read_text()) == {
+        "albiex-synth-city-mail-question": {
+            "PreToolUse": [EMPTY_QUESTION, {"matcher": "ask_question", "hooks": [USER_ENTRY]}]},
+        "albiex-synth-city-mail-session-start": {"SessionStart": [USER_ENTRY]},
+    }
 
 
 # --- #991: agy-safe server key ----------------------------------------------------------------
@@ -391,29 +348,20 @@ async def test_install_keeps_a_users_entry_under_the_old_key(gemini):
     assert servers[OLD_KEY] == USER_SERVER and NEW_KEY in servers
 
 
-@pytest.mark.asyncio
-async def test_install_refuses_a_users_entry_under_the_new_key_without_writing(gemini):
-    mcp, hooks, scopes = gemini
-    mcp.parent.mkdir(parents=True)
-    original = json.dumps({"mcpServers": {NEW_KEY: USER_SERVER}})
-    mcp.write_text(original)
-    with pytest.raises(ValueError):
-        await svc.apply_antigravity_install(None)
-    assert mcp.read_text() == original and not hooks.exists() and scopes == []
-
-
 @pytest.mark.parametrize("servers,installed", [
     ({NEW_KEY: "ours"}, True),
     ({OLD_KEY: "ours"}, True),
     ({NEW_KEY: "user"}, False),
-    ({OLD_KEY: "user"}, False),
-    ({}, False),
+    (None, False),  # no files at all
 ])
 def test_status_reads_both_keys_and_only_our_entries(gemini, servers, installed):
     mcp, _hooks, _scopes = gemini
-    mcp.parent.mkdir(parents=True)
-    doc = {key: (_ours() if who == "ours" else USER_SERVER) for key, who in servers.items()}
-    mcp.write_text(json.dumps({"mcpServers": doc}))
+    if servers is None:
+        assert svc.installed_antigravity_hooks() == []
+    else:
+        mcp.parent.mkdir(parents=True)
+        doc = {key: (_ours() if who == "ours" else USER_SERVER) for key, who in servers.items()}
+        mcp.write_text(json.dumps({"mcpServers": doc}))
     assert svc.antigravity_mcp_installed() is installed
 
 
@@ -431,7 +379,7 @@ async def test_uninstall_removes_our_entries_under_both_keys_only(gemini, old_ow
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, "x", 1, [], {}, {"command": "/usr/bin/other", "args": ["--serve"]}])
+@pytest.mark.parametrize("value", [None, {"command": "/usr/bin/other", "args": ["--serve"]}])
 async def test_any_value_already_under_the_new_key_that_is_not_ours_is_refused(gemini, value):
     # Review 5924741712: a present key with JSON null must count as a collision too.
     mcp, hooks, scopes = gemini

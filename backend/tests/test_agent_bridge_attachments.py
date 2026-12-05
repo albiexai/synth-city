@@ -95,6 +95,7 @@ async def test_upload_image_attachment_persists_metadata_and_file(client, db):
     assert attachment.storage_path.endswith(".png")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attachment_token_is_required_and_single_use(client):
     token = await _token(client)
@@ -113,6 +114,7 @@ async def test_attachment_token_is_required_and_single_use(client):
     assert missing.status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attachment_token_is_bound_to_target_and_cannot_paste_anonymously(client, monkeypatch):
     token = await _token(client)
@@ -142,6 +144,7 @@ async def test_attachment_token_is_bound_to_target_and_cannot_paste_anonymously(
     assert calls == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_mcp_attachment_paste_requires_its_live_bound_pane(client, monkeypatch):
     upload = await client.post(
@@ -212,6 +215,7 @@ async def test_mcp_attachment_paste_requires_its_live_bound_pane(client, monkeyp
     assert calls[0][:5] == ["tmux", "send-keys", "-t", "%7", "-l"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attachment_endpoint_rejects_cross_origin(client):
     response = await client.get(
@@ -275,6 +279,7 @@ async def test_paste_attachment_sends_literal_text_then_delayed_enter(client, mo
     assert calls[2] == ["tmux", "send-keys", "-t", "snazzyemail:0.0", "Enter"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_paste_attachment_can_require_interactive_relay(client, monkeypatch):
     upload = await client.post(

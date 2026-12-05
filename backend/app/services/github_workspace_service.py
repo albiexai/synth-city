@@ -656,6 +656,7 @@ class GithubWorkspaceService:
         actor_member_id: int | None = None,
         actor_session_id: int | None = None,
         actor_scheduler: str | None = None,
+        actor_via: str | None = None,
         expected_leased_at: datetime | None,
         lease_token: str | None,
         owner_slot_id: int | None = None,
@@ -725,6 +726,7 @@ class GithubWorkspaceService:
                 member_id=actor_member_id,
                 session_id=actor_session_id,
                 scheduler=actor_scheduler,
+                via=actor_via,
             )
             acquisition = (
                 f"workspace:{workspace_id}:leased_at:"
@@ -932,6 +934,7 @@ class GithubWorkspaceService:
         actor_member_id: int | None = None,
         actor_session_id: int | None = None,
         actor_scheduler: str | None = None,
+        actor_via: str | None = None,
         expected_leased_at: datetime,
         lease_token: str | None,
         before_commit=None,
@@ -949,6 +952,7 @@ class GithubWorkspaceService:
             actor_member_id=actor_member_id,
             actor_session_id=actor_session_id,
             actor_scheduler=actor_scheduler,
+            actor_via=actor_via,
             workspace_id=workspace_id,
             scope_id=scope_id,
             item_id=item_id,
@@ -1204,6 +1208,9 @@ class GithubWorkspaceService:
             .execution_options(synchronize_session=False)
         )
         if result.rowcount:
+            from app.services.owner_observation_pause import end_waiting_after_contact
+
+            await end_waiting_after_contact(db, item_id, now)
             await db.commit()
 
     async def reclaim_stale(self, db: AsyncSession, scope: TeamGithubScope) -> int:
@@ -1425,10 +1432,15 @@ class GithubWorkspaceService:
                     "workspace_occupied",
                 )
 
-    async def _provision_worktree(self, scope: TeamGithubScope, path: str) -> None:
-        command = [
+    async def _provision_worktree(
+        self, scope: TeamGithubScope, path: str, *, protected_source: str | None = None,
+    ) -> None:
+        options = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                   "-c", "worktree.useRelativePaths=false",
+                   "-c", "core.sharedRepository=group"] if protected_source else []
+        command = [*options,
             "-C",
-            scope.repo_path,
+            protected_source or scope.repo_path,
             "worktree",
             "add",
             "--detach",

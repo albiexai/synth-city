@@ -333,6 +333,9 @@ export function AgentMailPage() {
             </SelectContent>
           </Select>
           <RefreshButton onClick={refreshAll} loading={loading || installLoading} />
+          <Link className={buttonVariants({ variant: 'outline' })} to="/agent-mail/external-actors">
+            External actors
+          </Link>
           <Button variant="outline" onClick={() => setHelpOpen(true)}>
             <BookOpen className="mr-2 h-4 w-4" />
             How it works

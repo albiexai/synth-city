@@ -10,7 +10,9 @@ from app.models.database import GithubApprovalRequest, MailAgentSession, MailMes
 from app.models.schemas import MailApprovalRequestCreate
 from app.services import companion_paths
 from app.services.github_approval_service import github_approval_service
-from tests.agent_teams.test_scope_amendments import amendment, db, healthy_attempt  # noqa: F401
+from tests.agent_teams.test_scope_amendments import (
+    _amendment_database, _make_healthy_attempt, amendment, db, healthy_attempt,
+)  # noqa: F401
 
 REPO = Path(__file__).resolve().parents[3]
 MAPPED = {"src/base.py": [{"path": "tests/test_base.py", "kind": "test"}]}
@@ -26,6 +28,10 @@ def document(*entries):
 
 @pytest.fixture
 def companion_map(monkeypatch):
+    return _install_companion_map(monkeypatch)
+
+
+def _install_companion_map(monkeypatch):
     """Install a small map before the healthy attempt files its initial plan."""
     state = {"map": dict(MAPPED)}
     monkeypatch.setattr(companion_paths, "load_map", lambda path=None: state["map"])
@@ -53,11 +59,14 @@ def test_a_service_source_brings_its_mapped_test_modules():
     assert "backend/tests/agent_teams/test_scope_amendments.py" in found
 
 
-@pytest.mark.parametrize("service", [
-    "backend/app/services/github_approval_service.py", "backend/app/services/github_terminal_revision_service.py"])
-def test_a_service_that_records_refusal_codes_brings_the_plain_language_catalogue_and_its_scan(service):
-    found = companion_paths.companions_for([service])
-    assert {"frontend/src/features/factory/auditRefusals.ts", "frontend/tests/audit-refusals.test.ts"} <= set(found)
+def test_a_service_that_records_refusal_codes_brings_the_plain_language_catalogue_and_its_scan():
+    cases = (
+        'backend/app/services/github_approval_service.py',
+        'backend/app/services/github_terminal_revision_service.py',
+    )
+    for service in cases:
+        found = companion_paths.companions_for([service])
+        assert {"frontend/src/features/factory/auditRefusals.ts", "frontend/tests/audit-refusals.test.ts"} <= set(found)
 
 
 def test_the_tool_surface_brings_the_inventory_tests_and_the_doc_page():
@@ -88,31 +97,41 @@ def test_plan_metadata_gains_companions_only_when_it_names_paths_and_is_not_muta
     assert companion_paths.with_companions(None, MAPPED) == {}
 
 
-@pytest.mark.parametrize("bad", [
-    document(entry("src/*.py", ("tests/a.py", "test"))),
-    document(entry("/abs.py", ("tests/a.py", "test"))),
-    document(entry("src/a.py", ("tests/../a.py", "test"))),
-    document(entry("src/a.py", ("tests/", "test"))),
-    document(entry("src/a.py", ("src/a.py", "test"))),
-    document(entry("src/a.py", ("tests/a.py", "test"), ("tests/a.py", "test"))),
-    document(entry("src/a.py", ("tests/a.py", "guess"))),
-    document(entry("src/a.py", ("tests/a.py", "test")), entry("src/a.py", ("tests/b.py", "test"))),
-    document(entry("src/a.py")),
-    {"version": 2, "entries": []},
-    {"entries": []},
-    [],
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        document(entry('src/*.py', ('tests/a.py', 'test'))),
+        document(entry('/abs.py', ('tests/a.py', 'test'))),
+        document(entry('src/a.py', ('tests/../a.py', 'test'))),
+        document(entry('src/a.py', ('tests/', 'test'))),
+    ), id="unsafe-paths"),
+    pytest.param((
+        document(entry('src/a.py', ('src/a.py', 'test'))),
+        document(entry('src/a.py', ('tests/a.py', 'test'), ('tests/a.py', 'test'))),
+        document(entry('src/a.py', ('tests/a.py', 'test')), entry('src/a.py', ('tests/b.py', 'test'))),
+    ), id="ambiguous-mappings"),
+    pytest.param((
+        document(entry('src/a.py', ('tests/a.py', 'guess'))),
+        document(entry('src/a.py')),
+        {'version': 2, 'entries': []},
+        {'entries': []},
+        [],
+    ), id="invalid-schema"),
 ])
-def test_a_malformed_map_is_refused(tmp_path, bad):
-    path = tmp_path / "map.json"
-    path.write_text(json.dumps(bad))
-    with pytest.raises(companion_paths.CompanionMapError):
-        companion_paths.load_map(path)
+def test_a_malformed_map_is_refused(tmp_path_factory, cases):
+    for bad in cases:
+        tmp_path = tmp_path_factory.mktemp("a_malformed_map_is_refused")
+        path = tmp_path / "map.json"
+        path.write_text(json.dumps(bad))
+        with pytest.raises(companion_paths.CompanionMapError):
+            companion_paths.load_map(path)
 
 
 async def leader_message(db, approval):
     return await db.get(MailMessage, approval.request_message_id)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_leader_sees_the_companions_and_the_fingerprint_covers_them(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -144,15 +163,28 @@ async def test_a_replay_after_the_map_changed_keeps_the_companions_the_leader_ap
     assert message.payload["plan_metadata"]["companion_paths"] == ["tests/test_base.py"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_amendment_baseline_is_the_approved_paths_plus_the_approved_companions(db, companion_map, healthy_attempt):
+async def test_the_amendment_baseline_uses_only_the_presented_plan(tmp_path_factory):
+    for check in (
+        _check_the_amendment_baseline_is_the_approved_paths_plus_the_approved_companions,
+        _check_a_companion_the_leader_never_saw_has_no_authority,
+    ):
+        tmp_path = tmp_path_factory.mktemp("the_amendment_baseline_uses_only_the_presented_plan")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                companion_map = _install_companion_map(monkeypatch)
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                await check(db, companion_map, healthy_attempt)
+
+
+async def _check_the_amendment_baseline_is_the_approved_paths_plus_the_approved_companions(db, companion_map, healthy_attempt):
     a = healthy_attempt
     base = await github_approval_service.amendment_base_paths(db, a.item, a.owner, a.leader)
     assert base == ["src/base.py", "tests/test_base.py"]
 
 
-@pytest.mark.asyncio
-async def test_a_companion_the_leader_never_saw_has_no_authority(db, companion_map, healthy_attempt):
+async def _check_a_companion_the_leader_never_saw_has_no_authority(db, companion_map, healthy_attempt):
     a = healthy_attempt
     companion_map["map"] = {"src/base.py": [{"path": "tests/test_base.py", "kind": "test"},
                                              {"path": "docs/later.md", "kind": "doc"}]}
@@ -205,6 +237,7 @@ async def make_legacy(db, a, metadata):
     await db.commit()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_new_plan_cannot_supply_the_server_owned_companion_keys(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -227,6 +260,7 @@ async def test_a_legacy_plan_with_an_opaque_companion_key_keeps_its_original_aut
     assert base == ["src/base.py"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_forged_marker_without_the_server_written_body_has_no_authority(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -265,6 +299,7 @@ async def test_a_decided_amendment_replays_after_the_map_changed(db, companion_m
     assert not replay[2] and replay[0].id == first[0].id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_changed_amendment_does_not_inherit_the_first_proposals_approval(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -277,6 +312,7 @@ async def test_a_changed_amendment_does_not_inherit_the_first_proposals_approval
             db, a.item, a.scope, **{**amendment(a, ["src/base.py", "src/new.py"]), "summary": "A different summary"})
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_owner_summary_cannot_carry_the_reserved_companion_trailer(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -302,6 +338,7 @@ async def legacy_unlinked(db, a, *, keep_mail):
     return legacy
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keep_mail", [False, True])
 async def test_a_legacy_unlinked_pending_request_keeps_its_original_fingerprint(db, companion_map, healthy_attempt, keep_mail):
@@ -352,16 +389,18 @@ def test_a_stored_trailer_verifies_only_with_its_digest_identity_and_summary():
     assert companion_paths.split_summary(stored, IDENTITY, ["src/a.py"])[2] == []
 
 
-@pytest.mark.parametrize("similar", [
-    f"Old summary\n\n{companion_paths.TRAILER_HEADER}\n- tests/a.py\n{'Companion digest:'} {'0' * 64}",
-    f"Old summary\n\n{companion_paths.TRAILER_HEADER}\n- tests/a.py",
-    f"Old summary mentions {companion_paths.TRAILER_HEADER} in prose.",
-])
-def test_older_summary_text_that_only_looks_like_a_trailer_is_plain_text(similar):
-    assert companion_paths.split_summary(similar, IDENTITY, ["src/a.py", "tests/a.py"]) == (
-        similar, ["src/a.py", "tests/a.py"], [])
+def test_older_summary_text_that_only_looks_like_a_trailer_is_plain_text():
+    cases = (
+        f"Old summary\n\n{companion_paths.TRAILER_HEADER}\n- tests/a.py\n{'Companion digest:'} {'0' * 64}",
+        f"Old summary\n\n{companion_paths.TRAILER_HEADER}\n- tests/a.py",
+        f"Old summary mentions {companion_paths.TRAILER_HEADER} in prose.",
+    )
+    for similar in cases:
+        assert companion_paths.split_summary(similar, IDENTITY, ["src/a.py", "tests/a.py"]) == (
+            similar, ["src/a.py", "tests/a.py"], [])
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_old_record_replays_exactly_even_though_it_carries_the_reserved_key(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -404,16 +443,29 @@ async def as_legacy_amendment(db, a, state, companion_map):
     return revision, request
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["proposed", "approved", "rejected", "active"])
-async def test_an_old_plain_summary_that_mentions_the_reserved_text_replays_exactly(db, companion_map, healthy_attempt, state):
-    a = healthy_attempt
-    revision, request = await as_legacy_amendment(db, a, state, companion_map)
-    replay = await github_approval_service.create_scope_amendment_request(
-        db, a.item, a.scope, **{**amendment(a), "summary": LEGACY_NOTE})
-    assert not replay[2] and replay[0].id == revision.id and replay[1].id == request.id
+async def test_an_old_plain_summary_that_mentions_the_reserved_text_replays_exactly(tmp_path_factory):
+    cases = (
+        'proposed',
+        'approved',
+        'rejected',
+        'active',
+    )
+    for state in cases:
+        tmp_path = tmp_path_factory.mktemp("an_old_plain_summary_that_mentions_the_reserved_text_replays_exactly")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                companion_map = _install_companion_map(monkeypatch)
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                a = healthy_attempt
+                revision, request = await as_legacy_amendment(db, a, state, companion_map)
+                replay = await github_approval_service.create_scope_amendment_request(
+                    db, a.item, a.scope, **{**amendment(a), "summary": LEGACY_NOTE})
+                assert not replay[2] and replay[0].id == revision.id and replay[1].id == request.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_reserved_text_is_still_refused_for_a_changed_or_new_request(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -426,32 +478,55 @@ async def test_the_reserved_text_is_still_refused_for_a_changed_or_new_request(d
             db, a.item, a.scope, **{**amendment(a, ["src/base.py", "src/other.py"]), "summary": LEGACY_NOTE})
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opaque", [[{}], [["nested"]], ["tests/test_base.py", 1], ["tests/test_base.py", None]])
-async def test_unsupported_legacy_companion_shapes_keep_only_the_named_authority(db, companion_map, healthy_attempt, opaque):
-    a = healthy_attempt
-    await make_legacy(db, a, {"allowed_paths": ["src/base.py"], "companion_provenance": "checked-in-map-v1",
-                              "companion_paths": opaque})
-    base = await github_approval_service.amendment_base_paths(db, a.item, a.owner, a.leader)
-    assert base == ["src/base.py"]
+async def test_unsupported_legacy_companion_shapes_keep_only_the_named_authority(tmp_path_factory):
+    cases = (
+        [{}],
+        [['nested']],
+        ['tests/test_base.py', 1],
+        ['tests/test_base.py', None],
+    )
+    for opaque in cases:
+        tmp_path = tmp_path_factory.mktemp("unsupported_legacy_companion_shapes_keep_only_the_named_authority")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                companion_map = _install_companion_map(monkeypatch)
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                a = healthy_attempt
+                await make_legacy(db, a, {"allowed_paths": ["src/base.py"], "companion_provenance": "checked-in-map-v1",
+                                          "companion_paths": opaque})
+                base = await github_approval_service.amendment_base_paths(db, a.item, a.owner, a.leader)
+                assert base == ["src/base.py"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", [["src/base.py", "../x"], ["src/base.py", "src/*.py"], ["src/base.py", ""]])
-async def test_a_path_list_that_fails_validation_gets_no_companions(db, companion_map, healthy_attempt, invalid):
-    a = healthy_attempt
-    item_id, nonce, owner_id, approval_id = a.item.id, a.item.dispatch_nonce, a.owner.id, a.approval.id
-    a.approval.status = "superseded"
-    await db.commit()
-    direct = await github_approval_service.initial_plan_metadata(db, a.item, "A new plan", {"allowed_paths": invalid})
-    assert "companion_paths" not in direct and "companion_provenance" not in direct
-    session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == owner_id))
-    response = await agent_mail.request_work_item_approval(MailApprovalRequestCreate(
-        work_item_id=item_id, dispatch_nonce=nonce, summary="A new plan",
-        plan_metadata={"allowed_paths": invalid}), session, db)
-    assert response.id != approval_id
-    message = await db.get(MailMessage, (await db.get(GithubApprovalRequest, response.id)).request_message_id)
-    assert "companion_paths" not in message.payload["plan_metadata"] and "ompanion" not in message.body_markdown
+async def test_a_path_list_that_fails_validation_gets_no_companions(tmp_path_factory):
+    cases = (
+        ['src/base.py', '../x'],
+        ['src/base.py', 'src/*.py'],
+        ['src/base.py', ''],
+    )
+    for invalid in cases:
+        tmp_path = tmp_path_factory.mktemp("a_path_list_that_fails_validation_gets_no_companions")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                companion_map = _install_companion_map(monkeypatch)
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                a = healthy_attempt
+                item_id, nonce, owner_id, approval_id = a.item.id, a.item.dispatch_nonce, a.owner.id, a.approval.id
+                a.approval.status = "superseded"
+                await db.commit()
+                direct = await github_approval_service.initial_plan_metadata(db, a.item, "A new plan", {"allowed_paths": invalid})
+                assert "companion_paths" not in direct and "companion_provenance" not in direct
+                session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == owner_id))
+                response = await agent_mail.request_work_item_approval(MailApprovalRequestCreate(
+                    work_item_id=item_id, dispatch_nonce=nonce, summary="A new plan",
+                    plan_metadata={"allowed_paths": invalid}), session, db)
+                assert response.id != approval_id
+                message = await db.get(MailMessage, (await db.get(GithubApprovalRequest, response.id)).request_message_id)
+                assert "companion_paths" not in message.payload["plan_metadata"] and "ompanion" not in message.body_markdown
 
 
 # --- Issue 908: the approved file list may be filed as allowed_paths (canonical) or as the alias paths -------
@@ -482,44 +557,62 @@ async def test_an_approved_plan_filed_with_paths_gets_an_amendment_request(db, c
     assert revision.amendment_base_paths == ["src/base.py"] and revision.amendment_added_paths == ["src/added.py"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stored", [
-    {"allowed_paths": ["src/base.py"]},
-    {"paths": ["src/base.py"]},
-    {"paths": [" src/base.py "]},
-    {"allowed_paths": ["src/base.py"], "paths": ["src/base.py", "src/base.py"]},
-    {"allowed_paths": ["src/base.py"], "paths": [" src/base.py "]},
-])
-async def test_both_stored_shapes_give_the_same_baseline(db, companion_map, healthy_attempt, stored):
-    a = healthy_attempt
-    await make_legacy(db, a, stored)
-    assert await github_approval_service.amendment_base_paths(db, a.item, a.owner, a.leader) == ["src/base.py"]
+async def test_both_stored_shapes_give_the_same_baseline(tmp_path_factory):
+    cases = (
+        {'allowed_paths': ['src/base.py']},
+        {'paths': ['src/base.py']},
+        {'paths': [' src/base.py ']},
+        {'allowed_paths': ['src/base.py'], 'paths': ['src/base.py', 'src/base.py']},
+        {'allowed_paths': ['src/base.py'], 'paths': [' src/base.py ']},
+    )
+    for stored in cases:
+        tmp_path = tmp_path_factory.mktemp("both_stored_shapes_give_the_same_baseline")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                companion_map = _install_companion_map(monkeypatch)
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                a = healthy_attempt
+                await make_legacy(db, a, stored)
+                assert await github_approval_service.amendment_base_paths(db, a.item, a.owner, a.leader) == ["src/base.py"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stored", [
-    {"note": "no file list"},
-    {},
-    {"paths": []},
-    {"allowed_paths": []},
-    {"paths": "src/base.py"},
-    {"paths": [1]},
-    {"paths": ["src/base.py", None]},
-    {"allowed_paths": ["src/base.py"], "paths": ["src/other.py"]},
-    {"allowed_paths": ["src/base.py"], "paths": 5},
-    {"allowed_paths": ["src/base.py"], "paths": []},
-    {"allowed_paths": [], "paths": ["src/base.py"]},
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        {'note': 'no file list'},
+        {},
+        {'paths': []},
+        {'allowed_paths': []},
+        {'paths': 'src/base.py'},
+        {'paths': [1]},
+        {'paths': ['src/base.py', None]},
+    ), id="no-usable-paths"),
+    pytest.param((
+        {'allowed_paths': ['src/base.py'], 'paths': ['src/other.py']},
+        {'allowed_paths': ['src/base.py'], 'paths': 5},
+        {'allowed_paths': ['src/base.py'], 'paths': []},
+        {'allowed_paths': [], 'paths': ['src/base.py']},
+    ), id="conflicting-fields"),
 ])
-async def test_a_plan_without_a_usable_or_with_a_conflicting_file_list_stays_unverifiable(
-        db, companion_map, healthy_attempt, stored):
-    a = healthy_attempt
-    await make_legacy(db, a, stored)
-    with pytest.raises(GithubApprovalError, match="amendment_baseline_unverifiable"):
-        await github_approval_service.amendment_base_paths(db, a.item, a.owner, a.leader)
-    with pytest.raises(GithubApprovalError, match="amendment_baseline_unverifiable"):
-        await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+async def test_a_plan_without_a_usable_or_with_a_conflicting_file_list_stays_unverifiable(tmp_path_factory, cases):
+    for stored in cases:
+        tmp_path = tmp_path_factory.mktemp("a_plan_without_a_usable_or_with_a_conflicting_file_list_stays_unverifiable")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                companion_map = _install_companion_map(monkeypatch)
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                a = healthy_attempt
+                await make_legacy(db, a, stored)
+                with pytest.raises(GithubApprovalError, match="amendment_baseline_unverifiable"):
+                    await github_approval_service.amendment_base_paths(db, a.item, a.owner, a.leader)
+                with pytest.raises(GithubApprovalError, match="amendment_baseline_unverifiable"):
+                    await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_invalid_path_in_either_field_keeps_the_existing_path_refusal(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -529,6 +622,7 @@ async def test_an_invalid_path_in_either_field_keeps_the_existing_path_refusal(d
             await github_approval_service.amendment_base_paths(db, a.item, a.owner, a.leader)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_baseline_of_a_server_written_paths_plan_includes_its_presented_companions(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -551,22 +645,33 @@ async def test_a_new_plan_filed_with_paths_is_shown_its_companions(db, companion
         assert "companion_paths" not in again
 
 
-@pytest.mark.parametrize("stored,expected", [
-    ({"allowed_paths": ["a.py"]}, ["a.py"]),
-    ({"paths": ["a.py"]}, ["a.py"]),
-    ({"allowed_paths": ["a.py"], "paths": [" a.py "]}, ["a.py"]),
-    ({}, None), ({"note": 1}, None), (None, None), ([], None),
-    ({"paths": []}, None), ({"paths": "a.py"}, None), ({"paths": [1]}, None), ({"paths": ["a.py", None]}, None),
-    ({"allowed_paths": ["a.py"], "paths": []}, None), ({"allowed_paths": ["a.py"], "paths": ["b.py"]}, None),
-    ({"allowed_paths": ["a.py"], "paths": ["../x"]}, None),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ({'allowed_paths': ['a.py']}, ['a.py']),
+        ({'paths': ['a.py']}, ['a.py']),
+        ({'allowed_paths': ['a.py'], 'paths': [' a.py ']}, ['a.py']),
+    ), id="valid"),
+    pytest.param((
+        ({}, None),
+        ({'note': 1}, None),
+        (None, None),
+        ([], None),
+        ({'paths': []}, None),
+        ({'paths': 'a.py'}, None),
+        ({'paths': [1]}, None),
+        ({'paths': ['a.py', None]}, None),
+        ({'allowed_paths': ['a.py'], 'paths': []}, None),
+        ({'allowed_paths': ['a.py'], 'paths': ['b.py']}, None),
+        ({'allowed_paths': ['a.py'], 'paths': ['../x']}, None),
+    ), id="unverifiable"),
 ])
-def test_the_plan_path_helper_returns_one_unambiguous_list_or_nothing(stored, expected):
-    assert github_approval_service.initial_plan_paths(stored) == expected
+def test_the_plan_path_helper_returns_one_unambiguous_list_or_nothing(cases):
+    for stored, expected in cases:
+        assert github_approval_service.initial_plan_paths(stored) == expected
 
 
 # --- #1039: companions are counted on their own bound, not against the scope's path limit -------------------
 
-from app.services import github_approval_service as approval_module  # noqa: E402
 from app.services.github_dispatch_service import github_dispatch_service  # noqa: E402
 
 NEW = {**MAPPED, "src/new.py": [{"path": "tests/test_new.py", "kind": "test"}, {"path": "docs/new.md", "kind": "doc"}]}
@@ -600,27 +705,46 @@ async def test_named_paths_within_the_limit_are_not_refused_for_their_companions
 
 
 @pytest.mark.asyncio
-async def test_companions_of_a_new_source_do_not_use_up_the_added_path_cap(db, companion_map, healthy_attempt,
-                                                                           monkeypatch):
+async def test_companions_of_a_new_source_do_not_use_up_the_added_path_cap(db, companion_map, healthy_attempt):
     a = healthy_attempt
     companion_map["map"] = dict(NEW)
-    monkeypatch.setattr(approval_module, "MAX_AMENDMENT_ADDED_PATHS", 1)  # room for the one named new source
+    a.scope.max_amendment_added_paths = 1  # room for the one named new source
+    await db.commit()
     revision, approval, _ = await github_approval_service.create_scope_amendment_request(
         db, a.item, a.scope, **amendment(a, NAMED))
     assert revision.amendment_added_paths == ["docs/new.md", "src/new.py", "tests/test_new.py"]
     assert await _activate(db, a, revision, approval)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_companions_over_their_own_bound_are_still_refused(db, companion_map, healthy_attempt, monkeypatch):
+async def test_companions_over_their_own_bound_are_still_refused(db, companion_map, healthy_attempt):
     a = healthy_attempt
     companion_map["map"] = dict(NEW)
-    monkeypatch.setattr(companion_paths, "MAX_COMPANION_PATHS", 2)  # three companions: one too many
+    a.scope.max_companion_paths = 2  # three companions: one too many
+    await db.commit()
     with pytest.raises(GithubApprovalError) as refused:
         await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a, NAMED))
     assert refused.value.detail == "continuation_path_limit_exceeded"
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,cap,code", [
+    ("max_amendment_added_paths", 0, "amendment_added_path_limit"),
+    ("max_companion_paths", 2, "continuation_budget_exhausted"),
+])
+async def test_stored_amendment_respects_tightened_path_caps(db, companion_map, healthy_attempt, field, cap, code):
+    a = healthy_attempt
+    companion_map["map"] = dict(NEW)
+    revision, _, _ = await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a, NAMED))
+    setattr(a.scope, field, cap)
+    await db.commit()
+    with pytest.raises(GithubApprovalError, match=code):
+        await github_approval_service.validate_amendment_budget(db, a.item, a.scope, revision)
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_named_paths_over_the_limit_are_still_refused(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -632,6 +756,7 @@ async def test_named_paths_over_the_limit_are_still_refused(db, companion_map, h
     assert refused.value.detail == "continuation_path_limit_exceeded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unverifiable_trailer_earns_no_companion_exemption_in_the_budget(db, companion_map, healthy_attempt):
     a = healthy_attempt
@@ -647,6 +772,7 @@ async def test_an_unverifiable_trailer_earns_no_companion_exemption_in_the_budge
     assert refused.value.detail == "continuation_budget_exhausted"  # every path counts as named again
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_partial_withdrawal_of_the_base_is_refused(db, companion_map, healthy_attempt):
     # #1154: the base here is src/base.py with its approved companion. Withdrawing one of two omitted paths is wrong.

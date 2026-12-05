@@ -5,7 +5,13 @@ import { Pagination } from "./Pagination";
 import { ReadStatus } from "./ReadStatus";
 import { WorkTable } from "./WorkTable";
 
-export function WorkResults({ query = "" }: { query?: string }) {
+export function WorkResults({
+  query = "", showOwnerQueue = false, showCampaignTotal = false,
+}: {
+  query?: string;
+  showOwnerQueue?: boolean;
+  showCampaignTotal?: boolean;
+}) {
   const state = useCursorList<WorkProjection>(
     `factory/work-items${query ? `?${query}` : ""}`,
     "items",
@@ -13,6 +19,9 @@ export function WorkResults({ query = "" }: { query?: string }) {
   );
   const root = useRef<HTMLDivElement>(null);
   const { getPosition, rememberPosition } = state;
+  const campaign = state.data?.campaign;
+  const total = (showCampaignTotal ? campaign?.in_scope : undefined) ?? state.data?.total ?? 0;
+  const count = `${total} ${total === 1 ? "item" : "items"}${campaign ? ` in ${campaign.selector}` : ", all time"}`;
   useLayoutEffect(() => {
     const element = root.current;
     if (!element) return;
@@ -54,15 +63,25 @@ export function WorkResults({ query = "" }: { query?: string }) {
       <ReadStatus state={state} />
       {state.data && (
         <>
+          {showOwnerQueue && (
+            <p className="text-sm text-muted-foreground">
+              Expected order, recomputed on each poll. Relabelling, priority changes and a free builder can change it.
+            </p>
+          )}
           {state.data.rows.length ? (
-            <WorkTable rows={state.data.rows} />
+            <WorkTable rows={state.data.rows} showOwnerQueue={showOwnerQueue} />
           ) : (
             <p>
               No work matches these filters. Clear filters to inspect the whole
               factory.
             </p>
           )}
-          <Pagination state={state} />
+          <Pagination state={state} countLabel={count} />
+          {showCampaignTotal && campaign && (campaign.in_scope === null || state.data.total !== total) && (
+            <p className="text-sm text-muted-foreground">
+              {campaign.in_scope === null ? "Campaign total unavailable." : `${state.data.total} tracked Work items match.`}
+            </p>
+          )}
         </>
       )}
     </div>

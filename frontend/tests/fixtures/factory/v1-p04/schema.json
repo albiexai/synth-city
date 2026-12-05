@@ -97,6 +97,60 @@
           "title": "CampaignDispatchItem",
           "type": "object"
         },
+        "CampaignDisposition": {
+          "additionalProperties": false,
+          "properties": {
+            "display_state": {
+              "discriminator": {
+                "mapping": {
+                  "deferred": "#/$defs/DeferredWorkItemDisplay",
+                  "split": "#/$defs/SplitWorkItemDisplay",
+                  "waiting": "#/$defs/WaitingWorkItemDisplay"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/SplitWorkItemDisplay"
+                },
+                {
+                  "$ref": "#/$defs/WaitingWorkItemDisplay"
+                },
+                {
+                  "$ref": "#/$defs/DeferredWorkItemDisplay"
+                }
+              ],
+              "title": "Display State"
+            },
+            "issue_number": {
+              "exclusiveMinimum": 0,
+              "title": "Issue Number",
+              "type": "integer"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "scope_id": {
+              "exclusiveMinimum": 0,
+              "title": "Scope Id",
+              "type": "integer"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "title",
+            "scope_id",
+            "repository",
+            "issue_number",
+            "display_state"
+          ],
+          "title": "CampaignDisposition",
+          "type": "object"
+        },
         "CampaignDoneItem": {
           "additionalProperties": false,
           "properties": {
@@ -173,6 +227,60 @@
             "state_phrase"
           ],
           "title": "CampaignUnderWayItem",
+          "type": "object"
+        },
+        "DeferredWorkItemDisplay": {
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
+          "properties": {
+            "kind": {
+              "const": "deferred",
+              "default": "deferred",
+              "title": "Kind",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeferredWorkItemRepository"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "target_milestone": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Milestone"
+            }
+          },
+          "title": "DeferredWorkItemDisplay",
+          "type": "object"
+        },
+        "DeferredWorkItemRepository": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "owner": {
+              "title": "Owner",
+              "type": "string"
+            }
+          },
+          "required": [
+            "owner",
+            "name"
+          ],
+          "title": "DeferredWorkItemRepository",
           "type": "object"
         },
         "ReminderAttention": {
@@ -310,6 +418,45 @@
           "title": "ReminderAttention",
           "type": "object"
         },
+        "SplitWorkItemDisplay": {
+          "properties": {
+            "kind": {
+              "const": "split",
+              "default": "split",
+              "title": "Kind",
+              "type": "string"
+            },
+            "merged_count": {
+              "title": "Merged Count",
+              "type": "integer"
+            },
+            "part_issue_numbers": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "maximum": 2147483647,
+                "type": "integer"
+              },
+              "title": "Part Issue Numbers",
+              "type": "array"
+            },
+            "ready_to_end": {
+              "title": "Ready To End",
+              "type": "boolean"
+            },
+            "total_count": {
+              "title": "Total Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "part_issue_numbers",
+            "merged_count",
+            "total_count",
+            "ready_to_end"
+          ],
+          "title": "SplitWorkItemDisplay",
+          "type": "object"
+        },
         "SupervisorAddress": {
           "additionalProperties": false,
           "properties": {
@@ -378,6 +525,12 @@
               ],
               "title": "Attention"
             },
+            "binding_version": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Binding Version",
+              "type": "integer"
+            },
             "checked_at": {
               "anyOf": [
                 {
@@ -428,6 +581,18 @@
               "title": "Status",
               "type": "string"
             },
+            "team_context_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Team Context Key"
+            },
             "team_idle": {
               "items": {
                 "$ref": "#/$defs/TeamIdleItem"
@@ -469,6 +634,24 @@
               "title": "Attention Count",
               "type": "integer"
             },
+            "backlog_observed_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Backlog Observed At"
+            },
+            "backlog_stale": {
+              "default": false,
+              "title": "Backlog Stale",
+              "type": "boolean"
+            },
             "backlog_state": {
               "enum": [
                 "available",
@@ -476,6 +659,36 @@
               ],
               "title": "Backlog State",
               "type": "string"
+            },
+            "campaign_status": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "active",
+                    "finishing",
+                    "finished"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Campaign Status"
+            },
+            "closed_without_delivery_count": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Closed Without Delivery Count"
             },
             "decisions_ahead": {
               "items": {
@@ -491,6 +704,13 @@
               "title": "Dispatch Order",
               "type": "array"
             },
+            "dispositions": {
+              "items": {
+                "$ref": "#/$defs/CampaignDisposition"
+              },
+              "title": "Dispositions",
+              "type": "array"
+            },
             "done_count": {
               "minimum": 0,
               "title": "Done Count",
@@ -501,6 +721,25 @@
               "minimum": 0,
               "title": "Done On Other Branch Count",
               "type": "integer"
+            },
+            "finished_campaign_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Finished Campaign Count",
+              "type": "integer"
+            },
+            "in_scope_count": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "In Scope Count"
             },
             "latest_done": {
               "items": {
@@ -762,7 +1001,8 @@
                 "hold_unavailable",
                 "team_idle",
                 "unanswered_request",
-                "unanswered_request_incomplete"
+                "unanswered_request_incomplete",
+                "milestone_routing_conflict"
               ],
               "title": "Code",
               "type": "string"
@@ -985,7 +1225,18 @@
                     "history_window_exceeded",
                     "no_current_binding",
                     "ambiguous_binding",
-                    "duplicate_native_identity"
+                    "duplicate_native_identity",
+                    "native_event_before_process",
+                    "native_event_stale",
+                    "native_event_unsupported",
+                    "native_history_limit",
+                    "native_identity_mismatch",
+                    "native_progress_without_start",
+                    "native_session_ended",
+                    "native_wait_unconfirmed",
+                    "observation_incomplete",
+                    "observation_invalid",
+                    "provider_unsupported"
                   ],
                   "type": "string"
                 },
@@ -1316,6 +1567,27 @@
           },
           "title": "UnansweredRequestView",
           "type": "object"
+        },
+        "WaitingWorkItemDisplay": {
+          "properties": {
+            "dependency_issue_number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Dependency Issue Number",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "waiting",
+              "default": "waiting",
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "dependency_issue_number"
+          ],
+          "title": "WaitingWorkItemDisplay",
+          "type": "object"
         }
       },
       "additionalProperties": false,
@@ -1600,6 +1872,11 @@
               "title": "Attention",
               "type": "integer"
             },
+            "deferred": {
+              "default": 0,
+              "title": "Deferred",
+              "type": "integer"
+            },
             "finished": {
               "default": 0,
               "title": "Finished",
@@ -1615,6 +1892,11 @@
               "title": "Review",
               "type": "integer"
             },
+            "split": {
+              "default": 0,
+              "title": "Split",
+              "type": "integer"
+            },
             "total": {
               "default": 0,
               "title": "Total",
@@ -1623,6 +1905,11 @@
             "unknown": {
               "default": 0,
               "title": "Unknown",
+              "type": "integer"
+            },
+            "waiting": {
+              "default": 0,
+              "title": "Waiting",
               "type": "integer"
             }
           },
@@ -2580,6 +2867,60 @@
           "title": "BridgeTarget",
           "type": "object"
         },
+        "DeferredWorkItemDisplay": {
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
+          "properties": {
+            "kind": {
+              "const": "deferred",
+              "default": "deferred",
+              "title": "Kind",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeferredWorkItemRepository"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "target_milestone": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Milestone"
+            }
+          },
+          "title": "DeferredWorkItemDisplay",
+          "type": "object"
+        },
+        "DeferredWorkItemRepository": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "owner": {
+              "title": "Owner",
+              "type": "string"
+            }
+          },
+          "required": [
+            "owner",
+            "name"
+          ],
+          "title": "DeferredWorkItemRepository",
+          "type": "object"
+        },
         "FactoryAction": {
           "additionalProperties": false,
           "properties": {
@@ -2657,6 +2998,105 @@
             "name"
           ],
           "title": "GithubIdentity",
+          "type": "object"
+        },
+        "InitialPathComparison": {
+          "additionalProperties": false,
+          "description": "Changed repository paths compared at one PR head and base.",
+          "properties": {
+            "approved_companions": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Approved Companions",
+              "type": "array"
+            },
+            "base_sha": {
+              "pattern": "^[0-9a-f]{40}$",
+              "title": "Base Sha",
+              "type": "string"
+            },
+            "head_sha": {
+              "pattern": "^[0-9a-f]{40}$",
+              "title": "Head Sha",
+              "type": "string"
+            },
+            "in_scope": {
+              "items": {
+                "type": "string"
+              },
+              "title": "In Scope",
+              "type": "array"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Note"
+            },
+            "outside_scope": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Outside Scope",
+              "type": "array"
+            }
+          },
+          "required": [
+            "head_sha",
+            "base_sha",
+            "in_scope",
+            "approved_companions",
+            "outside_scope",
+            "note"
+          ],
+          "title": "InitialPathComparison",
+          "type": "object"
+        },
+        "IssueDifficultyProvenance": {
+          "properties": {
+            "actor_reference": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Actor Reference"
+            },
+            "difficulty": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "title": "Difficulty",
+              "type": "string"
+            },
+            "source": {
+              "enum": [
+                "leader",
+                "director",
+                "supervisor",
+                "github"
+              ],
+              "title": "Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "difficulty",
+            "source",
+            "actor_reference"
+          ],
+          "title": "IssueDifficultyProvenance",
           "type": "object"
         },
         "LaunchPlanHint": {
@@ -2839,6 +3279,36 @@
           "title": "OwnerReference",
           "type": "object"
         },
+        "PlanRefusal": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "const": "plan_estimate_exceeds_limit",
+              "title": "Code",
+              "type": "string"
+            },
+            "estimate_minutes": {
+              "title": "Estimate Minutes",
+              "type": "number"
+            },
+            "limit_minutes": {
+              "title": "Limit Minutes",
+              "type": "integer"
+            },
+            "split_suggestion": {
+              "title": "Split Suggestion",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "estimate_minutes",
+            "limit_minutes",
+            "split_suggestion"
+          ],
+          "title": "PlanRefusal",
+          "type": "object"
+        },
         "RequiredCIUnreadableSignal": {
           "properties": {
             "code": {
@@ -2949,6 +3419,31 @@
               "title": "Diagnostic Retry Count",
               "type": "integer"
             },
+            "difficulty_provenance": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueDifficultyProvenance"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "dispatch_priority": {
+              "anyOf": [
+                {
+                  "maximum": 9999,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dispatch Priority"
+            },
             "dispatch_status": {
               "title": "Dispatch Status",
               "type": "string"
@@ -3009,6 +3504,41 @@
               ],
               "title": "Pending Approval Status"
             },
+            "plan_estimate_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plan Estimate Minutes"
+            },
+            "plan_limit_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plan Limit Minutes"
+            },
+            "plan_refusal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PlanRefusal"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "pr_number": {
               "anyOf": [
                 {
@@ -3035,6 +3565,18 @@
             "retry_count": {
               "title": "Retry Count",
               "type": "integer"
+            },
+            "scope_default_effort_limit_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scope Default Effort Limit Minutes"
             },
             "scope_id": {
               "exclusiveMinimum": 0,
@@ -3125,6 +3667,45 @@
           "title": "SessionAssociation",
           "type": "object"
         },
+        "SplitWorkItemDisplay": {
+          "properties": {
+            "kind": {
+              "const": "split",
+              "default": "split",
+              "title": "Kind",
+              "type": "string"
+            },
+            "merged_count": {
+              "title": "Merged Count",
+              "type": "integer"
+            },
+            "part_issue_numbers": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "maximum": 2147483647,
+                "type": "integer"
+              },
+              "title": "Part Issue Numbers",
+              "type": "array"
+            },
+            "ready_to_end": {
+              "title": "Ready To End",
+              "type": "boolean"
+            },
+            "total_count": {
+              "title": "Total Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "part_issue_numbers",
+            "merged_count",
+            "total_count",
+            "ready_to_end"
+          ],
+          "title": "SplitWorkItemDisplay",
+          "type": "object"
+        },
         "TeamReference": {
           "additionalProperties": false,
           "properties": {
@@ -3174,6 +3755,27 @@
             "summary"
           ],
           "title": "WaitingActor",
+          "type": "object"
+        },
+        "WaitingWorkItemDisplay": {
+          "properties": {
+            "dependency_issue_number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Dependency Issue Number",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "waiting",
+              "default": "waiting",
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "dependency_issue_number"
+          ],
+          "title": "WaitingWorkItemDisplay",
           "type": "object"
         },
         "WorkPolicy": {
@@ -3234,11 +3836,44 @@
                 "active",
                 "review",
                 "attention",
+                "split",
+                "waiting",
+                "deferred",
                 "finished",
                 "unknown"
               ],
               "title": "Category",
               "type": "string"
+            },
+            "display_state": {
+              "anyOf": [
+                {
+                  "discriminator": {
+                    "mapping": {
+                      "deferred": "#/$defs/DeferredWorkItemDisplay",
+                      "split": "#/$defs/SplitWorkItemDisplay",
+                      "waiting": "#/$defs/WaitingWorkItemDisplay"
+                    },
+                    "propertyName": "kind"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/SplitWorkItemDisplay"
+                    },
+                    {
+                      "$ref": "#/$defs/WaitingWorkItemDisplay"
+                    },
+                    {
+                      "$ref": "#/$defs/DeferredWorkItemDisplay"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display State"
             },
             "item": {
               "$ref": "#/$defs/SafeWorkItem"
@@ -3255,6 +3890,19 @@
                   "type": "null"
                 }
               ]
+            },
+            "owner_queue_position": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Owner Queue Position"
             },
             "policy": {
               "$ref": "#/$defs/WorkPolicy"
@@ -3363,6 +4011,17 @@
           "format": "date-time",
           "title": "Generated At",
           "type": "string"
+        },
+        "initial_path_comparison": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InitialPathComparison"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "schema_version": {
           "const": 1,
@@ -3554,6 +4213,60 @@
           "title": "BridgeTarget",
           "type": "object"
         },
+        "DeferredWorkItemDisplay": {
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
+          "properties": {
+            "kind": {
+              "const": "deferred",
+              "default": "deferred",
+              "title": "Kind",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeferredWorkItemRepository"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "target_milestone": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Milestone"
+            }
+          },
+          "title": "DeferredWorkItemDisplay",
+          "type": "object"
+        },
+        "DeferredWorkItemRepository": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "owner": {
+              "title": "Owner",
+              "type": "string"
+            }
+          },
+          "required": [
+            "owner",
+            "name"
+          ],
+          "title": "DeferredWorkItemRepository",
+          "type": "object"
+        },
         "FactoryAction": {
           "additionalProperties": false,
           "properties": {
@@ -3627,6 +4340,11 @@
               "title": "Attention",
               "type": "integer"
             },
+            "deferred": {
+              "default": 0,
+              "title": "Deferred",
+              "type": "integer"
+            },
             "finished": {
               "default": 0,
               "title": "Finished",
@@ -3642,6 +4360,11 @@
               "title": "Review",
               "type": "integer"
             },
+            "split": {
+              "default": 0,
+              "title": "Split",
+              "type": "integer"
+            },
             "total": {
               "default": 0,
               "title": "Total",
@@ -3650,6 +4373,11 @@
             "unknown": {
               "default": 0,
               "title": "Unknown",
+              "type": "integer"
+            },
+            "waiting": {
+              "default": 0,
+              "title": "Waiting",
               "type": "integer"
             }
           },
@@ -3673,6 +4401,47 @@
             "name"
           ],
           "title": "GithubIdentity",
+          "type": "object"
+        },
+        "IssueDifficultyProvenance": {
+          "properties": {
+            "actor_reference": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Actor Reference"
+            },
+            "difficulty": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "title": "Difficulty",
+              "type": "string"
+            },
+            "source": {
+              "enum": [
+                "leader",
+                "director",
+                "supervisor",
+                "github"
+              ],
+              "title": "Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "difficulty",
+            "source",
+            "actor_reference"
+          ],
+          "title": "IssueDifficultyProvenance",
           "type": "object"
         },
         "LaunchPlanHint": {
@@ -3855,6 +4624,36 @@
           "title": "OwnerReference",
           "type": "object"
         },
+        "PlanRefusal": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "const": "plan_estimate_exceeds_limit",
+              "title": "Code",
+              "type": "string"
+            },
+            "estimate_minutes": {
+              "title": "Estimate Minutes",
+              "type": "number"
+            },
+            "limit_minutes": {
+              "title": "Limit Minutes",
+              "type": "integer"
+            },
+            "split_suggestion": {
+              "title": "Split Suggestion",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "estimate_minutes",
+            "limit_minutes",
+            "split_suggestion"
+          ],
+          "title": "PlanRefusal",
+          "type": "object"
+        },
         "RequiredCIUnreadableSignal": {
           "properties": {
             "code": {
@@ -3965,6 +4764,31 @@
               "title": "Diagnostic Retry Count",
               "type": "integer"
             },
+            "difficulty_provenance": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueDifficultyProvenance"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "dispatch_priority": {
+              "anyOf": [
+                {
+                  "maximum": 9999,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dispatch Priority"
+            },
             "dispatch_status": {
               "title": "Dispatch Status",
               "type": "string"
@@ -4025,6 +4849,41 @@
               ],
               "title": "Pending Approval Status"
             },
+            "plan_estimate_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plan Estimate Minutes"
+            },
+            "plan_limit_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plan Limit Minutes"
+            },
+            "plan_refusal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PlanRefusal"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "pr_number": {
               "anyOf": [
                 {
@@ -4051,6 +4910,18 @@
             "retry_count": {
               "title": "Retry Count",
               "type": "integer"
+            },
+            "scope_default_effort_limit_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scope Default Effort Limit Minutes"
             },
             "scope_id": {
               "exclusiveMinimum": 0,
@@ -4141,6 +5012,45 @@
           "title": "SessionAssociation",
           "type": "object"
         },
+        "SplitWorkItemDisplay": {
+          "properties": {
+            "kind": {
+              "const": "split",
+              "default": "split",
+              "title": "Kind",
+              "type": "string"
+            },
+            "merged_count": {
+              "title": "Merged Count",
+              "type": "integer"
+            },
+            "part_issue_numbers": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "maximum": 2147483647,
+                "type": "integer"
+              },
+              "title": "Part Issue Numbers",
+              "type": "array"
+            },
+            "ready_to_end": {
+              "title": "Ready To End",
+              "type": "boolean"
+            },
+            "total_count": {
+              "title": "Total Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "part_issue_numbers",
+            "merged_count",
+            "total_count",
+            "ready_to_end"
+          ],
+          "title": "SplitWorkItemDisplay",
+          "type": "object"
+        },
         "TeamReference": {
           "additionalProperties": false,
           "properties": {
@@ -4192,9 +5102,81 @@
           "title": "WaitingActor",
           "type": "object"
         },
+        "WaitingWorkItemDisplay": {
+          "properties": {
+            "dependency_issue_number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Dependency Issue Number",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "waiting",
+              "default": "waiting",
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "dependency_issue_number"
+          ],
+          "title": "WaitingWorkItemDisplay",
+          "type": "object"
+        },
+        "WorkCampaign": {
+          "additionalProperties": false,
+          "properties": {
+            "done": {
+              "title": "Done",
+              "type": "integer"
+            },
+            "id": {
+              "exclusiveMinimum": 0,
+              "title": "Id",
+              "type": "integer"
+            },
+            "in_scope": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "In Scope"
+            },
+            "selector": {
+              "title": "Selector",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "selector",
+            "in_scope",
+            "done"
+          ],
+          "title": "WorkCampaign",
+          "type": "object"
+        },
         "WorkFilters": {
           "additionalProperties": false,
           "properties": {
+            "campaign_id": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9223372036854775807,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Campaign Id"
+            },
             "category": {
               "default": "all",
               "enum": [
@@ -4204,11 +5186,41 @@
                 "active",
                 "review",
                 "attention",
+                "split",
+                "waiting",
+                "deferred",
                 "finished",
                 "unknown"
               ],
               "title": "Category",
               "type": "string"
+            },
+            "issue_number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9223372036854775807,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Issue Number"
+            },
+            "owner_slot_id": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Owner Slot Id"
             },
             "provider": {
               "anyOf": [
@@ -4234,6 +5246,16 @@
               ],
               "default": null,
               "title": "Scope Id"
+            },
+            "sort": {
+              "default": "updated",
+              "enum": [
+                "updated",
+                "status",
+                "priority"
+              ],
+              "title": "Sort",
+              "type": "string"
             },
             "team_id": {
               "anyOf": [
@@ -4310,11 +5332,44 @@
                 "active",
                 "review",
                 "attention",
+                "split",
+                "waiting",
+                "deferred",
                 "finished",
                 "unknown"
               ],
               "title": "Category",
               "type": "string"
+            },
+            "display_state": {
+              "anyOf": [
+                {
+                  "discriminator": {
+                    "mapping": {
+                      "deferred": "#/$defs/DeferredWorkItemDisplay",
+                      "split": "#/$defs/SplitWorkItemDisplay",
+                      "waiting": "#/$defs/WaitingWorkItemDisplay"
+                    },
+                    "propertyName": "kind"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/SplitWorkItemDisplay"
+                    },
+                    {
+                      "$ref": "#/$defs/WaitingWorkItemDisplay"
+                    },
+                    {
+                      "$ref": "#/$defs/DeferredWorkItemDisplay"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display State"
             },
             "item": {
               "$ref": "#/$defs/SafeWorkItem"
@@ -4331,6 +5386,19 @@
                   "type": "null"
                 }
               ]
+            },
+            "owner_queue_position": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Owner Queue Position"
             },
             "policy": {
               "$ref": "#/$defs/WorkPolicy"
@@ -4435,6 +5503,17 @@
       },
       "additionalProperties": false,
       "properties": {
+        "campaign": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkCampaign"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "counts": {
           "$ref": "#/$defs/FactoryCounts"
         },

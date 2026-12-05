@@ -25,6 +25,7 @@ import {
 
 export function OutputStylesPage() {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const [styles, setStyles] = useState<OutputStyle[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -35,7 +36,7 @@ export function OutputStylesPage() {
     setLoading(true);
     setError(null);
     try {
-      const endpoint = buildEndpoint("output-styles", { project_path: activeProject?.path });
+      const endpoint = buildEndpoint("output-styles", { project_path: projectPath });
       const response = await apiClient<OutputStyleListResponse>(endpoint);
       setStyles(response.output_styles);
     } catch (err) {
@@ -44,7 +45,7 @@ export function OutputStylesPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeProject?.path]);
+  }, [projectPath]);
 
   useEffect(() => {
     fetchData();

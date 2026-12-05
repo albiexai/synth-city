@@ -1,6 +1,7 @@
 """Observational factory projections: bulk SQL, bounded runtime reads, no mutations."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -8,22 +9,31 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import Integer, and_, case, cast, exists, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, Campaign, GithubPlanRefusal, GithubWorkItem, GithubWorkspace,
     MailAgentSession, MailPaneLifecycle, MailTeamMember, TeamGithubScope,
 )
 from app.models import factory_schemas as wire
+from app.services import campaign_progress_service as campaign_progress
+from app.services import campaign_record_service as campaigns
+from app.services.factory_audit_service import current_context_key
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
+from app.services.agent_team_campaign_service import agent_team_campaign_service
+from app.services.github_client import github_client
 from app.services.github_coordination_service import hold_code
+from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_dispatch_service import ESCALATION_REASONS
+from app.services.github_plan_refusal_service import current_plan_refusal_id
 from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
-from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response
+from app.services.github_work_item_disposition_service import disposition_condition
+from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
 from app.services.providers import get_providers
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
@@ -34,11 +44,15 @@ CATEGORY_STATUSES = {
     "attention": ATTENTION_STATUSES, "finished": FINISHED_STATUSES,
 }
 STATUS_CATEGORY = {status: category for category, statuses in CATEGORY_STATUSES.items() for status in statuses}
+# Status sort follows the displayed category, so split parents and deliberate holds (#1904)
+# never sort as attention.
+BOARD_STATUS_ORDER = ("attention", "review", "active", "queued", "waiting", "split", "deferred", "finished")
 
 # Schema-v1 summaries never interpolate freeform persisted/private diagnostics.
 REASON_SUMMARIES = {
     "unknown": "State needs inspection.",
     "team_paused": "Team automation is paused.", "scope_paused": "Repository intake is paused.",
+    "dispatch_paused": "New dispatch is paused. Work in flight continues.",
     "recovery_only_gate": "Normal intake is blocked while recovery mode is active.",
     "scheduler_stopped": "The scheduler is stopped.",
     "runtime_not_observed": "Runtime availability has not been observed.",
@@ -118,9 +132,11 @@ def github_identity(scope: TeamGithubScope) -> wire.GithubIdentity:
     return wire.GithubIdentity(owner=owner, name=name)
 
 
-def encode_cursor(kind: str, filters: wire.FactoryFilters, row) -> str:
+def encode_cursor(kind: str, filters: wire.FactoryFilters, row, rank: int | None = None) -> str:
     value = {"v": 1, "kind": kind, "filters": filters.model_dump(),
              "updated_at": row.updated_at.replace(tzinfo=timezone.utc).isoformat(), "id": row.id}
+    if rank is not None:
+        value["rank"] = rank
     return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).decode().rstrip("=")
 
 
@@ -131,7 +147,11 @@ def decode_cursor(cursor: str | None, kind: str, filters: wire.FactoryFilters):
         if not cursor or len(cursor) > 2048:
             raise ValueError
         value = json.loads(base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True))
-        if (type(value) is not dict or set(value) != {"v", "kind", "filters", "updated_at", "id"}
+        ranked = isinstance(filters, wire.WorkFilters) and filters.sort != "updated"
+        keys = {"v", "kind", "filters", "updated_at", "id"}
+        if ranked:
+            keys.add("rank")
+        if (type(value) is not dict or set(value) != keys
                 or type(value["v"]) is not int or value["v"] != 1 or value["kind"] != kind
                 or json.dumps(value["filters"], sort_keys=True) != json.dumps(filters.model_dump(), sort_keys=True)
                 or type(value["id"]) is not int
@@ -140,7 +160,12 @@ def decode_cursor(cursor: str | None, kind: str, filters: wire.FactoryFilters):
         timestamp = datetime.fromisoformat(value["updated_at"])
         if timestamp.tzinfo is None:
             raise ValueError
-        return naive_utc(timestamp), value["id"]
+        rank = value.get("rank")
+        if ranked:
+            low, high = (0, len(BOARD_STATUS_ORDER)) if filters.sort == "status" else (1, 10000)
+            if type(rank) is not int or not low <= rank <= high:
+                raise ValueError
+        return naive_utc(timestamp), value["id"], rank
     except (ValueError, TypeError, KeyError, binascii.Error, OverflowError):
         raise FactoryReadError("invalid_cursor", 422) from None
 
@@ -148,6 +173,7 @@ def decode_cursor(cursor: str | None, kind: str, filters: wire.FactoryFilters):
 async def validate_filters(db: AsyncSession, filters: wire.FactoryFilters) -> None:
     if filters.provider is not None and filters.provider not in {p.id for p in get_providers()}:
         raise FactoryReadError("invalid_filter", 422)
+    scope = None
     if filters.scope_id is not None:
         scope = await db.get(TeamGithubScope, filters.scope_id)
         if scope is None:
@@ -156,6 +182,14 @@ async def validate_filters(db: AsyncSession, filters: wire.FactoryFilters) -> No
             raise FactoryReadError("invalid_filter", 422)
     if filters.team_id is not None and await db.get(AgentTeamPreset, filters.team_id) is None:
         raise FactoryReadError("resource_not_found", 404)
+
+    if isinstance(filters, wire.WorkFilters) and filters.owner_slot_id is not None:
+        slot = await db.get(AgentTeamSlot, filters.owner_slot_id)
+        if slot is None:
+            raise FactoryReadError("resource_not_found", 404)
+        if ((filters.team_id is not None and slot.preset_id != filters.team_id)
+                or (scope is not None and slot.preset_id != scope.preset_id)):
+            raise FactoryReadError("invalid_filter", 422)
 
 
 def work_query(filters: wire.FactoryFilters):
@@ -170,14 +204,24 @@ def work_query(filters: wire.FactoryFilters):
         query = query.where(TeamGithubScope.id == filters.scope_id)
     if filters.provider is not None:
         query = query.where(AgentTeamSlot.provider == filters.provider)
-    category = getattr(filters, "category", "all")
+    if not isinstance(filters, wire.WorkFilters):
+        return query
+    if filters.owner_slot_id is not None:
+        query = query.where(AgentTeamSlot.id == filters.owner_slot_id)
+    if filters.issue_number is not None:
+        query = query.where(GithubWorkItem.issue_number == filters.issue_number)
+    category = filters.category
     if category == "unknown":
         query = query.where(GithubWorkItem.dispatch_status.not_in(tuple(STATUS_CATEGORY)))
     elif category == "open":
         # Every item that is not finished. Unknown future statuses stay in.
         query = query.where(GithubWorkItem.dispatch_status.not_in(CATEGORY_STATUSES["finished"]))
+    elif category in {"split", "waiting", "deferred"}:
+        query = query.where(disposition_condition(category))
     elif category != "all":
-        query = query.where(GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[category]))
+        query = query.where(GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[category]), ~disposition_condition())
+        if category == "finished":
+            query = query.where(~disposition_condition("deferred"))
     return query
 
 
@@ -196,12 +240,16 @@ def repository_query(filters: wire.FactoryFilters):
 
 
 async def counts(db: AsyncSession, query) -> wire.FactoryCounts:
-    selected = query.with_only_columns(GithubWorkItem.id, GithubWorkItem.dispatch_status).subquery()
-    rows = (await db.execute(select(selected.c.dispatch_status, func.count())
-                             .group_by(selected.c.dispatch_status))).all()
+    category = case(
+        (disposition_condition("split"), "split"),
+        (disposition_condition("waiting"), "waiting"),
+        (disposition_condition("deferred"), "deferred"),
+        else_=case(STATUS_CATEGORY, value=GithubWorkItem.dispatch_status, else_="unknown"),
+    ).label("category")
+    selected = query.with_only_columns(GithubWorkItem.id, category).subquery()
+    rows = (await db.execute(select(selected.c.category, func.count()).group_by(selected.c.category))).all()
     value = dict.fromkeys(wire.FactoryCounts.model_fields, 0)
-    for status, count in rows:
-        category = STATUS_CATEGORY.get(status, "unknown")
+    for category, count in rows:
         value[category] += count
         value["total"] += count
     return wire.FactoryCounts(**value)
@@ -220,13 +268,15 @@ def intake(scope, team, runtime: RuntimeSnapshot) -> wire.IntakeProjection:
         code, state = "runtime_not_observed", "unknown"
     elif github_dispatch_scheduler._job_id(scope.repo_owner, scope.repo_name) not in runtime.job_ids:
         code, state = "job_not_scheduled", "blocked"
+    elif team.dispatch_paused:
+        code, state = "dispatch_paused", "blocked"
     else:
         code, state = "intake_eligible", "eligible"
     return wire.IntakeProjection(state=state, reason_code=code, summary=REASON_SUMMARIES[code])
 
 
 def poll(scope, effective_intake, now) -> wire.PollObservation:
-    if effective_intake.state == "blocked":
+    if effective_intake.state == "blocked" and effective_intake.reason_code != "dispatch_paused":
         freshness = "suspended"
     elif effective_intake.state == "unknown":
         freshness = "unknown"
@@ -312,8 +362,13 @@ def association(slot, member, sessions, bindings, retired, now):
                                        member_id=member.id, session_id=current.id))
 
 
-def waiting(item, legacy, owner_session, *, stopped_step=None):
+def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None):
     status = item.dispatch_status
+    if display_state is not None:
+        if display_state.kind == "split" and display_state.ready_to_end:
+            return wire.WaitingActor(actor="leader", reason_code="split_ready_to_end",
+                summary="All split parts have merged. The Leader can end the parent as superseded.")
+        return None
     if status in FINISHED_STATUSES:
         return None
     if status in ATTENTION_STATUSES:
@@ -344,10 +399,11 @@ def waiting(item, legacy, owner_session, *, stopped_step=None):
 
 def actions(legacy, *, stopped_actor=None):
     retry_code = "retry_eligible" if legacy.retry_allowed else legacy.retry_block_code
-    retry_known = retry_code in REASON_SUMMARIES
-    result = [wire.FactoryAction(name="retry", state="eligible" if legacy.retry_allowed else "blocked" if retry_known else "unknown",
-        block_code=None if legacy.retry_allowed else retry_code if retry_known else "unknown",
-        reason=REASON_SUMMARIES.get(retry_code, REASON_SUMMARIES["unknown"]), required_actor=stopped_actor or "leader")]
+    retry_reason = ("This work was split into separate issues." if retry_code == "work_item_split"
+                    else REASON_SUMMARIES.get(retry_code))
+    result = [wire.FactoryAction(name="retry", state="eligible" if legacy.retry_allowed else "blocked" if retry_reason else "unknown",
+        block_code=None if legacy.retry_allowed else retry_code if retry_reason else "unknown",
+        reason=retry_reason or REASON_SUMMARIES["unknown"], required_actor=stopped_actor or "leader")]
     # Prepared-attempt resume is a different remedy from continuation proposal.
     # Do not relabel continuation policy as that route's eligibility predicate.
     result.append(wire.FactoryAction(name="resume_attempt", state="unknown", block_code="unknown",
@@ -359,10 +415,33 @@ def actions(legacy, *, stopped_actor=None):
     return result
 
 
-async def work_projections(db, rows, now):
+async def _owner_queue_positions(db, slot_ids):
+    slot_ids = {slot_id for slot_id in slot_ids if slot_id is not None}
+    if not slot_ids:
+        return {}
+    item = GithubWorkItem
+    queued = (await db.execute(
+        select(item.id, item.scope_id, item.owner_slot_id, item.issue_number, item.dispatch_priority)
+        .join(TeamGithubScope, TeamGithubScope.id == item.scope_id)
+        .join(AgentTeamSlot, and_(AgentTeamSlot.id == item.owner_slot_id,
+                                  AgentTeamSlot.preset_id == TeamGithubScope.preset_id))
+        .where(item.dispatch_status == "pending", item.owner_slot_id.in_(slot_ids),
+               ~disposition_condition("waiting"))
+    )).all()
+    by_scope_owner = defaultdict(list)
+    for row in queued:
+        by_scope_owner[(row.scope_id, row.owner_slot_id)].append(row)
+    return {row.id: (row.scope_id, position) for queue in by_scope_owner.values()
+            for position, row in enumerate(sorted(queue, key=dispatch_order_key), 1)}
+
+
+async def work_projections(db, rows, now, owner_positions=None):
     from app.services.agent_status_service import agent_status_service
     if not rows:
         return []
+    if owner_positions is None:
+        owner_positions = await _owner_queue_positions(db, {item.owner_slot_id for item, _, _ in rows
+                                                           if item.dispatch_status == "pending"})
     authority = await _load_work_item_authority(db, [item for item, _, _ in rows])
     team_ids = {team.id for _, _, team in rows}
     slots, members, sessions, bindings, retired = await actor_evidence(db, team_ids, authority)
@@ -383,19 +462,27 @@ async def work_projections(db, rows, now):
         slot = slots_by_id.get(member.team_slot_id)
         if slot is not None and slot.preset_id == member.team_preset_id:
             members_by_slot[slot.id].append(member)
-    workspaces = (await db.execute(select(GithubWorkspace).where(
-        GithubWorkspace.leased_item_id.in_([row[0].id for row in rows])))).scalars().all()
-    by_item = {w.leased_item_id: w for w in workspaces}
+    bindings_by_item = {
+        item_id: (workspace, refusal)
+        for item_id, workspace, refusal in await db.execute(
+            select(GithubWorkItem.id, GithubWorkspace, GithubPlanRefusal)
+            .select_from(GithubWorkItem)
+            .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id)
+            .outerjoin(GithubPlanRefusal, GithubPlanRefusal.id == current_plan_refusal_id())
+            .where(GithubWorkItem.id.in_([item.id for item, _, _ in rows]))
+        )
+    }
     providers = {p.id: p.display_name for p in get_providers()}
     result = []
     hold, recovery_attempt = stopped_attempt_policy(hold_code())
     routing_time = naive_utc(utc_now())
     for item, scope, team in rows:
         auth = authority[item.id]
-        workspace = by_item.get(item.id)
+        workspace, refusal = bindings_by_item.get(item.id, (None, None))
         legacy = _work_item_response(item, scope, workspace.path if workspace else None,
             active_revision=auth.active_revision, pending_approval=auth.pending_approval,
             pending_revision=auth.pending_revision, continuation_revision_count=auth.revision_count,
+            display_state=auth.display_state,
             continuation_failed_head_count=auth.failed_head_count)
         stopped_step = stopped_attempt_step(
             item, auth.pending_approval, auth.pending_revision or auth.active_revision, hold, recovery_attempt,
@@ -426,21 +513,31 @@ async def work_projections(db, rows, now):
         leader_session.agent_status = display_statuses.get(leader_member.id) if leader_member else None
         offline_slot = (slot if owner_session.state == "offline" else
                         leader_slot if leader_session.state == "offline" else None)
-        safe = {name: getattr(legacy, name) for name in wire.SafeWorkItem.model_fields}
+        safe = {name: getattr(legacy, name) for name in wire.SafeWorkItem.model_fields
+                if name not in ("plan_refusal", "dispatch_priority")}
+        safe["dispatch_priority"] = effective_priority(item.dispatch_priority)
+        if refusal is not None:
+            safe["plan_refusal"] = wire.PlanRefusal(
+                code=refusal.code, estimate_minutes=refusal.estimate_minutes,
+                limit_minutes=refusal.limit_minutes, split_suggestion=refusal.split_suggestion,
+            )
         if (item.pr_number is None or item.attempt_phase == "diagnostic"
                 or not re.fullmatch(r"[0-9a-fA-F]{40}", item.last_verified_sha or "")):
             safe["last_verified_sha"] = None
+        queue_order = owner_positions.get(item.id)
         identity = github_identity(scope)
         result.append(wire.WorkProjection(
             item=wire.SafeWorkItem(**safe), team=wire.TeamReference(id=team.id, name=team.name),
             repository=wire.WorkRepository(scope_id=scope.id, github=identity,
                                             display_name=f"{identity.owner}/{identity.name}"),
-            category=STATUS_CATEGORY.get(item.dispatch_status, "unknown"),
+            category=auth.display_state.kind if auth.display_state else STATUS_CATEGORY.get(item.dispatch_status, "unknown"),
+            display_state=auth.display_state,
+            owner_queue_position=queue_order[1] if queue_order else None,
             owner=wire.OwnerReference(slot_id=slot.id, member_id=member.id if member else None,
                 name=slot.display_name, configured_provider=slot.provider, provider_label=providers.get(slot.provider)) if slot else None,
             approver=wire.ApproverReference(slot_id=leader_slot.id, member_id=leader_member.id if leader_member else None,
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
-            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step),
+            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state),
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
                                   max_approval_rounds=scope.max_approval_rounds, continuation_enabled=scope.continuation_enabled),
@@ -470,9 +567,10 @@ async def overview(db, filters):
             automation["paused_scopes"] += 1
             continue
         automation["enabled_scopes"] += 1
-        freshness = poll(scope, effective, now).freshness
-        automation["never_polled_scopes"] += freshness == "never_polled"
-        automation["stale_scopes"] += freshness == "stale"
+        if effective.state == "eligible":
+            freshness = poll(scope, effective, now).freshness
+            automation["never_polled_scopes"] += freshness == "never_polled"
+            automation["stale_scopes"] += freshness == "stale"
     from app.services.github_operator_attention_service import github_operator_attention_service
     reminders = await github_operator_attention_service.reminder_snapshot(
         db, [scope for scope, team in scopes], provider=filters.provider, now=now)
@@ -481,21 +579,122 @@ async def overview(db, filters):
         reminder_attention=reminders["rows"], reminder_attention_complete=reminders["complete"])
 
 
+def _board_rank(sort: str):
+    if sort == "status":
+        rank = BOARD_STATUS_ORDER.index
+        return case(
+            (disposition_condition("split"), rank("split")),
+            (disposition_condition("waiting"), rank("waiting")),
+            (disposition_condition("deferred"), rank("deferred")),
+            *((GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[c]), rank(c))
+              for c in BOARD_STATUS_ORDER if c in CATEGORY_STATUSES),
+            else_=len(BOARD_STATUS_ORDER))
+    if sort == "priority":
+        p = GithubWorkItem.dispatch_priority
+        # SQLite can store non-integral values even in an INTEGER column.
+        return case((and_(p.between(1, 9999), p == cast(p, Integer)), p), else_=10000)
+    return None
+
+
 async def work_list(db, filters, limit, cursor):
     await validate_filters(db, filters)
-    after = decode_cursor(cursor, "work", filters)
     query = work_query(filters)
-    selected_counts = await counts(db, query)
-    if after:
-        timestamp, row_id = after
-        query = query.where(or_(GithubWorkItem.updated_at < timestamp,
-                               and_(GithubWorkItem.updated_at == timestamp, GithubWorkItem.id < row_id)))
-    rows = (await db.execute(query.order_by(GithubWorkItem.updated_at.desc(), GithubWorkItem.id.desc()).limit(limit + 1))).all()
+    campaign = None
+    if filters.campaign_id is not None:
+        team_id, selected, campaign = await _campaign_work_scope(db, filters)
+        repository = func.lower(TeamGithubScope.repo_owner + "/" + TeamGithubScope.repo_name)
+        query = query.where(AgentTeamPreset.id == team_id,
+                            tuple_(repository, GithubWorkItem.issue_number).in_(sorted(selected)))
+    kind, owner_positions = "work", None
+    cursor_rank = None
+    if filters.owner_slot_id is not None and filters.category == "queued" and filters.sort == "updated":
+        owner_positions = await _owner_queue_positions(db, [filters.owner_slot_id])
+        selected_ids = (await db.scalars(query.with_only_columns(GithubWorkItem.id))).all()
+        visible = sorted(owner_positions.keys() & set(selected_ids), key=owner_positions.__getitem__)
+        # A cursor cannot cross a changed queue, even if its last item still exists.
+        ordered = [(item_id, owner_positions[item_id]) for item_id in visible]
+        kind = f"owner-queue:{sha256(repr(ordered).encode()).hexdigest()}"
+        after = decode_cursor(cursor, kind, filters)
+        if after and after[1] not in visible:
+            raise FactoryReadError("invalid_cursor", 422)
+        start = visible.index(after[1]) + 1 if after else 0
+        page_ids = visible[start:start + limit + 1]
+        rows = []
+        if page_ids:
+            rows = (await db.execute(query.where(GithubWorkItem.id.in_(page_ids)))).all()
+            rows.sort(key=lambda row: owner_positions[row[0].id])
+        selected_counts = wire.FactoryCounts(total=len(visible), queued=len(visible))
+    else:
+        after = decode_cursor(cursor, kind, filters)
+        selected_counts = await counts(db, query)
+        rank = _board_rank(filters.sort)
+        if after:
+            timestamp, row_id, last_rank = after
+            later = or_(GithubWorkItem.updated_at < timestamp,
+                        and_(GithubWorkItem.updated_at == timestamp, GithubWorkItem.id < row_id))
+            if rank is not None:
+                later = or_(rank > last_rank, and_(rank == last_rank, later))
+            query = query.where(later)
+        if rank is not None:
+            query = query.add_columns(rank).order_by(rank)
+        rows = (await db.execute(query.order_by(
+            GithubWorkItem.updated_at.desc(), GithubWorkItem.id.desc()).limit(limit + 1))).all()
+        if rank is not None:
+            if len(rows) > limit:
+                cursor_rank = rows[limit - 1][-1]
+            rows = [r[:3] for r in rows]
     has_more, rows = len(rows) > limit, rows[:limit]
     now = utc_now()
     return wire.WorkListResponse(generated_at=now, filters=filters, total=selected_counts.total,
-        has_more=has_more, next_cursor=encode_cursor("work", filters, rows[-1][0]) if has_more else None,
-        counts=selected_counts, items=await work_projections(db, rows, now))
+        has_more=has_more, next_cursor=encode_cursor(kind, filters, rows[-1][0], cursor_rank) if has_more else None,
+        counts=selected_counts, items=await work_projections(db, rows, now, owner_positions), campaign=campaign)
+
+
+async def _campaign_work_scope(db, filters: wire.WorkFilters):
+    campaign = await db.get(Campaign, filters.campaign_id)
+    if campaign is None or await current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key:
+        raise FactoryReadError("resource_not_found", 404)
+    scope = await db.get(TeamGithubScope, filters.scope_id) if filters.scope_id is not None else None
+    owner = await db.get(AgentTeamSlot, filters.owner_slot_id) if filters.owner_slot_id is not None else None
+    team = campaign.preset_id
+    if ((filters.team_id is not None and filters.team_id != team) or (scope is not None and scope.preset_id != team)
+            or (owner is not None and owner.preset_id != team)):
+        raise FactoryReadError("invalid_filter", 422)
+
+    repositories = {f"{owner}/{name}".lower() for owner, name in (await db.execute(
+        repository_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id))
+        .with_only_columns(TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()}
+    backlog = await agent_team_campaign_service.campaign_backlog(db, campaign, filters.scope_id)
+    if backlog is not None:
+        states = {key: issue.state for key, issue in backlog.items()}
+        state_reasons = {key: issue.state_reason for key, issue in backlog.items()}
+    else:
+        # A cold read or a historical link may have no live observation. Use the existing selector reader.
+        membership = await asyncio.wait_for(campaigns.members(db, campaign, github_client), timeout=8)
+        if membership.unavailable == "team_retired":
+            raise FactoryReadError("resource_not_found", 404)
+        if membership.unavailable or any(not row.complete and row.repo.lower() in repositories
+                                         for row in membership.repositories):
+            raise FactoryReadError("projection_failed", 500)
+        states = {(member.repo.lower(), member.issue_number): member.state for member in membership.members
+                  if member.repo.lower() in repositories}
+        state_reasons = membership.state_reasons
+    if filters.provider is not None:
+        owned = work_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id, provider=filters.provider))
+        keys = {(f"{owner}/{name}".lower(), issue) for owner, name, issue in (await db.execute(
+            owned.with_only_columns(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, GithubWorkItem.issue_number)
+        )).all()}
+        states = {key: state for key, state in states.items() if key in keys}
+    recorded, done_work, unplaced = await campaign_progress.delivery_evidence(
+        db, campaign.team_context_key, states, repositories)
+    progress = campaign_progress.classify_progress(states, recorded.keys() | done_work.keys(),
+        state_reasons=state_reasons, unplaced_delivery=unplaced)
+    selected = progress.in_scope
+    if filters.category == "finished":
+        selected |= progress.closed_without_delivery
+    return team, selected, wire.WorkCampaign(
+        id=campaign.id, selector=campaign.selector,
+        in_scope=None if progress.uncertain else len(progress.in_scope), done=len(progress.done))
 
 
 async def work_detail(db, item_id):
@@ -503,7 +702,8 @@ async def work_detail(db, item_id):
     if not rows:
         raise FactoryReadError("resource_not_found", 404)
     now = utc_now()
-    return wire.WorkDetailResponse(generated_at=now, work_item=(await work_projections(db, rows, now))[0])
+    return wire.WorkDetailResponse(generated_at=now, work_item=(await work_projections(db, rows, now))[0],
+        initial_path_comparison=work_item_path_comparison(rows[0][0]))
 
 
 async def repositories(db, filters, limit, cursor):
@@ -512,7 +712,7 @@ async def repositories(db, filters, limit, cursor):
     query = repository_query(filters)
     total = (await db.execute(select(func.count()).select_from(query.subquery()))).scalar_one()
     if after:
-        timestamp, row_id = after
+        timestamp, row_id, _ = after
         query = query.where(or_(TeamGithubScope.updated_at < timestamp,
                                and_(TeamGithubScope.updated_at == timestamp, TeamGithubScope.id < row_id)))
     rows = (await db.execute(query.order_by(TeamGithubScope.updated_at.desc(), TeamGithubScope.id.desc()).limit(limit + 1))).all()

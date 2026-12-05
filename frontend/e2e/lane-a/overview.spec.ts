@@ -9,7 +9,7 @@ import { expectKeyboardReachable } from '../support/keyboard'
 // Seed: Release crew has open Director actions (#101 attention, #102 review);
 // Quiet team is idle and paused (autonomy off, scope intake disabled).
 // Design reference: screens 01 (Needs you), 02 (Idle and paused), 21 (light).
-// Active since #508 (with the Progress card).
+// Active since #508.
 
 test.use({ viewport: { width: 1440, height: 900 } })
 
@@ -38,61 +38,22 @@ test('@active the idle Overview does not scroll inside the page', async ({ page 
   expect(scroll, 'the idle Overview fits the main area').toBeLessThanOrEqual(client)
 })
 
-test('@active the Progress card shows Done, Under way, Still to do and the decisions ahead', async ({ page }) => {
-  await page.goto('/')
-  const main = page.locator('main')
-  await expect(main.getByRole('heading', { name: /^Progress/ })).toBeVisible()
-  const card = main.getByRole('article', { name: /^Progress:/ }).first()
-  await expect(card).toBeVisible()
-  for (const name of [/^Done/, /^Under way/, /^Still to do/]) await expect(card.getByRole('heading', { name })).toBeVisible()
-  await expect(card.getByText(/Your decisions ahead/)).toBeVisible()
-  // Order: the action list comes before the Progress card.
-  const headings = await main.getByRole('heading').allInnerTexts()
-  expect(headings.findIndex(text => /^Needs you/.test(text))).toBeLessThan(headings.findIndex(text => /^Progress/.test(text)))
-})
-
-for (const theme of ['light', 'dark'] as Theme[]) {
-  test(`@active the Progress card draws a bar over the known work when the backlog is unknown in the ${theme} theme`, async ({ page }) => {
-    // Release crew has an unavailable milestone in the offline seed (#652).
-    await useTheme(page, theme)
-    await page.goto('/')
-    const card = page.locator('main').getByRole('article', { name: /^Progress:/ }).filter({ hasText: 'Release crew' })
-    await expect(card).toBeVisible()
-    const bar = card.getByRole('img')
-    await expect(bar).toBeVisible()
-    // An escalated or failed item adds "N need attention" (#1129); the rest of the label is unchanged.
-    await expect(bar).toHaveAttribute('aria-label', /^\d+ done, \d+ under way, (\d+ need attention, )?\d+ still to do, backlog unknown$/)
-    await expect(card.getByText('backlog unknown', { exact: true })).toBeVisible()
-    await expect(card.getByText(/known items? done/)).toBeVisible()
-    await expect(bar.getByTestId('unknown-remainder')).toBeVisible()
-  })
-
-  test(`@active the Progress card draws the full readable backlog in the ${theme} theme`, async ({ page }) => {
-    // The live duplicate-name Retired crew has one not-started issue (#652).
-    await useTheme(page, theme)
-    await page.goto('/?team_id=4')
-    const card = page.locator('main').getByRole('article', { name: /^Progress:/ })
-    await expect(card).toBeVisible()
-    const bar = card.getByRole('img')
-    await expect(bar).toBeVisible()
-    await expect(bar).toHaveAttribute('aria-label', '0 done, 0 under way, 1 still to do, backlog known')
-    await expect(card.getByText('0 of 1 done', { exact: false })).toBeVisible()
-    await expect(card.getByText('1 not started', { exact: false })).toBeVisible()
-    await expect(card.getByText('backlog unknown', { exact: true })).toHaveCount(0)
-    await expect(bar.getByTestId('unknown-remainder')).toHaveCount(0)
-    const segments = await bar.locator(':scope > span').evaluateAll(elements => elements.map(element => element.getBoundingClientRect().width))
-    const width = await bar.evaluate(element => element.getBoundingClientRect().width)
-    expect(segments.reduce((sum, value) => sum + value, 0)).toBeCloseTo(width, 0)
-    // The still-to-do segment fills the bar; it is found by identity, not position (#1129 added a segment).
-    const todo = await bar.getByTestId('campaign-bar-todo').evaluate(element => element.getBoundingClientRect().width)
-    expect(todo).toBeCloseTo(width, 0)
-    expect(await contrastFailures(card)).toEqual([])
-  })
-}
-
-test('@active no empty section shows a filter message when no filter is set', async ({ page }) => {
+test('@active campaign progress shows campaign scope without an empty-filter prompt', async ({ page }) => {
+  const summary = await (await page.request.get('/api/v1/agent-teams/presets/1/summary')).json()
+  await page.route('**/api/v1/agent-teams/presets/1/summary*', route => route.fulfill({
+    json: {
+      ...summary,
+      campaign: {
+        ...summary.campaign, campaign_status: 'active', backlog_state: 'available',
+        done_count: 2, in_scope_count: 3, closed_without_delivery_count: 3,
+        under_way_count: 0, attention_count: 0, queued_count: 0, not_started_count: 1,
+      },
+    },
+  }))
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
+  await expect(page.getByText('2 of 3 done · 0 under way', { exact: true })).toBeVisible()
+  await expect(page.getByText('3 closed without delivery', { exact: true })).toBeVisible()
   await page.waitForLoadState('networkidle').catch(() => undefined)
   await expect(page.locator('main')).not.toContainText(/(no|nothing) (items? )?(match|matches|matching) (the|this|these|your) filters?/i)
   await expect(page.locator('main')).not.toContainText(/reset filters to see/i)
@@ -108,3 +69,70 @@ for (const theme of ['light', 'dark'] as Theme[]) {
     await expectKeyboardReachable(page, page.locator('main'), 3)
   })
 }
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`@active the document stays fixed at the end of main at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport)
+    const main = page.getByRole('main')
+    const pages = [
+      { path: '/', title: 'Overview', loaded: 'Teams at a glance' },
+      { path: '/work', title: 'Work', loaded: 'Add the CSV export button' },
+      { path: '/teams', title: 'Teams', loaded: 'Quiet team' },
+    ]
+    for (const { path, title, loaded } of pages) {
+      await page.goto(path)
+      await expect(main.getByRole('heading', { name: title, exact: true })).toBeVisible()
+      await expect(main.getByText(loaded, { exact: false }).first()).toBeVisible()
+      if (title === 'Overview') {
+        await expect(main.locator('summary').filter({ hasText: /^Automation details$/ })).toBeVisible()
+      }
+      await expect(async () => {
+        const layout = await main.evaluate(element => {
+          element.scrollTop = element.scrollHeight
+          window.scrollTo(0, document.documentElement.scrollHeight)
+          return {
+            documentHeight: document.documentElement.scrollHeight,
+            documentScroll: window.scrollY,
+            mainScroll: element.scrollTop,
+            mainEnd: element.scrollHeight - element.clientHeight,
+          }
+        })
+        expect(layout.documentHeight, title).toBe(viewport.height)
+        expect(layout.documentScroll, title).toBe(0)
+        expect(layout.mainScroll, title).toBeCloseTo(layout.mainEnd, 0)
+        if (title === 'Overview') expect(layout.mainScroll).toBeGreaterThan(0)
+      }).toPass({ timeout: 10_000 })
+    }
+  })
+}
+
+// #1799 (#1647 part 5): the status tiles leave no tile alone in a half row at 390 px (the odd last tile spans both columns), and at
+// 1440 px all tiles share one row. The seed has five tiles. #2015: seven tiles (Split and Deferred above zero) must also share
+// one row at 1440 px; the Overview answer is served with those two counts, because the seed has no such items.
+test('@active the status tiles fill every row at 390 px and share one row at 1440 px', async ({ page }) => {
+  const tiles = page.getByRole('link', { name: /^(Needs attention|In progress|Needs review|Queued|Finished|Split|Waiting|Deferred)\s*\d/ })
+  const overview = await (await page.request.get('/api/v1/factory/overview')).json()
+  const overviewRead = /\/api\/v1\/factory\/overview(\?|$)/
+  for (const { extra, count, narrow } of [
+    { extra: {}, count: 5, narrow: [2, 2, 1] },
+    { extra: { split: 2, deferred: 14 }, count: 7, narrow: [2, 2, 2, 1] },
+  ]) {
+    const answer = { ...overview, counts: { ...overview.counts, ...extra } }
+    await page.route(overviewRead, route => route.fulfill({ json: answer }))
+    for (const [width, height] of [[390, 844], [1440, 900]]) {
+      await page.setViewportSize({ width, height })
+      await page.goto('/')
+      await expect(tiles).toHaveCount(count)
+      const { rows, gridRight } = await tiles.evaluateAll(elements => {
+        const boxes = elements.map(element => element.getBoundingClientRect())
+        const grid = elements[0].parentElement!.getBoundingClientRect()
+        const rows = [...new Set(boxes.map(box => Math.round(box.y)))].map(y => boxes.filter(box => Math.round(box.y) === y))
+        return { rows: rows.map(row => ({ count: row.length, right: Math.round(Math.max(...row.map(box => box.right))) })), gridRight: Math.round(grid.right) }
+      })
+      for (const row of rows) expect(row.right, `a row of ${count} tiles at ${width} px ends at the grid edge`).toBe(gridRight)
+      if (width === 1440) expect(rows.map(row => row.count), `one row of ${count} at 1440 px`).toEqual([count])
+      else expect(rows.map(row => row.count), `${count} tiles at 390 px, the last one wide`).toEqual(narrow)
+    }
+    await page.unroute(overviewRead)
+  }
+})

@@ -1,7 +1,8 @@
 """FastAPI application entry point."""
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import asdict
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,10 +13,15 @@ from mcp_shim.environment_warning import warn_legacy_environment
 
 from app.api.v1.router import router as api_v1_router
 from app.config import settings
-from app.database import AsyncSessionLocal, init_db
+from app.database import AsyncSessionLocal, engine, init_db
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
+from app.services.github_rate_limit_history import GithubRateLimitHistory
+from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.heavy_read_admission import heavy_read_admission
 from app.services.operations_health_service import operations_health_service
+from app.services.campaign_finish_service import poller as campaign_finish_poller
+from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
 
 logger = logging.getLogger(__name__)
@@ -25,37 +31,44 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     warn_legacy_environment()
-    # Startup: Initialize database
-    await init_db()
-    # Provider recovery needs the migrated database and retargeted backup index.
-    # It must finish its attempt before cleanup or autonomous services start.
-    from app.services.provider_upgrade import upgrade_providers
-    await upgrade_providers()
-    try:
-        async with AsyncSessionLocal() as db:
-            await agent_bridge_attachment_service.cleanup_expired(db)
-    except Exception:
-        logger.exception("Failed to clean up expired Agent Bridge attachments")
-    if settings.test_instance:
-        # A test instance runs no autonomous dispatch and must not signal
-        # tmux clients that belong to other servers on the host.
-        logger.warning("Test instance: dispatch scheduler and relay cleanup are off")
-        await test_instance_campaign_poller.start()
-    else:
+    history = GithubRateLimitHistory(AsyncSessionLocal)
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(engine.dispose)
+        cleanup.push_async_callback(stop_live_snapshot_reads)
+        cleanup.push_async_callback(history.close)
+        cleanup.callback(setattr, github_rate_limit_service, "window_observer", github_rate_limit_service.window_observer)
+        with history.install_on_startup():
+            await init_db()
+        # Provider recovery needs the migrated database and retargeted backup index.
+        # It must finish before cleanup or autonomous services start.
+        from app.services.provider_upgrade import upgrade_providers
+        await upgrade_providers()
         try:
-            await github_dispatch_scheduler.start()
+            async with AsyncSessionLocal() as db:
+                await agent_bridge_attachment_service.cleanup_expired(db)
         except Exception:
-            logger.exception("Failed to start autonomous GitHub dispatch scheduler")
-        # Clean up any orphaned relay processes from previous runs
-        from app.services.cc_bridge.pty_relay import cleanup_orphaned_relays
-        cleanup_orphaned_relays()
-    yield
-    # Shutdown: Cleanup
-    from app.services.cc_bridge.pty_relay import close_all_relays
-    if settings.test_instance:
-        await test_instance_campaign_poller.shutdown()
-    await github_dispatch_scheduler.shutdown()
-    await close_all_relays()
+            logger.exception("Failed to clean up expired Agent Bridge attachments")
+        if history.marker_id is not None:
+            github_rate_limit_service.window_observer = history.observe
+        from app.services.cc_bridge.pty_relay import close_all_relays
+        cleanup.push_async_callback(close_all_relays)
+        cleanup.push_async_callback(github_dispatch_scheduler.shutdown)
+        if settings.test_instance:
+            cleanup.push_async_callback(test_instance_campaign_poller.shutdown)
+            # A test instance runs no autonomous dispatch and must not signal
+            # tmux clients that belong to other servers on the host.
+            logger.warning("Test instance: dispatch scheduler and relay cleanup are off")
+            await test_instance_campaign_poller.start()
+        else:
+            try:
+                await github_dispatch_scheduler.start()
+            except Exception:
+                logger.exception("Failed to start autonomous GitHub dispatch scheduler")
+            # Clean up any orphaned relay processes from previous runs
+            from app.services.cc_bridge.pty_relay import cleanup_orphaned_relays
+            cleanup_orphaned_relays()
+        await cleanup.enter_async_context(campaign_finish_poller())
+        yield
 
 
 # Create FastAPI application
@@ -86,10 +99,10 @@ async def health():
         "version": settings.app_version,
         "status": "running"
     }
-    # 'status' keeps its value: deploy tooling and the E2E harness read it, and this body keeps its exact shape
-    # while nothing is wrong. While #941 findings are open, or cannot be read, it adds 'health': 'degraded', the
-    # reason codes ('findings_unreadable' when the store fails) and the count.
+    # Deploy tooling and the E2E harness read the liveness status. Open or
+    # unreadable findings add separate health details.
     findings = await operations_health_service.health()
+    body["read_admission"] = asdict(heavy_read_admission.health_limits(findings["reasons"]))
     if findings["reasons"]:
         body.update(findings)
     if settings.test_instance:

@@ -30,19 +30,27 @@ def test_three_line_round_trip_unknown_and_qualified_range():
     assert report(effort_low_minutes=60, effort_high_minutes=120, confidence="medium", effort_scope="corrections").estimate().startswith("About 1–2 hours")
 
 
-@pytest.mark.parametrize("changes", [
-    {"remaining": "Finished 90%"}, {"remaining": "password=private"},
-    {"remaining": "sk-or-v1-example"}, {"next_action": "[Click](https://example.invalid)"},
-    {"remaining": "a\u202eb"}, {"completed": "x" * 201},
-    {"effort_low_minutes": True, "effort_high_minutes": 60, "confidence": "low", "effort_scope": "fixes"},
-    {"effort_low_minutes": 30}, {"confidence": "high"},
-    {"effort_low_minutes": 60, "effort_high_minutes": 30, "confidence": "low", "effort_scope": "fixes"},
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(({"remaining": "Finished 90%"}, {"next_action": "[Click](https://example.invalid)"}),
+                 id="markup"),
+    pytest.param(({"remaining": "password=private"}, {"remaining": "sk-or-v1-example"}), id="private-text"),
+    pytest.param(({"remaining": "a\u202eb"},), id="control-character"),
+    pytest.param(({"completed": "x" * 201},), id="text-too-long"),
+    pytest.param(({"effort_low_minutes": True, "effort_high_minutes": 60, "confidence": "low",
+                   "effort_scope": "fixes"},), id="strict-effort-type"),
+    pytest.param(({"confidence": "high"},), id="unknown-effort-with-confidence"),
+    pytest.param(({"effort_low_minutes": 30},), id="range-missing-bound"),
+    pytest.param(({"effort_low_minutes": 60, "effort_high_minutes": 30, "confidence": "low",
+                   "effort_scope": "fixes"},), id="range-reversed"),
 ])
-def test_bounded_plain_text_and_estimate_contract(changes):
-    with pytest.raises(ValidationError):
-        report(**changes)
+def test_bounded_plain_text_and_estimate_contract(cases):
+    for changes in cases:
+        with pytest.raises(ValidationError):
+            report(**changes)
 
 
+@pytest.mark.invariant
 def test_rejects_duplicate_tampered_or_private_blocks():
     block = report().markdown()
     for invalid in (None, block * 2, block.replace("Unknown.", "Tomorrow."),
@@ -53,11 +61,13 @@ def test_rejects_duplicate_tampered_or_private_blocks():
     assert parse_report(report(remaining="private-lease-value").markdown(), ("private-lease-value",)) is None
 
 
-@pytest.mark.parametrize("key,value", [("work_item_id", 3), ("generation", "b" * 64), ("owner_slot_id", 3),
-    ("scope_revision", 1), ("source_sha", "b" * 40), ("phase", "review")])
-def test_context_change_is_historical(key, value):
-    changed = ReportContext(**{**CONTEXT, key: value})
-    assert report_reason(report(), changed, NOW) == "context_changed"
+@pytest.mark.invariant
+def test_context_change_is_historical():
+    changed_fields = {"work_item_id": 3, "generation": "b" * 64, "owner_slot_id": 3,
+                      "scope_revision": 1, "source_sha": "b" * 40, "phase": "review"}
+    for key, value in changed_fields.items():
+        changed = ReportContext(**{**CONTEXT, key: value})
+        assert report_reason(report(), changed, NOW) == "context_changed", key
 
 
 def test_missing_source_expiry_and_future_time():
@@ -72,6 +82,7 @@ def test_missing_source_expiry_and_future_time():
         RemainingReport.model_validate_json(json.dumps(payload))
 
 
+@pytest.mark.invariant
 def test_the_public_generation_is_separated_by_work_item_and_by_nonce():
     from mcp_shim.work_remaining_protocol import public_generation
     base = public_generation(1, "same-nonce")

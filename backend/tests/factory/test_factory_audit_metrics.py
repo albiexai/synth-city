@@ -7,6 +7,7 @@ helpers are restored by monkeypatch.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -120,6 +121,7 @@ def _now() -> datetime:
     return datetime(2026, 10, 6, 12, 0, 0, tzinfo=timezone.utc).replace(tzinfo=None)
 
 
+@pytest.mark.invariant
 async def test_actor_derivation_never_invents_identity(db):
     """A04: the shared operator credential is an operator role only."""
     operator = audit.derive_actor(actor_kind="operator")
@@ -130,6 +132,7 @@ async def test_actor_derivation_never_invents_identity(db):
         audit.derive_actor(actor_kind="named_person")
 
 
+@pytest.mark.invariant
 async def test_redaction_strips_credential_shaped_content(db):
     """A05: credential-shaped values never reach the ledger."""
     reason = audit.sanitize_reason("reissued token abc")
@@ -179,18 +182,7 @@ async def test_transaction_failure_rolls_back_audited_change(db, monkeypatch):
     assert rows == 0
 
 
-async def test_uncertain_outcome_stays_explicit(db):
-    """A09: transport uncertainty is recorded as uncertain, not applied."""
-    actor = audit.derive_actor(actor_kind="operator")
-    event = await audit.record_event(
-        db, event_kind="prepared_attempt_resume", source="test", occurred_at=_now(),
-        actor=actor, action_outcome="uncertain",
-        sanitized_reason="mail transport unsettled")
-    await db.commit()
-    assert event.action_outcome == "uncertain"
-    assert event.delivery_outcome is None
-
-
+@pytest.mark.invariant
 async def test_observed_snapshot_keeps_fact_time_distinct(db):
     """A13/A14: import observation time never replaces fact time."""
     actor = audit.derive_actor(actor_kind="scheduler", scheduler="importer")
@@ -207,6 +199,7 @@ async def test_observed_snapshot_keeps_fact_time_distinct(db):
     assert start is not None
 
 
+@pytest.mark.invariant
 async def test_context_keys_survive_numeric_id_reuse(db):
     """A16/A21: reused numeric IDs never attach old events to new records."""
     key_a = await audit.context_key_for(db, "team", 1)
@@ -222,6 +215,7 @@ async def test_context_keys_survive_numeric_id_reuse(db):
     assert rows == 2
 
 
+@pytest.mark.invariant
 async def test_metrics_keep_unknown_and_cost_separate(db):
     """A23-A35: unknown outcomes and cost stay explicit and separate."""
     actor = audit.derive_actor(actor_kind="operator")
@@ -245,6 +239,7 @@ async def test_metrics_keep_unknown_and_cost_separate(db):
     assert window.instrumentation_start is not None
 
 
+@pytest.mark.invariant
 async def test_v29_outcome_classification_rules(db):
     """V29/A28-A34: unproven closure, terminal non-delivery, escalation with
     retry, merged delivery and later evidence stay correctly classified."""
@@ -289,6 +284,7 @@ async def test_v29_outcome_classification_rules(db):
     assert by_name["closed_without_delivery"].sample_count == 1
 
 
+@pytest.mark.invariant
 async def test_v30_retention_attribution_and_id_reuse(db):
     """V30/A16-A22: rename, provider reassignment, deletion and numeric ID
     reuse never alter past attribution or counts."""
@@ -338,6 +334,7 @@ async def test_interrupted_transport_records_uncertain_not_applied(db):
     assert applied == []
 
 
+@pytest.mark.invariant
 async def test_a07_missing_events_never_block_or_trigger(db):
     """A07: absent events cannot approve, retry, replay, change budgets or
     release a workspace; a mutation with zero ledger rows proceeds normally."""
@@ -366,6 +363,7 @@ async def test_a20_provider_fields_stay_distinct_and_unknown(db):
     assert event.context_snapshot["observed_runtime_provider"] is None
 
 
+@pytest.mark.invariant
 async def test_a22_metrics_need_no_live_operational_rows(db):
     """A22: aggregates never inner-join live operational rows."""
     actor = audit.derive_actor(actor_kind="operator")
@@ -385,6 +383,7 @@ async def test_a22_metrics_need_no_live_operational_rows(db):
     assert by_name["delivered_in_window"].value == 1.0
 
 
+@pytest.mark.invariant
 async def test_a24_a27_duration_and_retry_boundaries(db):
     """A24-A27/C12: with no boundaries the duration is unavailable and named
     by its boundaries; evidenced retry classes and authoritative counters
@@ -401,6 +400,7 @@ async def test_a24_a27_duration_and_retry_boundaries(db):
     assert "authoritative counters" in by_name["implementation_retry_counters"].coverage
 
 
+@pytest.mark.invariant
 async def test_c04_metric_predicates_match_labels_and_filters(db):
     """C04: mixed two-scope fixture with independently calculated counts.
 
@@ -491,6 +491,7 @@ async def test_c04_metric_predicates_match_labels_and_filters(db):
     assert unscoped.metrics == []
 
 
+@pytest.mark.invariant
 async def test_c03_absent_review_evidence_never_counts(db):
     """C03: policy, launch and delivered-design rows with absent evidence
     count zero independent reviews; JSON-null is unambiguous; only one valid
@@ -573,6 +574,7 @@ async def test_c03_absent_review_evidence_never_counts(db):
     assert (review.value, review.sample_count, review.unknown_count) == (1.0, 1, 0)
 
 
+@pytest.mark.invariant
 async def test_c02_delivery_facts_reconcile_once_per_attempt(db):
     """C02: merged code, failed design without PR, sourced termination,
     ongoing escalation, artifact acceptance and late or repeated evidence
@@ -632,6 +634,7 @@ async def test_c02_delivery_facts_reconcile_once_per_attempt(db):
     assert by_name["unknown_outcomes"].sample_count == 1
 
 
+@pytest.mark.invariant
 async def test_c05_deletion_safe_references_and_key_lifetimes(db):
     """C05: guard-permitted deletion keeps events with nulled live links and
     retained snapshots; numeric ID reuse never reattaches history; current-ID
@@ -779,6 +782,7 @@ async def test_c06_event_site_identity_and_provider_snapshots(db):
     assert await audit.current_context_key(db, "scope", 1) is None
 
 
+@pytest.mark.invariant
 async def test_c07_replay_identity_covers_actions_resources_and_races(db):
     """C07: repeated accepted cancellations record one action fact with
     unchanged authority; cross-resource IDs never collide; conflicting
@@ -871,6 +875,7 @@ def _workspace_service():
     return github_workspace_service
 
 
+@pytest.mark.invariant
 async def test_c08_owner_release_records_exact_actor_identity(db, tmp_path):
     """C08 item 2/4: the real owner release consumer records the exact
     authenticated member and session references and an exact outcome;
@@ -1039,6 +1044,7 @@ async def test_c09_real_watcher_loop_records_uncertainty(db, monkeypatch):
     assert tuple(item_after) == ("completed", 0, 1, 0)
 
 
+@pytest.mark.invariant
 async def test_c09_tainted_session_and_real_send_failure(db, monkeypatch):
     """C09 v8: low-level transport failure inside the real notifier leaves the
     session mid-transaction; the production observer ends that transaction
@@ -1140,6 +1146,7 @@ import httpx as _httpx
 
 _OPERATOR = "synthetic-c08-operator"
 _OPERATOR_HEADERS = {"X-Synth-City-Operator-Token": _OPERATOR}
+_UI_OPERATOR_HEADERS = {**_OPERATOR_HEADERS, "Origin": "http://localhost:5173"}
 _LEADER = {"slot": 11, "member": 21, "session": 31, "token": "synthetic-leader-session"}
 _OWNER = {"slot": 12, "member": 22, "session": 32, "token": "synthetic-owner-session"}
 _OTHER = {"slot": 13, "member": 23, "session": 33, "token": "synthetic-other-session"}
@@ -1150,14 +1157,14 @@ def _session_headers(identity: dict) -> dict:
     return {"X-Synth-City-Session-Token": identity["token"]}
 
 
-@pytest_asyncio.fixture
-async def store(tmp_path, monkeypatch):
+@asynccontextmanager
+async def _audit_store(path, monkeypatch):
     """A file database bound to the production request session factory."""
     import app.database as _database
     from app.config import settings
     from app.utils import peer_process
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'c08c09.db'}")
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
 
     @event.listens_for(engine.sync_engine, "connect")
     def _pragma(dbapi_conn, _):
@@ -1189,13 +1196,32 @@ async def store(tmp_path, monkeypatch):
         await engine.dispose()
 
 
+@asynccontextmanager
+async def _audit_case(tmp_path, monkeypatch, index):
+    with monkeypatch.context() as patch:
+        async with _audit_store(tmp_path / f"case-{index}.db", patch) as store:
+            yield store, patch
+
+
 @pytest_asyncio.fixture
-async def client(store):
+async def store(tmp_path, monkeypatch):
+    async with _audit_store(tmp_path / "audit.db", monkeypatch) as maker:
+        yield maker
+
+
+@asynccontextmanager
+async def _audit_client():
     from app.main import app
 
     # Production get_db runs unchanged; app exceptions become HTTP 500.
     transport = _httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with _httpx.AsyncClient(transport=transport, base_url="http://c08c09") as http:
+        yield http
+
+
+@pytest_asyncio.fixture
+async def client(store):
+    async with _audit_client() as http:
         yield http
 
 
@@ -1288,7 +1314,7 @@ async def _facts(maker, **where) -> list[dict]:
         rows = (await db.execute(text(
             "SELECT event_kind, source, actor_kind, actor_member_id, actor_session_id,"
             " actor_reference, scope_id, item_id, revision_id, request_id, team_preset_id,"
-            " action_outcome, operation_id, sanitized_reason, before_values, after_values"
+            " action_outcome, operation_id, sanitized_reason, before_values, after_values, via"
             f" FROM factory_audit_events WHERE {clause} ORDER BY id"), where)).mappings().all()
     return [dict(row) for row in rows]
 
@@ -1379,6 +1405,7 @@ def _lease_iso(value: datetime = _FIXED_LEASE) -> str:
     return value.isoformat()
 
 
+@pytest.mark.invariant
 async def test_c02_c09_active_item_closed_issue_with_open_pr_is_not_delivered(store, monkeypatch):
     """C02/C09 W27: the active-item watcher completes a closed issue whose PR
     is still open, but records no delivery. The outcome stays unknown and
@@ -1419,6 +1446,7 @@ async def test_c02_c09_active_item_closed_issue_with_open_pr_is_not_delivered(st
     assert _except(after, "item", "dispatch_status") == _except(before, "item", "dispatch_status")
 
 
+@pytest.mark.invariant
 async def test_c08_operator_force_release_route_records_shared_operator_role(store, client):
     """C08: the authenticated operator route records the shared operator role,
     the exact released acquisition and no member or session claim."""
@@ -1451,6 +1479,7 @@ async def test_c08_operator_force_release_route_records_shared_operator_role(sto
     assert before[1] == [(60, 40, "2026-10-06 11:30:00.000000", "synthetic-lease-40")]
 
 
+@pytest.mark.invariant
 async def test_c08_owner_release_route_records_session_and_refuses_stale_token(store, client):
     """C08: the authenticated owner report records its exact member and
     session; a stale token is refused and the current acquisition stays."""
@@ -1483,6 +1512,7 @@ async def test_c08_owner_release_route_records_session_and_refuses_stale_token(s
     assert await _protected(store, 42) == stale_before
 
 
+@pytest.mark.invariant
 async def test_c08_automatic_cleanup_paths_record_the_scheduler_reference(store):
     """C08: auth refusal, acquire cleanup and launch-failure release record
     the code-owned scheduler reference and zero operator interventions."""
@@ -1520,6 +1550,7 @@ async def test_c08_automatic_cleanup_paths_record_the_scheduler_reference(store)
     assert await _facts(store, actor_kind="operator") == []
 
 
+@pytest.mark.invariant
 async def test_c08_stale_reclaim_records_scheduler_only_for_eligible_lease(
     store, tmp_path, monkeypatch
 ):
@@ -1654,6 +1685,7 @@ async def test_c09_leader_change_success_and_audit_rollback_are_separate(store, 
          f'{{"leader_slot_id": {_OTHER["slot"]}}}')]
 
 
+@pytest.mark.invariant
 async def test_c08_acquire_reset_failure_releases_with_scheduler_identity(store, monkeypatch):
     """C08 proof 1: acquire leases a free worktree, its reset fails, and the
     automatic cleanup releases that exact acquisition as the scheduler."""
@@ -1734,6 +1766,7 @@ async def test_c09_watcher_accepted_send_then_failure_records_one_action(store, 
     assert status == "completed"
 
 
+@pytest.mark.invariant
 async def test_c08_stale_reclaim_contact_race_keeps_lease_without_cleanup(
     store, tmp_path, monkeypatch
 ):
@@ -1827,15 +1860,23 @@ class _LaunchResult:
         self.items = [item]
 
 
-@pytest.mark.parametrize(
-    ("case", "expected_status", "released"),
-    [
+@pytest.mark.invariant
+async def test_c08_dispatch_pending_launch_failures_record_scheduler_releases(
+    tmp_path, monkeypatch
+):
+    cases = (
         ("value_error", "escalated", True),
         ("failed_no_target", "failed", True),
         ("failed_live_target", "failed", False),
-    ],
-)
-async def test_c08_dispatch_pending_launch_failures_record_scheduler_releases(
+    )
+    for index, (case, expected_status, released) in enumerate(cases):
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_c08_dispatch_pending_launch_failures_record_scheduler_releases(
+                store, patch, case, expected_status, released
+            )
+
+
+async def _check_c08_dispatch_pending_launch_failures_record_scheduler_releases(
     store, monkeypatch, case, expected_status, released
 ):
     """C08 proof 2: dispatch_pending drives the launcher ValueError and the
@@ -1927,16 +1968,25 @@ async def _seed_prepared_attempt(maker, item_id: int, workspace_id: int) -> None
         dispatch_base_ref="origin/master", last_verified_sha="a" * 40)
 
 
-@pytest.mark.parametrize(
-    ("case", "body", "status_code", "outcome"),
-    [
+@pytest.mark.invariant
+async def test_c09_prepared_resume_route_records_actual_outcome(tmp_path, monkeypatch):
+    cases = (
         ("success", {"resume": True}, 200, "applied"),
         ("invalid_target", {"resume": True, "reassign_to_slot_id": 999}, 409, "rejected"),
         ("liveness_unknown", {"resume": True, "reassign_to_slot_id": 13}, 409, "rejected"),
         ("audit_failure", {"resume": True}, 500, None),
-    ],
-)
-async def test_c09_prepared_resume_route_records_actual_outcome(
+    )
+    for index, (case, body, status_code, outcome) in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_c09_prepared_resume_route_records_actual_outcome(
+                store, client, patch, case, body, status_code, outcome
+            )
+
+
+async def _check_c09_prepared_resume_route_records_actual_outcome(
     store, client, monkeypatch, case, body, status_code, outcome
 ):
     """C09 proof 3: the operator resume route records its applied fact in the
@@ -1958,7 +2008,7 @@ async def test_c09_prepared_resume_route_records_actual_outcome(
         monkeypatch.setattr(_audit, "record_event", failing)
 
     response = await client.post("/api/v1/agent-teams/presets/7/work-items/87/resume-attempt",
-                                 headers=_OPERATOR_HEADERS, json=body)
+                                 headers=_UI_OPERATOR_HEADERS, json=body)
 
     assert response.status_code == status_code, response.text
     facts = await _facts(store, event_kind="prepared_attempt_resume")
@@ -1969,6 +2019,7 @@ async def test_c09_prepared_resume_route_records_actual_outcome(
         return
     assert [(f["action_outcome"], f["actor_kind"], f["item_id"]) for f in facts] == [
         (outcome, "operator", 87)]
+    assert [f["via"] for f in facts] == ["ui"]
     if outcome == "applied":
         assert after["item"]["dispatch_status"] == "pending"
         changed = ("dispatch_status", "escalation_reason", "pending_reason")
@@ -1980,6 +2031,7 @@ async def test_c09_prepared_resume_route_records_actual_outcome(
         assert after == before
 
 
+@pytest.mark.invariant
 async def test_c09_scope_lookup_race_and_authority_refusals_are_recorded(store, client, monkeypatch):
     """C09 proof 4: the actual scope route refuses a configuration change made
     during App installation lookup, and an identity change while a lease is
@@ -2033,6 +2085,7 @@ async def test_c09_scope_lookup_race_and_authority_refusals_are_recorded(store, 
     assert tuple(scope) == (0, None, "matrix-repo", "changed-during-lookup")
 
 
+@pytest.mark.invariant
 async def test_c09_scope_writer_reservation_contention_is_refused_and_recorded(store, client):
     """C09 proof 4: another writer holds the SQLite write lock while the real
     scope route reserves the writer. The reservation fails after the busy
@@ -2045,7 +2098,7 @@ async def test_c09_scope_writer_reservation_contention_is_refused_and_recorded(s
     # Begin a competing write transaction and keep its lock.
     await holder.execute(text("UPDATE agent_team_presets SET name = name WHERE id = 7"))
     patch = asyncio.create_task(client.patch(
-        "/api/v1/agent-teams/github-scopes/5", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/github-scopes/5", headers=_UI_OPERATOR_HEADERS,
         json={"dispatch_label": "contended-label"}))
     try:
         # The reservation waits for the 5 s busy timeout; release after it.
@@ -2058,6 +2111,7 @@ async def test_c09_scope_writer_reservation_contention_is_refused_and_recorded(s
     assert response.status_code == 409
     assert response.json()["detail"] == "scope_changed_during_update"
     facts = await _facts(store, event_kind="policy_change")
+    assert [f["via"] for f in facts] == ["ui"]
     assert [(f["action_outcome"], f["scope_id"], f["actor_kind"], f["sanitized_reason"])
             for f in facts] == [("rejected", 5, "operator", "scope_changed_during_update")]
     async with store() as db:
@@ -2066,8 +2120,22 @@ async def test_c09_scope_writer_reservation_contention_is_refused_and_recorded(s
     assert label != "contended-label"
 
 
-@pytest.mark.parametrize("send_fails", [False, True])
+@pytest.mark.invariant
 async def test_c09_handoff_initiation_records_action_and_separate_notice(
+    tmp_path, monkeypatch
+):
+    cases = (False, True)
+    for index, send_fails in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_c09_handoff_initiation_records_action_and_separate_notice(
+                store, client, patch, send_fails
+            )
+
+
+async def _check_c09_handoff_initiation_records_action_and_separate_notice(
     store, client, monkeypatch, send_fails
 ):
     """C08/C09 N1: a valid member handoff records one applied action fact in
@@ -2100,8 +2168,18 @@ async def test_c09_handoff_initiation_records_action_and_separate_notice(
             authority["item"]["owner_slot_id"]) == ("pending", _OTHER["slot"], _OWNER["slot"])
 
 
-@pytest.mark.parametrize("pending", [True, False])
-async def test_c09_handoff_acceptance_records_applied_or_refused(store, client, pending):
+@pytest.mark.invariant
+async def test_c09_handoff_acceptance_records_applied_or_refused(tmp_path, monkeypatch):
+    cases = (True, False)
+    for index, pending in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_c09_handoff_acceptance_records_applied_or_refused(store, client, pending)
+
+
+async def _check_c09_handoff_acceptance_records_applied_or_refused(store, client, pending):
     """C08/C09 N2: the target member's acceptance records one applied fact in
     the acceptance commit; a stale handoff state is refused, recorded with a
     fixed code, and leaves ownership and the lease unchanged."""
@@ -2173,8 +2251,20 @@ async def _seed_approved_continuation(maker, *, item_id: int, workspace_id: int)
         return {"revision": revision.id, "approval": approval.id, "token": token}
 
 
-@pytest.mark.parametrize("valid_token", [True, False])
-async def test_c09_continuation_ack_records_lifecycle_fact_or_refusal(
+@pytest.mark.invariant
+async def test_c09_continuation_ack_records_lifecycle_fact_or_refusal(tmp_path, monkeypatch):
+    cases = (True, False)
+    for index, valid_token in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_c09_continuation_ack_records_lifecycle_fact_or_refusal(
+                store, client, patch, valid_token
+            )
+
+
+async def _check_c09_continuation_ack_records_lifecycle_fact_or_refusal(
     store, client, monkeypatch, valid_token
 ):
     """C09 N4: the owner ACK activates the approved revision with one applied
@@ -2216,6 +2306,7 @@ async def test_c09_continuation_ack_records_lifecycle_fact_or_refusal(
         assert after == before
 
 
+@pytest.mark.invariant
 async def test_c09_initial_plan_request_and_decision_record_actors_and_notice(store, client):
     """C09 rows 18-20: the real initial request and Leader decision routes
     record the applied decision in its commit and a separate notice; a
@@ -2249,6 +2340,7 @@ async def test_c09_initial_plan_request_and_decision_record_actors_and_notice(st
     assert decisions[1]["operation_id"] != notices[0]["operation_id"]
 
 
+@pytest.mark.invariant
 async def test_c09_release_remedy_refusals_record_actor_and_keep_guards(store, client):
     """C09 rows 1-2: the operator workspace_not_leased refusal and the owner
     status refusal are recorded with their actual actors before the guard
@@ -2283,6 +2375,7 @@ async def test_c09_release_remedy_refusals_record_actor_and_keep_guards(store, c
     assert await _authority(store, 93) == before
 
 
+@pytest.mark.invariant
 async def test_c08_legacy_token_release_forwards_supplied_trusted_references(store):
     """C08: the legacy token entry has no production route caller. It forwards
     supplied trusted references unchanged and keeps its token check."""
@@ -2307,6 +2400,7 @@ async def test_c08_legacy_token_release_forwards_supplied_trusted_references(sto
             for f in facts] == [("applied", "member", _OWNER["member"], _OWNER["session"])]
 
 
+@pytest.mark.invariant
 async def test_c08_invalid_member_handoff_route_is_a_member_handoff_refusal(store, client):
     """C08: an invalid handoff target records a member handoff refusal for the
     actual item; it is neither an operator action nor a prepared resume."""
@@ -2419,12 +2513,13 @@ async def test_r05_scope_route_records_every_finite_policy_value(store, client):
            "max_build_parallelism": 3, "builds_out_of_tree": True}
 
     response = await client.patch(
-        "/api/v1/agent-teams/github-scopes/5", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/github-scopes/5", headers=_UI_OPERATOR_HEADERS,
         json={**new, "build_command_hint": "make -j{parallelism} -C {build_dir}"})
 
     assert response.status_code == 200, response.text
     facts = await _facts(store, event_kind="policy_change", action_outcome="applied")
     assert len(facts) == 1
+    assert facts[0]["via"] == "ui"
     before = _json.loads(facts[0]["before_values"])
     after = _json.loads(facts[0]["after_values"])
     for field in fields:
@@ -2434,6 +2529,7 @@ async def test_r05_scope_route_records_every_finite_policy_value(store, client):
     assert "build_command_hint" not in after
 
 
+@pytest.mark.invariant
 async def test_c09_stale_leader_cas_is_refused_and_recorded(store, client):
     """C09: the actual Leader policy CAS refuses a stale expectation, keeps the
     current Leader and records one rejected fact for the team."""
@@ -2519,6 +2615,7 @@ async def _messages_with_key(maker, key: str) -> int:
             {"key": key})).scalar_one()
 
 
+@pytest.mark.invariant
 async def test_c09_active_cancellation_records_one_action_and_its_notice(store, client, monkeypatch):
     """C07/C09: the actual active cancellation records one action fact in its
     transaction and a separate notice result. An exact replay adds no second
@@ -2529,9 +2626,9 @@ async def test_c09_active_cancellation_records_one_action_and_its_notice(store, 
     url = "/api/v1/agent-teams/github-work-items/50/scope-revisions/1/cancel"
     body = {"cancel": True, "dispatch_nonce": _NONCE, "reason": "fixture cancel"}
 
-    first = await client.post(url, headers=_OPERATOR_HEADERS, json=body)
-    replay = await client.post(url, headers=_OPERATOR_HEADERS, json=body)
-    conflict = await client.post(url, headers=_OPERATOR_HEADERS,
+    first = await client.post(url, headers=_UI_OPERATOR_HEADERS, json=body)
+    replay = await client.post(url, headers=_UI_OPERATOR_HEADERS, json=body)
+    conflict = await client.post(url, headers=_UI_OPERATOR_HEADERS,
                                  json={**body, "reason": "a different reason"})
 
     assert (first.status_code, replay.status_code, conflict.status_code) == (200, 200, 409)
@@ -2545,6 +2642,7 @@ async def test_c09_active_cancellation_records_one_action_and_its_notice(store, 
     assert actions[1]["sanitized_reason"] == "active_continuation_cancel_conflict"
     assert {f["actor_kind"] for f in actions} == {"operator"}
     notices = await _facts(store, event_kind="recovery_cancellation_notification")
+    assert [f["via"] for f in [*actions, *notices]] == ["ui", "ui", "ui"]
     assert [(f["action_outcome"], f["operation_id"]) for f in notices] == [
         ("applied", f"active_cancellation_notice:revision:{ids['revision']}:applied")]
     assert await _messages_with_key(store, f"github-scope:{ids['revision']}:cancelled") == 1
@@ -2553,8 +2651,22 @@ async def test_c09_active_cancellation_records_one_action_and_its_notice(store, 
     assert protected[2] == [(ids["revision"], "superseded", 0, None)]
 
 
-@pytest.mark.parametrize("failure", ["before_send", "after_accepted_send"])
+@pytest.mark.invariant
 async def test_c09_active_cancellation_notice_failure_keeps_committed_action(
+    tmp_path, monkeypatch
+):
+    cases = ("before_send", "after_accepted_send")
+    for index, failure in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_c09_active_cancellation_notice_failure_keeps_committed_action(
+                store, client, patch, failure
+            )
+
+
+async def _check_c09_active_cancellation_notice_failure_keeps_committed_action(
     store, client, monkeypatch, failure
 ):
     """C09: a failed low-level notice after the committed cancellation records
@@ -2597,6 +2709,7 @@ async def test_c09_active_cancellation_notice_failure_keeps_committed_action(
     assert await _protected(store, 55) == committed
 
 
+@pytest.mark.invariant
 async def test_c09_initial_cancellation_records_one_fact_and_refusals(store, client):
     """C09: the actual initial-approval cancellation writes its fact with the
     guarded mutation; an exact replay adds none; a stale nonce is refused."""
@@ -2616,9 +2729,9 @@ async def test_c09_initial_cancellation_records_one_fact_and_refusals(store, cli
     url = f"/api/v1/agent-teams/github-work-items/56/approval-requests/{request_id}/cancel"
     body = {"cancel": True, "dispatch_nonce": _NONCE, "reason": "stranded"}
 
-    first = await client.post(url, headers=_OPERATOR_HEADERS, json=body)
-    replay = await client.post(url, headers=_OPERATOR_HEADERS, json=body)
-    stale = await client.post(url, headers=_OPERATOR_HEADERS,
+    first = await client.post(url, headers=_UI_OPERATOR_HEADERS, json=body)
+    replay = await client.post(url, headers=_UI_OPERATOR_HEADERS, json=body)
+    stale = await client.post(url, headers=_UI_OPERATOR_HEADERS,
                               json={**body, "dispatch_nonce": "fedcba9876543210"})
 
     assert (first.status_code, replay.status_code, stale.status_code) == (200, 200, 409)
@@ -2630,6 +2743,7 @@ async def test_c09_initial_cancellation_records_one_fact_and_refusals(store, cli
         ("rejected", request_id, None, "stale_nonce"),
     ]
     assert {f["actor_kind"] for f in facts} == {"operator"}
+    assert [f["via"] for f in facts] == ["ui", "ui"]
     protected = await _protected(store, 56)
     assert protected[3] == [(request_id, "superseded")]
     assert protected[0][:6] == ("escalated", "plan_blocked", _OWNER["slot"], 2, 3, 1)
@@ -2666,6 +2780,7 @@ async def _seed_pending_continuation(maker, *, item_id: int, workspace_id: int) 
         return approval.id
 
 
+@pytest.mark.invariant
 async def test_c09_pending_request_cancellation_records_the_actual_actor(store, client):
     """C08/C09: operator and requester cancellations record their own actor
     once; a replay records nothing; a non-requester is refused and recorded."""
@@ -2698,6 +2813,7 @@ async def test_c09_pending_request_cancellation_records_the_actual_actor(store, 
         assert protected[0][:6] == ("escalated", "retry_count_exhausted", _OWNER["slot"], 2, 3, 1)
 
 
+@pytest.mark.invariant
 async def test_c09_late_workspace_cas_refusal_records_rejection_without_cleanup(store, monkeypatch):
     """C09: the acquisition changes from a separate session while the real
     release awaits its config snapshot. The resumed CAS returns False, one
@@ -2750,15 +2866,21 @@ async def test_c09_late_workspace_cas_refusal_records_rejection_without_cleanup(
     assert protected[1] == [(79, 59, "2026-10-06 11:45:00.000000", "synthetic-winner")]
 
 
-@pytest.mark.parametrize(
-    ("case", "expected_outcome", "known_effects"),
-    [
+@pytest.mark.invariant
+async def test_c09_partial_external_cleanup_records_known_effects(tmp_path, monkeypatch):
+    cases = (
         ("revoke_unknown", "uncertain", "push access unknown; managed config not_attempted"),
         ("removal_restored", "rejected", "managed config unknown; restoration restored"),
         ("restore_failed", "uncertain", "managed config unknown; restoration restore_failed"),
-    ],
-)
-async def test_c09_partial_external_cleanup_records_known_effects(
+    )
+    for index, (case, expected_outcome, known_effects) in enumerate(cases):
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_c09_partial_external_cleanup_records_known_effects(
+                store, patch, case, expected_outcome, known_effects
+            )
+
+
+async def _check_c09_partial_external_cleanup_records_known_effects(
     store, monkeypatch, case, expected_outcome, known_effects
 ):
     """C09: a failed external effect rolls back the local release; the fact
@@ -2823,6 +2945,7 @@ async def test_c09_partial_external_cleanup_records_known_effects(
     assert after[0] == before[0]
 
 
+@pytest.mark.invariant
 async def test_c09_recovery_holds_and_checkpoint_releases_record_real_actors(
     store, client, monkeypatch
 ):
@@ -2873,21 +2996,22 @@ async def test_c09_recovery_holds_and_checkpoint_releases_record_real_actors(
         return {"release": True, "dispatch_nonce": _NONCE,
                 "approval_request_id": request_id, "stage": stage}
 
-    released = await client.post(release_url, headers=_OPERATOR_HEADERS,
+    released = await client.post(release_url, headers=_UI_OPERATOR_HEADERS,
                                  json=release_body("decision"))
-    stale = await client.post(release_url, headers=_OPERATOR_HEADERS,
+    stale = await client.post(release_url, headers=_UI_OPERATOR_HEADERS,
                               json=release_body("decision"))
     decided = await client.post(
         "/api/v1/agent-mail/continuation-decisions", headers=_session_headers(_LEADER),
         json={"approval_request_id": request_id, "work_item_id": 81,
               "dispatch_nonce": _NONCE, "decision": "approved", "reason": "bounded"})
-    ack_released = await client.post(release_url, headers=_OPERATOR_HEADERS,
+    ack_released = await client.post(release_url, headers=_UI_OPERATOR_HEADERS,
                                      json=release_body("ack"))
 
     assert (released.status_code, stale.status_code, decided.status_code,
             ack_released.status_code) == (200, 409, 200, 200), (stale.text, decided.text)
     facts = [f for f in await _facts(store) if f["event_kind"] in {
         "recovery_hold", "recovery_checkpoint_release"}]
+    assert [f["via"] for f in facts if f["actor_kind"] == "operator"] == ["ui"] * 3
     assert [(f["event_kind"], f["action_outcome"], f["actor_kind"], f["actor_member_id"],
              f["actor_session_id"], f["before_values"], f["after_values"]) for f in facts] == [
         ("recovery_hold", "applied", "member", _OWNER["member"], _OWNER["session"],
@@ -2929,6 +3053,7 @@ async def _raw_ledger_text(maker) -> str:
     return "\n".join(repr(tuple(row)) for row in rows)
 
 
+@pytest.mark.invariant
 async def test_c10_leader_route_reason_and_slot_snapshot_markers_never_stored(store, client):
     """C10: credential-shaped markers in the actual Leader reason and in the
     slot label captured by its snapshot are absent from the stored row and
@@ -2967,6 +3092,7 @@ async def test_c10_leader_route_reason_and_slot_snapshot_markers_never_stored(st
     assert event["after_values"] == {"leader_slot_id": _OTHER["slot"]}
 
 
+@pytest.mark.invariant
 async def test_c10_writer_projects_nested_and_allowed_key_values(db):
     """C10: allowed keys keep only sanitized primitives; nested objects,
     unknown snapshot fields and extra review fields are never stored."""
@@ -3005,6 +3131,7 @@ async def test_c10_writer_projects_nested_and_allowed_key_values(db):
     assert audit.validated_review_evidence(event.human_review_evidence) is True
 
 
+@pytest.mark.invariant
 async def test_c09_initial_decision_notice_send_failure_keeps_committed_decision(
     store, client, monkeypatch
 ):
@@ -3052,6 +3179,7 @@ async def test_c09_initial_decision_notice_send_failure_keeps_committed_decision
     assert await _messages_with_key(store, f"github-approval:{request_id}:decision") == 1
 
 
+@pytest.mark.invariant
 async def test_c09_continuation_decision_notice_send_failure_keeps_committed_decision(
     store, client, monkeypatch
 ):
@@ -3157,8 +3285,23 @@ async def _outcome_rows(store) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-@pytest.mark.parametrize(("issue_type", "kind"), [("code", "merged_code"), ("design", "merged_design")])
-async def test_r02_real_merge_consumer_records_sourced_delivery(
+@pytest.mark.invariant
+async def test_r02_real_merge_consumer_records_sourced_delivery(tmp_path, monkeypatch):
+    cases = (
+        ("code", "merged_code"),
+        ("design", "merged_design"),
+    )
+    for index, (issue_type, kind) in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_r02_real_merge_consumer_records_sourced_delivery(
+                store, client, patch, issue_type, kind
+            )
+
+
+async def _check_r02_real_merge_consumer_records_sourced_delivery(
     store, client, monkeypatch, issue_type, kind
 ):
     """R02/F01 cases 1-2 (B4 F02/F09, Astra F01, Root 3643): the real
@@ -3223,10 +3366,24 @@ async def test_r02_real_merge_consumer_records_sourced_delivery(
         (0.0, 1, 1) if issue_type == "design" else (0.0, 0, 0))
 
 
-@pytest.mark.parametrize(("state_reason", "expected"), [
-    ("not_planned", "closed_without_delivery"), ("duplicate", "closed_without_delivery"),
-    ("completed", "unknown")])
-async def test_r02_watcher_records_sourced_terminal_non_delivery(
+@pytest.mark.invariant
+async def test_r02_watcher_records_sourced_terminal_non_delivery(tmp_path, monkeypatch):
+    cases = (
+        ("not_planned", "closed_without_delivery"),
+        ("duplicate", "closed_without_delivery"),
+        ("completed", "unknown"),
+    )
+    for index, (state_reason, expected) in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_r02_watcher_records_sourced_terminal_non_delivery(
+                store, client, patch, state_reason, expected
+            )
+
+
+async def _check_r02_watcher_records_sourced_terminal_non_delivery(
     store, client, monkeypatch, state_reason, expected
 ):
     """R02/F01 case 3 (Root 3643): GitHub's confirmed not-planned or
@@ -3335,11 +3492,37 @@ def _a30_patch_reads(monkeypatch) -> None:
     monkeypatch.setattr(github_verification_service, "normalize_base_ref", base_ref)
 
 
-@pytest.mark.parametrize("case", [
-    "terminal", "other_escalation", "pending_request", "live_revision", "retry_requested",
-    "merged_now", "reopened", "read_error", "empty_inventory", "wrong_base", "wrong_repo",
-    "pr_missing", "approval_during_read", "nonce_changed_during_read"])
+@pytest.mark.invariant
 async def test_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
+    tmp_path, monkeypatch
+):
+    cases = (
+        "terminal",
+        "other_escalation",
+        "pending_request",
+        "live_revision",
+        "retry_requested",
+        "merged_now",
+        "reopened",
+        "read_error",
+        "empty_inventory",
+        "wrong_base",
+        "wrong_repo",
+        "pr_missing",
+        "approval_during_read",
+        "nonce_changed_during_read",
+    )
+    for index, case in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
+                store, client, patch, case
+            )
+
+
+async def _check_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
     store, client, monkeypatch, case
 ):
     """A30/A34 (Root 3599): a cached escalation reason is not proof. Only fresh
@@ -3462,10 +3645,26 @@ async def test_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
         1.0, 0.0)
 
 
-@pytest.mark.parametrize("case", [
-    "pending_request", "live_revision", "retry_requested",
-    "late_acquisition_no_pr", "late_acquisition_pr", "terminal_no_pr"])
+@pytest.mark.invariant
 async def test_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
+    tmp_path, monkeypatch
+):
+    cases = (
+        "pending_request",
+        "live_revision",
+        "retry_requested",
+        "late_acquisition_no_pr",
+        "late_acquisition_pr",
+        "terminal_no_pr",
+    )
+    for index, case in enumerate(cases):
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
+                store, patch, case
+            )
+
+
+async def _check_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
     store, monkeypatch, case
 ):
     """T01 (Astra F01, P1): the terminal claim and its result fact share one
@@ -3567,10 +3766,21 @@ async def test_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
         assert after == before
 
 
-@pytest.mark.parametrize("case", [
-    "active_pending_request", "active_live_revision", "active_retry_requested",
-    "active_late_acquisition", "active_terminal"])
-async def test_t01_active_closure_claim_refuses_continuing_authority(store, monkeypatch, case):
+@pytest.mark.invariant
+async def test_t01_active_closure_claim_refuses_continuing_authority(tmp_path, monkeypatch):
+    cases = (
+        "active_pending_request",
+        "active_live_revision",
+        "active_retry_requested",
+        "active_late_acquisition",
+        "active_terminal",
+    )
+    for index, case in enumerate(cases):
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_t01_active_closure_claim_refuses_continuing_authority(store, patch, case)
+
+
+async def _check_t01_active_closure_claim_refuses_continuing_authority(store, monkeypatch, case):
     """T01 (B1 3715): the active-item closure consumer uses the same guarded
     terminal claim. A pending request, a live revision, a requested retry, or
     a continuation committed by an independent session just before the
@@ -3713,6 +3923,7 @@ async def _runtime_rows(store, event_kind: str) -> list[tuple]:
     return [tuple(row) for row in rows]
 
 
+@pytest.mark.invariant
 async def test_a20_real_consumers_record_native_runtime_apart_from_configuration(store, client):
     """A20 (Root 3599): real policy (Leader slot), dispatch and workspace
     consumers record the configured slot provider and, separately, the
@@ -3770,11 +3981,27 @@ async def test_a20_real_consumers_record_native_runtime_apart_from_configuration
             process.wait()
 
 
-@pytest.mark.parametrize("case", [
-    "absent_closed", "observed_only", "no_token", "unbound_binding", "ambiguous_sessions",
-    "changed_lifetime", "lifetime_changed_after_read", "unrelated_argument",
-    "helper_executable", "stale_generation", "expires_during_read"])
-async def test_a20_runtime_stays_unknown_without_current_native_proof(store, monkeypatch, case):
+@pytest.mark.invariant
+async def test_a20_runtime_stays_unknown_without_current_native_proof(tmp_path, monkeypatch):
+    cases = (
+        "absent_closed",
+        "observed_only",
+        "no_token",
+        "unbound_binding",
+        "ambiguous_sessions",
+        "changed_lifetime",
+        "lifetime_changed_after_read",
+        "unrelated_argument",
+        "helper_executable",
+        "stale_generation",
+        "expires_during_read",
+    )
+    for index, case in enumerate(cases):
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_a20_runtime_stays_unknown_without_current_native_proof(store, patch, case)
+
+
+async def _check_a20_runtime_stays_unknown_without_current_native_proof(store, monkeypatch, case):
     """A20 (Root 3599): an old, observed-only, unauthenticated, unbound or
     ambiguous session, a changed process lifetime, a change after the native
     read, an unrelated argument or a helper executable proves nothing; the
@@ -3915,6 +4142,7 @@ def _metric(window, name):
     return {sample.name: sample for sample in window.metrics}[name]
 
 
+@pytest.mark.invariant
 async def test_a32_declaration_before_merge_establishes_exact_design_delivery(store, client):
     """A32 (Root 3599): a trusted, independent, exact-version acceptance of a
     design PR records review evidence and establishes delivery before any
@@ -3994,10 +4222,25 @@ async def test_a32_declaration_before_merge_establishes_exact_design_delivery(st
     assert (reviewed.value, reviewed.sample_count) == (1.0, 1)
 
 
-@pytest.mark.parametrize("case", [
-    "version_changed", "version_unrelated", "artifact_unrelated", "attempt_unrelated",
-    "other_item_attempt", "work_item_not_found"])
-async def test_a32_declaration_refuses_changed_or_unrelated_bindings(store, client, case):
+@pytest.mark.invariant
+async def test_a32_declaration_refuses_changed_or_unrelated_bindings(tmp_path, monkeypatch):
+    cases = (
+        "version_changed",
+        "version_unrelated",
+        "artifact_unrelated",
+        "attempt_unrelated",
+        "other_item_attempt",
+        "work_item_not_found",
+    )
+    for index, case in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_a32_declaration_refuses_changed_or_unrelated_bindings(store, client, case)
+
+
+async def _check_a32_declaration_refuses_changed_or_unrelated_bindings(store, client, case):
     """A32: a changed head, a version never recorded for the attempt, another
     artifact or attempt, or an unknown item is refused with 409 and one
     rejected observation; no review evidence or delivery is recorded."""
@@ -4033,26 +4276,26 @@ async def test_a32_declaration_refuses_changed_or_unrelated_bindings(store, clie
     assert await _authority(store, 141) == before
 
 
-@pytest.mark.parametrize("override", [
-    {"reviewer": "member:3"}, {"reviewer": "operator"},
-    {"reviewer": "shared-operator-credential"}, {"reviewer_kind": "agent"},
-    {"occurred_at": "2099-01-01T00:00:00+00:00"}, {"occurred_at": "2026-10-06T10:00:00"},
-    {"version": "short"}, {"unexpected": "field"}])
-async def test_a32_declaration_schema_refusals_write_nothing(store, client, override):
-    """A32: an unattributable reviewer, a non-human kind, a future or
-    timezone-less time, a malformed version or an unknown field is refused
-    by the typed contract before any write."""
+@pytest.mark.invariant
+async def test_a32_declaration_schema_refusals_write_nothing(store, client):
+    """Typed input refusals never write an audit or acceptance fact."""
     await _install_marker(store)
     await _seed_team(store)
     attempt = await _a32_item(store, 143)
+    overrides = (
+        {"reviewer": "member:3"}, {"reviewer": "operator"},
+        {"reviewer": "shared-operator-credential"}, {"reviewer_kind": "agent"},
+        {"occurred_at": "2099-01-01T00:00:00+00:00"}, {"occurred_at": "2026-10-06T10:00:00"},
+        {"version": "short"}, {"unexpected": "field"},
+    )
+    for override in overrides:
+        response = await client.post("/api/v1/factory/review-acceptances",
+                                     headers=_OPERATOR_HEADERS, json=_a32_body(143, attempt, **override))
+        assert response.status_code == 422
+        assert await _facts(store) == []
 
-    response = await client.post("/api/v1/factory/review-acceptances",
-                                 headers=_OPERATOR_HEADERS, json=_a32_body(143, attempt, **override))
 
-    assert response.status_code == 422
-    assert await _facts(store) == []
-
-
+@pytest.mark.invariant
 async def test_a32_declaration_route_requires_the_operator_credential(store, client, monkeypatch):
     """A32: no credential is 401 and an unconfigured credential is 503; neither writes."""
     from app.config import settings
@@ -4070,8 +4313,18 @@ async def test_a32_declaration_route_requires_the_operator_credential(store, cli
     assert await _facts(store) == []
 
 
-@pytest.mark.parametrize("case", ["code_item", "not_independent", "rejected_decision"])
-async def test_a32_nonqualifying_declarations_never_establish_delivery(store, client, case):
+@pytest.mark.invariant
+async def test_a32_nonqualifying_declarations_never_establish_delivery(tmp_path, monkeypatch):
+    cases = ("code_item", "not_independent", "rejected_decision")
+    for index, case in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_a32_nonqualifying_declarations_never_establish_delivery(store, client, case)
+
+
+async def _check_a32_nonqualifying_declarations_never_establish_delivery(store, client, case):
     """A32: a code item's acceptance, a non-independent declaration or a
     declared rejection is stored as declared and never establishes delivery
     or counts as independent human review."""
@@ -4100,9 +4353,8 @@ async def test_a32_nonqualifying_declarations_never_establish_delivery(store, cl
     assert _audit.validated_review_evidence(_json.loads(evidence)) is (case == "code_item")
 
 
-@pytest.mark.parametrize("change", [
-    "exact_retry", "fact_time", "source", "actor", "artifact_version", "human_review"])
-async def test_t02_replay_compares_the_complete_stable_payload(store, change):
+@pytest.mark.invariant
+async def test_t02_replay_compares_the_complete_stable_payload(store):
     """T02 (B4 F01, Astra F05): one immutable operation identity accepts an
     exact retry, whose observation time and session may differ. A changed
     fact time, call-site source, actor, exact artifact version or review
@@ -4132,7 +4384,7 @@ async def test_t02_replay_compares_the_complete_stable_payload(store, change):
         first = await audit.record_event(db, **fields())
         await db.commit()
         first_id = first.id
-    changed = {
+    changes = {
         "exact_retry": dict(occurred_at=_now() + timedelta(minutes=5)),
         "fact_time": dict(fact_time=datetime(2026, 10, 6, 11)),
         "source": dict(source="test.other_writer"),
@@ -4144,17 +4396,19 @@ async def test_t02_replay_compares_the_complete_stable_payload(store, change):
             "fact_kind": "human_review_acceptance", "artifact": "matrix-owner/matrix-repo/pull/73",
             "version": "a" * 40, "actor": "another-reviewer", "actor_kind": "human",
             "independent": True, "source": "operator_attested:ref-1"}),
-    }[change]
-    async with store() as db:
-        if change == "exact_retry":
-            again = await audit.record_event(db, **fields(**changed))
-            assert again.id == first_id
-        else:
-            with pytest.raises(audit.ReplayConflictError):
-                await audit.record_event(db, **fields(**changed))
-    assert len(await _facts(store, event_kind="design_review")) == 1
+    }
+    for change, overrides in changes.items():
+        async with store() as db:
+            if change == "exact_retry":
+                again = await audit.record_event(db, **fields(**overrides))
+                assert again.id == first_id
+            else:
+                with pytest.raises(audit.ReplayConflictError):
+                    await audit.record_event(db, **fields(**overrides))
+        assert len(await _facts(store, event_kind="design_review")) == 1
 
 
+@pytest.mark.invariant
 async def test_t02_distinct_exact_versions_append_distinct_delivery_facts(store, client):
     """T02 (Astra F05): two valid declarations for two recorded versions,
     with distinct declaration IDs and one reused source reference, keep both
@@ -4185,6 +4439,7 @@ async def test_t02_distinct_exact_versions_append_distinct_delivery_facts(store,
     assert public["independently_human_reviewed_design"]["value"] == 1.0
 
 
+@pytest.mark.invariant
 async def test_t03_t09_delivery_is_placed_at_its_result_time_by_category(store, client, monkeypatch):
     """T03/T09 (B4 F02/F08, Astra F04): an exact design acceptance on day 1,
     then the real watcher's routine closure on day 2. The public metrics put
@@ -4233,9 +4488,23 @@ async def test_t03_t09_delivery_is_placed_at_its_result_time_by_category(store, 
     assert values(combined) == (1.0, 1.0, 0.0, 1.0, 0.0)
 
 
-@pytest.mark.parametrize("case", [
-    "type_changed", "replaced_item", "replaced_in_other_scope", "repository_changed"])
-async def test_t04_late_result_keeps_the_original_attempt_context(store, client, case):
+@pytest.mark.invariant
+async def test_t04_late_result_keeps_the_original_attempt_context(tmp_path, monkeypatch):
+    cases = (
+        "type_changed",
+        "replaced_item",
+        "replaced_in_other_scope",
+        "repository_changed",
+    )
+    for index, case in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_t04_late_result_keeps_the_original_attempt_context(store, client, case)
+
+
+async def _check_t04_late_result_keeps_the_original_attempt_context(store, client, case):
     """T04 (B4 F03, Astra F03): a code attempt recorded as non-delivery is
     later merged after the item became a design retry: the late fact stays
     merged_code on the original lifetime and adds no design-review sample.
@@ -4316,6 +4585,7 @@ async def test_t04_late_result_keeps_the_original_attempt_context(store, client,
     assert public["independently_human_reviewed_design"]["sample_count"] == 0
 
 
+@pytest.mark.invariant
 async def test_t05_original_ids_and_creation_times_survive_deletion(store, client):
     """T05 (B4 F04): a real lifecycle writer stores the original typed team,
     scope, item and slot IDs and the item and slot creation times. The
@@ -4348,6 +4618,7 @@ async def test_t05_original_ids_and_creation_times_survive_deletion(store, clien
     assert event["item_id"] is None and event["live_links_available"] is True
 
 
+@pytest.mark.invariant
 async def test_t06_durations_pair_only_within_one_item_lifetime(store, client):
     """T06 (B4 F05): an old lifetime and a new lifetime share the numeric
     item and launch key. The new attempt's duration is 60 seconds, not the
@@ -4386,6 +4657,7 @@ async def test_t06_durations_pair_only_within_one_item_lifetime(store, client):
     assert (duration["value"], duration["sample_count"], duration["unknown_count"]) == (60.0, 1, 0)
 
 
+@pytest.mark.invariant
 async def test_t07_interventions_count_resource_bound_actions_only(store, client):
     """T07 (B4 F06): one protected declaration is one operator intervention,
     not two (its derived delivery fact is not an action). Two actions on two
@@ -4419,6 +4691,7 @@ async def test_t07_interventions_count_resource_bound_actions_only(store, client
     assert public["operator_interventions"]["value"] == 3.0
 
 
+@pytest.mark.invariant
 async def test_b4f01_replacement_after_final_context_read_gets_no_late_fact(store, monkeypatch):
     """B4 F01 (7d38 review, owner copy of its probe): an independent session
     deletes the item and reuses its numeric ID right after the consumer's
@@ -4455,6 +4728,7 @@ async def test_b4f01_replacement_after_final_context_read_gets_no_late_fact(stor
     assert [row["delivery_outcome"] for row in rows] == ["closed_without_delivery"], rows
 
 
+@pytest.mark.invariant
 async def test_b4f02_later_closure_does_not_recount_terminal_duration(db):
     """B4 F02 (writer probe): a delivered end at +60 s and a routine closure a
     day later. The first window has the 60-second duration; the later window
@@ -4489,6 +4763,7 @@ async def test_b4f02_later_closure_does_not_recount_terminal_duration(db):
     assert values["elapsed_attempt_duration"].value is None
 
 
+@pytest.mark.invariant
 async def test_b4f02_public_duration_after_real_declaration_and_routine_closure(
     store, client, monkeypatch
 ):
@@ -4544,6 +4819,7 @@ async def test_b4f02_public_duration_after_real_declaration_and_routine_closure(
     assert later["elapsed_attempt_duration"]["sample_count"] == 0
 
 
+@pytest.mark.invariant
 async def test_b4f03_recovery_result_count_survives_live_revision_deletion(db):
     """B4 F03 (production revision writer): two call sites record one revision
     result. Recovery counts one result before and after the live revision is
@@ -4619,6 +4895,7 @@ async def _recovery_sample(db):
     return next(s for s in result.metrics if s.name == "recovery_success")
 
 
+@pytest.mark.invariant
 async def test_terminal_revision_reconciliation_clears_live_metric_without_inventing_delivery(db):
     """An explicit operator repair ends authority. It does not prove delivery."""
     from app.models.database import GithubWorkItem
@@ -4653,6 +4930,7 @@ async def test_terminal_revision_reconciliation_clears_live_metric_without_inven
     assert after["active_revisions"].source == "live_persisted_state"
 
 
+@pytest.mark.invariant
 async def test_final_recovery_identity_survives_automatic_revision_id_reuse(db):
     """Final P2 (B4 8bc review, owner copy of its probe; Astra): one revision
     result observed by two call sites counts once, also after the live item
@@ -4687,6 +4965,7 @@ async def test_final_recovery_identity_survives_automatic_revision_id_reuse(db):
     assert (result.value, result.sample_count) == (2.0, 2)
 
 
+@pytest.mark.invariant
 async def test_final_recovery_identity_separates_revision_reuse_within_one_item(db):
     """Final P2 (B1 3826): a revision deleted and recreated with the same
     numeric ID inside one item lifetime has a new recorded creation time and
@@ -4727,8 +5006,18 @@ async def test_final_recovery_identity_separates_revision_reuse_within_one_item(
     assert any("1 legacy revision result" in reason for reason in legacy.unknown_reasons)
 
 
-@pytest.mark.parametrize("reuse", ["item_lifetime", "same_item_revision"])
-async def test_final_recovery_lifetimes_through_public_metrics(store, client, reuse):
+@pytest.mark.invariant
+async def test_final_recovery_lifetimes_through_public_metrics(tmp_path, monkeypatch):
+    cases = ("item_lifetime", "same_item_revision")
+    for index, reuse in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_final_recovery_lifetimes_through_public_metrics(store, client, reuse)
+
+
+async def _check_final_recovery_lifetimes_through_public_metrics(store, client, reuse):
     """Final P2 (consolidated U01): the production revision writer records
     one result observed by two call sites; then a new lifetime reuses the
     numeric revision ID, either on a new item lifetime after deletion or as
@@ -4783,11 +5072,24 @@ async def _public_recovery(client, scope_key=None):
     return next(s for s in response.json()["metrics"] if s["name"] == "recovery_success")
 
 
-@pytest.mark.parametrize(("statuses", "with_bound", "expected"), [
-    (("completed", "exhausted"), False, (0.0, 0, 2)),
-    (("completed", "completed"), False, (0.0, 0, 2)),
-    (("completed", "exhausted"), True, (1.0, 1, 2))])
-async def test_root3920_legacy_facts_are_excluded_as_ambiguous(
+@pytest.mark.invariant
+async def test_root3920_legacy_facts_are_excluded_as_ambiguous(tmp_path, monkeypatch):
+    cases = (
+        (("completed", "exhausted"), False, (0.0, 0, 2)),
+        (("completed", "completed"), False, (0.0, 0, 2)),
+        (("completed", "exhausted"), True, (1.0, 1, 2)),
+    )
+    for index, (statuses, with_bound, expected) in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_root3920_legacy_facts_are_excluded_as_ambiguous(
+                store, client, statuses, with_bound, expected
+            )
+
+
+async def _check_root3920_legacy_facts_are_excluded_as_ambiguous(
     store, client, statuses, with_bound, expected
 ):
     """Root 3920 (B4 38569491 F01, owner copy of its legacy-shape probe):
@@ -4869,6 +5171,7 @@ async def _a34_non_delivery(store, item_id: int, attempt: str, pr_number: int) -
         await db.commit()
 
 
+@pytest.mark.invariant
 async def test_a34_later_merge_is_recorded_on_the_original_attempt_once(store, client):
     """A34 (Root 3599): a completed attempt recorded as closed without
     delivery, whose pull later merges, receives one delivered fact on its
@@ -4920,6 +5223,7 @@ async def test_a34_later_merge_is_recorded_on_the_original_attempt_once(store, c
     assert outcomes[1]["artifact_version"] == "d" * 40
 
 
+@pytest.mark.invariant
 async def test_a34_fair_cursor_reads_every_unresolved_attempt_without_age_limit(store):
     """A34 (Root 3599): 45 unresolved attempts, one of them 60 days old, are
     each read within three polls; no poll reads more than 20; no write
@@ -4971,6 +5275,7 @@ def test_a20_classifier_labels_match_the_provider_registry():
     assert _audit.classify_agent_argv(["opencode", "serve", "--stdio", "--port", "0"]) is None
 
 
+@pytest.mark.invariant
 async def test_r03_one_result_per_attempt_survives_late_evidence_and_deletion(store):
     """R03 (B4 F03/F04, Astra F02): unknown then delivered for one attempt is
     one delivered result; repeated evidence adds nothing; a new attempt on the
@@ -5024,6 +5329,7 @@ async def test_r03_one_result_per_attempt_survives_late_evidence_and_deletion(st
     assert await counts() == (2.0, 1.0, 1.0)
 
 
+@pytest.mark.invariant
 async def test_r04_real_writers_capture_parent_keys_and_configured_provider(store, client):
     """R04 (B4 F05, Astra F05): the real lifecycle writer stores the team key
     so a team filter includes the item fact; the real scope route captures
@@ -5115,8 +5421,23 @@ async def test_r07_continuation_request_notice_failure_is_not_a_refused_request(
     assert pending == 1
 
 
-@pytest.mark.parametrize(("restore_fails", "outcome"), [(False, "rejected"), (True, "uncertain")])
-async def test_r07_handoff_acceptance_keeps_known_external_effects(
+@pytest.mark.invariant
+async def test_r07_handoff_acceptance_keeps_known_external_effects(tmp_path, monkeypatch):
+    cases = (
+        (False, "rejected"),
+        (True, "uncertain"),
+    )
+    for index, (restore_fails, outcome) in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_r07_handoff_acceptance_keeps_known_external_effects(
+                store, client, patch, restore_fails, outcome
+            )
+
+
+async def _check_r07_handoff_acceptance_keeps_known_external_effects(
     store, client, monkeypatch, restore_fails, outcome
 ):
     """R07 (B4 F10): push access is revoked, the worktree identity write
@@ -5166,8 +5487,18 @@ async def test_r07_handoff_acceptance_keeps_known_external_effects(
     assert after["item"] == before["item"]
 
 
-@pytest.mark.parametrize("case", ["success", "notice_failure", "audit_failure", "refused"])
-async def test_r07_abandon_records_action_then_notice(store, client, monkeypatch, case):
+@pytest.mark.invariant
+async def test_r07_abandon_records_action_then_notice(tmp_path, monkeypatch):
+    cases = ("success", "notice_failure", "audit_failure", "refused")
+    for index, case in enumerate(cases):
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_r07_abandon_records_action_then_notice(store, client, patch, case)
+
+
+async def _check_r07_abandon_records_action_then_notice(store, client, monkeypatch, case):
     """R07 (Astra F08): the abandon escalation and its fact commit together;
     an audit failure commits neither; a broadcast failure after the commit is
     an uncertain notice and never undoes or replays the action."""
@@ -5192,7 +5523,7 @@ async def test_r07_abandon_records_action_then_notice(store, client, monkeypatch
         monkeypatch.setattr(_audit, "record_event", failing)
 
     response = await client.post(
-        "/api/v1/agent-teams/github-work-items/126/abandon", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/github-work-items/126/abandon", headers=_UI_OPERATOR_HEADERS,
         json={"reason": "operator stop"})
 
     actions = await _facts(store, event_kind="operator_escalation")
@@ -5212,11 +5543,13 @@ async def test_r07_abandon_records_action_then_notice(store, client, monkeypatch
         return
     assert response.status_code == 200, response.text
     assert [f["action_outcome"] for f in actions] == ["applied"]
+    assert [f["via"] for f in [*actions, *notices]] == ["ui", "ui"]
     assert [f["action_outcome"] for f in notices] == (
         ["applied"] if case == "success" else ["uncertain"])
     assert status == "escalated"
 
 
+@pytest.mark.invariant
 async def test_r08_recovery_counts_revision_results_and_actions_exclude_notices(db):
     """R08 (B4 F11, Astra F06): an applied cancellation is not a recovery
     success; a completed revision result is. One action with an uncertain
@@ -5298,6 +5631,7 @@ async def test_r01_audit_get_current_id_filters_never_write(store, client):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 async def test_c12_migration_installs_marker_and_imports_populated_state_once(store):
     """C12: the real compatibility migration installs one stable marker and
     imports the populated persisted state once. Repeated runs change neither
@@ -5354,6 +5688,7 @@ async def test_c12_migration_installs_marker_and_imports_populated_state_once(st
     assert [await _authority(store, 60), await _authority(store, 61)] == before
 
 
+@pytest.mark.invariant
 async def test_c12_intervals_follow_the_stable_marker(db):
     """C12: empty, partial and wholly historical windows report truthful
     requested, available and missing intervals. One event inside a window
@@ -5392,6 +5727,7 @@ async def test_c12_intervals_follow_the_stable_marker(db):
     assert metrics._coverage(None, datetime(2026, 1, 1), datetime(2026, 1, 2))[0] == "unavailable"
 
 
+@pytest.mark.invariant
 async def test_c13_metrics_populations_follow_resolved_context_keys(db):
     """C04/C13: a team key selects that team's present state; a key of the
     wrong kind, an unknown key or a scope of another team has no current
@@ -5429,6 +5765,7 @@ async def test_c13_metrics_populations_follow_resolved_context_keys(db):
             "the selected context key has no current resource"]
 
 
+@pytest.mark.invariant
 async def test_c12_durations_pair_only_same_launch_boundaries(db):
     """C12: the real lifecycle writer records the launch boundary. A duration
     pairs it only with the first terminal fact of the same launch; another
@@ -5488,6 +5825,7 @@ async def test_c12_durations_pair_only_same_launch_boundaries(db):
     assert duration.counting_unit == "seconds_median"
 
 
+@pytest.mark.invariant
 async def test_c12_real_verification_charges_record_retry_classes(store, monkeypatch):
     """C12: the real verification charges record one implementation and one
     diagnostic retry fact in their transactions. Evidenced classes and the

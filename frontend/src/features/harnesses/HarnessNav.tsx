@@ -6,21 +6,21 @@ import { SURFACE_GROUPS } from "@/features/harnesses/surfaceCatalog";
 import { availablePages, focusRing } from "@/features/harnesses/harnessPages";
 import type { AgentProviderId, AgentProviderStatus, ProviderOperations } from "@/types/providers";
 
-/** Harnesses › Claude Code › MCP servers. Every part except the current one is a link. */
-export function HarnessBreadcrumb({ harnessId, page }: { harnessId?: AgentProviderId; page?: string }) {
+/**
+ * Harnesses › Claude Code › MCP servers. The parents are links.
+ * The page heading already names the current page, so the current crumb is read by screen readers only.
+ */
+export function HarnessBreadcrumb({ harnessId, page }: { harnessId: AgentProviderId; page?: string }) {
   const link = `${focusRing} hover:underline`;
   return (
     <nav aria-label="Breadcrumb">
       <ol className="flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
-        <li>{harnessId ? <Link className={link} to="/harnesses">Harnesses</Link> : <span aria-current="page" className="font-medium text-foreground">Harnesses</span>}</li>
-        {harnessId && <>
+        <li><Link className={link} to="/harnesses">Harnesses</Link></li>
+        {page && <>
           <li aria-hidden="true">›</li>
-          <li>{page ? <Link className={link} to={`/harnesses/${harnessId}`}>{harnesses[harnessId]}</Link> : <span aria-current="page" className="font-medium text-foreground">{harnesses[harnessId]}</span>}</li>
+          <li><Link className={link} to={`/harnesses/${harnessId}`}>{harnesses[harnessId]}</Link></li>
         </>}
-        {harnessId && page && <>
-          <li aria-hidden="true">›</li>
-          <li><span aria-current="page" className="font-medium text-foreground">{page}</span></li>
-        </>}
+        <li className="sr-only"><span aria-current="page">{page ?? harnesses[harnessId]}</span></li>
       </ol>
     </nav>
   );

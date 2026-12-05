@@ -7,9 +7,21 @@ import pytest
 from .provider_upgrade_harness import OLD, NEW, entries, provision, run_startup
 
 
-@pytest.mark.parametrize("boundary", ["captured", "backup_durable", "backup_indexed", "old_removed",
-                                     "new_applied", "verified", "status_durable"])
-def test_t_i3_abrupt_cut_resumes_at_ordinary_start_without_old_registration(tmp_path, boundary):
+pytestmark = pytest.mark.invariant
+
+
+def test_t_i3_abrupt_cut_resumes_at_ordinary_start_without_old_registration(tmp_path_factory):
+    for boundary in ["captured", "backup_durable", "backup_indexed", "old_removed",
+                                     "new_applied", "verified", "status_durable"]:
+        tmp_path = tmp_path_factory.mktemp('t_i3_abrupt_cut_resumes_at_ord')
+        try:
+            _check_t_i3_abrupt_cut_resumes_at_ordinary_start_without_old_registration(tmp_path, boundary)
+        except Exception as error:
+            error.add_note(f"Scenario {boundary=}")
+            raise
+
+
+def _check_t_i3_abrupt_cut_resumes_at_ordinary_start_without_old_registration(tmp_path, boundary):
     install = provision(tmp_path / "install")
     code = '''
 import os
@@ -29,8 +41,17 @@ upgrade._checkpoint = cut
     assert status["providers"]["codex-cli"]["state"] == "verified"
 
 
-@pytest.mark.parametrize("failure", ["capture", "backup", "index", "write", "status"])
-def test_t_i3_transient_storage_failure_is_not_completion_and_restarts_finish(tmp_path, failure):
+def test_t_i3_transient_storage_failure_is_not_completion_and_restarts_finish(tmp_path_factory):
+    for failure in ("capture", "backup", "index", "write", "status"):
+        tmp_path = tmp_path_factory.mktemp('t_i3_transient_storage_failure')
+        try:
+            _check_t_i3_transient_storage_failure_is_not_completion_and_restarts_finish(tmp_path, failure)
+        except Exception as error:
+            error.add_note(f"Scenario {failure=}")
+            raise
+
+
+def _check_t_i3_transient_storage_failure_is_not_completion_and_restarts_finish(tmp_path, failure):
     install = provision(tmp_path / "install")
     code = '''
 from app.services import provider_upgrade as u, provider_upgrade_artifacts as a
@@ -116,8 +137,17 @@ u._write = cut
     assert len(paths) == len(set(paths)) == len(list((install.home / '.albiex-synth-city/backups').glob('provider-upgrade-*.zip')))
 
 
-@pytest.mark.parametrize("defect", ["server_name", "missing_tool", "extra_tool", "duplicate_tool", "changed_schema"])
-def test_t_i1_protocol_failure_is_incomplete_until_the_actual_shipped_shim_verifies(tmp_path, defect):
+def test_t_i1_protocol_failure_is_incomplete_until_the_actual_shipped_shim_verifies(tmp_path_factory):
+    for defect in ("server_name", "missing_tool", "extra_tool", "duplicate_tool", "changed_schema"):
+        tmp_path = tmp_path_factory.mktemp('t_i1_protocol_failure_is_incom')
+        try:
+            _check_t_i1_protocol_failure_is_incomplete_until_the_actual_shipped_shim_verifies(tmp_path, defect)
+        except Exception as error:
+            error.add_note(f"Scenario {defect=}")
+            raise
+
+
+def _check_t_i1_protocol_failure_is_incomplete_until_the_actual_shipped_shim_verifies(tmp_path, defect):
     install = provision(tmp_path / "install")
     shim = install.app_dir / "mcp_shim/agent_mail_server.py"
     original = shim.read_text()

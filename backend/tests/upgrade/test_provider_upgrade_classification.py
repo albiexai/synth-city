@@ -1,4 +1,5 @@
 """T-I2: positive evidence, complete values and independent artifacts."""
+from itertools import product
 import copy
 import asyncio
 import json
@@ -7,6 +8,9 @@ import subprocess
 import os
 
 import pytest
+
+
+pytestmark = pytest.mark.invariant
 
 
 def test_t_i2_server_name_and_hook_substrings_are_not_installation_identity(tmp_path):
@@ -26,12 +30,21 @@ def test_t_i2_server_name_and_hook_substrings_are_not_installation_identity(tmp_
     assert not is_owned_entry(own | {"command": str(impostor)}, shim)
 
 
-@pytest.mark.parametrize("transport", [
+def test_t_i2_remote_fields_override_residual_local_command_evidence(tmp_path_factory):
+    for transport in [
     {"type": "remote"}, {"type": "http"}, {"transport": "sse"},
     {"transport": {"type": "stdio"}}, {"url": "https://unrelated.invalid/mcp"},
     {"server_url": "https://unrelated.invalid/mcp"},
-])
-def test_t_i2_remote_fields_override_residual_local_command_evidence(tmp_path, transport):
+]:
+        tmp_path = tmp_path_factory.mktemp('t_i2_remote_fields_override_re')
+        try:
+            _check_t_i2_remote_fields_override_residual_local_command_evidence(tmp_path, transport)
+        except Exception as error:
+            error.add_note(f"Scenario {transport=}")
+            raise
+
+
+def _check_t_i2_remote_fields_override_residual_local_command_evidence(tmp_path, transport):
     from app.services.provider_upgrade_artifacts import is_owned_entry
     shim = tmp_path / "agent_mail_server.py"
     shim.write_text("# actual installation")
@@ -43,8 +56,17 @@ def test_t_i2_remote_fields_override_residual_local_command_evidence(tmp_path, t
     assert not is_owned_entry(opencode | transport, shim)
 
 
-@pytest.mark.parametrize("provider", ["claude-code", "muse-cli", "codex-cli", "copilot-cli", "opencode-cli"])
-def test_t_i2_transport_discriminators_match_the_provider_launch_shape(tmp_path, provider):
+def test_t_i2_transport_discriminators_match_the_provider_launch_shape(tmp_path_factory):
+    for provider in ("claude-code", "muse-cli", "codex-cli", "copilot-cli", "opencode-cli"):
+        tmp_path = tmp_path_factory.mktemp('t_i2_transport_discriminators_')
+        try:
+            _check_t_i2_transport_discriminators_match_the_provider_launch_shape(tmp_path, provider)
+        except Exception as error:
+            error.add_note(f"Scenario {provider=}")
+            raise
+
+
+def _check_t_i2_transport_discriminators_match_the_provider_launch_shape(tmp_path, provider):
     from app.services.provider_upgrade_artifacts import is_owned_entry
     shim = tmp_path / "agent_mail_server.py"
     shim.write_text("# actual installation")
@@ -67,11 +89,19 @@ def test_t_i2_transport_discriminators_match_the_provider_launch_shape(tmp_path,
         assert not is_owned_entry(local | {"type": "local"}, shim, provider=provider)
 
 
-@pytest.mark.parametrize("provider,payload", [
+def test_t_i2_cli_list_is_parsed_not_substring_matched():
+    for provider, payload in [
     ("codex-cli", [{"name": "claude-deck-mail", "command": "python", "args": ["/owned/shim"]}]),
     ("copilot-cli", {"mcpServers": {"claude-deck-mail": {"command": "python", "args": ["/owned/shim"]}}}),
-])
-def test_t_i2_cli_list_is_parsed_not_substring_matched(provider, payload):
+]:
+        try:
+            _check_t_i2_cli_list_is_parsed_not_substring_matched(provider, payload)
+        except Exception as error:
+            error.add_note(f"Scenario {payload=}, {provider=}")
+            raise
+
+
+def _check_t_i2_cli_list_is_parsed_not_substring_matched(provider, payload):
     from app.services.provider_upgrade_artifacts import parse_cli_entries
     assert "claude-deck-mail" in parse_cli_entries(provider, json.dumps(payload))
     for text in ('notice: claude-deck-mail installed', '"claude-deck-mail"', '{"notice":"claude-deck-mail"}'):
@@ -113,16 +143,27 @@ def test_t_i2_jsonc_edit_preserves_unrelated_bytes_and_rejects_duplicate_keys():
         edit_json('{"mcp": {}, "mcp": {}}', ("mcp",), {})
 
 
-@pytest.mark.parametrize("provider,functions", [
-    ("claude-code", ["apply_claude_code_install", "uninstall_claude_code"]),
-    ("muse-cli", ["apply_muse_install", "uninstall_muse"]),
-    ("antigravity-cli", ["apply_antigravity_install", "uninstall_antigravity"]),
-    ("codex-cli", ["apply_codex_install", "uninstall_codex"]),
-    ("copilot-cli", ["apply_copilot_install", "uninstall_copilot"]),
-    ("opencode-cli", ["apply_opencode_install", "uninstall_opencode"]),
-])
-@pytest.mark.parametrize("state", ["incomplete", "needs_attention"])
-def test_setup_actions_cannot_regenerate_over_an_active_upgrade(monkeypatch, provider, functions, state):
+def test_setup_actions_cannot_regenerate_over_an_active_upgrade():
+    for state, (provider, functions) in product(
+        ("incomplete", "needs_attention"),
+        [
+            ("claude-code", ["apply_claude_code_install", "uninstall_claude_code"]),
+            ("muse-cli", ["apply_muse_install", "uninstall_muse"]),
+            ("antigravity-cli", ["apply_antigravity_install", "uninstall_antigravity"]),
+            ("codex-cli", ["apply_codex_install", "uninstall_codex"]),
+            ("copilot-cli", ["apply_copilot_install", "uninstall_copilot"]),
+            ("opencode-cli", ["apply_opencode_install", "uninstall_opencode"]),
+        ],
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            try:
+                _check_setup_actions_cannot_regenerate_over_an_active_upgrade(monkeypatch, provider, functions, state)
+            except Exception as error:
+                error.add_note(f"Scenario {functions=}, {provider=}, {state=}")
+                raise
+
+
+def _check_setup_actions_cannot_regenerate_over_an_active_upgrade(monkeypatch, provider, functions, state):
     from unittest.mock import AsyncMock
     from app.services import provider_upgrade, agent_mail_install_service as install
     monkeypatch.setattr(provider_upgrade, "read_status", lambda: {provider: {"state": state, "stage": "old_removed"}})

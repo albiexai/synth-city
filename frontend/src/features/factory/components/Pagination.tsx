@@ -4,8 +4,10 @@ import { Time } from "./Time";
 
 export function Pagination<T>({
   state,
+  countLabel,
 }: {
   state: ListState<T> & { more: () => void; restart: () => void };
+  countLabel?: string;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-3" aria-live="polite">
@@ -35,8 +37,9 @@ export function Pagination<T>({
       </Button>
       {state.data && (
         <>
-          <span className="text-sm">
-            {state.data.rows.length} loaded / {state.data.total} matching
+          <span className="min-w-0 max-w-full text-sm wrap-anywhere">
+            {countLabel ?? `${state.data.rows.length} loaded / ${state.data.total} matching`}
+            {countLabel && state.data.rows.length < state.data.total && ` · ${state.data.rows.length} loaded`}
           </span>
           <Time value={state.data.generated_at} />
         </>

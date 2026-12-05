@@ -1,3 +1,4 @@
+import '@testing-library/jest-dom/vitest'
 import type { ComponentProps } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { render, screen } from '@testing-library/react'
@@ -89,6 +90,7 @@ function renderPanel(overrides: Partial<PanelProps> = {}) {
     loadError: null,
     onRefresh: vi.fn().mockResolvedValue(undefined),
     onToggleAutonomy: vi.fn().mockResolvedValue(undefined),
+    onSetDispatchPause: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   }
   return render(
@@ -98,28 +100,24 @@ function renderPanel(overrides: Partial<PanelProps> = {}) {
   )
 }
 
-describe('AutonomyPanel item count', () => {
-  it('shows loaded items against the team total when the page is truncated', () => {
-    renderPanel({ workItemTotal: 137 })
+describe('AutonomyPanel item count', () => { // invariant
+  it('words the count by total (truncated, complete, unknown never zero, empty) and links each watched scope to its workspaces', () => {
+    const cases: [Partial<PanelProps>, string][] = [
+      [{ workItemTotal: 137 }, '2 of 137 items · 2 active (counts are for loaded items only)'],
+      [{ workItemTotal: 2 }, '2 items · 2 active'],
+      [{ workItemTotal: null }, '2 items · 2 active'],
+      [{ workItems: [], workItemTotal: 0 }, '0 items · 0 active'],
+    ]
+    for (const [overrides, text] of cases) {
+      const { unmount } = renderPanel(overrides)
+      expect(screen.queryByText(text)).not.toBeNull()
+      unmount()
+    }
 
-    expect(screen.queryByText('2 of 137 items · 2 active (counts are for loaded items only)')).not.toBeNull()
-  })
-
-  it('shows the plain count when the page holds every item', () => {
-    renderPanel({ workItemTotal: 2 })
-
-    expect(screen.queryByText('2 items · 2 active')).not.toBeNull()
-  })
-
-  it('keeps the plain count for an older response without a total instead of showing zero', () => {
-    renderPanel({ workItemTotal: null })
-
-    expect(screen.queryByText('2 items · 2 active')).not.toBeNull()
-  })
-
-  it('reports an empty team as zero items', () => {
-    renderPanel({ workItems: [], workItemTotal: 0 })
-
-    expect(screen.queryByText('0 items · 0 active')).not.toBeNull()
+    renderPanel({ scopes: [scope, { ...scope, id: 7, repo_name: 'other' }] })
+    expect(screen.getByRole('link', { name: 'Workspaces for example/project' }))
+      .toHaveAttribute('href', '/repositories/2#workspaces')
+    expect(screen.getByRole('link', { name: 'Workspaces for example/other' }))
+      .toHaveAttribute('href', '/repositories/7#workspaces')
   })
 })

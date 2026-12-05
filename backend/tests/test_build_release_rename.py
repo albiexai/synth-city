@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tomllib
 import zipfile
@@ -31,14 +32,14 @@ def _json(path):
     return json.loads(path.read_text())
 
 
-@pytest.mark.parametrize("directory,name", [
-    ("docs", "albiex-synth-city-docs"),
-    ("integrations/pi-agent-mail", "albiex-synth-city-pi-agent-mail"),
-])
-def test_package_and_npm_lock_roots_have_the_qualified_product_identity(directory, name):
-    package = _json(ROOT / directory / "package.json")
-    lock = _json(ROOT / directory / "package-lock.json")
-    assert package["name"] == lock["name"] == lock["packages"][""]["name"] == name
+def test_package_and_npm_lock_roots_have_the_qualified_product_identity():
+    for directory, name in (
+        ("docs", "albiex-synth-city-docs"),
+        ("integrations/pi-agent-mail", "albiex-synth-city-pi-agent-mail"),
+    ):
+        package = _json(ROOT / directory / "package.json")
+        lock = _json(ROOT / directory / "package-lock.json")
+        assert package["name"] == lock["name"] == lock["packages"][""]["name"] == name, directory
 
 
 def test_backend_project_and_uv_lock_agree_on_identity_and_current_version():
@@ -56,7 +57,8 @@ def _version_fixture(tmp_path):
     # normalized before execution so the old literal lookup has a behavioral red.
     for relative in ("VERSION", "scripts/bump-version.sh", "frontend/package.json",
                      "frontend/package-lock.json", "backend/pyproject.toml",
-                     "backend/uv.lock", "backend/app/config.py"):
+                     "backend/uv.lock", "backend/app/config.py", "CHANGELOG.md",
+                     "scripts/sync-docs-changelog.py", "docs/changelog.md"):
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / relative, target)
@@ -92,6 +94,7 @@ def test_bump_updates_and_reports_the_renamed_uv_entry_not_other_packages(tmp_pa
 
 
 @pytest.mark.parametrize("defect", ["missing", "duplicate", "write_mismatch"])
+@pytest.mark.invariant
 def test_bump_refuses_unverified_uv_root_instead_of_reporting_success(tmp_path, defect):
     root = _version_fixture(tmp_path)
     path = root / "backend/uv.lock"
@@ -112,6 +115,27 @@ def test_bump_refuses_unverified_uv_root_instead_of_reporting_success(tmp_path, 
         env = dict(os.environ, PATH=str(binary.parent) + os.pathsep + os.environ["PATH"])
     result = _bump(root, env=env)
     assert result.returncode != 0, "bump helper claimed success without a unique, verified renamed uv root"
+
+
+@pytest.mark.parametrize("order", ["section_first", "bump_first"])
+def test_bump_syncs_the_docs_changelog_only_when_the_release_section_exists(tmp_path, order):
+    root = _version_fixture(tmp_path)
+    changelog, docs = root / "CHANGELOG.md", root / "docs/changelog.md"
+    before = docs.read_bytes()
+    if order == "section_first":
+        section = f"## [{SYNTHETIC_VERSION}] - 2026-12-05\n\n- Fixture release note.\n\n"
+        changelog.write_text(re.sub(r"^(?=## \[\d)", section, changelog.read_text(), count=1, flags=re.M))
+    result = _bump(root)
+    assert result.returncode == 0, result.stderr
+    if order == "section_first":
+        check = subprocess.run([sys.executable, str(root / "scripts/sync-docs-changelog.py"), "--check"],
+                               capture_output=True, text=True, timeout=20)
+        assert check.returncode == 0, check.stderr
+        assert f"## [{SYNTHETIC_VERSION}] - 2026-12-05" in docs.read_text()
+        assert re.search(r"docs/changelog:\s+synced", result.stdout)
+    else:
+        assert f"CHANGELOG.md has no [{SYNTHETIC_VERSION}] section" in result.stdout
+        assert docs.read_bytes() == before
 
 
 def _workflow():
@@ -195,8 +219,8 @@ def test_all_five_units_use_only_new_filenames_and_consistent_cross_references()
     assert ("albiex-synth-city-product-supervisor.timer", "Unit", "albiex-synth-city-product-supervisor.service") in edges
 
 
-@pytest.mark.parametrize("script", ["productctl", "product-supervisor", "controller-tmux"])
-def test_future_factory_assets_share_the_new_root_and_state_stem(script):
-    source = (UNIT_DIR / script).read_text()
-    assert "/opt/albiex-synth-city-product" in source
-    assert "claude-deck-product" not in source
+def test_future_factory_assets_share_the_new_root_and_state_stem():
+    for script in ("productctl", "product-supervisor", "controller-tmux"):
+        source = (UNIT_DIR / script).read_text()
+        assert "/opt/albiex-synth-city-product" in source, script
+        assert "claude-deck-product" not in source, script

@@ -32,48 +32,92 @@ def _run(monkeypatch, argv):
     return module, calls, module.main(list(argv))
 
 
-@pytest.mark.parametrize("argv", [
-    ["-L", "private-name", "list-sessions"],
-    ["-S", "/tmp/private.sock", "list-sessions"],
-    ["-Lprivate-name", "list-sessions"],
-    ["-S/tmp/private.sock", "list-sessions"],
-])
-def test_caller_socket_is_honoured_and_keeps_caller_environment(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 0
-    assert calls == [("/usr/bin/tmux", ["tmux", *argv], CALLER_ENV)]
+@pytest.mark.invariant
+def test_caller_socket_is_honoured_and_keeps_caller_environment(monkeypatch):
+    argv_cases = [
+        ["-L", "private-name", "list-sessions"],
+        ["-S", "/tmp/private.sock", "list-sessions"],
+        ["-Lprivate-name", "list-sessions"],
+        ["-S/tmp/private.sock", "list-sessions"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 0
+            assert calls == [("/usr/bin/tmux", ["tmux", *argv], CALLER_ENV)]
 
 
+@pytest.mark.invariant
 def test_default_uses_live_socket_and_sanitized_environment(monkeypatch):
     _module, calls, code = _run(monkeypatch, ["list-sessions"])
     assert code == 0
     assert calls == [("/usr/bin/tmux", ["tmux", "-S", LIVE_SOCKET, "list-sessions"], {"SANITIZED": "yes"})]
 
 
-@pytest.mark.parametrize("argv", [
-    ["kill-server"],
-    ["-f", "/dev/null", "kill-server"],
-    ["-S", LIVE_SOCKET, "kill-server"],
-    ["new-session", "-d", ";", "kill-server"],
-    ["list-sessions", "\\;", "kill-server"],
-])
-def test_kill_server_against_live_socket_is_refused(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 1
-    assert calls == []
+def test_team_spawn_marks_the_client_path_it_passes_to_tmux(monkeypatch, capsys):
+    cases = [
+        ("/opt/albiex-synth-city-product/tools/:/usr/bin", "present"),
+        ("/opt/albiex-synth-city-product/tools-extra:/private-marker", "missing"),
+        ("", "missing"),
+    ]
+    for path, expected in cases:
+        with monkeypatch.context() as patch:
+            module, calls = _load(patch)
+            environment = {"PATH": path, "LANG": "C.UTF-8"}
+            patch.setattr(module, "sanitized_env", lambda: environment)
+            args = ["new-session", "-d", "-e", "SYNTH_CITY_TEAM_SLOT_ID=7", "codex"]
+            assert module.main(args) == 0
+            assert calls == [("/usr/bin/tmux", ["tmux", "-S", LIVE_SOCKET, *args], environment)]
+            captured = capsys.readouterr()
+            assert captured.out == "" and captured.err == f"agent-tmux: launch-tools={expected}\n"
 
 
-@pytest.mark.parametrize("argv", [
-    ["-L", "private-name", "kill-server"],
-    ["-S", "/tmp/private.sock", "kill-server"],
-    ["-Lprivate-name", "kill-server"],
-])
-def test_kill_server_on_caller_socket_is_allowed(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 0
-    assert calls == [("/usr/bin/tmux", ["tmux", *argv], CALLER_ENV)]
+@pytest.mark.invariant
+def test_non_team_or_caller_socket_commands_keep_their_output(monkeypatch, capsys):
+    args_cases = [
+        ["new-session", "-d", "codex"],
+        ["list-sessions"],
+        ["-S", "/tmp/private.sock", "new-session", "-d", "-e", "SYNTH_CITY_TEAM_SLOT_ID=7", "codex"],
+        ["new-session", "-d", "-e", "SYNTH_CITY_TEAM_SLOT_ID=", "codex"],
+    ]
+    for args in args_cases:
+        with monkeypatch.context() as patch:
+            _, calls, code = _run(patch, args)
+            assert code == 0 and len(calls) == 1
+            assert capsys.readouterr().err == ""
 
 
+@pytest.mark.invariant
+def test_kill_server_against_live_socket_is_refused(monkeypatch):
+    argv_cases = [
+        ["kill-server"],
+        ["-f", "/dev/null", "kill-server"],
+        ["-S", LIVE_SOCKET, "kill-server"],
+        ["new-session", "-d", ";", "kill-server"],
+        ["list-sessions", "\\;", "kill-server"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 1
+            assert calls == []
+
+
+@pytest.mark.invariant
+def test_kill_server_on_caller_socket_is_allowed(monkeypatch):
+    argv_cases = [
+        ["-L", "private-name", "kill-server"],
+        ["-S", "/tmp/private.sock", "kill-server"],
+        ["-Lprivate-name", "kill-server"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 0
+            assert calls == [("/usr/bin/tmux", ["tmux", *argv], CALLER_ENV)]
+
+
+@pytest.mark.invariant
 def test_send_keys_text_containing_kill_server_is_allowed(monkeypatch):
     argv = ["send-keys", "-t", "fixture:0.0", "-l", "kill-server"]
     _module, calls, code = _run(monkeypatch, argv)
@@ -81,61 +125,77 @@ def test_send_keys_text_containing_kill_server_is_allowed(monkeypatch):
     assert calls == [("/usr/bin/tmux", ["tmux", "-S", LIVE_SOCKET, *argv], {"SANITIZED": "yes"})]
 
 
-@pytest.mark.parametrize("option", ["-c", "-f", "-T"])
-def test_argument_taking_global_option_consumes_kill_server_value(monkeypatch, option):
-    argv = [option, "kill-server", "list-sessions"]
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 0
-    assert calls == [("/usr/bin/tmux", ["tmux", "-S", LIVE_SOCKET, *argv], {"SANITIZED": "yes"})]
+@pytest.mark.invariant
+def test_argument_taking_global_option_consumes_kill_server_value(monkeypatch):
+    option_cases = ["-c", "-f", "-T"]
+    for option in option_cases:
+        with monkeypatch.context() as patch:
+            argv = [option, "kill-server", "list-sessions"]
+            _module, calls, code = _run(patch, argv)
+            assert code == 0
+            assert calls == [("/usr/bin/tmux", ["tmux", "-S", LIVE_SOCKET, *argv], {"SANITIZED": "yes"})]
 
 
-@pytest.mark.parametrize("argv", [
-    # -S wins over -L whenever a path is supplied, in either order.
-    ["-S", LIVE_SOCKET, "-L", "private-name", "kill-server"],
-    ["-L", "private-name", "-S", LIVE_SOCKET, "kill-server"],
-    ["-S" + LIVE_SOCKET, "-Lprivate-name", "kill-server"],
-    ["-Lprivate-name", "-S" + LIVE_SOCKET, "kill-server"],
-    # A repeated -S: the last path is the effective socket.
-    ["-S", "/tmp/private.sock", "-S", LIVE_SOCKET, "kill-server"],
-])
-def test_mixed_socket_options_path_wins_and_live_kill_is_refused(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 1
-    assert calls == []
+@pytest.mark.invariant
+def test_mixed_socket_options_path_wins_and_live_kill_is_refused(monkeypatch):
+    argv_cases = [
+        # -S wins over -L whenever a path is supplied, in either order.
+        ["-S", LIVE_SOCKET, "-L", "private-name", "kill-server"],
+        ["-L", "private-name", "-S", LIVE_SOCKET, "kill-server"],
+        ["-S" + LIVE_SOCKET, "-Lprivate-name", "kill-server"],
+        ["-Lprivate-name", "-S" + LIVE_SOCKET, "kill-server"],
+        # A repeated -S: the last path is the effective socket.
+        ["-S", "/tmp/private.sock", "-S", LIVE_SOCKET, "kill-server"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 1
+            assert calls == []
 
 
-@pytest.mark.parametrize("argv", [
-    ["-S", "/tmp/private.sock", "-L", "private-name", "kill-server"],
-    ["-L", "private-name", "-S", "/tmp/private.sock", "kill-server"],
-    ["-S", LIVE_SOCKET, "-S", "/tmp/private.sock", "kill-server"],
-])
-def test_mixed_socket_options_private_path_keeps_caller_call(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 0
-    assert calls == [("/usr/bin/tmux", ["tmux", *argv], CALLER_ENV)]
+@pytest.mark.invariant
+def test_mixed_socket_options_private_path_keeps_caller_call(monkeypatch):
+    argv_cases = [
+        ["-S", "/tmp/private.sock", "-L", "private-name", "kill-server"],
+        ["-L", "private-name", "-S", "/tmp/private.sock", "kill-server"],
+        ["-S", LIVE_SOCKET, "-S", "/tmp/private.sock", "kill-server"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 0
+            assert calls == [("/usr/bin/tmux", ["tmux", *argv], CALLER_ENV)]
 
 
-@pytest.mark.parametrize("argv", [
-    ["-S", LIVE_SOCKET, "list-sessions"],
-    ["-S" + LIVE_SOCKET, "-Lprivate-name", "list-sessions"],
-    ["-S", LIVE_SOCKET.replace("albiex-synth-city-product/tmux.sock", "albiex-synth-city-product//tmux.sock"), "list-sessions"],
-])
-def test_explicit_live_socket_keeps_argv_but_uses_sanitized_environment(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 0
-    assert calls == [("/usr/bin/tmux", ["tmux", *argv], {"SANITIZED": "yes"})]
+@pytest.mark.invariant
+def test_explicit_live_socket_keeps_argv_but_uses_sanitized_environment(monkeypatch):
+    argv_cases = [
+        ["-S", LIVE_SOCKET, "list-sessions"],
+        ["-S" + LIVE_SOCKET, "-Lprivate-name", "list-sessions"],
+        ["-S", LIVE_SOCKET.replace("albiex-synth-city-product/tmux.sock", "albiex-synth-city-product//tmux.sock"), "list-sessions"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 0
+            assert calls == [("/usr/bin/tmux", ["tmux", *argv], {"SANITIZED": "yes"})]
 
 
-@pytest.mark.parametrize("socket_path", [
-    LIVE_SOCKET.replace("albiex-synth-city-product/tmux.sock", "albiex-synth-city-product//tmux.sock"),
-    LIVE_SOCKET.replace("albiex-synth-city-product/tmux.sock", "albiex-synth-city-product/./tmux.sock"),
-])
-def test_kill_server_via_live_socket_spelling_is_refused(monkeypatch, socket_path):
-    _module, calls, code = _run(monkeypatch, ["-S", socket_path, "kill-server"])
-    assert code == 1
-    assert calls == []
+@pytest.mark.invariant
+def test_kill_server_via_live_socket_spelling_is_refused(monkeypatch):
+    socket_path_cases = [
+        LIVE_SOCKET.replace("albiex-synth-city-product/tmux.sock", "albiex-synth-city-product//tmux.sock"),
+        LIVE_SOCKET.replace("albiex-synth-city-product/tmux.sock", "albiex-synth-city-product/./tmux.sock"),
+    ]
+    for socket_path in socket_path_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, ["-S", socket_path, "kill-server"])
+            assert code == 1
+            assert calls == []
 
 
+@pytest.mark.invariant
 def test_kill_server_via_symlink_to_live_socket_is_refused(monkeypatch, tmp_path):
     link = tmp_path / "live-link.sock"
     link.symlink_to(LIVE_SOCKET)
@@ -144,43 +204,53 @@ def test_kill_server_via_symlink_to_live_socket_is_refused(monkeypatch, tmp_path
     assert calls == []
 
 
-@pytest.mark.parametrize("argv", [
-    ["-vf", "/dev/null", "kill-server"],
-    ["-vT", "RGB", "kill-server"],
-    ["-vf/dev/null", "kill-server"],
-    ["--", "kill-server"],
-    ["-vS", LIVE_SOCKET, "kill-server"],
-])
-def test_grouped_global_options_still_refuse_live_kill_server(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 1
-    assert calls == []
+@pytest.mark.invariant
+def test_grouped_global_options_still_refuse_live_kill_server(monkeypatch):
+    argv_cases = [
+        ["-vf", "/dev/null", "kill-server"],
+        ["-vT", "RGB", "kill-server"],
+        ["-vf/dev/null", "kill-server"],
+        ["--", "kill-server"],
+        ["-vS", LIVE_SOCKET, "kill-server"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 1
+            assert calls == []
 
 
-@pytest.mark.parametrize("argv", [
-    ["-vL", "private-name", "kill-server"],
-    ["-vS/tmp/private.sock", "kill-server"],
-    ["-vc", "kill-server", "list-sessions"],
-])
-def test_grouped_global_options_consume_their_values(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 0
-    expected_env = CALLER_ENV if argv[0] in ("-vL", "-vS/tmp/private.sock") else {"SANITIZED": "yes"}
-    expected_argv = ["tmux", *argv] if expected_env is CALLER_ENV else ["tmux", "-S", LIVE_SOCKET, *argv]
-    assert calls == [("/usr/bin/tmux", expected_argv, expected_env)]
+@pytest.mark.invariant
+def test_grouped_global_options_consume_their_values(monkeypatch):
+    argv_cases = [
+        ["-vL", "private-name", "kill-server"],
+        ["-vS/tmp/private.sock", "kill-server"],
+        ["-vc", "kill-server", "list-sessions"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 0
+            expected_env = CALLER_ENV if argv[0] in ("-vL", "-vS/tmp/private.sock") else {"SANITIZED": "yes"}
+            expected_argv = ["tmux", *argv] if expected_env is CALLER_ENV else ["tmux", "-S", LIVE_SOCKET, *argv]
+            assert calls == [("/usr/bin/tmux", expected_argv, expected_env)]
 
 
-@pytest.mark.parametrize("argv", [
-    ["list-sessions;", "kill-server"],
-    ["kill-server;"],
-    ["list-sessions;", "kill-server;"],
-])
-def test_trailing_semicolon_is_a_command_boundary(monkeypatch, argv):
-    _module, calls, code = _run(monkeypatch, argv)
-    assert code == 1
-    assert calls == []
+@pytest.mark.invariant
+def test_trailing_semicolon_is_a_command_boundary(monkeypatch):
+    argv_cases = [
+        ["list-sessions;", "kill-server"],
+        ["kill-server;"],
+        ["list-sessions;", "kill-server;"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 1
+            assert calls == []
 
 
+@pytest.mark.invariant
 def test_sanitized_environment_is_unchanged(monkeypatch):
     module, _calls = _load(monkeypatch)
     fake = type("Pw", (), {"pw_dir": "/home/deckproduct", "pw_name": "deckproduct"})()
@@ -198,6 +268,7 @@ def test_sanitized_environment_is_unchanged(monkeypatch):
     }
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("target", [
     "/home/deckproduct/.local/state/claude-deck-product/tmux.sock",
     "/home/deckproduct/.local/state/albiex-synth-city-product/tmux.sock",
@@ -212,6 +283,7 @@ def test_both_factory_socket_generations_refuse_kill_server(monkeypatch, tmp_pat
     assert code == 1 and calls == []
 
 
+@pytest.mark.invariant
 def test_new_default_is_used_and_the_old_socket_is_only_a_deny_guard(monkeypatch):
     renamed = "/home/deckproduct/.local/state/albiex-synth-city-product/tmux.sock"
     module, calls, code = _run(monkeypatch, ["list-sessions"])

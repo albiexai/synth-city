@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import JSON, insert, literal, select, update
+from sqlalchemy import JSON, exists, insert, literal, select, update
 
 from app.models.api_model import utc_datetime
-from app.models.database import (AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailExternalActor,
+from app.models.database import (AgentTeamPreset, AgentTeamSlot, FactoryContextKey, MailAgentSession, MailExternalActor,
                                  MailMessage, MailReceipt, MailTeamMember)
 from app.services import factory_audit_service as audit
 from app.services.factory_audit_service import sanitize_text
@@ -40,7 +40,8 @@ def supervisor_address(actor) -> dict | None:
             "display_name": clean_note(actor.display_name)}
 
 
-def supervisor_observation(team, *, now: datetime | None = None, actor=None, quiet: bool = False) -> dict:
+def supervisor_observation(team, *, now: datetime | None = None, actor=None, quiet: bool = False,
+                           team_context_key: str | None = None) -> dict:
     """Derive health from the controller clock and the stored promise.
 
     ``quiet``: the team is paused with no remaining work (#1132), so a late or absent check-in raises no attention.
@@ -69,8 +70,17 @@ def supervisor_observation(team, *, now: datetime | None = None, actor=None, qui
         status = "absent"
     return {"status": status, "actor_id": actor_id,
             "address": supervisor_address(actor), "checked_at": checked, "next_check_at": promised,
-            "grace_seconds": grace, "note": clean_note(team.supervisor_note) if actor_id is not None else None,
+            "grace_seconds": grace, "binding_version": int(getattr(team, "supervisor_binding_version", 0) or 0),
+            "team_context_key": team_context_key,
+            "note": clean_note(team.supervisor_note) if actor_id is not None else None,
             "attention": "Supervisor check-in overdue" if status in {"late", "absent"} and not quiet else None}
+
+
+def _report_observation(team, **options) -> dict:
+    observation = supervisor_observation(team, **options)
+    if observation["actor_id"] is not None and team.supervisor_last_run_id is not None:
+        observation["run_id"] = team.supervisor_last_run_id
+    return observation
 
 
 async def team_needs_no_supervision(db, team) -> bool:
@@ -92,12 +102,28 @@ def _current_binding(team):
             AgentTeamPreset.supervisor_checked_at == team.supervisor_checked_at,
             AgentTeamPreset.supervisor_next_check_at == team.supervisor_next_check_at,
             AgentTeamPreset.supervisor_grace_seconds == team.supervisor_grace_seconds,
+            AgentTeamPreset.supervisor_binding_version == team.supervisor_binding_version,
             AgentTeamPreset.supervisor_observed_status == team.supervisor_observed_status)
 
 
 async def _team(db, preset_id):
     return await db.scalar(select(AgentTeamPreset).where(AgentTeamPreset.id == preset_id)
                            .execution_options(populate_existing=True))
+
+
+def active_team_key_subquery():
+    """The active context key of the team row of the enclosing statement. It is a column of that statement, so the team and
+    its key always come from the same snapshot (#1298): a team that is replaced between two reads cannot pair its old
+    binding with the key of the replacement."""
+    return (select(FactoryContextKey.context_key).where(
+        FactoryContextKey.key_kind == "team", FactoryContextKey.numeric_id == AgentTeamPreset.id,
+        FactoryContextKey.retired_at.is_(None)).limit(1).scalar_subquery())
+
+
+async def _team_and_key(db, preset_id):
+    row = (await db.execute(select(AgentTeamPreset, active_team_key_subquery().label("team_context_key"))
+                            .where(AgentTeamPreset.id == preset_id).execution_options(populate_existing=True))).first()
+    return (None, None) if row is None else (row[0], row[1])
 
 
 async def _commit_event(db, **event):
@@ -113,12 +139,12 @@ async def _commit_event(db, **event):
 async def observe_supervisor(db, preset_id: int, *, now: datetime | None = None) -> dict | None:
     """Record each observed clock transition once. Do not wake or run an agent."""
     current = utc_datetime(now or datetime.now(timezone.utc))
-    team = await _team(db, preset_id)
+    team, team_key = await _team_and_key(db, preset_id)
     if team is None:
         return None
     actor = await db.get(MailExternalActor, team.supervisor_actor_id) if team.supervisor_actor_id else None
-    observation = supervisor_observation(team, now=current, actor=actor,
-                                         quiet=await team_needs_no_supervision(db, team))
+    observation = _report_observation(team, now=current, actor=actor, quiet=await team_needs_no_supervision(db, team),
+                                         team_context_key=team_key)
     old_status, new_status = team.supervisor_observed_status, observation["status"]
     if old_status == new_status or (old_status is None and new_status == "none"):
         return observation
@@ -135,29 +161,49 @@ async def observe_supervisor(db, preset_id: int, *, now: datetime | None = None)
 
 
 async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
-                          grace_seconds: int | None, set_grace: bool, now: datetime | None = None) -> dict:
-    """Register an operator-selected actor without changing team permissions."""
+                          grace_seconds: int | None, set_grace: bool, now: datetime | None = None,
+                          expected_binding_version: int | None = None,
+                          expected_team_context_key: str | None = None,
+                          recording_actor: dict | None = None) -> dict:
+    """Register an operator-selected actor without changing team permissions.
+
+    ``expected_binding_version`` and ``expected_team_context_key``: when given (they come together), the write applies only to
+    the binding that the caller reviewed, in the team lifetime (the active context key) that the caller reviewed. The key is
+    also checked inside the UPDATE, so a delete that commits first makes the update match no row.
+    The check and the write are one atomic update (``_current_binding`` holds the version), so a removal and a
+    rebinding of the same actor cannot be mistaken for the reviewed binding. Omitted: the write is not checked.
+    """
     current = utc_datetime(now or datetime.now(timezone.utc))
     team = await _team(db, preset_id)
     if team is None:
         raise ValueError("supervisor_team_missing")
+    protected = expected_binding_version is not None
+    if protected and (expected_binding_version != team.supervisor_binding_version
+            or expected_team_context_key != await audit.current_context_key(db, "team", preset_id)):
+        await db.rollback()
+        raise ValueError("supervisor_binding_changed")
     actor = await db.get(MailExternalActor, actor_id) if actor_id is not None else None
     if actor_id is not None and actor is None:
         raise ValueError("supervisor_actor_missing")
     old_actor, old_grace = team.supervisor_actor_id, team.supervisor_grace_seconds
-    values = {"supervisor_actor_id": actor_id, "updated_at": current.replace(tzinfo=None)}
+    values = {"supervisor_actor_id": actor_id, "updated_at": current.replace(tzinfo=None),
+              "supervisor_last_run_id": None,
+              "supervisor_binding_version": AgentTeamPreset.supervisor_binding_version + 1}
     if actor_id != old_actor:
         values.update(supervisor_checked_at=None, supervisor_next_check_at=None, supervisor_note=None,
                       supervisor_observed_status="absent" if actor_id is not None else "none")
     if set_grace or actor_id is None:
         values["supervisor_grace_seconds"] = grace_seconds if actor_id is not None else None
-    result = await db.execute(update(AgentTeamPreset).where(*_current_binding(team))
+    key_still_active = (exists().where(FactoryContextKey.key_kind == "team", FactoryContextKey.numeric_id == preset_id,
+                                       FactoryContextKey.context_key == expected_team_context_key,
+                                       FactoryContextKey.retired_at.is_(None)),) if protected else ()
+    result = await db.execute(update(AgentTeamPreset).where(*_current_binding(team), *key_still_active)
         .values(**values).execution_options(synchronize_session=False))
     if result.rowcount != 1:
         await db.rollback()
         raise ValueError("supervisor_binding_changed")
     await _commit_event(db, event_kind="policy_change", source="agent_team_supervisor.registration",
-        occurred_at=current, actor=audit.derive_actor(actor_kind="operator"), team_preset_id=preset_id,
+        occurred_at=current, actor=recording_actor or audit.derive_actor(actor_kind="operator"), team_preset_id=preset_id,
         before_values={"supervisor_actor_id": old_actor, "supervisor_grace_seconds": old_grace},
         after_values={"supervisor_actor_id": actor_id,
                       "supervisor_grace_seconds": values.get("supervisor_grace_seconds", old_grace)},
@@ -167,7 +213,8 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
 
 
 async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
-                             note: str | None = None, *, now: datetime | None = None) -> dict:
+                             note: str | None = None, *, now: datetime | None = None,
+                             managed: tuple[str, str] | None = None) -> dict:
     """Accept a promise only from the currently bound external actor."""
     current = utc_datetime(now or datetime.now(timezone.utc))
     promise = validate_promise(next_check_at, now=current)
@@ -179,13 +226,21 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
     if team is None or team.supervisor_actor_id != actor.id:
         raise PermissionError("supervisor_actor_not_bound")
     previous_status = team.supervisor_observed_status
-    result = await db.execute(update(AgentTeamPreset).where(*_current_binding(team))
+    guards = list(_current_binding(team))
+    if managed is not None:
+        from app.services.supervisor_runner.store import report_authority
+        guards.append(report_authority(*managed, preset_id).scalar_subquery() == actor.id)
+    result = await db.execute(update(AgentTeamPreset).where(*guards)
         .values(supervisor_checked_at=current.replace(tzinfo=None),
+                supervisor_last_run_id=managed[0] if managed else None,
                 supervisor_next_check_at=promise.replace(tzinfo=None), supervisor_note=clean_note(note),
                 supervisor_observed_status="healthy").execution_options(synchronize_session=False))
     if result.rowcount != 1:
         await db.rollback()
         raise PermissionError("supervisor_actor_not_bound")
+    if managed is not None:
+        from app.models.database import SupervisorRunEvent
+        db.add(SupervisorRunEvent(run_id=managed[0], event="report_authorized"))
     if previous_status != "healthy":
         await _commit_event(db, event_kind="policy_change", source="agent_team_supervisor.clock",
             occurred_at=current, actor=audit.derive_actor(actor_kind="system"), team_preset_id=preset_id,
@@ -193,8 +248,12 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
             sanitized_reason="supervisor_status_changed")
     else:
         await db.commit()
-    team = await _team(db, preset_id)
-    result = supervisor_observation(team, now=current, actor=actor, quiet=await team_needs_no_supervision(db, team))
+    team, team_key = await _team_and_key(db, preset_id)
+    if team is None:
+        # The check-in is committed, and the team was deleted before the response. The caller refreshes (HTTP 409).
+        raise ValueError("supervisor_binding_changed")
+    result = _report_observation(team, now=current, actor=actor, quiet=await team_needs_no_supervision(db, team),
+                                    team_context_key=team_key)
     from app.services.github_team_idle_service import github_team_idle_service
     from sqlalchemy.ext.asyncio import async_sessionmaker
     # The check-in is already committed. Isolate observation rollback/expiry from
@@ -340,14 +399,49 @@ def _is_provider_refusal_notice(root) -> bool:
         and optional_positive(payload["work_item_id"]) and optional_positive(payload["issue_number"]))
 
 
+def _is_issue_milestone_notice(root) -> bool:
+    payload = root.payload
+    return (root.sender_type == "system" and root.sender_member_id is None and root.sender_actor_id is None
+            and root.recipient_member_id is None and root.subject == "Issue milestone changed"
+            and isinstance(payload, dict) and set(payload) == {"notice", "supervisor_actor_id"}
+            and payload["notice"] == "issue_milestone_changed"
+            and type(payload["supervisor_actor_id"]) is int and payload["supervisor_actor_id"] > 0)
+
+
+CAMPAIGN_ASK_NOTICE_KEYS = frozenset({
+    "kind", "campaign_id", "snapshot_version_id", "snapshot_version", "calculation_version", "role", "agent_key",
+    "request_token", "supervisor_actor_id"})
+
+
+def _is_campaign_ask(root) -> bool:
+    """#1260: the Director's ask of the Supervisor about a campaign; the reply is a message in its thread.
+    ``root`` can be a stored message or its response, so the check reads only fields that both have."""
+    payload = root.payload
+    return (root.sender_type == "system" and root.sender_member_id is None and root.sender_actor_id is None
+            and root.recipient_member_id is None and isinstance(payload, dict)
+            and set(payload) == CAMPAIGN_ASK_NOTICE_KEYS and payload["kind"] == "campaign_ask"
+            and payload["role"] == "supervisor" and type(payload["supervisor_actor_id"]) is int
+            and payload["supervisor_actor_id"] > 0)
+
+
 def is_supervisor_message(root) -> bool:
-    return (root.kind == "message" and root.audience_type == "team_preset"
+    if (root.audience_type != "team_preset" or root.thread_root_id is not None
+            or not isinstance(root.payload, dict) or "supervisor_actor_id" not in root.payload):
+        return False
+    if root.kind == "context_request":
+        payload = root.payload
+        is_pace_request = (root.sender_type == "system" and root.sender_member_id is None and root.sender_actor_id is None
+                           and root.recipient_member_id is None
+                           and set(payload) == {"kind", "campaign_id", "snapshot_version_id", "snapshot_version",
+                                                "supervisor_actor_id"}
+                           and payload["kind"] == "campaign_pace_summary"
+                           and all(type(payload[key]) is int and payload[key] > 0 for key in payload if key != "kind"))
+        return _is_campaign_ask(root) or is_pace_request
+    return (root.kind == "message"
             and (root.sender_member_id is not None or _is_native_wait_notice(root)
                  or _is_leader_ack_wait_notice(root) or _is_auto_merge_not_fired_notice(root)
                  or _is_effort_ceiling_notice(root) or _is_operations_finding_notice(root) or _is_wake_followup_notice(root)
-                 or _is_provider_refusal_notice(root))
-            and root.thread_root_id is None
-            and isinstance(root.payload, dict) and "supervisor_actor_id" in root.payload)
+                 or _is_provider_refusal_notice(root) or _is_issue_milestone_notice(root) or _is_campaign_ask(root)))
 
 
 async def require_supervisor_thread(db, actor, root) -> None:
@@ -367,7 +461,7 @@ async def supervisor_inbox(db, actor, *, limit: int = 50):
     if not teams:
         raise PermissionError("supervisor_actor_not_bound")
     roots = (await db.scalars(select(MailMessage).where(
-        MailMessage.thread_root_id.is_(None), MailMessage.kind == "message",
+        MailMessage.thread_root_id.is_(None), MailMessage.kind.in_(("message", "context_request")),
         MailMessage.audience_type == "team_preset",
         MailMessage.audience_id.in_([str(team_id) for team_id in teams]),
         MailMessage.payload["supervisor_actor_id"].as_integer() == actor.id)

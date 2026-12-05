@@ -1,11 +1,13 @@
 """Agent Team presets: saved rosters, launch planning, and launch execution."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import re
 import uuid
+from contextlib import suppress
 from dataclasses import fields
 from datetime import datetime, timedelta
 from typing import Any
@@ -42,12 +44,17 @@ from app.models.schemas import (
     AgentTeamSlotCreate,
     AgentTeamSlotResponse,
     AgentTeamSlotUpdate,
+    TeamWorkSettings,
 )
 from app.services import agent_mail_install_service, opencode_version
 from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.agent_bridge.spawn import spawn_session
+from app.services.agent_config_client import (
+    AgentConfigBusy, AgentConfigError, prepare_workspace_trust_via_helper, resolve_claude_checkout, uses_agent_config,
+)
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS, agent_mail_service
 from app.services.github_recovery_gate import configured_recovery_only_attempt
+from app.services.github_terminal_revision_service import TERMINAL_ITEMS, TERMINAL_REVISIONS
 from app.services.providers import get_provider, get_providers
 from app.services.providers.base import ProviderLaunchError, SpawnCommandOptions
 from app.services.opencode_process_identity import new_session_id as new_opencode_session_id
@@ -97,6 +104,7 @@ class TeamDeletionConflictError(ValueError):
 
 
 _UNSET = object()
+TEAM_WORK_SETTINGS_AUDIT_SOURCE = "agent_team_service.update_work_settings"
 _OPTION_FIELDS = {field.name for field in fields(SpawnCommandOptions)}
 _PROVIDER_IDS = {provider.id for provider in get_providers()}
 _MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}$")
@@ -154,13 +162,19 @@ class AgentTeamService:
         )
         db.add(preset)
         await db.flush()
+        # #1298: the team lifetime has a name from its first moment, in the transaction that inserts the team.
+        from app.services.factory_audit_service import context_key_for
+
+        await context_key_for(db, "team", preset.id)
 
         normalized_slots = [
             self._normalize_slot_create(slot, index)
             for index, slot in enumerate(request.slots)
         ]
         for slot_data in normalized_slots:
-            db.add(AgentTeamSlot(preset_id=preset.id, **slot_data))
+            slot = AgentTeamSlot(preset_id=preset.id, **slot_data)
+            await self._provision_slot_workspace_trust(slot)
+            db.add(slot)
 
         await db.commit()
         await db.refresh(preset)
@@ -175,9 +189,10 @@ class AgentTeamService:
         expected_leader_slot_id: int | None,
         expected_updated_at: datetime,
         reason: str,
+        actor: dict | None = None,
     ) -> AgentTeamPresetResponse:
         """Change Leader authority only while the team is stopped and quiescent."""
-        preset = await self._lock_preset_for_slot_mutation(db, preset_id)
+        preset = await self._lock_preset_for_mutation(db, preset_id)
         expected_time = expected_updated_at.replace(tzinfo=None)
         if (preset.leader_slot_id != expected_leader_slot_id
                 or preset.updated_at != expected_time):
@@ -237,7 +252,7 @@ class AgentTeamService:
             event_kind="leader_assignment",
             source="agent_team_service.set_leader",
             occurred_at=datetime.utcnow(),
-            actor=_audit.derive_actor(actor_kind="operator"),
+            actor=actor or _audit.derive_actor(actor_kind="operator"),
             team_preset_id=preset.id,
             before_values={"leader_slot_id": expected_leader_slot_id},
             after_values={"leader_slot_id": slot.id},
@@ -270,6 +285,7 @@ class AgentTeamService:
         planned_decisions: list | None | object = _UNSET,
         leader_ack_timeout_seconds: int | None | object = _UNSET,
         leader_ack_max_wait_seconds: int | None | object = _UNSET,
+        work_settings: TeamWorkSettings | None = None,
         actor: dict | None = None,
         session_invalid: bool = False,
     ) -> AgentTeamPresetResponse:
@@ -286,7 +302,9 @@ class AgentTeamService:
         validated_campaign = AgentTeamPresetUpdate(**campaign_changes)
         if parent_issue_url is not _UNSET:
             parent_issue_url = AgentTeamPresetUpdate(parent_issue_url=parent_issue_url).parent_issue_url
-        preset = await self._require_preset(db, preset_id)
+        changes = work_settings.model_dump(exclude_unset=True) if work_settings else {}
+        preset = (await self._lock_preset_for_mutation(db, preset_id)
+                  if changes else await self._require_preset(db, preset_id))
         initial = (preset.leader_ack_timeout_seconds if leader_ack_timeout_seconds is _UNSET
                    else leader_ack_timeout_seconds)
         maximum = (preset.leader_ack_max_wait_seconds if leader_ack_max_wait_seconds is _UNSET
@@ -294,6 +312,28 @@ class AgentTeamService:
         _validate_ack_windows(initial, maximum)
         preset.leader_ack_timeout_seconds = initial
         preset.leader_ack_max_wait_seconds = maximum
+        before = {name: getattr(preset, name) for name, value in changes.items() if getattr(preset, name) != value}
+        if before:
+            after = {name: changes[name] for name in before}
+            preset.mail_request_unanswered_seconds = after.get(
+                "mail_request_unanswered_seconds", preset.mail_request_unanswered_seconds)
+            preset.github_team_idle_timeout_seconds = after.get(
+                "github_team_idle_timeout_seconds", preset.github_team_idle_timeout_seconds)
+            preset.github_publish_summaries_enabled = after.get(
+                "github_publish_summaries_enabled", preset.github_publish_summaries_enabled)
+            preset.github_owner_idle_timeout_seconds = after.get(
+                "github_owner_idle_timeout_seconds", preset.github_owner_idle_timeout_seconds)
+            preset.github_nudge_grace_seconds = after.get(
+                "github_nudge_grace_seconds", preset.github_nudge_grace_seconds)
+            preset.wake_followup_enabled = after.get("wake_followup_enabled", preset.wake_followup_enabled)
+            preset.wake_followup_delay_seconds = after.get(
+                "wake_followup_delay_seconds", preset.wake_followup_delay_seconds)
+            await _audit.record_event(
+                db, event_kind="policy_change", source=TEAM_WORK_SETTINGS_AUDIT_SOURCE,
+                occurred_at=datetime.utcnow(), actor=audit_actor, team_preset_id=preset.id,
+                before_values=before, after_values=after, context_snapshot=audit_snapshot,
+                action_outcome="applied", sanitized_reason="team work settings changed",
+            )
         if parent_issue_url is not _UNSET:
             preset.parent_issue_url = parent_issue_url
         campaign_before: dict = {}
@@ -367,6 +407,42 @@ class AgentTeamService:
         await db.refresh(preset)
         return await self._preset_response(db, preset)
 
+    async def set_dispatch_pause(
+        self, db: AsyncSession, preset_id: int, *, paused: bool, reason: str, actor: dict | None = None,
+    ) -> AgentTeamPresetResponse:
+        from app.services import factory_audit_service as audit
+
+        reason = audit.sanitize_reason(reason.strip())
+        if not reason:
+            raise ValueError("Dispatch pause requires a reason")
+        audit_actor = actor or audit.derive_actor(actor_kind="operator")
+        try:
+            preset = await self._lock_preset_for_mutation(db, preset_id)
+            if preset.dispatch_paused != paused:
+                previous = preset.dispatch_paused
+                now = datetime.utcnow()
+                preset.dispatch_paused = paused
+                preset.dispatch_pause_reason = reason if paused else None
+                preset.dispatch_paused_by = audit_actor["actor_kind"] if paused else None
+                preset.updated_at = now
+                if not paused:
+                    scopes = select(TeamGithubScope.id).where(TeamGithubScope.preset_id == preset_id)
+                    await db.execute(update(GithubWorkItem).where(
+                        GithubWorkItem.scope_id.in_(scopes), GithubWorkItem.dispatch_status == "pending",
+                        GithubWorkItem.pending_reason == "dispatch_paused",
+                    ).values(pending_reason=None, updated_at=now).execution_options(synchronize_session=False))
+                await audit.record_event(
+                    db, event_kind="policy_change", source="agent_team_service.set_dispatch_pause",
+                    occurred_at=now, actor=audit_actor, team_preset_id=preset_id,
+                    before_values={"dispatch_paused": previous}, after_values={"dispatch_paused": paused},
+                    sanitized_reason=reason, action_outcome="applied",
+                )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+        return await self._preset_response(db, preset)
+
     async def delete_preset(self, db: AsyncSession, preset_id: int) -> None:
         try:
             # SQLite is the supported persistence engine. A row lock alone on
@@ -423,16 +499,14 @@ class AgentTeamService:
             blockers.append({"kind": "automation", "id": preset_id, "scope_id": None,
                              "href": f"/api/v1/agent-teams/presets/{preset_id}"})
 
-        # The existing scope-deletion predicate includes queued, review,
-        # escalated and failed work. Only merged/completed are known safe.
         items = (await db.execute(
-            select(GithubWorkItem.id, GithubWorkItem.scope_id)
+            select(GithubWorkItem.id, GithubWorkItem.scope_id, GithubWorkItem.dispatch_status)
             .where(GithubWorkItem.id.in_(item_ids),
-                   GithubWorkItem.dispatch_status.not_in(("merged", "completed")))
+                   GithubWorkItem.dispatch_status.not_in(TERMINAL_ITEMS))
             .order_by(GithubWorkItem.id).limit(25)
         )).all()
         blockers.extend({"kind": "work_item", "id": row.id, "scope_id": row.scope_id,
-                         "href": work_href} for row in items)
+                         "href": work_href, "dispatch_status": row.dispatch_status} for row in items)
 
         # Residual identity is authority too, even without a leased item FK.
         workspaces = (await db.execute(
@@ -461,16 +535,18 @@ class AgentTeamService:
         blockers.extend({"kind": "approval", "id": approval_id, "scope_id": None,
                          "href": work_href} for approval_id in approvals)
         revisions = (await db.execute(
-            select(GithubAttemptScopeRevision.id, GithubAttemptScopeRevision.work_item_id).where(
+            select(GithubAttemptScopeRevision.id, GithubAttemptScopeRevision.work_item_id,
+                   GithubWorkItem.dispatch_status)
+            .outerjoin(GithubWorkItem, GithubWorkItem.id == GithubAttemptScopeRevision.work_item_id)
+            .where(
                 or_(GithubAttemptScopeRevision.work_item_id.in_(item_ids),
                     GithubAttemptScopeRevision.owner_slot_id.in_(slot_ids),
                     GithubAttemptScopeRevision.expected_workspace_id.in_(workspace_ids)),
-                GithubAttemptScopeRevision.status.not_in(
-                    ("completed", "exhausted", "rejected", "superseded", "expired")
-                ),
+                GithubAttemptScopeRevision.status.not_in(TERMINAL_REVISIONS),
             ).order_by(GithubAttemptScopeRevision.id).limit(25)
         )).all()
         blockers.extend({"kind": "revision", "id": row.id, "scope_id": None,
+                         "dispatch_status": row.dispatch_status,
                          "href": f"/api/v1/agent-teams/github-work-items/{row.work_item_id}/scope-revisions"}
                         for row in revisions)
         try:
@@ -528,6 +604,13 @@ class AgentTeamService:
             parent_issue_url=source.parent_issue_url,
             leader_ack_timeout_seconds=source.leader_ack_timeout_seconds,
             leader_ack_max_wait_seconds=source.leader_ack_max_wait_seconds,
+            mail_request_unanswered_seconds=source.mail_request_unanswered_seconds,
+            github_team_idle_timeout_seconds=source.github_team_idle_timeout_seconds,
+            github_publish_summaries_enabled=source.github_publish_summaries_enabled,
+            github_owner_idle_timeout_seconds=source.github_owner_idle_timeout_seconds,
+            github_nudge_grace_seconds=source.github_nudge_grace_seconds,
+            wake_followup_enabled=source.wake_followup_enabled,
+            wake_followup_delay_seconds=source.wake_followup_delay_seconds,
             backlog_milestone=source.backlog_milestone,
             planned_decisions=([dict(decision) for decision in source.planned_decisions]
                                if source.planned_decisions is not None else None),
@@ -536,28 +619,32 @@ class AgentTeamService:
         await self._ensure_preset_name_is_unique(db, clone.name)
         db.add(clone)
         await db.flush()
+        from app.services.factory_audit_service import context_key_for
+
+        await context_key_for(db, "team", clone.id)
         for slot in slots:
-            db.add(
-                AgentTeamSlot(
-                    preset_id=clone.id,
-                    position=slot.position,
-                    display_name=slot.display_name,
-                    provider=slot.provider,
-                    repo_id=slot.repo_id,
-                    repo_path=slot.repo_path,
-                    repo_name=slot.repo_name,
-                    role=slot.role,
-                    charter=slot.charter,
-                    ui_color=slot.ui_color,
-                    bootstrap_prompt=slot.bootstrap_prompt,
-                    controlled_language_enabled=slot.controlled_language_enabled,
-                    launch_mode=slot.launch_mode,
-                    launch_options=slot.launch_options or {},
-                    area_labels=slot.area_labels,
-                    expertise=slot.expertise,
-                    enabled=slot.enabled,
-                )
+            cloned_slot = AgentTeamSlot(
+                preset_id=clone.id,
+                position=slot.position,
+                display_name=slot.display_name,
+                provider=slot.provider,
+                repo_id=slot.repo_id,
+                repo_path=slot.repo_path,
+                repo_name=slot.repo_name,
+                role=slot.role,
+                charter=slot.charter,
+                ui_color=slot.ui_color,
+                bootstrap_prompt=slot.bootstrap_prompt,
+                controlled_language_enabled=slot.controlled_language_enabled,
+                launch_mode=slot.launch_mode,
+                launch_options=slot.launch_options or {},
+                area_labels=slot.area_labels,
+                expertise=slot.expertise,
+                capability_tier=slot.capability_tier,
+                enabled=slot.enabled,
             )
+            await self._provision_slot_workspace_trust(cloned_slot)
+            db.add(cloned_slot)
         if source.leader_slot_id is not None:
             mapped_leader_index = next(
                 (index for index, slot in enumerate(slots) if slot.id == source.leader_slot_id),
@@ -693,7 +780,9 @@ class AgentTeamService:
             request,
             await self._next_slot_position(db, preset_id) if request.position is None else request.position,
         )
-        db.add(AgentTeamSlot(preset_id=preset.id, **slot_data))
+        slot = AgentTeamSlot(preset_id=preset.id, **slot_data)
+        await self._provision_slot_workspace_trust(slot)
+        db.add(slot)
         preset.updated_at = datetime.utcnow()
         await db.commit()
         await db.refresh(preset)
@@ -733,6 +822,8 @@ class AgentTeamService:
             updates["area_labels"] = self._clean_area_labels(request.area_labels)
         if request.expertise is not None:
             updates["expertise"] = self._clean_optional(request.expertise)
+        if "capability_tier" in request.model_fields_set:
+            updates["capability_tier"] = request.capability_tier
         if request.launch_mode is not None:
             updates["launch_mode"] = request.launch_mode.strip() or "plain"
         if request.launch_options is not None:
@@ -753,6 +844,9 @@ class AgentTeamService:
         candidate_options = updates.get("launch_options", slot.launch_options or {})
         self._validate_slot_options(candidate_provider, candidate_mode, candidate_options)
 
+        trust_binding_changed = (
+            candidate_provider != slot.provider or updates.get("repo_path", slot.repo_path) != slot.repo_path
+        )
         identity_changed = (
             ("repo_id" in updates and updates["repo_id"] != slot.repo_id)
             or ("provider" in updates and updates["provider"] != slot.provider)
@@ -760,18 +854,123 @@ class AgentTeamService:
         if identity_changed:
             await self._move_sessions_to_repo_members(db, MailAgentSession.team_slot_id == slot.id)
 
+        from app.services import factory_audit_service as audit
+
+        previous_config = {"provider": slot.provider, "slot_model": self._configured_model(slot.launch_options or {})}
         for key, value in updates.items():
             setattr(slot, key, value)
-        slot.updated_at = datetime.utcnow()
-        preset.updated_at = datetime.utcnow()
+        await audit.record_slot_change(
+            db, slot, before=previous_config,
+            after={"provider": candidate_provider, "slot_model": self._configured_model(candidate_options)},
+            source="agent_team_service.update_slot", actor=audit.derive_actor(actor_kind="operator"),
+        )
+        provision_trust = trust_binding_changed and uses_agent_config(slot.provider)
+        if trust_binding_changed:
+            slot.workspace_trust_status = "pending" if provision_trust else None
+            slot.workspace_trust_target = None
+        binding_path = slot.repo_path
+        slot.updated_at = preset.updated_at = datetime.utcnow()
         await db.commit()
+
+        if provision_trust:
+            # Provision the committed binding without holding the SQLite writer.
+            binding = AgentTeamSlot(provider=candidate_provider, repo_path=binding_path)
+            await self._provision_slot_workspace_trust(binding)
+            await db.execute(
+                update(AgentTeamSlot)
+                .where(
+                    AgentTeamSlot.id == slot_id,
+                    AgentTeamSlot.provider == candidate_provider,
+                    AgentTeamSlot.repo_path == binding_path,
+                    AgentTeamSlot.workspace_trust_status == "pending",
+                )
+                .values(
+                    workspace_trust_status=binding.workspace_trust_status,
+                    workspace_trust_target=binding.workspace_trust_target,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            db.expire(slot)
         await db.refresh(preset)
         return await self._preset_response(db, preset)
+
+    async def _provision_slot_workspace_trust(self, slot: AgentTeamSlot) -> None:
+        slot.workspace_trust_status = None
+        slot.workspace_trust_target = None
+        if uses_agent_config(slot.provider):
+            # The result remains on the slot so an operator can retry by launching.
+            with suppress(AgentConfigError):
+                await self._prepare_slot_workspace_trust(slot, slot.repo_path)
+
+    async def _prepare_slot_workspace_trust(
+        self, slot: AgentTeamSlot, directory: str, *, target: str | None = None,
+    ) -> bool:
+        status = "failed"
+        try:
+            if slot.provider == "claude-code" and target is None:
+                target = await asyncio.to_thread(resolve_claude_checkout, directory)
+            changed = await asyncio.to_thread(prepare_workspace_trust_via_helper, slot.provider, directory)
+            if target is not None and await asyncio.to_thread(resolve_claude_checkout, directory) != target:
+                raise AgentConfigError
+            status = "ready"
+            return changed
+        except AgentConfigBusy:
+            status = "pending"
+            raise
+        finally:
+            if directory == slot.repo_path:
+                slot.workspace_trust_status = status
+                slot.workspace_trust_target = target if status == "ready" else None
+
+    async def _prepare_launch_workspace_trust(
+        self, db: AsyncSession, slot: AgentTeamSlot, directory: str,
+    ) -> bool:
+        binding = (await db.execute(select(
+            AgentTeamSlot.provider, AgentTeamSlot.repo_path, AgentTeamSlot.workspace_trust_status,
+        ).where(AgentTeamSlot.id == slot.id, AgentTeamSlot.preset_id == slot.preset_id))).one_or_none()
+        if binding is None or (binding.provider, binding.repo_path) != (slot.provider, slot.repo_path):
+            raise PlanConflictError("The slot workspace changed. Review a new launch plan.")
+        if slot.provider != "claude-code":
+            if directory == slot.repo_path and binding.workspace_trust_status == "ready":
+                return False
+            return await self._prepare_slot_workspace_trust(slot, directory)
+
+        try:
+            target = await asyncio.to_thread(resolve_claude_checkout, directory)
+        except AgentConfigError:
+            if directory == slot.repo_path:
+                slot.workspace_trust_status = "failed"
+                slot.workspace_trust_target = None
+            raise
+        # Dedicated factory slots share one agent account and one Claude trust file.
+        ready_slot = await db.scalar(select(AgentTeamSlot.id).where(
+            AgentTeamSlot.provider == "claude-code",
+            AgentTeamSlot.workspace_trust_status == "ready",
+            AgentTeamSlot.workspace_trust_target == target,
+        ).limit(1))
+        if ready_slot is None:
+            return await self._prepare_slot_workspace_trust(slot, directory, target=target)
+        if directory == slot.repo_path:
+            slot.workspace_trust_status = "ready"
+            slot.workspace_trust_target = target
+        return False
 
     async def delete_slot(self, db: AsyncSession, slot_id: int) -> AgentTeamPresetResponse:
         slot, preset = await self._lock_slot_and_preset(db, slot_id)
         if preset.leader_slot_id == slot.id:
             raise ValueError("leader_slot_replacement_required")
+        from app.services import factory_audit_service as audit
+
+        member_id = await db.scalar(select(MailTeamMember.id).where(
+            MailTeamMember.team_preset_id == preset.id, MailTeamMember.team_slot_id == slot.id,
+            MailTeamMember.participant_kind == "team_slot",
+        ).order_by(MailTeamMember.updated_at.desc(), MailTeamMember.id.desc()).limit(1))
+        if member_id is not None:
+            await audit.record_slot_change(
+                db, slot, before={"slot_member_id": member_id}, after={"slot_member_id": None},
+                source="agent_team_service.delete_slot", actor=audit.derive_actor(actor_kind="operator"),
+            )
         await self._move_sessions_to_repo_members(db, MailAgentSession.team_slot_id == slot.id)
         await db.delete(slot)
         preset.updated_at = datetime.utcnow()
@@ -1046,6 +1245,7 @@ class AgentTeamService:
             self._record_launch_item(db, launch_id, result)
             return result
 
+        prepared_trust: bool | None = None
         try:
             if prompt_override:
                 bootstrap_prompt = await self._bootstrap_prompt(
@@ -1063,6 +1263,8 @@ class AgentTeamService:
             elif slot.provider == PROVIDER_OPENCODE_CLI and options.mode != "resume":
                 # Synth City chooses the OpenCode session id so that resume is exact (#731).
                 options = SpawnCommandOptions(**{**options.__dict__, "session_id": new_opencode_session_id()})
+            if uses_agent_config(slot.provider):
+                prepared_trust = await self._prepare_launch_workspace_trust(db, slot, options.directory)
             spawned = spawn_session(
                 slot.provider,
                 options,
@@ -1074,6 +1276,7 @@ class AgentTeamService:
                     **({"SYNTH_CITY_TEAM_SLOT_ROLE": slot.role} if slot.role else {}),
                     **({"SYNTH_CITY_TEAM_SLOT_COLOR": slot.ui_color} if slot.ui_color else {}),
                 },
+                **({"workspace_trust_prepared": prepared_trust} if prepared_trust is not None else {}),
             )
             if slot.provider in {"claude-code", PROVIDER_OPENCODE_CLI} and options.session_id:
                 slot.launch_options = {**(slot.launch_options or {}), "session_id": options.session_id}
@@ -1082,13 +1285,20 @@ class AgentTeamService:
                 slot.launch_options = {key: value for key, value in (slot.launch_options or {}).items()
                                        if key not in {"session_id", "use_last"}}
                 slot.launch_mode = "plain"
-            trust_changed = bool(spawned.get("workspace_trust_changed"))
-            observation_message = ""
-            if slot.provider == "codex-cli" and options.mode != "resume":
-                observation_message = (
-                    ". Codex: restart needed for observation. "
-                    "Resume the saved rollout ID through Albiex Synth City after capture"
-                )
+            trust_changed = bool(prepared_trust or spawned.get("workspace_trust_changed"))
+            messages = ["Workspace trust prepared."] if trust_changed else []
+            messages.append("Session spawned. Waiting for Agent Mail registration.")
+            if slot.provider == "codex-cli":
+                if options.mode == "plain":
+                    messages.append("Codex activity will appear after its session is identified.")
+                elif options.mode == "fork":
+                    messages.append("Resume the saved Codex session to observe its activity.")
+            if "tools_on_launch_path" in spawned:
+                tools_status = spawned["tools_on_launch_path"]
+                if tools_status is False:
+                    messages.append("The factory tools directory is missing from the launch PATH.")
+                elif tools_status is None:
+                    messages.append("The factory tools directory could not be verified in the launch PATH.")
             result = AgentTeamLaunchResultItem(
                 slot_id=slot.id,
                 slot_name=slot.display_name,
@@ -1099,8 +1309,7 @@ class AgentTeamService:
                 session_name=spawned.get("session_name"),
                 tmux_target=spawned.get("tmux_target"),
                 pane_pid=spawned.get("pane_pid"),
-                message=("Workspace trust prepared. " if trust_changed else "")
-                        + "Session spawned; waiting for Agent Mail registration" + observation_message,
+                message=" ".join(messages),
                 workspace_trust_changed=trust_changed,
                 warnings=plan_item.warnings,
             )
@@ -1119,10 +1328,11 @@ class AgentTeamService:
                 status="failed",
                 provider=slot.provider,
                 repo_path=repo_path_override or slot.repo_path,
+                block_code=exc.code if isinstance(exc, AgentConfigError) else None,
                 error=str(exc),
-                workspace_trust_changed=bool(getattr(exc, "workspace_trust_changed", False)),
+                workspace_trust_changed=bool(prepared_trust or getattr(exc, "workspace_trust_changed", False)),
                 message=("Workspace trust prepared. Session spawn failed."
-                         if getattr(exc, "workspace_trust_changed", False) else None),
+                         if prepared_trust or getattr(exc, "workspace_trust_changed", False) else None),
                 warnings=plan_item.warnings,
             )
         self._record_launch_item(db, launch_id, result)
@@ -1199,15 +1409,18 @@ class AgentTeamService:
             )
         )
 
-    def _plan_slot(self, slot: AgentTeamSlot, *args: Any, **kwargs: Any) -> AgentTeamLaunchPlanItem:
-        item = self._plan_slot_item(slot, *args, **kwargs)
-        options = slot.launch_options or {}
+    def _configured_model(self, options: dict[str, Any]) -> str | None:
         bedrock_model = (
             self._clean_optional(options.get("bedrock_model"))
             if self._clean_optional(options.get("platform")) == PLATFORM_BEDROCK
             else None
         )
-        item.model = bedrock_model or self._clean_optional(options.get("model"))
+        return bedrock_model or self._clean_optional(options.get("model"))
+
+    def _plan_slot(self, slot: AgentTeamSlot, *args: Any, **kwargs: Any) -> AgentTeamLaunchPlanItem:
+        item = self._plan_slot_item(slot, *args, **kwargs)
+        options = slot.launch_options or {}
+        item.model = self._configured_model(options)
         item.reasoning_effort = self._clean_optional(options.get("reasoning_effort"))
         return item
 
@@ -1910,6 +2123,9 @@ class AgentTeamService:
             created_at=preset.created_at,
             updated_at=preset.updated_at,
             autonomy_enabled=preset.autonomy_enabled,
+            dispatch_paused=preset.dispatch_paused,
+            dispatch_pause_reason=preset.dispatch_pause_reason,
+            dispatch_paused_by=preset.dispatch_paused_by,
             leader_slot_id=preset.leader_slot_id,
             slots=[self._slot_response(slot) for slot in slots],
         )
@@ -1933,7 +2149,9 @@ class AgentTeamService:
             launch_options=slot.launch_options or {},
             area_labels=slot.area_labels,
             expertise=slot.expertise,
+            capability_tier=slot.capability_tier,
             warnings=self._slot_launch_warnings(slot.provider, slot.launch_options or {}),
+            workspace_trust_status=slot.workspace_trust_status if uses_agent_config(slot.provider) else None,
             enabled=slot.enabled,
             created_at=slot.created_at,
             updated_at=slot.updated_at,
@@ -1951,10 +2169,10 @@ class AgentTeamService:
             raise ValueError("Agent team slot not found")
         return slot
 
-    async def _lock_preset_for_slot_mutation(
+    async def _lock_preset_for_mutation(
         self, db: AsyncSession, preset_id: int
     ) -> AgentTeamPreset:
-        """Serialize slot changes with authority assignment before reading state."""
+        """Serialize protected preset and slot mutations before reading state."""
         if db.get_bind().dialect.name != "sqlite":
             raise ValueError("leader_assignment_protection_unavailable")
         if not db.in_transaction():
@@ -1986,7 +2204,7 @@ class AgentTeamService:
         )).scalar_one_or_none()
         if preset_id is None:
             raise ValueError("Agent team slot not found")
-        preset = await self._lock_preset_for_slot_mutation(db, preset_id)
+        preset = await self._lock_preset_for_mutation(db, preset_id)
         slot = (await db.execute(
             select(AgentTeamSlot).where(
                 AgentTeamSlot.id == slot_id,
@@ -2093,6 +2311,7 @@ class AgentTeamService:
             "launch_options": launch_options,
             "area_labels": self._clean_area_labels(slot.area_labels),
             "expertise": self._clean_optional(slot.expertise),
+            "capability_tier": slot.capability_tier,
             "enabled": slot.enabled,
         }
 

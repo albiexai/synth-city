@@ -18,7 +18,10 @@ def settings_file(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_install_keeps_existing_servers_and_hooks(settings_file):
+@pytest.mark.invariant
+async def test_install_keeps_existing_servers_and_hooks_and_creates_a_versioned_file(
+        settings_file, tmp_path, monkeypatch):
+    # Scenario: install keeps existing servers and hooks (was test_install_keeps_existing_servers_and_hooks)
     other_hook = {"hooks": [{"type": "command", "command": "/usr/bin/true"}]}
     settings_file.write_text(json.dumps({"schema_version": 1, "tui": {"theme": "dark"},
         "mcpServers": {"mine": {"transport": "stdio", "command": "x"}},
@@ -38,12 +41,13 @@ async def test_install_keeps_existing_servers_and_hooks(settings_file):
     assert "albiex-synth-city-mail" not in doc["mcpServers"] and doc["hooks"]["SessionStart"] == [other_hook]
     assert "UserPromptSubmit" not in doc["hooks"]
 
-
-@pytest.mark.asyncio
-async def test_install_creates_a_versioned_file(settings_file):
+    # Scenario: install creates a versioned file (was test_install_creates_a_versioned_file)
+    fresh_dir = tmp_path / "fresh"
+    monkeypatch.setenv("MUSE_CONFIG_DIR", str(fresh_dir))
+    fresh_settings_file = fresh_dir / "settings.json"
     status = await svc.apply_muse_install(None)
-    assert json.loads(settings_file.read_text())["schema_version"] == 1
-    assert status.muse_settings_path == str(settings_file)
+    assert json.loads(fresh_settings_file.read_text())["schema_version"] == 1
+    assert status.muse_settings_path == str(fresh_settings_file)
 
 
 @pytest.mark.asyncio
@@ -68,6 +72,7 @@ def test_readiness_needs_the_mcp_entry_and_both_hooks():
     assert configuration_readiness("muse-cli", "Muse Code", True, missing).state == "blocked"
 
 
+@pytest.mark.invariant
 def test_hook_session_key_uses_the_muse_prefix():
     from app.api.v1.agent_mail import _hook_provider, _hook_session_key
     payload = {"provider": "muse-cli", "session_id": "01a13be9-b3fa-79f3-941d-e49637f03184"}

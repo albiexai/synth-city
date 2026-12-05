@@ -26,6 +26,7 @@ from app.models.github_work_progress_schemas import (
 from mcp_shim.work_remaining_protocol import RemainingReport, ReportContext, parse_report, public_generation, report_reason
 from app.services.github_client import GithubClientResponseError, github_client
 from app.services.github_coordination_service import hold_code
+from app.services.github_dispatch_service import dispatch_ref_contains_private_binding
 from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
 from app.services.github_work_item_projection import _load_work_item_authority
 from app.services.github_work_progress_observation import (
@@ -277,7 +278,8 @@ class GithubWorkProgressService:
         return result
 
     async def summary(self, db: AsyncSession, item_id: int, *,
-                      validity_seconds: int = _CACHE_SECONDS) -> GithubWorkProgressResponse | None:
+                      validity_seconds: int = _CACHE_SECONDS,
+                      record_snapshot: bool = True) -> GithubWorkProgressResponse | None:
         rows = await self._rows(db, item_id)
         if rows is None:
             return None
@@ -326,55 +328,56 @@ class GithubWorkProgressService:
                 # is incomplete. Its times and values remain historical.
                 if publication.state != "current" and matching is not None:
                     publication = _historical(matching, publication.reason or "snapshot_unavailable")
-                # The facts are advisory. Write only our cache row, conditional
-                # on the exact registered item and lease still being current.
-                guard = exists(select(GithubWorkItem.id)
-                    .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
-                    .join(GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id)
-                    .where(
-                        GithubWorkItem.id == item_id,
-                        GithubWorkItem.created_at == started_created_at,
-                        GithubWorkItem.dispatch_nonce == identity["dispatch_nonce"],
-                        GithubWorkItem.owner_slot_id == identity["owner_slot_id"],
-                        GithubWorkItem.dispatch_head_ref == identity["head_ref"],
-                        GithubWorkItem.active_scope_revision == identity["scope_revision"],
-                        TeamGithubScope.id == identity["scope_id"],
-                        TeamGithubScope.repo_owner == identity["repo_owner"],
-                        TeamGithubScope.repo_name == identity["repo_name"],
-                        TeamGithubScope.repo_path == identity["repo_path"],
-                        GithubWorkspace.id == identity["workspace_id"],
-                        GithubWorkspace.path == identity["workspace_path"],
-                        GithubWorkspace.kind == identity["workspace_kind"],
-                        GithubWorkspace.leased_at == leased_at,
-                        GithubWorkspace.lease_token == lease,
-                    ))
-                data = publication.model_dump(mode="json")
-                data["_remaining_report"] = remaining_packet
-                table = GithubWorkProgressSnapshot.__table__
-                try:
-                    if snapshot is None:
-                        statement = insert(table).from_select(
-                            ["work_item_id", "observed_at", "identity", "observation"],
-                            select(literal(item_id), literal(now.replace(tzinfo=None)),
-                                   literal(identity, type_=JSON), literal(data, type_=JSON))
-                            .where(guard, ~exists(select(table.c.work_item_id)
-                                .where(table.c.work_item_id == item_id))),
-                        )
-                    else:
-                        statement = update(table).where(
-                            table.c.work_item_id == item_id, guard,
-                            table.c.observed_at <= now.replace(tzinfo=None),
-                        ).values(observed_at=now.replace(tzinfo=None),
-                                 identity=identity, observation=data)
-                    changed = await db.execute(statement)
-                    if changed.rowcount != 1:
+                if record_snapshot:
+                    # The facts are advisory. Write only our cache row, conditional
+                    # on the exact registered item and lease still being current.
+                    guard = exists(select(GithubWorkItem.id)
+                        .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+                        .join(GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id)
+                        .where(
+                            GithubWorkItem.id == item_id,
+                            GithubWorkItem.created_at == started_created_at,
+                            GithubWorkItem.dispatch_nonce == identity["dispatch_nonce"],
+                            GithubWorkItem.owner_slot_id == identity["owner_slot_id"],
+                            GithubWorkItem.dispatch_head_ref == identity["head_ref"],
+                            GithubWorkItem.active_scope_revision == identity["scope_revision"],
+                            TeamGithubScope.id == identity["scope_id"],
+                            TeamGithubScope.repo_owner == identity["repo_owner"],
+                            TeamGithubScope.repo_name == identity["repo_name"],
+                            TeamGithubScope.repo_path == identity["repo_path"],
+                            GithubWorkspace.id == identity["workspace_id"],
+                            GithubWorkspace.path == identity["workspace_path"],
+                            GithubWorkspace.kind == identity["workspace_kind"],
+                            GithubWorkspace.leased_at == leased_at,
+                            GithubWorkspace.lease_token == lease,
+                        ))
+                    data = publication.model_dump(mode="json")
+                    data["_remaining_report"] = remaining_packet
+                    table = GithubWorkProgressSnapshot.__table__
+                    try:
+                        if snapshot is None:
+                            statement = insert(table).from_select(
+                                ["work_item_id", "observed_at", "identity", "observation"],
+                                select(literal(item_id), literal(now.replace(tzinfo=None)),
+                                       literal(identity, type_=JSON), literal(data, type_=JSON))
+                                .where(guard, ~exists(select(table.c.work_item_id)
+                                    .where(table.c.work_item_id == item_id))),
+                            )
+                        else:
+                            statement = update(table).where(
+                                table.c.work_item_id == item_id, guard,
+                                table.c.observed_at <= now.replace(tzinfo=None),
+                            ).values(observed_at=now.replace(tzinfo=None),
+                                     identity=identity, observation=data)
+                        changed = await db.execute(statement)
+                        if changed.rowcount != 1:
+                            await db.rollback()
+                            publication = _historical(matching, "changed_during_read")
+                        else:
+                            await db.commit()
+                    except (IntegrityError, OperationalError):
                         await db.rollback()
-                        publication = _historical(matching, "changed_during_read")
-                    else:
-                        await db.commit()
-                except (IntegrityError, OperationalError):
-                    await db.rollback()
-                    publication = _historical(matching, "snapshot_unavailable")
+                        publication = _historical(matching, "snapshot_unavailable")
         # End any old read snapshot. Every path receives one coherent final
         # item/scope/preset/workspace/approval projection after asynchronous work.
         if db.in_transaction():
@@ -466,6 +469,12 @@ class GithubWorkProgressService:
             valid_until = min(valid_until, _utc(publication.observed_at) + timedelta(seconds=validity_seconds))
         if continuation_deadline is not None:
             valid_until = min(valid_until, _utc(continuation_deadline))
+        # Filter against the identity that produced the observation, including
+        # when the current attempt changed during an awaited check read.
+        if publication.destination_url and dispatch_ref_contains_private_binding(
+            started_identity["head_ref"], started_identity["dispatch_nonce"],
+        ):
+            publication = publication.model_copy(update={"destination_url": None})
         return GithubWorkProgressResponse(
             work_item_id=item_id, dispatch_nonce=item.dispatch_nonce,
             owner_slot_id=item.owner_slot_id, checked_at=datetime.now(timezone.utc),

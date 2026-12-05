@@ -10,7 +10,7 @@ A route with **Operator token** access accepts only the operator token; a sessio
 
 | Class | Route | Access | Behavior |
 | --- | --- | --- | --- |
-| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}` | None | Reads local records and a bounded scheduler observation |
+| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns` | None | Reads local records and a bounded scheduler observation |
 | Safe observation | GET `/api/v1/factory/metrics` | None | Reads ledger aggregates |
 | Protected observation | GET `/api/v1/factory/audit-events` | Operator token | Reads ledger history |
 | Protected observation | POST `/api/v1/factory/setup-preflight` | Operator token | Checks the checkout, GitHub access, labels, base branch and selected authentication presence; creates or changes no records |
@@ -33,8 +33,11 @@ All paths below begin with `/api/v1/factory`. These GET routes read local factor
 | GET `/overview` | Selected work counts, configured automation and observed intake |
 | GET `/work-items` | Paginated safe work projections and complete filtered counts |
 | GET `/work-items/{item_id}` | One safe work projection |
-| GET `/repositories` | Paginated watched scopes with intake, poll and overlap observations |
-| GET `/repositories/{scope_id}` | One watched scope observation |
+| GET `/repositories` | Paginated repository scopes with intake, poll and overlap observations |
+| GET `/repositories/{scope_id}` | One repository scope observation |
+| GET `/campaigns` | Paginated campaigns with their repositories and recorded issue counts (see [Campaigns list](#campaigns-list)) |
+| GET `/campaigns/{campaign_id}/health` | Item time, cost and the last-four-hours bottleneck for the Overview health block (see [Campaign health](#campaign-health)) |
+| GET `/campaigns/{campaign_id}/snapshot` | The campaign header and its full snapshot for the live campaign page (see [Campaign snapshot](#campaign-snapshot)) |
 
 ## Filters and pagination
 
@@ -44,10 +47,15 @@ For work counts/lists, provider matches the assigned owner's currently configure
 
 The work list also accepts `category`: `all` (default), `queued`, `active`, `review`, `attention`, `finished` or `unknown`. Both lists accept `limit` from 1 to 100 (default 50) and optional `cursor`. Details accept their path ID, without list filters or pagination.
 
-List records sort by updated timestamp descending, then ID descending. Treat the cursor as opaque; pass `next_cursor` back with the same filters and list type. A changed filter, malformed cursor or incompatible cursor requires a fresh request from the start. A response's count/list/authority reads share a database snapshot; subsequent pages can observe later changes. `updated_at` describes a persisted record update, not an execution heartbeat.
+Pass `issue_number` to search the work list by exact GitHub issue number, not Factory work item ID. It combines with the other filters. Since issue numbers are local to a repository, more than one work item can match.
+
+The workboard defaults to `sort=updated`: most recently updated first, higher Factory ID first on ties. `sort=status` groups by the displayed category: attention, review, active, queued, waiting, split, deferred, finished, then unknown. Split parents and deliberate holds sort as split and waiting, never as attention. An item that a milestone move ended sorts as deferred, never as finished (#1937). `sort=priority` puts the smallest recorded `priority:N` first (1–9999), then items without a recorded priority. Both alternative sorts break ties by update time and Factory ID, newest first. Ordering applies to the complete filtered set, before pagination; it does not change dispatch order. An owner-filtered queued list keeps its dispatch-queue order by default. Repository lists retain update-time order.
+
+Treat the cursor as opaque; pass `next_cursor` back with the same filters, sort and list type. Changing any of them requires starting from the first page. A response's count/list/authority reads share a database snapshot; subsequent pages can observe later changes. `updated_at` describes a persisted record update, not an execution heartbeat.
 
 ```text
 GET /api/v1/factory/work-items?team_id=1&category=attention&limit=50
+GET /api/v1/factory/work-items?issue_number=1574&team_id=1
 GET /api/v1/factory/repositories?provider=codex-cli&limit=50
 ```
 
@@ -61,13 +69,15 @@ Successful responses include `schema_version: 1` and UTC ISO-8601 `generated_at`
 | --- | --- |
 | Overview | `filters`, `counts`, `automation` |
 | Work list | `filters`, `total`, `has_more`, `next_cursor`, `counts`, `items` |
-| Work detail | `work_item` |
+| Work detail | `work_item`, optional `initial_path_comparison` |
 | Repository list | `filters`, `total`, `has_more`, `next_cursor`, `repositories` |
 | Repository detail | `repository` |
 
 `total` and category counts describe the full selected dataset before pagination, including the selected category. Repository total counts scopes, not distinct GitHub names. `next_cursor` is null exactly when `has_more` is false.
 
-Work projections contain an allowlisted `item`, team/repository context, category, nullable owner/approver/waiting/workspace, separate owner and approver session associations, policy, action observations and typed link hints. Basic details do not expand the private legacy payload. Dispatch nonces/head identity, host workspace paths, credentials/hashes, private commands and freeform recovery summaries are omitted. Last verified SHA is nullable and belongs only to the displayed PR; it is null for diagnostic execution. Treat titles and raw statuses as display text.
+Work projections contain an allowlisted `item`, team/repository context, category, nullable owner/approver/waiting/workspace, separate owner and approver session associations, policy, action observations and typed link hints. Dispatch nonces, assigned branch refs, host workspace paths, credentials/hashes, private commands and freeform recovery summaries are omitted. Last verified SHA is nullable and belongs only to the displayed PR; it is null for diagnostic execution. Treat titles and raw statuses as display text.
+
+Work detail includes `initial_path_comparison` when a complete first-plan comparison is current. It contains the PR head and base SHAs, changed repository-relative files grouped as `in_scope`, `approved_companions`, and `outside_scope`, and an outside-scope note when applicable. Inside and outside refer to the work item scope.
 
 ## Status and action meaning
 
@@ -94,11 +104,11 @@ The legacy association state and protected action predicates retain their separa
 
 ## Repository intake and overlap
 
-Each repository projection is one scope. Team automation and scope enablement determine configured enablement. Effective intake is eligible, blocked or unknown based on that configuration plus normal/recovery-only/unknown runtime mode, running/stopped/unknown scheduler state and whether its job is scheduled. Runtime has its own observation timestamp, distinct from response generation. Configuration alone does not prove intake is running.
+Each repository projection is one repository scope. Team automation and scope enablement determine configured enablement. Effective intake is eligible, blocked or unknown based on that configuration plus normal/recovery-only/unknown runtime mode, running/stopped/unknown scheduler state and whether its job is scheduled. Runtime has its own observation timestamp, distinct from response generation. Configuration alone does not prove intake is running.
 
 Polling freshness is fresh, stale, never_polled, suspended or unknown. Stale means an eligible scope's last poll is older than twice the configured interval. Blocked or paused intake suspends freshness; unknown runtime remains unknown. Overview stale/never-polled counts include eligible intake only.
 
-Overlap warns when enabled teams/scopes share a normalized GitHub repository and dispatch label. It checks local scopes outside the selected filters and returns safe other scope IDs. A warning neither merges work records nor arbitrates dispatch ownership.
+Overlap warns when other enabled repository scopes, in any team, have the same GitHub repository (owner and name, case ignored) and the same dispatch label. It checks local scopes outside the selected filters and returns safe other scope IDs. A warning neither merges work records nor arbitrates dispatch ownership.
 
 ## Errors
 
@@ -159,6 +169,75 @@ The following overview comes from checked-in disposable fixtures, not a live fac
 ```
 
 Complete nested schemas, nullable fields and bounded reason mappings are in `backend/app/models/factory_schemas.py` and `backend/tests/factory/fixtures/v1/`. The checked-in fixtures are synthetic examples of this versioned contract.
+
+## Campaigns list
+
+`GET /api/v1/factory/campaigns` lists the campaigns of every team for Insights, Retrospectives. It reads the database and the snapshot cache in memory. It never calls GitHub and never builds, refreshes or freezes a snapshot.
+
+Query: `team_id`, `scope_id` (the same filters as the other routes), `status` (`live`, `finished` or `all`, the default), `limit` (1 to 100) and `cursor`. A `scope_id` keeps every campaign whose repositories include that repository's owner and name, in any team. A `scope_id` that does not belong to `team_id` returns 422. A bad `status` or `cursor` returns 422, and a `scope_id` or `team_id` that does not exist returns 404.
+
+Each row has the team (`null` after the team was retired), the selector, the status (`active`, `finishing` or `finished`), the start and finish times, `merged` and `in_scope`, the `repositories` with their issue counts, and the `source` of the counts. A `team_id` selects the current lifetime of that team only: a campaign of an earlier team with the same id is not listed.
+
+`merged` and `in_scope` keep the snapshot's own `coverage`, `unknown_count` and `reasons`. A value with `coverage` `partial` is a known count with some outcomes still unknown, for example a closed issue with no recorded delivery.
+
+- **Count source.** The latest frozen snapshot, else the last live snapshot built in this process, else none. `source.kind` is `frozen` or `live`. `source.as_of` is the cutoff that the counts describe, taken from the snapshot itself. For a frozen snapshot, `source.frozen_at` is when that version was stored. The list never refreshes a count.
+- **Unknown is never zero.** A number that is not recorded is `null` with a `reason`: `not_read_yet` (a live campaign with no snapshot yet, which still names the team's repositories), `incomplete_read` (a repository could not be read), `membership_read_after_cutoff`, `departure_after_cutoff` or `delivery_after_cutoff` (a gap at the cutoff leaves every repository count unknown, as it does the total), `repository_added_after_snapshot` (a live campaign covers a repository that the last snapshot does not list), `no_repositories_watched` (a live campaign whose team watches no repository now, or a frozen snapshot that recorded an empty repository list with a known zero total and full coverage; this is known, not missing evidence, so a repository filter neither keeps nor hides it), `snapshot_without_repository_counts` (a snapshot made before the counts existed), or `no_snapshot` (a finished campaign with no snapshot).
+- **Before recording.** A campaign gets `before_recording` instead of `no_snapshot` only when the recording marker exists and the campaign began before it. A missing snapshot alone never says it. `finished_before_recording` counts only finished campaigns that ended before the marker. `recording_began_at` is the marker itself, the date this factory began recording (per factory, from its first start of v4.4), or `null` when there is none. The list line shows it.
+- **Repository filter.** A campaign whose repositories are unknown is not kept by a `scope_id` filter. `hidden_unknown_repositories` counts the ones that the `status` filter would show. A live campaign covers exactly the repositories its team watches now, never an older snapshot's list: it stays under a repository that was added after its last snapshot, with an unknown count, and it lists none when the team watches none.
+
+`GET /api/v1/factory/campaigns/{campaign_id}/bottlenecks` returns the same read-only ranking input for
+the campaign page and Overview panel. It reads the latest frozen snapshot for a finished campaign. For a live
+campaign it uses the campaign snapshot service and its short cache.
+
+- `bottlenecks.whole_campaign` is labelled **Whole campaign**. `bottlenecks.last_four_hours` is labelled
+  **Last 4 hours**, with a start no earlier than the campaign start. Each includes the actual start and cutoff.
+- `stages` contains the waiting and process stages that meet both thresholds. A required check is ranked
+  by repository, recorded app and name. Review is ranked per verifier. Time uses the shared stage credits
+  after clipping to the window. It excludes active and unaccounted time. `share` is a fraction of recorded
+  waiting and process credits.
+- `items` on a stage counts distinct issues with credited time. Retries do not increase that count. The
+  thresholds are 5 issues and 10% inclusive. Each stage includes its median credited seconds per issue.
+  A complete read with no qualifying stage has state `below_thresholds` and names the largest observed stage,
+  when one exists. That stage can have `small_sample` set.
+- `coverage` and `unknown_reasons` describe the underlying evidence. Partial values describe recorded data.
+  Both windows carry the campaign attribution gaps. Credited time for an unidentified actor contributes to
+  the denominator and leaves actor coverage partial. Missing time is `null`. A partial read with no
+  qualifying stage has state `unknown`. A fully recorded quiet window reports zero time and zero items.
+- `diagnosis` on each ranked stage, and on each window's `largest_observed`, says what the starter rules found (#1258). `rules` lists each rule that applies to the stage's kind: a required check has rules 3, 4 and 5, a decision wait has rule 1, and an effort or ceiling wait has rule 2. Each entry has the `condition` the page shows when it fires and a `state` of `fired`, `not_fired` or `not_evaluable`. It also has the `lever`, the kind of fix (`standing_decision`, `setting` or `repository_change`), with a `lever_name` that says what the fix acts on and never gives a value or a repository-specific change. `evidence` gives counts with their n, unit, window and coverage. A `reason` explains why a rule can't be evaluated, and an incomplete count is never reported as `not_fired`. When no rule fired, `investigate_actor` names the stage's responsible actor, for "Investigate". Rule 4 (a flaky check: 3 or more distinct pull-request heads each show a failure followed by a pass for the same check) uses the campaign's check outcome for that check, with its coverage as recorded. When check apps with different ids share the stage's name, it is `not_evaluable` with `check_identity_ambiguous`, because per-app counts can't show the distinct heads. Rule 3 (one required check takes 25% or more of item time across 10 or more items, #1495) divides the stage's credited time by the campaign's item time. It is evaluated only when the CI section's `item_time_share` has full coverage; otherwise it is `not_evaluable` with `item_time_share_unavailable`, followed by the share's recorded reasons. It also needs exactly one required check behind the stage. When check apps with different ids share the stage's name, it is `not_evaluable` with `check_identity_ambiguous`, because the stage's time and item count would pool them. Both thresholds are compared exactly, from the recorded microseconds, without floating-point rounding: a share of exactly 25% fires, and any recorded shortfall does not, down to a fraction of a microsecond in a split credit. Rule 5's twice-the-median test is exact in the same way. When those exact values aren't available, the rule is `not_evaluable` with `exact_credit_unavailable` or `exact_queue_unavailable`; they are not stored, so the stored diagnosis is what a frozen snapshot shows. Rule 5 (the median queue time with 3 or more pull requests running checks is at least twice the median with one, #1495) uses `ci.queue_under_load`. Those medians come from GitHub Actions jobs only, so a check from another app is `not_evaluable` with `queue_not_reported_by_check_app`. A median that is unknown or has partial coverage is `not_evaluable` (`queue_load_unknown`, `queue_load_partial`), because a partial median is no bound either way. Rule 1 (small correction batches take 25% or more of waiting time across 5 or more items, #1496) applies to the Leader's decision stage; another actor's is `not_evaluable` with `not_a_leader_decision`. A correction batch is a continuation or scope-amendment request made after the item's latest exact-head or revision review required changes. It is small when its approved path set adds 2 or fewer paths to the preceding approved revision's set. The rule compares exact time from recorded microseconds against the campaign's waiting-on-someone time, and that time must be fully recorded, or it is `not_evaluable` with `waiting_time_unavailable`. A wait whose request kind or path baseline isn't recorded can only add to the share: a recorded share that already reaches 25% fires, and otherwise the rule is `not_evaluable` with `wait_kind_not_recorded`, never `not_fired`. Its evidence is the small-correction share and the share of waits of unrecorded kind, each with its item count. Rules 1 to 5 use the campaign's evidence, so in the last-4-hours window they are `not_evaluable` with `evidence_whole_campaign_only`. Rule 2 (recorded factory-caused intervals take 20% or more of the attempt time of an item that reached its effort limit or ceiling, #1497) applies to the effort and ceiling stages. An attempt reached its limit at its first effort or ceiling wait, and its attempt time runs from dispatch to that moment. Its factory-caused time is the union, counted once, of its provider-blocked intervals, its owner-observation waits and pauses, and the `poll_rolled_back` window of its repository, compared exactly. The rule fires when any such item reaches 20%. When one has no factory interval recorded in its window, the rule is `not_evaluable` with `factory_intervals_not_recorded` rather than `not_fired`, and with no item at its limit it is `not_evaluable` with `limit_not_reached`. The findings table keeps one `poll_rolled_back` row per repository, so only the latest window is known. Snapshots frozen before v9 have no `diagnosis`, those frozen before v10 keep rules 3 and 5 as pending, those frozen before v11 keep rule 1 as pending, and those frozen before v12 keep rule 2 as pending.
+- The optional `previous_top` query parameter takes the exact top stage's `key` from the caller's last complete
+  whole-campaign view. Use an empty string when that view had no qualifying stage. Omit it on the first visit.
+  `new_since_last_visit` is `null` without a comparison or when current coverage is incomplete. The client
+  owns visit persistence and should keep it scoped to the campaign.
+
+The response also has `total`, `counts` (`live` and `finished`, before the `status` filter), `has_more` and `next_cursor`.
+
+### Campaign health
+
+`GET /api/v1/factory/campaigns/{campaign_id}/health` returns what the Overview campaign health block shows. It is read only and applies nothing. A finished campaign reads its latest frozen snapshot and builds nothing. A live campaign uses the campaign snapshot service and its short cache, as the bottleneck route does.
+
+- `source` is `live`, `frozen` or `unavailable` (a finished campaign with no snapshot). `as_of` is the cutoff that the numbers describe.
+- `item_time` is the snapshot's item time by size band: for each band, the delivered items, the timed items, the median and the p85 in seconds, `small_sample`, `coverage` and `unknown_reasons`. When it is missing, `item_time` is `null` and `item_time_reason` says why (`no_snapshot` or `snapshot_without_item_time`).
+- `bottleneck` is the `last_four_hours` window of the ranking, with the window label, its start and cutoff, and its stages. When it is missing, `bottleneck` is `null` and `bottleneck_reason` says why.
+- `cost` is the API-equivalent cost so far, with what it covers: `value_usd`, `coverage` (`full`, `partial` or `unavailable`), `members_total`, `members_known`, `unknown_members` (a member and a reason each), `prices_as_of` and `reasons`. Unknown is never zero: `value_usd` is `null` when nothing can be said.
+- **The cost section (for #1250).** The route reads an optional `cost` section of the snapshot payload and passes it through in that shape. No snapshot has the section yet, so the route returns `value_usd: null`, `coverage: unavailable` and `reasons: ["cost_not_recorded"]`. When the cost headline adds a `cost` section to the snapshot with those fields, the Overview block shows the value, a partial badge and "covers N of M members" with no change to the route or the block. A section that does not fit the shape reads `cost_section_invalid`.
+
+### Campaign snapshot
+
+`GET /api/v1/factory/campaigns/{campaign_id}/snapshot` returns what the live campaign page shows: the campaign header and its full snapshot. It is read only. It writes no row and applies nothing. A finished campaign reads its latest frozen version and builds nothing. A live or finishing campaign uses the campaign snapshot service and its short cache, as the bottleneck and health routes do.
+
+- `campaign` is the header: `id`, `selector`, `status` (`active`, `finishing` or `finished`), `started_at`, `finished_at` and `team` (its `id` and `name`). `team` is `null` when the campaign's team was retired.
+- `source` is `live`, `frozen` or `unavailable`. `frozen_at` is when the frozen version was stored. It is `null` for the other two sources.
+- `snapshot` is the full snapshot, or `null`. It has the counts, `item_time`, `time_went`, `bottlenecks`, `flow`, `size`, `ci` and `friction`. A version stored before a section existed has that section as `null`. An absent section is never an empty or a zero one.
+- `reason` says why `snapshot` is `null`: `no_snapshot` (a finished campaign with no stored version) or `snapshot_invalid` (the stored version cannot be read). It is `null` when there is a snapshot.
+- An id that is not between 1 and 2^63−1 returns 422. An unknown campaign returns 404.
+
+**One repository.** The optional query parameter `repository` (`owner/name`, not case-sensitive) restricts the read to one repository of a campaign that watches several (#1254). The membership is cut to that repository before the snapshot is built, so every section that reads the members is recalculated by the same rules as the campaign's: the counts, `item_time`, `time_went`, `bottlenecks`, `flow`, the pull request and line counts in `size`, `ci` and `friction`'s merges and waits. The `repositories` list holds that repository only.
+
+- `scope` says what the read covers: `kind` is `campaign` or `repository`, `repository` is the name as the campaign spells it, and `team_wide` lists the field paths that a repository read does not split, because they belong to the team's members and the host: `cost`, `size.mail_messages`, `size.mail_by_role`, `size.team_size`, `size.model_changes`, `size.member_changes`, `metrics.rate_limited_seconds` and `friction.rate_limited_time`. In a campaign-wide read `team_wide` is empty.
+- A repository that the campaign does not watch returns 404 with `repository_not_in_campaign`. A malformed value (not `owner/name`, or longer than 200 characters) returns 422.
+- A finished campaign has only its campaign-wide frozen version. A repository read of it returns `source: unavailable`, no snapshot and `reason: repository_view_not_stored`. It never rebuilds from GitHub. When that frozen version lists every repository of the campaign with a complete read, a name that it does not list returns 404 `repository_not_in_campaign`. When it cannot establish the full set (an older version, or an incomplete read), the answer stays `unavailable`.
+- In a repository read, evidence that another repository recorded does not make this repository's figures unknown: a check run, a member error or a delivery is counted for the repository that it names. Evidence that names this repository, or whose repository cannot be established, keeps its uncertainty.
+- A repository read has its own short cache entry, so it never replaces the campaign-wide entry that the Overview and the list read.
 
 ## Audit events and delivery metrics
 

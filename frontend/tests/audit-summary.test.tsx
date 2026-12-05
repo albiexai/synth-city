@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { AuditSummary } from "../src/features/factory/AuditSummary";
 import type { MetricSample, MetricsWindow } from "../src/features/factory/auditApi";
 import {
@@ -42,7 +42,7 @@ const FULL = [
   sample("cost", null, { coverage: "unknown", unknown_reasons: ["no measured usage attribution"] }),
 ];
 
-describe("formatDuration", () => {
+describe("formatDuration", () => { // invariant
   it("never shows raw seconds", () => {
     expect(formatDuration(10181.0607665)).toBe("2 h 50 min");
     expect(formatDuration(20)).toBe("under 1 min");
@@ -53,17 +53,20 @@ describe("formatDuration", () => {
   });
 });
 
-describe("coverageSentence", () => {
-  it("says when recording started and how many days of the window have no data", () => {
-    expect(coverageSentence(metricsWindow())).toMatch(/^Recording started .*2026\. The first 5 days of this window have no data\.$/);
-  });
-
-  it("says the whole window has data only when every metric has full coverage", () => {
+describe("coverageSentence", () => { // invariant
+  it("says when recording started, how many days or hours have no data, and that the whole window has data only with full coverage", () => {
     const early = { available_interval_start: "2026-10-06T08:58:01.957644Z" };
+    expect(coverageSentence(metricsWindow())).toMatch(/^Recording started .*2026\. The first 5 days of this window have no data\.$/);
+    expect(coverageSentence(metricsWindow())).not.toMatch(/\d{4}-\d{2}-\d{2}T|\d{2}:\d{2}:\d{2}/);
     expect(coverageSentence(metricsWindow(early, [
       sample("delivered_in_window", 2),
       sample("merged_code_in_window", 2, { coverage: "full; sourced merged code pull requests" }),
     ]))).toMatch(/The whole window has data\.$/);
+    const short = metricsWindow({ available_interval_start: "2026-10-06T14:58:01.957644Z" });
+    expect(coverageSentence(short)).toMatch(/The first 6 hours of this window have no data\.$/);
+    expect(coverageSentence(metricsWindow({ instrumentation_start: null }))).toBe("Recording has not started. This window has no data.");
+    expect(coverageSentence(metricsWindow({ available_interval_start: null }))).toMatch(/This window has no data\.$/);
+    expect(coverageSentence(null)).toBe("Coverage is not loaded yet.");
   });
 
   it("does not claim whole-window data when any metric is partial, unknown or without coverage", () => {
@@ -82,27 +85,12 @@ describe("coverageSentence", () => {
     expect(coverageSentence(metricsWindow(early, [
       sample("delivered_in_window", 2, { coverage: undefined as unknown as string }),
     ]))).toMatch(/Some metrics do not have full coverage of this window\.$/);
-  });
-
-  it("states that coverage is not reported when a window has no metrics", () => {
-    const early = { available_interval_start: "2026-10-06T08:58:01.957644Z" };
     expect(coverageSentence(metricsWindow(early, []))).toMatch(/Metric coverage is not reported for this window\.$/);
   });
 
-  it("counts hours for a short gap, and handles no marker or no interval", () => {
-    const short = metricsWindow({ available_interval_start: "2026-10-06T14:58:01.957644Z" });
-    expect(coverageSentence(short)).toMatch(/The first 6 hours of this window have no data\.$/);
-    expect(coverageSentence(metricsWindow({ instrumentation_start: null }))).toBe("Recording has not started. This window has no data.");
-    expect(coverageSentence(metricsWindow({ available_interval_start: null }))).toMatch(/This window has no data\.$/);
-    expect(coverageSentence(null)).toBe("Coverage is not loaded yet.");
-  });
-
-  it("shows no ISO time and no interval notation", () => {
-    expect(coverageSentence(metricsWindow())).not.toMatch(/\d{4}-\d{2}-\d{2}T|\d{2}:\d{2}:\d{2}/);
-  });
 });
 
-describe("headlines", () => {
+describe("headlines", () => { // invariant
   it("states the results in plain words", () => {
     const results = Object.fromEntries(headlines(metricsWindow({}, FULL)).map((entry) => [entry.id, entry]));
     expect(results.delivered).toMatchObject({ value: "2", detail: "2 code PRs merged, 0 design" });
@@ -111,6 +99,7 @@ describe("headlines", () => {
     expect(results.recoveries.value).toBe("1");
     expect(results.retries).toMatchObject({ value: "0", detail: "0 implementation, 0 diagnostic" });
     expect(results.cost.value).toBe("not measured");
+    for (const entry of headlines(metricsWindow({}, FULL))) expect(entry.help.length, entry.id).toBeGreaterThan(20);
   });
 
   it("reads unknown, never 0, for a null or a missing value", () => {
@@ -125,18 +114,17 @@ describe("headlines", () => {
     expect(headlines(null)).toEqual([]);
   });
 
-  it("gives every headline a definition", () => {
-    for (const entry of headlines(metricsWindow({}, FULL))) expect(entry.help.length, entry.id).toBeGreaterThan(20);
-  });
 });
 
-describe("technical table helpers", () => {
+describe("technical table helpers", () => { // invariant
   it("keeps the values and formats only the duration and the missing ones", () => {
     expect(tableValue(sample("delivered_in_window", 3))).toBe("3");
     expect(tableValue(sample("delivered_in_window", 0))).toBe("0");
     expect(tableValue(sample("delivered_in_window", null))).toBe("unknown");
     expect(tableValue(sample("elapsed_attempt_duration", 10181.0607665))).toBe("2 h 50 min");
     expect(tableValue(sample("cost", null))).toBe("not measured");
+    expect(metricLabel("operator_interventions")).toBe("Director interventions");
+    expect(metricLabel("brand_new_metric")).toBe("brand new metric");
   });
 
   it("writes each distinct note once", () => {
@@ -151,13 +139,9 @@ describe("technical table helpers", () => {
     expect(notes.coverage).toEqual({ a: "partial", b: "partial", c: "full" });
   });
 
-  it("labels a metric in plain words and falls back for an unknown code", () => {
-    expect(metricLabel("operator_interventions")).toBe("Director interventions");
-    expect(metricLabel("brand_new_metric")).toBe("brand new metric");
-  });
 });
 
-describe("AuditSummary", () => {
+describe("AuditSummary", () => { // invariant
   it("shows the coverage sentence first, then every headline", () => {
     render(<AuditSummary metrics={metricsWindow({}, FULL)} />);
     const region = screen.getByRole("region", { name: "Delivery in this window" });
@@ -171,7 +155,7 @@ describe("AuditSummary", () => {
     expect(region.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}T|\bnull\b|[a-z]+_[a-z_]+/);
   });
 
-  it("opens and closes a definition with its button", () => {
+  it("opens and closes a definition with its button, and says that nothing is loaded yet", () => {
     render(<AuditSummary metrics={metricsWindow({}, FULL)} />);
     const button = screen.getByRole("button", { name: "About: Cost" });
     expect(button).toHaveAttribute("aria-expanded", "false");
@@ -180,9 +164,8 @@ describe("AuditSummary", () => {
     expect(screen.getByText(/no measured usage attribution, so it reports no cost/)).toBeInTheDocument();
     fireEvent.click(button);
     expect(screen.queryByText(/no measured usage attribution, so it reports no cost/)).not.toBeInTheDocument();
-  });
+    cleanup();
 
-  it("says that nothing is loaded yet", () => {
     render(<AuditSummary metrics={null} />);
     expect(screen.getByText("No results loaded yet.")).toBeInTheDocument();
     expect(screen.getByText("Coverage:").parentElement?.textContent).toContain("Coverage is not loaded yet.");

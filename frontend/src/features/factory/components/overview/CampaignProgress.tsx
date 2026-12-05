@@ -1,9 +1,16 @@
 import { Link } from "react-router-dom";
+import { formatServerTime } from "@/lib/serverTime";
 import type { AgentTeamPreset, AgentTeamSummary, CampaignUnderWayItem } from "@/types/agentTeams";
 import { RelativeTime } from "../RelativeTime";
 import { anchor } from "../styles";
-import { campaignHasContent } from "./campaign";
+import { campaignShown, finishedCampaigns } from "./campaign";
 import { CampaignBar } from "./CampaignBar";
+import { FinishedCampaigns } from "./FinishedCampaigns";
+import type { CampaignHealthResponse } from "@/types/factory";
+import type { ReadState } from "../../reads";
+
+/** A team's live campaign and the read of its health (#1256). A team row without one shows no health. */
+export type CampaignHealthRead = { campaignId: number; state: ReadState<CampaignHealthResponse> };
 
 function parentLabel(url: string | null) {
   const match = url ? /\/issues\/(\d+)\/?$/.exec(url) : null;
@@ -67,6 +74,12 @@ function CampaignCard({ preset, summary }: { preset: AgentTeamPreset; summary: A
         </p>
       </div>
       <CampaignBar campaign={c} />
+      {c.backlog_state === "available" && c.backlog_stale && c.backlog_observed_at && (
+        <p className="text-sm text-muted-foreground">
+          Backlog as of{" "}
+          <time dateTime={c.backlog_observed_at}>{formatServerTime(c.backlog_observed_at)}</time>
+        </p>
+      )}
       {c.backlog_state !== "available" && (
         <p role="note" className="text-sm text-muted-foreground">
           The backlog cannot be read, so Synth City shows only the work it has seen.
@@ -74,7 +87,7 @@ function CampaignCard({ preset, summary }: { preset: AgentTeamPreset; summary: A
       )}
       <div className="grid gap-4 md:grid-cols-3">
         <div className="space-y-2">
-          <Count label="Done" value={c.done_count} dot="bg-primary" />
+          <Count label="Done" value={c.done_count} dot="bg-success" />
           {c.latest_done.length === 0 && <p className="text-sm text-muted-foreground">Nothing is done yet.</p>}
           {c.latest_done.map((item) => (
             <p key={item.title} className="text-sm">
@@ -194,10 +207,10 @@ export function CampaignProgress({
 }) {
   const cards = presets.flatMap((preset, index) => {
     const summary = summaries[index];
-    return summary && (campaignHasContent(summary.campaign) || (summary.campaign?.dispatch_order?.length ?? 0) > 0)
-      ? [{ preset, summary }] : [];
+    return summary && campaignShown(summary.campaign) ? [{ preset, summary }] : [];
   });
-  if (cards.length === 0) return null;
+  const hasFinished = presets.some((_, index) => finishedCampaigns(summaries[index]?.campaign) > 0);
+  if (cards.length === 0 && !hasFinished) return null;
   return (
     <section aria-labelledby="progress-heading" className="space-y-2">
       <div className="flex items-baseline justify-between gap-3">
@@ -206,11 +219,14 @@ export function CampaignProgress({
         </h3>
         <Link className={anchor} to="/work">All work ›</Link>
       </div>
-      <div className="rounded-lg border bg-card">
-        {cards.map(({ preset, summary }) => (
-          <CampaignCard key={preset.id} preset={preset} summary={summary} />
-        ))}
-      </div>
+      {cards.length > 0 && (
+        <div className="rounded-lg border bg-card">
+          {cards.map(({ preset, summary }) => (
+            <CampaignCard key={preset.id} preset={preset} summary={summary} />
+          ))}
+        </div>
+      )}
+      <FinishedCampaigns presets={presets} summaries={summaries} />
     </section>
   );
 }

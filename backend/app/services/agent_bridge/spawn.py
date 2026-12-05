@@ -8,15 +8,22 @@ import subprocess
 import uuid
 from pathlib import Path
 
+from app.services.agent_config_client import AgentConfigError, uses_agent_config
 from app.services.providers import get_provider
 from app.services.providers.base import ProviderLaunchError, SpawnCommandOptions
 from app.services.providers.claude_code import ClaudeCodeProvider
+from app.services.providers.launch_contract import option_keys_for, reasoning_efforts_for, supports_bedrock
+from app.services.providers.pi_cli import pi_launch_model
 from app.services.providers.platform_env import build_platform_env
 from app.services.team_workspace_trust import prepare_workspace_trust
 
 logger = logging.getLogger(__name__)
 
 _spawned_sessions: dict[str, dict] = {}
+_LAUNCH_TOOLS_MARKER = "agent-tmux: launch-tools="
+_PANE_IDENTITY_FORMAT = "#{pane_pid}|#{pane_id}|#{window_index}.#{pane_index}"
+# Only display model identifiers, not free-form CLI arguments, URLs or account/profile ARNs.
+_DISPLAY_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/#+-]{0,255}")
 
 
 class SpawnSessionError(ValueError):
@@ -53,15 +60,43 @@ def _env_flags(env: dict[str, str]) -> list[str]:
     return flags
 
 
-def _parse_pane_pid(stdout: str) -> int | None:
-    """Read the pane pid tmux printed for `-F '#{pane_pid}'`."""
-    lines = (stdout or "").strip().splitlines()
-    if not lines:
-        return None
-    try:
-        return int(lines[0].strip())
-    except ValueError:
-        return None
+def _launch_metadata(provider_id: str, options: SpawnCommandOptions) -> dict[str, str]:
+    """Public settings selected by this launch, not inferred provider or billing state."""
+    metadata: dict[str, str] = {}
+    model = options.model
+    if options.platform == "bedrock" and supports_bedrock(provider_id):
+        metadata["platform"] = "bedrock"
+        if provider_id in {"claude-code", "codex-cli"} and options.bedrock_model:
+            model = options.bedrock_model
+    elif provider_id == "claude-code" and options.platform == "anthropic":
+        metadata["platform"] = "anthropic"
+    elif provider_id == "pi-cli":
+        metadata["platform"] = "openrouter"
+        model = pi_launch_model(model)
+    elif provider_id == "muse-cli":
+        metadata["platform"] = "meta"
+    elif provider_id == "antigravity-cli":
+        metadata["platform"] = "google"
+
+    if model and "model" in option_keys_for(provider_id):
+        if provider_id in {"claude-code", "muse-cli", "antigravity-cli"}:
+            model = model.strip()
+        if _DISPLAY_MODEL.fullmatch(model) and "arn:" not in model.lower() and "://" not in model:
+            metadata["model"] = model
+    if options.reasoning_effort in reasoning_efforts_for(provider_id):
+        metadata["reasoning_effort"] = options.reasoning_effort
+    return metadata
+
+
+def _launch_tools_feedback(stderr: str) -> tuple[bool | None, str]:
+    markers, diagnostics = [], []
+    for line in (stderr or "").splitlines():
+        if line.startswith(_LAUNCH_TOOLS_MARKER):
+            markers.append(line.removeprefix(_LAUNCH_TOOLS_MARKER))
+        else:
+            diagnostics.append(line)
+    status = {"present": True, "missing": False}.get(markers[0]) if len(markers) == 1 else None
+    return status, "\n".join(diagnostics)
 
 
 def spawn_session(
@@ -69,14 +104,17 @@ def spawn_session(
     options: SpawnCommandOptions,
     *,
     extra_env: dict[str, str] | None = None,
+    workspace_trust_prepared: bool | None = None,
 ) -> dict:
-    """Spawn a new provider CLI session inside tmux."""
+    """Spawn in tmux. A supplied helper result records whether trust changed."""
     provider = get_provider(provider_id)
     if isinstance(provider, ClaudeCodeProvider):
         directory = provider.resolve_directory(options)
         options = SpawnCommandOptions(**{**options.__dict__, "directory": directory})
 
     directory = _validate_directory(options.directory)
+    if workspace_trust_prepared is not None and Path(options.directory) != Path(directory):
+        raise AgentConfigError
     options = SpawnCommandOptions(**{**options.__dict__, "directory": directory})
     name = _session_name_for(directory)
     if provider.id == "claude-code" and options.mode == "worktree" and not options.worktree_name:
@@ -126,8 +164,11 @@ def spawn_session(
     if extra_env:
         env_flags += _env_flags(extra_env)
 
-    trust_changed = False
-    if extra_env and extra_env.get("SYNTH_CITY_TEAM_SLOT_ID"):
+    team_spawn = bool(extra_env and extra_env.get("SYNTH_CITY_TEAM_SLOT_ID"))
+    trust_changed = bool(workspace_trust_prepared)
+    if team_spawn and workspace_trust_prepared is None:
+        if uses_agent_config(provider.id):
+            raise AgentConfigError
         trust_changed = prepare_workspace_trust(provider.id, directory)
 
     try:
@@ -142,7 +183,7 @@ def spawn_session(
                 directory,
                 "-P",
                 "-F",
-                "#{pane_pid}",
+                _PANE_IDENTITY_FORMAT,
                 *env_flags,
                 shell_command,
             ],
@@ -150,30 +191,37 @@ def spawn_session(
             text=True,
             timeout=10,
         )
+        tools_status, stderr = _launch_tools_feedback(result.stderr) if team_spawn else (None, result.stderr)
         if result.returncode != 0:
-            raise SpawnSessionError(f"tmux new-session failed: {result.stderr.strip()}", trust_changed)
-        pane_pid = _parse_pane_pid(result.stdout)
+            raise SpawnSessionError(f"tmux new-session failed: {stderr.strip()}", trust_changed)
+        identity = re.fullmatch(r"([1-9][0-9]*)\|(%[0-9]+)\|([0-9]+\.[0-9]+)", result.stdout.strip())
     except FileNotFoundError:
         raise SpawnSessionError("tmux is not installed or not in PATH", trust_changed)
     except subprocess.TimeoutExpired:
         raise SpawnSessionError("tmux new-session timed out", trust_changed)
 
+    pane_pid = int(identity[1]) if identity else None
+    target = f"{name}:{identity[3]}" if identity else f"{name}:0.0"
     _spawned_sessions[name] = {
         "provider": provider.id,
         "mode": options.mode,
         "directory": directory,
         "worktree_name": options.worktree_name or (name if options.mode == "worktree" else None),
-        "platform": options.platform,
+        "tmux_target": target,
+        "pane_id": identity[2] if identity else None,
+        "pane_pid": pane_pid,
+        "launch_metadata": _launch_metadata(provider.id, options),
     }
 
     logger.info("Spawned %s session %s in %s (mode=%s)", provider.id, name, directory, options.mode)
     return {
         "provider": provider.id,
         "provider_display_name": provider.display_name,
-        "tmux_target": f"{name}:0.0",
+        "tmux_target": target,
         "session_name": name,
         "pane_pid": pane_pid,
         "workspace_trust_changed": trust_changed,
+        **({"tools_on_launch_path": tools_status} if team_spawn else {}),
         **({"session_id": options.session_id} if provider.id == "opencode-cli" else {}),
     }
 

@@ -5,12 +5,18 @@ from pathlib import Path
 import re
 import tomllib
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.invariant
 def test_all_application_version_fields_match_the_release_version():
     version = (ROOT / "VERSION").read_text().strip()
-    assert version == "4.3.0"
+    # The release version is the newest released CHANGELOG.md section, so a bump
+    # without release notes, or notes without a bump, fails here.
+    released = re.findall(r"^## \[(\d[^\]]*)\]", (ROOT / "CHANGELOG.md").read_text(), re.M)
+    assert released and version == released[0]
     package = json.loads((ROOT / "frontend/package.json").read_text())
     lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
     assert package["version"] == lock["version"] == lock["packages"][""]["version"] == version
@@ -25,6 +31,7 @@ def test_all_application_version_fields_match_the_release_version():
     assert Settings().app_name == "Albiex Synth City"
 
 
+@pytest.mark.invariant
 def test_release_notes_are_the_director_approved_master_prose():
     text = (ROOT / "CHANGELOG.md").read_text()
     match = re.search(r"^## \[4\.0\.0\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)

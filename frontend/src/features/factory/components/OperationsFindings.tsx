@@ -25,6 +25,7 @@ const REASON_WORDS: Record<string, string> = {
   item_skipped: "Skipped by verification, poll after poll",
   admission_missing: "A ready issue has no work item",
   poll_rolled_back: "A poll failed and its writes were discarded",
+  team_summary_overload: "Team summary observations are overloaded",
   findings_unreadable: "The findings could not be read",
 };
 

@@ -6,6 +6,7 @@ import subprocess
 from typing import Any
 
 from app.models.constants import SessionStatus
+from app.services.agent_bridge.spawn import get_spawned_sessions
 from app.services.providers import get_provider, get_providers
 from app.services.providers.base import AgentProvider
 
@@ -81,6 +82,14 @@ def _build_session_info_from_parts(
     provider: AgentProvider,
     team_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    record = get_spawned_sessions().get(session_name)
+    launch_metadata = None
+    if (
+        record and record["provider"] == provider.id
+        and record["tmux_target"] == target and record["pane_id"] == pane_id
+        and record["pane_pid"] is not None and str(record["pane_pid"]) == pid
+    ):
+        launch_metadata = record["launch_metadata"]
     return {
         "provider": provider.id,
         "provider_display_name": provider.display_name,
@@ -92,6 +101,7 @@ def _build_session_info_from_parts(
         "pid": pid,
         "status": SessionStatus.ACTIVE,
         **(team_context or {}),
+        **({"launch_metadata": launch_metadata} if launch_metadata else {}),
     }
 
 

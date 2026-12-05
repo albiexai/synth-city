@@ -5,6 +5,8 @@ signals every ``tmux attach-session`` on the host), and never contacts GitHub.
 These tests replace the cleanup with a recorder: they never run the real one.
 """
 
+from contextlib import nullcontext
+
 import httpx
 import pytest
 from pydantic_settings import BaseSettings
@@ -82,6 +84,63 @@ async def test_normal_instance_keeps_scheduler_and_relay_cleanup(monkeypatch, st
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_instance", [False, True], ids=["normal", "test-instance"])
+@pytest.mark.parametrize("failure", ["startup", "running", "shutdown"])
+async def test_lifespan_cleans_up_on_failure(monkeypatch, startup_calls, test_instance, failure):
+    monkeypatch.setattr(settings, "test_instance", test_instance)
+    service = main.github_rate_limit_service
+    previous_observer = service.window_observer
+
+    async def close_history():
+        assert service.window_observer is previous_observer
+        startup_calls.append("history_close")
+
+    async def dispose_engine():
+        startup_calls.append("engine_dispose")
+
+    history = SimpleNamespace(install_on_startup=nullcontext, marker_id=1, observe=object(), close=close_history)
+    monkeypatch.setattr(main, "GithubRateLimitHistory", lambda _: history)
+    monkeypatch.setattr(main, "engine", SimpleNamespace(dispose=dispose_engine))
+
+    if failure == "startup":
+        if test_instance:
+            start = main.test_instance_campaign_poller.start
+
+            async def fail_start():
+                await start()
+                raise RuntimeError("fixture startup")
+
+            monkeypatch.setattr(main.test_instance_campaign_poller, "start", fail_start)
+        else:
+            def fail_relay_cleanup():
+                startup_calls.append("relay_cleanup")
+                raise RuntimeError("fixture startup")
+
+            monkeypatch.setattr(pty_relay, "cleanup_orphaned_relays", fail_relay_cleanup)
+    elif failure == "shutdown":
+        shutdown = main.github_dispatch_scheduler.shutdown
+
+        async def fail_shutdown():
+            await shutdown()
+            raise RuntimeError("fixture shutdown")
+
+        monkeypatch.setattr(main.github_dispatch_scheduler, "shutdown", fail_shutdown)
+
+    with pytest.raises(RuntimeError, match=f"fixture {failure}"):
+        async with main.lifespan(main.app):
+            assert service.window_observer is history.observe
+            if failure == "running":
+                raise RuntimeError("fixture running")
+
+    started = ["campaign_start"] if test_instance else ["scheduler_start", "relay_cleanup"]
+    stopped = (["campaign_shutdown"] if test_instance else []) + [
+        "scheduler_shutdown", "close_all_relays", "history_close", "engine_dispose",
+    ]
+    assert startup_calls == ["init_db", *started, *stopped]
+    assert service.window_observer is previous_observer
+
+
 def _settings_from_environment() -> Settings:
     # The root conftest builds Settings() from defaults only. The instance
     # script sets TEST_INSTANCE in the environment, so read it the real way.
@@ -97,6 +156,7 @@ def test_test_instance_setting_reads_the_environment(monkeypatch):
     assert _settings_from_environment().test_instance is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_offline_transport_refuses_every_request_without_a_socket():
     client = github_http_client("https://api.github.com", Settings(_env_file=None, test_instance=True))
@@ -111,6 +171,7 @@ def test_normal_instance_uses_the_network_transport():
     assert not isinstance(client._transport, OfflineGithubTransport)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_client_is_offline_on_a_test_instance(monkeypatch):
     monkeypatch.setattr(settings, "test_instance", True)
@@ -120,6 +181,7 @@ async def test_github_client_is_offline_on_a_test_instance(monkeypatch):
         assert isinstance(http._transport, OfflineGithubTransport)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_app_auth_is_offline_on_a_test_instance():
     service = github_app_auth_service.GithubAppAuthService(
@@ -151,9 +213,10 @@ async def test_health_is_unchanged_on_a_normal_installation(monkeypatch):
     transport = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         body = (await client.get("/health")).json()
-    assert set(body) == {"name", "version", "status"}
+    assert set(body) == {"name", "version", "status", "read_admission"}
 
 
+@pytest.mark.invariant
 def test_run_identity_settings_stay_out_of_repr():
     configured = Settings(_env_file=None, test_instance_root="/tmp/x", test_instance_token="secret-token")
     assert "secret-token" not in repr(configured)

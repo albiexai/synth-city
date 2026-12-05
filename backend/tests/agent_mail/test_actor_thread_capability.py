@@ -121,6 +121,7 @@ async def _status(db, message_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6b_actor_reply_requires_owned_or_addressed_thread(client, db):
     """An actor refusal leaves member receipts and thread replies unchanged."""
     asker = await _member(db, "repo-alpha", "alpha")
@@ -137,6 +138,7 @@ async def test_6b_actor_reply_requires_owned_or_addressed_thread(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6d_actor_ack_moves_state_and_touches_no_member_evidence(client, db):
     """6d -- request_status moves; read_at/acked_at do not."""
     asker = await _member(db, "repo-alpha", "alpha")
@@ -162,6 +164,7 @@ async def test_6d_actor_ack_moves_state_and_touches_no_member_evidence(client, d
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6j_actor_ack_returns_200_not_500(client, db):
     """An eligible actor acknowledgement returns its authorized thread."""
     asker = await _member(db, "repo-alpha", "alpha")
@@ -180,6 +183,7 @@ async def test_6j_actor_ack_returns_200_not_500(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6k_actor_ack_moves_a_pending_handoff(client, db):
     """6k -- the transition acknowledge_external_request does NOT make."""
     sender = await _member(db, "repo-alpha", "alpha")
@@ -201,6 +205,7 @@ async def test_6k_actor_ack_moves_a_pending_handoff(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6l_actor_ack_refuses_an_answer_id(client, db):
     """6l -- the id the frontend sends today. Root-scoped, so an answer refuses."""
     asker = await _member(db, "repo-alpha", "alpha")
@@ -216,6 +221,7 @@ async def test_6l_actor_ack_refuses_an_answer_id(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6m_actor_reply_into_an_anonymous_root(client, db):
     """An unaddressed actor cannot reply to an anonymous root."""
     recipient = await _member(db, "repo-beta", "beta")
@@ -241,6 +247,7 @@ async def test_6m_actor_reply_into_an_anonymous_root(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6i_a_second_actor_is_refused_both_writes(client, db):
     """6i -- the relaxation is scoped to roots no OTHER actor owns.
 
@@ -278,6 +285,7 @@ async def test_6i_a_second_actor_is_refused_both_writes(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6e_actor_token_cannot_buy_a_member_authored_row(client, db):
     """6e -- a regression lock on send_message's exclusivity check (:849-850)."""
     sender = await _member(db, "repo-alpha", "alpha")
@@ -300,6 +308,7 @@ async def test_6e_actor_token_cannot_buy_a_member_authored_row(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6g_two_tabs_do_not_evict_each_other(client, db):
     """6g -- the revision-3 defect. Distinct keys, both still valid."""
     tab_a = await _actor(client, key="deck-ui-aaaa1111")
@@ -321,6 +330,7 @@ _COMPOSE_ROUTES = [
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6a_every_compose_kind_stays_actor_authored(client, db):
     """6a -- all four ComposeDialog kinds, through the routes Step 11 moves them to."""
     recipient = await _member(db, "repo-beta", "beta")
@@ -369,6 +379,7 @@ def _reads(dependant, target) -> bool:
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6f_a_self_minted_actor_token_grants_nothing_more(client, db):
     """6f -- mint the credential rather than fabricate one, then bound it."""
     from app.api.v1.agent_mail import ack_message, mark_read, send_message
@@ -420,6 +431,7 @@ async def test_6f_a_self_minted_actor_token_grants_nothing_more(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6h_only_a_pruned_token_is_401(client, db):
     """6h backend half -- which failures are 401, and which are not.
 
@@ -471,12 +483,13 @@ async def _actor_row(db, key):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_6h_recovery_reuses_the_tab_key_and_keeps_its_own_threads(client, db):
     """6h positive half -- re-provisioning must ROTATE, not replace, the identity.
 
     The tab's durable identity is the actor_key, not the token (spec:802-807).
-    create_actor selects on actor_key: a hit rotates token_hash on the same row,
-    a miss INSERTs a new row with a new id (external_agent_mail_service.py:88-105).
+    The Director-authorized POST rotates an active key on the same row.
+    A fresh key creates a new identity.
     So a 401 recovery that mints a fresh key silently abandons every thread the
     tab created, because the ownership guard then sees a different actor.
 
@@ -538,6 +551,7 @@ async def test_6h_recovery_reuses_the_tab_key_and_keeps_its_own_threads(client, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_actor_read_scope_is_unchanged(client, db):
     """Not a spec test -- a lock that this task did not widen the read scope."""
     asker = await _member(db, "repo-alpha", "alpha")

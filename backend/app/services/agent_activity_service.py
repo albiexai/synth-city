@@ -1,6 +1,6 @@
 """Read bounded native activity observations; never infer work from a live PID.
 
-Use authenticated current pane bindings, explicit Codex resume UUIDs, or Pi's
+Use authenticated current pane bindings, verified Codex session identities, or Pi's
 native extension observations. Missing permissions and ambiguous bindings return
 unknown. No transcripts, paths, session IDs or credentials leave this module.
 """
@@ -16,8 +16,8 @@ import re
 import sqlite3
 import stat
 import subprocess
-import threading
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
@@ -25,8 +25,8 @@ from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import JSON, and_, exists, or_, select, update
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from app.models.database import (
     AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailMessage, MailReceipt, MailPaneLifecycle, MailTeamMember,
@@ -35,8 +35,10 @@ from app.models.schemas import (
     AgentActivityDisplayObservation, AgentActivityObservation, AgentTeamActivityResponse,
     NativeInputWait,
 )
+from app.services import decision_wait_service as decision_waits
 from app.services.pi_activity_service import observe_pi
 from app.services.provider_refusal_notice_service import send_provider_refusal_notices
+from app.services.team_observation_flight import TeamObservationFlights
 from app.services.claude_activity_service import observe_claude
 from app.services.muse_activity_service import discover_muse_session, observe_muse
 from app.services.antigravity_activity_worker import discover_antigravity_conversation, observe_antigravity
@@ -47,10 +49,11 @@ _TAIL_BYTES = 1_048_576
 # A long Codex turn can push its task_started out of the tail (#1201). Read earlier chunks up to this bound.
 _MAX_HISTORY_BYTES = 8 * _TAIL_BYTES
 _CODEX_TURN_BOUNDARIES = {"task_started", "task_complete", "turn_aborted", "error"}
+PROVIDER_USAGE_LIMIT = "provider_usage_limit"
 _MAX_PROCESS_DESCRIPTORS = 256
 _WORK_FRESHNESS_SECONDS = 180
 _STOPPED_STATES = {"T", "t", "Z", "X", "x"}
-_BOUNDED_PRIVATE_WORKERS = threading.BoundedSemaphore(1)
+_NATIVE_FLIGHTS = TeamObservationFlights(capacity=2)
 _PROC = Path("/proc")
 
 
@@ -253,11 +256,23 @@ def _process_rollout_path(pid: int, home: Path, session_id: str) -> Path | None:
     return next(iter(matches), None)
 
 
-def _new_codex_rollout(pid: int, cwd: str, now: datetime, started_at: datetime) -> str | None:
+@dataclass(frozen=True)
+class _FirstCodexRollout:
+    session_id: str
+    path: Path
+    descriptor: Path
+    file_identity: tuple[int, int, int]
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_dev, info.st_ino, info.st_uid
+
+
+def _new_codex_rollout(pid: int, cwd: str, now: datetime, started_at: datetime) -> _FirstCodexRollout | None:
     """Capture one current rollout from this exact process. This is not work evidence."""
     home = _codex_home(pid)
     uid = (_PROC / str(pid)).stat().st_uid
-    matches = set()
+    matches = {}
     with os.scandir(_PROC / str(pid) / "fd") as entries:
         for index, entry in enumerate(entries):
             if index >= _MAX_PROCESS_DESCRIPTORS:
@@ -274,14 +289,14 @@ def _new_codex_rollout(pid: int, cwd: str, now: datetime, started_at: datetime) 
                     opened = os.stat(entry.path)
                     if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
                             or info.st_mode & stat.S_IWOTH
-                            or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)):
+                            or _file_identity(info) != _file_identity(opened)):
                         continue
                     line = stream.readline(65537)
                     if len(line) > 65536 or not line.endswith(b"\n"):
                         continue
                     row = json.loads(line)
                     current = os.stat(entry.path)
-                    if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+                    if _file_identity(info) != _file_identity(current):
                         continue
                 payload = row.get("payload", {})
                 if (row.get("type") != "session_meta" or payload.get("id") != identity
@@ -290,12 +305,15 @@ def _new_codex_rollout(pid: int, cwd: str, now: datetime, started_at: datetime) 
                 timestamp = datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
                 if timestamp.tzinfo is None or not started_at <= timestamp <= now + timedelta(seconds=5):
                     continue
-                matches.add(identity)
+                file_identity = _file_identity(info)
+                matches[(identity, file_identity)] = _FirstCodexRollout(
+                    identity, target, Path(entry.path), file_identity,
+                )
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 continue
     if len(matches) > 1:
         raise ValueError("Native conversation has ambiguous process descriptors")
-    return next(iter(matches), None)
+    return next(iter(matches.values()), None)
 
 
 def _rollout_path(home: Path, session_id: str, cwd: str) -> Path | None:
@@ -350,9 +368,16 @@ def _codex_has_turn_boundary(data: bytes, offset: int) -> bool:
 
 
 def _native_state(path: Path, session_id: str, cwd: str, now: datetime, started_at: datetime,
-                  *, provenance: dict | None = None
+                  *, provenance: dict | None = None, file_identity: tuple[int, int, int] | None = None,
                   ) -> tuple[str, str, datetime | None]:
-    with path.open("rb") as stream:
+    with (path.open("rb") if file_identity is None else os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    )) as stream:
+        if file_identity is not None:
+            info = os.fstat(stream.fileno())
+            if (_file_identity(info) != file_identity or not stat.S_ISREG(info.st_mode)
+                    or info.st_mode & stat.S_IWOTH):
+                return "unknown", "native_log_unavailable", None
         metadata = json.loads(stream.readline(65_536))
         payload = metadata.get("payload", {})
         if (metadata.get("type") != "session_meta" or payload.get("id") != session_id
@@ -363,13 +388,14 @@ def _native_state(path: Path, session_id: str, cwd: str, now: datetime, started_
         offset = max(0, size - _TAIL_BYTES)
         stream.seek(offset)
         tail = stream.read(_TAIL_BYTES)
+        clipped_turn = False
         # A long turn can push its task_started out of the tail (#1201). Read adjacent earlier
-        # chunks until a turn boundary is in view, within a fixed history bound. Progress alone
-        # still never starts a turn.
+        # chunks until a turn boundary is in view, within a fixed history bound.
         if tail.endswith(b"\n"):
             while offset and not _codex_has_turn_boundary(tail, offset):
                 remaining = _MAX_HISTORY_BYTES - len(tail)
                 if remaining <= 0:
+                    clipped_turn = True
                     break
                 previous = max(0, offset - min(_TAIL_BYTES, remaining))
                 stream.seek(previous)
@@ -387,10 +413,13 @@ def _native_state(path: Path, session_id: str, cwd: str, now: datetime, started_
         record = json.loads(line)
         if record.get("type") != "event_msg":
             continue
-        event = record.get("payload", {}).get("type")
+        payload = record.get("payload", {})
+        event = payload.get("type")
         if event not in {"task_started", "task_complete", "turn_aborted", "error",
                          "token_count", "item_completed"}:
             continue
+        if event in _CODEX_TURN_BOUNDARIES:
+            clipped_turn = False
         timestamp = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
         if timestamp.tzinfo is None or timestamp > now + timedelta(seconds=5):
             return "unknown", "observation_invalid", None
@@ -399,14 +428,25 @@ def _native_state(path: Path, session_id: str, cwd: str, now: datetime, started_
         if timestamp < started_at:
             state, reason = "unknown", "native_event_before_process"
             continue
+        error = payload if event == "error" else payload.get("error")
         if event == "task_started":
             state, reason = "working", "native_turn_started"
+        elif (event in ("error", "task_complete") and isinstance(error, dict)
+              and error.get("codex_error_info") == "usage_limit_exceeded"):
+            state, reason = "unknown", PROVIDER_USAGE_LIMIT
+        elif reason == PROVIDER_USAGE_LIMIT:
+            # Codex can emit a turn boundary while cleaning up a failed turn.
+            # A new turn supplies evidence that its harness has resumed.
+            continue
         elif event == "task_complete":
             state, reason = "idle", "native_turn_completed"
         elif event in {"turn_aborted", "error"}:
             state, reason = "idle", "native_turn_interrupted"
         elif state != "working":
-            continue  # progress alone never starts an inferred turn
+            if not clipped_turn:
+                continue
+            # Only clipped history can supply progress without its start boundary.
+            state, reason = "working", "native_turn_in_progress_long"
         observed_at = timestamp
         cursor = hashlib.sha256(f"{session_id}:{timestamp.isoformat()}:{event}".encode()).hexdigest()
     if provenance is not None:
@@ -544,20 +584,9 @@ def _observe(slot_id: int, provider: str, session_id: str | None,
                                       input_wait_binding_id=selected_binding.binding_id)
                 if input_reason != "clear":
                     waiting_input = NativeInputWait(reason=input_reason, observed_at=now)
-        if provider == "codex-cli" and not session_id:
-            argv = (_PROC / str(pid) / "cmdline").read_bytes().split(b"\0")
-            if argv and Path(os.fsdecode(argv[0])).name == "codex":
-                identity = _new_codex_rollout(pid, cwd, now, _process_started_at(start))
-                process_state, current_start = _process(pid)
-                if current_start != start or process_state in _STOPPED_STATES:
-                    return result("unknown", "binding_changed")
-                if identity:
-                    if provenance is not None:
-                        provenance["discovered_session_id"] = identity
-                    return result("unknown", "restart_needed_for_observation")
-        if not session_id or _canonical_session_id(session_id) != session_id:
-            return result("unknown", "session_identity_unavailable")
         if provider == "claude-code":
+            if not session_id or _canonical_session_id(session_id) != session_id:
+                return result("unknown", "session_identity_unavailable")
             options = {"provenance": provenance} if provenance is not None else {}
             state, reason, observed_at = observe_claude(
                 pid, session_id, cwd, now, _process_started_at(start), **options)
@@ -569,31 +598,54 @@ def _observe(slot_id: int, provider: str, session_id: str | None,
             if provenance is not None and provenance.get("session_id"):
                 provenance.update(pane_pid=pid, pane_start=start, provider=provider)
             return result(state, reason, observed_at)
-        argv = (_PROC / str(pid) / "cmdline").read_bytes().split(b"\0")
-        # The running executable must be Codex and explicitly resume this UUID.
-        from app.services.codex_process_identity import explicit_resume
-        if not explicit_resume(argv, session_id):
+        command = _PROC / str(pid) / "cmdline"
+        argv = command.read_bytes().split(b"\0")
+        from app.services.codex_process_identity import explicit_resume, plain_start
+
+        if session_id and _canonical_session_id(session_id) != session_id:
+            return result("unknown", "session_identity_unavailable")
+        first = None
+        started_at = _process_started_at(start)
+        if session_id and explicit_resume(argv, session_id):
+            home = _codex_home(pid)
+            path = _process_rollout_path(pid, home, session_id) or _rollout_path(home, session_id, cwd)
+        else:
             if argv and Path(os.fsdecode(argv[0])).name == "codex":
-                identity = _new_codex_rollout(pid, cwd, now, _process_started_at(start))
-                process_state, current_start = _process(pid)
-                if current_start != start or process_state in _STOPPED_STATES:
-                    return result("unknown", "binding_changed")
-                if identity == session_id:
-                    return result("unknown", "restart_needed_for_observation")
-            return result("unknown", "session_mismatch")
-        home = _codex_home(pid)
-        path = _process_rollout_path(pid, home, session_id) or _rollout_path(home, session_id, cwd)
+                first = _new_codex_rollout(pid, cwd, now, started_at)
+            process_state, current_start = _process(pid)
+            if current_start != start or process_state in _STOPPED_STATES:
+                return result("unknown", "binding_changed")
+            plain = plain_start(argv)
+            if not session_id:
+                if first is not None:
+                    if provenance is not None:
+                        provenance["discovered_session_id"] = first.session_id
+                    if not plain:
+                        return result("unknown", "restart_needed_for_observation")
+                return result("unknown", "session_identity_unavailable")
+            if first is None or first.session_id != session_id:
+                return result("unknown", "session_mismatch")
+            if not plain:
+                return result("unknown", "restart_needed_for_observation")
+            path = first.path
         if path is None:
             return result("unknown", "native_log_unavailable")
-        options = {"provenance": provenance} if provenance is not None else {}
-        state, reason, observed_at = _native_state(path, session_id, cwd, now, _process_started_at(start), **options)
+        native_provenance = {} if provenance is not None else None
+        state, reason, observed_at = _native_state(
+            path, session_id, cwd, now, started_at, provenance=native_provenance,
+            file_identity=first.file_identity if first is not None else None,
+        )
+        if first is not None and _file_identity(first.descriptor.stat()) != first.file_identity:
+            return result("unknown", "native_log_unavailable")
         process_state, current_start = _process(pid)
-        if current_start != start:
+        if current_start != start or (first is not None and command.read_bytes().split(b"\0") != argv):
             return result("unknown", "binding_changed")
         if process_state in _STOPPED_STATES:
             return result("stopped", "process_stopped")
-        if provenance is not None and provenance.get("session_id"):
-            provenance.update(pane_pid=pid, pane_start=start, provider=provider)
+        if provenance is not None and native_provenance is not None:
+            if native_provenance.get("session_id"):
+                native_provenance.update(pane_pid=pid, pane_start=start, provider=provider)
+            provenance.update(native_provenance)
         return result(state, reason, observed_at)
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError):
         return result("unknown", "observation_unavailable")
@@ -679,18 +731,39 @@ def _inputs_from_rows(slots, options, members, bound_rows, identity: dict | None
             for slot in slots]
 
 
-async def _bounded_native_read(read):
-    if not _BOUNDED_PRIVATE_WORKERS.acquire(blocking=False):
-        raise ValueError("activity_observation_busy")
-    task = asyncio.create_task(asyncio.to_thread(read))
+class NativeObservationBusy(ValueError):
+    """The current team's input differs or the native worker pool is full."""
 
-    def finished(worker):
-        _BOUNDED_PRIVATE_WORKERS.release()
-        if not worker.cancelled():
-            worker.exception()
+    def __init__(self) -> None:
+        super().__init__("activity_observation_busy")
 
-    task.add_done_callback(finished)
-    return await asyncio.shield(task)
+
+async def _bounded_native_read(preset_id, key, read, *, wait_for_capacity=False):
+    while True:
+        task = _NATIVE_FLIGHTS.try_start(preset_id, key, lambda: asyncio.to_thread(read))
+        if task is not None:
+            # Keep the team slot until the worker ends even if every caller times out.
+            return await asyncio.shield(task)
+        if not wait_for_capacity:
+            raise NativeObservationBusy
+        await _NATIVE_FLIGHTS.wait_for_capacity(preset_id)
+
+
+async def _observe_team_inputs(preset_id, inputs, *, wait_for_capacity):
+    def read():
+        now = datetime.now(timezone.utc)
+        provenance = [{} for _ in inputs]
+        observed = [_observe(*entry, now, provenance=details) for entry, details in zip(inputs, provenance)]
+        try:
+            private = _private_activities(inputs, observed, provenance, now)
+        except (OSError, ValueError, RuntimeError) as error:
+            # Resolving a scheduler-only binding may fail after the public observation succeeded.
+            private = error
+        return now, observed, provenance, private
+
+    # Public and private callers share native work only on the same captured input. Each caller
+    # still revalidates its own database view and only uses the fields its response can disclose.
+    return await _bounded_native_read(preset_id, ("team", inputs), read, wait_for_capacity=wait_for_capacity)
 
 
 async def observe_team(db: AsyncSession, preset_id: int, *, include_agent_status: bool = True,
@@ -698,21 +771,17 @@ async def observe_team(db: AsyncSession, preset_id: int, *, include_agent_status
                        input_fence: dict | None = None, record_input_waits: bool = True,
                        validity_seconds: int = 15) -> AgentTeamActivityResponse:
     inputs = await _team_inputs(db, preset_id) if max_input_rows is None else await _team_inputs(db, preset_id, max_input_rows)
-    now = datetime.now(timezone.utc)
-    metadata = [{} for _ in inputs]
-    def read():
-        return [_observe(*entry, now, provenance=details) for entry, details in zip(inputs, metadata)]
-    observations = await asyncio.to_thread(read) if max_input_rows is None else await _bounded_native_read(read)
+    now, observations, metadata, _ = await _observe_team_inputs(
+        preset_id, inputs, wait_for_capacity=max_input_rows is None,
+    )
     refreshed = await _team_inputs(db, preset_id) if max_input_rows is None else await _team_inputs(db, preset_id, max_input_rows)
     current = {entry[0]: entry for entry in refreshed}
     if input_fence is not None:
         input_fence.update(current)
-    for entry, observation in zip(inputs, observations):
-        if current.get(entry[0]) != entry:
-            observation.state = "unknown"
-            observation.reason = "binding_changed"
-            observation.observed_at = None
-            observation.waiting_input = None
+    # The raw results can still be in use by another caller. Build caller-local binding changes.
+    observations = [observation if current.get(entry[0]) == entry else observation.model_copy(update={
+        "state": "unknown", "reason": "binding_changed", "observed_at": None, "waiting_input": None,
+    }) for entry, observation in zip(inputs, observations)]
     # #1149: status projections (GET /agent-bridge/sessions, Mail status reads) pass False, so a read never writes.
     notices_changed = record_input_waits and await _record_input_waits(db, preset_id, inputs, metadata, current, now=now)
     if persist_identities and await _save_codex_identities(db, inputs, metadata, current):
@@ -765,9 +834,25 @@ async def _record_input_waits(db, preset_id, inputs, metadata, current, *, now) 
             AgentPaneBinding.preset_id == preset_id, AgentPaneBinding.pane_pid == binding.pane_pid,
             AgentPaneBinding.pane_proc_start == binding.pane_start, authenticated, active_slot, ~retired,
             or_(AgentPaneBinding.waiting_input_observed_at.is_(None), AgentPaneBinding.waiting_input_observed_at <= now)]
+        # #1240: the episode this observation may end, read before the write replaces it. A removed binding is a
+        # stale observation. The writes below compare against this episode, so a concurrent observer's newer
+        # episode is never replaced without its wait ending.
+        prior = (await db.execute(select(AgentPaneBinding.waiting_input_reason,
+            AgentPaneBinding.waiting_input_started_at).where(AgentPaneBinding.id == binding.binding_id))).one_or_none()
+        if prior is None:
+            continue
+        prior_reason, prior_start = prior
+        prior_waiting = prior_reason is not None  # a refusal episode has no wait, so it has nothing to end
+        same_episode = [AgentPaneBinding.waiting_input_reason.is_(None) if prior_reason is None
+                        else AgentPaneBinding.waiting_input_reason == prior_reason,
+                        AgentPaneBinding.waiting_input_started_at.is_(None) if prior_start is None
+                        else AgentPaneBinding.waiting_input_started_at == prior_start]
         if reason == "clear":
-            result = await db.execute(update(AgentPaneBinding).where(*conditions).values(waiting_input_reason=None,
+            result = await db.execute(update(AgentPaneBinding).where(*conditions, *same_episode).values(waiting_input_reason=None,
                 waiting_input_started_at=None, waiting_input_notice_id=None, waiting_input_observed_at=now).execution_options(synchronize_session=False))
+            if result.rowcount == 1 and prior_waiting:
+                await decision_waits.record_input_wait_ended(db, binding_id=binding.binding_id, started_at=prior_start,
+                    outcome="cleared", ended_at=now, source="agent_activity_service._record_input_waits")
             changed = changed or result.rowcount == 1
             continue
         # One continuous episode keeps its first reason (a question may become a trust prompt). A refusal is not
@@ -804,7 +889,7 @@ async def _record_input_waits(db, preset_id, inputs, metadata, current, *, now) 
             conditions.extend([leader_current == recipient, exists(select(AgentTeamSlot.id).where(
                 AgentTeamSlot.id == leader_slot_id, AgentTeamSlot.preset_id == preset_id,
                 AgentTeamSlot.enabled.is_(True)))])
-        claim = update(AgentPaneBinding).where(*conditions, same_route,
+        claim = update(AgentPaneBinding).where(*conditions, *same_episode, same_route,
             or_(AgentPaneBinding.waiting_input_reason.is_(None), ~same_kind)).values(waiting_input_reason=reason,
             waiting_input_started_at=now, waiting_input_observed_at=now).execution_options(synchronize_session=False)
         if reason == PROVIDER_REFUSAL:
@@ -815,6 +900,10 @@ async def _record_input_waits(db, preset_id, inputs, metadata, current, *, now) 
                 async with db.begin_nested():
                     if (await db.execute(claim)).rowcount != 1:
                         continue
+                    if prior_waiting:  # a refusal is not a wait for input, so the running wait ends here
+                        await decision_waits.record_input_wait_ended(db, binding_id=binding.binding_id,
+                            started_at=prior_start, outcome="refused", ended_at=now,
+                            source="agent_activity_service._record_input_waits")
                     notice_id = await send_provider_refusal_notices(db, preset_id=preset_id, slot_id=entry[0],
                         binding_id=binding.binding_id, started_at=now, supervisor_actor_id=actor_id,
                         leader_slot_id=leader_slot_id)
@@ -830,6 +919,12 @@ async def _record_input_waits(db, preset_id, inputs, metadata, current, *, now) 
         result = await db.execute(claim)
         if result.rowcount != 1:
             continue
+        await decision_waits.record_input_wait_started(db, preset_id=preset_id, slot_id=entry[0],
+            binding_id=binding.binding_id, started_at=now, reason=reason,
+            owner_member_id=await db.scalar(select(MailTeamMember.id).where(
+                MailTeamMember.team_preset_id == preset_id, MailTeamMember.team_slot_id == entry[0])
+                .order_by(MailTeamMember.updated_at.desc(), MailTeamMember.id.desc()).limit(1)),
+            awaited_member_id=recipient, awaited_actor_id=actor_id, source="agent_activity_service._record_input_waits")
         payload = {"notice": "native_input_wait", "slot_id": entry[0], "reason": reason}
         if actor_id is not None:
             payload["supervisor_actor_id"] = actor_id
@@ -896,6 +991,7 @@ class PrivateActivity:
     cursor: str | None = None
     current_settlement_id: str | None = None
     binding_identity: str | None = None
+    pane_lifetime: tuple[int, str] | None = None
 
 
 def private_binding_identity(provider: str, pane_pid: int, pane_start: str, cwd: str,
@@ -906,50 +1002,85 @@ def private_binding_identity(provider: str, pane_pid: int, pane_start: str, cwd:
     ).encode()).hexdigest()
 
 
-async def observe_private_team(db: AsyncSession, preset_id: int,
-                               max_input_rows: int | None = None) -> dict[int, PrivateActivity]:
+def _private_activities(inputs, observations, captured, now) -> dict[int, PrivateActivity]:
+    values = {}
+    for entry, observed, metadata in zip(inputs, observations, captured):
+        identity = None
+        binding_identity = None
+        pane_lifetime = None
+        if metadata.get("session_id") and metadata.get("pane_pid"):
+            identity = hashlib.sha256(json.dumps({key: metadata.get(key) for key in (
+                "provider", "session_id", "pane_pid", "pane_start", "native_pid", "native_start",
+            )}, sort_keys=True).encode()).hexdigest()
+            matching = [binding for binding in entry[3]
+                        if binding.pane_pid == metadata["pane_pid"] and binding.pane_start == metadata["pane_start"]
+                        and binding.native_pid == metadata.get("native_pid")]
+            if matching:
+                pane_lifetime = (metadata["pane_pid"], metadata["pane_start"])
+                binding_identity = private_binding_identity(
+                    entry[1], metadata["pane_pid"], metadata["pane_start"], matching[0].cwd,
+                    metadata.get("native_pid"), metadata.get("native_start"))
+        settled = (observed.state == "idle" and observed.reason == "native_turn_completed"
+                   and metadata.get("event_source") in {"agent_settled", "task_complete", "claude_end_turn"}
+                   and observed.observed_at is not None
+                   and 0 <= (now - observed.observed_at).total_seconds() <= _WORK_FRESHNESS_SECONDS)
+        values[entry[0]] = PrivateActivity(observed.state, observed.reason, observed.observed_at,
+                                           identity, metadata.get("event_id") if settled else None,
+                                           metadata.get("event_id"),
+                                           metadata.get("current_settlement_id") if observed.state == "idle" else None,
+                                           binding_identity, pane_lifetime)
+    return values
+
+
+async def observe_private_team(
+    db: AsyncSession, preset_id: int, max_input_rows: int | None = None, *,
+    record_observation: bool = True,
+    defer_records: Callable[[Callable[[AsyncSession], Awaitable[None]]], None] | None = None,
+) -> dict[int, PrivateActivity]:
     inputs = await _team_inputs(db, preset_id, max_input_rows)
-    now = datetime.now(timezone.utc)
-    captured = []
-
-    def observations():
-        values = {}
-        for entry in inputs:
-            metadata = {}
-            observed = _observe(*entry, now, provenance=metadata)
-            captured.append(metadata)
-            identity = None
-            binding_identity = None
-            if metadata.get("session_id") and metadata.get("pane_pid"):
-                identity = hashlib.sha256(json.dumps({key: metadata.get(key) for key in (
-                    "provider", "session_id", "pane_pid", "pane_start", "native_pid", "native_start",
-                )}, sort_keys=True).encode()).hexdigest()
-                matching = [binding for binding in entry[3]
-                            if binding.pane_pid == metadata["pane_pid"] and binding.pane_start == metadata["pane_start"]
-                            and binding.native_pid == metadata.get("native_pid")]
-                if matching:
-                    binding_identity = private_binding_identity(
-                        entry[1], metadata["pane_pid"], metadata["pane_start"], matching[0].cwd,
-                        metadata.get("native_pid"), metadata.get("native_start"))
-            settled = (observed.state == "idle" and observed.reason == "native_turn_completed"
-                       and metadata.get("event_source") in {"agent_settled", "task_complete", "claude_end_turn"}
-                       and observed.observed_at is not None
-                       and 0 <= (now - observed.observed_at).total_seconds() <= _WORK_FRESHNESS_SECONDS)
-            values[entry[0]] = PrivateActivity(observed.state, observed.reason, observed.observed_at,
-                                               identity, metadata.get("event_id") if settled else None,
-                                               metadata.get("event_id"),
-                                               metadata.get("current_settlement_id") if observed.state == "idle" else None,
-                                               binding_identity)
-        return values
-
-    if max_input_rows is None:
-        values = await asyncio.to_thread(observations)
-    else:
-        values = await _bounded_native_read(observations)
+    now, _, captured, observed_values = await _observe_team_inputs(
+        preset_id, inputs, wait_for_capacity=max_input_rows is None,
+    )
+    if isinstance(observed_values, Exception):
+        raise observed_values
+    values = observed_values.copy()
     current = {entry[0]: entry for entry in await _team_inputs(db, preset_id, max_input_rows)}
     for entry in inputs:
         if current.get(entry[0]) != entry:
             values[entry[0]] = PrivateActivity("unknown", "binding_changed", None, None, None)
-    await _save_codex_identities(db, inputs, captured, current)
-    await _record_input_waits(db, preset_id, inputs, captured, current, now=now)
+
+    async def record(target: AsyncSession) -> None:
+        await _save_codex_identities(target, inputs, captured, current)
+        await _record_input_waits(target, preset_id, inputs, captured, current, now=now)
+
+    if record_observation:
+        if defer_records is None:
+            await record(db)
+        else:
+            defer_records(record)
     return values
+
+
+async def observe_poll_team(db: AsyncSession, preset_id: int, *, timeout: float,
+                            source: str) -> dict[int, PrivateActivity] | None:
+    """A deadline may invalidate a connection. Keep that transaction off the poll session."""
+    bind = db.bind
+    if isinstance(bind, AsyncConnection):
+        bind = bind.engine
+    sessions = async_sessionmaker(bind, expire_on_commit=False, autoflush=False)
+    records: list[Callable[[AsyncSession], Awaitable[None]]] = []
+    try:
+        async with sessions() as observation_db:
+            async with asyncio.timeout(timeout):
+                observed = await observe_private_team(
+                    observation_db, preset_id, max_input_rows=256, defer_records=records.append)
+    except (TimeoutError, OSError, ValueError, SQLAlchemyError) as error:
+        # The isolated context has discarded its transaction. Leave the poll's
+        # transaction and original error details out of the observation failure.
+        logger.warning("native_team_observation_failed source=%s error_type=%s", source, type(error).__name__)
+        return None
+    # The poll may already own SQLite's writer lock. Apply the fenced records
+    # on that transaction after the timed reader closes.
+    for record in records:
+        await record(db)
+    return observed

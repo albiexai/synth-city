@@ -1,8 +1,11 @@
 """Service for managing configuration backups."""
+import errno
 import json
 import os
 import platform
 import re
+import shlex
+import stat
 import subprocess
 import zipfile
 from datetime import datetime
@@ -46,6 +49,216 @@ from app.utils.path_utils import (
 from app.services.cli_executor import ProviderCLIExecutor
 from app.services.providers import get_provider
 from app.services.providers.codex_cli import get_codex_home
+
+
+# Codebase audit 2026-11-30 (WS-3 CRIT-2): a backup is untrusted input. Its plugin install command used to run through a
+# shell, and its member names were joined to the restore target without containment.
+_PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._/-]{0,199}$")
+
+
+def _plugin_install_argv(command: str) -> Optional[List[str]]:
+    """The argv for a plain ``[claude] plugin install <name>``, or None for anything else (it is not run)."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if tokens[:2] == ["plugin", "install"]:
+        tokens = ["claude", *tokens]
+    if len(tokens) != 4 or tokens[:3] != ["claude", "plugin", "install"] or not _PLUGIN_NAME.match(tokens[3]):
+        return None
+    return tokens
+
+
+def _contained_member(target: Path, member: str) -> Optional[Path]:
+    """The path that ``member`` restores to, or None when it would land outside ``target``."""
+    if not member or "\x00" in member or os.path.isabs(member) or member.startswith(("/", "\\")):
+        return None
+    base = Path(os.path.realpath(target))
+    destination = Path(os.path.realpath(base / member))
+    if destination == base or base not in destination.parents:
+        return None
+    return destination
+
+
+# The files a backup creates: Claude configuration only (#1739 review, V2 note 1). A restore writes nothing else, so a
+# crafted or hand-copied backup cannot plant ~/.bashrc, ~/.ssh/authorized_keys or a project's .git/hooks.
+RESTORABLE_FILES = frozenset({".claude.json", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md"})
+
+
+def _restorable_path(relative: Path) -> bool:
+    parts = relative.parts
+    return bool(parts) and (str(relative) in RESTORABLE_FILES or (parts[0] == ".claude" and len(parts) > 1))
+
+
+def _restore_destination(target: Path, member: str) -> Tuple[Optional[Path], str]:
+    """(destination, reason) for one archive member; destination is None when it is not restored (#1739 review).
+
+    The allowlist applies to the resolved destination relative to the real target, never to the raw name, so
+    ``.claude/../.bashrc`` or a link such as ``~/.claude/up -> ~`` cannot reach a file outside Claude configuration.
+    """
+    if ".." in Path(member.replace("\\", "/")).parts:
+        return None, "its name uses .."
+    destination = _contained_member(target, member)
+    if destination is None:
+        return None, "it would be written outside the restore target"
+    base = Path(os.path.realpath(target))
+    claude = Path(os.path.realpath(base / ".claude"))
+    if Path(member).parts[:1] == (".claude",) and claude != base / ".claude" and base not in claude.parents:
+        return None, "~/.claude is a link outside the restore target, so its files are not restored"
+    if not _restorable_path(destination.relative_to(base)):
+        return None, "only Claude configuration inside the restore target is restored"
+    return destination, ""
+
+
+class RestoreRoot:
+    """A restore target folder, opened once by walking its authorized real path with no-follow (#1739 V1 review).
+
+    Each component from ``/`` is opened relative to its parent with ``O_NOFOLLOW``, so the handle names exactly the
+    real path that was authorized: a root or ancestor swapped for a link refuses the open instead of following it.
+    The handle is kept for the whole restore, and every write is made relative to it.
+    """
+
+    def __init__(self, authorized: Path, *, from_request: bool):
+        # A project root comes from the request: it is walked as given, never re-resolved, so a link anywhere in it
+        # fails closed (the folder it names could change between the authorization and this open). The scope
+        # user's home is not request input, and some systems keep it behind a link (/home -> /data/home), so it is
+        # walked by its real path.
+        given = os.path.abspath(os.path.expanduser(os.fspath(authorized)))
+        self.path = Path(given if from_request else os.path.realpath(given))
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            for part in self.path.parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        except BaseException:
+            os.close(fd)
+            raise
+        self.fd = fd
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
+_ACCESS_ACL = "system.posix_acl_access"
+
+
+def _read_access_acl_fd(fd: int) -> Optional[bytes]:
+    """The open file's POSIX access ACL, or None when it has none or the platform has no ACLs."""
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        return os.getxattr(fd, _ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA), errno.ENOTSUP, errno.EOPNOTSUPP):
+            return None
+        raise
+
+
+def _set_access_acl(fd: int, acl: Optional[bytes]) -> None:
+    """Give the open file exactly ``acl``: copy it, or remove an inherited one when the old file had none."""
+    if not hasattr(os, "setxattr"):
+        return
+    if acl is not None:
+        os.setxattr(fd, _ACCESS_ACL, acl)
+        return
+    try:
+        os.removexattr(fd, _ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA), errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+
+
+def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
+    """Write one restored file through verified directory handles (#1739 review, CodeQL alerts 24 and 25).
+
+    ``destination`` is the checked real path inside ``root``. Each parent folder is created and opened with
+    no-follow below the root handle, so a folder swapped for a link after the check is refused. The file is written
+    in a private (0700) staging folder next to the target and atomically renamed into place, so an existing file is
+    never truncated, a hard link elsewhere is unchanged, and nobody else can open it while its metadata is set. A replacement keeps the existing file's owner, group and ordinary permission bits
+    (never setuid, setgid or sticky); when the owner or group cannot be kept, the original stays and the member is
+    reported as skipped. A new file is private (0600).
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    relative = destination.relative_to(root.path)
+    fd = os.dup(root.fd)
+    try:
+        for part in relative.parts[:-1]:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        name = relative.parts[-1]
+        # One consistent read of the existing file: open it once with no-follow, then take its stat and its ACL from
+        # that handle, so a concurrent save cannot mix two inodes' metadata (#1739 V1 review). A link or a
+        # non-regular entry is treated as absent: the new file is private.
+        mode, owner, acl = 0o600, None, None
+        try:
+            old = os.open(name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
+        except FileNotFoundError:
+            old = None
+        except OSError as exc:
+            if exc.errno != errno.ELOOP:
+                raise
+            old = None
+        if old is not None:
+            try:
+                existing = os.fstat(old)
+                if stat.S_ISREG(existing.st_mode):
+                    mode, owner = existing.st_mode & 0o777, (existing.st_uid, existing.st_gid)
+                    acl = _read_access_acl_fd(old)
+            finally:
+                os.close(old)
+        # Stage the replacement inside a private 0700 folder next to the target, so nobody but this process can
+        # open it while its owner, group, ACL and mode are set, in any order (#1739 V1 review). Publication stays one
+        # atomic rename within the same filesystem; the staging folder is removed afterwards.
+        staging = f".synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
+        os.mkdir(staging, 0o700, dir_fd=fd)  # 0700 masks any ACL inherited from the folder's default
+        sfd = os.open(staging, flags | nofollow, dir_fd=fd)
+        ours = None  # (device, inode) of the folder, set only once it is proven to be the one just made
+        try:
+            # Prove the opened folder is the one just made before anything goes into it: a folder renamed in under
+            # this name is refused, never changed or written to (#1739 V2 and V1 reviews).
+            made = os.fstat(sfd)
+            if not (stat.S_ISDIR(made.st_mode) and made.st_uid == os.geteuid() and made.st_mode & 0o077 == 0
+                    and made.st_nlink == 2 and not os.listdir(sfd)):
+                raise OSError(errno.EEXIST, "the restore staging folder is not the one just created")
+            ours = (made.st_dev, made.st_ino)
+            out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600, dir_fd=sfd)
+            try:
+                with os.fdopen(out, "wb") as handle:
+                    if owner is not None:
+                        current = os.fstat(handle.fileno())
+                        if (current.st_uid, current.st_gid) != owner:
+                            os.fchown(handle.fileno(), *owner)
+                    _set_access_acl(handle.fileno(), acl)
+                    os.fchmod(handle.fileno(), mode)
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(name, name, src_dir_fd=sfd, dst_dir_fd=fd)
+            except BaseException:
+                try:
+                    os.unlink(name, dir_fd=sfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            try:
+                current = os.stat(staging, dir_fd=fd, follow_symlinks=False)
+                # Only a folder proven ours, still under that name: a refused folder is never removed (#1739 review).
+                if ours is not None and (current.st_dev, current.st_ino) == ours:
+                    os.rmdir(staging, dir_fd=fd)
+            except OSError:
+                pass
+            os.close(sfd)
+    finally:
+        os.close(fd)
 
 
 CODEX_RESTORE_REFUSAL_MESSAGE = (
@@ -492,6 +705,7 @@ class BackupService:
         extra_files: Optional[Dict[str, str]] = None,
         file_overrides: Optional[Dict[Path, str]] = None,
         provider_inventory: Optional[Dict[str, Any]] = None,
+        project_home_relative: Optional[str] = None,
     ) -> Tuple[Path, int, BackupManifest]:
         """
         Create a zip archive from the given paths.
@@ -511,6 +725,9 @@ class BackupService:
 
         # Generate manifest
         manifest = self._generate_manifest(paths, scope, extra_files, provider_inventory)
+        if project_home_relative:
+            # #1739 review: a full backup records where its project files sit, so restore can route them.
+            manifest.contents.backup_policy["full_project_home_relative"] = project_home_relative
 
         with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
             # Add manifest.json first
@@ -605,6 +822,7 @@ class BackupService:
             extra_files=extra_files,
             file_overrides=file_overrides,
             provider_inventory=provider_inventory,
+            project_home_relative=self._project_home_relative(scope, project_path),
         )
 
         backup = Backup(
@@ -722,6 +940,21 @@ class BackupService:
             plan.manual_steps.append(
                 "Download and review the redacted Codex export before manually copying files into CODEX_HOME."
             )
+
+        # #1739 review: say up front when a requested project portion cannot be restored.
+        if backup.scope == "project" and not project_path:
+            plan.warnings.append(RestorePlanWarning(
+                type="project_required", severity="error",
+                message="Choose a registered project: a project backup restores only into a chosen project."))
+        elif backup.scope == "full" and not project_path:
+            plan.warnings.append(RestorePlanWarning(
+                type="project_required", severity="warning",
+                message="Choose a registered project to restore this backup's project files; "
+                        "without one, only the user configuration is restored."))
+        elif backup.scope == "full" and not self._full_backup_project_prefix(backup):
+            plan.warnings.append(RestorePlanWarning(
+                type="project_unknown", severity="warning",
+                message="This full backup does not record its project, so its project files are not restored."))
 
         # Check platform compatibility
         if manifest and manifest.platform != current_platform:
@@ -895,11 +1128,14 @@ class BackupService:
         """
         if not plugin_info.install_command:
             return False, f"No install command for plugin {plugin_info.name}"
+        argv = _plugin_install_argv(plugin_info.install_command)
+        if argv is None:
+            return False, (f"Not run: the install command for {plugin_info.name} is not a plain "
+                           "'claude plugin install <name>'. Install the plugin by hand.")
 
         try:
             result = subprocess.run(
-                plugin_info.install_command,
-                shell=True,
+                argv,
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -948,54 +1184,97 @@ class BackupService:
                 success=False, message=f"Backup file not found: {archive_path}"
             )
 
-        # Determine restore target
-        if backup.scope == "project" and project_path:
+        # Determine restore target. A project backup restores only into a chosen project, never into the home
+        # directory (#1739 review); the route accepts only a registered project.
+        if backup.scope == "project":
+            if not project_path:
+                return RestoreResult(
+                    success=False,
+                    message="project_path_required: choose the registered project to restore this project backup into",
+                )
             target_path = Path(project_path)
         else:
             target_path = get_user_home()
 
         result = RestoreResult(success=True, message="", dry_run=options.dry_run)
         manifest = self.get_manifest_from_backup(backup.file_path)
+        project_prefix = self._full_backup_project_prefix(backup)
+        roots: Dict[str, RestoreRoot] = {}  # one verified handle per restore folder, kept for the restore
 
-        # Extract the archive
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            for member in zf.namelist():
-                # Skip manifest
-                if member == "manifest.json":
-                    continue
+        try:
+            # Extract the archive
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for member in zf.namelist():
+                    # Skip manifest
+                    if member == "manifest.json":
+                        continue
 
-                # Check selective restore
-                if options.selective_restore:
-                    if member not in options.selective_restore:
+                    # Check selective restore
+                    if options.selective_restore:
+                        if member not in options.selective_restore:
+                            result.files_skipped += 1
+                            continue
+
+                    # Skip skills if requested
+                    if options.skip_skills and ".claude/skills/" in member:
                         result.files_skipped += 1
                         continue
 
-                # Skip skills if requested
-                if options.skip_skills and ".claude/skills/" in member:
-                    result.files_skipped += 1
-                    continue
+                    # Skip plugins if requested
+                    if options.skip_plugins and ".claude/plugins/" in member:
+                        result.files_skipped += 1
+                        continue
 
-                # Skip plugins if requested
-                if options.skip_plugins and ".claude/plugins/" in member:
-                    result.files_skipped += 1
-                    continue
+                    # Determine the full target path. Codebase audit 2026-11-30 (WS-3 CRIT-2): a member name that is
+                    # absolute or uses .. or a symlink to leave the target is skipped, never written (Zip Slip).
+                    # A full backup stores its project files under the project's home-relative path. They restore into
+                    # the chosen registered project, never by the home allowlist (#1739 review).
+                    member_base, member_name = target_path, member
+                    if project_prefix and Path(member).parts[:len(project_prefix)] == project_prefix:
+                        if not project_path:
+                            result.files_skipped += 1
+                            result.manual_steps.append(
+                                f"Skipped {member!r}: it belongs to the backup's project; choose a registered project "
+                                "to restore the project files into.")
+                            continue
+                        member_base = Path(project_path)
+                        member_name = str(Path(*Path(member).parts[len(project_prefix):]))
+                    elif backup.scope == "full" and not project_prefix and not _restorable_path(Path(member)):
+                        result.files_skipped += 1
+                        result.manual_steps.append(
+                            f"Skipped {member!r}: this full backup does not record its project, so project files are "
+                            "not restored.")
+                        continue
+                    member_target, why = _restore_destination(member_base, member_name)
+                    if member_target is None:
+                        result.files_skipped += 1
+                        result.manual_steps.append(f"Skipped {member!r}: {why}.")
+                        continue
 
-                # Determine the full target path
-                member_target = target_path / member
+                    if options.dry_run:
+                        result.files_restored += 1
+                        continue
 
-                if options.dry_run:
+                    # Extract the file through verified directory handles, atomically (#1739 review).
+                    with zf.open(member) as source:
+                        data = source.read()
+                    try:
+                        key = os.path.abspath(os.fspath(member_base))
+                        if key not in roots:
+                            roots[key] = RestoreRoot(Path(member_base), from_request=member_base == Path(project_path or "/nonexistent"))
+                        if Path(os.path.realpath(key)) != roots[key].path:
+                            raise OSError(errno.ELOOP, "the restore folder's path contains a link")
+                        _write_member(roots[key], member_target, data)
+                    except OSError as exc:
+                        result.files_skipped += 1
+                        result.manual_steps.append(f"Skipped {member!r}: it could not be written safely ({exc.strerror}).")
+                        continue
+
                     result.files_restored += 1
-                    continue
 
-                # Ensure parent directory exists
-                member_target.parent.mkdir(parents=True, exist_ok=True)
-
-                # Extract the file
-                with zf.open(member) as source:
-                    with open(member_target, "wb") as dest:
-                        dest.write(source.read())
-
-                result.files_restored += 1
+        finally:
+            for root in roots.values():
+                root.close()
 
         # Handle dependency installation if requested
         if options.install_dependencies and not options.dry_run and manifest:
@@ -1013,9 +1292,12 @@ class BackupService:
         if manifest:
             for skill in manifest.contents.skills:
                 if skill.has_install_script:
-                    result.manual_steps.append(
-                        f"Run: cd ~/.claude/skills/{skill.name} && ./install.sh"
-                    )
+                    # #1739 review: a name from the manifest never becomes part of a suggested shell command unless it
+                    # is a plain skill folder name.
+                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", skill.name or "") and skill.name not in (".", ".."):
+                        result.manual_steps.append(f"Run: cd ~/.claude/skills/{skill.name} && ./install.sh")
+                    else:
+                        result.manual_steps.append("A skill in this backup has an invalid name; its install script was skipped")
 
         result.message = (
             f"{'Would restore' if options.dry_run else 'Restored'} "
@@ -1024,6 +1306,38 @@ class BackupService:
         )
 
         return result
+
+    @staticmethod
+    def _project_home_relative(scope: str, project_path: Optional[str]) -> Optional[str]:
+        """For a full backup, the project's path relative to home: the prefix its project members get in the archive."""
+        if scope != "full" or not project_path:
+            return None
+        try:
+            return str(Path(project_path).relative_to(get_user_home()))
+        except ValueError:
+            return None
+
+    def _full_backup_project_prefix(self, backup) -> Tuple[str, ...]:
+        """The archive prefix of a full backup's project files, from its manifest, or () when it is not recorded."""
+        if backup.scope != "full":
+            return ()
+        manifest = self.get_manifest_from_backup(backup.file_path)
+        recorded = (manifest.contents.backup_policy or {}).get("full_project_home_relative") if manifest else None
+        parts = Path(recorded).parts if isinstance(recorded, str) and recorded else ()
+        return () if (not parts or ".." in parts or Path(recorded).is_absolute()) else parts
+
+    @staticmethod
+    def _skill_dir(skills_dir: Path, name: str) -> Optional[Path]:
+        """The skill's own folder, directly inside the skills folder, or None (#1739 review).
+
+        A manifest is untrusted input: the name must be one plain path component, and the resolved folder must sit
+        directly in the real skills folder, so no installer ever runs elsewhere.
+        """
+        if not name or name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+            return None
+        root = Path(os.path.realpath(skills_dir))
+        folder = Path(os.path.realpath(skills_dir / name))
+        return folder if folder.parent == root and folder.is_dir() else None
 
     async def install_dependencies(
         self, backup_id: int, request: DependencyInstallRequest
@@ -1061,14 +1375,14 @@ class BackupService:
                 if request.skill_names and skill_info.name not in request.skill_names:
                     continue
 
-                skill_path = skills_dir / skill_info.name
-                if not skill_path.exists():
+                skill_path = self._skill_dir(skills_dir, skill_info.name)
+                if skill_path is None:
                     result.failed.append(
                         DependencyInstallStatus(
                             name=skill_info.name,
                             kind="skill",
                             success=False,
-                            message=f"Skill directory not found: {skill_path}",
+                            message="Skill folder not found, or the name is not a single skill folder name",
                         )
                     )
                     continue

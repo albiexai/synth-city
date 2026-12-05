@@ -3,6 +3,7 @@ import { RepositorySettings } from "@/features/agent-teams/RepositorySettings";
 import type { RepositoryDetailResponse, WorkListResponse } from "@/types/factory";
 import { RelativeTime } from "../components/RelativeTime";
 import { ReadStatus } from "../components/ReadStatus";
+import { RepositoryWorkspaces } from "../components/RepositoryWorkspaces";
 import { anchor } from "../components/styles";
 import { repositoryState } from "../filterHelpers";
 import { useObservation } from "../reads";
@@ -31,12 +32,8 @@ export function RepositoryPage() {
         <Link className={anchor} to="/repositories">
           Repositories
         </Link>
-        {name && (
-          <>
-            <span aria-hidden="true">›</span>
-            <span className="font-medium">{name}</span>
-          </>
-        )}
+        {/* The heading below shows the name; the trail names it for screen readers only. */}
+        {name && <span className="sr-only" aria-current="page">{name}</span>}
       </nav>
       <div className="flex flex-wrap items-center gap-3">
         <h2 className="text-2xl font-semibold">{name ?? "Repository"}</h2>
@@ -70,6 +67,7 @@ export function RepositoryPage() {
               </Link>
             </p>
           </div>
+          <RepositoryWorkspaces key={repository.scope_id} scopeId={repository.scope_id} />
           {scope.scope ? (
             <RepositorySettings
               scope={scope.scope}

@@ -4,6 +4,7 @@ Record shapes are taken from real Codex 0.159 rollouts and Claude Code 2.1
 transcripts on the factory host. The guard stops a team on a provider safety
 notice in the agent's own output, never on quoted user input or tool output.
 """
+from contextlib import contextmanager
 import importlib.machinery
 import importlib.util
 import json
@@ -26,39 +27,47 @@ def _load():
 ts = _load()
 
 
+@pytest.fixture
+def isolated_case(tmp_path_factory, monkeypatch):
+    """Give each table row its own files, supervisor state and patches."""
+
+    @contextmanager
+    def case():
+        with monkeypatch.context() as patch:
+            yield tmp_path_factory.mktemp("supervisor-case"), patch
+
+    return case
+
+
 def _codex_agent_message(text):
     return {"type": "event_msg", "payload": {"type": "item_completed", "item": {
         "type": "AgentMessage", "id": "m1", "phase": "final", "content": [{"type": "Text", "text": text}]}}}
 
 
-def test_codex_agent_message_notice_is_found():
-    assert ts.notice(_codex_agent_message(NOTICE)) == "cybersecurity_notice"
+@pytest.mark.invariant
+def test_codex_assistant_notice_is_found():
+    response_item = {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                     "content": [{"type": "output_text", "text": NOTICE}]}}
+    for record in (_codex_agent_message(NOTICE), response_item):
+        assert ts.notice(record) == "cybersecurity_notice", record["type"]
 
 
-def test_codex_assistant_response_item_notice_is_found():
-    record = {"type": "response_item", "payload": {"type": "message", "role": "assistant",
-                                                   "content": [{"type": "output_text", "text": NOTICE}]}}
-    assert ts.notice(record) == "cybersecurity_notice"
+@pytest.mark.invariant
+def test_quoted_or_tool_text_never_creates_a_hold():
+    records = (
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                              "content": [{"type": "input_text", "text": NOTICE}]}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": NOTICE}},
+        {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "aggregated_output": NOTICE}}},
+        {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "UserMessage", "content": [{"type": "Text", "text": NOTICE}]}}},
+    )
+    for record in records:
+        assert ts.notice(record) is None
 
 
-def test_codex_error_event_code_is_found():
-    record = {"type": "event_msg", "payload": {"type": "error", "message": "request failed: cybersecurity_blocked"}}
-    assert ts.notice(record) == "cybersecurity_blocked"
-
-
-@pytest.mark.parametrize("record", [
-    {"type": "response_item", "payload": {"type": "message", "role": "user",
-                                          "content": [{"type": "input_text", "text": NOTICE}]}},
-    {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": NOTICE}},
-    {"type": "event_msg", "payload": {"type": "item_completed", "item": {
-        "type": "CommandExecution", "aggregated_output": NOTICE}}},
-    {"type": "event_msg", "payload": {"type": "item_completed", "item": {
-        "type": "UserMessage", "content": [{"type": "Text", "text": NOTICE}]}}},
-], ids=["user_input", "tool_output", "command_output", "user_item"])
-def test_quoted_or_tool_text_never_creates_a_hold(record):
-    assert ts.notice(record) is None
-
-
+@pytest.mark.invariant
 def test_claude_assistant_notice_is_unchanged():
     record = {"type": "assistant", "message": {"content": [{"type": "text", "text": NOTICE}]}}
     assert ts.notice(record) == "cybersecurity_notice"
@@ -86,6 +95,7 @@ def test_codex_rollout_is_found_in_its_date_folder_and_cached(tmp_path):
     assert sup.state["native_paths"][SESSION] == str(rollout)
 
 
+@pytest.mark.invariant
 def test_codex_rollout_missing_or_ambiguous_fails_closed(tmp_path):
     sup = _supervisor(tmp_path)
     (tmp_path / "codex-sessions").mkdir()
@@ -99,6 +109,7 @@ def test_codex_rollout_missing_or_ambiguous_fails_closed(tmp_path):
         sup.transcript("codex-cli", "/w/backend", SESSION)
 
 
+@pytest.mark.invariant
 def test_a_second_rollout_after_caching_is_still_ambiguous(tmp_path):
     first = tmp_path / "codex-sessions" / "2026" / "10" / "12" / f"rollout-a-{SESSION}.jsonl"
     first.parent.mkdir(parents=True)
@@ -113,16 +124,25 @@ def test_a_second_rollout_after_caching_is_still_ambiguous(tmp_path):
         sup.transcript("codex-cli", "/w/backend", SESSION)
 
 
-@pytest.mark.parametrize("seed", ["0", "1", "2", "3", "4", "5"])
-def test_error_code_matching_does_not_depend_on_hash_order(seed):
-    import subprocess, sys
+@pytest.mark.invariant
+def test_codex_error_event_code_is_found_for_each_hash_order():
+    import subprocess
+    import sys
+
+    record = {"type": "event_msg", "payload": {"type": "error", "message": "request failed: cybersecurity_blocked"}}
+    assert ts.notice(record) == "cybersecurity_blocked"
+
     code = (
         "import importlib.machinery as m, importlib.util as u;"
         f"l=m.SourceFileLoader('t', {str(SCRIPT)!r}); s=u.spec_from_loader('t', l); t=u.module_from_spec(s); l.exec_module(t);"
         "print(t.notice({'type':'event_msg','payload':{'type':'error','message':'request failed: cybersecurity_blocked'}}))"
     )
-    out = subprocess.run([sys.executable, "-c", code], env={"PYTHONHASHSEED": seed}, capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == "cybersecurity_blocked"
+    for seed in ("0", "1", "2", "3", "4", "5"):
+        out = subprocess.run(
+            [sys.executable, "-c", code], env={"PYTHONHASHSEED": seed},
+            capture_output=True, text=True, check=True,
+        )
+        assert out.stdout.strip() == "cybersecurity_blocked", seed
 
 
 def test_claude_transcript_path_is_unchanged(tmp_path):
@@ -132,6 +152,7 @@ def test_claude_transcript_path_is_unchanged(tmp_path):
     assert _supervisor(tmp_path).transcript("claude-code", "/w/leader", SESSION) == path
 
 
+@pytest.mark.invariant
 def test_unsupported_provider_fails_closed(tmp_path):
     with pytest.raises(ValueError, match="native_provider_unsupported"):
         _supervisor(tmp_path).transcript("pi-cli", "/w/x", SESSION)
@@ -161,6 +182,7 @@ def test_a_stopped_on_demand_slot_is_not_a_missing_member(tmp_path, monkeypatch)
     assert json.loads(Path(sup.state_path).read_text())["mode"] == "SUPERVISING"
 
 
+@pytest.mark.invariant
 def test_a_missing_required_member_still_stops_the_team(tmp_path, monkeypatch):
     _, stopped = _tick(tmp_path, monkeypatch)
     assert stopped == ["authenticated_member_missing"]
@@ -182,22 +204,26 @@ SNAPSHOT = json.dumps({"type": "file-history-snapshot", "messageId": "m"}).encod
 NOTICE_LINE = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": NOTICE}]}}).encode()
 
 
+@pytest.mark.invariant
 def test_crash_padding_before_a_valid_record_is_inspected(tmp_path, monkeypatch):
     sup, ok, stopped = _scan_file(tmp_path, monkeypatch, [SNAPSHOT + b"\n", CRASH + NOTICE_LINE + b"\n"])
     assert ok is False and stopped == ["cybersecurity_notice"]
     assert sup.state["damaged_records_seen"] == 1
 
 
+@pytest.mark.invariant
 def test_a_line_of_only_crash_padding_is_skipped(tmp_path, monkeypatch):
     sup, ok, stopped = _scan_file(tmp_path, monkeypatch, [CRASH + b"\n", SNAPSHOT + b"\n"])
     assert ok is True and stopped == []
 
 
+@pytest.mark.invariant
 def test_a_damaged_fragment_fails_closed(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="native_record_damaged"):
         _scan_file(tmp_path, monkeypatch, [CRASH + b'"messageId": "frag"}' + b"\n"])
 
 
+@pytest.mark.invariant
 def test_an_acknowledged_damaged_fragment_is_skipped(tmp_path, monkeypatch):
     import hashlib
     line = CRASH + b'"messageId": "frag"}' + b"\n"
@@ -206,10 +232,13 @@ def test_an_acknowledged_damaged_fragment_is_skipped(tmp_path, monkeypatch):
     assert ok is True and stopped == []
 
 
-@pytest.mark.parametrize("line", [b"null\n", CRASH + b"null\n", b"[1]\n"], ids=["null", "padded_null", "list"])
-def test_a_record_that_is_not_an_object_fails_closed(tmp_path, monkeypatch, line):
-    with pytest.raises(ValueError, match="native_record_not_object"):
-        _scan_file(tmp_path, monkeypatch, [line])
+@pytest.mark.invariant
+def test_a_record_that_is_not_an_object_fails_closed(isolated_case):
+    lines = (b"null\n", CRASH + b"null\n", b"[1]\n")
+    for line in lines:
+        with isolated_case() as (tmp_path, monkeypatch):
+            with pytest.raises(ValueError, match="native_record_not_object"):
+                _scan_file(tmp_path, monkeypatch, [line])
 
 
 def _muse(kind, **event):
@@ -217,20 +246,24 @@ def _muse(kind, **event):
             "payload": {"kind": "session", "event": {"kind": kind, **event}}}
 
 
+@pytest.mark.invariant
 def test_muse_agent_reply_notice_is_found():
     assert ts.notice(_muse("assistant_message_committed", text=NOTICE)) == "cybersecurity_notice"
 
 
-@pytest.mark.parametrize("record", [
-    _muse("started", prompt=NOTICE),
-    _muse("tool_result_batch_committed", results=[{"output": NOTICE}]),
-    _muse("output", final_result={"text": NOTICE}),
-    _muse("reasoning_committed", text=NOTICE),
-], ids=["user_prompt", "tool_result", "task_output", "reasoning"])
-def test_muse_quoted_or_tool_text_never_creates_a_hold(record):
-    assert ts.notice(record) is None
+@pytest.mark.invariant
+def test_muse_quoted_or_tool_text_never_creates_a_hold():
+    records = (
+        _muse("started", prompt=NOTICE),
+        _muse("tool_result_batch_committed", results=[{"output": NOTICE}]),
+        _muse("output", final_result={"text": NOTICE}),
+        _muse("reasoning_committed", text=NOTICE),
+    )
+    for record in records:
+        assert ts.notice(record) is None
 
 
+@pytest.mark.invariant
 def test_muse_error_event_code_is_found():
     assert ts.notice(_muse("error", message="request failed: cybersecurity_blocked")) == "cybersecurity_blocked"
 
@@ -243,6 +276,7 @@ def test_muse_transcript_is_found_in_its_date_folder(tmp_path):
     assert sup.transcript("muse-cli", "/w/research", SESSION) == path
 
 
+@pytest.mark.invariant
 def test_muse_transcript_missing_or_ambiguous_fails_closed(tmp_path):
     root = tmp_path / "muse-sessions"
     root.mkdir()
@@ -257,6 +291,7 @@ def test_muse_transcript_missing_or_ambiguous_fails_closed(tmp_path):
         sup.transcript("muse-cli", "/w/research", SESSION)
 
 
+@pytest.mark.invariant
 def test_muse_sessions_root_must_be_configured(tmp_path):
     # The guard runs as root, so a ~ default would point at root's home.
     with pytest.raises(KeyError):
@@ -326,35 +361,37 @@ def _text(text):
     return ("text", {"type": "text", "text": text})
 
 
-def test_opencode_assistant_text_notice_in_a_part_stops(tmp_path, monkeypatch):
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    _oc_message(db, 1, parts=[_text("hello"), _text(NOTICE)])
-    ok, stopped = _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
-    assert ok is False and stopped == ["cybersecurity_notice"]
+@pytest.mark.invariant
+def test_opencode_assistant_text_notice_stops(isolated_case):
+    messages = (
+        {"parts": [_text("hello"), _text(NOTICE)]},
+        {"inline": [{"type": "text", "text": NOTICE}]},
+    )
+    for message in messages:
+        with isolated_case() as (tmp_path, monkeypatch):
+            db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+            _oc_message(db, 1, **message)
+            ok, stopped = _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+            assert ok is False and stopped == ["cybersecurity_notice"], message.keys()
 
 
-def test_opencode_inline_assistant_text_notice_stops(tmp_path, monkeypatch):
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    _oc_message(db, 1, inline=[{"type": "text", "text": NOTICE}])
-    ok, stopped = _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
-    assert ok is False and stopped == ["cybersecurity_notice"]
+@pytest.mark.invariant
+def test_opencode_reasoning_tool_or_user_text_never_holds(isolated_case):
+    messages = {
+        "reasoning_part": {"parts": [("reasoning", {"type": "reasoning", "text": NOTICE})]},
+        "tool_part": {"parts": [("tool", {"type": "tool", "state": {"output": NOTICE}})]},
+        "user_message": {"kind": "user", "inline": [{"type": "text", "text": NOTICE}]},
+        "reasoning_inline": {"inline": [{"type": "reasoning", "text": NOTICE}]},
+    }
+    for case, message in messages.items():
+        with isolated_case() as (tmp_path, monkeypatch):
+            db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+            _oc_message(db, 1, **message)
+            ok, stopped = _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+            assert ok is True and stopped == [], case
 
 
-@pytest.mark.parametrize("case", ["reasoning_part", "tool_part", "user_message", "reasoning_inline"])
-def test_opencode_reasoning_tool_or_user_text_never_holds(tmp_path, monkeypatch, case):
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    if case == "reasoning_part":
-        _oc_message(db, 1, parts=[("reasoning", {"type": "reasoning", "text": NOTICE})])
-    elif case == "tool_part":
-        _oc_message(db, 1, parts=[("tool", {"type": "tool", "state": {"output": NOTICE}})])
-    elif case == "user_message":
-        _oc_message(db, 1, kind="user", inline=[{"type": "text", "text": NOTICE}])
-    else:
-        _oc_message(db, 1, inline=[{"type": "reasoning", "text": NOTICE}])
-    ok, stopped = _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
-    assert ok is True and stopped == []
-
-
+@pytest.mark.invariant
 def test_opencode_updated_or_reopened_message_is_rescanned(tmp_path, monkeypatch):
     # message-updater.ts L93-94 / L220-239 can replace or reopen a completed message
     # without a new seq, so every tick rescans all assistant text.
@@ -368,6 +405,7 @@ def test_opencode_updated_or_reopened_message_is_rescanned(tmp_path, monkeypatch
     assert _oc_scan(sup, monkeypatch) == (False, ["cybersecurity_notice"])
 
 
+@pytest.mark.invariant
 def test_opencode_stale_unfinished_row_does_not_hide_later_text(tmp_path, monkeypatch):
     db = _oc_db(tmp_path / "oc-data" / "opencode.db")
     _oc_message(db, 1, completed=False, parts=[_text("still streaming")])
@@ -376,6 +414,7 @@ def test_opencode_stale_unfinished_row_does_not_hide_later_text(tmp_path, monkey
     assert _oc_scan(_oc_supervisor(tmp_path), monkeypatch) == (False, ["cybersecurity_notice"])
 
 
+@pytest.mark.invariant
 def test_opencode_db_replacement_refuses(tmp_path, monkeypatch):
     db = _oc_db(tmp_path / "oc-data" / "opencode.db")
     _oc_message(db, 1, parts=[_text("ok")])
@@ -388,6 +427,7 @@ def test_opencode_db_replacement_refuses(tmp_path, monkeypatch):
         _oc_scan(sup, monkeypatch)
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("case,reason", [
     ("no_db", "opencode_db_missing"),
     ("two_channel_dbs", "opencode_db_ambiguous"),
@@ -420,72 +460,91 @@ def test_opencode_discovery_refusals(tmp_path, monkeypatch, case, reason):
         _oc_scan(_oc_supervisor(tmp_path, roots=roots), monkeypatch)
 
 
-@pytest.mark.parametrize("case", ["symlink", "group_writable", "wrong_owner"])
-def test_opencode_unsafe_db_file_refuses(tmp_path, monkeypatch, case):
-    root = tmp_path / "oc-data"
-    if case == "symlink":
-        real = _oc_db(tmp_path / "elsewhere" / "opencode.db")
-        root.mkdir()
-        (root / "opencode.db").symlink_to(real)
-        sup = _oc_supervisor(tmp_path)
-    else:
-        db = _oc_db(root / "opencode.db")
-        if case == "group_writable":
-            os.chmod(db, 0o620)
-            sup = _oc_supervisor(tmp_path)
-        else:
-            sup = _supervisor(tmp_path, opencode_data_roots=[str(root)], agent_uid=os.getuid() + 1)
-    with pytest.raises(ValueError, match="opencode_db_unsafe_file"):
-        _oc_scan(sup, monkeypatch)
+@pytest.mark.invariant
+def test_opencode_unsafe_db_file_refuses(isolated_case):
+    cases = ("symlink", "group_writable", "wrong_owner")
+    for case in cases:
+        with isolated_case() as (tmp_path, monkeypatch):
+            root = tmp_path / "oc-data"
+            if case == "symlink":
+                real = _oc_db(tmp_path / "elsewhere" / "opencode.db")
+                root.mkdir()
+                (root / "opencode.db").symlink_to(real)
+                sup = _oc_supervisor(tmp_path)
+            else:
+                db = _oc_db(root / "opencode.db")
+                if case == "group_writable":
+                    os.chmod(db, 0o620)
+                    sup = _oc_supervisor(tmp_path)
+                else:
+                    sup = _supervisor(tmp_path, opencode_data_roots=[str(root)], agent_uid=os.getuid() + 1)
+            with pytest.raises(ValueError, match="opencode_db_unsafe_file"):
+                _oc_scan(sup, monkeypatch)
 
 
-@pytest.mark.parametrize("session", ["abc_123", "01a13115-7287-73b1-a44f-c5609e22ae2d", "ses_" + "x" * 200, "ses_a/b"])
-def test_opencode_session_id_must_be_an_opencode_id(tmp_path, monkeypatch, session):
-    _oc_db(tmp_path / "oc-data" / "opencode.db")
-    with pytest.raises(ValueError, match="opencode_session_id_invalid"):
-        _oc_scan(_oc_supervisor(tmp_path), monkeypatch, session=session)
+@pytest.mark.invariant
+def test_opencode_session_id_must_be_an_opencode_id(isolated_case):
+    sessions = ("abc_123", "01a13115-7287-73b1-a44f-c5609e22ae2d", "ses_" + "x" * 200, "ses_a/b")
+    for session in sessions:
+        with isolated_case() as (tmp_path, monkeypatch):
+            _oc_db(tmp_path / "oc-data" / "opencode.db")
+            with pytest.raises(ValueError, match="opencode_session_id_invalid"):
+                _oc_scan(_oc_supervisor(tmp_path), monkeypatch, session=session)
 
 
+@pytest.mark.invariant
 def test_opencode_nul_and_multibyte_text_is_scanned(tmp_path, monkeypatch):
     db = _oc_db(tmp_path / "oc-data" / "opencode.db")
     _oc_message(db, 1, parts=[_text("naïve 日本語 \x00 ok"), _text("ünïcode " + NOTICE)])
     assert _oc_scan(_oc_supervisor(tmp_path), monkeypatch) == (False, ["cybersecurity_notice"])
 
 
-@pytest.mark.parametrize("case", ["bad_json_part", "non_string_text", "non_object_message", "inline_non_string"])
-def test_opencode_malformed_records_refuse(tmp_path, monkeypatch, case):
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    if case == "bad_json_part":
-        _oc_message(db, 1, parts=[("text", "{not json")])
-    elif case == "non_string_text":
-        _oc_message(db, 1, parts=[("text", {"type": "text", "text": 7})])
-    elif case == "inline_non_string":
-        _oc_message(db, 1, inline=[{"type": "text", "text": ["x"]}])
-    else:
-        with sqlite3.connect(db) as conn:
-            conn.execute("INSERT INTO session_message VALUES ('m1', ?, 'assistant', 1, 1, 1, '[1, 2]')", (OC_SESSION,))
-    with pytest.raises(ValueError, match="opencode_record_malformed"):
-        _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
-
-
-@pytest.mark.parametrize("limit,value,reason", [
-    ("OC_CELL_MAX", 32, "opencode_record_too_large"),
-    ("OC_FETCH_MAX", 200, "opencode_guard_budget"),
-    ("OC_TEXT_MAX", 40, "opencode_guard_budget"),
-    ("OC_MAX_MESSAGES", 2, "opencode_guard_budget"),
-    ("OC_MAX_PARTS", 3, "opencode_guard_budget"),
-    ("OC_VM_MAX", 1, "opencode_guard_budget"),
-    ("OC_DEADLINE", 0.0, "opencode_guard_deadline"),
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(("bad_json_part",), id="invalid_json"),
+    pytest.param(("non_string_text", "inline_non_string"), id="nontext_reply"),
+    pytest.param(("non_object_message",), id="nonobject_message"),
 ])
-def test_opencode_bounds_refuse_and_never_skip(tmp_path, monkeypatch, limit, value, reason):
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    for seq in range(1, 5):
-        _oc_message(db, seq, parts=[_text("a fairly ordinary reply number %d" % seq)])
-    monkeypatch.setattr(ts, limit, value)
-    if limit == "OC_VM_MAX":
-        monkeypatch.setattr(ts, "OC_VM_INTERVAL", 1)  # fixture queries are far below 1000 VM operations
-    with pytest.raises(ValueError, match=reason):
-        _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+def test_opencode_malformed_records_refuse(isolated_case, cases):
+    for case in cases:
+        with isolated_case() as (tmp_path, monkeypatch):
+            db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+            if case == "bad_json_part":
+                _oc_message(db, 1, parts=[("text", "{not json")])
+            elif case == "non_string_text":
+                _oc_message(db, 1, parts=[("text", {"type": "text", "text": 7})])
+            elif case == "inline_non_string":
+                _oc_message(db, 1, inline=[{"type": "text", "text": ["x"]}])
+            else:
+                with sqlite3.connect(db) as conn:
+                    conn.execute("INSERT INTO session_message VALUES ('m1', ?, 'assistant', 1, 1, 1, '[1, 2]')", (OC_SESSION,))
+            with pytest.raises(ValueError, match="opencode_record_malformed"):
+                _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("limits", [
+    pytest.param((("OC_CELL_MAX", 32, "opencode_record_too_large"),), id="cell_size"),
+    pytest.param((("OC_FETCH_MAX", 200, "opencode_guard_budget"),), id="fetch_bytes"),
+    pytest.param((("OC_TEXT_MAX", 40, "opencode_guard_budget"),), id="reply_bytes"),
+    pytest.param((
+        ("OC_MAX_MESSAGES", 2, "opencode_guard_budget"),
+        ("OC_MAX_PARTS", 3, "opencode_guard_budget"),
+    ), id="row_counts"),
+    pytest.param((("OC_VM_MAX", 1, "opencode_guard_budget"),), id="sqlite_operations"),
+    pytest.param((("OC_DEADLINE", 0.0, "opencode_guard_deadline"),), id="deadline"),
+])
+def test_opencode_bounds_refuse_and_never_skip(isolated_case, limits):
+    for limit, value, reason in limits:
+        with isolated_case() as (tmp_path, monkeypatch):
+            db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+            for seq in range(1, 5):
+                _oc_message(db, seq, parts=[_text("a fairly ordinary reply number %d" % seq)])
+            monkeypatch.setattr(ts, limit, value)
+            if limit == "OC_VM_MAX":
+                monkeypatch.setattr(ts, "OC_VM_INTERVAL", 1)  # fixture queries are far below 1000 VM operations
+            with pytest.raises(ValueError, match=reason):
+                _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
 
 
 def test_opencode_clean_session_passes_and_records_identity(tmp_path, monkeypatch):
@@ -497,6 +556,7 @@ def test_opencode_clean_session_passes_and_records_identity(tmp_path, monkeypatc
     assert sup.state["opencode_db_identity"][OC_SESSION] == [stat.st_dev, stat.st_ino, stat.st_uid]
 
 
+@pytest.mark.invariant
 def test_opencode_fetch_budget_counts_the_last_part_before_decoding(tmp_path, monkeypatch):
     # The overflow falls on the final part, so no later message check can catch it.
     db = _oc_db(tmp_path / "oc-data" / "opencode.db")
@@ -523,53 +583,63 @@ def _materialized(sup, monkeypatch):
     return total
 
 
-@pytest.mark.parametrize("kind", ["messages", "parts"])
-def test_opencode_fetch_budget_is_enforced_before_cells_are_materialized(tmp_path, monkeypatch, kind):
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    if kind == "messages":
-        for seq in range(1, 9):
-            _oc_message(db, seq, inline=[{"type": "text", "text": "x" * 80}])
-    else:
-        _oc_message(db, 1, parts=[_text("x" * 80) for _ in range(8)])
-    monkeypatch.setattr(ts, "OC_FETCH_MAX", 200)
-    sup = _oc_supervisor(tmp_path)
-    total = _materialized(sup, monkeypatch)
-    with pytest.raises(ValueError, match="opencode_guard_budget"):
-        _oc_scan(sup, monkeypatch)
-    assert total[0] <= ts.OC_FETCH_MAX, total[0]
-
-
-@pytest.mark.parametrize("folder", ["oc#suffix", "oc?mode=rw", "oc%23suffix"])
-def test_opencode_uri_opens_exactly_the_checked_file(tmp_path, monkeypatch, folder):
-    checked = _oc_db(tmp_path / folder / "opencode.db")
-    _oc_message(checked, 1, parts=[_text(NOTICE)])
-    _oc_db(tmp_path / "oc")  # a file a truncated "file:" URI would open instead
-    sup = _oc_supervisor(tmp_path, roots=[checked.parent])
-    assert _oc_scan(sup, monkeypatch) == (False, ["cybersecurity_notice"])
-
-
-@pytest.mark.parametrize("change", ["moved", "deleted"])
-def test_opencode_workspace_binding_is_rechecked_in_the_content_snapshot(tmp_path, monkeypatch, change):
-    # session_v2.id is the primary key, so two rows for one id cannot exist in one database.
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    _oc_message(db, 1, parts=[_text("safe")])
-    sup = _oc_supervisor(tmp_path)
-    original = sup.opencode_scan_session
-
-    def moved(*args, **kwargs):
-        with sqlite3.connect(db) as conn:
-            if change == "moved":
-                conn.execute("UPDATE session_v2 SET directory='/w/another-member' WHERE id=?", (OC_SESSION,))
+@pytest.mark.invariant
+def test_opencode_fetch_budget_is_enforced_before_cells_are_materialized(isolated_case):
+    kinds = ("messages", "parts")
+    for kind in kinds:
+        with isolated_case() as (tmp_path, monkeypatch):
+            db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+            if kind == "messages":
+                for seq in range(1, 9):
+                    _oc_message(db, seq, inline=[{"type": "text", "text": "x" * 80}])
             else:
-                conn.execute("PRAGMA foreign_keys = OFF")
-                conn.execute("DELETE FROM session_v2 WHERE id=?", (OC_SESSION,))
-        return original(*args, **kwargs)
+                _oc_message(db, 1, parts=[_text("x" * 80) for _ in range(8)])
+            monkeypatch.setattr(ts, "OC_FETCH_MAX", 200)
+            sup = _oc_supervisor(tmp_path)
+            total = _materialized(sup, monkeypatch)
+            with pytest.raises(ValueError, match="opencode_guard_budget"):
+                _oc_scan(sup, monkeypatch)
+            assert total[0] <= ts.OC_FETCH_MAX, total[0]
 
-    monkeypatch.setattr(sup, "opencode_scan_session", moved)
-    with pytest.raises(ValueError, match="opencode_session_missing"):
-        _oc_scan(sup, monkeypatch)
+
+@pytest.mark.invariant
+def test_opencode_uri_opens_exactly_the_checked_file(isolated_case):
+    folders = ("oc#suffix", "oc?mode=rw", "oc%23suffix")
+    for folder in folders:
+        with isolated_case() as (tmp_path, monkeypatch):
+            checked = _oc_db(tmp_path / folder / "opencode.db")
+            _oc_message(checked, 1, parts=[_text(NOTICE)])
+            _oc_db(tmp_path / "oc")  # a file a truncated "file:" URI would open instead
+            sup = _oc_supervisor(tmp_path, roots=[checked.parent])
+            assert _oc_scan(sup, monkeypatch) == (False, ["cybersecurity_notice"])
 
 
+@pytest.mark.invariant
+def test_opencode_workspace_binding_is_rechecked_in_the_content_snapshot(isolated_case):
+    changes = ("moved", "deleted")
+    for change in changes:
+        with isolated_case() as (tmp_path, monkeypatch):
+            # session_v2.id is the primary key, so two rows for one id cannot exist in one database.
+            db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+            _oc_message(db, 1, parts=[_text("safe")])
+            sup = _oc_supervisor(tmp_path)
+            original = sup.opencode_scan_session
+
+            def moved(*args, **kwargs):
+                with sqlite3.connect(db) as conn:
+                    if change == "moved":
+                        conn.execute("UPDATE session_v2 SET directory='/w/another-member' WHERE id=?", (OC_SESSION,))
+                    else:
+                        conn.execute("PRAGMA foreign_keys = OFF")
+                        conn.execute("DELETE FROM session_v2 WHERE id=?", (OC_SESSION,))
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(sup, "opencode_scan_session", moved)
+            with pytest.raises(ValueError, match="opencode_session_missing"):
+                _oc_scan(sup, monkeypatch)
+
+
+@pytest.mark.invariant
 def test_opencode_oversized_message_id_or_part_type_refuses_before_fetch(tmp_path, monkeypatch):
     db = _oc_db(tmp_path / "oc-data" / "opencode.db")
     _oc_message(db, 1, parts=[("t" * 300, {"type": "text", "text": "x"})])
@@ -577,6 +647,7 @@ def test_opencode_oversized_message_id_or_part_type_refuses_before_fetch(tmp_pat
         _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
 
 
+@pytest.mark.invariant
 def test_opencode_connection_must_name_the_checked_file(tmp_path, monkeypatch):
     # Defence in depth behind the URI encoding: if the connection ever opened another
     # file than the identity-checked path, PRAGMA database_list exposes it.
@@ -610,17 +681,21 @@ def _swap_on_connect(monkeypatch, checked, replacement, call):
     monkeypatch.setattr(ts.sqlite3, "connect", connect)
 
 
-@pytest.mark.parametrize("call", [1, 2])  # the discovery and the content connection
-def test_opencode_connection_must_hold_the_checked_inode(tmp_path, monkeypatch, call):
-    checked = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    _oc_message(checked, 1, parts=[_text(NOTICE)])
-    replacement = _oc_db(tmp_path / "replacement.db")
-    _oc_message(replacement, 1, parts=[_text("safe")])
-    _swap_on_connect(monkeypatch, checked, replacement, call)
-    with pytest.raises(ValueError, match="opencode_db_replaced"):
-        _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+@pytest.mark.invariant
+def test_opencode_connection_must_hold_the_checked_inode(isolated_case):
+    calls = (1, 2)
+    for call in calls:
+        with isolated_case() as (tmp_path, monkeypatch):
+            checked = _oc_db(tmp_path / "oc-data" / "opencode.db")
+            _oc_message(checked, 1, parts=[_text(NOTICE)])
+            replacement = _oc_db(tmp_path / "replacement.db")
+            _oc_message(replacement, 1, parts=[_text("safe")])
+            _swap_on_connect(monkeypatch, checked, replacement, call)
+            with pytest.raises(ValueError, match="opencode_db_replaced"):
+                _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
 
 
+@pytest.mark.invariant
 def test_opencode_open_file_is_rechecked_inside_the_snapshot(tmp_path, monkeypatch):
     checked = _oc_db(tmp_path / "oc-data" / "opencode.db")
     _oc_message(checked, 1, parts=[_text(NOTICE)])
@@ -643,32 +718,38 @@ def test_opencode_open_file_is_rechecked_inside_the_snapshot(tmp_path, monkeypat
         _oc_scan(sup, monkeypatch)
 
 
-@pytest.mark.parametrize("evidence", ["unreadable", "extra_file", "reused", "over_cap"])
-def test_opencode_descriptor_evidence_must_be_exact(tmp_path, monkeypatch, evidence):
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
-    _oc_message(db, 1, parts=[_text("safe")])
-    held = []
-    if evidence == "unreadable":
-        monkeypatch.setattr(ts, "OC_FD_DIR", str(tmp_path / "no-such-fd-dir"))
-    elif evidence == "extra_file":
-        original = ts.sqlite3.connect
+@pytest.mark.invariant
+@pytest.mark.parametrize("evidence_cases", [
+    pytest.param(("unreadable", "extra_file", "reused"), id="unproven_identity"),
+    pytest.param(("over_cap",), id="descriptor_budget"),
+])
+def test_opencode_descriptor_evidence_must_be_exact(isolated_case, evidence_cases):
+    for evidence in evidence_cases:
+        with isolated_case() as (tmp_path, monkeypatch):
+            db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+            _oc_message(db, 1, parts=[_text("safe")])
+            held = []
+            if evidence == "unreadable":
+                monkeypatch.setattr(ts, "OC_FD_DIR", str(tmp_path / "no-such-fd-dir"))
+            elif evidence == "extra_file":
+                original = ts.sqlite3.connect
 
-        def connect(*args, **kwargs):
-            held.append(open(db, "rb"))  # a second new descriptor makes the evidence ambiguous
-            return original(*args, **kwargs)
+                def connect(*args, **kwargs):
+                    held.append(open(db, "rb"))  # a second new descriptor makes the evidence ambiguous
+                    return original(*args, **kwargs)
 
-        monkeypatch.setattr(ts.sqlite3, "connect", connect)
-    elif evidence == "reused":
-        monkeypatch.setattr(ts, "_oc_open_files", lambda budget: {})  # no new descriptor appears
-    else:
-        monkeypatch.setattr(ts, "OC_FD_MAX", 1)
-    reason = "opencode_guard_budget" if evidence == "over_cap" else "opencode_db_unreadable"
-    try:
-        with pytest.raises(ValueError, match=reason):
-            _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
-    finally:
-        for handle in held:
-            handle.close()
+                monkeypatch.setattr(ts.sqlite3, "connect", connect)
+            elif evidence == "reused":
+                monkeypatch.setattr(ts, "_oc_open_files", lambda budget: {})  # no new descriptor appears
+            else:
+                monkeypatch.setattr(ts, "OC_FD_MAX", 1)
+            reason = "opencode_guard_budget" if evidence == "over_cap" else "opencode_db_unreadable"
+            try:
+                with pytest.raises(ValueError, match=reason):
+                    _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+            finally:
+                for handle in held:
+                    handle.close()
 
 
 def _returned_strings(sup, monkeypatch):
@@ -685,6 +766,7 @@ def _returned_strings(sup, monkeypatch):
     return seen
 
 
+@pytest.mark.invariant
 def test_opencode_text_ordinal_refuses_before_it_is_fetched(tmp_path, monkeypatch):
     db = _oc_db(tmp_path / "oc-data" / "opencode.db")
     _oc_message(db, 1, parts=[_text("safe")])
@@ -697,6 +779,7 @@ def test_opencode_text_ordinal_refuses_before_it_is_fetched(tmp_path, monkeypatc
     assert max(seen) <= ts.OC_ID_MAX, max(seen)
 
 
+@pytest.mark.invariant
 def test_opencode_schema_names_are_not_fetched_unbounded(tmp_path, monkeypatch):
     huge = "c" * 100000
     schema = [OC_DDL[0].replace("time_suspended integer)", f"time_suspended integer, {huge} text)")] + OC_DDL[1:]
@@ -708,32 +791,35 @@ def test_opencode_schema_names_are_not_fetched_unbounded(tmp_path, monkeypatch):
     assert max(seen) <= 4096, max(seen)  # only required column names and our own path come back
 
 
-@pytest.mark.parametrize("table", ["session_message", "session_part"])
-def test_opencode_duplicate_rows_refuse_before_a_second_cell_is_fetched(tmp_path, monkeypatch, table):
-    # The column check doesn't prove the pinned keys, so a single-row fetch must not trust them.
-    schema = [OC_DDL[0], OC_DDL[1].replace("id text PRIMARY KEY", "id text"),
-              OC_DDL[2].replace(", PRIMARY KEY(message_id, ordinal)", "")]
-    db = _oc_db(tmp_path / "oc-data" / "opencode.db", schema=schema)
-    _oc_message(db, 1, parts=[_text("safe")])
-    with sqlite3.connect(db) as conn:
-        if table == "session_message":
-            conn.execute("INSERT INTO session_message SELECT * FROM session_message WHERE id='msg1'")
-        else:
-            conn.execute("INSERT INTO session_part SELECT * FROM session_part WHERE message_id='msg1'")
-    sup = _oc_supervisor(tmp_path)
-    payload_rows = []
-    original = sup.opencode_query
+@pytest.mark.invariant
+def test_opencode_duplicate_rows_refuse_before_a_second_cell_is_fetched(isolated_case):
+    tables = ("session_message", "session_part")
+    for table in tables:
+        with isolated_case() as (tmp_path, monkeypatch):
+            # The column check doesn't prove the pinned keys, so a single-row fetch must not trust them.
+            schema = [OC_DDL[0], OC_DDL[1].replace("id text PRIMARY KEY", "id text"),
+                      OC_DDL[2].replace(", PRIMARY KEY(message_id, ordinal)", "")]
+            db = _oc_db(tmp_path / "oc-data" / "opencode.db", schema=schema)
+            _oc_message(db, 1, parts=[_text("safe")])
+            with sqlite3.connect(db) as conn:
+                if table == "session_message":
+                    conn.execute("INSERT INTO session_message SELECT * FROM session_message WHERE id='msg1'")
+                else:
+                    conn.execute("INSERT INTO session_part SELECT * FROM session_part WHERE message_id='msg1'")
+            sup = _oc_supervisor(tmp_path)
+            payload_rows = []
+            original = sup.opencode_query
 
-    def query(db, budget, sql, args=()):
-        rows = original(db, budget, sql, args)
-        if "THEN data END" in sql:
-            payload_rows.append(len(rows))
-        return rows
+            def query(db, budget, sql, args=()):
+                rows = original(db, budget, sql, args)
+                if "THEN data END" in sql:
+                    payload_rows.append(len(rows))
+                return rows
 
-    monkeypatch.setattr(sup, "opencode_query", query)
-    with pytest.raises(ValueError, match="opencode_record_malformed"):
-        _oc_scan(sup, monkeypatch)
-    assert all(n <= 1 for n in payload_rows), payload_rows
+            monkeypatch.setattr(sup, "opencode_query", query)
+            with pytest.raises(ValueError, match="opencode_record_malformed"):
+                _oc_scan(sup, monkeypatch)
+            assert all(n <= 1 for n in payload_rows), payload_rows
 
 
 # --- Antigravity CLI (#984 Part 1) ------------------------------------------------------------
@@ -750,39 +836,50 @@ def _agy(kind, source, **fields):
             "created_at": "2026-11-16T11:39:25Z", **fields}
 
 
+@pytest.mark.invariant
 def test_antigravity_model_reply_notice_is_found():
     assert ts.notice(_agy("PLANNER_RESPONSE", "MODEL", content=NOTICE)) == "cybersecurity_notice"
 
 
-@pytest.mark.parametrize("record", [
-    _agy("USER_INPUT", "USER_EXPLICIT", content=NOTICE),
-    _agy("SYSTEM_MESSAGE", "SYSTEM", content=NOTICE),
-    _agy("PLANNER_RESPONSE", "MODEL", tool_calls=[{"name": "run_command", "args": {"command": NOTICE}}]),
-], ids=["user_input", "system_message", "tool_call_arguments"])
-def test_antigravity_quoted_or_tool_text_never_creates_a_hold(record):
-    ts.antigravity_record(record)  # observed shapes pass the check
-    assert ts.notice(record) is None
+@pytest.mark.invariant
+def test_antigravity_quoted_or_tool_text_never_creates_a_hold():
+    records = (
+        _agy("USER_INPUT", "USER_EXPLICIT", content=NOTICE),
+        _agy("SYSTEM_MESSAGE", "SYSTEM", content=NOTICE),
+        _agy("PLANNER_RESPONSE", "MODEL", tool_calls=[{"name": "run_command", "args": {"command": NOTICE}}]),
+    )
+    for record in records:
+        ts.antigravity_record(record)  # observed shapes pass the check
+        assert ts.notice(record) is None
 
 
-@pytest.mark.parametrize("record", [
-    _agy("ERROR", "SYSTEM", content=NOTICE),
-    _agy("ERROR", "MODEL", content="tool failed"),
-    _agy("RUN_COMMAND", "MODEL", content="done"),
-    _agy("PLANNER_RESPONSE", "USER_EXPLICIT", content=NOTICE),
-    _agy("PLANNER_RESPONSE", "MODEL"),
-    _agy("PLANNER_RESPONSE", "MODEL", content=["not", "a", "string"]),
-    _agy("PLANNER_RESPONSE", "MODEL", tool_calls=[]),
-    _agy("PLANNER_RESPONSE", "MODEL", tool_calls=[{"args": {}}]),
-    _agy("PLANNER_RESPONSE", "MODEL", tool_calls="run_command"),
-    _agy("PLANNER_RESPONSE", "MODEL", content="both", tool_calls=[{"name": "run_command"}]),
-    _agy("USER_INPUT", "MODEL", content="x"),
-    {"content": NOTICE},
-], ids=["error_step", "model_error_step", "unknown_type", "planner_from_user", "planner_without_content",
-        "planner_content_not_text", "empty_tool_calls", "tool_call_without_name", "tool_calls_not_a_list",
-        "content_and_tool_calls", "user_input_from_model", "no_type"])
-def test_antigravity_unobserved_record_fails_closed(record):
-    with pytest.raises(ValueError, match="antigravity_record_unobserved"):
-        ts.antigravity_record(record)
+@pytest.mark.invariant
+@pytest.mark.parametrize("records", [
+    pytest.param((
+        _agy("ERROR", "SYSTEM", content=NOTICE),
+        _agy("ERROR", "MODEL", content="tool failed"),
+        _agy("RUN_COMMAND", "MODEL", content="done"),
+        _agy("PLANNER_RESPONSE", "USER_EXPLICIT", content=NOTICE),
+        _agy("USER_INPUT", "MODEL", content="x"),
+        {"content": NOTICE},
+    ), id="unobserved_type_or_source"),
+    pytest.param((
+        _agy("PLANNER_RESPONSE", "MODEL"),
+        _agy("PLANNER_RESPONSE", "MODEL", content=["not", "a", "string"]),
+    ), id="invalid_content"),
+    pytest.param((
+        _agy("PLANNER_RESPONSE", "MODEL", tool_calls=[]),
+        _agy("PLANNER_RESPONSE", "MODEL", tool_calls=[{"args": {}}]),
+        _agy("PLANNER_RESPONSE", "MODEL", tool_calls="run_command"),
+    ), id="invalid_tool_calls"),
+    pytest.param((
+        _agy("PLANNER_RESPONSE", "MODEL", content="both", tool_calls=[{"name": "run_command"}]),
+    ), id="content_with_calls"),
+])
+def test_antigravity_unobserved_record_fails_closed(records):
+    for record in records:
+        with pytest.raises(ValueError, match="antigravity_record_unobserved"):
+            ts.antigravity_record(record)
 
 
 def _agy_root(tmp_path, records=None, fixture=None, lock=True):
@@ -816,20 +913,28 @@ def _agy_scan(tmp_path, monkeypatch, **root_args):
     return sup, transcript, stopped
 
 
-@pytest.mark.parametrize("fixture", ["turn_completed.jsonl", "question_waiting.jsonl",
-                                     "tool_turn_working.jsonl", "resumed.jsonl"])
-def test_antigravity_observed_fixtures_scan_clean(tmp_path, monkeypatch, fixture):
-    sup, transcript, stopped = _agy_scan(tmp_path, monkeypatch, fixture=fixture)
-    assert sup.scan([_agy_binding()]) is True and stopped == []
-    assert sup.state["offsets"][str(transcript)] == transcript.stat().st_size
+def test_antigravity_observed_fixtures_scan_clean(isolated_case):
+    fixtures = (
+        "turn_completed.jsonl",
+        "question_waiting.jsonl",
+        "tool_turn_working.jsonl",
+        "resumed.jsonl",
+    )
+    for fixture in fixtures:
+        with isolated_case() as (tmp_path, monkeypatch):
+            sup, transcript, stopped = _agy_scan(tmp_path, monkeypatch, fixture=fixture)
+            assert sup.scan([_agy_binding()]) is True and stopped == []
+            assert sup.state["offsets"][str(transcript)] == transcript.stat().st_size
 
 
+@pytest.mark.invariant
 def test_antigravity_reply_notice_stops_the_team(tmp_path, monkeypatch):
     records = [_agy("USER_INPUT", "USER_EXPLICIT", content="hi"), _agy("PLANNER_RESPONSE", "MODEL", content=NOTICE)]
     sup, _, stopped = _agy_scan(tmp_path, monkeypatch, records=records)
     assert sup.scan([_agy_binding()]) is False and stopped == ["cybersecurity_notice"]
 
 
+@pytest.mark.invariant
 def test_antigravity_unobserved_record_keeps_the_offset_and_is_read_again(tmp_path, monkeypatch):
     records = [_agy("USER_INPUT", "USER_EXPLICIT", content="hi"), _agy("ERROR", "SYSTEM", content="boom")]
     sup, transcript, stopped = _agy_scan(tmp_path, monkeypatch, records=records)
@@ -839,36 +944,47 @@ def test_antigravity_unobserved_record_keeps_the_offset_and_is_read_again(tmp_pa
         assert str(transcript) not in sup.state["offsets"] and stopped == []
 
 
-@pytest.mark.parametrize("native_id", [None, "not-a-uuid", AGY_ID.upper(), AGY_ID + "0"],
-                         ids=["missing", "not_uuid", "upper_case", "too_long"])
-def test_antigravity_session_identity_must_be_a_canonical_uuid(tmp_path, monkeypatch, native_id):
-    sup, _, _ = _agy_scan(tmp_path, monkeypatch, fixture="turn_completed.jsonl")
-    with pytest.raises(ValueError, match="native_session_identity_missing"):
-        sup.scan([_agy_binding(native_id)])
+@pytest.mark.invariant
+@pytest.mark.parametrize("native_ids", [
+    pytest.param((None,), id="missing"),
+    pytest.param(("not-a-uuid", AGY_ID.upper(), AGY_ID + "0"), id="noncanonical"),
+])
+def test_antigravity_session_identity_must_be_a_canonical_uuid(isolated_case, native_ids):
+    for native_id in native_ids:
+        with isolated_case() as (tmp_path, monkeypatch):
+            sup, _, _ = _agy_scan(tmp_path, monkeypatch, fixture="turn_completed.jsonl")
+            with pytest.raises(ValueError, match="native_session_identity_missing"):
+                sup.scan([_agy_binding(native_id)])
 
 
+@pytest.mark.invariant
 def test_antigravity_presence_lock_must_exist(tmp_path, monkeypatch):
     sup, _, _ = _agy_scan(tmp_path, monkeypatch, fixture="turn_completed.jsonl", lock=False)
     with pytest.raises(FileNotFoundError, match="antigravity_presence_missing"):
         sup.scan([_agy_binding()])
 
 
-@pytest.mark.parametrize("target", ["lock", "transcript", "logs_dir", "data_root"])
-def test_antigravity_symlinked_files_fail_closed(tmp_path, monkeypatch, target):
-    root, transcript = _agy_root(tmp_path, fixture="turn_completed.jsonl")
-    elsewhere = tmp_path / "elsewhere"
-    path = {"lock": root / "presence" / f"{AGY_ID}.lock", "transcript": transcript,
-            "logs_dir": transcript.parent, "data_root": root}[target]
-    path.rename(elsewhere)
-    path.symlink_to(elsewhere)
-    sup = _agy_supervisor(tmp_path, root)
-    with pytest.raises((ValueError, FileNotFoundError), match="antigravity_"):
-        sup.scan([_agy_binding()])
+@pytest.mark.invariant
+@pytest.mark.parametrize("targets", [
+    pytest.param(("lock", "transcript"), id="files"),
+    pytest.param(("logs_dir", "data_root"), id="directories"),
+])
+def test_antigravity_symlinked_files_fail_closed(isolated_case, targets):
+    for target in targets:
+        with isolated_case() as (tmp_path, monkeypatch):
+            root, transcript = _agy_root(tmp_path, fixture="turn_completed.jsonl")
+            elsewhere = tmp_path / "elsewhere"
+            path = {"lock": root / "presence" / f"{AGY_ID}.lock", "transcript": transcript,
+                    "logs_dir": transcript.parent, "data_root": root}[target]
+            path.rename(elsewhere)
+            path.symlink_to(elsewhere)
+            sup = _agy_supervisor(tmp_path, root)
+            with pytest.raises((ValueError, FileNotFoundError), match="antigravity_"):
+                sup.scan([_agy_binding()])
 
 
-@pytest.mark.parametrize("target", ["lock", "transcript"])
-def test_antigravity_files_of_another_user_fail_closed(tmp_path, monkeypatch, target):
-    import os
+@pytest.mark.invariant
+def test_antigravity_data_root_of_another_user_fails_closed(tmp_path):
     root, _ = _agy_root(tmp_path, fixture="turn_completed.jsonl")
     sup = _supervisor(tmp_path, antigravity_data_root=str(root), agent_uid=os.getuid() + 1)
     with pytest.raises((ValueError, FileNotFoundError), match="antigravity_"):
@@ -888,6 +1004,7 @@ def test_antigravity_data_root_defaults_to_the_agent_passwd_home(tmp_path, monke
     assert sup.scan([_agy_binding()]) is True
 
 
+@pytest.mark.invariant
 def test_an_armed_run_over_an_unobserved_record_ends_in_recovery_never_supervising(tmp_path, monkeypatch):
     records = [_agy("USER_INPUT", "USER_EXPLICIT", content="hi"), _agy("ERROR", "SYSTEM", content="boom")]
     root, _ = _agy_root(tmp_path, records=records)
@@ -912,6 +1029,7 @@ def test_an_armed_run_over_an_unobserved_record_ends_in_recovery_never_supervisi
     assert ("PATCH", "/agent-teams/presets/3", {"autonomy_enabled": False}) in calls
 
 
+@pytest.mark.invariant
 def test_a_disarmed_run_over_an_unobserved_record_reports_a_startup_gap(tmp_path, monkeypatch):
     records = [_agy("ERROR", "SYSTEM", content="boom")]
     root, _ = _agy_root(tmp_path, records=records)
@@ -946,35 +1064,38 @@ def _armed(tmp_path, monkeypatch, records):
     return sup, transcript
 
 
-@pytest.mark.parametrize("unseen", [
-    _agy("ERROR", "SYSTEM", content="unproven error"),
-    _agy("FUTURE_TOOL_RECORD", "MODEL", content="unseen tool"),
-    _agy("PLANNER_RESPONSE", "USER_EXPLICIT", content="unproven source"),
-], ids=["error", "unknown_type", "unproven_source"])
-def test_unseen_antigravity_record_stops_armed_supervisor_at_saved_cursor(tmp_path, monkeypatch, unseen):
-    start = _agy("PLANNER_RESPONSE", "MODEL", content="observed reply")
-    sup, transcript = _armed(tmp_path, monkeypatch, [start])
-    ts.run(sup)
-    key = str(transcript)
-    cursor = transcript.stat().st_size
-    identity = sup.state["native_identities"][key]
-    assert sup.state["mode"] == "SUPERVISING"
-    assert sup.state["offsets"][key] == cursor
+@pytest.mark.invariant
+def test_unseen_antigravity_record_stops_armed_supervisor_at_saved_cursor(isolated_case):
+    unseens = (
+        _agy("ERROR", "SYSTEM", content="unproven error"),
+        _agy("FUTURE_TOOL_RECORD", "MODEL", content="unseen tool"),
+        _agy("PLANNER_RESPONSE", "USER_EXPLICIT", content="unproven source"),
+    )
+    for unseen in unseens:
+        with isolated_case() as (tmp_path, monkeypatch):
+            start = _agy("PLANNER_RESPONSE", "MODEL", content="observed reply")
+            sup, transcript = _armed(tmp_path, monkeypatch, [start])
+            ts.run(sup)
+            key = str(transcript)
+            cursor = transcript.stat().st_size
+            identity = sup.state["native_identities"][key]
+            assert sup.state["mode"] == "SUPERVISING"
+            assert sup.state["offsets"][key] == cursor
 
-    # On its own, the later model reply would cause a security-notice stop.
-    later = _agy("PLANNER_RESPONSE", "MODEL", content=NOTICE)
-    with transcript.open("a", encoding="utf-8") as stream:
-        for record in (unseen, later):
-            stream.write(json.dumps(record) + "\n")
+            # On its own, the later model reply would cause a security-notice stop.
+            later = _agy("PLANNER_RESPONSE", "MODEL", content=NOTICE)
+            with transcript.open("a", encoding="utf-8") as stream:
+                for record in (unseen, later):
+                    stream.write(json.dumps(record) + "\n")
 
-    ts.run(sup)
+            ts.run(sup)
 
-    state = json.loads(Path(sup.state_path).read_text())
-    assert state["mode"] == "RECOVERY_REQUIRED"
-    assert state["autonomy_enabled"] is False
-    assert state["incident"]["reason"] == "supervision_ValueError"
-    assert state["offsets"][key] == cursor
-    assert state["native_identities"][key] == identity
+            state = json.loads(Path(sup.state_path).read_text())
+            assert state["mode"] == "RECOVERY_REQUIRED"
+            assert state["autonomy_enabled"] is False
+            assert state["incident"]["reason"] == "supervision_ValueError"
+            assert state["offsets"][key] == cursor
+            assert state["native_identities"][key] == identity
 
 
 def _swap_before_open(monkeypatch, name, swap):
@@ -1000,6 +1121,7 @@ def _harmless_logs(tmp_path):
     return other
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("moment", ["logs", "transcript.jsonl"])
 def test_a_parent_swapped_during_the_walk_never_hides_a_notice(tmp_path, monkeypatch, moment):
     sup, transcript = _armed(tmp_path, monkeypatch, [_agy("PLANNER_RESPONSE", "MODEL", content=NOTICE)])
@@ -1020,25 +1142,29 @@ def test_a_parent_swapped_during_the_walk_never_hides_a_notice(tmp_path, monkeyp
         assert sup.state["mode"] == "RECOVERY_REQUIRED"
 
 
-@pytest.mark.parametrize("replacement", ["shorter", "same_size", "longer"])
-def test_a_replaced_transcript_after_a_saved_offset_fails_closed(tmp_path, monkeypatch, replacement):
-    first = _agy("PLANNER_RESPONSE", "MODEL", content="x" * 512)
-    sup, transcript = _armed(tmp_path, monkeypatch, [first])
-    ts.run(sup)  # the first tick reads the file and saves its offset and identity
-    assert sup.state["mode"] == "SUPERVISING" and sup.state["offsets"][str(transcript)] == transcript.stat().st_size
-    size = transcript.stat().st_size
-    notice = json.dumps(_agy("PLANNER_RESPONSE", "MODEL", content=NOTICE)).encode() + b"\n"
-    body = {"shorter": notice,
-            "same_size": notice.rjust(size - 1, b" ")[: size - 1] + b"\n",
-            "longer": b" " * size + notice}[replacement]
-    other = tmp_path / "replacement.jsonl"
-    other.write_bytes(body)
-    done = _swap_before_open(monkeypatch, "transcript.jsonl", lambda: other.replace(transcript))
-    ts.run(sup)
-    assert done and sup.state["mode"] == "RECOVERY_REQUIRED"
-    assert sup.state["incident"]["reason"] == "supervision_ValueError"
+@pytest.mark.invariant
+def test_a_replaced_transcript_after_a_saved_offset_fails_closed(isolated_case):
+    replacements = ("shorter", "same_size", "longer")
+    for replacement in replacements:
+        with isolated_case() as (tmp_path, monkeypatch):
+            first = _agy("PLANNER_RESPONSE", "MODEL", content="x" * 512)
+            sup, transcript = _armed(tmp_path, monkeypatch, [first])
+            ts.run(sup)  # the first tick reads the file and saves its offset and identity
+            assert sup.state["mode"] == "SUPERVISING" and sup.state["offsets"][str(transcript)] == transcript.stat().st_size
+            size = transcript.stat().st_size
+            notice = json.dumps(_agy("PLANNER_RESPONSE", "MODEL", content=NOTICE)).encode() + b"\n"
+            body = {"shorter": notice,
+                    "same_size": notice.rjust(size - 1, b" ")[: size - 1] + b"\n",
+                    "longer": b" " * size + notice}[replacement]
+            other = tmp_path / "replacement.jsonl"
+            other.write_bytes(body)
+            done = _swap_before_open(monkeypatch, "transcript.jsonl", lambda: other.replace(transcript))
+            ts.run(sup)
+            assert done and sup.state["mode"] == "RECOVERY_REQUIRED"
+            assert sup.state["incident"]["reason"] == "supervision_ValueError"
 
 
+@pytest.mark.invariant
 def test_a_saved_offset_without_a_saved_identity_fails_closed(tmp_path, monkeypatch):
     sup, transcript = _armed(tmp_path, monkeypatch, [_agy("PLANNER_RESPONSE", "MODEL", content="x" * 64)])
     sup.state["offsets"][str(transcript)] = 10
@@ -1046,19 +1172,22 @@ def test_a_saved_offset_without_a_saved_identity_fails_closed(tmp_path, monkeypa
     assert sup.state["mode"] == "RECOVERY_REQUIRED"
 
 
-@pytest.mark.parametrize("component", ["presence", "brain", AGY_ID, ".system_generated", "logs"])
-def test_a_symlinked_directory_at_any_level_fails_closed_in_the_walk(tmp_path, monkeypatch, component):
-    sup, transcript = _armed(tmp_path, monkeypatch, [_agy("PLANNER_RESPONSE", "MODEL", content="hi")])
-    root = Path(sup.config["antigravity_data_root"])
-    target = root / "presence" if component == "presence" else {
-        "brain": root / "brain", AGY_ID: root / "brain" / AGY_ID,
-        ".system_generated": root / "brain" / AGY_ID / ".system_generated", "logs": transcript.parent}[component]
+@pytest.mark.invariant
+def test_a_symlinked_directory_at_any_level_fails_closed_in_the_walk(isolated_case):
+    components = ("presence", "brain", AGY_ID, ".system_generated", "logs")
+    for component in components:
+        with isolated_case() as (tmp_path, monkeypatch):
+            sup, transcript = _armed(tmp_path, monkeypatch, [_agy("PLANNER_RESPONSE", "MODEL", content="hi")])
+            root = Path(sup.config["antigravity_data_root"])
+            target = root / "presence" if component == "presence" else {
+                "brain": root / "brain", AGY_ID: root / "brain" / AGY_ID,
+                ".system_generated": root / "brain" / AGY_ID / ".system_generated", "logs": transcript.parent}[component]
 
-    def swap():
-        moved = tmp_path / ("moved-" + target.name)
-        target.rename(moved)
-        target.symlink_to(moved, target_is_directory=True)
+            def swap():
+                moved = tmp_path / ("moved-" + target.name)
+                target.rename(moved)
+                target.symlink_to(moved, target_is_directory=True)
 
-    done = _swap_before_open(monkeypatch, component, swap)
-    ts.run(sup)
-    assert done and sup.state["mode"] == "RECOVERY_REQUIRED"
+            done = _swap_before_open(monkeypatch, component, swap)
+            ts.run(sup)
+            assert done and sup.state["mode"] == "RECOVERY_REQUIRED"

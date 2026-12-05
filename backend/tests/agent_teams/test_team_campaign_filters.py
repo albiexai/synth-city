@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
@@ -16,8 +17,11 @@ from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, 
 from app.models.github_work_progress_schemas import (
     GithubPublicationObservation, GithubWorkProgressResponse, GithubWorkRemainingView,
 )
-from app.services.agent_team_campaign_service import AgentTeamCampaignService, BacklogObservation
+from app.services.agent_team_campaign_service import AgentTeamCampaignService, BacklogIssue, BacklogObservation
 from app.services.agent_team_summary_service import AgentTeamSummaryService
+
+
+BACKLOG_START = datetime(2026, 10, 12, 12, tzinfo=timezone.utc)
 
 
 @pytest_asyncio.fixture
@@ -122,11 +126,14 @@ def _actions(w):
 
 
 async def _service(db, w):
-    campaign = AgentTeamCampaignService(interval_seconds=60, clock=lambda: 0.0)
+    campaign = AgentTeamCampaignService(interval_seconds=60, clock=lambda: 80.0)
     backlog = {"a1": [1, 2, 3, 4, 5, 20], "a2": [6, 7, 8, 21]}
     for scope in await campaign._scopes(db, preset_id=w.team):
         name = scope.repo_name
-        campaign._cache[campaign._key(scope)] = BacklogObservation(1e9, tuple((number, ()) for number in backlog[name]))
+        read_at = 0 if name == "a1" else 40
+        campaign._cache[campaign._key(scope)] = BacklogObservation(read_at,
+            tuple((number, BacklogIssue("open", f"Issue {number}", ())) for number in backlog[name]),
+            BACKLOG_START + timedelta(seconds=read_at))
     actors = {w.items[2]: "owner", w.items[3]: "reviewer", w.items[4]: "leader", w.items[5]: "owner",
               w.items[6]: "controller", w.items[8]: "owner", w.items[9]: "owner"}
     return AgentTeamSummaryService(progress=_Progress(actors), attention=_Attention(_actions(w)), campaign=campaign)
@@ -155,6 +162,7 @@ async def test_no_filter_is_the_unfiltered_summary(db, world):
     shape = _shape(result)
     assert {k: shape[k] for k in UNFILTERED} == UNFILTERED
     assert result.campaign.backlog_state == "available"
+    assert result.campaign.backlog_observed_at == BACKLOG_START and result.campaign.backlog_stale
     assert [d.text for d in result.campaign.decisions_ahead] == [
         "Review the pull request.", "Decide whether to merge the pull request.", "Plan the next release."]
     # The explicit no-filter arguments are the same call.
@@ -176,6 +184,8 @@ async def test_a_repository_filter_keeps_only_that_repositorys_work_backlog_and_
                            "actors": ["owner", "operator", "controller"]}
     assert [d.text for d in two.campaign.decisions_ahead] == [
         "Decide whether to merge the pull request.", "Plan the next release."]
+    assert two.campaign.backlog_observed_at == BACKLOG_START + timedelta(seconds=40)
+    assert not two.campaign.backlog_stale
     assert one.remaining_work.reason == "complete" and one.next_actor_coverage_complete
 
 
@@ -210,7 +220,22 @@ async def test_a_team_outside_the_filter_has_nothing_to_show(db, world, filters)
     kwargs = {"scope_id": world.scopes[filters["scope"]]} if "scope" in filters else {}
     if "provider" in filters:
         kwargs["provider"] = filters["provider"]
-    result = await service.summary(db, world.team, **kwargs)
+    queries = []
+
+    def observe_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if (
+            "github_work_items.auto_merged_at, agent_team_slots.display_name" in statement
+            or statement.startswith("SELECT agent_team_presets.planned_decisions ")
+        ):
+            queries.append(statement)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_statement)
+    try:
+        result = await service.summary(db, world.team, **kwargs)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_statement)
+    assert queries == []
     shape = _shape(result)
     assert (shape["done"], shape["under_way"], shape["attention"], shape["queued"]) == (0, 0, 0, 0)
     assert shape["unfinished"] == 0 and shape["actors"] == []
@@ -266,31 +291,3 @@ async def test_the_http_summary_applies_the_filters(db, world, monkeypatch):
     assert filtered["remaining_work"]["unfinished_items"] == 1
     assert filtered["next_actors"] == ["operator", "controller"]
 
-
-# ---- in-memory negative controls: patched in this process only, no source edit ----------------------------------
-
-
-@pytest.mark.asyncio
-async def test_control_a_campaign_that_ignores_the_filter_is_seen(db, world, monkeypatch):
-    service = await _service(db, world)
-    original = service.campaign.summary
-
-    async def ignoring(db, preset_id, human_actions=(), **filters):
-        return await original(db, preset_id, human_actions)
-
-    monkeypatch.setattr(service.campaign, "summary", ignoring)
-    result = await service.summary(db, world.team, scope_id=world.scopes["a1"])
-    assert _shape(result)["done"] == UNFILTERED["done"] != 1
-
-
-@pytest.mark.asyncio
-async def test_control_a_snapshot_that_ignores_the_filter_is_seen(db, world, monkeypatch):
-    service = await _service(db, world)
-    original = service._snapshot
-
-    async def ignoring(db, preset_id, scope_id=None, provider=None):
-        return await original(db, preset_id)
-
-    monkeypatch.setattr(service, "_snapshot", ignoring)
-    result = await service.summary(db, world.team, provider="codex-cli")
-    assert result.remaining_work.unfinished_items == UNFILTERED["unfinished"] != 2

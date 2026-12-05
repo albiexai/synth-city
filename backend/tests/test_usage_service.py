@@ -5,6 +5,9 @@ from app.services.pricing_service import PricingService
 from app.services.usage_service import UsageService, LoadedUsageEntry
 
 
+pytestmark = pytest.mark.invariant
+
+
 class TestPricingService:
     """Tests for PricingService."""
 
@@ -96,7 +99,8 @@ class TestPricingService:
             cache_read_tokens=1000,
             model="claude-sonnet-5",
         )
-        assert sonnet_5_cost == pytest.approx(0.01155, rel=1e-3)
+        # 2 / 10 / 2.50 / 0.20 per million since the introductory price became standard (v4.4.1)
+        assert sonnet_5_cost == pytest.approx(0.0077, rel=1e-3)
 
         sonnet_cost = self.pricing.calculate_cost(
             input_tokens=1000,
@@ -127,7 +131,7 @@ class TestPricingService:
         """Test provider-prefixed current aliases resolve."""
         pricing = self.pricing.get_model_pricing("anthropic.claude-sonnet-5-20260620-v1:0")
         assert pricing is not None
-        assert pricing["input"] == pytest.approx(3.00 / 1_000_000)
+        assert pricing["input"] == pytest.approx(2.00 / 1_000_000)
 
     def test_get_supported_models(self):
         """Test listing supported models."""

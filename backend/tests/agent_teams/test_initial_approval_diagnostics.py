@@ -92,6 +92,7 @@ async def stranded(f, delivery="missing"):
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_database_error_diagnostics_do_not_log_sql_or_parameters(review_db, monkeypatch, caplog):
     import app.database as database
@@ -106,6 +107,7 @@ async def test_database_error_diagnostics_do_not_log_sql_or_parameters(review_db
     assert database.engine.sync_engine.hide_parameters is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_history_is_authenticated_bounded_and_reports_delivery(review_db):
     from app.api.v1.agent_teams import _work_item_response

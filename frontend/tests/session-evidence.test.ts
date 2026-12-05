@@ -14,7 +14,7 @@ const session = (state: SessionAssociation['state'], agent_status?: AgentStatus 
   state, agent_status, bridge_target: null, observed_provider: null,
 })
 
-describe('the owner session wording', () => {
+describe('the owner session wording', () => { // invariant
   it('says what the agent status saw when the strict state is unknown', () => {
     expect(ownerSessionEvidence(session('unknown', status()), NOW)).toBe('online, not bound to a verified pane')
     expect(ownerSessionEvidence(session('unknown', status({ activity_state: 'idle' })), NOW)).toBe('online, idle, not bound to a verified pane')

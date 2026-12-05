@@ -47,6 +47,7 @@ def disposable_agent():
 
 
 
+@pytest.mark.invariant
 @hosted_runner_only
 @pytest.mark.asyncio
 async def test_real_sudo_under_production_capabilities_needs_use_pty_off_for_the_attach_command(

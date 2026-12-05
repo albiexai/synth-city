@@ -127,7 +127,7 @@ function InventoryError({ message }: { message: string | null }) {
 function InventoryMessage({ message }: { message: string | null }) {
   if (!message) return null;
   return (
-    <p className="rounded-md border border-primary/30 bg-primary/10 p-3 text-sm text-primary">
+    <p className="rounded-md border border-success/30 bg-success/10 p-3 text-sm text-success">
       {message}
     </p>
   );

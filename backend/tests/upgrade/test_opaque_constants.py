@@ -25,6 +25,9 @@ from tests.agent_mail.test_api import (
 from .v31_fixture import SemanticSnapshot, copy_database_set
 
 
+pytestmark = pytest.mark.invariant
+
+
 HOSTNAME = "golden-fixture.local"
 LEASE_TOKEN = "golden-synthetic-lease"
 CAPABILITY_TOKEN = "golden-synthetic-capability"

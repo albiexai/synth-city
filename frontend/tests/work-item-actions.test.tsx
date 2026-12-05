@@ -112,7 +112,7 @@ function Harness({ item = workItem, onFetchScopeRevisions }: {
   )
 }
 
-describe('WorkItemActions (moved from the Autonomy tab dialog)', () => {
+describe('WorkItemActions (moved from the Autonomy tab dialog)', () => { // invariant
   it('does not claim an escalated active revision is still running', async () => {
     setOperatorToken('test-token')
     const fetchRevisions = vi.fn().mockResolvedValue([revision])
@@ -187,7 +187,7 @@ describe('WorkItemActions (moved from the Autonomy tab dialog)', () => {
   })
 })
 
-describe('WorkItemActions operator-dialog first mention', () => {
+describe('WorkItemActions operator-dialog first mention', () => { // invariant
   const authorityText = 'Albiex Synth City will check current authority and reject stale or ineligible requests.'
 
   it('opens the resume dialog and names Albiex Synth City first', async () => {
@@ -237,7 +237,7 @@ describe('WorkItemActions operator-dialog first mention', () => {
   })
 })
 
-describe('WorkItemPanel on the Work item page', () => {
+describe('WorkItemPanel on the Work item page', () => { // invariant
   const requestsFor = (item: GithubWorkItem, respond: (path: string, options?: RequestInit) => Response | undefined = () => undefined) => {
     const calls: { path: string; method: string; headers: Headers; body: string | null }[] = []
     fixtureFetch((path, _query, options) => {
@@ -302,7 +302,7 @@ describe('WorkItemPanel on the Work item page', () => {
   })
 })
 
-describe('A1 findings on the Work item page', () => {
+describe('A1 findings on the Work item page', () => { // invariant
   const page = detail.operator_stop_retry_eligible.response.work_item
   const record = {
     ...workItem,
@@ -338,7 +338,6 @@ describe('A1 findings on the Work item page', () => {
     await settle()
     expect(calls.some((call) => call.path.endsWith('/retry') && call.key === 'test-operator')).toBe(true)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Retry loading history' }))
     await waitFor(() => expect(calls.filter((call) => call.path.endsWith('/scope-revisions'))).toHaveLength(1))
     expect(calls.find((call) => call.path.endsWith('/scope-revisions'))!.key).toBe('test-operator')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()

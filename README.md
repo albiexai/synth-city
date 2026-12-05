@@ -18,7 +18,11 @@ checks every pull request. Nothing merges until the reviewer has accepted that
 exact commit and CI is green. You watch the whole factory in one web UI and
 step in when you want to.
 
-![Synth City Overview: a running team's v4.2 campaign at 37 of 39 items done, with the items that need the Director](screenshots/overview.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/overview.png">
+  <source media="(prefers-color-scheme: light)" srcset="screenshots/overview-light.png">
+  <img alt="Albiex Synth City Overview with example data: factory running across two repositories, one item needing Director review (#142), and Release crew at 4 of 10 done" src="screenshots/overview.png">
+</picture>
 
 ## What you get
 
@@ -44,7 +48,7 @@ Developers and small teams who already use coding-agent CLIs and want them to wo
 
 You are the **Director**: you own the backlog and make the decisions that matter. Each **team** has one **Leader**, who approves plans and coordinates, plus the number of **builders** and **reviewers** you choose. An optional **Supervisor** agent can act for you within the limits you set. Rule-based work (dispatch, workspace leases, Mail delivery, merge gates) is done by Synth City itself, not by an agent. GitHub holds the issues, pull requests and record.
 
-![Roles: the Director at the top; an optional supervisor and grooming helper; the Leader; implementers and verifiers; Synth City and GitHub as non-agent systems](docs/public/images/operating-model/hierarchy.svg)
+![Roles: the Director at the top; an optional supervisor and refinement helper; the Leader; implementers and verifiers; Synth City and GitHub as non-agent systems](docs/public/images/operating-model/hierarchy.svg)
 
 Read more in the [Factory operating model](docs/guide/operating-model.md), [Autonomous GitHub dispatch](docs/autonomy.md) and the [Supervised factory playbook](docs/guide/supervised-factory-playbook.md).
 
@@ -92,13 +96,21 @@ Harness pages for each supported agent; the Claude Code and Codex settings edito
 
 ## What's new
 
-Version 4.2 makes the factory explain itself: it reports stuck work and automatic merges that didn't run, records effort limits, and gives the Leader standard recovery actions. See the [changelog](CHANGELOG.md).
+Version 4.4.2 makes the campaign retrospective much more complete, gives the Overview a summary-first layout, lowers server load from many clients, and cuts the backend test suite by a third. See the [changelog](CHANGELOG.md).
+
+## Roadmap
+
+Next is a factory that a small group of developers can share: users and roles, sign-in with GitHub, and team owners (4.5); one GitHub identity per team and Supervisors that act for their user (4.6); and an installer for a shared factory (5.0). See the [roadmap](ROADMAP.md).
 
 ## Screenshots
 
 **Work**: every item across your teams, with its state, owner and pull request.
 
-![Synth City Work page: the v4.2 team's items, most merged, each with its owner and PR](screenshots/work.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/work.png">
+  <source media="(prefers-color-scheme: light)" srcset="screenshots/work-light.png">
+  <img alt="Albiex Synth City Work view with example data for example/sample-app: active items for Release crew with states, owners, and pull requests" src="screenshots/work.png">
+</picture>
 
 ## Tech stack
 

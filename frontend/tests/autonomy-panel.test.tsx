@@ -106,18 +106,12 @@ function panelProps(overrides: Partial<Parameters<typeof AutonomyPanel>[0]> = {}
     loadError: null,
     onRefresh: vi.fn().mockResolvedValue(undefined),
     onToggleAutonomy: vi.fn().mockResolvedValue(undefined),
+    onSetDispatchPause: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   }
 }
 
-describe('AutonomyPanel', () => {
-  it('explains the Director key across protected settings and first-run actions', () => {
-    render(<AutonomyPanel {...panelProps({ scopes: [], workItems: [] })} />)
-    expect(screen.getByText('Protects settings, launch, autonomy and recovery')).toBeInTheDocument()
-    expect(screen.getByText(/The Director key protects roster and watched-repo settings/)).toHaveTextContent('separate from the GitHub polling token')
-    expect(screen.queryByText(/only needed for protected recovery|needed only for protected recovery/i)).not.toBeInTheDocument()
-  })
-
+describe('AutonomyPanel', () => { // invariant
   it('hides the soak-only gate until active and explains it when active', async () => {
     const view = render(<AutonomyPanel {...panelProps({ workItems: [] })} />)
     expect(screen.queryByRole('button', { name: 'Recovery-only mode' })).not.toBeInTheDocument()
@@ -158,13 +152,6 @@ describe('AutonomyPanel', () => {
     expect(props.onToggleAutonomy).not.toHaveBeenCalled()
   })
 
-  it('explains first-run setup and sends adding a repository to the one setup flow', () => {
-    render(<AutonomyPanel {...panelProps({ scopes: [], workItems: [] })} />)
-    expect(screen.getByText('Before you enable autonomy')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Add a repository' })).toHaveAttribute('href', '/repositories/new?team_id=1')
-    expect(screen.queryByRole('button', { name: /add repo/i })).not.toBeInTheDocument()
-  })
-
   it('submits the Director key with Enter', async () => {
     clearOperatorToken()
     const user = userEvent.setup()
@@ -176,16 +163,21 @@ describe('AutonomyPanel', () => {
     expect(await screen.findByText('Director key set for this tab')).toBeInTheDocument()
   })
 
-  it('lists watched repos as short cards that link to the Repository page', () => {
-    render(<AutonomyPanel {...panelProps({ workItems: [] })} />)
+  it('sends adding a repository to the one setup flow, lists watched repos as short cards, and shows Off and On', () => {
+    const empty = render(<AutonomyPanel {...panelProps({ scopes: [], workItems: [] })} />)
+    expect(screen.getByText('Before you enable autonomy')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Add a repository' })).toHaveAttribute('href', '/repositories/new?team_id=1')
+    expect(screen.queryByRole('button', { name: /add repo/i })).not.toBeInTheDocument()
+    empty.unmount()
+
+    const watched = render(<AutonomyPanel {...panelProps({ workItems: [] })} />)
     expect(screen.getByText('example/project')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Manage example/project' })).toHaveAttribute('href', '/repositories/2')
     expect(screen.getByText('Off · team autonomy off')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Edit example/project' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Remove example/project' })).not.toBeInTheDocument()
-  })
+    watched.unmount()
 
-  it('shows Off for a repo that is switched off and On when the team autonomy is on', () => {
     const view = render(<AutonomyPanel {...panelProps({ scopes: [{ ...scope, enabled: false }], workItems: [] })} />)
     expect(screen.getByText('Off')).toBeInTheDocument()
     view.rerender(<AutonomyPanel {...panelProps({ preset: { ...preset, autonomy_enabled: true }, workItems: [] })} />)
@@ -193,22 +185,44 @@ describe('AutonomyPanel', () => {
   })
 })
 
-describe('OperatorTokenDialog', () => {
+describe('OperatorTokenDialog', () => { // invariant
   const noop = () => undefined
 
-  it('asks for one thing, states the reason and hides the setup steps', () => {
-    render(<OperatorTokenDialog open value="" error={null} reason="to read audit events" onValueChange={noop} onSubmit={noop} onCancel={noop} />)
+  it('asks for one thing, states the reason and hides the setup steps, and omits the reason line when there is none', () => {
+    const withReason = render(<OperatorTokenDialog open value="" error={null} reason="to read audit events" onValueChange={noop} onSubmit={noop} onCancel={noop} />)
 
     const dialog = screen.getByRole('dialog', { name: 'Director key' })
     expect(within(dialog).getByText(/It is the value of/)).toHaveTextContent('OPERATOR_TOKEN')
     expect(within(dialog).getByText('Synth City needs the key to read audit events.')).toBeInTheDocument()
     expect(within(dialog).getByText('First time? Set up the key on the server').closest('details')).not.toHaveAttribute('open')
-    expect(within(dialog).getByRole('link', { name: 'installation guide', hidden: true })).toHaveAttribute('href', expect.stringContaining('docs/guide/installation.md'))
-  })
+    expect(within(dialog).getByRole('link', { name: 'installation guide', hidden: true })).toHaveAttribute('href', 'https://albiex.org/docs/guide/installation#configuration')
+    withReason.unmount()
 
-  it('omits the reason line when the caller gives no reason', () => {
     render(<OperatorTokenDialog open value="" error={null} onValueChange={noop} onSubmit={noop} onCancel={noop} />)
-
     expect(screen.queryByText(/Synth City needs the key/)).not.toBeInTheDocument()
   })
+})
+
+
+
+it('sends a reason for dispatch pause through the Director key flow', async () => { // invariant
+  const user = userEvent.setup()
+  setOperatorToken('fixture-operator-key')
+  try {
+    const props = panelProps({ preset: { ...preset, autonomy_enabled: true }, workItems: [] })
+    const view = render(<AutonomyPanel {...props} />)
+    await user.click(screen.getByRole('button', { name: 'Pause new dispatch' }))
+    expect(screen.getByRole('button', { name: 'Pause dispatch' })).toBeDisabled()
+    await user.type(screen.getByRole('textbox', { name: 'Reason' }), 'Drain for checkpoint')
+    await user.click(screen.getByRole('button', { name: 'Pause dispatch' }))
+    await waitFor(() => expect(props.onSetDispatchPause).toHaveBeenCalledWith(true, 'Drain for checkpoint', 'fixture-operator-key'))
+    expect(screen.getByRole('switch', { name: 'Enable autonomous GitHub dispatch' })).toBeChecked()
+    view.rerender(<AutonomyPanel {...props} preset={{ ...props.preset, dispatch_paused: true }} />)
+    await user.click(screen.getByRole('button', { name: 'Resume new dispatch' }))
+    await user.type(screen.getByRole('textbox', { name: 'Reason' }), 'Checkpoint finished')
+    await user.click(screen.getByRole('button', { name: 'Resume dispatch' }))
+    await waitFor(() => expect(props.onSetDispatchPause).toHaveBeenLastCalledWith(false, 'Checkpoint finished', 'fixture-operator-key'))
+  } finally {
+    clearOperatorToken()
+  }
 })

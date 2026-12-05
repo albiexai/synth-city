@@ -95,6 +95,7 @@ def names(entries: list[dict]) -> list[str]:
     return sorted(entry["display_name"] for entry in entries)
 
 
+@pytest.mark.invariant
 async def test_the_listing_needs_the_director_key(client, store, monkeypatch):
     from app.config import settings
 
@@ -105,12 +106,7 @@ async def test_the_listing_needs_the_director_key(client, store, monkeypatch):
     assert (await client.get("/api/v1/factory/context-keys", headers=HEADERS)).status_code == 503
 
 
-async def test_the_route_is_read_only(client, store):
-    for method in ("post", "put", "patch", "delete"):
-        response = await getattr(client, method)("/api/v1/factory/context-keys", headers=HEADERS)
-        assert response.status_code == 405, (method, response.status_code)
-
-
+@pytest.mark.invariant
 async def test_a_team_and_a_repository_are_listed_by_name_with_their_event_count(client, store):
     await add_team(store, 1, "Release crew", scope=(5, "example-org", "sample-app"))
     await record(store, team_id=1, scope_id=5)
@@ -123,6 +119,7 @@ async def test_a_team_and_a_repository_are_listed_by_name_with_their_event_count
     assert (repo["display_name"], repo["current"], repo["event_count"]) == ("example-org/sample-app", True, 2)
 
 
+@pytest.mark.invariant
 async def test_a_live_team_without_an_event_is_listed_with_a_null_key_and_allocates_none(client, store):
     await add_team(store, 4, "Fresh crew", scope=(8, "example-org", "fresh-repo"))
     data = await listing(client)
@@ -133,6 +130,7 @@ async def test_a_live_team_without_an_event_is_listed_with_a_null_key_and_alloca
         assert (await db.execute(select(func.count()).select_from(FactoryContextKey))).scalar_one() == 0
 
 
+@pytest.mark.invariant
 async def test_a_renamed_team_is_one_entry_under_its_current_name(client, store):
     await add_team(store, 1, "Old name")
     await record(store, team_id=1)
@@ -145,6 +143,7 @@ async def test_a_renamed_team_is_one_entry_under_its_current_name(client, store)
     assert data["teams"][0]["event_count"] == 2
 
 
+@pytest.mark.invariant
 async def test_a_deleted_team_keeps_its_last_stored_name_and_its_history(client, store):
     await add_team(store, 3, "Retired crew", scope=(7, "example-org", "retired-site"))
     await record(store, team_id=3, scope_id=7)
@@ -162,6 +161,7 @@ async def test_a_deleted_team_keeps_its_last_stored_name_and_its_history(client,
     assert events.json()["total"] == 2
 
 
+@pytest.mark.invariant
 async def test_two_teams_with_one_name_are_two_entries(client, store):
     await add_team(store, 3, "Retired crew")
     await record(store, team_id=3)
@@ -174,6 +174,7 @@ async def test_two_teams_with_one_name_are_two_entries(client, store):
     assert None in keys and len(set(keys)) == 2
 
 
+@pytest.mark.invariant
 async def test_a_reused_numeric_id_is_a_new_entry(client, store):
     await add_team(store, 1, "First life")
     await record(store, team_id=1)
@@ -186,7 +187,7 @@ async def test_a_reused_numeric_id_is_a_new_entry(client, store):
     assert len({entry["context_key"] for entry in data["teams"]}) == 2
 
 
-async def test_the_listing_writes_nothing(client, store):
+async def test_the_context_key_route_is_read_only(client, store):
     await add_team(store, 1, "Release crew")
     await record(store, team_id=1)
     async with store() as db:
@@ -194,11 +195,15 @@ async def test_the_listing_writes_nothing(client, store):
         keys_before = (await db.execute(select(func.count()).select_from(FactoryContextKey))).scalar_one()
     await listing(client)
     await listing(client)
+    for method in ("post", "put", "patch", "delete"):
+        response = await getattr(client, method)("/api/v1/factory/context-keys", headers=HEADERS)
+        assert response.status_code == 405, (method, response.status_code)
     async with store() as db:
         assert (await db.execute(select(func.count()).select_from(FactoryAuditEvent))).scalar_one() == before
         assert (await db.execute(select(func.count()).select_from(FactoryContextKey))).scalar_one() == keys_before
 
 
+@pytest.mark.invariant
 async def test_the_events_read_takes_a_time_window(client, store):
     await add_team(store, 1, "Release crew")
     for days_ago in (1, 10, 40):
@@ -217,6 +222,7 @@ async def test_the_events_read_takes_a_time_window(client, store):
                        occurred_before=(NOW - timedelta(days=5)).isoformat()) == 1
 
 
+@pytest.mark.invariant
 async def test_a_time_with_a_zone_is_read_as_that_instant(client, store):
     await add_team(store, 1, "Release crew")
     await record(store, team_id=1, at=NOW)

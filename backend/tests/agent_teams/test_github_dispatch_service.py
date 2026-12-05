@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock
 from datetime import datetime, timedelta
 from io import StringIO
 
+from contextlib import asynccontextmanager
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import delete, func, select, text, update
@@ -22,6 +24,7 @@ from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
     AgentPaneBinding,
+    FactoryAuditEvent,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubWorkItem,
@@ -35,12 +38,15 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.models.schemas import MailMessageCreate
+from app.services import decision_wait_service as decision_waits
+from app.services import github_dispatch_service as dispatch_module
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_dispatch_service import (
     AttemptState,
     GithubAuthModeUnresolved,
     GithubDispatchService,
     PartiallyPreparedAttempt,
+    ResumeAttemptError,
     attempt_state,
     github_dispatch_service,
 )
@@ -51,17 +57,13 @@ from app.services.github_workspace_service import (
 from app.services.github_app_auth_service import github_app_auth_service
 from app.services.github_approval_service import github_approval_service
 from app.utils.peer_process import read_proc_stat
+from tests.agent_teams.test_github_verification_service import _database
 
 
 @pytest_asyncio.fixture
 async def db():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
+    async with _database() as session:
         yield session
-    await engine.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -258,40 +260,39 @@ def _item(scope_id, number, labels):
     )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("mode", "installation_id", "expected_mode", "expected_id"),
-    [
-        ("unknown", None, "ambient", None),
-        ("unknown", 42, "ambient", None),
-        ("ambient", None, "ambient", None),
-        ("ambient", 42, "ambient", None),
-    ],
-)
-async def test_auth_mode_normalizes_without_app_configuration(
-    db,
-    monkeypatch,
-    mode,
-    installation_id,
-    expected_mode,
-    expected_id,
-):
-    _, _, scope = await _team(db)
-    scope.github_auth_mode = mode
-    scope.github_app_installation_id = installation_id
-    await db.commit()
-    monkeypatch.setattr(settings, "github_app_id", "")
-    monkeypatch.setattr(settings, "github_app_private_key_path", "")
-    monkeypatch.setattr(settings, "github_app_bot_login", "")
+async def test_auth_mode_normalizes_without_app_configuration():
+    rows = (
+        ('unknown', None, 'ambient', None),
+        ('unknown', 42, 'ambient', None),
+        ('ambient', None, 'ambient', None),
+        ('ambient', 42, 'ambient', None),
+    )
+    for mode, installation_id, expected_mode, expected_id in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    _, _, scope = await _team(db)
+                    scope.github_auth_mode = mode
+                    scope.github_app_installation_id = installation_id
+                    await db.commit()
+                    monkeypatch.setattr(settings, "github_app_id", "")
+                    monkeypatch.setattr(settings, "github_app_private_key_path", "")
+                    monkeypatch.setattr(settings, "github_app_bot_login", "")
 
-    resolved = await github_dispatch_service._resolve_scope_auth_mode(db, scope)
+                    resolved = await github_dispatch_service._resolve_scope_auth_mode(db, scope)
 
-    await db.refresh(scope)
-    assert resolved == expected_mode
-    assert scope.github_auth_mode == expected_mode
-    assert scope.github_app_installation_id == expected_id
+                    await db.refresh(scope)
+                    assert resolved == expected_mode
+                    assert scope.github_auth_mode == expected_mode
+                    assert scope.github_app_installation_id == expected_id
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {mode=}, {installation_id=}, {expected_mode=}, {expected_id=}")
+            raise
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stored_app_mode_does_not_re_resolve(db, monkeypatch):
     _, _, scope = await _team(db)
@@ -321,8 +322,19 @@ async def test_stored_app_mode_does_not_re_resolve(db, monkeypatch):
     assert scope.github_app_installation_id == 42
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_app_without_installation_id_refuses_without_lookup(db, monkeypatch):
+async def test_incomplete_app_auth_refuses_dispatch_without_lookup():
+    for check in (
+        _exercise_app_without_installation_id_refuses_without_lookup,
+        _exercise_partial_app_configuration_refuses_without_lookup,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await check(db, monkeypatch)
+
+
+async def _exercise_app_without_installation_id_refuses_without_lookup(db, monkeypatch):
     _, _, scope = await _team(db)
     scope.github_auth_mode = "app"
     scope.github_app_installation_id = None
@@ -345,6 +357,7 @@ async def test_app_without_installation_id_refuses_without_lookup(db, monkeypatc
     assert called is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("resolved_id", "expected"), [(55, "app"), (None, "ambient")])
 async def test_unknown_mode_persists_lookup_answer(
@@ -371,8 +384,7 @@ async def test_unknown_mode_persists_lookup_answer(
     assert scope.github_app_installation_id == resolved_id
 
 
-@pytest.mark.asyncio
-async def test_partial_app_configuration_refuses_without_lookup(db, monkeypatch):
+async def _exercise_partial_app_configuration_refuses_without_lookup(db, monkeypatch):
     _, _, scope = await _team(db)
     monkeypatch.setattr(settings, "github_app_id", "123")
     monkeypatch.setattr(settings, "github_app_private_key_path", "")
@@ -569,18 +581,18 @@ async def _launcher_that_must_not_run(*_args, **_kwargs):
     raise AssertionError("dispatch launched despite an ambiguous slot")
 
 
-def test_leader_unblock_instructions_text():
-    text = github_dispatch_service._leader_unblock_instructions()
-    assert "dependency map" in text.lower()
-    assert "synth_city_retry_work_item" in text
-    assert "github_dispatch_blocker_merged" in text
-    assert "all" in text.lower()
-    assert "synth_city_list_work_items" in text
-    assert "start" in text.lower()
-
-
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_bootstrap_prompt_appends_unblock_only_for_leader(db):
+async def test_leader_bootstrap_includes_unblock_guidance():
+    for check in (
+        _exercise_bootstrap_prompt_appends_unblock_only_for_leader,
+        _exercise_bootstrap_prompt_appends_unblock_even_with_custom_prompt,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_bootstrap_prompt_appends_unblock_only_for_leader(db):
     from app.services.agent_team_service import agent_team_service
 
     preset, slots, scope = await _team(db)
@@ -589,13 +601,18 @@ async def test_bootstrap_prompt_appends_unblock_only_for_leader(db):
     leader_text = await agent_team_service._bootstrap_prompt(db, preset, leader)
     non_leader_text = await agent_team_service._bootstrap_prompt(db, preset, non_leader)
 
-    assert "synth_city_retry_work_item" in leader_text
-    assert "dependency map" in leader_text.lower()
+    guidance = github_dispatch_service._leader_unblock_instructions()
+    assert guidance in leader_text
+    assert "dependency map" in guidance.lower()
+    assert "synth_city_retry_work_item" in guidance
+    assert "github_dispatch_blocker_merged" in guidance
+    assert "all" in guidance.lower()
+    assert "synth_city_list_work_items" in guidance
+    assert "start" in guidance.lower()
     assert "synth_city_retry_work_item" not in non_leader_text
 
 
-@pytest.mark.asyncio
-async def test_bootstrap_prompt_appends_unblock_even_with_custom_prompt(db):
+async def _exercise_bootstrap_prompt_appends_unblock_even_with_custom_prompt(db):
     from app.services.agent_team_service import agent_team_service
 
     preset, slots, scope = await _team(db)
@@ -735,83 +752,32 @@ def test_ack_lifecycle_settings_present():
     assert settings.github_recovery_nudge_cooldown_seconds == 180
 
 
-@pytest.mark.parametrize(
-    ("values", "expected"),
-    [
-        (
-            {
-                "dispatch_nonce": None,
-                "dispatch_head_ref": None,
-                "approval_round_count": 0,
-                "owner_slot_id": 9,
-                "routing_method": "old-route",
-            },
-            AttemptState.UNPREPARED,
-        ),
-        (
-            {
-                "dispatch_nonce": "0123456789abcdef",
-                "dispatch_head_ref": "deck/slot-9/issue-42-0123456789abcdef",
-                "dispatch_base_ref": "origin/master",
-                "approval_round_count": 1,
-                "owner_slot_id": 9,
-                "routing_method": "label",
-            },
-            AttemptState.PREPARED,
-        ),
-        (
-            {
-                "dispatch_nonce": None,
-                "dispatch_head_ref": "head",
-                "approval_round_count": 1,
-                "owner_slot_id": 9,
-                "routing_method": "label",
-            },
-            PartiallyPreparedAttempt,
-        ),
-        (
-            {
-                "dispatch_nonce": "0123456789abcdef",
-                "dispatch_head_ref": None,
-                "approval_round_count": 1,
-                "owner_slot_id": 9,
-                "routing_method": "label",
-            },
-            PartiallyPreparedAttempt,
-        ),
-        (
-            {
-                "dispatch_nonce": "0123456789abcdef",
-                "dispatch_head_ref": "head",
-                "approval_round_count": 0,
-                "owner_slot_id": 9,
-                "routing_method": "label",
-            },
-            PartiallyPreparedAttempt,
-        ),
-        (
-            {
-                "dispatch_nonce": "0123456789abcdef",
-                "dispatch_head_ref": "head",
-                "approval_round_count": 1,
-                "owner_slot_id": None,
-                "routing_method": "label",
-            },
-            PartiallyPreparedAttempt,
-        ),
-        (
-            {
-                "dispatch_nonce": "0123456789abcdef",
-                "dispatch_head_ref": "head",
-                "approval_round_count": 1,
-                "owner_slot_id": 9,
-                "routing_method": None,
-            },
-            PartiallyPreparedAttempt,
-        ),
-    ],
-)
-def test_attempt_state_requires_one_complete_identity(values, expected):
+@pytest.mark.invariant
+@pytest.mark.parametrize("rows", [
+    pytest.param((
+        ({'dispatch_nonce': None, 'dispatch_head_ref': None, 'approval_round_count': 0, 'owner_slot_id': 9, 'routing_method': 'old-route'}, AttemptState.UNPREPARED),
+    ), id="unprepared"),
+    pytest.param((
+        ({'dispatch_nonce': '0123456789abcdef', 'dispatch_head_ref': 'deck/slot-9/issue-42-0123456789abcdef', 'dispatch_base_ref': 'origin/master', 'approval_round_count': 1, 'owner_slot_id': 9, 'routing_method': 'label'}, AttemptState.PREPARED),
+    ), id="prepared"),
+    pytest.param((
+        ({'dispatch_nonce': None, 'dispatch_head_ref': 'head', 'approval_round_count': 1, 'owner_slot_id': 9, 'routing_method': 'label'}, PartiallyPreparedAttempt),
+        ({'dispatch_nonce': '0123456789abcdef', 'dispatch_head_ref': None, 'approval_round_count': 1, 'owner_slot_id': 9, 'routing_method': 'label'}, PartiallyPreparedAttempt),
+        ({'dispatch_nonce': '0123456789abcdef', 'dispatch_head_ref': 'head', 'approval_round_count': 0, 'owner_slot_id': 9, 'routing_method': 'label'}, PartiallyPreparedAttempt),
+        ({'dispatch_nonce': '0123456789abcdef', 'dispatch_head_ref': 'head', 'approval_round_count': 1, 'owner_slot_id': None, 'routing_method': 'label'}, PartiallyPreparedAttempt),
+        ({'dispatch_nonce': '0123456789abcdef', 'dispatch_head_ref': 'head', 'approval_round_count': 1, 'owner_slot_id': 9, 'routing_method': None}, PartiallyPreparedAttempt),
+    ), id="partial-identity-rejected"),
+])
+def test_attempt_state_requires_one_complete_identity(rows):
+    for values, expected in rows:
+        try:
+            _check_attempt_state_requires_one_complete_identity(values, expected)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {values=}, {expected=}")
+            raise
+
+
+def _check_attempt_state_requires_one_complete_identity(values, expected):
     item = GithubWorkItem(
         scope_id=1,
         issue_number=42,
@@ -831,6 +797,7 @@ def test_attempt_state_requires_one_complete_identity(values, expected):
         assert item.dispatch_nonce == original_nonce
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_prepare_attempt_commits_exact_identity_and_reuses_it(db, monkeypatch):
     _, slots, scope = await _team(db)
@@ -863,9 +830,7 @@ async def test_prepare_attempt_commits_exact_identity_and_reuses_it(db, monkeypa
         base_ref=scope.base_ref,
     )
 
-    assert prepared.dispatch_head_ref == (
-        f"deck/slot-{slots[1].id}/issue-42-0123456789abcdef"
-    )
+    assert prepared.dispatch_head_ref == f"deck/slot-{slots[1].id}/issue-42-g1"
     assert calls == 1
     maker = async_sessionmaker(db.bind, expire_on_commit=False)
     async with maker() as second:
@@ -873,6 +838,7 @@ async def test_prepare_attempt_commits_exact_identity_and_reuses_it(db, monkeypa
         assert persisted.owner_slot_id == slots[1].id
         assert persisted.routing_method == "label"
         assert persisted.dispatch_nonce == "0123456789abcdef"
+        assert persisted.dispatch_attempt == 1
         assert persisted.dispatch_head_ref == prepared.dispatch_head_ref
         assert persisted.approval_round_count == 1
 
@@ -887,8 +853,79 @@ async def test_prepare_attempt_commits_exact_identity_and_reuses_it(db, monkeypa
     assert calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_reset_for_retry_clears_ack_received_at(db):
+async def test_prepare_attempt_advances_generation_across_retries_and_milestone_returns(db):
+    _, slots, scope = await _team(db)
+    issue = dict(scope_id=scope.id, issue_number=42, issue_title="Returning issue",
+                 issue_url="u", github_updated_at=datetime.utcnow())
+    item = GithubWorkItem(**issue)
+    db.add(item)
+    await db.commit()
+    arguments = dict(owner_slot_id=slots[1].id, routing_method="label", base_ref=scope.base_ref)
+
+    first = await github_dispatch_service.prepare_attempt(db, item, **arguments)
+    await github_dispatch_service.reset_for_retry(db, item)
+    assert item.dispatch_attempt == 1
+    await db.commit()
+    retry = await github_dispatch_service.prepare_attempt(db, item, **arguments)
+    assert retry.dispatch_head_ref == f"deck/slot-{slots[1].id}/issue-42-g2"
+    assert retry.dispatch_nonce != first.dispatch_nonce
+
+    item.milestone_replaced_at = datetime.utcnow()
+    item.dispatch_status = "cancelled"
+    await db.flush()
+    replacement = GithubWorkItem(**issue)
+    db.add(replacement)
+    await db.commit()
+
+    returned = await github_dispatch_service.prepare_attempt(db, replacement, **arguments)
+    assert returned.dispatch_head_ref == f"deck/slot-{slots[1].id}/issue-42-g3"
+    assert replacement.dispatch_attempt == 3
+    assert item.dispatch_attempt == 2 and item.dispatch_head_ref == retry.dispatch_head_ref
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_prepare_attempt_shares_generation_across_case_variant_repository_scopes(db):
+    preset, slots, scope = await _team(db)
+    other_scope = TeamGithubScope(
+        preset_id=preset.id,
+        repo_owner=scope.repo_owner.upper(),
+        repo_name=scope.repo_name.upper(),
+        repo_path=scope.repo_path,
+        base_ref=scope.base_ref,
+    )
+    db.add(other_scope)
+    await db.flush()
+    issue = dict(issue_number=42, issue_title="Same repository issue",
+                 issue_url="u", github_updated_at=datetime.utcnow())
+    first_item = GithubWorkItem(scope_id=scope.id, **issue)
+    second_item = GithubWorkItem(scope_id=other_scope.id, **issue)
+    db.add_all([first_item, second_item])
+    await db.commit()
+    arguments = dict(owner_slot_id=slots[1].id, routing_method="label", base_ref=scope.base_ref)
+
+    first = await github_dispatch_service.prepare_attempt(db, first_item, **arguments)
+    second = await github_dispatch_service.prepare_attempt(db, second_item, **arguments)
+
+    assert first.dispatch_head_ref == f"deck/slot-{slots[1].id}/issue-42-g1"
+    assert second.dispatch_head_ref == f"deck/slot-{slots[1].id}/issue-42-g2"
+    assert (first_item.dispatch_attempt, second_item.dispatch_attempt) == (1, 2)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_retry_reset_clears_previous_acknowledgement():
+    for check in (
+        _exercise_reset_for_retry_clears_ack_received_at,
+        _exercise_reset_for_retry_without_a_lease_is_unchanged,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_reset_for_retry_clears_ack_received_at(db):
     _, _, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -924,6 +961,7 @@ async def test_reset_for_retry_clears_ack_received_at(db):
     assert item.dispatch_head_ref is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reset_for_retry_defers_while_a_lease_is_held(db):
     _, _, scope = await _team(db)
@@ -963,8 +1001,7 @@ async def test_reset_for_retry_defers_while_a_lease_is_held(db):
     assert item.dispatch_head_ref == "deck/slot-1/issue-909-0123456789abcdef"
 
 
-@pytest.mark.asyncio
-async def test_reset_for_retry_without_a_lease_is_unchanged(db):
+async def _exercise_reset_for_retry_without_a_lease_is_unchanged(db):
     _, _, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -987,6 +1024,7 @@ async def test_reset_for_retry_without_a_lease_is_unchanged(db):
     assert item.ack_received_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_promote_deferred_retry_after_release(db):
     _, _, scope = await _team(db)
@@ -1011,6 +1049,7 @@ async def test_promote_deferred_retry_after_release(db):
     assert item.escalation_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_promote_deferred_retry_waits_for_the_lease(db):
     _, _, scope = await _team(db)
@@ -1039,6 +1078,7 @@ async def test_promote_deferred_retry_waits_for_the_lease(db):
     assert item.dispatch_status == "escalated"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_promote_deferred_retry_never_resets_released_pr_attempt(db):
     _, _, scope = await _team(db)
@@ -1070,6 +1110,7 @@ async def test_promote_deferred_retry_never_resets_released_pr_attempt(db):
     assert item.approval_round_count == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_retry_does_not_overtake_release_end_to_end(db, monkeypatch):
     _, _, scope = await _team(db)
@@ -1120,6 +1161,7 @@ async def test_retry_does_not_overtake_release_end_to_end(db, monkeypatch):
     assert len(resets) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_deferred_retry_preserves_escalation_context_on_reescalation(db):
     _, _, scope = await _team(db)
@@ -1156,6 +1198,7 @@ async def test_deferred_retry_preserves_escalation_context_on_reescalation(db):
     assert item.status_note == deferred_note
 
 
+@pytest.mark.invariant
 def test_ack_not_satisfied_by_ack_older_than_current_dispatch():
     item = GithubWorkItem(
         scope_id=1,
@@ -1169,6 +1212,7 @@ def test_ack_not_satisfied_by_ack_older_than_current_dispatch():
     assert github_dispatch_service._ack_satisfied(item) is False
 
 
+@pytest.mark.invariant
 def test_ack_satisfied_when_ack_follows_dispatch():
     item = GithubWorkItem(
         scope_id=1,
@@ -1182,6 +1226,7 @@ def test_ack_satisfied_when_ack_follows_dispatch():
     assert github_dispatch_service._ack_satisfied(item) is True
 
 
+@pytest.mark.invariant
 def test_pr_number_satisfies_ack_regardless_of_stale_ack():
     item = GithubWorkItem(
         scope_id=1,
@@ -1230,23 +1275,26 @@ async def test_dispatch_pending_stamps_dispatched_at(db):
     assert item.dispatched_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("issue_labels", "issue_details", "queue_blocker"),
-    [
-        (["area:backend"], {911: {"body": "label removed"}}, "repo_cap"),
-        (["area:backend"], {911: {"body": "label removed"}}, "low_memory"),
-        ([], {}, "repo_cap"),
-        ([], {}, "low_memory"),
-    ],
-)
-async def test_dispatch_pending_escalates_when_dispatch_label_is_not_verified(
-    db,
-    monkeypatch,
-    issue_labels,
-    issue_details,
-    queue_blocker,
-):
+async def test_dispatch_pending_escalates_when_dispatch_label_is_not_verified():
+    rows = (
+        (['area:backend'], {911: {'body': 'label removed'}}, 'repo_cap'),
+        (['area:backend'], {911: {'body': 'label removed'}}, 'low_memory'),
+        ([], {}, 'repo_cap'),
+        ([], {}, 'low_memory'),
+    )
+    for issue_labels, issue_details, queue_blocker in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_dispatch_pending_escalates_when_dispatch_label_is_not_verified(db, monkeypatch, issue_labels, issue_details, queue_blocker)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {issue_labels=}, {issue_details=}, {queue_blocker=}")
+            raise
+
+
+async def _check_dispatch_pending_escalates_when_dispatch_label_is_not_verified(db, monkeypatch, issue_labels, issue_details, queue_blocker):
     _, slots, scope = await _team(db)
     if queue_blocker == "repo_cap":
         scope.max_concurrent_dispatched = 0
@@ -1290,6 +1338,7 @@ async def test_dispatch_pending_escalates_when_dispatch_label_is_not_verified(
     assert leased_workspace is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_label_removal_preserves_and_warns_about_prepared_attempt(db):
     _, slots, scope = await _team(db)
@@ -1347,6 +1396,7 @@ async def test_ack_prompt_has_no_owner_side_timeout(db):
     assert "give up" not in instruction.lower()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_report_ack_received_records_approved_leader_evidence(
     db, monkeypatch
@@ -1440,28 +1490,43 @@ async def test_report_ack_received_records_approved_leader_evidence(
     assert item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("case", "expected_reason"),
-    [
-        ("self_ack", "self_ack"),
-        ("non_leader", "not_designated_approver"),
-        ("slotless", "not_designated_approver"),
-        ("no_linkage", "no_linkage"),
-        ("missing_round", "no_linkage"),
-        ("stale_nonce", "stale_nonce"),
-        ("null_item_nonce", "stale_nonce"),
-        ("stale_round", "stale_round"),
-        ("no_leader", "no_leader"),
-        ("no_owner", "no_owner"),
-        ("rejected", "rejected"),
-        ("no_decision", "no_decision"),
-        ("wrong_delivery_key", "no_decision"),
-    ],
-)
-async def test_ack_evidence_refusal_matrix(
-    db, monkeypatch, case, expected_reason
-):
+@pytest.mark.parametrize("rows", [
+    pytest.param((('self_ack', 'self_ack'),), id="self-ack"),
+    pytest.param((
+        ('non_leader', 'not_designated_approver'),
+        ('slotless', 'not_designated_approver'),
+    ), id="not-designated-approver"),
+    pytest.param((
+        ('no_linkage', 'no_linkage'),
+        ('missing_round', 'no_linkage'),
+    ), id="no-linkage"),
+    pytest.param((
+        ('stale_nonce', 'stale_nonce'),
+        ('null_item_nonce', 'stale_nonce'),
+    ), id="stale-nonce"),
+    pytest.param((('stale_round', 'stale_round'),), id="stale-round"),
+    pytest.param((('no_leader', 'no_leader'),), id="no-leader"),
+    pytest.param((('no_owner', 'no_owner'),), id="no-owner"),
+    pytest.param((('rejected', 'rejected'),), id="rejected"),
+    pytest.param((
+        ('no_decision', 'no_decision'),
+        ('wrong_delivery_key', 'no_decision'),
+    ), id="no-decision"),
+])
+async def test_ack_evidence_refusal_matrix(rows):
+    for case, expected_reason in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_ack_evidence_refusal_matrix(db, monkeypatch, case, expected_reason)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}, {expected_reason=}")
+            raise
+
+
+async def _check_ack_evidence_refusal_matrix(db, monkeypatch, case, expected_reason):
     _preset, slots, scope = await _team(db)
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     leader_member = (
@@ -1622,6 +1687,7 @@ async def test_ack_evidence_refusal_matrix(
     assert tuple(stored) == (None, None, None, None, None)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_slot_member_resolution_uses_id_as_timestamp_tiebreak(db):
     preset, slots, _scope = await _team(db)
@@ -1708,8 +1774,19 @@ async def test_route_classification_fallback(db):
     assert method == "classified"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_route_never_falls_back_to_the_leader(db):
+async def test_routing_excludes_the_leader():
+    for check in (
+        _exercise_route_never_falls_back_to_the_leader,
+        _exercise_route_skips_a_leader_that_carries_the_matching_area_label,
+        _exercise_a_team_with_only_a_leader_keeps_every_item_pending,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_route_never_falls_back_to_the_leader(db):
     preset, slots, scope = await _team(db)
     for slot in slots:
         slot.expertise = None
@@ -1729,6 +1806,7 @@ async def test_route_never_falls_back_to_the_leader(db):
     assert (owner_id, method) == (None, "no_eligible_owner")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_slot_busy_when_dispatched_item_exists(db):
     preset, slots, scope = await _team(db)
@@ -1748,6 +1826,7 @@ async def test_slot_busy_when_dispatched_item_exists(db):
     assert await github_dispatch_service.slot_is_busy(db, backend.id) is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_slot_free_when_only_awaiting_human_review(db):
     preset, slots, scope = await _team(db)
@@ -1767,6 +1846,7 @@ async def test_slot_free_when_only_awaiting_human_review(db):
     assert await github_dispatch_service.slot_is_busy(db, backend.id) is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_slot_busy_during_pending_handoff_on_both_sides(db):
     preset, slots, scope = await _team(db)
@@ -1789,6 +1869,7 @@ async def test_slot_busy_during_pending_handoff_on_both_sides(db):
     assert await github_dispatch_service.slot_is_busy(db, backend.id) is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_pending_launches_and_marks_dispatched(db):
     preset, slots, scope = await _team(db)
@@ -1832,8 +1913,19 @@ async def test_dispatch_pending_launches_and_marks_dispatched(db):
     assert launched["override"] == "/tmp/r-ws-1"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_dispatch_captures_pane_pid_from_launch_result(db, monkeypatch):
+async def test_dispatch_records_complete_pane_identity():
+    for check in (
+        _exercise_dispatch_captures_pane_pid_from_launch_result,
+        _exercise_dispatch_resolves_pane_pid_from_tmux_target,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await check(db, monkeypatch)
+
+
+async def _exercise_dispatch_captures_pane_pid_from_launch_result(db, monkeypatch):
     _, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -1875,8 +1967,7 @@ async def test_dispatch_captures_pane_pid_from_launch_result(db, monkeypatch):
     assert workspace.leased_owner_proc_start == "9001"
 
 
-@pytest.mark.asyncio
-async def test_dispatch_resolves_pane_pid_from_tmux_target(db, monkeypatch):
+async def _exercise_dispatch_resolves_pane_pid_from_tmux_target(db, monkeypatch):
     _, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -1918,8 +2009,19 @@ async def test_dispatch_resolves_pane_pid_from_tmux_target(db, monkeypatch):
     assert workspace.leased_owner_proc_start == "9002"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_dispatch_without_resolvable_pane_pid_still_dispatches(db, monkeypatch):
+async def test_dispatch_leaves_incomplete_pane_identity_empty():
+    for check in (
+        _exercise_dispatch_without_resolvable_pane_pid_still_dispatches,
+        _exercise_dispatch_keeps_pid_pair_null_when_proc_start_is_unreadable,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await check(db, monkeypatch)
+
+
+async def _exercise_dispatch_without_resolvable_pane_pid_still_dispatches(db, monkeypatch):
     _, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -1961,8 +2063,7 @@ async def test_dispatch_without_resolvable_pane_pid_still_dispatches(db, monkeyp
     assert workspace.leased_owner_proc_start is None
 
 
-@pytest.mark.asyncio
-async def test_dispatch_keeps_pid_pair_null_when_proc_start_is_unreadable(db, monkeypatch):
+async def _exercise_dispatch_keeps_pid_pair_null_when_proc_start_is_unreadable(db, monkeypatch):
     _, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -2007,8 +2108,23 @@ async def test_dispatch_keeps_pid_pair_null_when_proc_start_is_unreadable(db, mo
     assert workspace.leased_owner_proc_start is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_dispatch_pending_passes_issue_specific_owner_brief(db, monkeypatch):
+async def test_dispatch_pending_passes_issue_specific_owner_brief():
+    with_predecessor_rows = (False, True)
+    for with_predecessor in with_predecessor_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_dispatch_pending_passes_issue_specific_owner_brief(db, monkeypatch, with_predecessor)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {with_predecessor=}")
+            raise
+
+
+async def _check_dispatch_pending_passes_issue_specific_owner_brief(db, monkeypatch, with_predecessor):
+    from app.services.github_watcher_service import defer_milestone_exit
+
     _isolate_agent_mail_nudges(monkeypatch)
     nudge_prompts = []
 
@@ -2021,6 +2137,22 @@ async def test_dispatch_pending_passes_issue_specific_owner_brief(db, monkeypatc
     architect = next(slot for slot in slots if slot.display_name == "Architect")
     backend = next(slot for slot in slots if slot.display_name == "Backend SME")
     leader_member = await _create_registered_slot_member(db, architect)
+    if with_predecessor:
+        previous_preset = AgentTeamPreset(name="Former team", backlog_milestone="V1")
+        db.add(previous_preset)
+        await db.flush()
+        previous_scope = TeamGithubScope(preset_id=previous_preset.id, repo_owner=scope.repo_owner,
+                                         repo_name=scope.repo_name, repo_path=scope.repo_path)
+        db.add(previous_scope)
+        await db.flush()
+        previous = GithubWorkItem(
+            scope_id=previous_scope.id, issue_number=833, issue_title="Add agent docs",
+            issue_url="https://github.com/o/r/issues/833", github_updated_at=datetime.utcnow(),
+            dispatch_status="pending", dispatch_head_ref="previous/issue-833",
+        )
+        db.add(previous)
+        await db.commit()
+        await defer_milestone_exit(db, previous_scope, previous, "V2")
     item = GithubWorkItem(
         scope_id=scope.id,
         issue_number=833,
@@ -2077,6 +2209,9 @@ async def test_dispatch_pending_passes_issue_specific_owner_brief(db, monkeypatc
     assert "Workspace: /tmp/r-ws-1" in prompt
     assert "leased exclusively" in prompt
     assert "Do NOT create, move or remove git worktrees" in prompt
+    if with_predecessor:
+        assert f"Previous milestone work item {previous.id}" in prompt
+        assert "previous/issue-833" in prompt
 
     member = (
         await db.execute(select(MailTeamMember).where(MailTeamMember.team_slot_id == backend.id))
@@ -2090,6 +2225,9 @@ async def test_dispatch_pending_passes_issue_specific_owner_brief(db, monkeypatc
     assert "Issue: #833 — Add agent docs" in message.body_markdown
     assert "Acceptance criteria and verification steps." in message.body_markdown
     assert f"Agent Mail member_id={leader_member.id}" in message.body_markdown
+    if with_predecessor:
+        assert f"Previous milestone work item {previous.id}" in message.body_markdown
+        assert "previous/issue-833" in message.body_markdown
     assert f"work_item_id={item.id}" in message.body_markdown
     assert f"slot_id={architect.id}" not in message.body_markdown
     assert "wait for the explicit decision before starting implementation" in message.body_markdown
@@ -2102,6 +2240,7 @@ async def test_dispatch_pending_passes_issue_specific_owner_brief(db, monkeypatc
     assert "execute that assignment now" in nudge_prompts[0]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_every_report_instruction_carries_the_lease_token(db):
     _, slots, scope = await _team(db)
@@ -2138,6 +2277,39 @@ async def test_every_report_instruction_carries_the_lease_token(db):
         assert 'lease_token="tok-brief"' in line, f"missing token: {line}"
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [
+    pytest.param((('ambient', 'auto', 'code', True),), id="closing-reference"),
+    pytest.param((
+        ('ambient', 'human', 'code', False),
+        ('ambient', 'auto', 'design', False),
+        ('app', 'auto', 'code', False),
+    ), id="no-closing-reference"),
+])
+async def test_only_ambient_auto_code_brief_asks_for_a_closing_reference(rows):
+    for auth_mode, policy, issue_type, expects_reference in rows:
+        try:
+            async with _database() as db:
+                _, slots, scope = await _team(db)
+                scope.github_auth_mode = auth_mode
+                scope.merge_policy = policy
+                workspace = (await db.execute(select(GithubWorkspace).order_by(GithubWorkspace.id))).scalars().first()
+                item = GithubWorkItem(scope_id=scope.id, issue_number=94, issue_title="x", issue_url="u",
+                    issue_type=issue_type, github_updated_at=datetime.utcnow(), dispatch_status="dispatched",
+                    dispatch_head_ref="fixture-branch")
+                db.add(item)
+                await db.commit()
+
+                brief = github_dispatch_service._dispatch_brief(
+                    item, scope, workspace, owner_slot_id=slots[1].id, preset_slots=slots)
+                assert ("`Closes #94`" in brief) is expects_reference
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {auth_mode=}, {policy=}, {issue_type=}, {expects_reference=}")
+            raise
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_app_brief_uses_persisted_head_and_deck_owned_pr_contract(db):
     _, slots, scope = await _team(db)
@@ -2183,6 +2355,7 @@ async def test_app_brief_uses_persisted_head_and_deck_owned_pr_contract(db):
     assert "Albiex Synth City creates the initial PR title and body" in brief
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_design_dispatch_brief_uses_design_pipeline_language(db):
     preset, slots, scope = await _team(db)
@@ -2271,6 +2444,7 @@ async def test_dispatch_brief_uses_discovery_when_leader_member_missing(db):
     assert f"to_member_id={architect.id}" not in prompt
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_pending_reuses_and_still_passes_the_repo_override(db):
     preset, slots, scope = await _team(db)
@@ -2308,6 +2482,7 @@ async def test_dispatch_pending_reuses_and_still_passes_the_repo_override(db):
     assert launched["override"] == "/tmp/r-ws-1"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_pending_queues_same_batch_items_for_same_slot(db):
     preset, slots, scope = await _team(db)
@@ -2354,6 +2529,7 @@ async def test_dispatch_pending_queues_same_batch_items_for_same_slot(db):
     assert second.pending_reason == "queued_slot_busy"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_pending_commits_success_before_later_plan_block(db):
     preset, slots, scope = await _team(db)
@@ -2482,8 +2658,18 @@ async def test_escalation_broadcast_no_active_owner_for_pending_item(db):
     assert message.payload["owner_may_be_active"] is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_escalate_preserves_first_reason_for_already_escalated_item(db):
+async def test_repeat_escalation_preserves_original_reason_and_broadcast():
+    for check in (
+        _exercise_escalate_preserves_first_reason_for_already_escalated_item,
+        _exercise_escalate_same_reason_is_idempotent_for_already_escalated_item,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_escalate_preserves_first_reason_for_already_escalated_item(db):
     preset, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -2510,8 +2696,7 @@ async def test_escalate_preserves_first_reason_for_already_escalated_item(db):
     assert len(messages) == message_count
 
 
-@pytest.mark.asyncio
-async def test_escalate_same_reason_is_idempotent_for_already_escalated_item(db):
+async def _exercise_escalate_same_reason_is_idempotent_for_already_escalated_item(db):
     preset, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -2538,8 +2723,15 @@ async def test_escalate_same_reason_is_idempotent_for_already_escalated_item(db)
     assert len(messages) == message_count
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_dispatch_pending_marks_failed_launch_result_failed(db):
+async def test_known_launch_failure_records_failed_attempt():
+    async with _database() as db:
+        await _exercise_dispatch_pending_marks_failed_launch_result_failed(db)
+    await _exercise_known_launch_failure_releases_workspace()
+
+
+async def _exercise_dispatch_pending_marks_failed_launch_result_failed(db):
     preset, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -2577,6 +2769,7 @@ async def test_dispatch_pending_marks_failed_launch_result_failed(db):
     assert item.launch_id == 103
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_pending_queues_when_slot_busy(db):
     preset, slots, scope = await _team(db)
@@ -2619,6 +2812,7 @@ async def test_dispatch_pending_queues_when_slot_busy(db):
     assert item.pending_reason == "queued_slot_busy"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_proceeds_with_only_standing_session(db, monkeypatch):
     async def keep_synthetic_session(_db, *, strict=False):
@@ -2727,6 +2921,7 @@ async def test_dispatch_without_wakeable_session_keeps_issue_brief_for_spawn(db)
     assert "Workspace: /tmp/r-ws-1" in prompt
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ambiguous_slot_blocks_and_leases_nothing(db, monkeypatch):
     preset, slots, scope = await _team(db)
@@ -2777,6 +2972,7 @@ async def test_ambiguous_slot_blocks_and_leases_nothing(db, monkeypatch):
     assert leased == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ambiguous_check_resyncs_before_counting(db, monkeypatch):
     preset, slots, scope = await _team(db)
@@ -2829,8 +3025,19 @@ async def test_ambiguous_check_resyncs_before_counting(db, monkeypatch):
     assert len(await agent_mail_service.observed_sessions_for_slot(db, owner.id)) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_ambiguous_check_holds_when_discovery_loses_known_session(db, monkeypatch):
+async def test_discovery_failure_with_known_session_prevents_a_new_launch():
+    for check in (
+        _exercise_ambiguous_check_holds_when_discovery_loses_known_session,
+        _exercise_ambiguous_check_holds_when_discovery_raises,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await check(db, monkeypatch)
+
+
+async def _exercise_ambiguous_check_holds_when_discovery_loses_known_session(db, monkeypatch):
     preset, slots, scope = await _team(db)
     owner = next(slot for slot in slots if slot.display_name == "Backend SME")
     await _seed_observed_panes(db, preset, owner, [("%1", "w:0.1")])
@@ -2867,6 +3074,7 @@ async def test_ambiguous_check_holds_when_discovery_loses_known_session(db, monk
     assert leased == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ambiguity_gate_is_stable_when_discovery_blips(db, monkeypatch):
     """Two consecutive failed discoveries must not become permission to dispatch."""
@@ -2903,8 +3111,7 @@ async def test_ambiguity_gate_is_stable_when_discovery_blips(db, monkeypatch):
     assert second == first
 
 
-@pytest.mark.asyncio
-async def test_ambiguous_check_holds_when_discovery_raises(db, monkeypatch):
+async def _exercise_ambiguous_check_holds_when_discovery_raises(db, monkeypatch):
     """strict=True converts a discovery exception into a hold, not a dispatch."""
     preset, slots, scope = await _team(db)
     owner = next(slot for slot in slots if slot.display_name == "Backend SME")
@@ -2941,6 +3148,7 @@ async def test_ambiguous_check_holds_when_discovery_raises(db, monkeypatch):
     assert len(await agent_mail_service.observed_sessions_for_slot(db, owner.id)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ambiguous_check_allows_one_nudgeable_pane(db, monkeypatch):
     preset, slots, scope = await _team(db)
@@ -2988,6 +3196,7 @@ async def test_ambiguous_check_allows_one_nudgeable_pane(db, monkeypatch):
     assert item.pending_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ambiguous_check_allows_empty_slot_to_spawn(db):
     _, slots, scope = await _team(db)
@@ -3023,6 +3232,7 @@ async def test_ambiguous_check_allows_empty_slot_to_spawn(db):
     assert item.pending_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatch_pending_queues_when_scope_concurrency_cap_reached(db):
     preset, slots, scope = await _team(db)
@@ -3179,6 +3389,7 @@ async def test_dispatch_fails_open_when_available_memory_unknown(db, monkeypatch
     assert item.pending_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_concurrency_ignores_human_review_and_escalated_items(db):
     preset, slots, scope = await _team(db)
@@ -3244,6 +3455,7 @@ async def test_scope_concurrency_ignores_human_review_and_escalated_items(db):
     assert item.owner_slot_id == backend.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_approval_round_cap_escalates(db, monkeypatch):
     preset, slots, scope = await _team(db)
@@ -3445,6 +3657,7 @@ async def test_escalation_state_persists_when_notification_fails(db, monkeypatch
     assert item.escalation_reason == "approval_rounds_exhausted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_two_phase_handoff(db, monkeypatch):
     config_calls = []
@@ -3563,8 +3776,19 @@ async def test_two_phase_handoff(db, monkeypatch):
     assert "wait for a 200 response" in handoff_message.body_markdown
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_handoff_supersedes_active_continuation_and_requires_fresh_scope(
+async def test_handoff_supersedes_the_former_owners_continuation_authority():
+    for check in (
+        _exercise_handoff_supersedes_active_continuation_and_requires_fresh_scope,
+        _exercise_handoff_supersedes_pending_continuation_authority,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await check(db, monkeypatch)
+
+
+async def _exercise_handoff_supersedes_active_continuation_and_requires_fresh_scope(
     db, monkeypatch
 ):
     async def config_runner(_args):
@@ -3613,8 +3837,7 @@ async def test_handoff_supersedes_active_continuation_and_requires_fresh_scope(
     assert workspace.leased_owner_pid == 202
 
 
-@pytest.mark.asyncio
-async def test_handoff_supersedes_pending_continuation_authority(db, monkeypatch):
+async def _exercise_handoff_supersedes_pending_continuation_authority(db, monkeypatch):
     async def config_runner(_args):
         return 0, ""
 
@@ -3665,6 +3888,7 @@ async def test_handoff_supersedes_pending_continuation_authority(db, monkeypatch
     db.add(approval)
     await db.flush()
     revision.approval_request_id = approval.id
+    await decision_waits.record_wait_started(db, approval, source="test")
     await db.commit()
 
     await github_dispatch_service.accept_handoff(
@@ -3674,6 +3898,10 @@ async def test_handoff_supersedes_pending_continuation_authority(db, monkeypatch
         accepting_pane_pid=202,
         accepting_pane_proc_start="2002",
     )
+    # #1239: the superseded request's decision wait ends with it, unattributed.
+    assert [(row.after_values["wait_outcome"], row.after_values["answered_by_member_id"]) for row in (
+        await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == decision_waits.ENDED))
+    ).all()] == [("superseded", None)]
 
     await db.refresh(item)
     await db.refresh(workspace)
@@ -3690,6 +3918,7 @@ async def test_handoff_supersedes_pending_continuation_authority(db, monkeypatch
     assert workspace.leased_owner_pid == 202
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_handoff_config_failure_keeps_old_owner_and_identity(db, monkeypatch):
     _, slots, scope = await _team(db)
@@ -3757,6 +3986,7 @@ async def test_handoff_config_failure_keeps_old_owner_and_identity(db, monkeypat
     assert restored is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_handoff_cas_loss_does_not_revoke_the_current_lease(db, monkeypatch):
     _, slots, scope = await _team(db)
@@ -3819,6 +4049,7 @@ async def test_handoff_cas_loss_does_not_revoke_the_current_lease(db, monkeypatc
     assert revoked == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_handoff_refreshes_quarantine_after_waiting_for_config_lock(
     db, monkeypatch
@@ -3895,6 +4126,7 @@ async def test_handoff_refreshes_quarantine_after_waiting_for_config_lock(
     assert workspace.push_token_expires_at == future_expiry
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_handoff_cancellation_restores_identity_and_keeps_the_old_owner(
     db, monkeypatch
@@ -3965,8 +4197,18 @@ async def test_handoff_cancellation_restores_identity_and_keeps_the_old_owner(
     assert restored == [snapshot]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_terminal_item_holding_a_lease_is_reminded(db):
+async def test_release_reminder_for_terminal_lease_protects_credentials():
+    for check in (
+        _exercise_terminal_item_holding_a_lease_is_reminded,
+        _exercise_lease_release_reminder_keeps_capability_and_path_private,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_terminal_item_holding_a_lease_is_reminded(db):
     _, slots, scope = await _team(db)
     await _create_registered_slot_member(db, slots[1])
     _, workspace = await _leased_item_for_reminder(
@@ -3983,8 +4225,7 @@ async def test_terminal_item_holding_a_lease_is_reminded(db):
     assert workspace.lease_release_reminded_at is not None
 
 
-@pytest.mark.asyncio
-async def test_lease_release_reminder_keeps_capability_and_path_private(db):
+async def _exercise_lease_release_reminder_keeps_capability_and_path_private(db):
     _, slots, scope = await _team(db)
     await _create_registered_slot_member(db, slots[1])
     await _leased_item_for_reminder(
@@ -4004,8 +4245,15 @@ async def test_lease_release_reminder_keeps_capability_and_path_private(db):
     assert "Reminder 1 of 4" in message.body_markdown
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_lease_release_reminders_are_throttled(db):
+async def test_release_reminder_respects_backoff():
+    async with _database() as db:
+        await _exercise_lease_release_reminders_are_throttled(db)
+    await _exercise_release_reminder_backoff_grows_with_a_large_grace()
+
+
+async def _exercise_lease_release_reminders_are_throttled(db):
     _, slots, scope = await _team(db)
     await _create_registered_slot_member(db, slots[1])
     now = datetime.utcnow()
@@ -4055,11 +4303,18 @@ async def test_pending_retry_changes_release_reminder_wording(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "reason",
-    ["retry_count_exhausted", "continuation_revision_exhausted"],
-)
-async def test_recoverable_escalation_does_not_receive_release_reminder(db, reason):
+async def test_recoverable_escalation_does_not_receive_release_reminder():
+    reason_rows = ('retry_count_exhausted', 'continuation_revision_exhausted')
+    for reason in reason_rows:
+        try:
+            async with _database() as db:
+                await _check_recoverable_escalation_does_not_receive_release_reminder(db, reason)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {reason=}")
+            raise
+
+
+async def _check_recoverable_escalation_does_not_receive_release_reminder(db, reason):
     preset, slots, scope = await _team(db)
     preset.autonomy_enabled = True
     scope.continuation_enabled = True
@@ -4084,20 +4339,22 @@ async def test_recoverable_escalation_does_not_receive_release_reminder(db, reas
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("reason", "pr_number", "dispatch_nonce"),
-    [
-        ("dispatch_label_removed", 929, "attempt"),
-        ("retry_count_exhausted", None, "attempt"),
-        ("retry_count_exhausted", 929, None),
-    ],
-)
-async def test_non_recoverable_escalation_still_receives_release_reminder(
-    db,
-    reason,
-    pr_number,
-    dispatch_nonce,
-):
+async def test_non_recoverable_escalation_still_receives_release_reminder():
+    rows = (
+        ('dispatch_label_removed', 929, 'attempt'),
+        ('retry_count_exhausted', None, 'attempt'),
+        ('retry_count_exhausted', 929, None),
+    )
+    for reason, pr_number, dispatch_nonce in rows:
+        try:
+            async with _database() as db:
+                await _check_non_recoverable_escalation_still_receives_release_reminder(db, reason, pr_number, dispatch_nonce)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {reason=}, {pr_number=}, {dispatch_nonce=}")
+            raise
+
+
+async def _check_non_recoverable_escalation_still_receives_release_reminder(db, reason, pr_number, dispatch_nonce):
     preset, slots, scope = await _team(db)
     preset.autonomy_enabled = True
     scope.continuation_enabled = True
@@ -4126,8 +4383,18 @@ async def test_non_recoverable_escalation_still_receives_release_reminder(
     assert len(release_messages) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_non_terminal_item_holding_a_lease_is_not_reminded(db):
+async def test_reminder_requires_both_terminal_item_and_lease():
+    for check in (
+        _exercise_non_terminal_item_holding_a_lease_is_not_reminded,
+        _exercise_unleased_terminal_item_is_not_reminded,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_non_terminal_item_holding_a_lease_is_not_reminded(db):
     _, slots, scope = await _team(db)
     await _leased_item_for_reminder(
         db,
@@ -4140,8 +4407,7 @@ async def test_non_terminal_item_holding_a_lease_is_not_reminded(db):
     assert await github_dispatch_service.remind_held_leases(db, scope) == 0
 
 
-@pytest.mark.asyncio
-async def test_unleased_terminal_item_is_not_reminded(db):
+async def _exercise_unleased_terminal_item_is_not_reminded(db):
     _, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -4158,6 +4424,7 @@ async def test_unleased_terminal_item_is_not_reminded(db):
     assert await github_dispatch_service.remind_held_leases(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_repeated_lease_release_reminders_never_escalate(db):
     _, slots, scope = await _team(db)
@@ -4221,22 +4488,31 @@ async def test_release_reminder_delays_grow_and_failed_mail_rolls_back(db, monke
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 1
 
 
-@pytest.mark.asyncio
-async def test_release_reminder_backoff_grows_with_a_large_grace(db, monkeypatch):
-    _, slots, scope = await _team(db)
-    await _create_registered_slot_member(db, slots[1])
-    _, workspace = await _leased_item_for_reminder(
-        db, scope, issue_number=975, dispatch_status="merged", owner_slot_id=slots[1].id)
-    monkeypatch.setattr(settings, "github_nudge_grace_seconds", 4000)
-    workspace.lease_release_reminder_count = 2
-    workspace.lease_release_reminded_at = datetime.utcnow() - timedelta(seconds=4001)
-    await db.commit()
-    assert await github_dispatch_service.remind_held_leases(db, scope) == 0
-    workspace.lease_release_reminded_at -= timedelta(seconds=16000)
-    await db.commit()
-    assert await github_dispatch_service.remind_held_leases(db, scope) == 1
+async def _exercise_release_reminder_backoff_grows_with_a_large_grace():
+    rows = ((None, 16000), (2000, 8000))
+    for team_grace, delay in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    preset, slots, scope = await _team(db)
+                    await _create_registered_slot_member(db, slots[1])
+                    _, workspace = await _leased_item_for_reminder(
+                        db, scope, issue_number=975, dispatch_status="merged", owner_slot_id=slots[1].id)
+                    monkeypatch.setattr(settings, "github_nudge_grace_seconds", 4000)
+                    preset.github_nudge_grace_seconds = team_grace
+                    workspace.lease_release_reminder_count = 2
+                    workspace.lease_release_reminded_at = datetime.utcnow() - timedelta(seconds=delay - 60)
+                    await db.commit()
+                    assert await github_dispatch_service.remind_held_leases(db, scope) == 0
+                    workspace.lease_release_reminded_at -= timedelta(seconds=120)
+                    await db.commit()
+                    assert await github_dispatch_service.remind_held_leases(db, scope) == 1
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {team_grace=}, {delay=}")
+            raise
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_initial_monitor_excludes_pr_bearing_active_continuation(db):
     preset, slots, scope = await _team(db)
@@ -4269,6 +4545,7 @@ async def test_initial_monitor_excludes_pr_bearing_active_continuation(db):
     assert revision.status == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_monitor_uses_activation_and_owner_contact_clocks(db):
     _preset, slots, scope = await _team(db)
@@ -4296,6 +4573,7 @@ async def test_continuation_monitor_uses_activation_and_owner_contact_clocks(db)
     assert revision.status == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_monitor_nudges_once_then_escalates_without_reset(
     db, caplog
@@ -4362,6 +4640,125 @@ async def test_continuation_monitor_nudges_once_then_escalates_without_reset(
     assert "pytest -q" not in caplog.text
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [
+    pytest.param((
+        (None, None, 240, None, False, False),
+        (None, None, 960, 90, False, False),
+    ), id="waiting"),
+    pytest.param(((120, None, 240, None, True, False),), id="nudged"),
+    pytest.param(((None, 60, 960, 90, False, True),), id="escalated"),
+])
+async def test_continuation_monitor_uses_team_idle_and_grace(rows):
+    for team_idle, team_grace, age, nudge_age, nudged, escalated in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_continuation_monitor_uses_team_idle_and_grace(db, monkeypatch, team_idle, team_grace, age, nudge_age, nudged, escalated)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {team_idle=}, {team_grace=}, {age=}, {nudge_age=}, {nudged=}, {escalated=}")
+            raise
+
+
+async def _check_continuation_monitor_uses_team_idle_and_grace(db, monkeypatch, team_idle, team_grace, age, nudge_age, nudged, escalated):
+    monkeypatch.setattr(settings, "github_owner_idle_timeout_seconds", 900)
+    monkeypatch.setattr(settings, "github_nudge_grace_seconds", 180)
+    preset, slots, scope = await _team(db)
+    preset.github_owner_idle_timeout_seconds = team_idle
+    preset.github_nudge_grace_seconds = team_grace
+    now = datetime.utcnow()
+    anchor = now - timedelta(seconds=age)
+    previous_nudge = None if nudge_age is None else now - timedelta(seconds=nudge_age)
+    item, _, revision, _ = await _active_continuation(
+        db, scope, slots[1], issue_number=943, activated_at=anchor, owner_contact_at=anchor)
+    item.continuation_nudged_at = previous_nudge
+    await db.commit()
+
+    await github_dispatch_service.monitor_continuation(db, scope, slots)
+
+    await db.refresh(item)
+    await db.refresh(revision)
+    assert (item.continuation_nudged_at != previous_nudge) is nudged
+    assert item.dispatch_status == ("escalated" if escalated else "dispatched")
+    assert item.escalation_reason == ("owner_idle_timeout" if escalated else None)
+    assert revision.status == ("superseded" if escalated else "active")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_native_renewal_obeys_team_contact_window(tmp_path_factory):
+    team_override_rows = (False, True)
+    for team_override in team_override_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_native_renewal_obeys_team_contact_window(db, monkeypatch, tmp_path, team_override)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {team_override=}")
+            raise
+
+
+async def _check_native_renewal_obeys_team_contact_window(db, monkeypatch, tmp_path, team_override):
+    from app.services import native_owner_contact as native
+    from tests.agent_teams.test_factory_delivery_policy import native_fixture
+
+    monkeypatch.setattr(settings, "github_owner_idle_timeout_seconds", 900)
+    monkeypatch.setattr(settings, "github_nudge_grace_seconds", 180)
+    scope, item, workspace, revision, *_ = await native_fixture(db, monkeypatch, tmp_path)
+    preset = await db.get(AgentTeamPreset, scope.preset_id)
+    if team_override:
+        preset.github_owner_idle_timeout_seconds = 60
+        preset.github_nudge_grace_seconds = 30
+    await db.commit()
+    contact = workspace.lease_last_owner_contact_at
+
+    renewed = await native.renew_native_owner_contact(db, scope, item, workspace, revision)
+
+    assert renewed == (not team_override)
+    await db.refresh(workspace)
+    assert (workspace.lease_last_owner_contact_at == contact) is team_override
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_native_renewal_refuses_changed_team_timer(tmp_path_factory):
+    rows = (('github_owner_idle_timeout_seconds', 600), ('github_nudge_grace_seconds', 120))
+    for field, seconds in rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_native_renewal_refuses_changed_team_timer(db, monkeypatch, tmp_path, field, seconds)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {field=}, {seconds=}")
+            raise
+
+
+async def _check_native_renewal_refuses_changed_team_timer(db, monkeypatch, tmp_path, field, seconds):
+    from app.services import native_owner_contact as native
+    from tests.agent_teams.test_factory_delivery_policy import native_fixture
+
+    scope, item, workspace, revision, *_ = await native_fixture(db, monkeypatch, tmp_path)
+    contact = workspace.lease_last_owner_contact_at
+    preset_id = scope.preset_id
+    observe = native.activity.observe_private_team
+
+    async def change_timer(*args, **kwargs):
+        result = await observe(*args, **kwargs)
+        await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == preset_id)
+                         .values(**{field: seconds}).execution_options(synchronize_session=False))
+        await db.commit()
+        return result
+
+    monkeypatch.setattr(native.activity, "observe_private_team", change_timer)
+    assert not await native.renew_native_owner_contact(db, scope, item, workspace, revision)
+    await db.refresh(workspace)
+    assert workspace.lease_last_owner_contact_at == contact
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_monitor_nudge_recovers_after_mail_commit_crash(
     db, monkeypatch
@@ -4625,23 +5022,28 @@ async def _create_replacement_slot_member(db, slot):
     return member
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "invalid_session_evidence",
-    [
-        "missing_mcp",
-        "unauthenticated_mcp",
-        "offline_mcp",
-        "stale_mcp",
-        "hook_only",
-        "duplicate_observed",
-    ],
-)
-async def test_recovery_monitor_requires_one_pane_and_fresh_authenticated_mcp(
-    db,
-    monkeypatch,
-    invalid_session_evidence,
-):
+async def test_recovery_monitor_requires_one_pane_and_fresh_authenticated_mcp():
+    invalid_session_evidence_rows = (
+        'missing_mcp',
+        'unauthenticated_mcp',
+        'offline_mcp',
+        'stale_mcp',
+        'hook_only',
+        'duplicate_observed',
+    )
+    for invalid_session_evidence in invalid_session_evidence_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_recovery_monitor_requires_one_pane_and_fresh_authenticated_mcp(db, monkeypatch, invalid_session_evidence)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {invalid_session_evidence=}")
+            raise
+
+
+async def _check_recovery_monitor_requires_one_pane_and_fresh_authenticated_mcp(db, monkeypatch, invalid_session_evidence):
     _isolate_agent_mail_nudges(monkeypatch)
     _preset, slots, scope, item, _workspace, owner, observed_session = (
         await _recoverable_escalated_item(db)
@@ -4704,12 +5106,20 @@ async def test_recovery_monitor_requires_one_pane_and_fresh_authenticated_mcp(
     ).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("authority_status", ["pending", "approved", "active"])
-async def test_continuation_authority_suppresses_release_reminder(
-    db,
-    authority_status,
-):
+async def test_continuation_authority_suppresses_release_reminder():
+    authority_status_rows = ('pending', 'approved', 'active')
+    for authority_status in authority_status_rows:
+        try:
+            async with _database() as db:
+                await _check_continuation_authority_suppresses_release_reminder(db, authority_status)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {authority_status=}")
+            raise
+
+
+async def _check_continuation_authority_suppresses_release_reminder(db, authority_status):
     _preset, slots, scope, item, workspace, owner, _session = (
         await _recoverable_escalated_item(db)
     )
@@ -4740,14 +5150,21 @@ async def test_continuation_authority_suppresses_release_reminder(
     assert release_messages == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "reason",
-    ["retry_count_exhausted", "continuation_revision_exhausted"],
-)
-async def test_recovery_monitor_sends_one_idempotent_owner_proposal_instruction(
-    db, monkeypatch, reason
-):
+async def test_recovery_monitor_sends_one_idempotent_owner_proposal_instruction():
+    reason_rows = ('retry_count_exhausted', 'continuation_revision_exhausted')
+    for reason in reason_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_recovery_monitor_sends_one_idempotent_owner_proposal_instruction(db, monkeypatch, reason)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {reason=}")
+            raise
+
+
+async def _check_recovery_monitor_sends_one_idempotent_owner_proposal_instruction(db, monkeypatch, reason):
     _isolate_agent_mail_nudges(monkeypatch)
     monkeypatch.setattr(settings, "github_nudge_grace_seconds", 0)
     monkeypatch.setattr(
@@ -4828,6 +5245,7 @@ async def test_recovery_monitor_sends_one_idempotent_owner_proposal_instruction(
     assert "t1" not in str(messages[0].payload)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_monitor_reproposes_after_revision_budget_exhaustion(
     db,
@@ -4887,19 +5305,20 @@ async def test_recovery_monitor_reproposes_after_revision_budget_exhaustion(
     assert len(nudges) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("phase", "revision_limit"),
-    [
-        ("diagnostic", 2),
-        ("implementation", 1),
-    ],
-)
-async def test_recovery_monitor_does_not_reclassify_true_or_diagnostic_budget_exhaustion(
-    db,
-    phase,
-    revision_limit,
-):
+async def test_recovery_monitor_does_not_reclassify_true_or_diagnostic_budget_exhaustion():
+    rows = (('diagnostic', 2), ('implementation', 1))
+    for phase, revision_limit in rows:
+        try:
+            async with _database() as db:
+                await _check_recovery_monitor_does_not_reclassify_true_or_diagnostic_budget_exhaustion(db, phase, revision_limit)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {phase=}, {revision_limit=}")
+            raise
+
+
+async def _check_recovery_monitor_does_not_reclassify_true_or_diagnostic_budget_exhaustion(db, phase, revision_limit):
     _preset, _slots, scope, item, workspace, owner, _session = (
         await _recoverable_escalated_item(db)
     )
@@ -4935,6 +5354,7 @@ async def test_recovery_monitor_does_not_reclassify_true_or_diagnostic_budget_ex
     assert messages == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_monitor_uses_a_new_delivery_key_for_each_proposal_cycle(
     db, monkeypatch
@@ -5017,6 +5437,7 @@ async def test_recovery_monitor_uses_a_new_delivery_key_for_each_proposal_cycle(
     assert revision.status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_monitor_replays_actionable_wake_after_post_mail_crash(
     db, monkeypatch
@@ -5073,26 +5494,34 @@ async def test_recovery_monitor_replays_actionable_wake_after_post_mail_crash(
     assert "synth_city_request_continuation" in nudge_options["nudge_prompt"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("autonomy", "continuation", "remove_session", "reason", "pr_number"),
-    [
-        (False, True, False, "retry_count_exhausted", 950),
-        (True, False, False, "retry_count_exhausted", 950),
-        (True, True, True, "retry_count_exhausted", 950),
-        (True, True, False, "abandoned_by_operator", 950),
-        (True, True, False, "retry_count_exhausted", None),
-    ],
-)
-async def test_recovery_monitor_refuses_disabled_offline_or_human_stop_items(
-    db,
-    monkeypatch,
-    autonomy,
-    continuation,
-    remove_session,
-    reason,
-    pr_number,
-):
+async def test_recovery_monitor_leaves_ineligible_items_without_recovery():
+    await _exercise_recovery_monitor_refuses_disabled_offline_or_human_stop_items()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _database() as db:
+            await _exercise_recovery_monitor_refuses_closed_pr(db, monkeypatch)
+
+
+async def _exercise_recovery_monitor_refuses_disabled_offline_or_human_stop_items():
+    rows = (
+        (False, True, False, 'retry_count_exhausted', 950),
+        (True, False, False, 'retry_count_exhausted', 950),
+        (True, True, True, 'retry_count_exhausted', 950),
+        (True, True, False, 'abandoned_by_operator', 950),
+        (True, True, False, 'retry_count_exhausted', None),
+    )
+    for autonomy, continuation, remove_session, reason, pr_number in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_recovery_monitor_refuses_disabled_offline_or_human_stop_items(db, monkeypatch, autonomy, continuation, remove_session, reason, pr_number)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {autonomy=}, {continuation=}, {remove_session=}, {reason=}, {pr_number=}")
+            raise
+
+
+async def _check_recovery_monitor_refuses_disabled_offline_or_human_stop_items(db, monkeypatch, autonomy, continuation, remove_session, reason, pr_number):
     _isolate_agent_mail_nudges(monkeypatch)
     _preset, slots, scope, item, _workspace, _owner, session = (
         await _recoverable_escalated_item(
@@ -5126,8 +5555,7 @@ async def test_recovery_monitor_refuses_disabled_offline_or_human_stop_items(
     assert messages == []
 
 
-@pytest.mark.asyncio
-async def test_recovery_monitor_refuses_closed_pr(db, monkeypatch):
+async def _exercise_recovery_monitor_refuses_closed_pr(db, monkeypatch):
     _isolate_agent_mail_nudges(monkeypatch)
     _preset, slots, scope, item, _workspace, _owner, _session = (
         await _recoverable_escalated_item(db)
@@ -5144,13 +5572,21 @@ async def test_recovery_monitor_refuses_closed_pr(db, monkeypatch):
     assert item.continuation_nudged_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mail_committed_before_link", [False, True])
-async def test_recovery_monitor_repairs_pending_request_transport_once(
-    db,
-    monkeypatch,
-    mail_committed_before_link,
-):
+async def test_recovery_monitor_repairs_pending_request_transport_once():
+    mail_committed_before_link_rows = (False, True)
+    for mail_committed_before_link in mail_committed_before_link_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_recovery_monitor_repairs_pending_request_transport_once(db, monkeypatch, mail_committed_before_link)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {mail_committed_before_link=}")
+            raise
+
+
+async def _check_recovery_monitor_repairs_pending_request_transport_once(db, monkeypatch, mail_committed_before_link):
     monkeypatch.setattr(settings, "github_nudge_grace_seconds", 0)
     monkeypatch.setattr(
         settings,
@@ -5227,6 +5663,7 @@ async def test_recovery_monitor_repairs_pending_request_transport_once(
     assert workspace.lease_token not in leader_prompt
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_monitor_logs_structured_redacted_transport_action(
     db,
@@ -5272,6 +5709,7 @@ async def test_recovery_monitor_logs_structured_redacted_transport_action(
     assert revision.allowed_commands[0] not in serialized
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_concurrent_recovery_monitors_create_one_root_receipt_and_nudge(
     tmp_path,
@@ -5363,16 +5801,21 @@ async def test_concurrent_recovery_monitors_create_one_root_receipt_and_nudge(
     await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stage",
-    ["authority", "decision_mail", "decision_link", "delivery_mail"],
-)
-async def test_recovery_monitor_repairs_approved_transport_boundaries_once(
-    db,
-    monkeypatch,
-    stage,
-):
+async def test_recovery_monitor_repairs_approved_transport_boundaries_once():
+    stage_rows = ('authority', 'decision_mail', 'decision_link', 'delivery_mail')
+    for stage in stage_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_recovery_monitor_repairs_approved_transport_boundaries_once(db, monkeypatch, stage)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {stage=}")
+            raise
+
+
+async def _check_recovery_monitor_repairs_approved_transport_boundaries_once(db, monkeypatch, stage):
     monkeypatch.setattr(settings, "github_nudge_grace_seconds", 0)
     monkeypatch.setattr(
         settings,
@@ -5460,22 +5903,27 @@ async def test_recovery_monitor_repairs_approved_transport_boundaries_once(
     assert nudges == [{owner.id}]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stage",
-    [
-        "proposal_authority",
-        "request_mail",
-        "decision_authority",
-        "decision_mail",
-        "delivery_mail",
-    ],
-)
-async def test_recovery_transport_freezes_with_autonomy_off_then_resumes_once(
-    db,
-    monkeypatch,
-    stage,
-):
+async def test_recovery_transport_freezes_with_autonomy_off_then_resumes_once():
+    stage_rows = (
+        'proposal_authority',
+        'request_mail',
+        'decision_authority',
+        'decision_mail',
+        'delivery_mail',
+    )
+    for stage in stage_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_recovery_transport_freezes_with_autonomy_off_then_resumes_once(db, monkeypatch, stage)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {stage=}")
+            raise
+
+
+async def _check_recovery_transport_freezes_with_autonomy_off_then_resumes_once(db, monkeypatch, stage):
     monkeypatch.setattr(
         settings,
         "github_continuation_leader_nudge_cooldown_seconds",
@@ -5602,6 +6050,7 @@ async def test_recovery_transport_freezes_with_autonomy_off_then_resumes_once(
         assert nudges == [{leader.id}]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_monitor_repairs_rejected_decision_without_owner_delivery(
     db,
@@ -5637,6 +6086,7 @@ async def test_recovery_monitor_repairs_rejected_decision_without_owner_delivery
     assert nudges == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_approved_continuation_delivery_wake_is_actionable_and_secret_free(
     db,
@@ -5684,6 +6134,7 @@ async def test_approved_continuation_delivery_wake_is_actionable_and_secret_free
     )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_monitor_nudges_only_current_owner_after_delivery_cooldown(
     db,
@@ -5732,6 +6183,7 @@ async def test_recovery_monitor_nudges_only_current_owner_after_delivery_cooldow
     )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_read_continuation_delivery_remains_wakeable_until_owner_ack(
     db, monkeypatch
@@ -5802,6 +6254,7 @@ async def test_read_continuation_delivery_remains_wakeable_until_owner_ack(
     assert len(delivered) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_approved_delivery_wake_failure_repairs_without_duplicate_mail(
     db,
@@ -5888,15 +6341,23 @@ async def test_approved_delivery_wake_failure_repairs_without_duplicate_mail(
     )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["pending", "approved", "rejected"])
-@pytest.mark.parametrize("drift", ["nonce", "owner", "leader"])
-async def test_recovery_monitor_supersedes_stale_transport_without_delivery(
-    db,
-    monkeypatch,
-    status,
-    drift,
-):
+async def test_recovery_monitor_supersedes_stale_transport_without_delivery():
+    status_rows = ('pending', 'approved', 'rejected')
+    drift_rows = ('nonce', 'owner', 'leader')
+    for status in status_rows:
+        for drift in drift_rows:
+            try:
+                with pytest.MonkeyPatch.context() as monkeypatch:
+                    async with _database() as db:
+                        await _check_recovery_monitor_supersedes_stale_transport_without_delivery(db, monkeypatch, status, drift)
+            except (Exception, pytest.fail.Exception) as error:
+                error.add_note(f"Case parameters {status=}, {drift=}")
+                raise
+
+
+async def _check_recovery_monitor_supersedes_stale_transport_without_delivery(db, monkeypatch, status, drift):
     _preset, slots, scope, item, workspace, owner, _session = (
         await _recoverable_escalated_item(db)
     )
@@ -5936,6 +6397,7 @@ async def test_recovery_monitor_supersedes_stale_transport_without_delivery(
     assert nudges == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_monitor_expires_pending_authority_and_mail_atomically(
     db,
@@ -5985,6 +6447,7 @@ async def test_recovery_monitor_expires_pending_authority_and_mail_atomically(
     assert nudges == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_monitor_expires_approved_unacked_revision_without_delivery(
     db,
@@ -6034,6 +6497,7 @@ async def test_recovery_monitor_expires_approved_unacked_revision_without_delive
     assert len(decisions) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pending_expiry_never_changes_active_revision(db):
     _preset, _slots, _scope, item, workspace, owner, _session = (
@@ -6064,13 +6528,21 @@ async def test_pending_expiry_never_changes_active_revision(db):
     assert revision.status == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("budget", ["revisions", "failed_heads"])
-async def test_recovery_monitor_hard_stops_exhausted_attempt_budget(
-    db,
-    monkeypatch,
-    budget,
-):
+async def test_recovery_monitor_hard_stops_exhausted_attempt_budget():
+    budget_rows = ('revisions', 'failed_heads')
+    for budget in budget_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_recovery_monitor_hard_stops_exhausted_attempt_budget(db, monkeypatch, budget)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {budget=}")
+            raise
+
+
+async def _check_recovery_monitor_hard_stops_exhausted_attempt_budget(db, monkeypatch, budget):
     _preset, slots, scope, item, workspace, owner, _session = (
         await _recoverable_escalated_item(db)
     )
@@ -6125,6 +6597,7 @@ async def test_recovery_monitor_hard_stops_exhausted_attempt_budget(
     assert recovery_messages == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_delivery_proven_by_report_not_only_receipt(db, monkeypatch):
     _isolate_agent_mail_nudges(monkeypatch)
@@ -6176,10 +6649,28 @@ async def test_delivery_proven_by_report_not_only_receipt(db, monkeypatch):
     assert item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_brief_unread_escalates_after_delivery_retries_exhausted(db, monkeypatch):
+@pytest.mark.parametrize("rows", [
+    pytest.param(((None, 185, True), (60, 90, True)), id="escalated"),
+    pytest.param(((None, 90, False),), id="waiting"),
+])
+async def test_brief_unread_escalates_after_delivery_retries_exhausted(rows):
+    for team_grace, age, escalated in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_brief_unread_escalates_after_delivery_retries_exhausted(db, monkeypatch, team_grace, age, escalated)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {team_grace=}, {age=}, {escalated=}")
+            raise
+
+
+async def _check_brief_unread_escalates_after_delivery_retries_exhausted(db, monkeypatch, team_grace, age, escalated):
     _isolate_agent_mail_nudges(monkeypatch)
     preset, slots, scope = await _team(db)
+    monkeypatch.setattr(settings, "github_nudge_grace_seconds", 180)
+    preset.github_nudge_grace_seconds = team_grace
     stale = datetime.utcnow() - timedelta(
         seconds=max(
             settings.github_owner_registration_grace_seconds,
@@ -6198,7 +6689,7 @@ async def test_brief_unread_escalates_after_delivery_retries_exhausted(db, monke
         dispatched_at=stale,
         updated_at=stale,
         brief_delivery_nudge_count=settings.github_brief_delivery_max_nudges,
-        brief_delivery_nudge_at=stale,
+        brief_delivery_nudge_at=datetime.utcnow() - timedelta(seconds=age),
     )
     db.add(item)
     await db.commit()
@@ -6212,10 +6703,11 @@ async def test_brief_unread_escalates_after_delivery_retries_exhausted(db, monke
     )
 
     await db.refresh(item)
-    assert item.dispatch_status == "escalated"
-    assert item.escalation_reason == "brief_unread"
+    assert item.dispatch_status == ("escalated" if escalated else "dispatched")
+    assert item.escalation_reason == ("brief_unread" if escalated else None)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_brief_unread_is_not_masked_by_leader_ack_timeout(db, monkeypatch):
     _isolate_agent_mail_nudges(monkeypatch)
@@ -6259,6 +6751,7 @@ async def test_brief_unread_is_not_masked_by_leader_ack_timeout(db, monkeypatch)
     assert item.escalation_reason == "brief_unread"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_delivery_and_ack_nudge_counters_are_independent(db, monkeypatch):
     _isolate_agent_mail_nudges(monkeypatch)
@@ -6329,6 +6822,7 @@ async def test_delivery_and_ack_nudge_counters_are_independent(db, monkeypatch):
     assert delivered_item.brief_delivery_nudge_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_brief_read_after_first_nudge_does_not_escalate(db, monkeypatch):
     _isolate_agent_mail_nudges(monkeypatch)
@@ -6419,8 +6913,18 @@ async def test_monitor_escalates_when_leader_offline(db):
     assert item.escalation_reason == "leader_offline"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_monitor_leaves_newly_dispatched_item_when_leader_offline(db):
+async def test_young_dispatch_is_not_escalated_for_offline_participant():
+    for check in (
+        _exercise_monitor_leaves_newly_dispatched_item_when_leader_offline,
+        _exercise_monitor_leaves_newly_dispatched_item_when_owner_offline,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_monitor_leaves_newly_dispatched_item_when_leader_offline(db):
     preset, slots, scope = await _team(db)
     architect = slots[0]
     item = GithubWorkItem(
@@ -6447,6 +6951,7 @@ async def test_monitor_leaves_newly_dispatched_item_when_leader_offline(db):
     assert item.escalation_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_monitor_escalates_when_owner_offline(db):
     preset, slots, scope = await _team(db)
@@ -6481,8 +6986,7 @@ async def test_monitor_escalates_when_owner_offline(db):
     assert any("owner_offline" in (message.subject or "") for message in messages)
 
 
-@pytest.mark.asyncio
-async def test_monitor_leaves_newly_dispatched_item_when_owner_offline(db):
+async def _exercise_monitor_leaves_newly_dispatched_item_when_owner_offline(db):
     preset, slots, scope = await _team(db)
     architect, backend = slots[0], slots[1]
     item = GithubWorkItem(
@@ -6509,6 +7013,7 @@ async def test_monitor_leaves_newly_dispatched_item_when_owner_offline(db):
     assert item.escalation_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_monitor_does_not_escalate_slow_live_owner(db):
     preset, slots, scope = await _team(db)
@@ -6562,8 +7067,19 @@ async def _pending_initial_plan(db, item, slots, created_at):
     return request
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_monitor_nudges_leader_on_ack_timeout(db):
+async def test_monitor_nudges_on_current_overdue_initial_approval():
+    for check in (
+        _exercise_monitor_nudges_leader_on_ack_timeout,
+        _exercise_retried_item_still_nudged_when_leader_never_acks_again,
+        _exercise_monitor_ack_timeout_uses_request_time_not_recent_activity,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_monitor_nudges_leader_on_ack_timeout(db):
     preset, slots, scope = await _team(db)
     architect, backend = slots[0], slots[1]
     old = datetime.utcnow() - timedelta(
@@ -6596,8 +7112,7 @@ async def test_monitor_nudges_leader_on_ack_timeout(db):
     assert item.escalation_reason is None
 
 
-@pytest.mark.asyncio
-async def test_retried_item_still_nudged_when_leader_never_acks_again(db):
+async def _exercise_retried_item_still_nudged_when_leader_never_acks_again(db):
     preset, slots, scope = await _team(db)
     architect, backend = slots[0], slots[1]
     dispatched_at = datetime.utcnow() - timedelta(
@@ -6638,16 +7153,75 @@ async def test_retried_item_still_nudged_when_leader_never_acks_again(db):
     assert item.escalation_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_monitor_escalates_leader_ack_after_nudge_grace(db):
+async def test_leader_ack_write_refuses_changed_team_grace(db, monkeypatch):
+    from sqlalchemy.sql.dml import Update
+
     preset, slots, scope = await _team(db)
+    leader, owner = slots
+    old = datetime.utcnow() - timedelta(seconds=settings.github_leader_ack_timeout_seconds + 10)
+    item = GithubWorkItem(
+        scope_id=scope.id, issue_number=924, issue_title="Ack fixture", issue_url="u",
+        github_updated_at=old, dispatch_status="dispatched", owner_slot_id=owner.id, dispatched_at=old,
+    )
+    db.add(item)
+    await db.commit()
+    await _lease_for(db, scope, item, lease_last_owner_contact_at=old)
+    request = await _pending_initial_plan(db, item, slots, old)
+    monkeypatch.setattr(github_dispatch_service, "_leader_is_active", AsyncMock(return_value=False))
+    execute = db.execute
+    preset_id = preset.id
+    changed = False
+
+    async def race(statement, *args, **kwargs):
+        nonlocal changed
+        if not changed and isinstance(statement, Update) and statement.table.name == "github_work_items":
+            changed = True
+            await execute(update(AgentTeamPreset).where(AgentTeamPreset.id == preset_id)
+                          .values(github_nudge_grace_seconds=600).execution_options(synchronize_session=False))
+            await db.commit()
+        return await execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute", race)
+    await github_dispatch_service._monitor_leader_ack(db, scope, item, leader, request)
+    await db.refresh(request)
+    await db.refresh(item)
+    assert changed
+    assert request.status == "pending" and request.leader_ack_reminded_at is None
+    assert request.leader_activity_extended_at is None
+    assert item.dispatch_status == "dispatched" and item.last_nudge_at is None
+    assert await db.scalar(select(func.count()).select_from(MailMessage)) == 0
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [
+    pytest.param(((None, 185, True), (60, 90, True)), id="escalated"),
+    pytest.param(((None, 90, False),), id="waiting"),
+])
+async def test_monitor_escalates_leader_ack_after_nudge_grace(rows):
+    for team_grace, age, escalated in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_monitor_escalates_leader_ack_after_nudge_grace(db, monkeypatch, team_grace, age, escalated)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {team_grace=}, {age=}, {escalated=}")
+            raise
+
+
+async def _check_monitor_escalates_leader_ack_after_nudge_grace(db, monkeypatch, team_grace, age, escalated):
+    monkeypatch.setattr(settings, "github_nudge_grace_seconds", 180)
+    preset, slots, scope = await _team(db)
+    preset.github_nudge_grace_seconds = team_grace
     architect, backend = slots[0], slots[1]
     old = datetime.utcnow() - timedelta(
         seconds=settings.github_leader_ack_timeout_seconds
         + settings.github_owner_registration_grace_seconds
         + 10
     )
-    nudged = datetime.utcnow() - timedelta(seconds=settings.github_nudge_grace_seconds + 5)
+    nudged = datetime.utcnow() - timedelta(seconds=age)
     item = GithubWorkItem(
         scope_id=scope.id,
         issue_number=921,
@@ -6669,10 +7243,10 @@ async def test_monitor_escalates_leader_ack_after_nudge_grace(db):
         db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "wakeable", backend.id: "wakeable"}
     )
     await db.refresh(item)
-    assert item.dispatch_status == "escalated"
-    assert item.escalation_reason == "leader_ack_timeout"
+    assert item.dispatch_status == ("escalated" if escalated else "dispatched")
+    assert item.escalation_reason == ("leader_ack_timeout" if escalated else None)
     await db.refresh(request)
-    assert request.status == "superseded"
+    assert request.status == ("superseded" if escalated else "pending")
 
 
 @pytest.mark.asyncio
@@ -6711,6 +7285,7 @@ async def test_monitor_design_item_uses_ack_multiplier(db):
     assert item.last_nudge_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_monitor_no_ack_action_when_ack_received(db):
     preset, slots, scope = await _team(db)
@@ -6744,8 +7319,7 @@ async def test_monitor_no_ack_action_when_ack_received(db):
     assert item.escalation_reason is None
 
 
-@pytest.mark.asyncio
-async def test_monitor_ack_timeout_uses_request_time_not_recent_activity(db):
+async def _exercise_monitor_ack_timeout_uses_request_time_not_recent_activity(db):
     preset, slots, scope = await _team(db)
     architect, backend = slots[0], slots[1]
     old = datetime.utcnow() - timedelta(
@@ -6778,13 +7352,29 @@ async def test_monitor_ack_timeout_uses_request_time_not_recent_activity(db):
     assert item.escalation_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_monitor_nudges_idle_owner_after_ack(db):
+@pytest.mark.parametrize("rows", [
+    pytest.param(((None, None, 930, True), (120, None, 240, True)), id="nudged"),
+    pytest.param(((None, None, 240, False), (120, 900, 240, False)), id="waiting"),
+])
+async def test_monitor_nudges_idle_owner_after_ack(rows):
+    for team_idle, attempt_idle, age, nudged in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_monitor_nudges_idle_owner_after_ack(db, monkeypatch, team_idle, attempt_idle, age, nudged)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {team_idle=}, {attempt_idle=}, {age=}, {nudged=}")
+            raise
+
+
+async def _check_monitor_nudges_idle_owner_after_ack(db, monkeypatch, team_idle, attempt_idle, age, nudged):
+    monkeypatch.setattr(settings, "github_owner_idle_timeout_seconds", 900)
     preset, slots, scope = await _team(db)
+    preset.github_owner_idle_timeout_seconds = team_idle
     architect, backend = slots[0], slots[1]
-    old = datetime.utcnow() - timedelta(
-        seconds=settings.github_owner_idle_timeout_seconds + 30
-    )
+    old = datetime.utcnow() - timedelta(seconds=age)
     item = GithubWorkItem(
         scope_id=scope.id,
         issue_number=930,
@@ -6796,6 +7386,7 @@ async def test_monitor_nudges_idle_owner_after_ack(db):
         dispatched_at=old,
         updated_at=old,
         ack_received_at=old,
+        delivery_policy={"owner_idle_seconds": attempt_idle} if attempt_idle is not None else None,
     )
     db.add(item)
     await db.commit()
@@ -6806,10 +7397,34 @@ async def test_monitor_nudges_idle_owner_after_ack(db):
     )
     await db.refresh(item)
     assert item.dispatch_status == "dispatched"
-    assert item.last_nudge_at is not None
+    assert (item.last_nudge_at is not None) is nudged
     assert item.escalation_reason is None
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team_idle", "code"), [(None, None), (120, "effort_extension_no_recent_activity")])
+async def test_effort_extension_freshness_uses_team_idle_window(db, monkeypatch, team_idle, code):
+    from app.services.github_effort_limit_service import effort_limit_service
+
+    monkeypatch.setattr(settings, "github_owner_idle_timeout_seconds", 900)
+    preset, slots, scope = await _team(db)
+    preset.github_owner_idle_timeout_seconds = team_idle
+    now = datetime.utcnow()
+    contact = now - timedelta(seconds=300)
+    item = GithubWorkItem(
+        scope_id=scope.id, issue_number=933, issue_title="Effort fixture", issue_url="u",
+        github_updated_at=now, dispatch_status="dispatched", owner_slot_id=slots[1].id,
+        ack_received_at=contact,
+    )
+    db.add(item)
+    await db.commit()
+    await _lease_for(db, scope, item, lease_last_owner_contact_at=contact)
+
+    assert await effort_limit_service._read_activity(db, item, scope, now) == (code, contact)
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_monitor_idle_owner_activity_resets_clock(db):
     preset, slots, scope = await _team(db)
@@ -6842,14 +7457,32 @@ async def test_monitor_idle_owner_activity_resets_clock(db):
     assert item.escalation_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_monitor_escalates_idle_owner_after_nudge_grace(db):
+@pytest.mark.parametrize("rows", [
+    pytest.param(((None, None, 185, True), (60, None, 90, True)), id="escalated"),
+    pytest.param(((None, None, 90, False), (60, 180, 90, False)), id="waiting"),
+])
+async def test_monitor_escalates_idle_owner_after_nudge_grace(rows):
+    for team_grace, attempt_grace, age, escalated in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_monitor_escalates_idle_owner_after_nudge_grace(db, monkeypatch, team_grace, attempt_grace, age, escalated)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {team_grace=}, {attempt_grace=}, {age=}, {escalated=}")
+            raise
+
+
+async def _check_monitor_escalates_idle_owner_after_nudge_grace(db, monkeypatch, team_grace, attempt_grace, age, escalated):
+    monkeypatch.setattr(settings, "github_nudge_grace_seconds", 180)
     preset, slots, scope = await _team(db)
+    preset.github_nudge_grace_seconds = team_grace
     architect, backend = slots[0], slots[1]
     old = datetime.utcnow() - timedelta(
         seconds=settings.github_owner_idle_timeout_seconds + 60
     )
-    nudged = datetime.utcnow() - timedelta(seconds=settings.github_nudge_grace_seconds + 5)
+    nudged = datetime.utcnow() - timedelta(seconds=age)
     item = GithubWorkItem(
         scope_id=scope.id,
         issue_number=932,
@@ -6862,6 +7495,7 @@ async def test_monitor_escalates_idle_owner_after_nudge_grace(db):
         ack_received_at=old,
         updated_at=old,
         last_nudge_at=nudged,
+        delivery_policy={"owner_nudge_grace_seconds": attempt_grace} if attempt_grace is not None else None,
     )
     db.add(item)
     await db.commit()
@@ -6871,12 +7505,22 @@ async def test_monitor_escalates_idle_owner_after_nudge_grace(db):
         db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "wakeable", backend.id: "wakeable"}
     )
     await db.refresh(item)
-    assert item.dispatch_status == "escalated"
-    assert item.escalation_reason == "owner_idle_timeout"
+    assert item.dispatch_status == ("escalated" if escalated else "dispatched")
+    assert item.escalation_reason == ("owner_idle_timeout" if escalated else None)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_monitor_leaves_item_when_leader_reachable(db):
+async def test_monitor_preserves_work_without_current_leader_refusal():
+    for check in (
+        _exercise_monitor_leaves_item_when_leader_reachable,
+        _exercise_monitor_leaves_item_when_leader_not_registered_yet,
+    ):
+        async with _database() as db:
+            await check(db)
+
+
+async def _exercise_monitor_leaves_item_when_leader_reachable(db):
     preset, slots, scope = await _team(db)
     architect = slots[0]
     item = GithubWorkItem(
@@ -6900,8 +7544,7 @@ async def test_monitor_leaves_item_when_leader_reachable(db):
     assert item.dispatch_status == "dispatched"
 
 
-@pytest.mark.asyncio
-async def test_monitor_leaves_item_when_leader_not_registered_yet(db):
+async def _exercise_monitor_leaves_item_when_leader_not_registered_yet(db):
     preset, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -6924,10 +7567,28 @@ async def test_monitor_leaves_item_when_leader_not_registered_yet(db):
     assert item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_dispatch_pending_queues_when_no_workspace_is_available(db):
+async def test_dispatch_pending_queues_when_no_workspace_is_available(tmp_path_factory):
+    missing_workspace_rows = (False, True)
+    for missing_workspace in missing_workspace_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            async with _database() as db:
+                await _check_dispatch_pending_queues_when_no_workspace_is_available(db, tmp_path, missing_workspace)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {missing_workspace=}")
+            raise
+
+
+async def _check_dispatch_pending_queues_when_no_workspace_is_available(db, tmp_path, missing_workspace):
     preset, slots, scope = await _team(db)
     await db.execute(delete(GithubWorkspace).where(GithubWorkspace.scope_id == scope.id))
+    if missing_workspace:
+        db.add(GithubWorkspace(
+            scope_id=scope.id, path=str(tmp_path / "missing"), enabled=False,
+            provision_error="Previous checkout reset failed",
+        ))
     item = GithubWorkItem(
         scope_id=scope.id,
         issue_number=950,
@@ -6952,14 +7613,23 @@ async def test_dispatch_pending_queues_when_no_workspace_is_available(db):
 
     assert item.dispatch_status == "pending"
     assert item.pending_reason == "queued_no_workspace"
+    await db.refresh(item)
+    assert item.workspace_wait_reason == ("workspace_missing" if missing_workspace else "no_free_workspace")
     assert item.owner_slot_id == slots[1].id
     assert item.routing_method == "label"
 
 
+@pytest.mark.invariant
+@pytest.mark.parametrize("shared_area", [False, True], ids=["changed-label", "free-area-alternative"])
 @pytest.mark.asyncio
-async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monkeypatch):
-    _, slots, scope = await _team(db)
+async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monkeypatch, shared_area):
+    preset, slots, scope = await _team(db)
     owner = slots[1]
+    labels = ["changed-label"]
+    if shared_area:
+        owner = await _slot(db, preset, 2, "Prepared backend", area_labels=["area:backend"])
+        slots.append(owner)
+        labels = ["area:backend"]
     nonce = "0123456789abcdef"
     head = f"deck/slot-{owner.id}/issue-960-{nonce}"
     item = GithubWorkItem(
@@ -6998,7 +7668,7 @@ async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monke
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={960: ["changed-label"]},
+        issue_labels_by_number={960: labels},
     )
 
     request = captured["request"]
@@ -7010,6 +7680,7 @@ async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monke
     assert item.dispatch_head_ref == head
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_torn_attempt_escalates_without_aborting_next_item(db):
     _, slots, scope = await _team(db)
@@ -7058,6 +7729,7 @@ async def test_torn_attempt_escalates_without_aborting_next_item(db):
     assert healthy.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_disabled_prepared_owner_keeps_attempt_and_lease(db):
     _, slots, scope = await _team(db)
@@ -7099,19 +7771,25 @@ async def test_disabled_prepared_owner_keeps_attempt_and_lease(db):
     assert workspace.leased_item_id == item.id
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "launch_status",
-    [
-        "failed",
-        "blocked",
-        "blocked_provider_unavailable",
-        "blocked_agent_mail_not_configured",
-        "blocked_opencode_version_unsupported",
-        "skipped_disabled",
-    ],
-)
-async def test_known_launch_failure_releases_workspace(db, launch_status):
+async def _exercise_known_launch_failure_releases_workspace():
+    launch_status_rows = (
+        'failed',
+        'blocked',
+        'blocked_provider_unavailable',
+        'blocked_agent_mail_not_configured',
+        'blocked_opencode_version_unsupported',
+        'skipped_disabled',
+    )
+    for launch_status in launch_status_rows:
+        try:
+            async with _database() as db:
+                await _check_known_launch_failure_releases_workspace(db, launch_status)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {launch_status=}")
+            raise
+
+
+async def _check_known_launch_failure_releases_workspace(db, launch_status):
     _, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -7152,9 +7830,23 @@ async def test_known_launch_failure_releases_workspace(db, launch_status):
     assert workspace.leased_item_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("launch_status", ["pending_registration", "reused", "spawned"])
-async def test_success_or_unknown_launch_status_retains_workspace(db, launch_status):
+@pytest.mark.parametrize("launch_status_rows", [
+    pytest.param(('pending_registration',), id="pending-registration"),
+    pytest.param(('reused', 'spawned'), id="launched"),
+])
+async def test_success_or_unknown_launch_status_retains_workspace(launch_status_rows):
+    for launch_status in launch_status_rows:
+        try:
+            async with _database() as db:
+                await _check_success_or_unknown_launch_status_retains_workspace(db, launch_status)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {launch_status=}")
+            raise
+
+
+async def _check_success_or_unknown_launch_status_retains_workspace(db, launch_status):
     _, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -7194,6 +7886,7 @@ async def test_success_or_unknown_launch_status_retains_workspace(db, launch_sta
     assert workspace.path == "/tmp/r-ws-1"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_tmux_target_vetoes_release_for_failure_status(db):
     _, slots, scope = await _team(db)
@@ -7235,6 +7928,7 @@ async def test_tmux_target_vetoes_release_for_failure_status(db):
     assert workspace.path == "/tmp/r-ws-1"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_value_error_releases_lease_immediately(db):
     _, slots, scope = await _team(db)
@@ -7271,6 +7965,7 @@ async def test_value_error_releases_lease_immediately(db):
     assert await github_workspace_service.reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_unexpected_launch_exception_retains_lease_and_escalates(db):
     _, slots, scope = await _team(db)
@@ -7308,15 +8003,51 @@ async def test_unexpected_launch_exception_retains_lease_and_escalates(db):
 
 
 @pytest.mark.asyncio
-async def test_dispatch_brief_renders_out_of_tree_build_hints(db):
+@pytest.mark.parametrize(
+    ("issue_number", "scope_options", "included", "excluded"),
+    [
+        pytest.param(
+            956,
+            {
+                "builds_out_of_tree": True,
+                "build_dir_template": "build-{issue_number}",
+                "build_command_hint": "meson compile -C {build_dir} -j{parallelism}",
+                "max_build_parallelism": 4,
+            },
+            ("build-956", "meson compile -C build-956 -j4", "Cap build parallelism at -j4"),
+            (),
+            id="out-of-tree",
+        ),
+        pytest.param(
+            957,
+            {
+                "builds_out_of_tree": False,
+                "build_command_hint": "make -C {build_dir} -j{parallelism}",
+            },
+            ("Only one build may run in this workspace at a time",),
+            ("build-957",),
+            id="in-tree",
+        ),
+        pytest.param(
+            958,
+            {
+                "builds_out_of_tree": True,
+                "build_dir_template": "build-{issue_number",
+                "build_command_hint": "make -C {build_dir} -j{parallelism}",
+            },
+            ("Issue: #958",),
+            ("make -C",),
+            id="malformed-template",
+        ),
+    ],
+)
+async def test_dispatch_brief_build_guidance(db, issue_number, scope_options, included, excluded):
     _, slots, scope = await _team(db)
-    scope.builds_out_of_tree = True
-    scope.build_dir_template = "build-{issue_number}"
-    scope.build_command_hint = "meson compile -C {build_dir} -j{parallelism}"
-    scope.max_build_parallelism = 4
+    for name, value in scope_options.items():
+        setattr(scope, name, value)
     item = GithubWorkItem(
         scope_id=scope.id,
-        issue_number=956,
+        issue_number=issue_number,
         issue_title="Build",
         issue_url="u",
         github_updated_at=datetime.utcnow(),
@@ -7335,72 +8066,13 @@ async def test_dispatch_brief_renders_out_of_tree_build_hints(db):
         preset_slots=slots,
     )
 
-    assert "build-956" in brief
-    assert "meson compile -C build-956 -j4" in brief
-    assert "Cap build parallelism at -j4" in brief
+    for text in included:
+        assert text in brief
+    for text in excluded:
+        assert text not in brief
 
 
-@pytest.mark.asyncio
-async def test_dispatch_brief_describes_in_tree_build_limit(db):
-    _, slots, scope = await _team(db)
-    scope.builds_out_of_tree = False
-    scope.build_command_hint = "make -C {build_dir} -j{parallelism}"
-    item = GithubWorkItem(
-        scope_id=scope.id,
-        issue_number=957,
-        issue_title="Build",
-        issue_url="u",
-        github_updated_at=datetime.utcnow(),
-    )
-    workspace = (
-        await db.execute(
-            select(GithubWorkspace).where(GithubWorkspace.scope_id == scope.id).order_by(GithubWorkspace.id)
-        )
-    ).scalars().first()
-
-    brief = github_dispatch_service._dispatch_brief(
-        item,
-        scope,
-        workspace,
-        owner_slot_id=slots[1].id,
-        preset_slots=slots,
-    )
-
-    assert "Only one build may run in this workspace at a time" in brief
-    assert "build-957" not in brief
-
-
-@pytest.mark.asyncio
-async def test_dispatch_brief_contains_malformed_build_template(db):
-    _, slots, scope = await _team(db)
-    scope.builds_out_of_tree = True
-    scope.build_dir_template = "build-{issue_number"
-    scope.build_command_hint = "make -C {build_dir} -j{parallelism}"
-    item = GithubWorkItem(
-        scope_id=scope.id,
-        issue_number=958,
-        issue_title="Build",
-        issue_url="u",
-        github_updated_at=datetime.utcnow(),
-    )
-    workspace = (
-        await db.execute(
-            select(GithubWorkspace).where(GithubWorkspace.scope_id == scope.id).order_by(GithubWorkspace.id)
-        )
-    ).scalars().first()
-
-    brief = github_dispatch_service._dispatch_brief(
-        item,
-        scope,
-        workspace,
-        owner_slot_id=slots[1].id,
-        preset_slots=slots,
-    )
-
-    assert "Issue: #958" in brief
-    assert "make -C" not in brief
-
-
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["shared_owner", "same_item", "distinct_owners", "repo_cap"])
 async def test_concurrent_dispatch_claims_before_workspace_effects(tmp_path, monkeypatch, case):
@@ -7494,9 +8166,26 @@ async def test_concurrent_dispatch_claims_before_workspace_effects(tmp_path, mon
         await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gate", ["off", "hold", "owner", "leader"])
-async def test_dispatch_rechecks_authority_after_workspace_preparation(db, monkeypatch, tmp_path, gate):
+@pytest.mark.parametrize("gate_rows", [
+    pytest.param(('off',), id="autonomy-off"),
+    pytest.param(('hold',), id="external-hold"),
+    pytest.param(('owner', 'leader'), id="participant-changed"),
+])
+async def test_dispatch_rechecks_authority_after_workspace_preparation(tmp_path_factory, gate_rows):
+    for gate in gate_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_dispatch_rechecks_authority_after_workspace_preparation(db, monkeypatch, tmp_path, gate)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {gate=}")
+            raise
+
+
+async def _check_dispatch_rechecks_authority_after_workspace_preparation(db, monkeypatch, tmp_path, gate):
     preset, slots, scope = await _team(db)
     preset.autonomy_enabled = True
     item = GithubWorkItem(scope_id=scope.id, issue_number=9010, issue_title="Paused", issue_url="u",
@@ -7527,8 +8216,36 @@ async def test_dispatch_rechecks_authority_after_workspace_preparation(db, monke
     assert item.dispatch_nonce is not None  # Retain the prepared attempt for explicit resume.
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_handoff_cannot_reserve_another_items_owner(db, monkeypatch):
+async def test_handoff_initiation_refuses_an_under_tier_target(db, monkeypatch):
+    _, (owner, target), scope = await _team(db)
+    target.capability_tier = "low"
+    item = GithubWorkItem(
+        scope_id=scope.id, issue_number=9020, issue_title="Handoff", issue_url="u",
+        github_updated_at=datetime.utcnow(), dispatch_status="dispatched",
+        owner_slot_id=owner.id, issue_difficulty="high",
+    )
+    db.add(item)
+    await db.commit()
+    notify = AsyncMock()
+    monkeypatch.setattr(github_dispatch_service, "_notify_handoff", notify)
+
+    with pytest.raises(ResumeAttemptError) as refusal:
+        await github_dispatch_service.initiate_handoff(
+            db, item, scope, initiating_slot_id=owner.id, target_slot_id=target.id,
+        )
+
+    assert refusal.value.block_code == "handoff_target_below_difficulty"
+    await db.refresh(item)
+    assert item.owner_slot_id == owner.id and item.handoff_state is None
+    assert item.handoff_target_slot_id is None
+    notify.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_busy_handoff_queues_without_inviting_acceptance(db, monkeypatch):
     _, slots, scope = await _team(db)
     current = GithubWorkItem(scope_id=scope.id, issue_number=9020, issue_title="Handoff", issue_url="u",
         github_updated_at=datetime.utcnow(), dispatch_status="dispatched", owner_slot_id=slots[0].id)
@@ -7537,14 +8254,399 @@ async def test_handoff_cannot_reserve_another_items_owner(db, monkeypatch):
     db.add_all([current, busy]); await db.commit()
     notice = AsyncMock()
     monkeypatch.setattr(agent_mail_service, "send_direct_message", notice)
-    with pytest.raises(ValueError, match="other work"):
-        await github_dispatch_service.initiate_handoff(db, current, scope,
-            initiating_slot_id=slots[0].id, target_slot_id=slots[1].id)
-    await db.rollback(); await db.refresh(current)
-    assert current.handoff_state is None and current.handoff_target_slot_id is None
-    assert notice.await_count == 0
+    await github_dispatch_service.initiate_handoff(db, current, scope,
+        initiating_slot_id=slots[0].id, target_slot_id=slots[1].id)
+    assert current.owner_slot_id == slots[0].id
+    assert current.handoff_state == "queued" and current.handoff_target_slot_id == slots[1].id
+    deadline = current.handoff_expires_at
+    assert deadline == current.updated_at + timedelta(minutes=30)
+    await github_dispatch_service.initiate_handoff(db, current, scope,
+        initiating_slot_id=slots[0].id, target_slot_id=slots[1].id)
+    assert current.handoff_expires_at == deadline
+    workspace = AsyncMock()
+    monkeypatch.setattr(github_workspace_service, "get_leased_workspace", workspace)
+    with pytest.raises(ValueError, match="handoff state changed"):
+        await github_dispatch_service.accept_handoff(db, current, slots[1].id,
+            accepting_pane_pid=202, accepting_pane_proc_start="2002")
+    notice.assert_not_awaited()
+    workspace.assert_not_awaited()
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_queued_handoff_waits_for_unavailable_target():
+    target_state_rows = ('busy', 'disabled', 'retiered')
+    for target_state in target_state_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_queued_handoff_waits_for_unavailable_target(db, monkeypatch, target_state)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {target_state=}")
+            raise
+
+
+async def _check_queued_handoff_waits_for_unavailable_target(db, monkeypatch, target_state):
+    _, (owner, target), scope = await _team(db)
+    now = datetime.utcnow()
+    queued = GithubWorkItem(
+        scope_id=scope.id, issue_number=9020, issue_title="Handoff", issue_url="u",
+        github_updated_at=now, dispatch_status="dispatched", owner_slot_id=owner.id,
+        handoff_state="queued", handoff_target_slot_id=target.id,
+        handoff_expires_at=now + timedelta(minutes=30),
+    )
+    db.add(queued)
+    if target_state == "busy":
+        db.add(GithubWorkItem(
+            scope_id=scope.id, issue_number=9021, issue_title="Busy", issue_url="v",
+            github_updated_at=now, dispatch_status="dispatched", owner_slot_id=target.id,
+        ))
+    elif target_state == "disabled":
+        target.enabled = False
+    await db.commit()
+    notice = AsyncMock()
+    monkeypatch.setattr(agent_mail_service, "send_direct_message", notice)
+    if target_state == "retiered":
+        queued.issue_difficulty = "high"
+        await db.commit()
+        slot_is_busy = github_dispatch_service.slot_is_busy
+
+        async def lower_tier_after_target_read(*args, **kwargs):
+            busy = await slot_is_busy(*args, **kwargs)
+            if kwargs.get("exclude_item_id") == queued.id:
+                target.capability_tier = "low"
+                await db.flush()
+            return busy
+
+        monkeypatch.setattr(github_dispatch_service, "slot_is_busy", lower_tier_after_target_read)
+
+    await github_dispatch_service.dispatch_pending(db, scope, [owner, target])
+
+    assert queued.handoff_state == "queued"
+    assert queued.owner_slot_id == owner.id
+    assert queued.handoff_target_slot_id == target.id
+    assert queued.handoff_expires_at == now + timedelta(minutes=30)
+    notice.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_oldest_queued_handoff_gets_target_across_repository_scopes(db, monkeypatch):
+    preset, (first_owner, target), first_scope = await _team(db)
+    second_scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="second", repo_path="/tmp/second")
+    second_owner = AgentTeamSlot(
+        preset_id=preset.id, position=2, display_name="Second owner", provider="codex-cli",
+        repo_id="second", repo_path="/tmp/second", repo_name="second", enabled=True,
+    )
+    db.add_all([second_scope, second_owner])
+    await db.flush()
+    now = datetime.utcnow()
+    older = GithubWorkItem(
+        scope_id=first_scope.id, issue_number=9020, issue_title="Older handoff", issue_url="u",
+        github_updated_at=now, dispatch_status="dispatched", owner_slot_id=first_owner.id,
+        handoff_state="queued", handoff_target_slot_id=target.id,
+        handoff_expires_at=now + timedelta(minutes=15),
+    )
+    newer = GithubWorkItem(
+        scope_id=second_scope.id, issue_number=9021, issue_title="Newer handoff", issue_url="v",
+        github_updated_at=now, dispatch_status="dispatched", owner_slot_id=second_owner.id,
+        handoff_state="queued", handoff_target_slot_id=target.id,
+        handoff_expires_at=now + timedelta(minutes=30),
+    )
+    db.add_all([newer, older])
+    await db.commit()
+    notice = AsyncMock()
+    monkeypatch.setattr(agent_mail_service, "send_direct_message", notice)
+    slots = [first_owner, target, second_owner]
+
+    await github_dispatch_service.dispatch_pending(db, second_scope, slots)
+    assert newer.handoff_state == older.handoff_state == "queued"
+    notice.assert_not_awaited()
+
+    await github_dispatch_service.dispatch_pending(db, first_scope, slots)
+    await github_dispatch_service.dispatch_pending(db, second_scope, slots)
+    assert older.handoff_state == "pending"
+    assert newer.handoff_state == "queued"
+    notice.assert_awaited_once()
+    assert notice.await_args.kwargs["payload"]["work_item_id"] == older.id
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_inactive_handoff_source_releases_reservation():
+    rows = (
+        ('finished-source', ('merged', False, True)),
+        ('retry-requested', ('dispatched', True, True)),
+        ('disabled-scope', ('dispatched', False, False)),
+    )
+    for row_name, (source_status, retry_requested, scope_enabled) in rows:
+        try:
+            async with _database() as db:
+                await _check_inactive_handoff_source_releases_reservation(db, source_status, retry_requested, scope_enabled)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {row_name=}")
+            raise
+
+
+async def _check_inactive_handoff_source_releases_reservation(db, source_status, retry_requested, scope_enabled):
+    _, (owner, target), scope = await _team(db)
+    now = datetime.utcnow()
+    queued = GithubWorkItem(
+        scope_id=scope.id, issue_number=9020, issue_title="Handoff", issue_url="u",
+        github_updated_at=now, dispatch_status="dispatched", owner_slot_id=owner.id,
+        handoff_state="queued", handoff_target_slot_id=target.id,
+        handoff_expires_at=now + timedelta(minutes=30),
+    )
+    db.add(queued)
+    await db.commit()
+    assert await github_dispatch_service.slot_is_busy(db, target.id)
+
+    queued.dispatch_status = source_status
+    queued.retry_requested_at = now if retry_requested else None
+    scope.enabled = scope_enabled
+    await db.commit()
+
+    assert not await github_dispatch_service.slot_is_busy(db, target.id)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_expired_handoff_releases_target_before_cleanup(db, monkeypatch):
+    _, slots, scope = await _team(db)
+    target_id = slots[1].id
+    now = datetime.utcnow()
+    queued = GithubWorkItem(scope_id=scope.id, issue_number=9022, issue_title="Handoff", issue_url="u",
+        github_updated_at=now, dispatch_status="dispatched", owner_slot_id=slots[0].id,
+        handoff_state="queued", handoff_target_slot_id=target_id,
+        handoff_expires_at=now + timedelta(minutes=1))
+    db.add(queued)
+    await db.commit()
+    assert await github_dispatch_service.slot_is_busy(db, target_id)
+    queued.handoff_expires_at = now - timedelta(minutes=1)
+    await db.commit()
+    assert not await github_dispatch_service.slot_is_busy(db, target_id)
+
+    notice = AsyncMock()
+    monkeypatch.setattr(agent_mail_service, "send_direct_message", notice)
+    await github_dispatch_service.dispatch_pending(db, scope, slots)
+    assert (queued.handoff_state, queued.handoff_target_slot_id, queued.handoff_expires_at) == (None, None, None)
+    assert queued.owner_slot_id == slots[0].id
+    notice.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_queued_handoff_wins_concurrent_dispatch_claim_across_scopes(tmp_path, monkeypatch):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'handoff.db'}")
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("PRAGMA journal_mode=WAL"))
+            await conn.run_sync(Base.metadata.create_all)
+        async with maker() as db:
+            preset, slots, scope = await _team(db)
+            other_scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="other",
+                repo_path="/tmp/other")
+            db.add(other_scope)
+            await db.flush()
+            target_id = slots[1].id
+            now = datetime.utcnow()
+            source = GithubWorkItem(scope_id=scope.id, issue_number=9023, issue_title="Handoff", issue_url="u",
+                github_updated_at=now, dispatch_status="dispatched", owner_slot_id=slots[0].id)
+            busy = GithubWorkItem(scope_id=other_scope.id, issue_number=9024, issue_title="Busy", issue_url="v",
+                github_updated_at=now, dispatch_status="dispatched", owner_slot_id=target_id)
+            candidate = GithubWorkItem(scope_id=other_scope.id, issue_number=9025, issue_title="New", issue_url="w",
+                github_updated_at=now)
+            db.add_all([source, busy, candidate])
+            await db.commit()
+            notice = AsyncMock()
+            monkeypatch.setattr(agent_mail_service, "send_direct_message", notice)
+            await github_dispatch_service.initiate_handoff(db, source, scope,
+                initiating_slot_id=slots[0].id, target_slot_id=target_id)
+            assert source.handoff_state == "queued"
+            notice.assert_not_awaited()
+            busy.dispatch_status = "merged"
+            await db.commit()
+            source_id, scope_id = source.id, scope.id
+            candidate_id, candidate_scope_id = candidate.id, other_scope.id
+
+        have_claim_lock, promotion_started = asyncio.Event(), asyncio.Event()
+        lock_team = dispatch_module._lock_dispatch_team
+
+        async def synchronize_claim_and_promotion(db, preset_id):
+            if db.info.get("claim"):
+                await lock_team(db, preset_id)
+                have_claim_lock.set()
+                await asyncio.wait_for(promotion_started.wait(), timeout=5)
+            else:
+                await asyncio.wait_for(have_claim_lock.wait(), timeout=5)
+                promotion_started.set()
+                await lock_team(db, preset_id)
+
+        monkeypatch.setattr(dispatch_module, "_lock_dispatch_team", synchronize_claim_and_promotion)
+
+        async def claim():
+            async with maker(info={"claim": True}) as session:
+                scope = await session.get(TeamGithubScope, candidate_scope_id)
+                candidate = await session.get(GithubWorkItem, candidate_id)
+                return await github_dispatch_service._claim_dispatch_start(
+                    session, scope, candidate, owner_slot_id=target_id, routing_method="label", require_autonomy=False,
+                )
+
+        async def promote():
+            async with maker() as session:
+                scope = await session.get(TeamGithubScope, scope_id)
+                await github_dispatch_service._advance_queued_handoffs(session, scope, require_autonomy=False)
+
+        claimed, _ = await asyncio.wait_for(asyncio.gather(claim(), promote()), timeout=10)
+        assert not claimed
+        async with maker() as db:
+            source = await db.get(GithubWorkItem, source_id)
+            candidate = await db.get(GithubWorkItem, candidate_id)
+            assert (source.handoff_state, source.handoff_target_slot_id, source.handoff_expires_at) == (
+                "pending", target_id, None,
+            )
+            assert candidate.dispatch_status == "pending"
+            assert candidate.pending_reason == "queued_slot_busy"
+        notice.assert_awaited_once()
+        assert notice.await_args.kwargs["payload"]["work_item_id"] == source_id
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_handoff_withdrawal_releases_the_target_in_the_dispatch_transaction(wal_dispatch_sessions, monkeypatch):
+    from app.services import github_coordination_service as coordination
+
+    maker = wal_dispatch_sessions
+    async with maker() as db:
+        preset, slots, scope = await _team(db)
+        target_id = slots[1].id
+        other = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="other", repo_path="/tmp/other")
+        db.add(other)
+        await db.flush()
+        now = datetime.utcnow()
+        source = GithubWorkItem(scope_id=scope.id, issue_number=9031, issue_title="Handoff", issue_url="u",
+            github_updated_at=now, dispatch_status="dispatched", owner_slot_id=slots[0].id, dispatch_nonce="attempt",
+            handoff_state="queued", handoff_target_slot_id=target_id, handoff_expires_at=now + timedelta(minutes=10))
+        candidate = GithubWorkItem(scope_id=other.id, issue_number=9032, issue_title="New", issue_url="v",
+            github_updated_at=now)
+        db.add_all([source, candidate])
+        await db.commit()
+        source_id, scope_id, candidate_id, other_id = source.id, scope.id, candidate.id, other.id
+        assert await github_dispatch_service.slot_is_busy(db, target_id)
+
+    locked, claim_started = asyncio.Event(), asyncio.Event()
+    original_lock = dispatch_module._lock_dispatch_team
+    require_leader = AsyncMock(return_value=SimpleNamespace(id=9, member_id=8))
+    monkeypatch.setattr(coordination.github_coordination_service, "require_leader", require_leader)
+
+    async def serialize(db, preset_id):
+        if db.info.get("withdraw"):
+            await original_lock(db, preset_id)
+            locked.set()
+            await asyncio.wait_for(claim_started.wait(), timeout=5)
+        else:
+            await asyncio.wait_for(locked.wait(), timeout=5)
+            claim_started.set()
+            await original_lock(db, preset_id)
+            assert await db.scalar(select(FactoryAuditEvent.id).where(
+                FactoryAuditEvent.item_id == source_id,
+                FactoryAuditEvent.sanitized_reason == "queued handoff withdrawn",
+            ))
+
+    monkeypatch.setattr(dispatch_module, "_lock_dispatch_team", serialize)
+
+    async def withdraw():
+        async with maker(info={"withdraw": True}) as db:
+            await github_dispatch_service.withdraw_queued_handoff(
+                db, await db.get(GithubWorkItem, source_id), await db.get(TeamGithubScope, scope_id),
+                leader_session=SimpleNamespace(id=9, member_id=8),
+            )
+
+    async def claim():
+        async with maker() as db:
+            return await github_dispatch_service._claim_dispatch_start(
+                db, await db.get(TeamGithubScope, other_id), await db.get(GithubWorkItem, candidate_id),
+                owner_slot_id=target_id, routing_method="label", require_autonomy=False,
+            )
+
+    _, claimed = await asyncio.wait_for(asyncio.gather(withdraw(), claim()), timeout=10)
+    assert claimed
+    require_leader.assert_awaited_once()
+    async with maker() as db:
+        source = await db.get(GithubWorkItem, source_id)
+        candidate = await db.get(GithubWorkItem, candidate_id)
+        assert source.handoff_state is None and source.handoff_target_slot_id is None
+        assert candidate.dispatch_status == "dispatched" and candidate.owner_slot_id == target_id
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_handoff_withdrawal_refuses_changed_or_expired_queue(tmp_path_factory):
+    queue_rows = ('expiry_moved', 'expired')
+    for queue in queue_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _wal_dispatch_sessions(tmp_path) as wal_dispatch_sessions:
+                    await _check_handoff_withdrawal_refuses_changed_or_expired_queue(wal_dispatch_sessions, monkeypatch, queue)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {queue=}")
+            raise
+
+
+async def _check_handoff_withdrawal_refuses_changed_or_expired_queue(wal_dispatch_sessions, monkeypatch, queue):
+    from app.services import github_coordination_service as coordination
+
+    maker = wal_dispatch_sessions
+    leader = SimpleNamespace(id=9, member_id=8)
+    monkeypatch.setattr(coordination.github_coordination_service, "require_leader", AsyncMock(return_value=leader))
+    async with maker() as db:
+        _, slots, scope = await _team(db)
+        now = datetime.utcnow()
+        expires_at = now + timedelta(minutes=10 if queue == "expiry_moved" else -1)
+        target_id = slots[1].id
+        item = GithubWorkItem(scope_id=scope.id, issue_number=9033, issue_title="Handoff", issue_url="u",
+            github_updated_at=now, dispatch_status="dispatched", owner_slot_id=slots[0].id, dispatch_nonce="attempt",
+            handoff_state="queued", handoff_target_slot_id=target_id, handoff_expires_at=expires_at)
+        db.add(item)
+        await db.commit()
+        item_id = item.id
+
+        if queue == "expiry_moved":
+            current_expiry = expires_at + timedelta(minutes=2)
+            lock = dispatch_module._lock_dispatch_team
+
+            async def move_queue_before_lock(session, preset_id):
+                await session.commit()
+                async with maker() as other:
+                    await other.execute(update(GithubWorkItem).where(
+                        GithubWorkItem.id == item_id,
+                    ).values(handoff_expires_at=current_expiry))
+                    await other.commit()
+                await lock(session, preset_id)
+
+            monkeypatch.setattr(dispatch_module, "_lock_dispatch_team", move_queue_before_lock)
+            refusal = "handoff_context_changed"
+        else:
+            current_expiry = expires_at
+            refusal = "handoff_not_queued"
+
+        with pytest.raises(coordination.CoordinationError, match=refusal):
+            await github_dispatch_service.withdraw_queued_handoff(db, item, scope, leader_session=leader)
+        await db.rollback()
+
+    async with maker() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        assert (item.handoff_state, item.handoff_target_slot_id, item.handoff_expires_at) == (
+            "queued", target_id, current_expiry,
+        )
+        assert await db.scalar(select(FactoryAuditEvent.id).where(FactoryAuditEvent.item_id == item_id)) is None
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_committed_start_without_launch_cannot_be_started_again(db, monkeypatch):
     _, slots, scope = await _team(db)
@@ -7569,6 +8671,12 @@ async def test_committed_start_without_launch_cannot_be_started_again(db, monkey
 
 @pytest_asyncio.fixture
 async def wal_dispatch_sessions(tmp_path):
+    async with _wal_dispatch_sessions(tmp_path) as maker:
+        yield maker
+
+
+@asynccontextmanager
+async def _wal_dispatch_sessions(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'late-dispatch.db'}")
 
     @event.listens_for(engine.sync_engine, "connect")
@@ -7580,14 +8688,37 @@ async def wal_dispatch_sessions(tmp_path):
 
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
-    yield async_sessionmaker(engine, expire_on_commit=False)
-    await engine.dispose()
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["no_workspace", "auth_refusal", "authority_refusal", "brief",
-                                   "post_brief_authority", "launch_result", "launch_error", "launch_value_error"])
-async def test_operator_abandon_survives_delayed_dispatch(wal_dispatch_sessions, monkeypatch, stage):
+async def test_operator_abandon_survives_delayed_dispatch(tmp_path_factory):
+    stage_rows = (
+        'no_workspace',
+        'auth_refusal',
+        'authority_refusal',
+        'brief',
+        'post_brief_authority',
+        'launch_result',
+        'launch_error',
+        'launch_value_error',
+    )
+    for stage in stage_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _wal_dispatch_sessions(tmp_path) as wal_dispatch_sessions:
+                    await _check_operator_abandon_survives_delayed_dispatch(wal_dispatch_sessions, monkeypatch, stage)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {stage=}")
+            raise
+
+
+async def _check_operator_abandon_survives_delayed_dispatch(wal_dispatch_sessions, monkeypatch, stage):
     from app.services.factory_audit_service import derive_actor
     from app.services.github_workspace_service import GithubWorkspaceConfigError
     maker = wal_dispatch_sessions
@@ -7674,9 +8805,28 @@ async def test_operator_abandon_survives_delayed_dispatch(wal_dispatch_sessions,
     assert launcher.await_count == (1 if stage.startswith("launch_") else 0)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gate", ["off", "hold", "scope", "owner", "leader", "lease"])
-async def test_dispatch_rechecks_authority_after_brief(db, monkeypatch, tmp_path, gate):
+@pytest.mark.parametrize("gate_rows", [
+    pytest.param(('off',), id="autonomy-off"),
+    pytest.param(('hold',), id="external-hold"),
+    pytest.param(('scope',), id="scope-changed"),
+    pytest.param(('owner', 'leader'), id="participant-changed"),
+    pytest.param(('lease',), id="lease-changed"),
+])
+async def test_dispatch_rechecks_authority_after_brief(tmp_path_factory, gate_rows):
+    for gate in gate_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_dispatch_rechecks_authority_after_brief(db, monkeypatch, tmp_path, gate)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {gate=}")
+            raise
+
+
+async def _check_dispatch_rechecks_authority_after_brief(db, monkeypatch, tmp_path, gate):
     preset, slots, scope = await _team(db)
     preset.autonomy_enabled = True
     item = GithubWorkItem(scope_id=scope.id, issue_number=9050, issue_title="Paused after brief", issue_url="u",
@@ -7711,6 +8861,7 @@ async def test_dispatch_rechecks_authority_after_brief(db, monkeypatch, tmp_path
     assert item.dispatch_nonce is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_queue_refusal_cannot_change_the_winning_owner(wal_dispatch_sessions, monkeypatch):
     maker = wal_dispatch_sessions
@@ -7753,6 +8904,68 @@ async def test_stale_queue_refusal_cannot_change_the_winning_owner(wal_dispatch_
     assert launcher.await_count == 1
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_handoff_acceptance_refuses_an_under_tier_target():
+    change_rows = ('tier_before_acceptance', 'difficulty_after_check')
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_handoff_acceptance_refuses_an_under_tier_target(db, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_handoff_acceptance_refuses_an_under_tier_target(db, monkeypatch, change):
+    _, (owner, target), scope = await _team(db)
+    owner_id, target_id = owner.id, target.id
+    target.capability_tier = "medium"
+    item = GithubWorkItem(
+        scope_id=scope.id, issue_number=9070, issue_title="Handoff", issue_url="u",
+        github_updated_at=datetime.utcnow(), dispatch_status="dispatched",
+        owner_slot_id=owner_id, handoff_state="pending", handoff_target_slot_id=target_id,
+        issue_difficulty="medium",
+    )
+    db.add(item)
+    await db.flush()
+    workspace = await _lease_for(db, scope, item, kind="dispatch", leased_owner_pid=4321)
+    lease_token = workspace.lease_token
+    if change == "tier_before_acceptance":
+        target.capability_tier = "low"
+        await db.commit()
+
+    async def snapshot(*_args):
+        if change == "difficulty_after_check":
+            item.issue_difficulty = "high"
+            await db.flush()
+        return {}
+
+    take_snapshot = AsyncMock(side_effect=snapshot)
+    revoke = AsyncMock()
+    identity = AsyncMock()
+    monkeypatch.setattr(github_workspace_service, "snapshot_worktree_config", take_snapshot)
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", revoke)
+    monkeypatch.setattr(github_workspace_service, "apply_slot_identity", identity)
+
+    with pytest.raises(ResumeAttemptError) as refusal:
+        await github_dispatch_service.accept_handoff(
+            db, item, target_id, accepting_pane_pid=1234, accepting_pane_proc_start="1",
+        )
+
+    assert refusal.value.block_code == "handoff_target_below_difficulty"
+    assert take_snapshot.await_count == (1 if change == "difficulty_after_check" else 0)
+    revoke.assert_not_awaited()
+    identity.assert_not_awaited()
+    await db.refresh(item)
+    await db.refresh(workspace)
+    assert item.owner_slot_id == owner_id and item.handoff_state == "pending"
+    assert item.handoff_target_slot_id == target_id
+    assert workspace.lease_token == lease_token and workspace.leased_owner_pid == 4321
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_accept_handoff_refuses_a_target_with_other_work(db, monkeypatch):
     _, slots, scope = await _team(db)
@@ -7772,6 +8985,7 @@ async def test_accept_handoff_refuses_a_target_with_other_work(db, monkeypatch):
     assert current.owner_slot_id == slots[0].id and current.handoff_state == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_release_reminder_reservation_does_not_block_later_lease(db, monkeypatch):
     from sqlalchemy.sql.dml import Update
@@ -7807,6 +9021,45 @@ async def test_stale_release_reminder_reservation_does_not_block_later_lease(db,
     assert len(messages) == 1 and messages[0].payload["issue_number"] == 972
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_release_reminder_refuses_changed_team_grace(db, monkeypatch):
+    from sqlalchemy.sql.dml import Update
+
+    preset, slots, scope = await _team(db)
+    preset.github_nudge_grace_seconds = 180
+    await _create_registered_slot_member(db, slots[1])
+    _, workspace = await _leased_item_for_reminder(
+        db, scope, issue_number=973, dispatch_status="merged", owner_slot_id=slots[1].id)
+    reminded_at = datetime.utcnow() - timedelta(seconds=300)
+    workspace.lease_release_reminder_count = 1
+    workspace.lease_release_reminded_at = reminded_at
+    await db.commit()
+    execute = db.execute
+    preset_id = preset.id
+    changed = False
+
+    async def race(statement, *args, **kwargs):
+        nonlocal changed
+        if (not changed and isinstance(statement, Update)
+                and statement.table.name == "github_workspaces"
+                and "lease_release_reminder_count" in statement.compile().params):
+            changed = True
+            await execute(update(AgentTeamPreset).where(AgentTeamPreset.id == preset_id)
+                          .values(github_nudge_grace_seconds=600).execution_options(synchronize_session=False))
+            await db.commit()
+        return await execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute", race)
+    assert await github_dispatch_service.remind_held_leases(db, scope) == 0
+    await db.refresh(workspace)
+    assert changed
+    assert workspace.lease_release_reminder_count == 1
+    assert workspace.lease_release_reminded_at == reminded_at
+    assert await db.scalar(select(func.count()).select_from(MailMessage)) == 0
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_reminder_cap_audit_failure_rolls_back_mail_and_count(db, monkeypatch):
     from app.services import factory_audit_service as audit
@@ -7828,6 +9081,7 @@ async def test_release_reminder_cap_audit_failure_rolls_back_mail_and_count(db, 
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_new_lease_and_release_reset_the_reminder_budget(db):
     _, slots, scope = await _team(db)
@@ -7852,17 +9106,43 @@ async def test_new_lease_and_release_reset_the_reminder_budget(db):
     assert acquired.lease_release_reminder_started_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case,expected', [
-    ('native', True), ('recent_mcp', True), ('stale', False), ('future', False),
-    ('observed_session', False), ('retired', False), ('closed', False),
-    ('no_capability', False), ('wrong_provider', False), ('duplicate_binding', False),
-    ('duplicate_native_identity', False), ('waiting_input', False), ('dead_process', False),
-    ('binding_changed', False), ('native_timeout', False), ('native_future', False),
-    # A provider refusal is not a wait on someone else: the Leader stays ordinary idle (#1091).
-    ('provider_refusal', True),
+@pytest.mark.parametrize("rows", [
+    pytest.param((
+        ('native', True),
+        ('recent_mcp', True),
+        ('provider_refusal', True),
+    ), id="activity-accepted"),
+    pytest.param((
+        ('stale', False),
+        ('future', False),
+        ('observed_session', False),
+        ('retired', False),
+        ('closed', False),
+        ('no_capability', False),
+        ('wrong_provider', False),
+        ('duplicate_binding', False),
+        ('duplicate_native_identity', False),
+        ('waiting_input', False),
+        ('dead_process', False),
+        ('binding_changed', False),
+        ('native_timeout', False),
+        ('native_future', False),
+    ), id="activity-refused"),
 ])
-async def test_leader_activity_requires_current_authenticated_bound_evidence(db, monkeypatch, case, expected):
+async def test_leader_activity_requires_current_authenticated_bound_evidence(rows):
+    for case, expected in rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_leader_activity_requires_current_authenticated_bound_evidence(db, monkeypatch, case, expected)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}, {expected=}")
+            raise
+
+
+async def _check_leader_activity_requires_current_authenticated_bound_evidence(db, monkeypatch, case, expected):
     from app.services import agent_activity_service as activity
     from app.utils import peer_process
     preset, slots, _scope = await _team(db)
@@ -7916,7 +9196,8 @@ async def test_leader_activity_requires_current_authenticated_bound_evidence(db,
         session.last_seen_at = now
         await db.commit()
     if case == 'binding_changed':
-        async def changed(read):
+        async def changed(preset_id, key, read):
+            assert preset_id == preset.id and key[0] == 'leader'
             binding.pane_proc_start = 'replaced-start'
             await db.commit()
             return read()
@@ -7936,6 +9217,7 @@ async def test_leader_activity_requires_current_authenticated_bound_evidence(db,
         assert await db.scalar(select(AgentTeamPreset.id).where(AgentTeamPreset.id == preset.id, *fence)) is None
 
 
+@pytest.mark.invariant
 def test_ack_deadlines_apply_explicit_team_values_and_design_multiplier(monkeypatch):
     monkeypatch.setattr(settings, 'github_design_ack_multiplier', 4)
     preset = AgentTeamPreset(leader_ack_timeout_seconds=450, leader_ack_max_wait_seconds=2100)
@@ -7953,9 +9235,21 @@ def test_default_ack_guidance_explains_busy_leader_wait_without_approval():
     assert 'does not approve' in text
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('leader_state', ['unassigned', 'disabled'])
-async def test_acknowledged_owner_contact_monitor_survives_unavailable_leader(db, monkeypatch, leader_state):
+async def test_acknowledged_owner_contact_monitor_survives_unavailable_leader():
+    leader_state_rows = ('unassigned', 'disabled')
+    for leader_state in leader_state_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_acknowledged_owner_contact_monitor_survives_unavailable_leader(db, monkeypatch, leader_state)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {leader_state=}")
+            raise
+
+
+async def _check_acknowledged_owner_contact_monitor_survives_unavailable_leader(db, monkeypatch, leader_state):
     preset, slots, scope = await _team(db)
     if leader_state == 'unassigned':
         preset.leader_slot_id = None
@@ -7985,15 +9279,30 @@ async def test_acknowledged_owner_contact_monitor_survives_unavailable_leader(db
     assert item.ack_received_at == old and item.last_nudge_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("priorities,expected", [
-    ({}, 788),
-    ({790: ["priority:8"], 789: ["priority:1"]}, 789),
-    ({790: ["priority:2"], 789: ["priority:2"]}, 789),
-    ({790: ["priority:0", "priority:01", "priority:-1", "priority:10000", "Priority:1"]}, 788),
-    ({790: ["priority:3", "priority:1"], 789: ["priority:2"]}, 790),
+@pytest.mark.parametrize("rows", [
+    pytest.param((
+        ({}, 788),
+        ({790: ['priority:0', 'priority:01', 'priority:-1', 'priority:10000', 'Priority:1']}, 788),
+    ), id="default-order"),
+    pytest.param((
+        ({790: ['priority:8'], 789: ['priority:1']}, 789),
+        ({790: ['priority:3', 'priority:1'], 789: ['priority:2']}, 790),
+    ), id="higher-priority"),
+    pytest.param((({790: ['priority:2'], 789: ['priority:2']}, 789),), id="equal-priority"),
 ])
-async def test_priority_selects_actual_launch_over_newest_first_creation(db, priorities, expected):
+async def test_priority_selects_actual_launch_over_newest_first_creation(rows):
+    for priorities, expected in rows:
+        try:
+            async with _database() as db:
+                await _check_priority_selects_actual_launch_over_newest_first_creation(db, priorities, expected)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {priorities=}, {expected=}")
+            raise
+
+
+async def _check_priority_selects_actual_launch_over_newest_first_creation(db, priorities, expected):
     _, slots, scope = await _team(db)
     scope.max_concurrent_dispatched = 1
     items = []
@@ -8022,6 +9331,7 @@ async def test_priority_selects_actual_launch_over_newest_first_creation(db, pri
     assert all(item.pending_reason == "queued_slot_busy" for item in items if item.issue_number != expected)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_priority_busy_top_candidate_preserves_other_area_progress(db, monkeypatch):
     preset, slots, scope = await _team(db)
@@ -8061,6 +9371,7 @@ async def test_priority_busy_top_candidate_preserves_other_area_progress(db, mon
     assert busy.dispatch_status == "dispatched" and busy.owner_slot_id == slots[1].id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_priority_current_poll_removes_stale_stored_priority_before_launch(db):
     _, slots, scope = await _team(db)
@@ -8085,6 +9396,7 @@ async def test_priority_current_poll_removes_stale_stored_priority_before_launch
     assert items[0].dispatch_priority is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_priority_selects_owner_before_repository_capacity_is_consumed(db):
     preset, slots, scope = await _team(db)
@@ -8145,8 +9457,7 @@ async def _launch_ok(db_, preset_id, request):
     return _Launched()
 
 
-@pytest.mark.asyncio
-async def test_route_skips_a_leader_that_carries_the_matching_area_label(db):
+async def _exercise_route_skips_a_leader_that_carries_the_matching_area_label(db):
     preset, slots, scope = await _team(db)
     architect, backend = slots
     architect.area_labels = ["area:ops"]
@@ -8161,24 +9472,36 @@ async def test_route_skips_a_leader_that_carries_the_matching_area_label(db):
         db, item, slots, ["area:ops"], leader_slot_id=leader_id) == (backend.id, "label")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["coordinator", "Coordinator"])
-async def test_route_never_chooses_a_coordinator_role_slot(db, role):
-    preset, slots, scope = await _team(db)
-    architect, backend = slots
-    coordinator = await _slot(db, preset, 2, "Second coordinator", role=role, area_labels=["area:x"],
-                              expertise="coordination")
-    item = await _pending_item(db, scope, 41)
-    slots = [architect, backend, coordinator]
-    assert await github_dispatch_service.route_item(
-        db, item, slots, ["area:x"], leader_slot_id=preset.leader_slot_id) == (None, "no_eligible_owner")
-    builder = await _slot(db, preset, 3, "Builder", area_labels=["area:x"])
-    assert await github_dispatch_service.route_item(
-        db, item, [*slots, builder], ["area:x"], leader_slot_id=preset.leader_slot_id) == (builder.id, "label")
+async def test_routing_excludes_coordinators_with_or_without_a_leader():
+    await _exercise_route_never_chooses_a_coordinator_role_slot()
+    async with _database() as db:
+        await _exercise_route_without_a_named_leader_still_never_chooses_a_coordinator(db)
 
 
-@pytest.mark.asyncio
-async def test_route_without_a_named_leader_still_never_chooses_a_coordinator(db):
+async def _exercise_route_never_chooses_a_coordinator_role_slot():
+    role_rows = ('coordinator', 'Coordinator')
+    for role in role_rows:
+        try:
+            async with _database() as db:
+                preset, slots, scope = await _team(db)
+                architect, backend = slots
+                coordinator = await _slot(db, preset, 2, "Second coordinator", role=role, area_labels=["area:x"],
+                                          expertise="coordination")
+                item = await _pending_item(db, scope, 41)
+                slots = [architect, backend, coordinator]
+                assert await github_dispatch_service.route_item(
+                    db, item, slots, ["area:x"], leader_slot_id=preset.leader_slot_id) == (None, "no_eligible_owner")
+                builder = await _slot(db, preset, 3, "Builder", area_labels=["area:x"])
+                assert await github_dispatch_service.route_item(
+                    db, item, [*slots, builder], ["area:x"], leader_slot_id=preset.leader_slot_id) == (builder.id, "label")
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {role=}")
+            raise
+
+
+async def _exercise_route_without_a_named_leader_still_never_chooses_a_coordinator(db):
     preset, slots, scope = await _team(db)
     coordinator = await _slot(db, preset, 2, "Coordinator", role="coordinator", area_labels=["area:x"])
     item = await _pending_item(db, scope, 42)
@@ -8186,6 +9509,7 @@ async def test_route_without_a_named_leader_still_never_chooses_a_coordinator(db
         db, item, [coordinator], ["area:x"], leader_slot_id=None) == (None, "no_eligible_owner")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_classifier_is_offered_no_leader_or_coordinator(db):
     preset, slots, scope = await _team(db)
@@ -8215,6 +9539,7 @@ async def test_classifier_is_offered_no_leader_or_coordinator(db):
     assert only_leader == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_route_keeps_label_order_and_ignores_disabled_slots(db):
     preset, slots, scope = await _team(db)
@@ -8230,6 +9555,135 @@ async def test_route_keeps_label_order_and_ignores_disabled_slots(db):
         db, item, [architect, backend, second], ["area:backend"], leader_slot_id=leader_id) == (second.id, "label")
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_difficulty_labels_filter_area_and_classifier_candidates(db):
+    preset, slots, scope = await _team(db)
+    _, low = slots
+    low.capability_tier = "low"
+    high = await _slot(db, preset, 2, "High default", area_labels=["area:backend"], expertise="backend")
+    item = await _pending_item(db, scope, 45)
+    candidates = [*slots, high]
+    route = github_dispatch_service.route_item
+    leader_id = preset.leader_slot_id
+    assert await route(db, item, candidates, ["area:backend", "difficulty:low", "difficulty:high"],
+                       leader_slot_id=leader_id) == (high.id, "label")
+    assert await route(db, item, candidates, ["area:backend", "Difficulty:high"],
+                       leader_slot_id=leader_id) == (low.id, "label")
+    assert await route(db, item, candidates, ["area:backend", "difficulty:low"],
+                       leader_slot_id=leader_id) == (low.id, "label")
+
+    async def classify(_item, offered):
+        assert [slot.id for slot in offered] == [high.id]
+        return low.id
+
+    assert await route(db, item, candidates, ["difficulty:medium"], classify=classify,
+                       leader_slot_id=leader_id) == (None, "difficulty_above_tier")
+    low.expertise = None
+    assert await route(db, item, candidates, ["difficulty:medium"], classify=classify,
+                       leader_slot_id=leader_id) == (None, "difficulty_above_tier")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_dispatch_records_difficulty_refusal_before_acquiring_a_workspace(db, monkeypatch):
+    _preset, slots, scope = await _team(db)
+    slots[1].capability_tier = "low"
+    item = await _pending_item(db, scope, 45)
+    labels = ["area:backend", "difficulty:medium"]
+    acquire = AsyncMock(side_effect=AssertionError("a blocked issue must not acquire a workspace"))
+    monkeypatch.setattr(github_workspace_service, "acquire", acquire)
+    await github_dispatch_service.dispatch_pending(
+        db, scope, slots, client=_LabelsClient(labels), launcher=_never_launch, issue_labels_by_number={45: labels})
+    await db.refresh(item)
+    assert item.dispatch_status == "pending" and item.pending_reason == "difficulty_above_tier"
+    assert item.issue_difficulty == "medium" and item.owner_slot_id is None
+    acquire.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_untiered_slot_launches_a_high_difficulty_issue(db):
+    _, slots, scope = await _team(db)
+    owner = slots[1]
+    assert owner.capability_tier is None
+    item = await _pending_item(db, scope, 45)
+    launcher = AsyncMock(side_effect=_launch_ok)
+    labels = ["area:backend", "difficulty:high"]
+
+    await github_dispatch_service.dispatch_pending(
+        db, scope, slots, client=_LabelsClient(labels), launcher=launcher,
+        issue_labels_by_number={45: labels},
+    )
+
+    launcher.assert_awaited_once()
+    await db.refresh(item)
+    assert item.issue_difficulty == "high" and item.owner_slot_id == owner.id
+    assert item.dispatch_status == "dispatched" and item.pending_reason is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_claim_boundary_refuses_a_prepared_owner_below_the_difficulty(db):
+    _preset, slots, scope = await _team(db)
+    owner = slots[1]
+    owner.capability_tier = "medium"
+    item = await _pending_item(db, scope, 45)
+    item.issue_difficulty = "high"
+    await github_dispatch_service.prepare_attempt(db, item, owner_slot_id=owner.id, routing_method="label",
+                                                  base_ref="origin/master")
+    claimed = await github_dispatch_service._claim_dispatch_start(
+        db, scope, item, owner_slot_id=owner.id, routing_method="label", require_autonomy=False)
+    assert not claimed and item.dispatch_status == "pending"
+    assert item.pending_reason == "difficulty_above_tier" and item.dispatch_nonce
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_difficulty_is_rechecked_at_the_final_start_fence():
+    change_rows = ('tier_before_brief', 'difficulty_after_brief')
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_difficulty_is_rechecked_at_the_final_start_fence(db, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_difficulty_is_rechecked_at_the_final_start_fence(db, monkeypatch, change):
+    _preset, slots, scope = await _team(db)
+    owner = slots[1]
+    owner.capability_tier = "medium"
+    item = await _pending_item(db, scope, 45)
+    dispatch = github_dispatch_service
+    authorized = dispatch._dispatch_authorized
+
+    async def change_tier_after_read(db_, scope_, **kwargs):
+        allowed = await authorized(db_, scope_, **kwargs)
+        if change == "tier_before_brief" and kwargs.get("owner_slot_id") == owner.id:
+            owner.capability_tier = "low"
+            await db_.flush()
+        return allowed
+
+    async def change_difficulty_after_brief(db_, item_, **_kwargs):
+        item_.issue_difficulty = "high"
+        await db_.flush()
+
+    brief = AsyncMock(side_effect=change_difficulty_after_brief)
+    monkeypatch.setattr(dispatch, "_dispatch_authorized", change_tier_after_read)
+    monkeypatch.setattr(dispatch, "_send_dispatch_brief_to_slot", brief)
+    labels = ["area:backend", "difficulty:medium"]
+    await dispatch.dispatch_pending(
+        db, scope, slots, client=_LabelsClient(labels), launcher=_never_launch, issue_labels_by_number={45: labels})
+    await db.refresh(item)
+    assert item.pending_reason == "difficulty_above_tier" and item.dispatch_nonce
+    assert item.dispatch_status == ("pending" if change == "tier_before_brief" else "dispatched")
+    assert brief.await_count == (0 if change == "tier_before_brief" else 1)
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_item_without_an_area_label_stays_pending_and_never_goes_to_the_leader(db):
     preset, slots, scope = await _team(db)
@@ -8247,6 +9701,7 @@ async def test_item_without_an_area_label_stays_pending_and_never_goes_to_the_le
     assert item.owner_slot_id != preset.leader_slot_id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pending_item_becomes_dispatchable_when_an_eligible_slot_appears(db):
     preset, slots, scope = await _team(db)
@@ -8266,8 +9721,7 @@ async def test_pending_item_becomes_dispatchable_when_an_eligible_slot_appears(d
     assert item.owner_slot_id != preset.leader_slot_id
 
 
-@pytest.mark.asyncio
-async def test_a_team_with_only_a_leader_keeps_every_item_pending(db):
+async def _exercise_a_team_with_only_a_leader_keeps_every_item_pending(db):
     preset, slots, scope = await _team(db)
     architect, backend = slots
     backend.enabled = False
@@ -8281,24 +9735,32 @@ async def test_a_team_with_only_a_leader_keeps_every_item_pending(db):
     assert (item.dispatch_status, item.pending_reason, item.owner_slot_id) == ("pending", "no_eligible_owner", None)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("who", ["leader", "coordinator"])
-async def test_claim_boundary_refuses_a_leader_or_coordinator_owner(db, who):
-    preset, slots, scope = await _team(db)
-    architect, backend = slots
-    owner = architect if who == "leader" else await _slot(db, preset, 2, "Coordinator", role="coordinator")
-    item = await _pending_item(db, scope, 48)
-    claimed = await github_dispatch_service._claim_dispatch_start(
-        db, scope, item, owner_slot_id=owner.id, routing_method="label", require_autonomy=False)
-    await db.refresh(item)
-    assert claimed is False
-    assert (item.dispatch_status, item.pending_reason) == ("pending", "no_eligible_owner")
-    assert item.owner_slot_id is None and item.dispatched_at is None and item.status_note
-    leased = (await db.execute(
-        select(GithubWorkspace).where(GithubWorkspace.leased_item_id == item.id))).first()
-    assert leased is None
+async def test_claim_boundary_refuses_a_leader_or_coordinator_owner():
+    who_rows = ('leader', 'coordinator')
+    for who in who_rows:
+        try:
+            async with _database() as db:
+                preset, slots, scope = await _team(db)
+                architect, backend = slots
+                owner = architect if who == "leader" else await _slot(db, preset, 2, "Coordinator", role="coordinator")
+                item = await _pending_item(db, scope, 48)
+                claimed = await github_dispatch_service._claim_dispatch_start(
+                    db, scope, item, owner_slot_id=owner.id, routing_method="label", require_autonomy=False)
+                await db.refresh(item)
+                assert claimed is False
+                assert (item.dispatch_status, item.pending_reason) == ("pending", "no_eligible_owner")
+                assert item.owner_slot_id is None and item.dispatched_at is None and item.status_note
+                leased = (await db.execute(
+                    select(GithubWorkspace).where(GithubWorkspace.leased_item_id == item.id))).first()
+                assert leased is None
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {who=}")
+            raise
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_claim_boundary_still_accepts_an_eligible_owner(db):
     preset, slots, scope = await _team(db)
@@ -8310,13 +9772,9 @@ async def test_claim_boundary_still_accepts_an_eligible_owner(db):
     assert claimed is True and item.dispatch_status == "dispatched" and item.owner_slot_id == backend.id
 
 
-def test_no_eligible_owner_is_a_declared_pending_reason():
-    from app.services.github_dispatch_service import PENDING_REASONS
-    assert "no_eligible_owner" in PENDING_REASONS
-
-
 @pytest.mark.asyncio
 async def test_no_eligible_owner_reason_and_note_reach_the_queue_projection(db):
+    from app.services.github_dispatch_service import PENDING_REASONS
     from app.services.github_work_item_projection import _work_item_response
     preset, slots, scope = await _team(db)
     item = await _pending_item(db, scope, 50)
@@ -8326,14 +9784,28 @@ async def test_no_eligible_owner_reason_and_note_reach_the_queue_projection(db):
     projected = _work_item_response(item, scope)
     assert projected.dispatch_status == "pending"
     assert projected.pending_reason == "no_eligible_owner"
+    assert projected.pending_reason in PENDING_REASONS
     assert projected.owner_slot_id is None
     assert projected.status_note and "No eligible owner" in projected.status_note
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("who", ["coordinator", "leader"])
-@pytest.mark.parametrize("when", ["workspace", "brief", "late_read"])
-async def test_owner_made_ineligible_after_the_claim_never_launches(db, monkeypatch, who, when):
+async def test_owner_made_ineligible_after_the_claim_never_launches():
+    who_rows = ('coordinator', 'leader')
+    when_rows = ('workspace', 'brief', 'late_read')
+    for who in who_rows:
+        for when in when_rows:
+            try:
+                with pytest.MonkeyPatch.context() as monkeypatch:
+                    async with _database() as db:
+                        await _check_owner_made_ineligible_after_the_claim_never_launches(db, monkeypatch, who, when)
+            except (Exception, pytest.fail.Exception) as error:
+                error.add_note(f"Case parameters {who=}, {when=}")
+                raise
+
+
+async def _check_owner_made_ineligible_after_the_claim_never_launches(db, monkeypatch, who, when):
     from app.models.schemas import AgentTeamSlotUpdate
     from app.services.agent_team_service import agent_team_service
     preset, slots, scope = await _team(db)
@@ -8373,6 +9845,7 @@ async def test_owner_made_ineligible_after_the_claim_never_launches(db, monkeypa
     assert item.dispatch_status == ("dispatched" if when == "brief" else "pending")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_harmless_role_change_after_the_claim_still_launches(db, monkeypatch):
     from app.models.schemas import AgentTeamSlotUpdate
@@ -8391,52 +9864,98 @@ async def test_a_harmless_role_change_after_the_claim_still_launches(db, monkeyp
     assert launcher.await_count == 1 and item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role, leader, expected", [
-    (None, False, True), ("", False, True), ("builder", False, True), ("coordinators", False, True),
-    ("coordinator", False, False), ("Coordinator", False, False), ("  CoOrDiNaToR \t", False, False),
-    ("builder", True, False),
+@pytest.mark.parametrize("rows", [
+    pytest.param((
+        (None, False, True),
+        ('', False, True),
+        ('builder', False, True),
+        ('coordinators', False, True),
+    ), id="eligible-owner"),
+    pytest.param((
+        ('coordinator', False, False),
+        ('Coordinator', False, False),
+        ('  CoOrDiNaToR \t', False, False),
+    ), id="coordinator-refused"),
+    pytest.param((('builder', True, False),), id="leader-refused"),
 ])
-async def test_late_authority_read_refuses_an_ineligible_owner(db, role, leader, expected):
-    preset, slots, scope = await _team(db)
-    backend = slots[1]
-    backend.role = role
-    if leader:
-        preset.leader_slot_id = backend.id
-    await db.commit()
-    assert await github_dispatch_service._dispatch_authorized(
-        db, scope, require_autonomy=False, owner_slot_id=backend.id) is expected
+async def test_late_authority_read_refuses_an_ineligible_owner(rows):
+    for role, leader, expected in rows:
+        try:
+            async with _database() as db:
+                preset, slots, scope = await _team(db)
+                backend = slots[1]
+                backend.role = role
+                if leader:
+                    preset.leader_slot_id = backend.id
+                await db.commit()
+                assert await github_dispatch_service._dispatch_authorized(
+                    db, scope, require_autonomy=False, owner_slot_id=backend.id) is expected
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {role=}, {leader=}, {expected=}")
+            raise
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", [None, "", " ", "builder", "coordinators", "xcoordinator", "Leader",
-                                  "coordinator", "Coordinator", "  CoOrDiNaToR  ", "\tcoordinator\n", "coordinator\r"])
-async def test_final_authority_condition_agrees_with_the_python_eligibility_rule(db, role):
-    from app.services.github_dispatch_service import _eligible_owner_condition, _ineligible_owner
-    preset, slots, scope = await _team(db)
-    slot = await _slot(db, preset, 5, "Subject", role=role)
-    in_sql = await db.scalar(
-        select(AgentTeamSlot.id).where(AgentTeamSlot.id == slot.id, _eligible_owner_condition(preset.id)))
-    assert (in_sql is not None) is (not _ineligible_owner(slot, preset.leader_slot_id))
-    # The current Leader is excluded by id in both.
-    leader_in_sql = await db.scalar(select(AgentTeamSlot.id).where(
-        AgentTeamSlot.id == preset.leader_slot_id, _eligible_owner_condition(preset.id)))
-    assert leader_in_sql is None
+@pytest.mark.parametrize("role_rows", [
+    pytest.param((
+        None,
+        '',
+        ' ',
+        'builder',
+        'coordinators',
+        'xcoordinator',
+        'Leader',
+    ), id="eligible-role"),
+    pytest.param((
+        'coordinator',
+        'Coordinator',
+        '  CoOrDiNaToR  ',
+        '\tcoordinator\n',
+        'coordinator\r',
+    ), id="coordinator-refused"),
+])
+async def test_final_authority_condition_agrees_with_the_python_eligibility_rule(role_rows):
+    for role in role_rows:
+        try:
+            async with _database() as db:
+                from app.services.github_dispatch_service import _eligible_owner_condition, _ineligible_owner
+                preset, slots, scope = await _team(db)
+                slot = await _slot(db, preset, 5, "Subject", role=role)
+                in_sql = await db.scalar(
+                    select(AgentTeamSlot.id).where(AgentTeamSlot.id == slot.id, _eligible_owner_condition(preset.id)))
+                assert (in_sql is not None) is (not _ineligible_owner(slot, preset.leader_slot_id))
+                # The current Leader is excluded by id in both.
+                leader_in_sql = await db.scalar(select(AgentTeamSlot.id).where(
+                    AgentTeamSlot.id == preset.leader_slot_id, _eligible_owner_condition(preset.id)))
+                assert leader_in_sql is None
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {role=}")
+            raise
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["  CoOrDiNaToR  ", "\tcoordinator\n"])
-async def test_claim_refuses_a_padded_mixed_case_role_set_after_routing(db, role):
-    preset, slots, scope = await _team(db)
-    item = await _pending_item(db, scope, 9103)
-    owner, method = await github_dispatch_service.route_item(
-        db, item, slots, ["area:backend"], leader_slot_id=preset.leader_slot_id)
-    slots[1].role = role
-    await db.commit()
-    assert not await github_dispatch_service._claim_dispatch_start(
-        db, scope, item, owner_slot_id=owner, routing_method=method, require_autonomy=False)
-    await db.refresh(item)
-    assert item.pending_reason == "no_eligible_owner" and item.owner_slot_id is None
+async def test_claim_refuses_a_padded_mixed_case_role_set_after_routing():
+    role_rows = ('  CoOrDiNaToR  ', '\tcoordinator\n')
+    for role in role_rows:
+        try:
+            async with _database() as db:
+                preset, slots, scope = await _team(db)
+                item = await _pending_item(db, scope, 9103)
+                owner, method = await github_dispatch_service.route_item(
+                    db, item, slots, ["area:backend"], leader_slot_id=preset.leader_slot_id)
+                slots[1].role = role
+                await db.commit()
+                assert not await github_dispatch_service._claim_dispatch_start(
+                    db, scope, item, owner_slot_id=owner, routing_method=method, require_autonomy=False)
+                await db.refresh(item)
+                assert item.pending_reason == "no_eligible_owner" and item.owner_slot_id is None
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {role=}")
+            raise
 
 
 # ---- #1081: a slot that frees during a poll's walk goes to the top-ranked waiting item, not the next one checked ----
@@ -8475,6 +9994,90 @@ async def _dispatched(db, scope):
     return sorted(row.issue_number for row in rows)
 
 
+@pytest.mark.parametrize(
+    ("busy_positions", "ambiguous_first", "lost_position", "free_after_queue", "expected_position"),
+    [
+        pytest.param((), False, None, None, 0, id="selects-first-free"),
+        pytest.param((0,), False, None, None, 1, id="first-busy"),
+        pytest.param((), True, None, None, 1, id="first-ambiguous"),
+        pytest.param((0, 1), False, None, 0, 0, id="both-busy-first-frees"),
+        pytest.param((0, 1), False, None, 1, 1, id="both-busy-second-frees"),
+        pytest.param((1,), False, 0, None, None, id="first-lost-session-second-busy"),
+        pytest.param((), True, 1, None, None, id="first-ambiguous-second-lost-session"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_shared_area_dispatch_chooses_first_available_slot(
+    db, monkeypatch, busy_positions, ambiguous_first, lost_position, free_after_queue, expected_position,
+):
+    preset, slots, scope = await _team(db)
+    scope.max_concurrent_dispatched = 3
+    owners = [slots[1], await _slot(db, preset, 2, "Second backend", area_labels=["area:backend"])]
+    busy_items = {}
+    for position in busy_positions:
+        busy = _ranked_item(scope, 920 + position, 1)
+        busy.dispatch_status = "dispatched"
+        busy.owner_slot_id = owners[position].id
+        busy_items[position] = busy
+        db.add(busy)
+
+    panes = []
+    if ambiguous_first:
+        first = owners[0]
+        await _seed_observed_panes(db, preset, first, [("%1", "w:0.1"), ("%2", "w:0.2")])
+        panes = [
+            _pane(pane_id="%1", target="w:0.1", cwd=first.repo_path),
+            _pane(pane_id="%2", target="w:0.2", cwd=first.repo_path),
+        ]
+    if lost_position is not None:
+        lost_owner = owners[lost_position]
+        lost_owner.repo_path = "/tmp/r-lost"
+        await _seed_observed_panes(db, preset, lost_owner, [("%3", "w:0.3")])
+    monkeypatch.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: panes)
+
+    item = _ranked_item(scope, 922, 1)
+    db.add(item)
+    labels = {922: [scope.dispatch_label, "area:backend", "priority:1"]}
+    if lost_position is not None:
+        follower = _ranked_item(scope, 923, 2)
+        db.add(follower)
+        labels[923] = [scope.dispatch_label, "area:backend", "priority:2"]
+    await db.commit()
+    launched = []
+    await _poll(db, scope, [slots[0], *reversed(owners)], labels, launched)
+
+    if expected_position is None:
+        await db.refresh(item)
+        await db.refresh(follower)
+        assert launched == []
+        for waiting in (item, follower):
+            assert waiting.dispatch_status == "pending"
+            assert waiting.pending_reason == "queued_ambiguous_sessions"
+            assert waiting.dispatch_nonce is None
+            assert not await db.scalar(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == waiting.id))
+        if not ambiguous_first:
+            assert item.status_note and "unverified" in item.status_note
+        return
+
+    if free_after_queue is not None:
+        await db.refresh(item)
+        assert item.dispatch_status == "pending"
+        assert item.pending_reason == "queued_slot_busy"
+        assert item.dispatch_nonce is None
+        assert launched == []
+        busy_items[free_after_queue].dispatch_status = "merged"
+        await db.commit()
+        await _poll(db, scope, [slots[0], *owners], labels, launched)
+
+    await db.refresh(item)
+    expected = owners[expected_position]
+    assert launched == [[expected.id]]
+    assert (item.dispatch_status, item.owner_slot_id, item.routing_method) == ("dispatched", expected.id, "label")
+    assert item.status_note and expected.display_name in item.status_note
+    assert "available slot matching" in item.status_note
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_slot_that_frees_mid_poll_is_not_taken_by_a_lower_ranked_item(db, monkeypatch):
     _, slots, scope = await _team(db)
@@ -8490,6 +10093,7 @@ async def test_a_slot_that_frees_mid_poll_is_not_taken_by_a_lower_ranked_item(db
     assert await _dispatched(db, scope) == [901]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_later_admitted_higher_number_never_jumps_the_lane_when_the_slot_frees(db, monkeypatch):
     _, slots, scope = await _team(db)
@@ -8508,6 +10112,7 @@ async def test_a_later_admitted_higher_number_never_jumps_the_lane_when_the_slot
     assert await _dispatched(db, scope) == [1050]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_another_lane_still_dispatches_while_a_busy_lane_waits(db, monkeypatch):
     preset, slots, scope = await _team(db)
@@ -8528,6 +10133,7 @@ async def test_another_lane_still_dispatches_while_a_busy_lane_waits(db, monkeyp
     assert await _dispatched(db, scope) == [903] and launched == [[frontend.id]]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_prepared_item_that_holds_the_slot_still_starts_after_a_higher_item_found_it_busy(db):
     _, slots, scope = await _team(db)
@@ -8545,3 +10151,76 @@ async def test_a_prepared_item_that_holds_the_slot_still_starts_after_a_higher_i
     launched = []
     await _poll(db, scope, slots, labels, launched)  # 904 finds the slot held by 905's prepared attempt
     assert await _dispatched(db, scope) == [905]  # the holder is not locked out of its own reservation
+
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_dispatch_pause_defers_ready_work_until_the_next_resumed_poll(db, monkeypatch):
+    from app.services.agent_team_service import agent_team_service
+
+    preset, slots, scope = await _team(db)
+    pending = await _pending_item(db, scope, 9153)
+    preset.autonomy_enabled = True
+    preset.dispatch_paused = True
+    await db.commit()
+    launcher = AsyncMock(return_value=_Launched())
+    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", AsyncMock())
+
+    for _ in range(3):
+        await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
+            issue_labels_by_number={9153: ["area:backend"]})
+        await db.refresh(pending)
+        assert (pending.dispatch_status, pending.pending_reason) == ("pending", "dispatch_paused")
+    launcher.assert_not_awaited()
+    assert pending.owner_slot_id is None
+    assert await db.scalar(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == pending.id)) is None
+
+    await agent_team_service.set_dispatch_pause(db, preset.id, paused=False, reason="Drain complete")
+    await db.refresh(pending)
+    assert (pending.dispatch_status, pending.pending_reason) == ("pending", None)
+    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
+        issue_labels_by_number={9153: ["area:backend"]})
+    assert (pending.dispatch_status, pending.pending_reason) == ("dispatched", None)
+    launcher.assert_awaited_once()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_dispatch_pause_set_after_routing_fences_the_new_claim(db):
+    preset, slots, scope = await _team(db)
+    item = await _pending_item(db, scope, 9154)
+    preset.autonomy_enabled = True
+    await db.commit()
+    owner, method = await github_dispatch_service.route_item(
+        db, item, slots, ["area:backend"], leader_slot_id=preset.leader_slot_id)
+    preset.dispatch_paused = True
+    await db.commit()
+    assert not await github_dispatch_service._claim_dispatch_start(
+        db, scope, item, owner_slot_id=owner, routing_method=method, require_autonomy=True)
+    assert (item.dispatch_status, item.pending_reason, item.owner_slot_id) == ("pending", "dispatch_paused", None)
+
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_dispatch_pause_after_a_committed_claim_keeps_that_start_in_flight(db, monkeypatch):
+    from app.services.agent_team_service import agent_team_service
+
+    preset, slots, scope = await _team(db)
+    preset.autonomy_enabled = True
+    item = await _pending_item(db, scope, 9155)
+    original = github_workspace_service.acquire
+
+    async def acquire(session, claim_scope, claimed):
+        assert claimed.dispatch_status == "dispatched"
+        await agent_team_service.set_dispatch_pause(session, preset.id, paused=True, reason="Drain jobs")
+        return await original(session, claim_scope, claimed)
+
+    monkeypatch.setattr(github_workspace_service, "acquire", acquire)
+    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", AsyncMock())
+    launcher = AsyncMock(return_value=_Launched())
+    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
+        issue_labels_by_number={9155: ["area:backend"]}, require_autonomy=True)
+    launcher.assert_awaited_once()
+    assert item.dispatch_status == "dispatched" and preset.dispatch_paused

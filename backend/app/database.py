@@ -2,13 +2,13 @@
 import hashlib
 import json
 import logging
+import re
 
-from sqlalchemy import event
-from sqlalchemy import text
+from sqlalchemy import Column, DateTime, Integer, Table, event, select, text
 from sqlalchemy.exc import OperationalError
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase
+from app.models.base import Base, configure_sqlite_connection
 
 from app.config import settings
 from app.upgrade_bootstrap import prepare_resource_locations
@@ -16,9 +16,11 @@ from app.upgrade_bootstrap import prepare_resource_locations
 logger = logging.getLogger(__name__)
 
 
-class Base(DeclarativeBase):
-    """Base class for all database models."""
-    pass
+SLOT_CHANGE_COVERAGE = Table(
+    "slot_change_coverage", Base.metadata,
+    Column("id", Integer, primary_key=True),
+    Column("started_at", DateTime, nullable=False),
+)
 
 
 # Settle the default file set before any engine can open or create a database.
@@ -37,22 +39,6 @@ engine = create_async_engine(
     future=True,
     hide_parameters=True,
 )
-
-
-# WAL permits readers and a writer to overlap. SQLite still has one writer;
-# stale read snapshots may need rollback before a write can succeed. A busy
-# timeout alone does not recover that condition. WAL persists in the DB header.
-SQLITE_BUSY_TIMEOUT_MS = 15000  # #1149: writes take milliseconds; ride out a burst, then answer 503
-
-
-def configure_sqlite_connection(dbapi_conn, busy_timeout_ms: int = SQLITE_BUSY_TIMEOUT_MS) -> None:
-    """The pragmas every SQLite connection of this app gets (also used by tests that need the real behavior)."""
-    cur = dbapi_conn.cursor()
-    cur.execute("PRAGMA journal_mode=WAL")
-    cur.execute("PRAGMA synchronous=NORMAL")
-    cur.execute("PRAGMA foreign_keys=ON")
-    cur.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-    cur.close()
 
 
 if settings.database_url.startswith("sqlite"):
@@ -204,6 +190,56 @@ def _canonical_payload_fingerprint(payload: dict) -> str:
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+async def _sqlite_migrate_work_item_admissions(conn) -> None:
+    columns = await _sqlite_columns(conn, "github_work_items")
+    if not {"scope_id", "issue_number"} <= columns:
+        return
+    if "milestone_replaced_at" not in columns:
+        await conn.execute(text(
+            "ALTER TABLE github_work_items ADD COLUMN milestone_replaced_at DATETIME"))
+        columns.add("milestone_replaced_at")
+    ddl = await conn.scalar(text(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='github_work_items'"))
+    current_ddl = re.sub(
+        r',\s*CONSTRAINT\s+"?uix_scope_issue"?\s+UNIQUE\s*\(\s*"?scope_id"?\s*,\s*"?issue_number"?\s*\)',
+        "", ddl, flags=re.IGNORECASE,
+    )
+    rebuild = current_ddl != ddl
+    if rebuild:
+        # Keep the same row IDs and inbound references when removing SQLite's inline unique constraint.
+        await conn.commit()
+        await conn.execute(text("PRAGMA foreign_keys=OFF"))
+        await conn.commit()
+    try:
+        if rebuild:
+            await conn.execute(text("BEGIN IMMEDIATE"))
+            artifacts = (await conn.execute(text(
+                "SELECT sql FROM sqlite_master WHERE tbl_name='github_work_items' "
+                "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+            ))).scalars().all()
+            await conn.execute(text("CREATE TABLE github_work_items_admissions " + current_ddl[current_ddl.index("("):]))
+            names = ", ".join(_sqlite_ident(name) for name in sorted(columns))
+            await conn.execute(text(
+                f"INSERT INTO github_work_items_admissions ({names}) SELECT {names} FROM github_work_items"))
+            await conn.execute(text("DROP TABLE github_work_items"))
+            await conn.execute(text("ALTER TABLE github_work_items_admissions RENAME TO github_work_items"))
+            for statement in artifacts:
+                await conn.execute(text(statement))
+        await _sqlite_ensure_unique_partial_index(
+            conn, table_name="github_work_items", index_name="uix_scope_issue_current",
+            columns=("scope_id", "issue_number"), predicate="milestone_replaced_at IS NULL",
+            duplicate_preflight="SELECT 1 FROM github_work_items WHERE milestone_replaced_at IS NULL "
+                                "GROUP BY scope_id, issue_number HAVING COUNT(*) > 1 LIMIT 1",
+        )
+        if rebuild:
+            await conn.commit()
+    finally:
+        if rebuild:
+            await conn.rollback()
+            await conn.execute(text("PRAGMA foreign_keys=ON"))
+            await conn.commit()
 
 
 def _historical_approval_payload(payload: dict, body_markdown: str) -> dict:
@@ -573,6 +609,9 @@ async def _sqlite_rebuild_agent_team_slots(conn, columns: set[str]) -> None:
     language_expr = "COALESCE(controlled_language_enabled, 1)" if "controlled_language_enabled" in columns else "1"
     launch_mode_expr = "COALESCE(NULLIF(launch_mode, ''), 'plain')" if "launch_mode" in columns else "'plain'"
     launch_options_expr = "launch_options" if "launch_options" in columns else "NULL"
+    trust_status_expr = "workspace_trust_status" if "workspace_trust_status" in columns else "NULL"
+    trust_target_expr = "workspace_trust_target" if "workspace_trust_target" in columns else "NULL"
+    capability_expr = "capability_tier" if "capability_tier" in columns else "NULL"
     enabled_expr = "COALESCE(enabled, 1)" if "enabled" in columns else "1"
 
     await conn.execute(text("DROP TABLE IF EXISTS agent_team_slots_new"))
@@ -594,6 +633,9 @@ async def _sqlite_rebuild_agent_team_slots(conn, columns: set[str]) -> None:
                 controlled_language_enabled BOOLEAN DEFAULT 1 NOT NULL,
                 launch_mode VARCHAR NOT NULL,
                 launch_options JSON,
+                workspace_trust_status VARCHAR,
+                workspace_trust_target VARCHAR,
+                capability_tier VARCHAR,
                 enabled BOOLEAN NOT NULL,
                 created_at DATETIME NOT NULL,
                 updated_at DATETIME NOT NULL,
@@ -620,6 +662,9 @@ async def _sqlite_rebuild_agent_team_slots(conn, columns: set[str]) -> None:
                 controlled_language_enabled,
                 launch_mode,
                 launch_options,
+                workspace_trust_status,
+                workspace_trust_target,
+                capability_tier,
                 enabled,
                 created_at,
                 updated_at
@@ -639,6 +684,9 @@ async def _sqlite_rebuild_agent_team_slots(conn, columns: set[str]) -> None:
                 {language_expr},
                 {launch_mode_expr},
                 {launch_options_expr},
+                {trust_status_expr},
+                {trust_target_expr},
+                {capability_expr},
                 {enabled_expr},
                 created_at,
                 updated_at
@@ -655,6 +703,111 @@ async def _sqlite_rebuild_agent_team_slots(conn, columns: set[str]) -> None:
     await conn.commit()
     await conn.execute(text("PRAGMA foreign_keys=ON"))
     await conn.commit()
+
+
+_COMPLETE_REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
+
+
+def _scope_event_changes_repository(snapshot, before, after) -> bool:
+    """Treat a redacted identity as a change unless the ledger proves it was unchanged."""
+    changed_fields = (snapshot or {}).get("scope_changed_fields") or []
+    for name in ("repo_owner", "repo_name"):
+        old, new = str((before or {}).get(name) or ""), str((after or {}).get(name) or "")
+        if old.lower() != new.lower():
+            return True
+        if old != new and not (_COMPLETE_REPOSITORY_NAME.fullmatch(old) and _COMPLETE_REPOSITORY_NAME.fullmatch(new)):
+            return True
+        if old == new and name in changed_fields:
+            return True
+    return False
+
+
+async def _sqlite_migrate_wait_repositories(conn) -> None:
+    columns = await _sqlite_columns(conn, "github_milestone_waits")
+    if not columns or "repository" in columns:
+        return
+
+    from app.models.database import FactoryAuditEvent, GithubMilestoneWait, TeamGithubScope
+
+    # The new column records completion. Roll its DDL back with the backfill
+    # if either step fails, including with SQLite's legacy transaction mode.
+    async with conn.begin_nested():
+        await conn.execute(text("ALTER TABLE github_milestone_waits ADD COLUMN repository VARCHAR"))
+        wait_scopes = select(GithubMilestoneWait.scope_id).distinct().subquery()
+        scopes = (await conn.execute(
+            select(TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
+            .join(wait_scopes, TeamGithubScope.id == wait_scopes.c.scope_id)
+        )).all()
+        if not scopes:
+            return
+
+        from app.services.factory_projection_service import FactoryReadError, github_identity
+
+        events = (await conn.execute(
+            select(FactoryAuditEvent.scope_id, FactoryAuditEvent.context_snapshot, FactoryAuditEvent.before_values,
+                   FactoryAuditEvent.after_values)
+            .join(wait_scopes, FactoryAuditEvent.scope_id == wait_scopes.c.scope_id)
+            .where(FactoryAuditEvent.event_kind == "policy_change",
+                   FactoryAuditEvent.source == "agent_teams.update_github_scope",
+                   FactoryAuditEvent.action_outcome == "applied")
+        )).all()
+        # A legacy observation time belongs to GitHub and cannot date the wait relative to a scope move.
+        moved = {scope_id for scope_id, snapshot, before, after in events
+                 if _scope_event_changes_repository(snapshot, before, after)}
+        stamps = []
+        for scope in scopes:
+            if scope.id in moved:
+                continue
+            try:
+                identity = github_identity(scope)
+            except FactoryReadError:
+                continue
+            stamps.append({"scope_id": scope.id, "repository": f"{identity.owner}/{identity.name}"})
+        if stamps:
+            await conn.execute(text("UPDATE github_milestone_waits SET repository = :repository "
+                                    "WHERE scope_id = :scope_id AND repository IS NULL"), stamps)
+
+
+async def _sqlite_migrate_snapshot_versions(conn) -> None:
+    """#1260: a snapshot version has a purpose (every earlier row is final) and the fingerprint of its records."""
+    columns = await _sqlite_columns(conn, "campaign_snapshots")
+    if not columns:
+        return
+    if "purpose" not in columns:
+        await conn.execute(text("ALTER TABLE campaign_snapshots ADD COLUMN purpose VARCHAR DEFAULT 'final' NOT NULL"))
+    if "fingerprint" not in columns:
+        await conn.execute(text("ALTER TABLE campaign_snapshots ADD COLUMN fingerprint VARCHAR"))
+    await conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uix_campaign_snapshots_ask ON campaign_snapshots"
+        " (campaign_id, fingerprint, calculation_version) WHERE purpose = 'ask'"))
+
+
+async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
+    """#1717: index the existing Mail, check-history and lifetime-key lookups."""
+    indexes = {
+        "mail_agent_sessions": (
+            ("ix_mail_agent_sessions_capability_token_hash", {"capability_token_hash"}, "capability_token_hash"),
+        ),
+        "mail_messages": (
+            ("ix_mail_messages_work_item_payload", {"payload"}, """json_extract(payload, '$."work_item_id"')"""),
+            ("ix_mail_messages_audience", {"audience_type", "audience_id"}, "audience_type, audience_id"),
+            ("ix_mail_messages_campaign_payload", {"payload"},
+             """json_extract(payload, '$."kind"'), json_extract(payload, '$."campaign_id"')"""),
+        ),
+        "github_check_run_history": (
+            ("ix_github_check_run_history_scope_head", {"scope_id", "repository", "head_sha"},
+             "scope_id, repository, head_sha"),
+        ),
+        "factory_context_keys": (
+            ("ix_factory_context_keys_kind_numeric", {"key_kind", "numeric_id"}, "key_kind, numeric_id"),
+        ),
+    }
+    for table, lookups in indexes.items():
+        columns = await _sqlite_columns(conn, table)
+        for name, required, expressions in lookups:
+            if required <= columns:
+                await conn.exec_driver_sql(
+                    f"CREATE INDEX IF NOT EXISTS {_sqlite_ident(name)} ON {_sqlite_ident(table)} ({expressions})")
 
 
 async def _run_sqlite_compat_migrations(conn) -> None:
@@ -722,6 +875,11 @@ async def _run_sqlite_compat_migrations(conn) -> None:
             )
         )
 
+    external_actor_columns = await _sqlite_columns(conn, "mail_external_actors")
+    for column, sql_type in (("revoked_at", "DATETIME"), ("revoked_by", "VARCHAR")):
+        if external_actor_columns and column not in external_actor_columns:
+            await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
+
     result = await conn.execute(text("PRAGMA table_info(mail_agent_sessions)"))
     session_columns = {row[1] for row in result.fetchall()}
     if session_columns and "closed_at" not in session_columns:
@@ -786,6 +944,9 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE agent_team_slots ADD COLUMN area_labels JSON"))
     if slot_columns and "expertise" not in slot_columns:
         await conn.execute(text("ALTER TABLE agent_team_slots ADD COLUMN expertise VARCHAR"))
+    for column in ("workspace_trust_status", "workspace_trust_target", "capability_tier"):
+        if slot_columns and column not in slot_columns:
+            await conn.execute(text(f"ALTER TABLE agent_team_slots ADD COLUMN {column} VARCHAR"))
 
     result = await conn.execute(text("PRAGMA table_info(agent_team_presets)"))
     preset_columns = {row[1] for row in result.fetchall()}
@@ -805,10 +966,22 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         if preset_columns and column not in preset_columns:
             await conn.execute(text(f"ALTER TABLE agent_team_presets ADD COLUMN {column} INTEGER"))
     for column, definition in (
+        ("mail_request_unanswered_seconds", "INTEGER"),
+        ("github_team_idle_timeout_seconds", "INTEGER"),
+        ("github_publish_summaries_enabled", "BOOLEAN"),
+        ("github_owner_idle_timeout_seconds", "INTEGER"),
+        ("github_nudge_grace_seconds", "INTEGER"),
+        ("wake_followup_enabled", "BOOLEAN"),
+        ("wake_followup_delay_seconds", "INTEGER"),
+        ("dispatch_paused", "BOOLEAN DEFAULT 0 NOT NULL"),
+        ("dispatch_pause_reason", "VARCHAR"),
+        ("dispatch_paused_by", "VARCHAR"),
         ("supervisor_actor_id", "INTEGER REFERENCES mail_external_actors(id) ON DELETE SET NULL"),
         ("supervisor_checked_at", "DATETIME"), ("supervisor_next_check_at", "DATETIME"),
         ("supervisor_note", "VARCHAR"), ("supervisor_grace_seconds", "INTEGER"),
         ("supervisor_observed_status", "VARCHAR"),
+        ("supervisor_binding_version", "INTEGER DEFAULT 0 NOT NULL"),
+        ("supervisor_last_run_id", "VARCHAR"),
     ):
         if preset_columns and column not in preset_columns:
             await conn.execute(text(f"ALTER TABLE agent_team_presets ADD COLUMN {column} {definition}"))
@@ -839,8 +1012,25 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     scope_columns = {row[1] for row in result.fetchall()}
     if scope_columns and "review_hold_label" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN review_hold_label VARCHAR"))
+    if scope_columns and "review_causes" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN review_causes JSON"))
+    for review_table in ("github_head_reviews", "github_revision_reviews"):
+        review_columns = await _sqlite_columns(conn, review_table)
+        if review_columns:
+            for name, kind in (
+                ("cause", "VARCHAR(120)"), ("cause_options", "JSON"),
+                ("corrected_head_sha", "VARCHAR(40)"), ("regression_test", "VARCHAR(400)"),
+            ):
+                if name not in review_columns:
+                    await conn.execute(text(f"ALTER TABLE {review_table} ADD COLUMN {name} {kind}"))
     if scope_columns and "delivery_policy" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy JSON DEFAULT '{}' NOT NULL"))
+    if scope_columns and "test_suites" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN test_suites JSON DEFAULT '[]'"))
+    if scope_columns and "design_review" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN design_review JSON"))
+    if scope_columns and "size_exclusion_globs" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN size_exclusion_globs JSON DEFAULT '[]'"))
     if scope_columns and "delivery_policy_revision" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy_revision INTEGER DEFAULT 1 NOT NULL"))
     if scope_columns and "max_concurrent_dispatched" not in scope_columns:
@@ -859,6 +1049,24 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(
             text("ALTER TABLE team_github_scopes ADD COLUMN max_item_effort_minutes INTEGER DEFAULT 120 NOT NULL")
         )
+    for column, default in (
+        ("merge_check_wait_minutes", 60),
+        ("effort_extension_cap_minutes", 30),
+        ("effort_extension_cap_percent", 25),
+        ("max_scope_amendments", 3),
+        ("max_scope_amendment_requests", 8),
+        ("max_amendment_added_paths", 16),
+        ("max_companion_paths", 32),
+    ):
+        if scope_columns and column not in scope_columns:
+            await conn.execute(text(f"ALTER TABLE team_github_scopes ADD COLUMN {column} INTEGER DEFAULT {default} NOT NULL"))
+    for column in ("continuation_allowed_reasons", "verifier_roles"):
+        if scope_columns and column not in scope_columns:
+            await conn.execute(text(f"ALTER TABLE team_github_scopes ADD COLUMN {column} JSON"))
+    if scope_columns and "max_plan_estimate_minutes" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN max_plan_estimate_minutes INTEGER"))
+    if scope_columns and "initial_paths_required" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN initial_paths_required BOOLEAN DEFAULT 0 NOT NULL"))
     if scope_columns and "base_ref" not in scope_columns:
         await conn.execute(
             text("ALTER TABLE team_github_scopes ADD COLUMN base_ref VARCHAR DEFAULT 'origin/HEAD' NOT NULL")
@@ -934,12 +1142,30 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     work_item_columns = {row[1] for row in result.fetchall()}
     if work_item_columns and "dispatch_priority" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN dispatch_priority INTEGER"))
+    if work_item_columns and "issue_difficulty" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN issue_difficulty VARCHAR"))
+    if work_item_columns and "attention_disposition" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN attention_disposition JSON"))
+    if work_item_columns and "design_reference" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN design_reference JSON"))
+    if work_item_columns and "design_reference_observed" not in work_item_columns:
+        await conn.execute(text(
+            "ALTER TABLE github_work_items ADD COLUMN design_reference_observed BOOLEAN DEFAULT 0"
+        ))
+    if work_item_columns and "issue_difficulty_provenance" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN issue_difficulty_provenance JSON"))
     if work_item_columns and "status_note" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN status_note VARCHAR"))
+    if work_item_columns and "initial_paths_readiness" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN initial_paths_readiness JSON"))
+    if work_item_columns and "workspace_wait_reason" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN workspace_wait_reason VARCHAR"))
     if work_item_columns and "checks_unavailable_since" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN checks_unavailable_since DATETIME"))
     if work_item_columns and "checks_unavailable_reason" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN checks_unavailable_reason VARCHAR"))
+    if work_item_columns and "checks_unavailable_head_sha" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN checks_unavailable_head_sha VARCHAR"))
     if work_item_columns and "auto_merged_at" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN auto_merged_at DATETIME"))
     if work_item_columns and "last_verified_sha" not in work_item_columns:
@@ -972,6 +1198,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN ack_evidence_message_id INTEGER"))
     if work_item_columns and "dispatch_nonce" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN dispatch_nonce VARCHAR"))
+    if work_item_columns and "dispatch_attempt" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN dispatch_attempt INTEGER DEFAULT 0 NOT NULL"))
     if work_item_columns and "ack_enforcement_epoch" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN ack_enforcement_epoch INTEGER"))
     if work_item_columns and "ack_approval_round" not in work_item_columns:
@@ -1029,6 +1257,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("summary_published_status", "VARCHAR"),
         ("summary_published_at", "DATETIME"),
         ("summary_publish_claim_at", "DATETIME"),
+        ("handoff_expires_at", "DATETIME"),
     ):
         if work_item_columns and column not in work_item_columns:
             await conn.execute(text(f"ALTER TABLE github_work_items ADD COLUMN {column} {definition}"))
@@ -1205,6 +1434,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "WHERE pr_number IS NOT NULL AND retry_requested_at IS NOT NULL"
             )
         )
+    await _sqlite_migrate_work_item_admissions(conn)
     # R01: context keys belong to one resource lifetime. Legacy key rows stay
     # active for their current resource; deletion retires them from now on.
     key_columns = await _sqlite_columns(conn, "factory_context_keys")
@@ -1215,6 +1445,14 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         from app.models.database import _install_context_key_lifetime_ddl
 
         await conn.run_sync(lambda sync_conn: _install_context_key_lifetime_ddl(None, sync_conn))
+        # #1298: every team has an active context key, which names its lifetime. One statement, so it is atomic. A repeat
+        # finds no team without a key. Existing and retired keys are not touched.
+        if await _sqlite_columns(conn, "agent_team_presets"):
+            await conn.execute(text(
+                "INSERT INTO factory_context_keys (key_kind, numeric_id, context_key, created_at) "
+                "SELECT 'team', p.id, 'team:' || p.id || ':' || strftime('%Y%m%d%H%M%S', 'now') || printf('%06d', abs(random()) % 1000000), "
+                "CURRENT_TIMESTAMP FROM agent_team_presets p WHERE NOT EXISTS ("
+                "SELECT 1 FROM factory_context_keys k WHERE k.key_kind = 'team' AND k.numeric_id = p.id AND k.retired_at IS NULL)"))
     # C12: install the stable forward-coverage marker and import the observed
     # work state once. A later run finds the marker and changes nothing.
     audit_columns = await _sqlite_columns(conn, "factory_audit_events")
@@ -1224,6 +1462,12 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         from app.services.factory_audit_service import install_forward_coverage
 
         await install_forward_coverage(conn)
+    await _sqlite_migrate_wait_repositories(conn)
+    await _sqlite_migrate_snapshot_versions(conn)
+    check_columns = await _sqlite_columns(conn, "github_check_run_history")
+    if check_columns and "workflow_run_id" not in check_columns:
+        await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
+    await _sqlite_migrate_hot_lookup_indexes(conn)
     await conn.commit()
 
 
@@ -1231,12 +1475,35 @@ async def init_db() -> None:
     """Initialize database tables."""
     # Register the derived observation table for CLI and HTTP startup alike.
     from app.models import database, github_work_progress  # noqa: F401
+    from app.services.campaign_upgrade_service import install as install_campaign_upgrade
+    from app.services.factory_audit_service import install_slot_change_coverage
+    from app.services.github_check_history_service import install_check_history_coverage
+    from app.services.github_merge_attempt_service import install_merge_attempt_coverage
+    from app.services.github_rate_limit_history import install_rate_limit_history_coverage
     from app.upgrade_references import reference_startup, complete_reference_upgrade
 
     with reference_startup(settings.database_url, test_instance=settings.test_instance) as phase:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            if conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
+                await conn.execute(text(
+                    "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
+            await install_check_history_coverage(conn)
+            await install_merge_attempt_coverage(conn)
+            await install_rate_limit_history_coverage(conn)
         if settings.database_url.startswith("sqlite"):
             async with engine.connect() as conn:
                 await _run_sqlite_compat_migrations(conn)
+        async with engine.begin() as conn:
+            await install_slot_change_coverage(conn)
         complete_reference_upgrade(phase.database, phase.records, home=phase.home, ops=phase.ops)
+        if settings.database_url.startswith("sqlite"):
+            from app.services.github_terminal_revision_service import supersede_stale_revisions_at_upgrade
+
+            async with AsyncSession(engine) as db, db.begin():
+                await supersede_stale_revisions_at_upgrade(db)
+        # #1243: once, at the first start of this version, the teams that get a campaign on upgrade.
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            await install_campaign_upgrade(db)

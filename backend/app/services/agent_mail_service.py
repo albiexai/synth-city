@@ -47,6 +47,7 @@ from app.models.schemas import (
     MailSessionResponse,
     MailThreadResponse,
 )
+from app.services import decision_wait_service as decision_waits
 from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
@@ -202,6 +203,7 @@ class AgentMailService:
                 async with db.begin_nested():
                     db.add(member)
                     await db.flush()
+                    await self._record_slot_member_bound(db, member)
             except IntegrityError:
                 result = await db.execute(
                     select(MailTeamMember).where(
@@ -222,6 +224,19 @@ class AgentMailService:
                 member.charter = values["charter"]  # type: ignore[assignment]
             member.updated_at = datetime.utcnow()
         return member
+
+    async def _record_slot_member_bound(self, db: AsyncSession, member: MailTeamMember) -> None:
+        if member.participant_kind != "team_slot" or member.team_slot_id is None:
+            return
+        slot = await db.get(AgentTeamSlot, member.team_slot_id)
+        if slot is None or slot.preset_id != member.team_preset_id:
+            return
+        from app.services import factory_audit_service as audit
+
+        await audit.record_slot_change(
+            db, slot, before={"slot_member_id": None}, after={"slot_member_id": member.id},
+            source="agent_mail_service.bind_slot_member", actor=audit.derive_actor(actor_kind="system"),
+        )
 
     async def _get_or_create_repo_member(self, db: AsyncSession, cwd: str) -> MailTeamMember:
         return await self._get_or_create_member_by_values(db, self._repo_member_values(cwd))
@@ -1310,6 +1325,24 @@ class AgentMailService:
             ensure_ascii=False,
         ).encode("utf-8")
 
+    @staticmethod
+    def _expected_payload(request: MailMessageCreate, resolves_request_id: int | None, asked_version: int | None):
+        payload = dict(request.payload or {})
+        if resolves_request_id is not None:
+            payload[RESOLVES_REQUEST_KEY] = resolves_request_id
+        if asked_version is not None:
+            payload["snapshot_version_id"] = asked_version
+        return payload or None
+
+    async def _campaign_ask_version(self, db: AsyncSession, request: MailMessageCreate) -> int | None:
+        """#1260: the version id that a reply in a Director ask's thread must store, taken from the validated root."""
+        if request.thread_root_id is None or request.kind not in ("answer", "message"):
+            return None
+        asked = await db.get(MailMessage, request.thread_root_id)
+        if asked is None or not self._is_director_campaign_ask(asked):
+            return None
+        return asked.payload.get("snapshot_version_id")
+
     async def _same_delivery(
         self,
         db: AsyncSession,
@@ -1339,8 +1372,7 @@ class AgentMailService:
             "decision": request.decision,
             "kind": request.kind,
             # The exact answer target is part of the operation: a replay through another target differs.
-            "payload": ({**(request.payload or {}), RESOLVES_REQUEST_KEY: resolves_request_id}
-                        if resolves_request_id is not None else request.payload or None),
+            "payload": self._expected_payload(request, resolves_request_id, await self._campaign_ask_version(db, request)),
             "recipient_member_id": request.recipient_member_id,
             "sender_actor_id": sender_actor_id,
             "sender_type": sender_type,
@@ -1559,6 +1591,9 @@ class AgentMailService:
         payload = dict(request.payload or {})
         if resolves_request_id is not None:
             payload[RESOLVES_REQUEST_KEY] = resolves_request_id
+        asked_version = await self._campaign_ask_version(db, request)
+        if asked_version is not None:
+            payload["snapshot_version_id"] = asked_version  # the sender cannot name another one
         linked_item = None
         if request.kind == "context_request" and "work_item_id" in payload:
             linked_item = await self._validate_linked_context_request(
@@ -1602,6 +1637,8 @@ class AgentMailService:
         )
         db.add(message)
         await db.flush()
+        # #1240: a pending request waits on its recipient, in this message's transaction.
+        await decision_waits.record_mail_wait_started(db, message, source="agent_mail_service._send_message")
 
         if request.thread_root_id is not None:
             # Already validated before the row existed: never empty, and any explicit recipient is
@@ -1617,6 +1654,18 @@ class AgentMailService:
             root = await db.get(MailMessage, answer_target_id or request.thread_root_id)
             if root is not None and root.request_status == "pending":
                 root.request_status = "answered"
+                await decision_waits.record_mail_wait_ended(
+                    db, root.id, outcome="answered", answered_by_member_id=request.sender_member_id,
+                    source="agent_mail_service._send_message")
+        elif sender_actor_id is not None and asked_version is not None and payload.get("kind") != "campaign_ask_lesson":
+            # The Supervisor answers through the actor reply route. Resolve its pending finish
+            # request atomically with the reply, leaving a request sealed by the freeze superseded.
+            await db.execute(update(MailMessage).where(
+                MailMessage.id == request.thread_root_id,
+                MailMessage.kind == "context_request",
+                MailMessage.request_status == "pending",
+                MailMessage.payload["supervisor_actor_id"].as_integer() == sender_actor_id,
+            ).values(request_status="answered"))
 
         return message, recipients
 
@@ -2679,6 +2728,9 @@ class AgentMailService:
             and message.request_status == "pending"
         ):
             message.request_status = "acknowledged"
+            await decision_waits.record_mail_wait_ended(
+                db, message.id, outcome="acknowledged", answered_by_member_id=member_id,
+                source="agent_mail_service.ack_message")
         if message is not None and message.kind == "answer" and message.thread_root_id:
             root = await db.get(MailMessage, message.thread_root_id)
             if (
@@ -2742,9 +2794,18 @@ class AgentMailService:
             if member_id is not None and member_id != request.sender_member_id
         }
         reaches_actor = row.sender_actor_id is not None and row.sender_actor_id != sender_actor_id
-        if not participants and not reaches_actor:
+        if not participants and not reaches_actor and not self._is_director_campaign_ask(row):
             raise ValueError("a reply would reach nobody")
         return participants
+
+    @staticmethod
+    def _is_director_campaign_ask(root: MailMessage) -> bool:
+        """#1260: the Director's ask of an agent is a system request with no member or actor sender. Its answer has
+        nobody to reach: the page reads it from the thread. The check is exact, so no other root gains this."""
+        payload = root.payload
+        return (root.sender_type == "system" and root.sender_member_id is None and root.sender_actor_id is None
+                and isinstance(payload, dict) and payload.get("kind") == "campaign_ask"
+                and (root.delivery_key or "").startswith("campaign-ask:"))
 
     async def require_member_thread(self, db: AsyncSession, message_id: int, member_id: int) -> None:
         message = await db.get(MailMessage, message_id)

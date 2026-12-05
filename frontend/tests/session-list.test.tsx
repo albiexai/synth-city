@@ -39,21 +39,20 @@ function plainText(element: Element) {
 
 afterEach(cleanup)
 
-describe('SessionList', () => {
-  it('groups the sessions under their team and puts sessions with no team last', () => {
-    renderList()
+describe('SessionList', () => { // invariant
+  it('groups the sessions under their team with no team last, and shows the full role name, the harness and Watch on a row', () => {
+    {
+      renderList()
 
-    const names = screen.getAllByRole('heading', { level: 3 }).map(heading => heading.textContent)
-    expect(names).toEqual(['major-release-v3', 'other-team', 'Not in a team'])
-    expect(within(screen.getByRole('region', { name: 'major-release-v3' })).getAllByRole('button', { name: /^Watch / })).toHaveLength(2)
-  })
-
-  it('shows the full role name, the harness and Watch on a row', () => {
-    renderList()
-
-    const row = screen.getByText('R1 release implementer with a long role name').closest('div.border-b') as HTMLElement
-    expect(within(row).getByText('Claude Code · implementer')).toBeInTheDocument()
-    expect(within(row).getByRole('button', { name: 'Watch R1 release implementer with a long role name' })).toBeInTheDocument()
+      const names = screen.getAllByRole('heading', { level: 3 }).map(heading => heading.textContent)
+      expect(names).toEqual(['major-release-v3', 'other-team', 'Not in a team'])
+      expect(within(screen.getByRole('region', { name: 'major-release-v3' })).getAllByRole('button', { name: /^Watch / })).toHaveLength(2)
+    }
+    {
+      const row = screen.getByText('R1 release implementer with a long role name').closest('div.border-b') as HTMLElement
+      expect(within(row).getByText('Claude Code · implementer')).toBeInTheDocument()
+      expect(within(row).getByRole('button', { name: 'Watch R1 release implementer with a long role name' })).toBeInTheDocument()
+    }
   })
 
   it('shows no hash, tmux target, Mail member or reason code outside Technical details', () => {
@@ -78,26 +77,29 @@ describe('SessionList', () => {
     expect(watching).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('keeps Kill out of the row until the menu opens, and asks through the kill dialog', () => {
-    const props = renderList()
+  it('keeps Kill out of the row until the menu opens, asks through the kill dialog, and closes the menu on Escape', () => {
+    {
+      const props = renderList()
 
-    expect(screen.queryByRole('button', { name: /^Kill/ })).toBeNull()
-    expect(screen.queryByRole('menuitem', { name: 'Kill session…' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'More actions for R2 Leader' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Kill session…' }))
+      expect(screen.queryByRole('button', { name: /^Kill/ })).toBeNull()
+      expect(screen.queryByRole('menuitem', { name: 'Kill session…' })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'More actions for R2 Leader' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Kill session…' }))
 
-    expect(props.onKillSession).toHaveBeenCalledWith(expect.objectContaining({ pane_id: '2' }))
-    expect(screen.queryByRole('menuitem', { name: 'Kill session…' })).toBeNull()
-  })
+      expect(props.onKillSession).toHaveBeenCalledWith(expect.objectContaining({ pane_id: '2' }))
+      expect(screen.queryByRole('menuitem', { name: 'Kill session…' })).toBeNull()
+    }
+    cleanup()
 
-  it('closes the menu on Escape', () => {
-    renderList()
+    {
+      renderList()
 
-    const button = screen.getByRole('button', { name: 'More actions for R2 Leader' })
-    fireEvent.click(button)
-    expect(button).toHaveAttribute('aria-expanded', 'true')
-    fireEvent.keyDown(document, { key: 'Escape' })
-    expect(screen.queryByRole('menuitem', { name: 'Kill session…' })).toBeNull()
+      const button = screen.getByRole('button', { name: 'More actions for R2 Leader' })
+      fireEvent.click(button)
+      expect(button).toHaveAttribute('aria-expanded', 'true')
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(screen.queryByRole('menuitem', { name: 'Kill session…' })).toBeNull()
+    }
   })
 
   it('says Live sessions, not Agent Bridge, in the empty state', () => {

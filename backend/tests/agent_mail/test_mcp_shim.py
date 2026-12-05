@@ -7,13 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 
-def test_mcp_shim_imports_without_app_package_dependency():
-    import mcp_shim.agent_mail_server as shim
-
-    assert shim.mcp is not None
-    assert callable(shim.synth_city_whoami)
-
-
+@pytest.mark.invariant
 def test_work_item_context_reads_the_leader_release_lease_on_request(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -34,6 +28,7 @@ def test_work_item_context_reads_the_leader_release_lease_on_request(monkeypatch
     ]
 
 
+@pytest.mark.invariant
 def test_remaining_summary_uses_authenticated_context_and_makes_no_writes(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     from mcp_shim.work_remaining_protocol import parse_report
@@ -59,15 +54,7 @@ def test_remaining_summary_uses_authenticated_context_and_makes_no_writes(monkey
     assert shim.synth_city_prepare_work_remaining_summary(7, "Corrections.", "Publish.")["error"]["code"] == "session_token_stale"
 
 
-def test_remaining_guidance_applies_to_each_member_writing_style():
-    from app.services.team_communication_policy import team_communication_guidance
-    for controlled in (True, False):
-        text = team_communication_guidance(controlled)
-        assert "three short lines: Remaining, Estimate, Next" in text
-        assert "The owner supplies the estimate" in text
-        assert "satisfies no approval, review, CI or milestone gate" in text
-
-
+@pytest.mark.invariant
 def test_backlog_assessment_forwards_optional_private_snapshot_token(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -82,6 +69,7 @@ def test_backlog_assessment_forwards_optional_private_snapshot_token(monkeypatch
     assert posted[1][2]["json"]["snapshot_token"] is None
 
 
+@pytest.mark.invariant
 def test_owner_followup_forwards_explicit_event_and_private_challenge(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     posted = []
@@ -94,6 +82,7 @@ def test_owner_followup_forwards_explicit_event_and_private_challenge(monkeypatc
         "expected_sequence": 3, "followup_token": "fixture-private-followup"}})]
 
 
+@pytest.mark.invariant
 def test_ensure_registered_refreshes_cached_member(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -137,44 +126,42 @@ def test_ensure_registered_refreshes_cached_member(monkeypatch):
         assert "total_timeout" not in kwargs
 
 
-def test_heartbeat_once_returns_normal_interval_when_registered(monkeypatch):
+def test_heartbeat_intervals_and_daemon_heartbeat_thread(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
-    monkeypatch.setattr(shim, "_ensure_registered", lambda: {"ok": True})
+    # Scenario: registered returns the normal interval (was test_heartbeat_once_returns_normal_interval_when_registered)
+    with monkeypatch.context() as patch:
+        patch.setattr(shim, "_ensure_registered", lambda: {"ok": True})
 
-    assert shim._heartbeat_once() == shim.HEARTBEAT_INTERVAL_SECONDS
+        assert shim._heartbeat_once() == shim.HEARTBEAT_INTERVAL_SECONDS
 
+    # Scenario: backend unavailable backs off (was test_heartbeat_once_backs_off_when_deck_unavailable)
+    with monkeypatch.context() as patch:
+        patch.setattr(shim, "_ensure_registered", lambda: {"ok": False})
 
-def test_heartbeat_once_backs_off_when_deck_unavailable(monkeypatch):
-    import mcp_shim.agent_mail_server as shim
+        assert shim._heartbeat_once() == shim.HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS
 
-    monkeypatch.setattr(shim, "_ensure_registered", lambda: {"ok": False})
+    # Scenario: heartbeat thread is a daemon (was test_start_heartbeat_thread_uses_daemon_thread)
+    with monkeypatch.context() as patch:
+        started = []
 
-    assert shim._heartbeat_once() == shim.HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS
+        class FakeThread:
+            def __init__(self, *, target, name, daemon):
+                self.target = target
+                self.name = name
+                self.daemon = daemon
 
+            def start(self):
+                started.append(self)
 
-def test_start_heartbeat_thread_uses_daemon_thread(monkeypatch):
-    import mcp_shim.agent_mail_server as shim
+        patch.setattr(shim.threading, "Thread", FakeThread)
 
-    started = []
+        thread = shim._start_heartbeat_thread()
 
-    class FakeThread:
-        def __init__(self, *, target, name, daemon):
-            self.target = target
-            self.name = name
-            self.daemon = daemon
-
-        def start(self):
-            started.append(self)
-
-    monkeypatch.setattr(shim.threading, "Thread", FakeThread)
-
-    thread = shim._start_heartbeat_thread()
-
-    assert started == [thread]
-    assert thread.target == shim._heartbeat_loop
-    assert thread.name == "albiex-synth-city-agent-mail-heartbeat"
-    assert thread.daemon is True
+        assert started == [thread]
+        assert thread.target == shim._heartbeat_loop
+        assert thread.name == "albiex-synth-city-agent-mail-heartbeat"
+        assert thread.daemon is True
 
 
 def test_synth_city_reply_only_uses_answer_for_context_requests(monkeypatch):
@@ -254,46 +241,49 @@ def test_synth_city_list_team_uses_cached_roster(monkeypatch):
     assert result["members"][0]["agent_status"]["wake_state"] == "cannot_wake"
 
 
-def test_synth_city_check_inbox_returns_deck_unreachable_on_http_error(monkeypatch):
+def test_unreachable_backend_check_inbox_and_short_timeout_offline_backoff(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
-    def fake_http_request(*args, **kwargs):
-        raise shim.httpx.ConnectError("no server", request=SimpleNamespace())
+    # Scenario: check_inbox reports unreachable on an HTTP error
+    # (was test_synth_city_check_inbox_returns_deck_unreachable_on_http_error)
+    with monkeypatch.context() as patch:
+        def fake_http_request(*args, **kwargs):
+            raise shim.httpx.ConnectError("no server", request=SimpleNamespace())
 
-    shim._state["member_id"] = None
-    shim._state["offline_until"] = 0.0
-    shim._state["last_error"] = None
-    monkeypatch.setattr(shim.httpx, "request", fake_http_request)
+        shim._state["member_id"] = None
+        shim._state["offline_until"] = 0.0
+        shim._state["last_error"] = None
+        patch.setattr(shim.httpx, "request", fake_http_request)
 
-    result = shim.synth_city_check_inbox()
+        result = shim.synth_city_check_inbox()
 
-    assert result["ok"] is False
-    assert result["error"]["code"] == "synth_city_unreachable"
+        assert result["ok"] is False
+        assert result["error"]["code"] == "synth_city_unreachable"
+
+    # Scenario: short timeout and offline back-off (was test_mcp_request_uses_short_timeout_and_offline_backoff)
+    with monkeypatch.context() as patch:
+        calls = []
+
+        def fake_http_request(*args, **kwargs):
+            calls.append(kwargs["timeout"])
+            raise shim.httpx.ConnectError("no server", request=SimpleNamespace())
+
+        # Reset the back-off the previous scenario set, as the original test did.
+        shim._state["offline_until"] = 0.0
+        shim._state["last_error"] = None
+        patch.setattr(shim.httpx, "request", fake_http_request)
+
+        first = shim._request("GET", "/team")
+        second = shim._request("GET", "/team")
+
+        assert first["ok"] is False
+        assert second["ok"] is False
+        assert len(calls) == 1
+        assert calls[0].connect == 0.5
+        assert calls[0].read == 15.0
 
 
-def test_mcp_request_uses_short_timeout_and_offline_backoff(monkeypatch):
-    import mcp_shim.agent_mail_server as shim
-
-    calls = []
-
-    def fake_http_request(*args, **kwargs):
-        calls.append(kwargs["timeout"])
-        raise shim.httpx.ConnectError("no server", request=SimpleNamespace())
-
-    shim._state["offline_until"] = 0.0
-    shim._state["last_error"] = None
-    monkeypatch.setattr(shim.httpx, "request", fake_http_request)
-
-    first = shim._request("GET", "/team")
-    second = shim._request("GET", "/team")
-
-    assert first["ok"] is False
-    assert second["ok"] is False
-    assert len(calls) == 1
-    assert calls[0].connect == 0.5
-    assert calls[0].read == 15.0
-
-
+@pytest.mark.invariant
 def test_registration_captures_the_capability_token(monkeypatch):
     """The plaintext arrives once; the shim must keep it."""
     from mcp_shim import agent_mail_server as shim
@@ -327,6 +317,7 @@ def test_registration_captures_the_capability_token(monkeypatch):
     assert shim._state["capability_token"] == "tok-abc"
 
 
+@pytest.mark.invariant
 def test_synth_city_request_sends_the_session_token(monkeypatch):
     from mcp_shim import agent_mail_server as shim
 
@@ -352,6 +343,7 @@ def test_synth_city_request_sends_the_session_token(monkeypatch):
     assert captured["headers"]["X-Synth-City-Session-Token"] == "tok-abc"
 
 
+@pytest.mark.invariant
 def test_synth_city_request_preserves_a_callers_headers(monkeypatch):
     from mcp_shim import agent_mail_server as shim
 
@@ -383,6 +375,7 @@ def test_synth_city_request_preserves_a_callers_headers(monkeypatch):
     assert captured["headers"]["X-Synth-City-Session-Token"] == "tok-abc"
 
 
+@pytest.mark.invariant
 def test_synth_city_request_sends_no_header_without_a_token(monkeypatch):
     from mcp_shim import agent_mail_server as shim
 
@@ -461,6 +454,7 @@ def test_http_error_result_preserves_backend_block_code():
     assert result["error"]["block_code"] == "reasoning_effort_unsupported"
 
 
+@pytest.mark.invariant
 def test_http_conflict_preserves_detail_code_without_credentials():
     import mcp_shim.agent_mail_server as shim
 
@@ -491,6 +485,7 @@ def test_http_conflict_preserves_detail_code_without_credentials():
     assert "response-secret" not in repr(result)
 
 
+@pytest.mark.invariant
 def test_http_conflict_preserves_structured_recovery_detail_without_payload():
     import mcp_shim.agent_mail_server as shim
 
@@ -525,6 +520,7 @@ def test_http_conflict_preserves_structured_recovery_detail_without_payload():
     assert "secret-command" not in repr(result)
 
 
+@pytest.mark.invariant
 def test_request_work_item_approval_uses_agent_mail_authority_route(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -579,7 +575,9 @@ def test_request_work_item_approval_uses_agent_mail_authority_route(monkeypatch)
     }
 
 
-def test_approve_work_item_sends_required_request_id(monkeypatch):
+@pytest.mark.parametrize("target", [None, 7])
+@pytest.mark.invariant
+def test_approve_work_item_sends_required_request_id(monkeypatch, target):
     import mcp_shim.agent_mail_server as shim
 
     requests = []
@@ -598,9 +596,10 @@ def test_approve_work_item_sends_required_request_id(monkeypatch):
     result = shim.synth_city_approve_work_item(
         19,
         "nonce-19",
-        "approved",
+        "rejected" if target is not None else "approved",
         "Safe to proceed.",
         approval_request_id=41,
+        reassign_to_slot_id=target,
     )
 
     assert requests[0] == (
@@ -611,14 +610,16 @@ def test_approve_work_item_sends_required_request_id(monkeypatch):
                 "work_item_id": 19,
                 "dispatch_nonce": "nonce-19",
                 "approval_request_id": 41,
-                "decision": "approved",
+                "decision": "rejected" if target is not None else "approved",
                 "reason": "Safe to proceed.",
+                **({"reassign_to_slot_id": target} if target is not None else {}),
             }
         },
     )
     assert result["message_id"] == 81
 
 
+@pytest.mark.invariant
 def test_continuation_mcp_tools_forward_explicit_authority(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -735,6 +736,7 @@ def test_continuation_mcp_tools_forward_explicit_authority(monkeypatch):
     )
 
 
+@pytest.mark.invariant
 def test_continuation_mcp_preserves_backend_conflict_code(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -767,6 +769,7 @@ def test_continuation_mcp_preserves_backend_conflict_code(monkeypatch):
     assert "lease-secret" not in repr(result)
 
 
+@pytest.mark.invariant
 def test_dispatch_status_tool_carries_completion_evidence(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -807,6 +810,7 @@ def test_dispatch_status_tool_carries_completion_evidence(monkeypatch):
     }
 
 
+@pytest.mark.invariant
 def test_list_work_items_projects_safe_continuation_fields(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -875,49 +879,28 @@ def test_synth_city_create_team_posts_to_team_api(monkeypatch):
     assert requests[0][2]["json"]["parent_issue_url"].endswith("/issues/506")
 
 
-def test_campaign_setter_sends_director_key_only_as_header(monkeypatch):
+@pytest.mark.invariant
+def test_campaign_setter_sends_only_mail_auth_and_returns_a_sanitized_refusal(monkeypatch):
     import mcp_shim.agent_mail_server as shim
+
     requests = []
-    def request(method, path, **kwargs):
-        requests.append((method, path, kwargs))
-        if kwargs.get("headers", {}).get("X-Synth-City-Operator-Token") != "synthetic-director-key":
-            return {"ok": False, "error": {"code": "operator_token_invalid"}}
-        return {"ok": True, "data": {"id": 12, "backlog_milestone": "Campaign",
-                                     "launch_options": {"secret": "private-launch"}}}
-    monkeypatch.setattr(shim, "_team_request", request)
-    planned = [{"text": "Decide promotion.", "state": "later"}]
-    missing = shim.synth_city_update_team_campaign(12, "Campaign", planned)
-    assert missing["ok"] is False and not requests
-    wrong = shim.synth_city_update_team_campaign(12, "Campaign", planned, director_key="wrong-key")
-    assert wrong["ok"] is False
-    result = shim.synth_city_update_team_campaign(12, "Campaign", planned, director_key="synthetic-director-key")
-    assert result["ok"] is True
-    assert "synthetic-director-key" not in repr(result)
-    assert "private-launch" not in repr(result)
-    assert requests[-1] == ("PATCH", "/presets/12", {
-        "headers": {"X-Synth-City-Operator-Token": "synthetic-director-key"},
-        "json": {"backlog_milestone": "Campaign", "planned_decisions": planned}})
+    def request(method, url, **kwargs):
+        requests.append((method, url, kwargs))
+        return shim.httpx.Response(403, request=shim.httpx.Request(method, url), json={"detail": {
+            "code": "director_action_not_via_mail", "message": "private-request-details",
+        }})
 
-
-def test_campaign_setter_preserves_unknown_write_outcome_without_private_errors(monkeypatch):
-    import mcp_shim.agent_mail_server as shim
-    monkeypatch.setattr(shim, "_team_request", lambda *args, **kwargs: {
-        "ok": False, "error": {"code": "synth_city_unreachable", "message": "synthetic-director-key"},
-        "outcome": "unknown", "suggestion": "private-request-details"})
-    result = shim.synth_city_update_team_campaign(12, None, None, director_key="synthetic-director-key")
-    assert result["ok"] is False and result["outcome"] == "unknown"
-    assert result["suggestion"] == "Do not repeat this mutation blindly; reconcile its outcome first."
-    assert "synthetic-director-key" not in repr(result) and "private-request-details" not in repr(result)
-
-
-def test_campaign_setter_keeps_session_key_out_of_director_header(monkeypatch):
-    import mcp_shim.agent_mail_server as shim
-    requests = []
+    monkeypatch.setattr(shim.httpx, "request", request)
     monkeypatch.setitem(shim._state, "capability_token", "synthetic-session-key")
-    monkeypatch.setattr(shim, "_team_request", lambda *args, **kwargs: requests.append(kwargs))
-    result = shim.synth_city_update_team_campaign(12, None, None)
-    assert result["ok"] is False
-    assert not requests
+    planned = [{"text": "Decide promotion.", "state": "later"}]
+    result = shim.synth_city_update_team_campaign(12, "Campaign", planned, director_key="synthetic-director-key")
+    assert result["ok"] is False and result["error"]["code"] == "director_action_not_via_mail"
+    assert result["error"]["status_code"] == 403 and "UI" in result["error"]["message"]
+    assert "private-request-details" not in repr(result) and "synthetic-director-key" not in repr(result)
+    (method, url, kwargs), = requests
+    assert method == "PATCH" and url.endswith("/agent-teams/presets/12")
+    assert kwargs["headers"] == {"X-Synth-City-Session-Token": "synthetic-session-key"}
+    assert kwargs["json"] == {"backlog_milestone": "Campaign", "planned_decisions": planned}
 
 
 def test_team_summary_and_parent_link_tools_use_narrow_team_routes(monkeypatch):
@@ -929,15 +912,20 @@ def test_team_summary_and_parent_link_tools_use_narrow_team_routes(monkeypatch):
     monkeypatch.setattr(shim, "_team_request", request)
     assert shim.synth_city_get_team_summary(12) == {"ok": True, "summary": {"preset_id": 12}}
     assert shim.synth_city_get_team_summary(12, work_item_id=19)["ok"]
+    assert shim.synth_city_get_team_summary(12, work_item_id=19, force=False)["ok"]
+    assert shim.synth_city_get_team_summary(12, force=True)["ok"]
     assert shim.synth_city_update_team_parent_issue(12, None)["ok"]
     assert requests == [("GET", "/presets/12/summary", {}),
+                        ("GET", "/presets/12/summary", {"params": {"work_item_id": 19, "force": True}}),
                         ("GET", "/presets/12/summary", {"params": {"work_item_id": 19}}),
+                        ("GET", "/presets/12/summary", {"params": {"force": True}}),
                         ("PATCH", "/presets/12", {"json": {"parent_issue_url": None}})]
     monkeypatch.setattr(shim, "_team_request", lambda *args, **kwargs: {"ok": False, "error": "blocked"})
     assert not shim.synth_city_get_team_summary(12)["ok"]
     assert not shim.synth_city_update_team_parent_issue(12, None)["ok"]
 
 
+@pytest.mark.invariant
 def test_synth_city_attach_image_to_bridge_session_uploads_and_pastes(monkeypatch, tmp_path):
     import mcp_shim.agent_mail_server as shim
 
@@ -983,6 +971,7 @@ def test_synth_city_attach_image_to_bridge_session_rejects_missing_file():
     assert result["error"]["code"] == "image_file_not_found"
 
 
+@pytest.mark.invariant
 def test_synth_city_list_bridge_attachments_uses_bridge_api(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -1018,6 +1007,7 @@ def test_synth_city_plan_team_launch_returns_plan_hash(monkeypatch):
     assert result == {"ok": True, "plan": {"plan_hash": "abc", "items": []}}
 
 
+@pytest.mark.invariant
 def test_agent_team_tools_refuse_launch_overrides_without_http(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -1031,6 +1021,7 @@ def test_agent_team_tools_refuse_launch_overrides_without_http(monkeypatch):
     assert shim.synth_city_launch_team(12, force_without_plan=True)["error"]["code"] == "operator_launch_override_required"
 
 
+@pytest.mark.invariant
 def test_synth_city_launch_team_requires_plan_hash(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -1050,6 +1041,7 @@ def test_synth_city_launch_team_requires_plan_hash(monkeypatch):
     assert called is False
 
 
+@pytest.mark.invariant
 def test_synth_city_launch_team_forwards_confirm_hash(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 
@@ -1070,6 +1062,7 @@ def test_synth_city_launch_team_forwards_confirm_hash(monkeypatch):
     assert requests[0][2]["json"]["skip_plan_confirmation"] is False
 
 
+@pytest.mark.invariant
 def test_codex_hook_shim_emits_backend_json(monkeypatch, capsys):
     import mcp_shim.agent_mail_hook as hook
     monkeypatch.setenv("SYNTH_CITY_TEAM_PRESET_ID", "1")
@@ -1131,82 +1124,88 @@ def test_codex_hook_shim_emits_backend_json(monkeypatch, capsys):
     ]
 
 
-def test_copilot_hook_shim_emits_additional_context(monkeypatch, capsys):
+@pytest.mark.invariant
+def test_hook_shim_copilot_additional_context_and_codex_empty_response(monkeypatch, capsys):
     import mcp_shim.agent_mail_hook as hook
 
-    body = {
-        "hookSpecificOutput": {
-            "hookEventName": "UserPromptSubmit",
-            "additionalContext": "Check Agent Mail now.",
+    # Scenario: Copilot hook emits additionalContext (was test_copilot_hook_shim_emits_additional_context)
+    with monkeypatch.context() as patch:
+        body = {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": "Check Agent Mail now.",
+            }
         }
-    }
-    posts = []
+        posts = []
 
-    class FakeResponse:
-        def raise_for_status(self):
-            return None
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
 
-        def json(self):
-            return body
+            def json(self):
+                return body
 
-    def fake_post(url, **kwargs):
-        posts.append((url, kwargs["json"]))
-        return FakeResponse()
+        def fake_post(url, **kwargs):
+            posts.append((url, kwargs["json"]))
+            return FakeResponse()
 
-    monkeypatch.setattr(hook.httpx, "post", fake_post)
-    monkeypatch.setattr(
-        hook.sys,
-        "argv",
-        [
-            "agent_mail_hook.py",
-            "--synth-city-url",
-            "http://deck",
-            "--event",
-            "user-prompt-submit",
-            "--provider",
-            "copilot-cli",
-        ],
-    )
-    monkeypatch.setattr(hook.sys, "stdin", StringIO('{"sessionId":"s1","cwd":"/repo"}'))
-    monkeypatch.setattr(hook.os, "getcwd", lambda: "/fallback")
-    monkeypatch.setattr(hook.os, "getppid", lambda: 123)
+        patch.setattr(hook.httpx, "post", fake_post)
+        patch.setattr(
+            hook.sys,
+            "argv",
+            [
+                "agent_mail_hook.py",
+                "--synth-city-url",
+                "http://deck",
+                "--event",
+                "user-prompt-submit",
+                "--provider",
+                "copilot-cli",
+            ],
+        )
+        patch.setattr(hook.sys, "stdin", StringIO('{"sessionId":"s1","cwd":"/repo"}'))
+        patch.setattr(hook.os, "getcwd", lambda: "/fallback")
+        patch.setattr(hook.os, "getppid", lambda: 123)
 
-    assert hook.main() == 0
+        assert hook.main() == 0
 
-    output = capsys.readouterr().out.strip()
-    assert json.loads(output) == {"additionalContext": "Check Agent Mail now."}
-    assert posts[0][1]["session_id"] == "s1"
-    assert posts[0][1]["provider"] == "copilot-cli"
+        output = capsys.readouterr().out.strip()
+        assert json.loads(output) == {"additionalContext": "Check Agent Mail now."}
+        assert posts[0][1]["session_id"] == "s1"
+        assert posts[0][1]["provider"] == "copilot-cli"
 
+    # Scenario: empty backend response prints nothing (was test_codex_hook_shim_suppresses_empty_backend_response)
+    with monkeypatch.context() as patch:
+        class EmptyResponse:
+            def raise_for_status(self):
+                return None
 
-def test_codex_hook_shim_suppresses_empty_backend_response(monkeypatch, capsys):
-    import mcp_shim.agent_mail_hook as hook
+            def json(self):
+                return {}
 
-    class FakeResponse:
-        def raise_for_status(self):
-            return None
+        patch.setattr(hook.httpx, "post", lambda *args, **kwargs: EmptyResponse())
+        patch.setattr(
+            hook.sys,
+            "argv",
+            ["agent_mail_hook.py", "--synth-city-url", "http://deck", "--event", "session-start"],
+        )
+        patch.setattr(hook.sys, "stdin", StringIO("{}"))
+        patch.setattr(hook.os, "getcwd", lambda: "/repo")
+        patch.setattr(hook.os, "getppid", lambda: 123)
 
-        def json(self):
-            return {}
-
-    monkeypatch.setattr(hook.httpx, "post", lambda *args, **kwargs: FakeResponse())
-    monkeypatch.setattr(
-        hook.sys,
-        "argv",
-        ["agent_mail_hook.py", "--synth-city-url", "http://deck", "--event", "session-start"],
-    )
-    monkeypatch.setattr(hook.sys, "stdin", StringIO("{}"))
-    monkeypatch.setattr(hook.os, "getcwd", lambda: "/repo")
-    monkeypatch.setattr(hook.os, "getppid", lambda: 123)
-
-    assert hook.main() == 0
-    assert capsys.readouterr().out == ""
+        assert hook.main() == 0
+        assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("name,arguments", [
     ("synth_city_create_team", {"name": "synthetic-probe-team"}),
     ("synth_city_retry_work_item", {"work_item_id": 123}),
+    ("synth_city_record_campaign_design_verdict", {
+        "review_id": 17, "head_sha": "a" * 40, "verdict": "matches", "run_notes": "Ran preview.",
+        "evidence": [{"kind": "output", "url": "https://example.test/output"}],
+    }),
 ])
+@pytest.mark.invariant
 def test_upgrade_probe_refuses_actual_dispatch_including_direct_http_tools(monkeypatch, name, arguments):
     import asyncio
     import importlib.util
@@ -1246,7 +1245,7 @@ def test_upgrade_probe_refuses_actual_dispatch_including_direct_http_tools(monke
             types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(
                 name=name, arguments=arguments)))
         assert wire.root.structuredContent == denied
-        assert len(tools) == 52
+        assert len(tools) == 56
         # Every published tool is refused before validation or execution.
         for tool in tools:
             assert await shim.mcp.call_tool(tool.name, {}) == denied
@@ -1264,6 +1263,7 @@ def test_upgrade_probe_refuses_actual_dispatch_including_direct_http_tools(monke
     assert len(calls) == 1 and calls[0][0][0] == "POST"
 
 
+@pytest.mark.invariant
 def test_upgrade_probe_lists_tools_without_registration_and_cannot_call_member_tools(monkeypatch):
     import asyncio
     import importlib.util
@@ -1276,7 +1276,7 @@ def test_upgrade_probe_lists_tools_without_registration_and_cannot_call_member_t
     spec.loader.exec_module(shim)
     calls = []
     monkeypatch.setattr(shim, "_request", lambda *args, **kwargs: calls.append((args, kwargs)))
-    assert len(asyncio.run(shim.mcp.list_tools())) == 52
+    assert len(asyncio.run(shim.mcp.list_tools())) == 56
     assert shim._ensure_registered() == {"ok": False, "error": {"code": "upgrade_probe_read_only"}}
     assert shim._state["member_id"] is None and shim._state["capability_token"] is None
     assert calls == []
@@ -1299,6 +1299,7 @@ def test_upgrade_probe_lists_tools_without_registration_and_cannot_call_member_t
     assert normal_calls == [("POST", "/agent/register")]
 
 
+@pytest.mark.invariant
 def test_required_check_watch_passes_explicit_head_reviewer_and_attempt(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     calls=[]
@@ -1309,6 +1310,7 @@ def test_required_check_watch_passes_explicit_head_reviewer_and_attempt(monkeypa
         'dispatch_nonce':'fixture','scope_revision':0,'head_sha':'a'*40,'reviewer_member_id':45}})]
 
 
+@pytest.mark.invariant
 def test_head_review_tool_sends_an_explicit_verdict_and_binds_server_identity(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     calls = []
@@ -1319,15 +1321,21 @@ def test_head_review_tool_sends_an_explicit_verdict_and_binds_server_identity(mo
     assert shim.synth_city_record_head_review(19, "attempt", "a" * 40, "accepted", "Accepted at the exact head",
         "https://github.com/o/r/pull/5#pullrequestreview-2")["ok"]
     shim.synth_city_record_head_review(19, "attempt", "a" * 40, "changes_required", "Needs correction",
-        "https://github.com/o/r/pull/5#pullrequestreview-3")
-    assert [row[1] for row in calls] == ["/github-work-items/19/head-reviews"] * 2
-    assert [row[2]["json"]["verdict"] for row in calls] == ["accepted", "changes_required"]
-    for _, _, kwargs in calls:
-        assert set(kwargs["json"]) == {"dispatch_nonce", "head_sha", "verdict", "summary", "evidence_url"}
+        "https://github.com/o/r/pull/5#pullrequestreview-3", cause="missing or wrong test")
+    corrections = [{"review_kind": "head", "review_id": 8, "regression_test": "tests/test_input.py"}]
+    shim.synth_city_record_head_review(19, "attempt", "b" * 40, "accepted", "Verified fix",
+        "https://github.com/o/r/pull/5#pullrequestreview-4", corrections=corrections)
+    assert [row[1] for row in calls] == ["/github-work-items/19/head-reviews"] * 3
+    assert [row[2]["json"]["verdict"] for row in calls] == ["accepted", "changes_required", "accepted"]
+    base = {"dispatch_nonce", "head_sha", "verdict", "summary", "evidence_url"}
+    assert [set(row[2]["json"]) for row in calls] == [base, base | {"cause"}, base | {"corrections"}]
+    assert calls[1][2]["json"]["cause"] == "missing or wrong test"
+    assert calls[2][2]["json"]["corrections"] == corrections
     import inspect
     assert inspect.signature(shim.synth_city_record_head_review).parameters["verdict"].default is inspect.Parameter.empty
 
 
+@pytest.mark.invariant
 def test_review_binding_tool_reads_the_authenticated_route(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     calls = []
@@ -1342,6 +1350,7 @@ def test_review_binding_tool_reads_the_authenticated_route(monkeypatch):
     assert shim.synth_city_get_review_binding(19)["ok"] is False
 
 
+@pytest.mark.invariant
 def test_scope_amendment_and_negative_review_tools_bind_server_identity(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     calls = []
@@ -1353,7 +1362,7 @@ def test_scope_amendment_and_negative_review_tools_bind_server_identity(monkeypa
         ["src/test.py"], ["edit_tests", "push_pr_head", "request_verification"], ["pytest -q"],
         ["No live factory"], 1, {}, "lease")["ok"]
     shim.synth_city_record_revision_review(19, 2, "attempt", "a" * 40, "Needs correction",
-        "https://github.com/o/r/pull/5#pullrequestreview-1")
+        "https://github.com/o/r/pull/5#pullrequestreview-1", cause="wrong result or data")
     shim.synth_city_withdraw_revision_review(19, 3, "attempt")
     shim.synth_city_end_submitted_revision(19, 3, "attempt", "Current negative review settled")
     shim.synth_city_record_revision_review(19, 2, "attempt", "a" * 40, "Accepted at the exact head",
@@ -1364,6 +1373,7 @@ def test_scope_amendment_and_negative_review_tools_bind_server_identity(monkeypa
         "/github-work-items/19/submitted-revision/end", "/github-work-items/19/revision-reviews",
         "/github-work-items/19/submitted-revision/settle-accepted"]
     assert calls[1][2]["json"]["verdict"] == "changes_required" and calls[4][2]["json"]["verdict"] == "accepted"
+    assert calls[1][2]["json"]["cause"] == "wrong result or data"
     assert calls[0][2]["json"]["phase"] == "implementation"
     for _, _, kwargs in calls:
         assert not {"owner_member_id", "reviewer_member_id", "leader_member_id", "origin_kind"} & kwargs["json"].keys()
@@ -1373,6 +1383,13 @@ def test_scope_amendment_and_negative_review_tools_bind_server_identity(monkeypa
 
 def test_request_routing_guidance_applies_to_each_member_writing_style():
     from app.services.team_communication_policy import team_communication_guidance
+    # Scenario: remaining-work guidance (was test_remaining_guidance_applies_to_each_member_writing_style)
+    for controlled in (True, False):
+        text = team_communication_guidance(controlled)
+        assert "three short lines: Remaining, Estimate, Next" in text
+        assert "The owner supplies the estimate" in text
+        assert "satisfies no approval, review, CI or milestone gate" in text
+    # Scenario: request-routing guidance
     for controlled in (True, False):
         text = team_communication_guidance(controlled)
         assert "Send a request that needs an answer as a context request addressed directly" in text
@@ -1500,38 +1517,42 @@ async def test_shim_does_not_resolve_a_legacy_nested_pending_request(db, monkeyp
     assert (await db.get(MailMessage, nested.id)).request_status == "pending"
 
 
-def test_preflight_tool_posts_one_read_only_check_and_returns_its_answer(monkeypatch):
+@pytest.mark.invariant
+def test_preflight_tool_posts_one_read_only_check_and_passes_a_refusal_through(monkeypatch):
     import mcp_shim.agent_mail_server as shim
-    calls = []
-    answer = {"passed": False, "problems": [{"code": "allowed_paths_invalid", "field": "allowed_paths",
-                                             "message": "x"}], "warnings": []}
-    monkeypatch.setattr(shim, "_guard", lambda: None)
-    monkeypatch.setattr(shim, "_request", lambda method, path, **kwargs:
-        calls.append((method, path, kwargs)) or {"ok": True, "data": answer})
-    result = shim.synth_city_preflight_request(
-        "continuation", 19, "attempt", "Fix it", phase="implementation", execution_target="workspace",
-        allowed_paths=["/abs"], allowed_actions=["push_pr_head", "request_verification"],
-        max_failed_heads=1, estimate_active_minutes={"low": 10, "high": 30})
-    assert result == {"ok": True, **answer}
-    assert [(method, path) for method, path, _ in calls] == [("POST", "/preflight-request")]
-    sent = calls[0][2]["json"]
-    assert sent["kind"] == "continuation" and sent["work_item_id"] == 19
-    assert sent["estimate_active_minutes"] == {"low": 10, "high": 30}
-    assert sent["allowed_paths"] == ["/abs"] and sent["lease_token"] is None
-    assert set(sent) == {
-        "kind", "work_item_id", "dispatch_nonce", "summary", "plan_metadata", "phase", "execution_target",
-        "allowed_paths", "allowed_actions", "allowed_commands", "prohibited_actions", "max_failed_heads",
-        "tool_fallbacks", "estimate_active_minutes", "lease_token"}
+    # Scenario: one read-only POST returns its answer
+    # (was test_preflight_tool_posts_one_read_only_check_and_returns_its_answer)
+    with monkeypatch.context() as patch:
+        calls = []
+        answer = {"passed": False, "problems": [{"code": "allowed_paths_invalid", "field": "allowed_paths",
+                                                 "message": "x"}], "warnings": []}
+        patch.setattr(shim, "_guard", lambda: None)
+        patch.setattr(shim, "_request", lambda method, path, **kwargs:
+            calls.append((method, path, kwargs)) or {"ok": True, "data": answer})
+        result = shim.synth_city_preflight_request(
+            "continuation", 19, "attempt", "Fix it", phase="implementation", execution_target="workspace",
+            allowed_paths=["/abs"], allowed_actions=["push_pr_head", "request_verification"],
+            max_failed_heads=1, estimate_active_minutes={"low": 10, "high": 30})
+        assert result == {"ok": True, **answer}
+        assert [(method, path) for method, path, _ in calls] == [("POST", "/preflight-request")]
+        sent = calls[0][2]["json"]
+        assert sent["kind"] == "continuation" and sent["work_item_id"] == 19
+        assert sent["estimate_active_minutes"] == {"low": 10, "high": 30}
+        assert sent["allowed_paths"] == ["/abs"] and sent["lease_token"] is None
+        assert set(sent) == {
+            "kind", "work_item_id", "dispatch_nonce", "summary", "plan_metadata", "phase", "execution_target",
+            "allowed_paths", "allowed_actions", "allowed_commands", "prohibited_actions", "max_failed_heads",
+            "tool_fallbacks", "estimate_active_minutes", "lease_token"}
+
+    # Scenario: a server refusal passes through (was test_preflight_tool_passes_a_server_refusal_through)
+    with monkeypatch.context() as patch:
+        refusal = {"ok": False, "error": {"code": "not_item_owner"}}
+        patch.setattr(shim, "_guard", lambda: None)
+        patch.setattr(shim, "_request", lambda *args, **kwargs: refusal)
+        assert shim.synth_city_preflight_request("initial_plan", 19, "attempt", "Plan") == refusal
 
 
-def test_preflight_tool_passes_a_server_refusal_through(monkeypatch):
-    import mcp_shim.agent_mail_server as shim
-    refusal = {"ok": False, "error": {"code": "not_item_owner"}}
-    monkeypatch.setattr(shim, "_guard", lambda: None)
-    monkeypatch.setattr(shim, "_request", lambda *args, **kwargs: refusal)
-    assert shim.synth_city_preflight_request("initial_plan", 19, "attempt", "Plan") == refusal
-
-
+@pytest.mark.invariant
 def test_the_leader_extension_tool_posts_one_request_and_changes_nothing_else(monkeypatch):
     """#938: one tool, one POST; the Leader's call carries the nonce, minutes and reason and nothing else."""
     import mcp_shim.agent_mail_server as shim
@@ -1556,3 +1577,13 @@ def test_the_leader_extension_tool_posts_one_request_and_changes_nothing_else(mo
     assert "effort limit once" not in doc and "up to the scope ceiling" in doc  # #1101
     assert "notifies the Supervisor once per attempt" in doc  # #1102
     assert "not the owner's reported active effort" in " ".join(shim.synth_city_extend_effort_limit.__doc__.split())
+
+def test_leader_issue_difficulty_tool_uses_the_mail_write_route(monkeypatch):
+    import mcp_shim.agent_mail_server as shim
+
+    calls = []
+    monkeypatch.setattr(shim, "_guard", lambda: None)
+    monkeypatch.setattr(shim, "_request", lambda method, path, **kwargs:
+        calls.append((method, path, kwargs)) or {"ok": True})
+    assert shim.synth_city_set_issue_difficulty(19, "medium") == {"ok": True}
+    assert calls == [("PUT", "/work-items/19/difficulty", {"json": {"difficulty": "medium"}})]

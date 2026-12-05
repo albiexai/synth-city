@@ -1,3 +1,4 @@
+import type { WorkListResponse } from '../../src/types/factory'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
@@ -25,6 +26,7 @@ test('@active at 1440 × 900 the list has room for at least 12 rows', async ({ p
 })
 
 test('@active the list defaults to active work, chosen by the "Active" chip', async ({ page }) => {
+  test.setTimeout(60_000)
   await page.goto('/work')
   const active = page.locator('main').getByRole('button', { name: /^Active\b/ }).or(page.locator('main').getByRole('tab', { name: /^Active\b/ }))
   await expect(active.first()).toBeVisible()
@@ -36,6 +38,52 @@ test('@active the list defaults to active work, chosen by the "Active" chip', as
     await expect(page.locator(ROW).filter({ hasText: title })).toHaveCount(1)
   }
   await expect(page.locator(ROW).filter({ hasText: 'Rename the sync command' })).toHaveCount(0)
+
+  const response = await page.request.get('/api/v1/factory/work-items?category=all')
+  expect(response.ok()).toBe(true)
+  const baseline: WorkListResponse = await response.json()
+  const team = baseline.items[0].team
+  const campaign = { id: 51, team, status: 'active', selector: 'milestone:release-demo' }
+  await page.route(url => url.pathname.endsWith('/factory/campaigns') &&
+    url.searchParams.get('team_id') === String(team.id), route => route.fulfill({ json: { campaigns: [campaign] } }))
+  await page.route(url => url.pathname.endsWith('/factory/work-items') &&
+    url.searchParams.get('team_id') === String(team.id), route => {
+    const scoped = new URL(route.request().url()).searchParams.get('campaign_id') === String(campaign.id)
+    const total = scoped ? 3 : 13
+    return route.fulfill({ json: {
+      ...baseline, total, has_more: false, next_cursor: null,
+      campaign: scoped ? { id: campaign.id, selector: campaign.selector, in_scope: total, done: 2 } : undefined,
+      items: Array.from({ length: total }, (_, i) => {
+        const row = baseline.items[i % baseline.items.length]
+        return { ...row, item: { ...row.item, id: 2500 + i, issue_number: 500 + i, issue_title: 'Work sample ' + i } }
+      }),
+    } })
+  })
+
+  await page.addInitScript(() => {
+    const theme = new URLSearchParams(location.search).get('work_test_theme')
+    if (theme) localStorage.setItem('theme', theme)
+  })
+  for (const width of [1440, 390]) {
+    for (const theme of ['light', 'dark'] as Theme[]) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto('/work?team_id=' + team.id + '&work_test_theme=' + theme)
+      await expect(page.locator('html')).toHaveClass(new RegExp('(^|\\s)' + theme + '(\\s|$)'))
+      const scope = page.getByRole('combobox', { name: 'Work scope' })
+      await expect(scope).toHaveValue(String(campaign.id))
+      await expect(page.getByText('3 items in milestone:release-demo')).toBeVisible()
+      await expect(page.locator(ROW)).toHaveCount(3)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+      expect(await contrastFailures(page.locator('main'))).toEqual([])
+
+      await scope.selectOption('all')
+      await expect(page.getByText('13 items, all time')).toBeVisible()
+      await expect(page.locator(ROW)).toHaveCount(13)
+      await page.goto('/work')
+      await expect(scope).toHaveValue('all')
+      await expect(page.getByText('13 items, all time')).toBeVisible()
+    }
+  }
 })
 
 test('@active no finished row shows a waiting message', async ({ page }) => {
@@ -54,4 +102,53 @@ for (const theme of ['light', 'dark'] as Theme[]) {
     expect(failures, JSON.stringify(failures)).toEqual([])
     await expectKeyboardReachable(page, page.locator('main'), 3)
   })
+}
+
+
+for (const width of [1280, 390]) {
+  for (const theme of ['light', 'dark'] as Theme[]) {
+    test('@active the owner queue persists and fits at ' + width + ' px in ' + theme, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 })
+      await useTheme(page, theme)
+      const response = await page.request.get('/api/v1/factory/work-items?category=open')
+      expect(response.ok()).toBe(true)
+      const current: WorkListResponse = await response.json()
+      const sample = current.items.find(item => item.owner)
+      expect(sample?.owner).toBeTruthy()
+      const owner = String(sample!.owner!.slot_id)
+      await page.route(url => url.pathname.endsWith('/factory/work-items') &&
+        url.searchParams.get('category') === 'queued' && url.searchParams.get('owner_slot_id') === owner,
+      route => route.fulfill({ json: {
+        ...current, total: 2, next_cursor: null, has_more: false,
+        items: [1, 2].map(position => ({
+          ...sample!, owner_queue_position: position, category: 'queued',
+          item: { ...sample!.item, id: 900 + position, dispatch_status: 'pending' },
+        })),
+      } }))
+      await page.goto('/work')
+      await page.getByRole('button', { name: 'Filter', exact: true }).click()
+      const select = page.getByRole('combobox', { name: 'Owner', exact: true })
+      await select.selectOption(owner)
+      await page.getByRole('button', { name: 'Queued', exact: true }).click()
+      await expect(page).toHaveURL(/owner_slot_id=\d+/)
+      await page.reload()
+      await page.getByRole('button', { name: 'Filter', exact: true }).click()
+      await expect(select).toHaveValue(owner)
+      const rows = page.locator(ROW)
+      await expect(rows).toHaveCount(2)
+      for (const [index, label] of ['next', '2nd'].entries()) {
+        const ordinal = rows.nth(index).getByText(new RegExp('^' + label + '\\b'))
+        const { clientWidth, scrollWidth } = await ordinal.evaluate(element => ({
+          clientWidth: element.clientWidth,
+          scrollWidth: element.scrollWidth,
+        }))
+        expect(clientWidth, `${label} has room in its row`).toBeGreaterThan(0)
+        expect(scrollWidth, `${label} fits without clipping`).toBeLessThanOrEqual(clientWidth)
+        await expect(ordinal).toHaveText(label)
+      }
+      await expect(page.getByText(/^Expected order, recomputed on each poll/)).toBeVisible()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+      expect(await contrastFailures(page.locator('main'))).toEqual([])
+    })
+  }
 }

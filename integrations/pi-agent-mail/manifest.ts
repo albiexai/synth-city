@@ -50,7 +50,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_approve_work_item",
-    "description": "Approve or reject a normalized initial-plan request as its designated Leader.\n\n    Pass approval_request_id from synth_city_request_work_item_approval. A rejection opens\n    the next round automatically when one remains.\n    ",
+    "description": "Approve or reject a normalized initial-plan request as its designated Leader.\n\n    Pass approval_request_id from synth_city_request_work_item_approval. A rejection opens\n    the next round automatically when one remains. To reroute a pending plan, reject it\n    with reassign_to_slot_id set to an eligible slot. The target accepts the handoff\n    before submitting its own plan.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -72,6 +72,18 @@ export const manifest = [
         "approval_request_id": {
           "title": "Approval Request Id",
           "type": "integer"
+        },
+        "reassign_to_slot_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reassign To Slot Id"
         }
       },
       "required": [
@@ -191,7 +203,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_create_team",
-    "description": "Create an Agent Team preset.\n\n    parent_issue_url is an HTTPS GitHub issue URL.\n\n    Valid providers: claude-code, codex-cli, copilot-cli, opencode-cli.\n    Common slot fields: display_name, provider, repo_path, role, charter,\n    ui_color, launch_mode, launch_options. ui_color values: blue, purple,\n    green, amber, red, cyan, slate. Provider launch modes/options:\n    - claude-code: modes plain/worktree/resume; launch_options\n      skip_permissions, platform, aws_region, aws_profile, bedrock_model,\n      prompt, session_id, project_folder, worktree_name.\n    - codex-cli: modes plain/resume/fork; launch_options model, profile,\n      profile_v2, sandbox, approval_policy, search, no_alt_screen,\n      dangerously_bypass_approvals_and_sandbox, use_last, session_id,\n      platform, aws_region, aws_profile, bedrock_model, reasoning_effort,\n      prompt. reasoning_effort: low/medium/high/xhigh.\n    - copilot-cli: modes plain/resume; launch_options model, agent,\n      context_tier, reasoning_effort, plan, remote, allow_all, no_ask_user,\n      skip_permissions, dangerously_bypass_approvals_and_sandbox, use_last,\n      session_id, prompt. reasoning_effort: none/low/medium/high/xhigh/max;\n      context_tier: default/long_context. Bedrock launch options are not\n      supported for copilot-cli.\n    - opencode-cli (OpenCode 2): modes plain/resume; launch_options model\n      (provider/model with an optional #variant), agent (default agent),\n      skip_permissions (--auto), session_id (ses\u2026), platform, aws_region,\n      aws_profile, prompt. A first launch saves an exact ses\u2026 session id;\n      --continue (use_last) and reasoning_effort are not supported. On\n      Bedrock the model must be amazon-bedrock/\u2026.\n    Use synth_city_plan_team_launch before launch.\n    ",
+    "description": "Team creation is a Director action. Create teams from the UI or operator API.\n\n    parent_issue_url is an HTTPS GitHub issue URL.\n\n    Valid providers: claude-code, codex-cli, copilot-cli, opencode-cli.\n    Common slot fields: display_name, provider, repo_path, role, charter,\n    ui_color, launch_mode, launch_options. ui_color values: blue, purple,\n    green, amber, red, cyan, slate. Provider launch modes/options:\n    - claude-code: modes plain/worktree/resume; launch_options\n      skip_permissions, platform, aws_region, aws_profile, bedrock_model,\n      prompt, session_id, project_folder, worktree_name.\n    - codex-cli: modes plain/resume/fork; launch_options model, profile,\n      profile_v2, sandbox, approval_policy, search, no_alt_screen,\n      dangerously_bypass_approvals_and_sandbox, use_last, session_id,\n      platform, aws_region, aws_profile, bedrock_model, reasoning_effort,\n      prompt. reasoning_effort: low/medium/high/xhigh.\n    - copilot-cli: modes plain/resume; launch_options model, agent,\n      context_tier, reasoning_effort, plan, remote, allow_all, no_ask_user,\n      skip_permissions, dangerously_bypass_approvals_and_sandbox, use_last,\n      session_id, prompt. reasoning_effort: none/low/medium/high/xhigh/max;\n      context_tier: default/long_context. Bedrock launch options are not\n      supported for copilot-cli.\n    - opencode-cli (OpenCode 2): modes plain/resume; launch_options model\n      (provider/model with an optional #variant), agent (default agent),\n      skip_permissions (--auto), session_id (ses\u2026), platform, aws_region,\n      aws_profile, prompt. A first launch saves an exact ses\u2026 session id;\n      --continue (use_last) and reasoning_effort are not supported. On\n      Bedrock the model must be amazon-bedrock/\u2026.\n    Eligible Mail sessions can use synth_city_plan_team_launch to prepare a plan.\n    ",
     "inputSchema": {
       "properties": {
         "name": {
@@ -310,7 +322,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_extend_effort_limit",
-    "description": "Leader only: extend a work item's effort limit, and extend again up to the scope ceiling.\n\n    Each step adds at most 30 minutes or 25 percent of the original limit, whichever is smaller. The limit plus all\n    extensions may not pass the scope ceiling (max_item_effort_minutes); a step beyond it is refused with\n    extension_exceeds_ceiling and notifies the Supervisor once per attempt, because beyond the ceiling the Supervisor\n    decides. The item's effort shows the room left as extension_cap_minutes.\n\n    The limit and its ledger are advisory elapsed working time from the system, not the owner's reported active\n    effort. The extension changes no expiry, nonce, lease or status. The owner asks for it by Mail.\n\n    expected_extension_minutes is the extension total you saw in the item's effort (0 before any extension). A call\n    whose total is no longer the recorded one is refused with effort_extension_total_changed and grants nothing, so a\n    repeated call never extends twice. evidence is the work so far that supports the extension; it is recorded with\n    the reason.\n    ",
+    "description": "Leader only: extend a work item's effort limit, and extend again up to the scope ceiling.\n\n    The scope sets the minutes and percentage bounds for one step. The default is the smaller of 30 minutes and\n    25 percent of the original limit. The limit plus all extensions must stay within the scope ceiling\n    (max_item_effort_minutes). An extension beyond the ceiling is refused with\n    extension_exceeds_ceiling and notifies the Supervisor once per attempt, because beyond the ceiling the Supervisor\n    decides. The item's effort shows the room left as extension_cap_minutes.\n\n    The limit and its ledger are advisory elapsed working time from the system, not the owner's reported active\n    effort. The extension changes no expiry, nonce, lease or status. The owner asks for it by Mail.\n\n    expected_extension_minutes is the extension total you saw in the item's effort (0 before any extension). A call\n    whose total is no longer the recorded one is refused with effort_extension_total_changed and grants nothing, so a\n    repeated call never extends twice. evidence is the work so far that supports the extension; it is recorded with\n    the reason.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -386,7 +398,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_review_binding",
-    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns only work_item_id, pr_number, dispatch_nonce and active_scope_revision.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
+    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and\n    the optional current first-plan path comparison for the observed PR head and base.\n    Also returns the scope's review causes and recent findings with outstanding correction evidence.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -403,7 +415,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_team_summary",
-    "description": "Read a team's outcome, parent link, existing attention signals, effort total and next actors.\n\n    For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep\n    only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.\n    Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.\n    ",
+    "description": "Read a team's outcome, parent link, existing attention signals, effort total and next actors.\n\n    For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep\n    only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.\n    Scoped reads ask to bypass the cache by default. Set force=True to ask on any read; the server\n    allows one forced observation per team per ten seconds. Check the returned observation timestamp.\n    Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {
@@ -421,6 +433,18 @@ export const manifest = [
           ],
           "default": null,
           "title": "Work Item Id"
+        },
+        "force": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Force"
         }
       },
       "required": [
@@ -454,7 +478,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_launch_team",
-    "description": "Launch an Agent Team preset.\n\n    Call synth_city_plan_team_launch first and pass its plan_hash as\n    confirm_plan_hash. Forced respawn and force_without_plan require an\n    operator and are not available through this agent tool. Launch behavior\n    uses the per-provider launch_options accepted by synth_city_create_team;\n    validation errors include machine-readable\n    block_code values when available.\n    ",
+    "description": "Team launch is a Director action. Launch from the UI or operator API.\n\n    Eligible Mail sessions can call synth_city_plan_team_launch to prepare a\n    plan for the Director to review. The server refuses an Agent Mail launch.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {
@@ -705,6 +729,15 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_list_campaign_design_reviews",
+    "description": "List current campaign feature reviews for an independent verifier.\n\n    Use the repository's integration branch and preview instructions. If no recipe is set,\n    follow the repository's own instructions. Run the preview separately from this tool.\n    ",
+    "inputSchema": {
+      "properties": {},
+      "title": "synth_city_list_campaign_design_reviewsArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_list_scope_revisions",
     "description": "List safe continuation authority history for one work item.",
     "inputSchema": {
@@ -788,7 +821,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_plan_team_launch",
-    "description": "Plan an Agent Team launch and return the plan_hash required by\n    synth_city_launch_team. Agent sessions cannot include disabled slots or force\n    replacement of a running session; those options require an operator.",
+    "description": "Prepare an Agent Team launch plan and return its plan_hash.\n\n    An eligible Mail session can plan. A Director reviews the plan and launches\n    from the UI or operator API. Disabled slots and forced respawn require an operator.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {
@@ -1124,8 +1157,70 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_record_campaign_design_verdict",
+    "description": "Record a verdict for the exact integration build you reviewed.\n\n    Describe how you ran the preview. For each configured viewport use evidence with\n    kind screenshot, viewport width, and a stable HTTPS url. Use kind output and a\n    stable HTTPS url for nonvisual evidence. Findings have element, kind, severity\n    (minor, major, or blocking), and detail. Use a finding for each differs or missing\n    element. Evidence links and descriptions must be safe to share with the campaign.\n    ",
+    "inputSchema": {
+      "properties": {
+        "review_id": {
+          "title": "Review Id",
+          "type": "integer"
+        },
+        "head_sha": {
+          "title": "Head Sha",
+          "type": "string"
+        },
+        "verdict": {
+          "enum": [
+            "matches",
+            "differs",
+            "missing"
+          ],
+          "title": "Verdict",
+          "type": "string"
+        },
+        "run_notes": {
+          "title": "Run Notes",
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "findings": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Findings"
+        }
+      },
+      "required": [
+        "review_id",
+        "head_sha",
+        "verdict",
+        "run_notes",
+        "evidence"
+      ],
+      "title": "synth_city_record_campaign_design_verdictArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_record_head_review",
-    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    ",
+    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1151,6 +1246,34 @@ export const manifest = [
         "evidence_url": {
           "title": "Evidence Url",
           "type": "string"
+        },
+        "cause": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cause"
+        },
+        "corrections": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Corrections"
         }
       },
       "required": [
@@ -1167,7 +1290,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_record_revision_review",
-    "description": "Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.\n\n    This fact grants no source, readiness or merge authority. Link the source review;\n    a separate current-Leader settlement must act on it.\n    ",
+    "description": "Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.\n\n    This fact grants no source, readiness or merge authority. Link the source review;\n    a separate current-Leader settlement must act on it. For changes required,\n    choose a cause from the review binding. On acceptance, corrections can name\n    earlier findings with review_kind, review_id and an optional regression_test.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1198,6 +1321,34 @@ export const manifest = [
           "default": "changes_required",
           "title": "Verdict",
           "type": "string"
+        },
+        "cause": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cause"
+        },
+        "corrections": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Corrections"
         }
       },
       "required": [
@@ -1341,7 +1492,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_report_dispatch_status",
-    "description": "Report progress on a GitHub issue dispatched by Albiex Synth City.\n\n    status is one of: triaging, ack_received, in_progress, pr_ready (with\n    head_ref), pr_opened (with pr_number), handoff_initiated (with\n    reassign_to_slot_id), handoff_accepted, blocked, continuation_completed,\n    diagnostic_completed, workspace_released. Both completion statuses require\n    revision, dispatch_nonce, current_head_sha, summary, evidence, and lease_token.\n    diagnostic_completed is accepted only after the PR tree is restored exactly to\n    the approved diagnostic baseline. Never send both head_ref and pr_number. Report\n    ack_received only after the designated\n    leader records an explicit approved decision with synth_city_approve_work_item;\n    prose replies are not approval. Called by the owner slot the brain dispatched\n    the issue to. Include work_item_id and lease_token from your bootstrap prompt.\n    ",
+    "description": "Report progress on a GitHub issue dispatched by Albiex Synth City.\n\n    status is one of: triaging, ack_received, in_progress, pr_ready (with\n    head_ref), pr_opened (with pr_number), handoff_initiated (with\n    reassign_to_slot_id), handoff_accepted, handoff_withdrawn, blocked, continuation_completed,\n    diagnostic_completed, workspace_released. Both completion statuses require\n    revision, dispatch_nonce, current_head_sha, summary, evidence, and lease_token.\n    diagnostic_completed is accepted only after the PR tree is restored exactly to\n    the approved diagnostic baseline. Never send both head_ref and pr_number. Report\n    ack_received only after the designated\n    leader records an explicit approved decision with synth_city_approve_work_item;\n    prose replies are not approval. The current Leader uses handoff_withdrawn\n    with the work item id to withdraw a queued handoff. Other reports use the\n    authorized owner or target and the lease token when required.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1877,6 +2028,33 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_set_issue_difficulty",
+    "description": "Set the GitHub issue difficulty during triage as the current Leader.\n\n    A Director, bound Supervisor, or direct GitHub selection is protected.\n    Successful writes return the difficulty and its Factory actor provenance.\n    ",
+    "inputSchema": {
+      "properties": {
+        "work_item_id": {
+          "title": "Work Item Id",
+          "type": "integer"
+        },
+        "difficulty": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "title": "Difficulty",
+          "type": "string"
+        }
+      },
+      "required": [
+        "work_item_id",
+        "difficulty"
+      ],
+      "title": "synth_city_set_issue_difficultyArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_settle_accepted_revision",
     "description": "Current Leader completes a submitted revision from a current independent ACCEPTED review.\n\n    Every required job must be successful at the exact head with GitHub Actions provenance.\n    This does not mark the PR ready, merge, lift a pause or HOLD, waive a prohibition,\n    change policy or budgets, release a lease or approve source.\n    ",
     "inputSchema": {
@@ -1905,6 +2083,37 @@ export const manifest = [
         "reason"
       ],
       "title": "synth_city_settle_accepted_revisionArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "synth_city_submit_campaign_summary",
+    "description": "Submit checked findings to a campaign pace request addressed to you.\n\n    Send 1\u201312 findings with a title, Markdown reading, 1\u20136 figures and optional section anchor links.\n    A figure has a catalog path, value and unit. Use catalog units for exact values, or convert seconds\n    to minutes/hours and fractions to percent. Converted values may differ by at most half a unit of\n    the last written decimal digit, inclusive. Use a decimal string to preserve trailing zeros.\n    Unknown and mismatched figures are refused together. Replaying the same content is safe.\n    ",
+    "inputSchema": {
+      "properties": {
+        "request_id": {
+          "title": "Request Id",
+          "type": "integer"
+        },
+        "snapshot_version": {
+          "title": "Snapshot Version",
+          "type": "integer"
+        },
+        "findings": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Findings",
+          "type": "array"
+        }
+      },
+      "required": [
+        "request_id",
+        "snapshot_version",
+        "findings"
+      ],
+      "title": "synth_city_submit_campaign_summaryArguments",
       "type": "object"
     }
   },
@@ -1944,7 +2153,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_update_team_campaign",
-    "description": "Replace campaign metadata. Use null to clear either field.\n\n    backlog_milestone is an exact GitHub milestone title.\n    Each planned decision has text and state: later, now, or done.\n    The caller supplies the Director key for this call.\n    The tool never loads, stores, logs, returns, or publishes the key.\n    A session key grants no authority for this write.\n    ",
+    "description": "Campaign metadata must be updated from the UI.\n\n    This tool sends the request as Agent Mail for an audited refusal. The legacy\n    Director key argument is ignored.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {

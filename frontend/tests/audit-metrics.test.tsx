@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { AuditMetricsPage } from "@/features/factory/AuditMetricsPanel";
 import type { AuditEventPage, MetricsWindow } from "@/features/factory/auditApi";
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from "@/features/agent-teams/operatorAuth";
@@ -53,6 +53,8 @@ function stubFetch(keys?: KeyList) {
     // The page table reads. The "Needs a look" refusal reads (#520) carry event_kind.
     audit: () => calls.filter((call) => call.url.pathname.endsWith("/factory/audit-events")
       && !call.url.searchParams.has("event_kind")),
+    changes: () => calls.filter((call) => call.url.pathname.endsWith("/factory/audit-events")
+      && call.url.searchParams.get("event_kind") === "policy_change"),
     refusals: () => calls.filter((call) => call.url.pathname.endsWith("/factory/audit-events")
       && call.url.searchParams.get("event_kind") === "continuation_request"),
   };
@@ -152,7 +154,32 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("AuditMetricsPage at the HTTP boundary", () => {
+describe("AuditMetricsPage at the HTTP boundary", () => { // invariant
+  it("bounds campaign change events by team and start/end without filtering safe metrics", async () => {
+    const stub = stubFetch();
+    const from = "2026-11-22T00:00:00Z";
+    const to = "2026-11-28T11:40:00Z";
+    window.history.replaceState({}, "", `/insights/audit?campaignTeam=9&campaignFrom=${from}&campaignTo=${to}#events`);
+    setOperatorToken("synthetic-operator");
+    try {
+      render(<AuditMetricsPage />);
+      await waitFor(() => expect(stub.metrics()).toHaveLength(1));
+      expect(stub.metrics()[0].url.searchParams.has("team_id")).toBe(false);
+      stub.metrics()[0].respond(windowBody("campaign"));
+      await waitFor(() => expect(stub.changes()).toHaveLength(1));
+      const { url, headers } = stub.changes()[0];
+      expect(url.searchParams.get("team_id")).toBe("9");
+      expect(url.searchParams.get("occurred_after")).toBe(from);
+      expect(url.searchParams.get("occurred_before")).toBe(to);
+      expect(headers["X-Synth-City-Operator-Token"]).toBe("synthetic-operator");
+      expect(stub.audit()).toHaveLength(0);
+      stub.changes()[0].respond(eventsBody("campaign"));
+      expect(await screen.findByText(/Showing configuration changes in the campaign window/)).toBeInTheDocument();
+    } finally {
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
   it("renders metrics, coverage, explanations and named safe snapshot values", async () => {
     const stub = stubFetch();
     setOperatorToken("synthetic-operator");
@@ -187,7 +214,7 @@ describe("AuditMetricsPage at the HTTP boundary", () => {
     fireEvent.click(within(summary).getByRole("button", { name: "About: Delivered" }));
     expect(within(summary).getByText(/a merged pull request, or a trusted acceptance/)).toBeInTheDocument();
     expect(within(summary).getByRole("link", { name: "audit and metrics guide" }))
-      .toHaveAttribute("href", expect.stringContaining("docs/guide/factory-audit-and-metrics.md"));
+      .toHaveAttribute("href", "https://albiex.org/docs/guide/factory-audit-and-metrics");
 
     expect(screen.getByText("note mount")).toBeInTheDocument();
     expect(screen.getByText(/reason mount/)).toBeInTheDocument();
@@ -463,16 +490,6 @@ describe("AuditMetricsPage at the HTTP boundary", () => {
     expect(screen.getByLabelText("Repository")).toBeDisabled();
   });
 
-  it("enables the Team and Repository selects once the key options have loaded", async () => {
-    const stub = stubFetch();
-    setOperatorToken("synthetic-operator");
-    await mountWith(stub);
-    await screen.findByRole("option", { name: "Team A" }, { timeout: 3000 });
-    expect(screen.getByLabelText("Team")).toBeEnabled();
-    expect(screen.getByLabelText("Repository")).toBeEnabled();
-    expect(screen.queryByText("Unlock events to choose a team or repository.")).not.toBeInTheDocument();
-  });
-
   it("opens with a stored key and loads the events with no dialog (#515)", async () => {
     const stub = stubFetch();
     setOperatorToken("synthetic-operator");
@@ -541,7 +558,7 @@ describe("AuditMetricsPage at the HTTP boundary", () => {
     }
   });
 
-  it("filters with Team, Repository and Window selects, not typed keys (#516)", async () => {
+  it("filters with Team, Repository and Window selects, not typed keys, and enables the selects once the key options have loaded (#516)", async () => {
     const stub = stubFetch();
     setOperatorToken("synthetic-operator");
     await mountWith(stub);
@@ -553,6 +570,10 @@ describe("AuditMetricsPage at the HTTP boundary", () => {
     }
     const windowOptions = within(screen.getByRole("combobox", { name: "Window" })).getAllByRole("option");
     expect(windowOptions.map((option) => option.textContent)).toEqual(["Last 7 days", "Last 30 days", "Since recording started"]);
+    await screen.findByRole("option", { name: "Team A" }, { timeout: 3000 });
+    expect(screen.getByLabelText("Team")).toBeEnabled();
+    expect(screen.getByLabelText("Repository")).toBeEnabled();
+    expect(screen.queryByText("Unlock events to choose a team or repository.")).not.toBeInTheDocument();
   });
 
   it("applies a Window choice at once to the metrics, the events and the refusal read", async () => {
@@ -572,7 +593,7 @@ describe("AuditMetricsPage at the HTTP boundary", () => {
     expect(screen.getByLabelText("Window")).toHaveValue("last30");
   });
 
-  it("lists deleted teams with their date and keeps two teams of one name apart", async () => {
+  it("lists deleted teams with their date, keeps two teams of one name apart, and shows a plain empty state for a team with no recorded event", async () => {
     const stub = stubFetch({
       teams: [
         { context_key: "team:new", display_name: "Retired crew", retired_at: null, event_count: 0, current: true },
@@ -596,26 +617,25 @@ describe("AuditMetricsPage at the HTTP boundary", () => {
     await waitFor(() => expect(stub.metrics()).toHaveLength(2));
     expect(stub.metrics()[1].url.searchParams.get("team_context_key")).toBe("team:old");
     expect(screen.queryByText(/team:old/)).not.toBeInTheDocument();
-  });
+    cleanup();
 
-  it("shows a plain empty state for a team that has no recorded event", async () => {
-    const stub = stubFetch({
+    const fresh = stubFetch({
       teams: [{ context_key: null, display_name: "Fresh crew", retired_at: null, event_count: 0, current: true }],
       repositories: [],
     });
     setOperatorToken("synthetic-operator");
-    await mountWith(stub);
+    await mountWith(fresh);
     await screen.findByRole("option", { name: "Fresh crew" });
     const value = (screen.getByRole("option", { name: "Fresh crew" }) as HTMLOptionElement).value;
     fireEvent.change(screen.getByLabelText("Team"), { target: { value } });
-    await waitFor(() => expect(stub.metrics()).toHaveLength(2));
+    await waitFor(() => expect(fresh.metrics()).toHaveLength(2));
     // The request carries a choice that matches no event, never an empty filter that matches every team.
-    expect(stub.metrics()[1].url.searchParams.get("team_context_key")).toMatch(/^no-events:/);
+    expect(fresh.metrics()[1].url.searchParams.get("team_context_key")).toMatch(/^no-events:/);
     expect(await screen.findByText("No recorded events for this team yet.")).toBeInTheDocument();
   });
 
-  it.each(["Escape", "Cancel"])("restores focus to the Unlock events button after %s closes the token dialog (R11)",
-    async (dismissal) => {
+  it("restores focus to the Unlock events button after Escape or Cancel closes the token dialog (R11)", async () => {
+    for (const dismissal of ["Escape", "Cancel"]) {
       const stub = stubFetch();
       render(<AuditMetricsPage />);
       await waitFor(() => expect(stub.metrics()).toHaveLength(1));
@@ -635,7 +655,9 @@ describe("AuditMetricsPage at the HTTP boundary", () => {
       }
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
       await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unlock events" })));
-    });
+      cleanup();
+    }
+  });
 
   it("labels each retained result with its own identity after a transient failure", async () => {
     const stub = stubFetch();
@@ -667,7 +689,7 @@ describe("AuditMetricsPage at the HTTP boundary", () => {
       "synthetic metrics failure", "synthetic audit failure"]);
   });
 
-  describe("protected results after a cancelled or refused key (#659)", () => {
+  describe("protected results after a cancelled or refused key (#659)", () => { // invariant
     const hidden = () => {
       expect(screen.queryByText(/mount-event/)).not.toBeInTheDocument();
       expect(screen.queryByText(/Total audit events/)).not.toBeInTheDocument();

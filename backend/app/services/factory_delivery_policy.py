@@ -6,8 +6,9 @@ from copy import deepcopy
 from sqlalchemy import JSON, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import GithubDeliveryPolicyEvent, GithubWorkItem, TeamGithubScope
-from app.models.schemas import FactoryDeliveryPolicy
+from app.config import settings
+from app.models.database import AgentTeamPreset, GithubDeliveryPolicyEvent, GithubWorkItem, TeamGithubScope
+from app.models.schemas import DeliveryRequiredCheck, FactoryDeliveryPolicy
 
 
 def scope_policy(scope: TeamGithubScope) -> FactoryDeliveryPolicy:
@@ -19,6 +20,18 @@ def effective_policy(item: GithubWorkItem, scope: TeamGithubScope) -> FactoryDel
     value = item.delivery_policy if item.delivery_policy is not None else (
         {} if item.dispatch_nonce else scope.delivery_policy or {})
     return FactoryDeliveryPolicy.model_validate(value)
+
+
+def owner_contact_windows(
+    preset: AgentTeamPreset | None, policy: FactoryDeliveryPolicy | None = None,
+) -> tuple[int, int]:
+    """Return idle and grace seconds from the attempt, team or live installation defaults."""
+    team_idle = preset.github_owner_idle_timeout_seconds if preset is not None else None
+    team_grace = preset.github_nudge_grace_seconds if preset is not None else None
+    return (
+        (policy.owner_idle_seconds if policy else None) or team_idle or settings.github_owner_idle_timeout_seconds,
+        (policy.owner_nudge_grace_seconds if policy else None) or team_grace or settings.github_nudge_grace_seconds,
+    )
 
 
 def policy_context(item: GithubWorkItem) -> tuple:
@@ -97,13 +110,27 @@ async def adopt_attempt_policy(db: AsyncSession, item: GithubWorkItem, scope: Te
     return True
 
 
+def _matches_required_run(check: dict, required: DeliveryRequiredCheck, head_sha: str | None) -> bool:
+    app = check.get("app")
+    return bool(head_sha) and check.get("head_sha") == head_sha and check.get("name") == required.name and (
+        isinstance(app, dict) and app.get("slug") == required.app_slug
+    )
+
+
+def check_runs_for_policy(policy: FactoryDeliveryPolicy, checks: list[dict],
+                          head_sha: str | None) -> list[dict]:
+    """Keep legacy checks or select the exact runs used by named requirements."""
+    if not policy.required_checks:
+        return checks
+    return [check for check in checks if any(
+        _matches_required_run(check, required, head_sha) for required in policy.required_checks)]
+
+
 def required_check_blockers(policy: FactoryDeliveryPolicy, checks: list[dict],
                             head_sha: str | None) -> list[str]:
     blockers = []
     for required in policy.required_checks:
-        rows = [row for row in checks if row.get("name") == required.name
-                and (row.get("app") or {}).get("slug") == required.app_slug
-                and row.get("head_sha") == head_sha]
+        rows = [row for row in checks if _matches_required_run(row, required, head_sha)]
         if not rows:
             blockers.append(f"{required.name}: missing")
         elif any(row.get("status") != "completed" or row.get("conclusion") != "success"

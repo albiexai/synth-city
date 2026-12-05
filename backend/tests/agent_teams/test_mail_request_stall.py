@@ -7,6 +7,7 @@ Native activity is faked in every test; none reads /proc or depends on a host PI
 import asyncio
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -38,9 +39,11 @@ from app.services.mail_request_stall_service import MailRequestStallService
 THRESHOLD = 1200
 
 
-@pytest_asyncio.fixture
-async def db(tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stall.db'}")
+@asynccontextmanager
+async def fresh_db(directory):
+    """A database of its own at ``directory / 'stall.db'``, for one variant of a folded test."""
+    directory.mkdir(parents=True, exist_ok=True)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{directory / 'stall.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:
@@ -48,6 +51,12 @@ async def db(tmp_path):
             yield session
     finally:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with fresh_db(tmp_path) as session:
+        yield session
 
 
 @pytest.fixture(autouse=True)
@@ -112,33 +121,81 @@ def ids(view):
     return [item.request_id for item in view.items]
 
 
+@pytest.mark.asyncio
+async def test_work_item_request_view_keeps_linked_and_unbound_requests(db):
+    team, (sender, recipient, other_recipient) = await make_team(db)
+    target, other = 101, 102
+    own = await add_request(db, sender, recipient, payload={"work_item_id": target})
+    unbound = await add_request(db, sender, recipient, kind="handoff")
+    legacy = await add_request(db, sender, recipient, payload={"work_item_id": str(other)})
+    unrelated = await add_request(db, sender, other_recipient, payload={"work_item_id": other})
+    await db.commit()
+    own_id = own.id
+    own_ids = {own.id, unbound.id, legacy.id}
+    unrelated_id = unrelated.id
+    team_id = team.id
+    native_states = states((sender, recipient, other_recipient))
+    stall = MailRequestStallService()
+    observed = await stall.observe(db, team_id, now=datetime.now(timezone.utc),
+        native_states=native_states, native_ok=True, work_item_id=target)
+    assert observed.complete
+    assert set(ids(observed)) == own_ids
+    full = await observe(db, await db.get(AgentTeamPreset, team_id), native_states)
+    assert full.complete
+    assert set(ids(full)) == own_ids | {unrelated_id}
+
+    initial_fence = await stall.request_fence(db, team_id, target)
+    await add_reply(db, other_recipient, unrelated_id)
+    await db.commit()
+    assert await stall.request_fence(db, team_id, target) == initial_fence
+    await add_reply(db, recipient, own_id)
+    await db.commit()
+    assert await stall.request_fence(db, team_id, target) != initial_fence
+
+
 # --- threshold and recipient state -----------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age,reported", [(THRESHOLD - 1, False), (THRESHOLD, True), (THRESHOLD + 1, True)])
-async def test_threshold_edges(db, age, reported):
+async def test_threshold_is_inclusive_and_follows_the_setting(tmp_path, monkeypatch):
+    # Scenario: the default threshold's edges, then four configured thresholds, each on a database of its own
+    # (was test_threshold_edges[3 cases] and test_threshold_follows_the_setting[4 cases]).
     # A fixed clock, so the age is exact: one second below does not count, equal counts.
-    now = datetime.now(timezone.utc)
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1], age=age, base=now.replace(tzinfo=None))
-    await db.commit()
-    view = await observe(db, team, states(people), now=now)
-    assert (ids(view) == [request.id]) is reported
-    assert view.complete is True and view.reason is None
+    edges = [(None, THRESHOLD - 1, False), (None, THRESHOLD, True), (None, THRESHOLD + 1, True)]
+    configured = [(60, 61, True), (60, 59, False), (3600, 1300, False), (3600, 3601, True)]
+    for n, (seconds, age, reported) in enumerate(edges + configured):
+        variant = f"seconds={seconds} age={age}"
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context() as mp:
+                if seconds is not None:
+                    mp.setattr(settings, "mail_request_unanswered_seconds", seconds)
+                now = datetime.now(timezone.utc)
+                team, people = await make_team(db)
+                request = await add_request(db, people[0], people[1], age=age, base=now.replace(tzinfo=None))
+                await db.commit()
+                view = await observe(db, team, states(people), now=now)
+                assert (ids(view) == [request.id]) is reported, variant
+                if seconds is None:
+                    assert view.complete is True and view.reason is None, variant
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("seconds,age,reported", [(60, 61, True), (60, 59, False), (3600, 1300, False), (3600, 3601, True)])
-async def test_threshold_follows_the_setting(db, monkeypatch, seconds, age, reported):
-    monkeypatch.setattr(settings, "mail_request_unanswered_seconds", seconds)
+async def test_unanswered_request_uses_only_its_teams_override(db):
     now = datetime.now(timezone.utc)
     team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1], age=age, base=now.replace(tzinfo=None))
+    other, other_people = await make_team(db, name="Other")
+    request = await add_request(db, people[0], people[1], age=120, base=now.replace(tzinfo=None))
+    await add_request(db, other_people[0], other_people[1], age=120, base=now.replace(tzinfo=None))
+    team.mail_request_unanswered_seconds = 60
     await db.commit()
-    view = await observe(db, team, states(people), now=now)
-    assert (ids(view) == [request.id]) is reported
+    assert ids(await observe(db, team, states(people), now=now)) == [request.id]
+    assert ids(await observe(db, other, states(other_people), now=now)) == []
+    team.mail_request_unanswered_seconds = None
+    await db.commit()
+    assert ids(await observe(db, team, states(people), now=now)) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_setting_defaults_to_twenty_minutes_and_is_bounded():
     from app.config import Settings
@@ -150,37 +207,39 @@ async def test_the_setting_defaults_to_twenty_minutes_and_is_bounded():
         Settings(mail_request_unanswered_seconds=86401)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state,reported,reason", [
-    ("idle", True, None), ("working", False, None), ("stopped", False, "native_unknown"),
-    ("unknown", False, "native_unknown")])
-async def test_recipient_native_state(db, state, reported, reason):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.commit()
-    view = await observe(db, team, states(people, p1=state))
-    assert (ids(view) == [request.id]) is reported
-    assert view.reason == reason and view.complete is (reason is None)
+async def test_recipient_native_state_classifies_the_request(tmp_path):
+    # Scenario: an idle, working, stopped and unknown recipient, then a missing slot, a failed native read and an
+    # unbound member, each state on a database of its own (was test_recipient_native_state[4 cases] and
+    # test_a_missing_slot_binding_and_a_failed_native_read_are_unknown).
+    for state, reported, reason in (("idle", True, None), ("working", False, None),
+                                    ("stopped", False, "native_unknown"), ("unknown", False, "native_unknown")):
+        async with fresh_db(tmp_path / state) as db:
+            team, people = await make_team(db)
+            request = await add_request(db, people[0], people[1])
+            await db.commit()
+            view = await observe(db, team, states(people, p1=state))
+            assert (ids(view) == [request.id]) is reported, state
+            assert view.reason == reason and view.complete is (reason is None), state
+    async with fresh_db(tmp_path / "missing") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        await db.commit()
+        missing = states(people)
+        missing.pop(people[1].slot.id)
+        view = await observe(db, team, missing)
+        assert view.items == [] and view.reason == "native_unknown" and not view.complete
+        view = await observe(db, team, states(people), ok=False)
+        assert view.items == [] and view.reason == "native_unknown" and not view.complete
+        people[1].member.team_slot_id = None
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert view.items == [] and view.reason == "native_unknown"
+        assert request.id
 
 
-@pytest.mark.asyncio
-async def test_a_missing_slot_binding_and_a_failed_native_read_are_unknown(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.commit()
-    missing = states(people)
-    missing.pop(people[1].slot.id)
-    view = await observe(db, team, missing)
-    assert view.items == [] and view.reason == "native_unknown" and not view.complete
-    view = await observe(db, team, states(people), ok=False)
-    assert view.items == [] and view.reason == "native_unknown" and not view.complete
-    people[1].member.team_slot_id = None
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.items == [] and view.reason == "native_unknown"
-    assert request.id
-
-
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_binding_that_changes_during_the_reads_is_not_a_stable_observation(db):
     team, people = await make_team(db)
@@ -204,6 +263,7 @@ async def test_a_binding_that_changes_during_the_reads_is_not_a_stable_observati
 
 # --- who and what counts ----------------------------------------------------------------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_only_requests_addressed_to_this_team_count(db):
     team, people = await make_team(db, "Mine")
@@ -246,6 +306,7 @@ async def test_a_request_pending_for_thirty_days_is_still_reported(db):
 
 # --- clearing ---------------------------------------------------------------------------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_only_the_addressed_recipients_plain_reply_clears_a_root_request(db):
     team, people = await make_team(db)
@@ -277,16 +338,34 @@ async def test_an_explicit_answer_leaves_pending_and_clears(db):
     assert (await observe(db, team, states(people))).items == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_legacy_nested_reply_by_the_recipient_clears_the_root_request(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.flush()
-    nested_follow_up = await add_reply(db, people[0], request.id)       # requester's reply under the request
-    await add_reply(db, people[1], nested_follow_up.id)                 # recipient replies under that reply
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.items == [] and view.complete is True
+async def test_a_legacy_reply_by_the_addressee_clears_at_any_depth(tmp_path):
+    # Scenario: the addressee's reply one level under the requester's reply, then at depth 2, 5 and 20 beside 40
+    # unrelated replies, each on a database of its own (was
+    # test_a_legacy_nested_reply_by_the_recipient_clears_the_root_request and
+    # test_a_legacy_reply_at_any_depth_clears_even_when_the_sender_has_many_other_replies[3 cases]).
+    async with fresh_db(tmp_path / "nested") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        await db.flush()
+        nested_follow_up = await add_reply(db, people[0], request.id)       # requester's reply under the request
+        await add_reply(db, people[1], nested_follow_up.id)                 # recipient replies under that reply
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert view.items == [] and view.complete is True
+    for depth in (2, 5, 20):
+        async with fresh_db(tmp_path / f"depth-{depth}") as db:
+            team, people = await make_team(db)
+            request = await add_request(db, people[0], people[1])
+            unrelated = await add_reply(db, people[2], None)
+            await db.flush()
+            for _ in range(40):
+                await add_reply(db, people[1], unrelated.id)   # the addressee's unrelated replies, older than the chain
+            await reply_chain(db, request, people, depth, bottom=people[1])
+            await db.commit()
+            view = await observe(db, team, states(people))
+            assert view.items == [] and view.complete is True and view.reason is None, depth
 
 
 @pytest.mark.asyncio
@@ -303,6 +382,7 @@ async def test_a_reply_that_is_not_part_of_the_requests_thread_neither_clears_no
 
 # --- exact-target answers never clear another request (#752, V1 finding 1) ---------------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_answer_to_a_nested_request_does_not_clear_the_root_request(db):
     team, people = await make_team(db)
@@ -321,95 +401,113 @@ async def test_an_answer_to_a_nested_request_does_not_clear_the_root_request(db)
     assert ids(view) == [root.id] and view.complete is True and view.reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_legacy_row_that_resolves_another_request_does_not_clear_but_the_same_row_without_it_does(db):
-    team, people = await make_team(db)
-    keyed, plain = (await add_request(db, people[0], people[1]), await add_request(db, people[0], people[1]))
-    await db.flush()
-    for root, payload in ((keyed, {"resolves_request_id": 999}), (plain, None)):
-        # A requester's reply under the request, then the recipient's answer stored under that reply.
-        intermediate = await add_reply(db, people[0], root.id)
-        db.add(MailMessage(kind="answer", sender_member_id=people[1].id, thread_root_id=intermediate.id,
-                           payload=payload, body_markdown="reply", audience_type="member",
+async def test_a_keyed_answer_never_clears_and_an_unkeyed_one_does(tmp_path):
+    # Scenario: a keyed and a plain legacy answer under an intermediate reply; plain, unkeyed and keyed canonical
+    # replies; a keyed answer at depth 6; each on a database of its own (was
+    # test_a_legacy_row_that_resolves_another_request_does_not_clear_but_the_same_row_without_it_does,
+    # test_plain_and_unkeyed_canonical_replies_still_clear_and_a_keyed_one_does_not and
+    # test_a_keyed_answer_at_depth_never_clears).
+    async with fresh_db(tmp_path / "legacy-row") as db:
+        team, people = await make_team(db)
+        keyed, plain = (await add_request(db, people[0], people[1]), await add_request(db, people[0], people[1]))
+        await db.flush()
+        for root, payload in ((keyed, {"resolves_request_id": 999}), (plain, None)):
+            # A requester's reply under the request, then the recipient's answer stored under that reply.
+            intermediate = await add_reply(db, people[0], root.id)
+            db.add(MailMessage(kind="answer", sender_member_id=people[1].id, thread_root_id=intermediate.id,
+                               payload=payload, body_markdown="reply", audience_type="member",
+                               audience_id=str(people[1].id)))
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert ids(view) == [keyed.id] and view.complete is True
+    async with fresh_db(tmp_path / "canonical") as db:
+        team, people = await make_team(db)
+        plain, unkeyed, keyed = [await add_request(db, people[0], people[1]) for _ in range(3)]
+        await db.flush()
+        await add_reply(db, people[1], plain.id)
+        await add_reply(db, people[1], unkeyed.id, kind="answer")
+        db.add(MailMessage(kind="answer", sender_member_id=people[1].id, thread_root_id=keyed.id,
+                           payload={"resolves_request_id": 999}, body_markdown="reply", audience_type="member",
                            audience_id=str(people[1].id)))
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert ids(view) == [keyed.id] and view.complete is True
-
-
-@pytest.mark.asyncio
-async def test_plain_and_unkeyed_canonical_replies_still_clear_and_a_keyed_one_does_not(db):
-    team, people = await make_team(db)
-    plain, unkeyed, keyed = [await add_request(db, people[0], people[1]) for _ in range(3)]
-    await db.flush()
-    await add_reply(db, people[1], plain.id)
-    await add_reply(db, people[1], unkeyed.id, kind="answer")
-    db.add(MailMessage(kind="answer", sender_member_id=people[1].id, thread_root_id=keyed.id,
-                       payload={"resolves_request_id": 999}, body_markdown="reply", audience_type="member",
-                       audience_id=str(people[1].id)))
-    await db.commit()
-    assert ids(await observe(db, team, states(people))) == [keyed.id]
+        await db.commit()
+        assert ids(await observe(db, team, states(people))) == [keyed.id]
+    async with fresh_db(tmp_path / "depth") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        await db.flush()
+        await reply_chain(db, request, people, 6, bottom=people[1], keyed=True)
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert ids(view) == [request.id] and view.complete is True
 
 
 # --- legacy nested requests -------------------------------------------------------------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_nested_pending_requests_are_never_entries_and_make_the_view_ambiguous(db):
-    team, people = await make_team(db)
-    root = await add_request(db, people[0], people[1], kind="message", status=None, age=10)
-    first = await add_request(db, people[0], people[1], thread=root.id)
-    second = await add_request(db, people[0], people[1], thread=root.id)
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.items == []
-    assert view.reason == "ambiguous_legacy_request" and view.complete is False
-    # A plain reply by the addressed member cannot prove which nested request it answers.
-    await add_reply(db, people[1], root.id)
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.items == [] and view.reason == "ambiguous_legacy_request"
-    # An explicit answer naming one request resolves only that request.
-    await agent_mail_service.send_message(db, MailMessageCreate(
-        kind="answer", sender_member_id=people[1].id, thread_root_id=first.id, body_markdown="First."),
-        auto_nudge=False)
-    assert (await db.get(MailMessage, first.id)).request_status == "answered"
-    assert (await db.get(MailMessage, second.id)).request_status == "pending"
-    view = await observe(db, team, states(people))
-    assert view.reason == "ambiguous_legacy_request"
-    await agent_mail_service.send_message(db, MailMessageCreate(
-        kind="answer", sender_member_id=people[1].id, thread_root_id=second.id, body_markdown="Second."),
-        auto_nudge=False)
-    view = await observe(db, team, states(people))
-    assert view.complete is True and view.reason is None
-
-
-@pytest.mark.asyncio
-async def test_a_root_request_with_a_nested_one_clears_the_root_only(db):
-    team, people = await make_team(db)
-    root = await add_request(db, people[0], people[1])
-    nested = await add_request(db, people[0], people[1], thread=root.id)
-    await db.commit()
-    await add_reply(db, people[1], root.id)
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.items == [] and view.reason == "ambiguous_legacy_request"
-    assert (await db.get(MailMessage, nested.id)).request_status == "pending"
+async def test_nested_pending_requests_keep_the_view_ambiguous(tmp_path):
+    # Scenario: two nested requests under a plain root, then a root request with one nested request, each on a
+    # database of its own (was test_nested_pending_requests_are_never_entries_and_make_the_view_ambiguous and
+    # test_a_root_request_with_a_nested_one_clears_the_root_only).
+    async with fresh_db(tmp_path / "two-nested") as db:
+        team, people = await make_team(db)
+        root = await add_request(db, people[0], people[1], kind="message", status=None, age=10)
+        first = await add_request(db, people[0], people[1], thread=root.id)
+        second = await add_request(db, people[0], people[1], thread=root.id)
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert view.items == []
+        assert view.reason == "ambiguous_legacy_request" and view.complete is False
+        # A plain reply by the addressed member cannot prove which nested request it answers.
+        await add_reply(db, people[1], root.id)
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert view.items == [] and view.reason == "ambiguous_legacy_request"
+        # An explicit answer naming one request resolves only that request.
+        await agent_mail_service.send_message(db, MailMessageCreate(
+            kind="answer", sender_member_id=people[1].id, thread_root_id=first.id, body_markdown="First."),
+            auto_nudge=False)
+        assert (await db.get(MailMessage, first.id)).request_status == "answered"
+        assert (await db.get(MailMessage, second.id)).request_status == "pending"
+        view = await observe(db, team, states(people))
+        assert view.reason == "ambiguous_legacy_request"
+        await agent_mail_service.send_message(db, MailMessageCreate(
+            kind="answer", sender_member_id=people[1].id, thread_root_id=second.id, body_markdown="Second."),
+            auto_nudge=False)
+        view = await observe(db, team, states(people))
+        assert view.complete is True and view.reason is None
+    async with fresh_db(tmp_path / "root-and-nested") as db:
+        team, people = await make_team(db)
+        root = await add_request(db, people[0], people[1])
+        nested = await add_request(db, people[0], people[1], thread=root.id)
+        await db.commit()
+        await add_reply(db, people[1], root.id)
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert view.items == [] and view.reason == "ambiguous_legacy_request"
+        assert (await db.get(MailMessage, nested.id)).request_status == "pending"
 
 
 # --- bounds and coverage ----------------------------------------------------------------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("count,complete,reason", [(64, True, None), (65, False, "candidate_limit")])
-async def test_candidate_bound(db, count, complete, reason):
-    team, people = await make_team(db)
-    for index in range(count):
-        # Not yet stalled: they are candidates but never entries, so only the bound matters.
-        await add_request(db, people[0], people[1], age=10 + index)
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.complete is complete and view.reason == reason and view.items == []
+async def test_candidate_bound(tmp_path):
+    # Scenario: 64 then 65 unresolved candidates, each on a database of its own (was 2 parametrized cases).
+    for count, complete, reason in ((64, True, None), (65, False, "candidate_limit")):
+        async with fresh_db(tmp_path / f"count-{count}") as db:
+            team, people = await make_team(db)
+            for index in range(count):
+                # Not yet stalled: they are candidates but never entries, so only the bound matters.
+                await add_request(db, people[0], people[1], age=10 + index)
+            await db.commit()
+            view = await observe(db, team, states(people))
+            assert view.complete is complete and view.reason == reason and view.items == [], count
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_entry_cap_reports_the_oldest_sixteen_and_counts_the_omitted(db):
     team, people = await make_team(db)
@@ -433,21 +531,38 @@ async def test_old_plain_answered_requests_never_hide_a_newer_unanswered_one(db)
     assert ids(view) == [newer.id] and view.complete is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_parent_with_the_probe_cap_of_children_is_unproven_not_a_no_reply(db):
+async def test_the_probe_cap_boundary(tmp_path):
+    # Scenario: 33 children (the cap) leave the deeper reply unproven; 32 children let it clear; each on a database
+    # of its own (was test_a_parent_with_the_probe_cap_of_children_is_unproven_not_a_no_reply and
+    # test_thirty_two_children_are_below_the_probe_cap_and_the_deeper_reply_clears).
     # Adapted: the sentinel is now the 33-row cap of one probe of the request's own thread.
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.flush()
-    first = await add_reply(db, people[0], request.id)
-    for _ in range(32):
-        await add_reply(db, people[0], request.id)         # 33 children by the requester under the request
-    await add_reply(db, people[1], first.id)               # the addressee's reply sits one level deeper
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.items == [] and view.reason == "reply_scan_limit" and not view.complete
+    async with fresh_db(tmp_path / "children-33") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        await db.flush()
+        first = await add_reply(db, people[0], request.id)
+        for _ in range(32):
+            await add_reply(db, people[0], request.id)         # 33 children by the requester under the request
+        await add_reply(db, people[1], first.id)               # the addressee's reply sits one level deeper
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert view.items == [] and view.reason == "reply_scan_limit" and not view.complete
+    async with fresh_db(tmp_path / "children-32") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        await db.flush()
+        first = await add_reply(db, people[0], request.id)
+        for _ in range(31):
+            await add_reply(db, people[0], request.id)         # 32 children: one below the probe cap
+        await add_reply(db, people[1], first.id)               # the addressee's reply, one level deeper
+        await db.commit()
+        view = await observe(db, team, states(people))
+        assert view.items == [] and view.complete is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_total_reply_budget_stops_before_claiming_no_reply(db):
     # Adapted: the shared 256 rows / 512 reads are spent by descents of the requests' own threads.
@@ -481,6 +596,7 @@ async def test_reason_priority_is_fixed(db):
     assert (await observe(db, team2, states(people2))).reason == "entry_limit"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_slow_observation_times_out_into_an_incomplete_view(db):
     team, people = await make_team(db)
@@ -513,6 +629,7 @@ def slow_phases(service, states_by_slot, native=0.0, mail=0.0):
     service._observe = mail_phase
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_native_and_mail_phases_share_one_deadline(db):
     team, people = await make_team(db)
@@ -525,6 +642,7 @@ async def test_native_and_mail_phases_share_one_deadline(db):
     assert view.items == [] and view.reason == "stall_timeout" and not view.complete
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_three_busy_unaddressed_members_do_not_break_a_recipient_fence(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -568,6 +686,7 @@ async def test_two_phases_inside_the_budget_are_complete_and_listed(db):
     assert ids(view) == [request.id] and view.complete is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_exhausted_budget_before_the_mail_phase_is_incomplete_and_leaves_no_transaction(db):
     from sqlalchemy import select
@@ -585,6 +704,7 @@ async def test_an_exhausted_budget_before_the_mail_phase_is_incomplete_and_leave
     assert not db.in_transaction()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_absolute_deadline_that_has_already_passed_is_the_incomplete_view(db):
     team, people = await make_team(db)
@@ -646,6 +766,7 @@ async def change_slot_session(db, person):
     await db.commit()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_stable_bound_addressee_is_listed_and_complete(db, monkeypatch):
     team, people = await make_team(db)
@@ -657,6 +778,7 @@ async def test_a_stable_bound_addressee_is_listed_and_complete(db, monkeypatch):
     assert ids(view) == [request.id] and view.complete is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_native_inputs_that_change_during_the_mail_reads_are_not_idle_evidence(db, monkeypatch):
     team, people = await make_team(db)
@@ -670,6 +792,7 @@ async def test_native_inputs_that_change_during_the_mail_reads_are_not_idle_evid
     assert view.items == [] and view.complete is False and view.reason == "fence_changed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_summary_also_revalidates_the_native_inputs_after_the_mail_reads(db, monkeypatch):
     from app.services.mail_request_stall_service import mail_request_stall_service
@@ -686,6 +809,7 @@ async def test_the_summary_also_revalidates_the_native_inputs_after_the_mail_rea
     assert not [item for item in summary.attention if item.code == "unanswered_request"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_summary_lists_a_stable_bound_addressee(db, monkeypatch):
     team, people = await make_team(db)
@@ -698,6 +822,7 @@ async def test_the_summary_lists_a_stable_bound_addressee(db, monkeypatch):
     assert [item.request_id for item in view.items] == [request_id] and view.complete is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_old_addressee_does_not_borrow_the_replacement_members_idle_session(db, monkeypatch):
     team, people = await make_team(db)
@@ -709,6 +834,7 @@ async def test_an_old_addressee_does_not_borrow_the_replacement_members_idle_ses
     assert request.id not in ids(view) and view.complete is False and view.reason == "native_unknown"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replaced_addressee_is_native_unknown_even_without_a_fence(db):
     team, people = await make_team(db)
@@ -718,6 +844,7 @@ async def test_a_replaced_addressee_is_native_unknown_even_without_a_fence(db):
     assert request.id not in ids(view) and view.complete is False and view.reason == "native_unknown"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replaced_addressee_is_not_reply_scanned_as_if_it_were_proven_idle(db, monkeypatch):
     team, people = await make_team(db)
@@ -736,6 +863,7 @@ async def test_a_replaced_addressee_is_not_reply_scanned_as_if_it_were_proven_id
     assert scans == [] and view.reason == "native_unknown" and view.items == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replacement_that_appears_during_the_mail_reads_is_caught_by_the_final_recheck(db, monkeypatch):
     team, people = await make_team(db)
@@ -840,6 +968,7 @@ async def bound_fixture(db, monkeypatch, *, pid):
     return team, people
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_newer_member_with_a_new_matching_session_after_the_names_read_is_not_old_evidence(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19501)
@@ -857,6 +986,7 @@ async def test_a_newer_member_with_a_new_matching_session_after_the_names_read_i
     assert view.items == [] and view.complete is False and view.reason == "fence_changed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_new_session_of_the_same_member_after_the_names_read_is_not_old_evidence(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19502)
@@ -874,6 +1004,7 @@ async def test_a_new_session_of_the_same_member_after_the_names_read_is_not_old_
     assert view.items == [] and view.complete is False and view.reason == "fence_changed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_input_change_before_the_final_read_changes_the_fence(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19503)
@@ -887,6 +1018,7 @@ async def test_an_input_change_before_the_final_read_changes_the_fence(db, monke
     assert view.items == [] and view.complete is False and view.reason == "fence_changed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_change_between_the_builders_component_reads_discards_the_attempt(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -910,6 +1042,7 @@ async def test_a_change_between_the_builders_component_reads_discards_the_attemp
     assert view.items == [] and view.complete is False and view.reason == "fence_changed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_three_incoherent_attempts_fail_closed(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -932,12 +1065,30 @@ async def test_three_incoherent_attempts_fail_closed(db, monkeypatch):
     assert view.items == [] and view.complete is False and view.reason == "inputs_changing"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ValueError("activity_context_limit"), OSError("read failed"), "timeout"])
-async def test_a_failed_early_projection_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
+@pytest.mark.parametrize("failures", [[ValueError("activity_context_limit"), OSError("read failed")], ["timeout"]],
+                         ids=["errors", "timeout"])
+async def test_a_failed_early_projection_capture_is_untrusted_and_never_replaced(tmp_path, monkeypatch, failures):
+    # Scenario: The projection's first native capture fails (ValueError, OSError) or times out.
+    # The two injected errors enter the same first-capture handler and share this case; the timeout is its own case.
+    # Each injection runs on its own database and patches (was 3 parametrized cases).
+    case = _case_a_failed_early_projection_capture_is_untrusted_and_never_replaced
+    for n, failure in enumerate(failures):
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context() as mp:
+                try:
+                    await case(db, mp, failure)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, failure: {failure!r}")
+                    raise
+
+
+async def _case_a_failed_early_projection_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
     team, people = await bound_fixture(db, monkeypatch, pid=19506)
     service = MailRequestStallService()
-    service.deadline_seconds = 0.5
+    if failure == "timeout":
+        service.deadline_seconds = 0.5
     original, calls = service._coherent_snapshot, []
 
     async def failing(*args):
@@ -954,6 +1105,7 @@ async def test_a_failed_early_projection_capture_is_untrusted_and_never_replaced
     assert view.items == [] and view.complete is False and view.reason == ("stall_timeout" if failure == "timeout" else "native_unknown")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_identity_argument_does_not_change_the_native_inputs(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -973,6 +1125,7 @@ def select_session_ids(person):
     return select(MailAgentSession.id).where(MailAgentSession.member_id == person.member.id)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_commit_by_the_same_connection_does_not_discard_a_snapshot(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -994,6 +1147,7 @@ async def test_a_commit_by_the_same_connection_does_not_discard_a_snapshot(db, m
     assert len(calls) == 1 and identity[people[1].slot.id][0] == people[1].member.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_snapshot_attempt_is_pinned_to_one_physical_connection(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19509)
@@ -1023,6 +1177,7 @@ async def test_the_snapshot_attempt_is_pinned_to_one_physical_connection(db, mon
         await service._coherent_snapshot(db, team.id)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_open_transaction_pinning_an_old_snapshot_is_never_certified(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19510)
@@ -1041,6 +1196,7 @@ async def test_an_open_transaction_pinning_an_old_snapshot_is_never_certified(db
 
 # --- the summary takes its identity baseline before its native await (F2, revision C2b) -------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_member_replaced_between_the_summarys_native_await_and_the_stall_view_is_not_old_evidence(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19601)
@@ -1056,6 +1212,7 @@ async def test_a_member_replaced_between_the_summarys_native_await_and_the_stall
     assert not [item for item in summary.attention if item.code == "unanswered_request"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_session_replaced_between_the_summarys_native_await_and_the_stall_view_is_not_old_evidence(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19602)
@@ -1070,9 +1227,26 @@ async def test_a_session_replaced_between_the_summarys_native_await_and_the_stal
     assert view.items == [] and view.complete is False and view.reason == "fence_changed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ValueError("activity_context_limit"), OSError("read failed"), "timeout"])
-async def test_a_failed_early_summary_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
+@pytest.mark.parametrize("failures", [[ValueError("activity_context_limit"), OSError("read failed")], ["timeout"]],
+                         ids=["errors", "timeout"])
+async def test_a_failed_early_summary_capture_is_untrusted_and_never_replaced(tmp_path, monkeypatch, failures):
+    # Scenario: The summary's first native capture fails (ValueError, OSError) or times out.
+    # The two injected errors enter the same first-capture handler and share this case; the timeout is its own case.
+    # Each injection runs on its own database and patches (was 3 parametrized cases).
+    case = _case_a_failed_early_summary_capture_is_untrusted_and_never_replaced
+    for n, failure in enumerate(failures):
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context() as mp:
+                try:
+                    await case(db, mp, failure)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, failure: {failure!r}")
+                    raise
+
+
+async def _case_a_failed_early_summary_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
     from app.services.mail_request_stall_service import mail_request_stall_service
 
     team, people = await bound_fixture(db, monkeypatch, pid=19603)
@@ -1104,6 +1278,7 @@ async def test_a_failed_early_summary_capture_is_untrusted_and_never_replaced(db
     assert not [item for item in summary.attention if item.code == "unanswered_request"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_summary_passes_the_baseline_it_captured_before_the_native_await(db, monkeypatch):
     from app.services.mail_request_stall_service import _UNSET, mail_request_stall_service
@@ -1124,6 +1299,7 @@ async def test_the_summary_passes_the_baseline_it_captured_before_the_native_awa
     assert slot_id in identity
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_early_capture_leaves_the_summarys_other_data_in_place(db, monkeypatch):
     from app.services.mail_request_stall_service import mail_request_stall_service
@@ -1163,47 +1339,44 @@ def candidate_of(request, person):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("depth", [2, 5, 20])
-async def test_a_legacy_reply_at_any_depth_clears_even_when_the_sender_has_many_other_replies(db, depth):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    unrelated = await add_reply(db, people[2], None)
-    await db.flush()
-    for _ in range(40):
-        await add_reply(db, people[1], unrelated.id)       # the addressee's unrelated replies, older than the chain
-    await reply_chain(db, request, people, depth, bottom=people[1])
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.items == [] and view.complete is True and view.reason is None
-
-
-@pytest.mark.asyncio
-async def test_the_proof_does_not_spend_the_row_budget_on_unrelated_replies(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    unrelated = await add_reply(db, people[2], None)
-    await db.flush()
-    for _ in range(200):
-        await add_reply(db, people[1], unrelated.id)
-    await db.commit()
-    cleared, proven, used = await MailRequestStallService()._legacy_reply_clears(
-        db, candidate_of(request, people[1]), 256, {}, [0])
-    assert (cleared, proven) == (False, True) and used <= 2
-
-
-@pytest.mark.asyncio
-async def test_the_proof_work_does_not_grow_with_unrelated_rows(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    other = await add_reply(db, people[2], None)
-    await db.flush()
-    service = MailRequestStallService()
-    candidate = candidate_of(request, people[1])
-    await _bulk_unrelated(db, other.id, people[2], 600)
-    small = await _vm_operations(db, lambda: service._legacy_reply_clears(db, candidate, 256, {}, [0]))
-    await _bulk_unrelated(db, other.id, people[2], 5400)
-    large = await _vm_operations(db, lambda: service._legacy_reply_clears(db, candidate, 256, {}, [0]))
-    assert large <= small * 1.25 + 200, (small, large)
+async def test_unrelated_rows_never_cost_the_proof(tmp_path):
+    # Scenario: 200 unrelated replies spend no row budget; the proof's VM work does not grow from 600 to 6,000
+    # unrelated rows; the reply probe searches the thread-root index without sorting; each on a database of its own
+    # (was test_the_proof_does_not_spend_the_row_budget_on_unrelated_replies,
+    # test_the_proof_work_does_not_grow_with_unrelated_rows and
+    # test_the_reply_probe_uses_the_thread_root_index_without_sorting).
+    async with fresh_db(tmp_path / "row-budget") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        unrelated = await add_reply(db, people[2], None)
+        await db.flush()
+        for _ in range(200):
+            await add_reply(db, people[1], unrelated.id)
+        await db.commit()
+        cleared, proven, used = await MailRequestStallService()._legacy_reply_clears(
+            db, candidate_of(request, people[1]), 256, {}, [0])
+        assert (cleared, proven) == (False, True) and used <= 2
+    async with fresh_db(tmp_path / "vm-work") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        other = await add_reply(db, people[2], None)
+        await db.flush()
+        service = MailRequestStallService()
+        candidate = candidate_of(request, people[1])
+        await _bulk_unrelated(db, other.id, people[2], 600)
+        small = await _vm_operations(db, lambda: service._legacy_reply_clears(db, candidate, 256, {}, [0]))
+        await _bulk_unrelated(db, other.id, people[2], 5400)
+        large = await _vm_operations(db, lambda: service._legacy_reply_clears(db, candidate, 256, {}, [0]))
+        assert large <= small * 1.25 + 200, (small, large)
+    async with fresh_db(tmp_path / "index") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        await db.commit()
+        query = MailRequestStallService._reply_probe(request.id, request.id, 33)
+        sql = str(query.compile(compile_kwargs={"literal_binds": True}))
+        detail = " ".join(row[3] for row in (await db.execute(text("EXPLAIN QUERY PLAN " + sql))).all())
+        assert "SEARCH" in detail and "ix_mail_messages_thread_root_id" in detail
+        assert "TEMP B-TREE" not in detail and "SCAN" not in detail
 
 
 async def _bulk_unrelated(db, parent, sender, count):
@@ -1229,18 +1402,7 @@ async def _vm_operations(db, read):
     return ticks[0] * 10
 
 
-@pytest.mark.asyncio
-async def test_the_reply_probe_uses_the_thread_root_index_without_sorting(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.commit()
-    query = MailRequestStallService._reply_probe(request.id, request.id, 33)
-    sql = str(query.compile(compile_kwargs={"literal_binds": True}))
-    detail = " ".join(row[3] for row in (await db.execute(text("EXPLAIN QUERY PLAN " + sql))).all())
-    assert "SEARCH" in detail and "ix_mail_messages_thread_root_id" in detail
-    assert "TEMP B-TREE" not in detail and "SCAN" not in detail
-
-
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_descent_deeper_than_the_hop_bound_is_unproven(db):
     team, people = await make_team(db)
@@ -1252,65 +1414,43 @@ async def test_a_descent_deeper_than_the_hop_bound_is_unproven(db):
     assert view.items == [] and view.reason == "reply_scan_limit" and not view.complete
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_thirty_two_children_are_below_the_probe_cap_and_the_deeper_reply_clears(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.flush()
-    first = await add_reply(db, people[0], request.id)
-    for _ in range(31):
-        await add_reply(db, people[0], request.id)         # 32 children: one below the probe cap
-    await add_reply(db, people[1], first.id)               # the addressee's reply, one level deeper
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert view.items == [] and view.complete is True
+async def test_a_probe_never_exceeds_its_row_or_read_capacity(tmp_path):
+    # Scenario: a probe limited by the remaining row capacity, then reads charged one per probe up to the last read,
+    # each on a database of its own (was test_a_probe_never_reads_past_the_remaining_row_capacity and
+    # test_every_probe_is_charged_one_read_and_the_last_read_is_the_last).
+    async with fresh_db(tmp_path / "row-capacity") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        await db.flush()
+        for _ in range(10):
+            await add_reply(db, people[0], request.id)
+        await db.commit()
+        service = MailRequestStallService()
+        limits = []
+        original = MailRequestStallService._reply_probe
 
+        def spy(parent, request_id, limit):
+            limits.append(limit)
+            return original(parent, request_id, limit)
 
-@pytest.mark.asyncio
-async def test_a_probe_never_reads_past_the_remaining_row_capacity(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.flush()
-    for _ in range(10):
-        await add_reply(db, people[0], request.id)
-    await db.commit()
-    service = MailRequestStallService()
-    limits = []
-    original = MailRequestStallService._reply_probe
-
-    def spy(parent, request_id, limit):
-        limits.append(limit)
-        return original(parent, request_id, limit)
-
-    service._reply_probe = spy
-    result = await service._legacy_reply_clears(db, candidate_of(request, people[1]), 5, {}, [0])
-    assert result == (False, False, 5) and limits == [5]        # capacity 5: limit 5, five rows charged, unproven
-    limits.clear()
-    result = await service._legacy_reply_clears(db, candidate_of(request, people[1]), 256, {}, [512])
-    assert result == (False, False, 0) and limits == []         # no read capacity: fail closed BEFORE any query
-
-
-@pytest.mark.asyncio
-async def test_every_probe_is_charged_one_read_and_the_last_read_is_the_last(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.flush()
-    await reply_chain(db, request, people, 3)
-    await db.commit()
-    counter = [510]
-    result = await MailRequestStallService()._legacy_reply_clears(db, candidate_of(request, people[1]), 256, {}, counter)
-    assert result == (False, False, 2) and counter[0] == 512      # reads 511 and 512 ran; a third is refused
-
-
-@pytest.mark.asyncio
-async def test_a_keyed_answer_at_depth_never_clears(db):
-    team, people = await make_team(db)
-    request = await add_request(db, people[0], people[1])
-    await db.flush()
-    await reply_chain(db, request, people, 6, bottom=people[1], keyed=True)
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert ids(view) == [request.id] and view.complete is True
+        service._reply_probe = spy
+        result = await service._legacy_reply_clears(db, candidate_of(request, people[1]), 5, {}, [0])
+        assert result == (False, False, 5) and limits == [5]        # capacity 5: limit 5, five rows charged, unproven
+        limits.clear()
+        result = await service._legacy_reply_clears(db, candidate_of(request, people[1]), 256, {}, [512])
+        assert result == (False, False, 0) and limits == []         # no read capacity: fail closed BEFORE any query
+    async with fresh_db(tmp_path / "read-capacity") as db:
+        team, people = await make_team(db)
+        request = await add_request(db, people[0], people[1])
+        await db.flush()
+        await reply_chain(db, request, people, 3)
+        await db.commit()
+        counter = [510]
+        result = await MailRequestStallService()._legacy_reply_clears(
+            db, candidate_of(request, people[1]), 256, {}, counter)
+        assert result == (False, False, 2) and counter[0] == 512      # reads 511 and 512 ran; a third is refused
 
 
 # --- paging past requests that are provably answered (F4, revision E) --------------------------------
@@ -1341,19 +1481,24 @@ def record_cost(service):
     return spent
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_legacy_cleared_rows_still_do_not_hide_new_request(db):
-    team, people = await make_team(db)
-    await answered_roots(db, people, 64)
-    newer = await add_request(db, people[0], people[1], age=THRESHOLD + 1)
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert ids(view) == [newer.id] and view.complete is True and view.reason is None
+async def test_the_listing_is_complete_exactly_while_the_shared_cost_fits(tmp_path, monkeypatch):
+    # Scenario: 64 and 100 answered roots, then 127, the most whose rows still fit the shared budget (2 x 127 = 254 of
+    # 256); each count on its own database and patches (was 3 parametrized cases). The 64 case also covers the former
+    # test_legacy_cleared_rows_still_do_not_hide_new_request, whose setup and assertion it contains.
+    case = _case_the_listing_is_complete_exactly_while_the_shared_cost_fits
+    for n, (answered, named) in enumerate([(64, "64"), (100, "100"), (127, "127, the budget boundary")]):
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context():
+                try:
+                    await case(db, answered)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, answered: {named}")
+                    raise
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("answered", [64, 100, 127])
-async def test_the_listing_is_complete_exactly_while_the_shared_cost_fits(db, answered):
+async def _case_the_listing_is_complete_exactly_while_the_shared_cost_fits(db, answered):
     team, people = await make_team(db)
     await answered_roots(db, people, answered)
     newer = await add_request(db, people[0], people[1], age=THRESHOLD + 1)
@@ -1365,6 +1510,7 @@ async def test_the_listing_is_complete_exactly_while_the_shared_cost_fits(db, an
     assert ids(view) == [newer.id] and view.complete is True and view.reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_history_beyond_the_row_budget_is_incomplete_and_the_newer_request_is_not_claimed(db):
     team, people = await make_team(db)
@@ -1378,6 +1524,7 @@ async def test_history_beyond_the_row_budget_is_incomplete_and_the_newer_request
     assert view.items == [] and view.complete is False and view.reason == "reply_scan_limit"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answered,complete", [(12, True), (13, False)])
 async def test_deep_legacy_chains_are_paged_past_until_the_row_budget_is_spent(db, answered, complete):
@@ -1391,6 +1538,7 @@ async def test_deep_legacy_chains_are_paged_past_until_the_row_budget_is_spent(d
         view.items == [] and view.reason == "reply_scan_limit")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_candidates_that_do_not_qualify_keep_their_reasons_after_answered_ones(db):
     team, people = await make_team(db)
@@ -1404,6 +1552,7 @@ async def test_candidates_that_do_not_qualify_keep_their_reasons_after_answered_
     assert [quiet.complete, quiet.reason] == [True, None]               # the same view with the addressee idle
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_every_examined_candidate_is_charged_a_read_even_when_it_does_not_qualify(db, monkeypatch):
     from app.services import mail_request_stall_service as module
@@ -1417,6 +1566,7 @@ async def test_every_examined_candidate_is_charged_a_read_even_when_it_does_not_
     assert view.items == [] and view.complete is False and view.reason == "candidate_limit"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_exhausted_read_budget_with_candidates_unexamined_is_never_complete(db, monkeypatch):
     from app.services import mail_request_stall_service as module
@@ -1430,6 +1580,7 @@ async def test_an_exhausted_read_budget_with_candidates_unexamined_is_never_comp
     assert view.items == [] and view.complete is False and view.reason == "candidate_limit"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_answered_candidate_is_never_the_sentinel_but_an_unanswered_one_is(db):
     team, people = await make_team(db)
@@ -1445,6 +1596,7 @@ async def test_an_answered_candidate_is_never_the_sentinel_but_an_unanswered_one
     assert again.complete is False and again.reason == "candidate_limit"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_exactly_the_first_sixty_four_unresolved_candidates_are_evaluated(db):
     team, people = await make_team(db)
@@ -1504,9 +1656,23 @@ async def test_rows_that_share_a_timestamp_across_a_page_boundary_are_neither_sk
     assert ids(view) == [newer.id] and view.complete is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("page", [1, 2, 3, 65])
-async def test_the_page_size_never_changes_the_view(db, monkeypatch, page):
+async def test_the_page_size_never_changes_the_view(tmp_path, monkeypatch):
+    # Scenario: page sizes 1 (the minimum), 2 and 3, then 65 (one past the 64-candidate window); each on its own
+    # database and patches (was 4 parametrized cases).
+    case = _case_the_page_size_never_changes_the_view
+    for n, (page, named) in enumerate([(1, "1, the minimum"), (2, "2"), (3, "3"), (65, "65, past the window")]):
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context() as mp:
+                try:
+                    await case(db, mp, page)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, page: {named}")
+                    raise
+
+
+async def _case_the_page_size_never_changes_the_view(db, monkeypatch, page):
     from app.services import mail_request_stall_service as module
 
     team, people = await make_team(db)
@@ -1525,6 +1691,7 @@ async def test_the_page_size_never_changes_the_view(db, monkeypatch, page):
 
 # --- privacy, order, repetition ---------------------------------------------------------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_external_requester_name_is_sanitized_and_nothing_private_is_exposed(db):
     team, people = await make_team(db)
@@ -1612,11 +1779,6 @@ async def test_the_team_summary_shows_the_request_on_both_surfaces(db, monkeypat
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     team, people = await make_team(db)
     request = await add_request(db, people[0], people[1])
     await db.commit()
@@ -1634,16 +1796,12 @@ async def test_the_team_summary_shows_the_request_on_both_surfaces(db, monkeypat
     assert summary.next_actors == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_team_summary_labels_an_incomplete_view_with_its_reason(db, monkeypatch):
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
@@ -1659,11 +1817,6 @@ async def summary_for(db, monkeypatch, people, team, attention=None, **service_a
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     started = asyncio.get_running_loop().time()
     summary = await AgentTeamSummaryService(attention=attention or _Attention(), **service_args).summary(
         db, team.id)
@@ -1683,6 +1836,7 @@ def slow_stall_mail_phase(monkeypatch, seconds):
     return mail_request_stall_service
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_summary_keeps_the_five_second_stall_budget_inside_its_eight_second_window(db, monkeypatch):
     team, people = await make_team(db)
@@ -1699,6 +1853,7 @@ async def test_the_summary_keeps_the_five_second_stall_budget_inside_its_eight_s
     assert not [item for item in summary.attention if item.code == "unanswered_request"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_unrelated_summary_reads_do_not_spend_the_stall_budget(db, monkeypatch):
     from app.services.mail_request_stall_service import mail_request_stall_service
@@ -1720,32 +1875,95 @@ async def test_unrelated_summary_reads_do_not_spend_the_stall_budget(db, monkeyp
     assert view.complete and ids(view) == [request_id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_summary_native_await_itself_stops_at_the_stall_budget(db, monkeypatch):
+    from app.services import agent_activity_service as activity_module
+    from app.services import agent_team_summary_service as summary_module
+    from app.services import mail_request_stall_service as stall_module
+
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
-    fake_native(monkeypatch, people, delay=2.0)          # far longer than the stall budget, shorter than eight seconds
-    from app.services.mail_request_stall_service import mail_request_stall_service
+    fake_native(monkeypatch, people, delay=2.0)
+    run_native_observation = activity_module.observe_team
+    native_observation = None
+    native_timeouts = []
 
-    monkeypatch.setattr(mail_request_stall_service, "deadline_seconds", 0.2)
-    summary, elapsed = await summary_for(db, monkeypatch, people, team)
-    assert elapsed < 1.0
+    def observe_native(*args, **kwargs):
+        nonlocal native_observation
+        native_observation = run_native_observation(*args, **kwargs)
+        return native_observation
+
+    async def wait_for_native_only(awaitable, *, timeout):
+        if awaitable is native_observation:
+            native_timeouts.append(timeout)
+            return await asyncio.wait_for(awaitable, timeout=timeout)
+        return await awaitable
+
+    # Keep real cancellation on the native await and exclude unrelated database latency.
+    loop = SimpleNamespace(time=lambda: 100.0)
+    virtual_asyncio = SimpleNamespace(get_running_loop=lambda: loop, wait_for=wait_for_native_only)
+    monkeypatch.setattr(activity_module, "observe_team", observe_native)
+    monkeypatch.setattr(summary_module, "asyncio", virtual_asyncio)
+    monkeypatch.setattr(stall_module, "asyncio", virtual_asyncio)
+    monkeypatch.setattr(stall_module.mail_request_stall_service, "deadline_seconds", 0.2)
+    summary, _ = await summary_for(db, monkeypatch, people, team)
+    assert native_timeouts == pytest.approx([0.2])
     assert summary.coverage_complete is False
+    assert any(reason.code == "observation_timeout" and reason.source == "native" for reason in summary.coverage_reason)
     view = summary.supervisor_observation.unanswered_requests
     assert view.items == [] and view.reason == "stall_timeout" and view.complete is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_earlier_summary_deadline_caps_the_stall_observation(db, monkeypatch):
+    from app.services import agent_team_summary_service as summary_module
+    from app.services import mail_request_stall_service as stall_module
+
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
     fake_native(monkeypatch, people)
-    stall = slow_stall_mail_phase(monkeypatch, 2.0)
+
+    clock = SimpleNamespace(now=100.0)
+    loop = SimpleNamespace(time=lambda: clock.now)
+
+    async def wait_without_wall_timer(awaitable, *, timeout):
+        return await awaitable
+
+    # Keep pytest and SQLite on the real loop while both services use the same clock.
+    virtual_asyncio = SimpleNamespace(get_running_loop=lambda: loop, wait_for=wait_without_wall_timer)
+    monkeypatch.setattr(summary_module, "asyncio", virtual_asyncio)
+    monkeypatch.setattr(stall_module, "asyncio", virtual_asyncio)
+    stall = stall_module.mail_request_stall_service
     monkeypatch.setattr(stall, "deadline_seconds", 5.0)
-    summary, elapsed = await summary_for(db, monkeypatch, people, team, observation_seconds=0.5)
-    assert elapsed < 1.5
+    observation_seconds = 0.5
+    summary_deadline = clock.now + observation_seconds
+    capture_baseline, observe_stalls = stall.capture_baseline, stall.observe
+
+    async def capture_capped_baseline(db, preset_id, deadline):
+        assert deadline == summary_deadline
+        return await capture_baseline(db, preset_id, deadline)
+
+    class SlowAttention(_Attention):
+        async def summary(self, *args, **kwargs):
+            # Time spent outside the stall observation must still count against the summary deadline.
+            await asyncio.sleep(0.02)
+            clock.now += 0.125
+            return await super().summary(*args, **kwargs)
+
+    async def observe_after_delay(*args, deadline, **kwargs):
+        assert deadline == summary_deadline
+        await asyncio.sleep(0.02)
+        clock.now += 2.0
+        return await observe_stalls(*args, deadline=deadline, **kwargs)
+
+    monkeypatch.setattr(stall, "capture_baseline", capture_capped_baseline)
+    monkeypatch.setattr(stall, "observe", observe_after_delay)
+    summary, _ = await summary_for(db, monkeypatch, people, team, attention=SlowAttention(),
+                                   observation_seconds=observation_seconds)
     view = summary.supervisor_observation.unanswered_requests
     assert view.items == [] and view.complete is False and view.reason == "stall_timeout"
 
@@ -1783,6 +2001,7 @@ def checkin_payload():
     return {"next_check_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_authenticated_checkin_returns_the_view_next_to_an_unchanged_team_idle(db, supervisor_client, monkeypatch):
     team, people = await make_team(db)
@@ -1800,6 +2019,7 @@ async def test_the_authenticated_checkin_returns_the_view_next_to_an_unchanged_t
     assert "PRIVATE-BODY" not in response.text and "PRIVATE-SUBJECT" not in response.text
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_checkin_promise_is_committed_and_returned_when_the_observation_fails(db, supervisor_client, monkeypatch):
     team, people = await make_team(db)

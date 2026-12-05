@@ -1,4 +1,5 @@
 """HTTP contract tests for Agent Team presets."""
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from app.config import settings
 from app.main import app
 from app.models.database import (
     AgentTeamPreset,
+    FactoryAuditEvent,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubWorkItem,
@@ -22,6 +24,7 @@ from app.models.database import (
 from app.models.schemas import AgentTeamPresetCreate, AgentTeamSlotCreate
 from app.services.agent_team_service import agent_team_service
 from app.services.github_app_auth_service import github_app_auth_service
+from tests.agent_teams.test_github_verification_service import _database as _team_database
 
 
 @pytest.mark.asyncio
@@ -40,10 +43,23 @@ async def test_preset_http_timestamp_names_utc_without_changing_storage(client, 
     assert preset.updated_at.tzinfo is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmation_zone", [None, timezone.utc, timezone(timedelta(hours=2))])
 @pytest.mark.parametrize("stale", [False, True])
-async def test_leader_timestamp_round_trip_preserves_instant_and_stale_refusal(client, db, tmp_path, confirmation_zone, stale):
+async def test_leader_timestamp_round_trip_preserves_instant_and_stale_refusal(stale, tmp_path_factory):
+    cases = (
+        None,
+        timezone.utc,
+        timezone(timedelta(hours=2)),
+    )
+    for confirmation_zone in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await _check_leader_timestamp_round_trip_preserves_instant_and_stale_refusal(client, db, tmp_path, confirmation_zone, stale)
+
+
+async def _check_leader_timestamp_round_trip_preserves_instant_and_stale_refusal(client, db, tmp_path, confirmation_zone, stale):
     stamp = datetime(2026, 10, 9, 6, 20, 53, 83886)
     created = await agent_team_service.create_preset(db, AgentTeamPresetCreate(name="Confirm UTC", slots=[
         AgentTeamSlotCreate(display_name="Leader", repo_path=str(tmp_path))]))
@@ -98,6 +114,7 @@ async def test_team_summary_http_is_read_only_and_not_cached(client, monkeypatch
     assert (await client.get("/api/v1/agent-teams/presets/999999/summary")).status_code == 404
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_delivery_policy_operator_api_records_defaults_and_explicit_attempt_adoption(client, db):
     from app.models.schemas import FactoryDeliveryPolicy
@@ -129,6 +146,7 @@ async def test_delivery_policy_operator_api_records_defaults_and_explicit_attemp
     assert history.json()["events"][0]["work_item_id"] == item.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_delivery_policy_endpoints_require_operator_authority(client):
     for method, path, body in [
@@ -142,45 +160,61 @@ async def test_delivery_policy_endpoints_require_operator_authority(client):
         assert response.status_code == 401
 
 
-@pytest.mark.parametrize(
-    ("mode", "token", "app_id", "key_path", "bot_login", "expected"),
-    [
-        ("unknown", "", "", "", "", False),
-        ("unknown", "token", "", "", "", True),
-        ("unknown", "token", "123", "", "", False),
-        ("unknown", "token", "", "", "bot", True),
-        ("unknown", "", "123", "/tmp/key.pem", "bot", True),
-        ("ambient", "", "123", "/tmp/key.pem", "bot", False),
-        ("ambient", "token", "", "", "", True),
-        ("app", "token", "", "", "", False),
-        ("app", "", "123", "/tmp/key.pem", "bot", True),
-    ],
-)
-def test_scope_auth_configuration_is_truthful_for_selected_mode(
-    monkeypatch, mode, token, app_id, key_path, bot_login, expected
-):
-    monkeypatch.setattr(settings, "github_token", token)
-    monkeypatch.setattr(settings, "github_app_id", app_id)
-    monkeypatch.setattr(settings, "github_app_private_key_path", key_path)
-    monkeypatch.setattr(settings, "github_app_bot_login", bot_login)
-    assert _scope_auth_configured(SimpleNamespace(github_auth_mode=mode)) is expected
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('unknown', '', '', '', '', False),
+        ('unknown', 'token', '', '', '', True),
+        ('unknown', 'token', '123', '', '', False),
+        ('unknown', 'token', '', '', 'bot', True),
+        ('unknown', '', '123', '/tmp/key.pem', 'bot', True),
+    ), id="legacy"),
+    pytest.param((
+        ('ambient', '', '123', '/tmp/key.pem', 'bot', False),
+        ('ambient', 'token', '', '', '', True),
+    ), id="ambient"),
+    pytest.param((
+        ('app', 'token', '', '', '', False),
+        ('app', '', '123', '/tmp/key.pem', 'bot', True),
+    ), id="app"),
+])
+def test_scope_auth_configuration_is_truthful_for_selected_mode(cases):
+    for mode, token, app_id, key_path, bot_login, expected in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(settings, "github_token", token)
+            monkeypatch.setattr(settings, "github_app_id", app_id)
+            monkeypatch.setattr(settings, "github_app_private_key_path", key_path)
+            monkeypatch.setattr(settings, "github_app_bot_login", bot_login)
+            assert _scope_auth_configured(SimpleNamespace(github_auth_mode=mode)) is expected
 
 
 @pytest_asyncio.fixture
 async def client(db, monkeypatch):
+    async with _team_client(db, monkeypatch) as c:
+        yield c
+
+
+@asynccontextmanager
+async def _team_client(db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "agent-team-api-test-operator-token")
     async def _override():
         yield db
 
+    previous = app.dependency_overrides.get(get_db)
     app.dependency_overrides[get_db] = _override
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport,
-        base_url="http://test",
-        headers={"X-Synth-City-Operator-Token": "agent-team-api-test-operator-token"},
-    ) as c:
-        yield c
-    app.dependency_overrides.clear()
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Synth-City-Operator-Token": "agent-team-api-test-operator-token"},
+        ) as c:
+            yield c
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
 
 
 @pytest.fixture(autouse=True)
@@ -296,6 +330,7 @@ async def test_preset_autonomy_and_slot_routing_fields_round_trip(client, monkey
                     "repo_path": str(repo),
                     "area_labels": ["area:backend", "area:api", "area:backend"],
                     "expertise": "Owns the API",
+                    "capability_tier": "medium",
                 }
             ],
         },
@@ -306,6 +341,7 @@ async def test_preset_autonomy_and_slot_routing_fields_round_trip(client, monkey
     slot = preset["slots"][0]
     assert slot["area_labels"] == ["area:backend", "area:api"]
     assert slot["expertise"] == "Owns the API"
+    assert slot["capability_tier"] == "medium"
 
     leader = await client.put(
         f"/api/v1/agent-teams/presets/{preset['id']}/leader",
@@ -328,14 +364,24 @@ async def test_preset_autonomy_and_slot_routing_fields_round_trip(client, monkey
 
     response = await client.patch(
         f"/api/v1/agent-teams/slots/{slot['id']}",
-        json={"area_labels": ["area:frontend"], "expertise": "Owns UI"},
+        json={"area_labels": ["area:frontend"], "expertise": "Owns UI", "capability_tier": "low"},
     )
     assert response.status_code == 200
     updated_slot = response.json()["slots"][0]
     assert updated_slot["area_labels"] == ["area:frontend"]
     assert updated_slot["expertise"] == "Owns UI"
+    assert updated_slot["capability_tier"] == "low"
+    copy = await client.post(f"/api/v1/agent-teams/presets/{preset['id']}/duplicate",
+                             json={"name": "Autonomy team copy"})
+    assert copy.status_code == 200 and copy.json()["slots"][0]["capability_tier"] == "low"
+    path = f"/api/v1/agent-teams/slots/{slot['id']}"
+    assert (await client.patch(path, json={"capability_tier": "expert"})).status_code == 422
+    cleared = await client.patch(path, json={"capability_tier": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["slots"][0]["capability_tier"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     await db.execute(text("PRAGMA foreign_keys=ON"))
@@ -370,6 +416,8 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
             "dispatch_label": "deck-ready",
             "design_label": "deck-design",
             "merge_policy": "auto",
+            "review_causes": [" Missing boundary case ", "Incorrect data"],
+            "size_exclusion_globs": [" subprojects/** ", "subprojects/**"],
             "max_approval_rounds": 4,
             "max_concurrent_dispatched": 2,
             "max_verification_retries": 3,
@@ -388,6 +436,8 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert scope["repo_owner"] == "adrirubio"
     assert scope["merge_policy"] == "auto"
     assert scope["github_auth_mode"] == "app"
+    assert scope["review_causes"] == ["Missing boundary case", "Incorrect data"]
+    assert scope["size_exclusion_globs"] == ["subprojects/**"]
     assert (await db.get(TeamGithubScope, scope["id"])).github_app_installation_id == 73
     assert isinstance(scope["github_poll_token_configured"], bool)
     assert scope["max_verification_retries"] == 3
@@ -395,6 +445,10 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert scope["builds_out_of_tree"] is True
     assert scope["build_dir_template"] == "build-{issue_number}"
     assert scope["max_build_parallelism"] == 3
+    assert scope["design_review"] == {
+        "reference_heading": "Design", "reference_label": None,
+        "preview_command": None, "seed_command": None, "viewports": [1440, 390],
+    }
 
     list_response = await client.get(
         f"/api/v1/agent-teams/presets/{preset_id}/github-scopes"
@@ -402,24 +456,59 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert list_response.status_code == 200
     assert [item["id"] for item in list_response.json()["scopes"]] == [scope["id"]]
     assert list_response.json()["scopes"][0]["github_auth_mode"] == "app"
+    assert list_response.json()["scopes"][0]["review_causes"] == scope["review_causes"]
+    assert list_response.json()["scopes"][0]["design_review"] == scope["design_review"]
+
+    invalid_viewport = await client.patch(
+        f"/api/v1/agent-teams/github-scopes/{scope['id']}",
+        json={"design_review": {"viewports": [0]}},
+    )
+    assert invalid_viewport.status_code == 422
+    duplicate_causes = await client.patch(
+        f"/api/v1/agent-teams/github-scopes/{scope['id']}",
+        json={"review_causes": ["Wrong data", "wrong data"]},
+    )
+    assert duplicate_causes.status_code == 422
+    cli_review = {
+        "reference_heading": "Expected output",
+        "reference_label": "needs-output-review",
+        "preview_command": "./example-cli --help",
+        "seed_command": "./example-cli --load fixtures",
+        "viewports": [],
+    }
+    assert list_response.json()["scopes"][0]["size_exclusion_globs"] == ["subprojects/**"]
+
+    invalid_glob = await client.patch(
+        f"/api/v1/agent-teams/github-scopes/{scope['id']}",
+        json={"size_exclusion_globs": ["../subprojects/**"]},
+    )
+    assert invalid_glob.status_code == 422
 
     update_response = await client.patch(
         f"/api/v1/agent-teams/github-scopes/{scope['id']}",
         json={
             "merge_policy": "human",
+            "review_causes": None,
+            "size_exclusion_globs": [],
             "build_dir_template": "build",
             "max_build_parallelism": 4,
             "github_auth_mode": "ambient",
             "enabled": False,
+            "design_review": cli_review,
         },
     )
     assert update_response.status_code == 200
+    assert "missing or wrong test" in update_response.json()["review_causes"]
     assert update_response.json()["merge_policy"] == "human"
+    assert update_response.json()["size_exclusion_globs"] == []
     assert update_response.json()["build_dir_template"] == "build"
     assert update_response.json()["max_build_parallelism"] == 4
     assert update_response.json()["github_auth_mode"] == "ambient"
     assert update_response.json()["enabled"] is False
-    assert (await db.get(TeamGithubScope, scope["id"])).github_app_installation_id is None
+    assert update_response.json()["design_review"] == cli_review
+    stored_scope = await db.get(TeamGithubScope, scope["id"])
+    assert stored_scope.github_app_installation_id is None
+    assert stored_scope.design_review == cli_review
 
     item = GithubWorkItem(
         scope_id=scope["id"],
@@ -501,6 +590,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert sync_calls == 3
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_disabled_app_scope_saves_without_installation_discovery(client, db, monkeypatch, tmp_path):
     repo = tmp_path / "disabled-app-repo"
@@ -612,6 +702,7 @@ async def test_app_installation_lookup_refuses_changed_configuration(client, db,
     assert stored.github_app_installation_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_scope_build_hint_can_be_cleared(client, monkeypatch, tmp_path):
     async def fake_sync(_db):
@@ -650,6 +741,7 @@ async def test_github_scope_build_hint_can_be_cleared(client, monkeypatch, tmp_p
     assert cleared_empty.json()["build_command_hint"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_scope_noop_identity_edit_allowed_while_active(client, db, monkeypatch, tmp_path):
     async def fake_sync(_db):
@@ -693,16 +785,22 @@ async def test_github_scope_noop_identity_edit_allowed_while_active(client, db, 
     assert blocked.json()["detail"] == "scope_identity_in_use"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("build_dir_template", "build-{issue_number"),
-        ("build_dir_template", "build-{unknown}"),
-        ("build_command_hint", "make -C {unknown}"),
-    ],
-)
-async def test_github_scope_rejects_invalid_build_templates(
+async def test_github_scope_rejects_invalid_build_templates(tmp_path_factory):
+    cases = (
+        ('build_dir_template', 'build-{issue_number'),
+        ('build_dir_template', 'build-{unknown}'),
+        ('build_command_hint', 'make -C {unknown}'),
+    )
+    for field, value in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await _check_github_scope_rejects_invalid_build_templates(client, monkeypatch, tmp_path, field, value)
+
+
+async def _check_github_scope_rejects_invalid_build_templates(
     client, monkeypatch, tmp_path, field, value
 ):
     async def fake_sync(_db):
@@ -729,6 +827,7 @@ async def test_github_scope_rejects_invalid_build_templates(
     assert response.status_code == 400
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_scope_rejects_invalid_repo_path(client, tmp_path):
     preset_response = await client.post(
@@ -749,6 +848,7 @@ async def test_github_scope_rejects_invalid_repo_path(client, tmp_path):
     assert "Repo path must be absolute" in response.json()["detail"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_scope_create_missing_preset_returns_404(client, tmp_path):
     repo = tmp_path / "repo"
@@ -838,6 +938,7 @@ async def test_github_work_item_feed_total_counts_items_beyond_page(client, db, 
     assert other_feed.json()["total"] == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_work_item_feed_and_retry_guard(client, db, tmp_path):
     repo = tmp_path / "repo"
@@ -950,6 +1051,7 @@ async def _create_retry_work_item(db, *, pr_number: int | None) -> GithubWorkIte
     return item
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_retry_rejected_when_pr_open(client, db):
     item = await _create_retry_work_item(db, pr_number=865)
@@ -968,6 +1070,7 @@ async def test_retry_rejected_when_pr_open(client, db):
     assert item.dispatch_status == "escalated"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_retry_allowed_when_no_pr(client, db):
     item = await _create_retry_work_item(db, pr_number=None)
@@ -984,6 +1087,7 @@ async def test_retry_allowed_when_no_pr(client, db):
     assert item.dispatch_status == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_retry_endpoint_defers_while_workspace_is_leased(client, db):
     item = await _create_retry_work_item(db, pr_number=None)
@@ -1012,6 +1116,7 @@ async def test_retry_endpoint_defers_while_workspace_is_leased(client, db):
     assert workspace.leased_item_id == item.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_leader_assignment_is_explicit_and_survives_reorder(client, db, tmp_path):
     repo = tmp_path / "leader-repo"
@@ -1030,6 +1135,7 @@ async def test_leader_assignment_is_explicit_and_survives_reorder(client, db, tm
     leader_slot = preset.slots[1]
     response = await client.put(
         f"/api/v1/agent-teams/presets/{preset.id}/leader",
+        headers={"Origin": "http://localhost:5173"},
         json={
             "leader_slot_id": leader_slot.id,
             "expected_leader_slot_id": None,
@@ -1039,6 +1145,10 @@ async def test_leader_assignment_is_explicit_and_survives_reorder(client, db, tm
     )
     assert response.status_code == 200
     assert response.json()["leader_slot_id"] == leader_slot.id
+    event = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.team_preset_id == preset.id, FactoryAuditEvent.event_kind == "leader_assignment",
+    ))).one()
+    assert (event.action_outcome, event.actor_kind, event.via) == ("applied", "operator", "ui")
 
     reordered = await agent_team_service.reorder_slots(
         db, preset.id, [leader_slot.id, preset.slots[0].id]
@@ -1072,6 +1182,7 @@ async def test_leader_assignment_is_explicit_and_survives_reorder(client, db, tm
     assert unchanged.leader_slot_id == leader_slot.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_team_creation_requires_operator(client):
     response = await client.post(
@@ -1083,9 +1194,20 @@ async def test_team_creation_requires_operator(client):
     assert response.json()["detail"] == "operator_token_required"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", ["", "wrong-key"])
-async def test_campaign_fields_need_director_key(client, key):
+async def test_campaign_fields_need_director_key():
+    cases = (
+        '',
+        'wrong-key',
+    )
+    for key in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await _check_campaign_fields_need_director_key(client, key)
+
+
+async def _check_campaign_fields_need_director_key(client, key):
     created = await client.post("/api/v1/agent-teams/presets", json={"name": "Campaign", "slots": []})
     path = f'/api/v1/agent-teams/presets/{created.json()["id"]}'
     changes = {"backlog_milestone": "Campaign", "planned_decisions": [{"text": "Decide promotion.", "state": "later"}]}
@@ -1100,20 +1222,25 @@ async def test_campaign_fields_need_director_key(client, key):
     assert allowed.json()["planned_decisions"] == changes["planned_decisions"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changes", [
-    {"planned_decisions": [{"text": "", "state": "later"}]},
-    {"planned_decisions": [{"text": "Decide promotion.", "state": "requested"}]},
-    {"planned_decisions": [{"text": "Two\nlines", "state": "now"}]},
-    {"planned_decisions": [{"text": "Decide promotion.", "private_key": "forbidden"}]},
-    {"backlog_milestone": "Two\nlines"},
-])
-async def test_campaign_fields_reject_invalid_public_metadata(client, changes):
-    created = await client.post("/api/v1/agent-teams/presets", json={"name": "Campaign", "slots": []})
-    response = await client.patch(f'/api/v1/agent-teams/presets/{created.json()["id"]}', json=changes)
-    assert response.status_code == 422
+async def test_campaign_fields_reject_invalid_public_metadata():
+    cases = (
+        {'planned_decisions': [{'text': '', 'state': 'later'}]},
+        {'planned_decisions': [{'text': 'Decide promotion.', 'state': 'requested'}]},
+        {'planned_decisions': [{'text': 'Two\nlines', 'state': 'now'}]},
+        {'planned_decisions': [{'text': 'Decide promotion.', 'private_key': 'forbidden'}]},
+        {'backlog_milestone': 'Two\nlines'},
+    )
+    for changes in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                created = await client.post("/api/v1/agent-teams/presets", json={"name": "Campaign", "slots": []})
+                response = await client.patch(f'/api/v1/agent-teams/presets/{created.json()["id"]}', json=changes)
+                assert response.status_code == 422
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_v18_leader_update_invalid_change_matrix(client, db, tmp_path):
     """V18: invalid-change matrix for the protected Leader update route."""
@@ -1220,6 +1347,7 @@ async def test_v18_leader_update_invalid_change_matrix(client, db, tmp_path):
     assert unchanged.leader_slot_id == a1.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_v18_leader_update_quiescence_blockers_and_competing_updates(client, db, tmp_path):
     """V18: each quiescence blocker and competing protected updates refuse safely."""
@@ -1335,6 +1463,7 @@ async def test_v18_leader_update_quiescence_blockers_and_competing_updates(clien
     # test_leader_mutation_rechecks_assignment_after_waiting_for_sqlite_writer.
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_create_route_400_after_partial_work_persists_nothing(client, db, tmp_path):
     """Finding 4: a create-route 400 is a proven non-write.
@@ -1468,6 +1597,7 @@ async def test_launch_later_conflict_after_session_action_is_not_proven_non_writ
     assert refused.value.proven_non_write is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_activation_readiness_names_binding_and_provider_gaps(client, db, monkeypatch, tmp_path):
     """Finding 3: server-derived readiness names each binding gap safely."""
@@ -1559,8 +1689,20 @@ def _bind_owner(db, preset, slot_id, member_id, session_id, *, last_seen):
                             slot_id=slot_id, preset_id=preset.id))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_activation_readiness_rejects_stale_owner_heartbeat(client, db, monkeypatch, tmp_path):
+async def test_readiness_requires_recent_owner_heartbeat(tmp_path_factory):
+    for check in (
+        _check_activation_readiness_rejects_stale_owner_heartbeat,
+        _check_readiness_heartbeat_boundary_uses_shared_ttl,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await check(client, db, monkeypatch, tmp_path)
+
+
+async def _check_activation_readiness_rejects_stale_owner_heartbeat(client, db, monkeypatch, tmp_path):
     """Finding 3: an owner session with a stale heartbeat is a named blocker."""
     preset, scope, _repo = await _readiness_team(db, monkeypatch, tmp_path, "StaleHB", 1)
     stale = datetime.utcnow() - timedelta(hours=1)
@@ -1572,8 +1714,20 @@ async def test_activation_readiness_rejects_stale_owner_heartbeat(client, db, mo
     assert "owner_binding_missing" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_activation_readiness_rejects_ambiguous_owner_binding(client, db, monkeypatch, tmp_path):
+async def test_readiness_rejects_two_live_owner_bindings(tmp_path_factory):
+    for check in (
+        _check_activation_readiness_rejects_ambiguous_owner_binding,
+        _check_readiness_still_refuses_two_live_bindings_next_to_a_dead_one,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await check(client, db, monkeypatch, tmp_path)
+
+
+async def _check_activation_readiness_rejects_ambiguous_owner_binding(client, db, monkeypatch, tmp_path):
     """Finding 3: one member with several live bound lifetimes is ambiguous."""
     from app.models.database import MailAgentSession
 
@@ -1598,8 +1752,20 @@ async def test_activation_readiness_rejects_ambiguous_owner_binding(client, db, 
     assert "owner_binding_missing" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_activation_readiness_accepts_two_distinct_valid_owners(client, db, monkeypatch, tmp_path):
+async def test_readiness_accepts_distinct_live_owners(tmp_path_factory):
+    for check in (
+        _check_activation_readiness_accepts_two_distinct_valid_owners,
+        _check_readiness_two_distinct_owners_complete_ready,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await check(client, db, monkeypatch, tmp_path)
+
+
+async def _check_activation_readiness_accepts_two_distinct_valid_owners(client, db, monkeypatch, tmp_path):
     """Finding 3: distinct valid owners on different slots are normal."""
     preset, scope, _repo = await _readiness_team(db, monkeypatch, tmp_path, "TwoOwners", 2)
     now = datetime.utcnow()
@@ -1613,8 +1779,20 @@ async def test_activation_readiness_accepts_two_distinct_valid_owners(client, db
     assert "owner_binding_missing" not in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_configuration_observation_is_bounded_and_flags_incomplete(client, db, monkeypatch, tmp_path):
+async def test_configuration_observation_bounds_oversized_rosters(tmp_path_factory):
+    for check in (
+        _check_configuration_observation_is_bounded_and_flags_incomplete,
+        _check_configuration_observation_skips_hydration_for_oversized_rosters,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await check(client, db, monkeypatch, tmp_path)
+
+
+async def _check_configuration_observation_is_bounded_and_flags_incomplete(client, db, monkeypatch, tmp_path):
     """Finding 7: the bulk observation is finite and incomplete reads are named."""
     from unittest.mock import AsyncMock
 
@@ -1650,8 +1828,20 @@ async def test_configuration_observation_is_bounded_and_flags_incomplete(client,
     assert len(complete.json()["presets"]) == 3
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_activation_readiness_reports_bounded_context(client, db, monkeypatch, tmp_path):
+async def test_readiness_returns_a_bounded_projection(tmp_path_factory):
+    for check in (
+        _check_activation_readiness_reports_bounded_context,
+        _check_readiness_overflow_roster_and_unrelated_history_are_bounded,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await check(client, db, monkeypatch, tmp_path)
+
+
+async def _check_activation_readiness_reports_bounded_context(client, db, monkeypatch, tmp_path):
     """Finding 7: oversized readiness context is a named incomplete blocker."""
     from unittest.mock import AsyncMock
 
@@ -1675,8 +1865,7 @@ async def test_activation_readiness_reports_bounded_context(client, db, monkeypa
     # B05: overflow stops Leader, owner, session and native work entirely.
 
 
-@pytest.mark.asyncio
-async def test_configuration_observation_skips_hydration_for_oversized_rosters(client, db, monkeypatch, tmp_path):
+async def _check_configuration_observation_skips_hydration_for_oversized_rosters(client, db, monkeypatch, tmp_path):
     """Finding 7: an oversized roster is never hydrated; it is omitted truthfully."""
     from unittest.mock import AsyncMock
 
@@ -1711,6 +1900,7 @@ async def test_configuration_observation_skips_hydration_for_oversized_rosters(c
     assert [preset["id"] for preset in body["presets"]] == [small.id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_configuration_observation_bounds_projection_under_concurrent_growth(tmp_path, monkeypatch):
     """Finding 7: a separate writer growing the roster cannot widen projection
@@ -1831,6 +2021,7 @@ async def test_v21_valid_issued_plan_is_invalidated_through_covered_state_change
     assert refreshed.json()["plan_hash"] != issued_hash
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_update_guards_effective_changes_under_residual_workspace_authority(
     client, db, monkeypatch, tmp_path
@@ -1898,6 +2089,7 @@ async def test_scope_update_guards_effective_changes_under_residual_workspace_au
     assert safe_resume.json()["build_command_hint"] == "make check"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_effective_installation_change_refused_under_active_use(
     client, db, monkeypatch, tmp_path
@@ -1952,6 +2144,7 @@ async def test_scope_effective_installation_change_refused_under_active_use(
     assert stored.repo_name == "active-install"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_v28_active_team_third_scope_save_preserves_authority_and_intake(
     client, db, monkeypatch, tmp_path
@@ -2121,6 +2314,7 @@ async def test_v28_active_team_third_scope_save_preserves_authority_and_intake(
     # Stubbed scheduler sync and no live human trial are explicit limits.
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_positive_ready_with_full_bindings(client, db, monkeypatch, tmp_path):
     """F3: a fully bound team is ready with no blockers."""
@@ -2138,6 +2332,7 @@ async def test_readiness_positive_ready_with_full_bindings(client, db, monkeypat
     assert body["observed_at"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_superseded_member_binding_does_not_qualify(client, db, monkeypatch, tmp_path):
     """F3: a superseded member's binding never satisfies readiness."""
@@ -2156,6 +2351,7 @@ async def test_readiness_superseded_member_binding_does_not_qualify(client, db, 
     assert "owner_binding_ambiguous" not in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_wake_disabled_session_does_not_qualify(client, db, monkeypatch, tmp_path):
     """F3: wake-disabled sessions never satisfy readiness."""
@@ -2170,6 +2366,7 @@ async def test_readiness_wake_disabled_session_does_not_qualify(client, db, monk
     assert "owner_binding_stale" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_native_mismatch_is_named(client, db, monkeypatch, tmp_path):
     """F3: a session without a matching native pane binding is refused."""
@@ -2185,8 +2382,7 @@ async def test_readiness_native_mismatch_is_named(client, db, monkeypatch, tmp_p
     assert "owner_binding_native_mismatch" in codes
 
 
-@pytest.mark.asyncio
-async def test_readiness_overflow_roster_and_unrelated_history_are_bounded(
+async def _check_readiness_overflow_roster_and_unrelated_history_are_bounded(
     client, db, monkeypatch, tmp_path
 ):
     """F2: roster overflow blocks readiness; unrelated history cannot widen work."""
@@ -2220,6 +2416,7 @@ async def test_readiness_overflow_roster_and_unrelated_history_are_bounded(
     assert baseline_codes == {"leader_assignment_missing", "provider_mail_not_ready"}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_dead_native_lifetime_is_refused(client, db, monkeypatch, tmp_path):
     """F3/G1: stored binding rows alone never satisfy readiness; native
@@ -2234,6 +2431,7 @@ async def test_readiness_dead_native_lifetime_is_refused(client, db, monkeypatch
     assert "owner_binding_native_lifetime" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_leader_only_is_refused_without_distinct_owner(client, db, monkeypatch, tmp_path):
     """F3/G3: Leader-only readiness is refused without a distinct eligible owner."""
@@ -2249,6 +2447,7 @@ async def test_readiness_leader_only_is_refused_without_distinct_owner(client, d
     assert readiness.json()["status"] == "blocked"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_newest_non_slot_member_never_falls_back(client, db, monkeypatch, tmp_path):
     """F3/G4: the newest member is selected first; a non-slot kind is refused
@@ -2270,6 +2469,7 @@ async def test_readiness_newest_non_slot_member_never_falls_back(client, db, mon
     assert "owner_binding_ambiguous" not in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_changed_signature_during_observation_is_refused(client, db, monkeypatch, tmp_path):
     """I10: same-member identity-field changes during the slow observation are
@@ -2324,6 +2524,7 @@ async def test_readiness_changed_signature_during_observation_is_refused(client,
     assert "owner_binding_stale" in changed_codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_retired_lifecycle_is_not_ambiguity(client, db, monkeypatch, tmp_path):
     """I11: actual lifecycle retirement is checked; newest binding order is
@@ -2340,6 +2541,7 @@ async def test_readiness_retired_lifecycle_is_not_ambiguity(client, db, monkeypa
     assert "owner_binding_ambiguous" not in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_confirmed_dead_mcp_process_is_refused(client, db, monkeypatch, tmp_path):
     """I05/I06: the separate MCP process check refuses a confirmed-dead
@@ -2358,6 +2560,7 @@ async def test_readiness_confirmed_dead_mcp_process_is_refused(client, db, monke
     assert readiness.json()["status"] == "blocked"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_within_call_independent_writer_change_is_refused(
     client, db, monkeypatch, tmp_path
@@ -2395,6 +2598,7 @@ async def test_readiness_within_call_independent_writer_change_is_refused(
     assert readiness.json()["status"] == "blocked"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_pid_reuse_with_changed_proc_start_is_refused(client, db, monkeypatch, tmp_path):
     """I06: PID reuse with a changed process start cannot bypass identity."""
@@ -2409,8 +2613,7 @@ async def test_readiness_pid_reuse_with_changed_proc_start_is_refused(client, db
     assert "owner_binding_native_mismatch" in codes
 
 
-@pytest.mark.asyncio
-async def test_readiness_heartbeat_boundary_uses_shared_ttl(client, db, monkeypatch, tmp_path):
+async def _check_readiness_heartbeat_boundary_uses_shared_ttl(client, db, monkeypatch, tmp_path):
     """I05: the heartbeat boundary uses the shared TTL predicate exactly."""
     from datetime import timedelta
     from app.services.github_coordination_service import MCP_HEARTBEAT_TTL_SECONDS
@@ -2492,21 +2695,29 @@ async def _readiness(client, scope):
     return body, {blocker["code"] for blocker in body["blockers"]}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("which", ["owner", "leader", "both"])
-async def test_readiness_is_ready_at_once_after_a_restart_left_a_dead_old_session(
-    client, db, monkeypatch, tmp_path, which
-):
-    """#747: the old pane is gone, its session is still connected, and the binding row went with it."""
-    _preset, scope, _probes = await _restarted_team(
-        db, monkeypatch, tmp_path, f"Restart{which}",
-        verdicts={OLD_OWNER_PANE: False, OLD_LEADER_PANE: False},
-        old_owner=which in ("owner", "both"), old_leader=which in ("leader", "both"))
-    body, codes = await _readiness(client, scope)
-    assert body["status"] == "ready", codes
-    assert body["blockers"] == []
+async def test_readiness_is_ready_at_once_after_a_restart_left_a_dead_old_session(tmp_path_factory):
+    cases = (
+        'owner',
+        'leader',
+        'both',
+    )
+    for which in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                """#747: the old pane is gone, its session is still connected, and the binding row went with it."""
+                _preset, scope, _probes = await _restarted_team(
+                    db, monkeypatch, tmp_path, f"Restart{which}",
+                    verdicts={OLD_OWNER_PANE: False, OLD_LEADER_PANE: False},
+                    old_owner=which in ("owner", "both"), old_leader=which in ("leader", "both"))
+                body, codes = await _readiness(client, scope)
+                assert body["status"] == "ready", codes
+                assert body["blockers"] == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_probes_each_candidate_pane_once_per_observation(client, db, monkeypatch, tmp_path):
     """One liveness observation per candidate, reused by the later checks (never a second probe)."""
@@ -2519,8 +2730,7 @@ async def test_readiness_probes_each_candidate_pane_once_per_observation(client,
     assert set(probes.values()) == {2}, probes
 
 
-@pytest.mark.asyncio
-async def test_readiness_still_refuses_two_live_bindings_next_to_a_dead_one(client, db, monkeypatch, tmp_path):
+async def _check_readiness_still_refuses_two_live_bindings_next_to_a_dead_one(client, db, monkeypatch, tmp_path):
     preset, scope, _probes = await _restarted_team(
         db, monkeypatch, tmp_path, "TwoLive", verdicts={OLD_OWNER_PANE: False, OLD_LEADER_PANE: False})
     _add_live_session(db, preset, preset.slots[1].id, 1120, 1030, SECOND_LIVE_PANE,
@@ -2532,21 +2742,28 @@ async def test_readiness_still_refuses_two_live_bindings_next_to_a_dead_one(clie
     assert "owner_binding_native_mismatch" not in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("old_binding", [False, True])
-async def test_readiness_never_skips_a_session_whose_liveness_is_unknown(
-    client, db, monkeypatch, tmp_path, old_binding
-):
-    """Only a CONFIRMED dead pane (False) is skipped. Unknown (None) stays a refusal, never ready."""
-    _preset, scope, _probes = await _restarted_team(
-        db, monkeypatch, tmp_path, f"Unknown{old_binding}",
-        verdicts={OLD_OWNER_PANE: None, OLD_LEADER_PANE: None}, old_binding=old_binding)
-    body, codes = await _readiness(client, scope)
-    assert body["status"] == "blocked"
-    assert ("owner_binding_native_lifetime" if old_binding else "owner_binding_native_mismatch") in codes
-    assert "leader_binding_native_lifetime" in codes or "leader_binding_native_mismatch" in codes
+async def test_readiness_never_skips_a_session_whose_liveness_is_unknown(tmp_path_factory):
+    cases = (
+        False,
+        True,
+    )
+    for old_binding in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                """Only a CONFIRMED dead pane (False) is skipped. Unknown (None) stays a refusal, never ready."""
+                _preset, scope, _probes = await _restarted_team(
+                    db, monkeypatch, tmp_path, f"Unknown{old_binding}",
+                    verdicts={OLD_OWNER_PANE: None, OLD_LEADER_PANE: None}, old_binding=old_binding)
+                body, codes = await _readiness(client, scope)
+                assert body["status"] == "blocked"
+                assert ("owner_binding_native_lifetime" if old_binding else "owner_binding_native_mismatch") in codes
+                assert "leader_binding_native_lifetime" in codes or "leader_binding_native_mismatch" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_all_sessions_dead_stays_native_lifetime_even_without_a_binding_row(
     client, db, monkeypatch, tmp_path
@@ -2562,8 +2779,20 @@ async def test_readiness_all_sessions_dead_stays_native_lifetime_even_without_a_
     assert "owner_binding_stale" not in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_readiness_dead_old_sessions_with_a_stale_heartbeat_do_not_matter(client, db, monkeypatch, tmp_path):
+async def test_readiness_ignores_ineligible_dead_predecessors(tmp_path_factory):
+    for check in (
+        _check_readiness_dead_old_sessions_with_a_stale_heartbeat_do_not_matter,
+        _check_readiness_dead_old_sessions_on_retired_panes_do_not_matter,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await check(client, db, monkeypatch, tmp_path)
+
+
+async def _check_readiness_dead_old_sessions_with_a_stale_heartbeat_do_not_matter(client, db, monkeypatch, tmp_path):
     stale = datetime.utcnow() - timedelta(hours=3)
     _preset, scope, probes = await _restarted_team(
         db, monkeypatch, tmp_path, "StaleOld",
@@ -2574,8 +2803,7 @@ async def test_readiness_dead_old_sessions_with_a_stale_heartbeat_do_not_matter(
     assert OLD_OWNER_PANE not in probes and OLD_LEADER_PANE not in probes
 
 
-@pytest.mark.asyncio
-async def test_readiness_dead_old_sessions_on_retired_panes_do_not_matter(client, db, monkeypatch, tmp_path):
+async def _check_readiness_dead_old_sessions_on_retired_panes_do_not_matter(client, db, monkeypatch, tmp_path):
     from app.models.database import MailPaneLifecycle
 
     _preset, scope, _probes = await _restarted_team(
@@ -2588,6 +2816,7 @@ async def test_readiness_dead_old_sessions_on_retired_panes_do_not_matter(client
     assert body["status"] == "ready"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_authenticated_and_native_halves_never_combine(client, db, monkeypatch, tmp_path):
     """I06: authenticated session A and native match B cannot jointly satisfy
@@ -2612,6 +2841,7 @@ async def test_readiness_authenticated_and_native_halves_never_combine(client, d
     assert readiness.json()["status"] == "blocked"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_provider_mismatch_is_not_ready(client, db, monkeypatch, tmp_path):
     """I09: a session whose provider does not match its slot is never ready;
@@ -2628,8 +2858,20 @@ async def test_readiness_provider_mismatch_is_not_ready(client, db, monkeypatch,
     assert "provider_mail_not_ready" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_readiness_observation_leaves_stored_state_unchanged(client, db, monkeypatch, tmp_path):
+async def test_readiness_is_stable_and_read_only(tmp_path_factory):
+    for check in (
+        _check_readiness_observation_leaves_stored_state_unchanged,
+        _check_readiness_repeated_observation_is_stable,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await check(client, db, monkeypatch, tmp_path)
+
+
+async def _check_readiness_observation_leaves_stored_state_unchanged(client, db, monkeypatch, tmp_path):
     """S01: the readiness observation writes no Mail, team, scope, item,
     approval, revision, workspace or pane rows."""
     preset, scope, _repo = await _readiness_team(db, monkeypatch, tmp_path, "NoWrite", 1)
@@ -2657,8 +2899,7 @@ async def test_readiness_observation_leaves_stored_state_unchanged(client, db, m
     assert after == before
 
 
-@pytest.mark.asyncio
-async def test_readiness_repeated_observation_is_stable(client, db, monkeypatch, tmp_path):
+async def _check_readiness_repeated_observation_is_stable(client, db, monkeypatch, tmp_path):
     """S02: repeated observations return the same readiness meaning."""
     preset, scope, _repo = await _readiness_team(db, monkeypatch, tmp_path, "Repeat", 1)
     _bind_owner(db, preset, preset.slots[1].id, 1001, 8101, last_seen=datetime.utcnow())
@@ -2669,6 +2910,7 @@ async def test_readiness_repeated_observation_is_stable(client, db, monkeypatch,
     assert [b["code"] for b in first.json()["blockers"]] == [b["code"] for b in second.json()["blockers"]]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_native_agent_identity_mismatch_is_refused(client, db, monkeypatch, tmp_path):
     """I06: the actual native provider/agent identity must confirm the slot
@@ -2684,6 +2926,7 @@ async def test_readiness_native_agent_identity_mismatch_is_refused(client, db, m
     assert "owner_binding_native_identity" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_unconfirmed_native_identity_refuses(client, db, monkeypatch, tmp_path):
     """I06: a shell command line or unreadable process refuses identity
@@ -2699,8 +2942,21 @@ async def test_readiness_unconfirmed_native_identity_refuses(client, db, monkeyp
     assert readiness.json()["status"] == "blocked"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_readiness_provider_text_in_argument_does_not_confirm_identity(
+async def test_readiness_requires_the_bound_executable(tmp_path_factory):
+    for check in (
+        _check_readiness_provider_text_in_argument_does_not_confirm_identity,
+        _check_readiness_shell_with_provider_argument_does_not_confirm_identity,
+        _check_readiness_spaced_executable_name_never_confirms_identity,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await check(client, db, monkeypatch, tmp_path)
+
+
+async def _check_readiness_provider_text_in_argument_does_not_confirm_identity(
     client, db, monkeypatch, tmp_path
 ):
     """I06: an unrelated executable with provider text in an argument never
@@ -2715,8 +2971,7 @@ async def test_readiness_provider_text_in_argument_does_not_confirm_identity(
     assert "owner_binding_native_identity" in codes
 
 
-@pytest.mark.asyncio
-async def test_readiness_shell_with_provider_argument_does_not_confirm_identity(
+async def _check_readiness_shell_with_provider_argument_does_not_confirm_identity(
     client, db, monkeypatch, tmp_path
 ):
     """I06: a shell with a provider argument never confirms native identity."""
@@ -2730,6 +2985,7 @@ async def test_readiness_shell_with_provider_argument_does_not_confirm_identity(
     assert "owner_binding_native_identity" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_requires_capability_token_enforcement(client, db, monkeypatch, tmp_path):
     """I05: stored capability hashes never prove enforcement; the current
@@ -2750,6 +3006,7 @@ async def test_readiness_requires_capability_token_enforcement(client, db, monke
     assert disabled.json()["status"] == "blocked"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_owner_disabled_between_baseline_and_validation_is_refused(
     client, db, monkeypatch, tmp_path
@@ -2790,8 +3047,7 @@ async def test_readiness_owner_disabled_between_baseline_and_validation_is_refus
     assert state["started"] is True
 
 
-@pytest.mark.asyncio
-async def test_readiness_two_distinct_owners_complete_ready(client, db, monkeypatch, tmp_path):
+async def _check_readiness_two_distinct_owners_complete_ready(client, db, monkeypatch, tmp_path):
     """I02: two distinct valid owners with the Leader yield the complete ready
     result: status ready and zero blockers, not merely one code absent."""
     preset, scope, _repo = await _readiness_team(db, monkeypatch, tmp_path, "TwoOwners", 2)
@@ -2808,6 +3064,7 @@ async def test_readiness_two_distinct_owners_complete_ready(client, db, monkeypa
     assert body["blockers"] == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_collection_growth_keeps_bounds_and_refuses_partial_state(
     client, db, monkeypatch, tmp_path
@@ -2857,6 +3114,7 @@ async def test_readiness_collection_growth_keeps_bounds_and_refuses_partial_stat
     } for blocker in body["blockers"])
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_recognizes_all_five_provider_families(client, db, monkeypatch, tmp_path):
     """C1: real route complete-ready positives for all five registered
@@ -2900,16 +3158,29 @@ async def test_readiness_recognizes_all_five_provider_families(client, db, monke
         assert body["status"] == "ready", (provider, argv, body)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("argv,ready", [
-    (["opencode", "/r", "--standalone", "--session", "ses_other"], True),
-    (["opencode", "/r", "--standalone", "--continue"], True),
-    (["opencode", "/r", "--session", "ses_owner"], True),
-    (["opencode", "serve", "--service"], True),
-    (["opencode"], True),
-    (["opencode", "/r", "--standalone", "--session", "ses_owner"], False),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        (['opencode', '/r', '--standalone', '--session', 'ses_other'], True),
+        (['opencode', '/r', '--standalone', '--continue'], True),
+        (['opencode', '/r', '--session', 'ses_owner'], True),
+        (['opencode', 'serve', '--service'], True),
+        (['opencode'], True),
+    ), id="identity-match"),
+    pytest.param((
+        (['opencode', '/r', '--standalone', '--session', 'ses_owner'], False),
+    ), id="wrong-executable"),
 ])
-async def test_readiness_needs_the_exact_opencode_2_member(client, db, monkeypatch, tmp_path, argv, ready):
+async def test_readiness_needs_the_exact_opencode_2_member(tmp_path_factory, cases):
+    for argv, ready in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await _check_readiness_needs_the_exact_opencode_2_member(client, db, monkeypatch, tmp_path, argv, ready)
+
+
+async def _check_readiness_needs_the_exact_opencode_2_member(client, db, monkeypatch, tmp_path, argv, ready):
     from app.models.database import MailAgentSession as Sess
     from app.services import opencode_version
 
@@ -2926,13 +3197,22 @@ async def test_readiness_needs_the_exact_opencode_2_member(client, db, monkeypat
     assert "owner_binding_native_identity" in {b["code"] for b in readiness.json()["blockers"]}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("server_argv,accepted", [
-    (["/opt/bin/opencode", "serve", "--stdio", "--port", "0"], True),
-    (["/opt/bin/opencode", "serve", "--service"], False),
-    (["/opt/bin/opencode", "/r", "--standalone", "--session", "ses_owner"], False),
-])
-async def test_readiness_opencode_registration_comes_from_the_private_server(
+async def test_readiness_opencode_registration_comes_from_the_private_server(tmp_path_factory):
+    cases = (
+        (['/opt/bin/opencode', 'serve', '--stdio', '--port', '0'], True),
+        (['/opt/bin/opencode', 'serve', '--service'], False),
+        (['/opt/bin/opencode', '/r', '--standalone', '--session', 'ses_owner'], False),
+    )
+    for server_argv, accepted in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await _check_readiness_opencode_registration_comes_from_the_private_server(client, db, monkeypatch, tmp_path, server_argv, accepted)
+
+
+async def _check_readiness_opencode_registration_comes_from_the_private_server(
     client, db, monkeypatch, tmp_path, server_argv, accepted,
 ):
     from app.models.database import MailAgentSession as Sess
@@ -2969,8 +3249,7 @@ async def test_readiness_opencode_registration_comes_from_the_private_server(
         assert "owner_binding_mcp_process_gap" in {b["code"] for b in body["blockers"]}
 
 
-@pytest.mark.asyncio
-async def test_readiness_spaced_executable_name_never_confirms_identity(client, db, monkeypatch, tmp_path):
+async def _check_readiness_spaced_executable_name_never_confirms_identity(client, db, monkeypatch, tmp_path):
     """C8/R3: a preserved argv with a spaced executable name is not the
     provider executable."""
     preset, scope, _repo = await _readiness_team(db, monkeypatch, tmp_path, "SpacedExec", 1)
@@ -3007,6 +3286,7 @@ def test_real_helper_bounds_command_bytes_and_preserves_argv(tmp_path):
         peer._PROC_ROOT = original_root
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_earliest_roster_disable_refused_by_selection_snapshot(tmp_path, monkeypatch):
     """C2/R1: an independent disposable writer disabling the only owner slot
@@ -3074,6 +3354,7 @@ async def test_readiness_earliest_roster_disable_refused_by_selection_snapshot(t
         await writer_engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_auxiliary_mcp_process_positive(client, db, monkeypatch, tmp_path):
     """C3: a bounded positive auxiliary MCP process tied to the current pane
@@ -3124,6 +3405,7 @@ async def test_readiness_auxiliary_mcp_process_positive(client, db, monkeypatch,
     assert body["status"] == "ready", body
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_auxiliary_mcp_process_gaps_refuse(client, db, monkeypatch, tmp_path):
     """C3: missing, malformed, oversized or untied auxiliary process
@@ -3221,6 +3503,7 @@ def test_real_helper_preserves_argv_positions_and_refuses_empty_argv0(tmp_path):
         peer._PROC_ROOT = original_root
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_reused_auxiliary_pid_of_same_pane_is_refused(client, db, monkeypatch, tmp_path):
     """A2: a same-pane child that reused the auxiliary PID with a foreign
@@ -3257,6 +3540,7 @@ async def test_readiness_reused_auxiliary_pid_of_same_pane_is_refused(client, db
     assert "owner_binding_mcp_process_gap" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_post_registration_auxiliary_process_is_refused(client, db, monkeypatch, tmp_path):
     """A2: a process that started after the authenticated session
@@ -3298,6 +3582,7 @@ async def test_readiness_post_registration_auxiliary_process_is_refused(client, 
     assert "owner_binding_mcp_process_gap" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_counted_growth_at_four_seams(tmp_path, monkeypatch):
     """C7/T1: deterministic outcomes and counted bounds at the member,
@@ -3488,6 +3773,7 @@ async def test_readiness_counted_growth_at_four_seams(tmp_path, monkeypatch):
             await writer_engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_readiness_reused_leaf_pid_across_reads_is_refused(client, db, monkeypatch, tmp_path):
     """A2 race: a same-provider same-pane auxiliary whose start tick changes
@@ -3545,14 +3831,23 @@ async def test_readiness_reused_leaf_pid_across_reads_is_refused(client, db, mon
     assert "owner_binding_mcp_process_gap" in codes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("argv,confirmed", [
-    (["/home/u/.local/bin/muse-bin-1.4.8-R6256.1", "--trust-workspace", "resume", "x"], True),
-    (["muse", "--trust-workspace"], True),
-    (["/usr/bin/yes", "muse"], False),
-    (["codex", "exec"], False),
-])
-async def test_readiness_confirms_muse_identity_by_its_registered_executable(
+async def test_readiness_confirms_muse_identity_by_its_registered_executable(tmp_path_factory):
+    cases = (
+        (['/home/u/.local/bin/muse-bin-1.4.8-R6256.1', '--trust-workspace', 'resume', 'x'], True),
+        (['muse', '--trust-workspace'], True),
+        (['/usr/bin/yes', 'muse'], False),
+        (['codex', 'exec'], False),
+    )
+    for argv, confirmed in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await _check_readiness_confirms_muse_identity_by_its_registered_executable(client, db, monkeypatch, tmp_path, argv, confirmed)
+
+
+async def _check_readiness_confirms_muse_identity_by_its_registered_executable(
     client, db, monkeypatch, tmp_path, argv, confirmed
 ):
     """The Muse launcher execs a versioned muse-bin binary; both name the registered executable."""
@@ -3570,19 +3865,27 @@ async def test_readiness_confirms_muse_identity_by_its_registered_executable(
     assert ("owner_binding_native_identity" not in codes) is confirmed
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("argv,confirmed", [
-    (["/home/u/.local/bin/agy", "--conversation", "x"], True),
-    (["agy", "-i", "hello"], True),
-    (["agyx"], False),
-    (["/usr/bin/yes", "agy"], False),
-    (["gemini"], False),
-    # The provider id is not the executable, and argv[0] is never split on whitespace.
-    (["antigravity-cli"], False),
-    (["/tmp/agy arbitrary-file"], False),
-    (["agy-old"], False),
-])
-async def test_readiness_confirms_antigravity_identity_by_its_registered_executable(
+async def test_readiness_confirms_antigravity_identity_by_its_registered_executable(tmp_path_factory):
+    cases = (
+        (['/home/u/.local/bin/agy', '--conversation', 'x'], True),
+        (['agy', '-i', 'hello'], True),
+        (['agyx'], False),
+        (['/usr/bin/yes', 'agy'], False),
+        (['gemini'], False),
+        (['antigravity-cli'], False),
+        (['/tmp/agy arbitrary-file'], False),
+        (['agy-old'], False),
+    )
+    for argv, confirmed in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+                await _check_readiness_confirms_antigravity_identity_by_its_registered_executable(client, db, monkeypatch, tmp_path, argv, confirmed)
+
+
+async def _check_readiness_confirms_antigravity_identity_by_its_registered_executable(
     client, db, monkeypatch, tmp_path, argv, confirmed
 ):
     """An Antigravity CLI member is the agy binary itself."""
