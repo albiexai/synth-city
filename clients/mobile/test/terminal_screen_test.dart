@@ -252,17 +252,28 @@ void main() {
 
     await repaint(1);
     await repaint(2);
+    double paintedWidth() => tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx;
+    expect(paintedWidth(), closeTo(390, 0.01));
     final left = tester.getTopLeft(_view).dx;
     await tester.dragFrom(const Offset(290, 350), const Offset(-160, 0));
     await tester.pumpAndSettle();
-    expect(tester.getTopLeft(_view).dx, lessThan(left));
+    expect(tester.getTopLeft(_view).dx, closeTo(left, 0.01));
     await repaint(3);
     await tester.tap(find.byTooltip('Increase terminal text size'));
     await tester.pump();
     await repaint(4);
+    expect(paintedWidth(), greaterThan(390));
+    await tester.dragFrom(const Offset(290, 350), const Offset(-160, 0));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(_view).dx, lessThan(left));
+    await tester.tap(find.byTooltip('Fit terminal to width'));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(_view).dx, closeTo(left, 0.01));
+    expect(paintedWidth(), closeTo(390, 0.01));
     tester.view.physicalSize = const Size(844, 390);
     await tester.pump();
     await repaint(5);
+    expect(paintedWidth(), closeTo(844, 0.01));
   });
 
   testWidgets('scrollback is bounded, scrollable and local to this watch', (
@@ -356,19 +367,14 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.drag(_view, const Offset(0, -100));
-    final initial = tester.widget<xterm.TerminalView>(_view).textStyle.fontSize;
+    double paintedWidth() => tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx;
+    final initial = paintedWidth();
     await tester.tap(find.byTooltip('Increase terminal text size'));
     await tester.pump();
-    expect(
-      tester.widget<xterm.TerminalView>(_view).textStyle.fontSize,
-      greaterThan(initial),
-    );
+    expect(paintedWidth(), greaterThan(initial));
     await tester.tap(find.byTooltip('Decrease terminal text size'));
     await tester.pump();
-    expect(
-      tester.widget<xterm.TerminalView>(_view).textStyle.fontSize,
-      initial,
-    );
+    expect(paintedWidth(), closeTo(initial, 0.01));
     expect(tester.testTextInput.isVisible, isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(

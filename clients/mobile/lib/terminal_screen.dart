@@ -74,7 +74,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   ModalRoute<dynamic>? _route;
   bool _started = false;
   bool _protected = false;
-  double _fontSize = 14;
+  int _zoomSteps = 0; // Zero shows every column; each step enlarges by 25%.
   final _pointerPolicy = xterm.TerminalController(
     pointerInputs: const xterm.PointerInputs.none(),
   );
@@ -236,17 +236,23 @@ class _TerminalScreenState extends State<TerminalScreen>
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          if (_zoomSteps > 0)
+            IconButton(
+              tooltip: 'Fit terminal to width',
+              onPressed: () => setState(() => _zoomSteps = 0),
+              icon: const Icon(Icons.fit_screen),
+            ),
           IconButton(
             tooltip: 'Decrease terminal text size',
-            onPressed: terminal != null && _fontSize > 10
-                ? () => setState(() => _fontSize -= 2)
+            onPressed: terminal != null && _zoomSteps > 0
+                ? () => setState(() => _zoomSteps--)
                 : null,
             icon: const Icon(Icons.text_decrease),
           ),
           IconButton(
             tooltip: 'Increase terminal text size',
-            onPressed: terminal != null && _fontSize < 28
-                ? () => setState(() => _fontSize += 2)
+            onPressed: terminal != null && _zoomSteps < 8
+                ? () => setState(() => _zoomSteps++)
                 : null,
             icon: const Icon(Icons.text_increase),
           ),
@@ -298,12 +304,13 @@ class _TerminalScreenState extends State<TerminalScreen>
                       excludeSemantics: true,
                       child: ExcludeFocus(
                         child: _WatchViewport(
+                          zoom: 1 + _zoomSteps / 4,
                           view: xterm.TerminalView(
                             terminal,
                             key: ObjectKey(terminal),
                             theme: _paneTheme,
                             padding: const EdgeInsets.all(8),
-                            textStyle: xterm.TerminalStyle(fontSize: _fontSize),
+                            textStyle: const xterm.TerminalStyle(fontSize: 14),
                             controller: _pointerPolicy,
                             focusNode: _noFocus,
                             autoResize: false,
@@ -327,10 +334,11 @@ class _TerminalScreenState extends State<TerminalScreen>
 }
 
 // The relay attaches tmux with an unsized PTY and this viewer sends no resize
-// frames. tmux and xterm therefore start at 80×24. Pan over that grid instead
-// of reflowing a remote cursor-addressed screen to the phone's dimensions.
+// frames. tmux and xterm therefore start at 80×24. Scale the rendered grid,
+// never its row/column counts, when the phone or the reader changes zoom.
 class _WatchViewport extends StatelessWidget {
-  const _WatchViewport({required this.view});
+  const _WatchViewport({required this.view, required this.zoom});
+  final double zoom;
   final xterm.TerminalView view;
 
   @override
@@ -342,12 +350,19 @@ class _WatchViewport extends StatelessWidget {
     final width = (cell.width * view.terminal.viewWidth).ceilToDouble() + padding.horizontal;
     final height = (cell.height * view.terminal.viewHeight).ceilToDouble() + padding.vertical;
     return LayoutBuilder(builder: (context, box) {
+      if (box.maxWidth <= 0 || box.maxHeight <= 0) return const SizedBox.shrink();
+      final displayWidth = box.maxWidth * zoom;
+      final scale = displayWidth / width;
+      final displayHeight = math.max(box.maxHeight, height * scale);
       Widget canvas = SizedBox(
-        width: math.max(width, box.maxWidth),
-        height: math.max(height, box.maxHeight),
-        child: view,
+        width: displayWidth,
+        height: displayHeight,
+        child: FittedBox(
+          fit: BoxFit.fill,
+          child: SizedBox(width: width, height: displayHeight / scale, child: view),
+        ),
       );
-      if (height > box.maxHeight) {
+      if (displayHeight > box.maxHeight) {
         canvas = SingleChildScrollView(primary: false, child: canvas);
       }
       return SingleChildScrollView(
