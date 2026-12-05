@@ -198,10 +198,16 @@ async def ask_again(db, campaign_id, *, now=None):
     return await read(db, campaign_id, now=now)
 
 
-def _summary(row, latest):
+def _labels(figures):
+    """The catalog's label of each figure (#2037). A path the catalog does not have keeps its path in ``_summary``."""
+    return {path: figure.label for path, figure in figures.items()}
+
+
+def _summary(row, latest, labels):
     return {"snapshot_version_id": row.snapshot_id, "snapshot_version": row.snapshot_version,
             "author_role": row.author_role, "author_label": row.author_label,
-            "findings": row.findings, "created_at": row.answered_at.replace(tzinfo=UTC).isoformat(),
+            "findings": [finding | {"figures": [figure | {"label": labels.get(figure["path"], figure["path"])} for figure in finding["figures"]]}
+                         for finding in row.findings], "created_at": row.answered_at.replace(tzinfo=UTC).isoformat(),
             "stale": latest is not None and latest.version > row.snapshot_version}
 
 
@@ -243,7 +249,7 @@ async def submit(db, request_id, request: Submission, *, session=None, actor_id=
     if row.status == "answered":
         if submitted != _raw_findings(row.findings):
             raise PaceError("campaign_summary_already_recorded")
-        result = _summary(row, latest)
+        result = _summary(row, latest, _labels(quotable_figures(version.payload)))
         await db.commit()
         return result
     figures = quotable_figures(version.payload)
@@ -267,7 +273,7 @@ async def submit(db, request_id, request: Submission, *, session=None, actor_id=
     ]
     row.status, row.answered_at = "answered", now
     await db.execute(update(MailMessage).where(MailMessage.id == request_id).values(request_status="answered"))
-    result = _summary(row, latest)
+    result = _summary(row, latest, _labels(figures))
     await db.commit()
     return result
 
@@ -288,5 +294,7 @@ async def read(db, campaign_id, *, version_id=None, now=None):
     status = current.status if current else "not_requested"
     if status == "open" and current.sent_at <= (now or _now()) - REQUEST_TIME:
         status = "closed"
+    version = await db.scalar(_frozen(campaign_id, summary.snapshot_id)) if summary else None
+    labels = _labels(quotable_figures(version.payload)) if version else {}
     return {"status": status, "author_role": current.author_role if current else None,
-            "pace_summary": _summary(summary, latest) if summary else None}
+            "pace_summary": _summary(summary, latest, labels) if summary else None}

@@ -106,11 +106,17 @@ export function CampaignPaceSummary({ campaignId, data, failed, onRefresh, canAs
                     <dl className="my-2 flex min-w-0 flex-wrap gap-2 text-sm">
                       {finding.figures.map((figure, position) => (
                         <div key={position} className="min-w-0 max-w-full rounded border px-2 py-1 wrap-anywhere">
-                          <dt className="text-muted-foreground">{figurePath(figure.path)}</dt>
+                          <dt className="text-muted-foreground" title={figurePath(figure.path)}>{figure.label ?? figurePath(figure.path)}</dt>
                           <dd>{figureValue(figure)} · {figure.coverage}{figure.sample_count !== null && <> · n = {figure.sample_count}</>}</dd>
                         </div>
                       ))}
                     </dl>
+                    <details className="mb-2 text-xs text-muted-foreground">
+                      <summary className="w-fit cursor-pointer">Figure paths</summary>
+                      <ul className="mt-1 space-y-0.5 wrap-anywhere">
+                        {finding.figures.map((figure, position) => <li key={position}><code>{figurePath(figure.path)}</code></li>)}
+                      </ul>
+                    </details>
                     <MarkdownRenderer content={finding.reading} className="min-w-0 wrap-anywhere" />
                     {finding.links.length > 0 && (
                       <ul className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-sm">

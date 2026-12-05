@@ -4349,6 +4349,7 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
     required-check watch for the PR's exact current head, revision and policy. Everyone else is refused. The
     nonce is private: it is returned to the reviewer only and must never be published.
     """
+    from app.services.github_ci_watch_service import record_review_start
     from app.services.github_head_acceptance_service import current_reviewer
     from app.services.github_review_causes import blocking_reviews, effective_review_causes
     if session is None:
@@ -4371,10 +4372,21 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
     if (comparison is not None and observed_head_and_base is not None
             and (comparison.head_sha, comparison.base_sha) != observed_head_and_base):
         comparison = None
-    return GithubReviewBindingResponse(work_item_id=item.id, pr_number=fresh.pr_number,
+    result = GithubReviewBindingResponse(work_item_id=item.id, pr_number=fresh.pr_number,
         dispatch_nonce=fresh.dispatch_nonce, active_scope_revision=fresh.active_scope_revision,
         initial_path_comparison=comparison, review_causes=effective_review_causes(scope),
         blocking_reviews=await blocking_reviews(db, fresh))
+    head = observed_head_and_base[0] if observed_head_and_base is not None else fresh.verification_head_sha
+    if head and fresh.launch_id is not None:
+        try:
+            await record_review_start(db, fresh, head, session.member_id, actor_member_id=session.member_id,
+                                      source="agent_teams.get_github_review_binding", occurred_at=datetime.utcnow())
+            await db.commit()
+        except (IntegrityError, OperationalError):
+            # Timing evidence can be missing without preventing a verifier from obtaining their binding.
+            await db.rollback()
+            logger.info("Review timing observation unavailable for work item %s", item_id)
+    return result
 
 
 @router.post('/github-work-items/{item_id}/head-reviews', response_model=GithubHeadReviewResponse)

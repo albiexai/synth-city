@@ -837,6 +837,8 @@ export type CampaignPaceFigure = {
   unit: string;
   coverage: string;
   sample_count: number | null;
+  /** #2037: the short label from the catalog; the path when the catalog does not know it. */
+  label?: string;
 };
 
 export type CampaignPaceSummary = {
