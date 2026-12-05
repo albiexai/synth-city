@@ -354,8 +354,10 @@ class _WorkListScreenState extends State<WorkListScreen> {
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
-              '$count ${count == 1 ? 'item' : 'items'}'
-              '${campaign == null ? ', all time' : ' in ${campaign.selector}'}',
+              showScopeTotal && campaign.inScope != null
+                  ? '$count ${count == 1 ? 'issue' : 'issues'} in scope · ${campaign.selector}'
+                  : '$count ${count == 1 ? 'item' : 'items'}'
+                      '${campaign == null ? ', all time' : ' in ${campaign.selector}'}',
               key: const ValueKey('work-count'),
               style: Theme.of(context).textTheme.labelLarge,
             ),

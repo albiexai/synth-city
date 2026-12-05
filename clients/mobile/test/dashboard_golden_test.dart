@@ -215,7 +215,7 @@ void main() {
             final row = find.text('Fixture issue 132');
             expect(row, findsOneWidget);
             expect(
-              find.text('63 items in milestone:Sample release'),
+              find.text('63 issues in scope · milestone:Sample release'),
               findsOneWidget,
             );
             if (screen == 'item') {
