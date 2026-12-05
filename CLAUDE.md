@@ -26,7 +26,7 @@ bash backend/test_commands_api.sh                         # Curl-based API tests
 cd frontend && npm run lint      # ESLint
 
 # Version
-./scripts/bump-version.sh <X.Y.Z>  # Set the version in VERSION, package.json, pyproject.toml and the lock files
+./scripts/bump-version.sh <X.Y.Z>  # Set the version in VERSION, package.json, pyproject.toml and the lock files; sync docs/changelog.md
 ```
 
 ## Architecture
@@ -98,3 +98,4 @@ GitHub Actions workflows in `.github/workflows/`:
 - Run `npm ci` in `frontend/` before `npm test`. This installs the locked test dependencies.
 - Backend dependencies are locked in `backend/uv.lock` and exported to `backend/requirements.txt`.
 - Backups stored in `~/.albiex-synth-city/backups/`
+- Release steps: add the `## [X.Y.Z]` section to `CHANGELOG.md` first, then run `./scripts/bump-version.sh X.Y.Z`. It sets every version field and regenerates `docs/changelog.md`, so the release-version test (`VERSION` must match the newest changelog section) and the docs changelog check both pass with no other edit. Bumping first only warns: add the section, then run the script again.
