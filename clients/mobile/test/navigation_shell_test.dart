@@ -109,6 +109,42 @@ Future<void> _back(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets('Refresh moves to overflow when identity needs the width', (
+    t,
+  ) async {
+    final wire = _Wire();
+    await _open(t, wire);
+    final refresh = _key('overview-refresh');
+    expect(t.getSize(refresh).shortestSide, greaterThanOrEqualTo(48));
+    expect(find.text('Refresh'), findsOneWidget);
+    await t.tap(refresh);
+    await t.pumpAndSettle();
+    expect(wire.visits.map((u) => u.path), [
+      _overview,
+      _campaigns,
+      _overview,
+      _campaigns,
+    ]);
+    await t.tap(find.byTooltip('More options'));
+    await t.pumpAndSettle();
+    expect(find.text('About'), findsOneWidget);
+    expect(find.text('Refresh'), findsOneWidget); // Not duplicated in the menu.
+    await _back(t);
+    t.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    await t.pumpAndSettle();
+    expect(find.text('Refresh'), findsNothing);
+    await refreshVisible(t);
+    expect(wire.visits.map((u) => u.path), [
+      _overview,
+      _campaigns,
+      _overview,
+      _campaigns,
+      _overview,
+      _campaigns,
+    ]);
+  });
+
   testWidgets('drill-down and both detail stacks retain filter and position', (
     t,
   ) async {
@@ -118,6 +154,7 @@ void main() {
     await t.ensureVisible(tile);
     await t.tap(tile);
     await t.pumpAndSettle();
+    expect(find.byType(BackButton), findsNothing);
     expect(wire.visits.last.queryParameters['category'], 'attention');
 
     final scroll = find.descendant(
@@ -130,7 +167,9 @@ void main() {
     expect(position, greaterThan(0));
     await t.tap(row);
     await t.pumpAndSettle();
+    expect(find.byType(BackButton), findsOneWidget);
     await _tab(t, 'teams');
+    expect(find.byType(BackButton), findsNothing);
     await t.tap(_key('team-1'));
     await t.pumpAndSettle();
     await _tab(t, 'work');
@@ -144,6 +183,10 @@ void main() {
     expect(_key('team-detail'), findsOneWidget);
     await _back(t);
     expect(_key('team-1'), findsOneWidget);
+    await _tab(t, 'campaigns');
+    expect(find.byType(BackButton), findsNothing);
+    await _back(t);
+    expect(tile, findsOneWidget);
     expect(wire.visits.map((u) => u.path), [
       _overview,
       _campaigns, // Overview headline discovery
@@ -152,6 +195,7 @@ void main() {
       '$_work/12',
       _teams,
       '$_teams/1/summary',
+      _campaigns, // initial Campaigns tab read
     ]);
   });
 

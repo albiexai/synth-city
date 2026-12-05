@@ -2,32 +2,24 @@ import 'package:flutter/material.dart';
 
 import 'visible_refresh.dart';
 
-/// The tab's root can return to Overview; deeper routes keep their normal Back.
+/// Controller and About actions shared by the shell's nested navigators.
 class ShellActions extends InheritedWidget {
   const ShellActions({
     super.key,
     required this.changeController,
     required this.about,
-    required this.overview,
     required super.child,
   });
 
-  final VoidCallback changeController, about, overview;
+  final VoidCallback changeController, about;
 
   static ShellActions? of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<ShellActions>();
 
-  static Widget? leading(BuildContext context) {
-    final shell = of(context);
-    if (shell == null || ModalRoute.of(context)?.isFirst != true) return null;
-    return BackButton(onPressed: shell.overview);
-  }
-
   @override
   bool updateShouldNotify(ShellActions oldWidget) =>
       oldWidget.changeController != changeController ||
-      oldWidget.about != about ||
-      oldWidget.overview != overview;
+      oldWidget.about != about;
 }
 
 Route<T> mobileRoute<T>(BuildContext context, WidgetBuilder builder) {
@@ -48,15 +40,24 @@ class ReadOverflow extends StatelessWidget {
     super.key,
     required this.refreshKey,
     required this.canRefresh,
+    this.promoteRefresh = false,
   });
 
   final String refreshKey;
   final bool canRefresh;
+  final bool promoteRefresh;
 
   @override
   Widget build(BuildContext context) {
     final shell = ShellActions.of(context);
-    return PopupMenuButton<_Action>(
+    // Reserve room for the square mark, overflow and padding, then budget
+    // scalable space for two identity lines and the visible Refresh label.
+    final direct =
+        promoteRefresh &&
+        MediaQuery.sizeOf(context).width -
+                MediaQuery.paddingOf(context).horizontal >=
+            128 + 15 * MediaQuery.textScalerOf(context).scale(16);
+    final menu = PopupMenuButton<_Action>(
       tooltip: 'More options',
       style: IconButton.styleFrom(minimumSize: const Size.square(48)),
       useRootNavigator: true,
@@ -65,12 +66,13 @@ class ReadOverflow extends StatelessWidget {
           ? AnimationStyle.noAnimation
           : null,
       itemBuilder: (_) => [
-        PopupMenuItem(
-          key: ValueKey(refreshKey),
-          enabled: canRefresh && VisibleRefresh.canStartManual(context),
-          value: _Action.refresh,
-          child: const Text('Refresh'),
-        ),
+        if (!direct)
+          PopupMenuItem(
+            key: ValueKey(refreshKey),
+            enabled: canRefresh && VisibleRefresh.canStartManual(context),
+            value: _Action.refresh,
+            child: const Text('Refresh'),
+          ),
         if (shell != null) ...[
           const PopupMenuItem(
             value: _Action.controller,
@@ -94,6 +96,23 @@ class ReadOverflow extends StatelessWidget {
             shell!.about();
         }
       },
+    );
+    if (!direct) return menu;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        TextButton.icon(
+          key: ValueKey(refreshKey),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            foregroundColor: Theme.of(context).colorScheme.primary,
+          ),
+          onPressed: canRefresh ? () => VisibleRefresh.manual(context) : null,
+          icon: const Icon(Icons.refresh),
+          label: const Text('Refresh'),
+        ),
+        menu,
+      ],
     );
   }
 }

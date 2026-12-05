@@ -34,6 +34,27 @@ void main() {
   });
   tearDownAll(() => fresh.delete(recursive: true));
 
+  testWidgets('toolbar mark matches Android and is decorative', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: SquareMark()));
+    final image = tester.widget<Image>(find.byType(Image));
+    expect(image.excludeFromSemantics, isTrue);
+    await tester.runAsync(() async {
+      final key = await (image.image as AssetImage).obtainKey(
+        ImageConfiguration.empty,
+      );
+      final bundled = await key.bundle.load(key.name);
+      const name = 'synth_city_mark.png';
+      final source = File(
+        'android/app/src/main/res/drawable-nodpi/$name',
+      ).readAsBytesSync();
+      expect(Uint8List.sublistView(bundled), orderedEquals(source));
+      expect(
+        File('${fresh.path}/assets/brand/$name').readAsBytesSync(),
+        orderedEquals(source),
+      );
+    });
+  });
+
   for (final brightness in Brightness.values) {
     testWidgets('$brightness About shows the current app, origin and artwork', (
       tester,
@@ -84,7 +105,7 @@ void main() {
       final ink = RegExp(r'fill="#([a-fA-F0-9]{6})"').firstMatch(wordmark)![1]!;
       final opaqueInk = int.parse('${ink}ff', radix: 16);
 
-      // Resolve the very ImageProvider About/Overview give Flutter, including
+      // Resolve the very ImageProvider About gives Flutter, including
       // density selection. Compare decoded pixels, not filenames, hashes or
       // compressed PNG bytes (zlib implementations can encode them differently).
       await tester.runAsync(() async {

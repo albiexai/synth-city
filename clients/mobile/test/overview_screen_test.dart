@@ -315,7 +315,7 @@ void main() {
         () => counts(3),
       ]);
     await open(t, transport);
-    await chooseOverflow(t, 'Refresh');
+    await tapRefresh(t);
     await expectRefreshDisabled(t);
     await switchTo(t, 'https://next.invalid');
     delayed.complete(counts(99));

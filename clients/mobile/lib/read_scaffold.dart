@@ -92,7 +92,6 @@ class _ReadScaffoldState extends State<ReadScaffold> {
     return Scaffold(
       resizeToAvoidBottomInset: false,
       appBar: AppBar(
-        leading: ShellActions.leading(context),
         title: Text(widget.title),
         actions: [
           ReadOverflow(refreshKey: widget.refreshKey, canRefresh: canRefresh),

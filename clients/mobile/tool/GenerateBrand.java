@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
@@ -35,6 +36,8 @@ class GenerateBrand {
                 ImageIO.write(image, "png", dir.resolve(name + ".png").toFile());
             }
         }
+        Files.copy(Path.of("android/app/src/main/res/drawable-nodpi/synth_city_mark.png"),
+            output.resolve("assets/brand/synth_city_mark.png"), StandardCopyOption.REPLACE_EXISTING);
         var version = Pattern.compile("(?m)^version: +([0-9A-Za-z.+-]+) *$")
             .matcher(Files.readString(Path.of("pubspec.yaml")));
         if (!version.find()) throw new IllegalStateException("No version in pubspec.yaml");

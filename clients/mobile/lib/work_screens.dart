@@ -294,6 +294,9 @@ class _WorkListScreenState extends State<WorkListScreen> {
                   if (rateLimit == null)
                     OutlinedButton(
                       key: const ValueKey('work-load-more'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Theme.of(context).colorScheme.primary,
+                      ),
                       onPressed: refresh == null
                           ? null
                           : () => VisibleRefresh.manual(
@@ -519,6 +522,9 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
                 if (current.ownerSlotId case final slot?)
                   TextButton.icon(
                     key: const ValueKey('watch-terminal'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Theme.of(context).colorScheme.primary,
+                    ),
                     onPressed: () => openTerminalWatch(
                       context,
                       client: widget.client,
@@ -615,11 +621,12 @@ class _WorkLinks extends StatelessWidget {
     if (url == null) {
       return Text(label, style: numberStyle, semanticsLabel: '$kind #$number');
     }
+    final linkColor = Theme.of(context).colorScheme.primary;
     return ActionChip(
-      avatar: const Icon(Icons.open_in_new, size: 16),
+      avatar: Icon(Icons.open_in_new, size: 16, color: linkColor),
       label: Text(
         label,
-        style: numberStyle,
+        style: numberStyle.copyWith(color: linkColor),
         semanticsLabel: 'Open $kind #$number on GitHub',
       ),
       materialTapTargetSize: MaterialTapTargetSize.padded,
