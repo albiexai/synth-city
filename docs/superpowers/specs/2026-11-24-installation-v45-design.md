@@ -30,12 +30,50 @@ The v4.5 campaign (`2026-12-05-v45-campaign-design.md`) is the multi-user founda
 | **IH-2** | The check catalogue: layout, permissions, services, secrets, git and GitHub (including CI on the base branch), harnesses (including Codex expiry), teams, the §3.2 and §9.1 checks; the multi-user checks report `unknown` until S1-b | H3, H4 | IH-1 |
 | **IH-3** | `/health` degraded and the #941 findings; autonomy readiness (blockers and acknowledged warnings) shared with the doctor and `activation-readiness` | H6, H9 | IH-2 |
 | **IH-4** | Installation page: checks by area with evidence and fixes (printed commands, one-click owned actions), and Settings in force | H7, H8 | IH-2 |
-| **IH-5** | The multi-user checks become real (users, Directors, sign-in state, allowlist) | new | IH-2, step 1 S1-b; sign-in state after step 2's sessions item |
+| **IH-5a** | Multi-user checks, users and Directors (first admin exists; every team has a Director; operator key present by mode) | new | IH-2, step 1 S1-d (creator-as-Director lands there) |
+| **IH-5b** | Multi-user checks, sign-in (configured and why off; allowlist not empty when on) | new | IH-5a, step 2's flows-and-allowlist item |
 
 **Acceptance for 4.5:**
 1. On the live factory after the release upgrade, the doctor and the page report no failed required check, or only known findings each with its fix.
-2. A deliberately broken setting (for example the operator key added to the tmux global environment on the isolated instance) fails the right check with the right printed command, then passes after the fix.
+2. A deliberately broken setting (for example a **throwaway** operator key added to the tmux global environment on the isolated instance) fails the right check with the right printed command, then passes after the fix.
 3. The readiness view and `synth-city doctor` agree on every blocker.
+
+### 0.1 Corrections after the independent (Fable) review, 2026-12-05. These win over §0 above.
+
+**`/health` and the other anonymous reads.**
+- Today three anonymous surfaces return reasons: `/health` (`backend/app/main.py`), `/api/v1/health` (`api/v1/router.py`) and `GET /api/v1/health/findings` (`api/v1/operations.py`). With sign-in **off**, IH-3 adds installation reasons to them, and the goal-7 baseline compares `status` only, not the `health` and `reasons` fields.
+- An `unknown` or stale **required** check gives `degraded` with its own reason (`installation_checks_unknown`), following `findings_unreadable`.
+- With sign-in **on**, step 2's reads item strips the reasons and moves findings behind sign-in. `/health` is then up or down only. Step 2's reads item depends on IH-3.
+
+**Readiness blockers are display-only in 4.5.** The new blockers (CI on the base branch, ready label, lane labels, the §9.1 memory and disk checks) are shown in the readiness view and the doctor as "would block". They do **not** change what `activation-readiness` refuses today, so the single-user factory is unchanged. Whether they gate activation is a later decision. The §9.1 memory and disk checks are **warnings** in 4.5.
+
+**Credentials in the environment.**
+- The check covers the controller process environment, the **tmux global environment and every tmux session's environment**.
+- It matches known names (`OPERATOR_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, the OAuth secret's name) **and** the values of configured secrets.
+- A hit is **required** everywhere: nothing in the backend loads `.env` into the process environment, and children inherit it.
+- Evidence names the variable only. Raw `show-environment` output is never logged or stored.
+
+**Authority for the new routes.**
+- Acknowledging a readiness warning is `team_director` for the scope's team. Refreshing checks and the one-click fixes are `admin`.
+- Installation reads (checks, evidence, Settings in force) need the operator key when one is configured (the `require_operator_for_file_access` pattern) and are admin-only under sign-in.
+- Whichever of S1-a and IH-3/IH-4 merges second adds the route-authority table entries.
+
+**Settings in force fail closed.** Values are shown only for an explicit allowlist of non-secret settings. Every other field shows as set or not set. A lockstep test over `Settings.model_fields` fails when a field is in neither list.
+
+**Harness checks in Dedicated mode** read the **agent user's** homes (`harness_agent_user`), or report `unknown`, never the controller's `Path.home()`.
+- IH-2 adds a CLI subcommand, `synth-city agent-mail apply <harness>`, that can be run **as the agent user**; it is the printed fix for Agent Mail repair.
+- Quick start (one user) keeps today's one-click `/agent-mail/install/*/apply`.
+
+**The `agent-config` helper:** a minimal helper and its sudoers line already ship (`agent_config_settings.py`, `team_workspace_trust_helper_enabled`). The Permissions check verifies that rule **only when the helper is enabled**. Only extending its allowlist (Agent Mail writes) moves to 5.0.
+
+**Operator key present:** recommended in Quick start, required in Dedicated, and required whenever OAuth settings are present.
+
+**Moved out of 4.5** (nothing in 4.5 uses them):
+- the configured settings path `SYNTH_CITY_SETTINGS_FILE` (§3.1);
+- the user-service check;
+- the `teams_agent_user` map and the releases-folder layout fields.
+
+IH-1's layout model keeps only what the 4.5 checks read.
 
 ## 1. Intent
 
@@ -86,7 +124,7 @@ The layout is **configuration, not code**. One file, `/etc/synth-city/layout.tom
 
 Fields (names are the builder's call): `mode` (`quick_start` / `dedicated`); controller user, agent user, shared group; install root and releases folder; state folder; **settings file**; tmux socket; unit names; work root; `teams_agent_user` (a map team → agent user, with one default); thresholds; WSL flag (detected, stored for the doctor). Readers: the backend, the doctor, the installer, the upgrade. Units are **generated** from it at install time and never read it at run time.
 
-**Settings file.** Today the backend reads `.env` only from its working directory (`backend/app/config.py:10`). H1 adds a configured settings path: the backend reads the file named by `SYNTH_CITY_SETTINGS_FILE` (set in the unit, or by the layout), and falls back to `./.env`. Sources stay distinguishable (default, settings file, environment), so decision A's "source" and "restart needed" keep working. The unit must **not** use `EnvironmentFile=` for these settings (that would make every setting look like the environment).
+**Settings file.** Today the backend reads `.env` only from its working directory (`backend/app/config.py:11-12`). H1 adds a configured settings path: the backend reads the file named by `SYNTH_CITY_SETTINGS_FILE` (set in the unit, or by the layout), and falls back to `./.env`. Sources stay distinguishable (default, settings file, environment), so decision A's "source" and "restart needed" keep working. The unit must **not** use `EnvironmentFile=` for these settings (that would make every setting look like the environment).
 
 ### 3.2 Checks, doctor, page, `/health`
 
