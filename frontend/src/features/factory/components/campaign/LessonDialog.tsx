@@ -7,7 +7,7 @@ import { operatorHeaders } from "@/features/agent-teams/api";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
-import { formatServerTime } from "@/lib/serverTime";
+import { formatCampaignTime } from "./campaignFormat";
 import type { CampaignAsk } from "@/types/factory";
 import { STALE_NOTICE } from "./campaignFormat";
 
@@ -88,7 +88,7 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
         <DialogHeader>
           <DialogTitle>Record a lesson</DialogTitle>
           <DialogDescription>
-            From {ask.agent_label}'s reply{ask.reply ? ` of ${formatServerTime(ask.reply.created_at)}` : ""}. A lesson is recorded
+            From {ask.agent_label}'s reply{ask.reply ? ` of ${formatCampaignTime(ask.reply.created_at)}` : ""}. A lesson is recorded
             once and cannot be changed. The finish lists it in the frozen page's lessons.
           </DialogDescription>
         </DialogHeader>

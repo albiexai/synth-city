@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 import math
 import re
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from pydantic import BaseModel, ConfigDict, StrictFloat, StrictInt, StrictStr
 
@@ -44,6 +44,7 @@ class Figure:
     unit: str
     coverage: str
     sample_count: int | None
+    label: str = ""
 
 
 def _object(value) -> dict:
@@ -89,7 +90,7 @@ class _Catalog:
             value = None
         elif not Decimal(str(value)).is_finite():
             value = None
-        self.figures[path] = Figure(value, unit, coverage, samples if type(samples) is int else None)
+        self.figures[path] = Figure(value, unit, coverage, samples if type(samples) is int else None, _label(path))
 
     def fields(self, path, row, fields, coverage="unknown", samples=None):
         coverage = row.get("coverage", coverage)
@@ -208,6 +209,44 @@ def _ci_figures(catalog, ci):
                 timing = _object(suite.get(name))
                 catalog.fields(f"{suite_path}.{name}", timing, ("median_seconds", "p85_seconds", "n", "unknown"),
                                "partial" if timing.get("unknown") else "full", timing.get("n"))
+
+
+# #2037: the short label of a figure, from the path grammar the catalog writes. Only the catalog gives a label, to a path it built
+# (Figure.label). A path the catalog did not build has no label and keeps its path.
+_TOKEN = re.compile(r"\[[^\]]*\]|[^.\[]+")
+_ROOTS = {"flow", "item_time", "time_went", "bottlenecks", "reviews", "friction", "size", "ci"}
+_DROPPED = {"friction", "bottlenecks", "whole_campaign", "stages", "bands", "by_size", "days", "overall"}
+_NAMES = {"ci": "CI", "item_time": "Item time", "time_went": "Time"}
+_FIELDS = {"median_seconds": "median", "p85_seconds": "85th percentile", "share_seconds": "time share",
+           "wall_seconds": "wall time", "first_pass_rate": "first-pass rate", "sample_count": "sample count"}
+_BANDS = {"0-100": "0–100 lines", "101-400": "101–400 lines", "over-400": "over 400 lines", "unknown": "size unknown"}
+
+
+def _words(token: str) -> str:
+    return token.replace("_", " ").strip()
+
+
+def _selector(token: str) -> str:
+    pairs = dict(pair.partition("=")[::2] for pair in token[1:-1].split(","))
+    values = [unquote(value) for value in pairs.values()]
+    if "stage" in pairs and values[0] == "dispatch_builder_free":
+        return "Waiting for dispatch (builder free)"
+    return ", ".join(_BANDS.get(value, _words(value)) if key == "band" else _words(value) for key, value in zip(pairs, values))
+
+
+def _label(path: str) -> str:
+    """A short human label such as "Waiting for dispatch (builder free): share" for a path the catalog built."""
+    tokens = _TOKEN.findall(path)
+    if not tokens or tokens[0] not in _ROOTS or tokens[-1].startswith("["):
+        return path
+    *head, field = tokens
+    names = [_selector(token) if token.startswith("[") else _NAMES.get(token, _words(token))
+             for token in head if token.startswith("[") or token not in _DROPPED]
+    base = ", ".join(names)
+    base = base[:1].upper() + base[1:]
+    if field == "value" or not base:
+        return base or _FIELDS.get(field, _words(field)).capitalize()
+    return f"{base}: {_FIELDS.get(field, _words(field))}"
 
 
 def _matches(quote: Quote, figure: Figure) -> bool:
