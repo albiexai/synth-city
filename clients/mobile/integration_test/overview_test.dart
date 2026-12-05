@@ -241,7 +241,14 @@ void main() {
     }
     final card = find.byKey(ValueKey(first['id'] as int));
     Finder inCard(Finder match) => find.descendant(of: card, matching: match);
-    expect(inCard(find.text(first['selector'] as String)), findsOneWidget);
+    final selector = first['selector'] as String;
+    final named = RegExp(r'^(label|milestone):\s*(\S.*)$').firstMatch(selector);
+    if (named == null) {
+      expect(inCard(find.text(selector)), findsOneWidget);
+    } else {
+      expect(inCard(find.text(named[2]!.trim())), findsOneWidget);
+      expect(inCard(find.text(named[1] == 'label' ? 'Label' : 'Milestone')), findsOneWidget);
+    }
     expect(inCard(find.text(first['team'] ?? 'Retired team')), findsOneWidget);
     if (first['source'] == null) {
       expect(inCard(find.textContaining('Counts from a')), findsNothing);
