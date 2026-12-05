@@ -54,7 +54,7 @@ void main() {
         find.descendant(of: scope, matching: find.text(label));
     await waitFor(selected('This campaign'));
     await waitFor(
-      find.text('${expected['scope']} items in ${expected['selector']}'),
+      find.text('${expected['scope']} issues in scope · ${expected['selector']}'),
     );
     await waitFor(keyed('work-item-${expected['mergedItem']}'));
     final outside = keyed('work-item-${expected['outsideItem']}');

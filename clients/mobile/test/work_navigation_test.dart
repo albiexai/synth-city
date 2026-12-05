@@ -124,7 +124,7 @@ void main() {
     await openWork(t, wire, category: 'all');
     expect(wire.visits.last.queryParameters['campaign_id'], '42');
     expect(find.text('This campaign'), findsOneWidget);
-    expect(find.text('7 items in milestone:release'), findsOneWidget);
+    expect(find.text('7 issues in scope · milestone:release'), findsOneWidget);
     expect(find.text('2 tracked work items match.'), findsOneWidget);
 
     Future<void> choose(String filter, String choice) async {
@@ -135,7 +135,7 @@ void main() {
     }
     await choose('scope', 'all');
     expect(find.text('348 items, all time'), findsOneWidget);
-    expect(find.textContaining('in milestone:'), findsNothing);
+    expect(find.textContaining('milestone:'), findsNothing);
     expect(wire.visits.last.queryParameters, {'category': 'all'});
     await choose('category', 'review');
     expect(find.text('All time'), findsOneWidget);
@@ -152,7 +152,16 @@ void main() {
     await choose('scope', 'campaign');
     expect(wire.visits.last.queryParameters, {'category': 'review', 'campaign_id': '42'});
     expect(find.text('1 item in milestone:release'), findsOneWidget);
-    expect(find.textContaining('7 items'), findsNothing);
+    expect(find.textContaining('issues in scope'), findsNothing);
+  });
+
+  testWidgets('one in-scope issue is distinct from an empty Work list', (t) async {
+    final wire = _Queue()
+      ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
+      ..replies.add((uri) => page(uri, [], campaign: {...scope, 'in_scope': 1, 'done': 0}));
+    await openWork(t, wire, category: 'all');
+    expect(find.text('1 issue in scope · milestone:release'), findsOneWidget);
+    expect(find.text('0 tracked work items match.'), findsOneWidget);
   });
 
   testWidgets('an older controller ignoring campaign_id never labels its rows as campaign work', (t) async {
