@@ -125,6 +125,12 @@ Test `test_open_and_agent_writes_refuse_anonymous_with_signin_on` walks every `o
   - The **Android app** does not work until its own sign-in milestone. It never holds the key.
 - The user guide states both.
 
+**R12. Amendments from the step 3 (web) plan review.**
+- **S2-a** adds the anonymous `GET /auth/status` → `{signin_enabled, device_flow_enabled}`, always 200 and classified `public`.
+- **S2-a** defines `GET /auth/me` as `{user_id, github_login, display_name, role, credential, directed_preset_ids, github_avatar_url}`; S3-b1 fills in `directed_preset_ids`.
+- **S2-b1:** `GET /users` returns `github_user_id`, `github_avatar_url` and `removed_at`, and `POST /users` returns the created user.
+- **S2-c1** classifies these reads as `user`: a team's audit events, scope limits, work-item revisions and `GET /users`. Design decision 6: everyone signed in sees every team.
+
 **R11. Dependencies.** Every user-authority route is resolved by step 1's resolver after S1-c2. Ticket principals and `actor_user_id` arrive in S1-e. S2-a therefore needs S1-e, and S1-d's user removal calls `revoke_user_sessions`, which S2-a adds.
 
 ## Review Focus
