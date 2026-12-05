@@ -5,10 +5,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/overview_controller.dart';
 
+import 'overview_campaign_fixture.dart';
+
 class _Delayed implements FactoryTransport {
   final pending = <Completer<FactoryResponse>>[];
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) {
+    if (uri.path == campaignListPath) {
+      return Future.value(liveCampaignPage(const []));
+    }
     if (uri.path == '/api/v1/status') {
       return Future.value(const FactoryResponse(404, []));
     }

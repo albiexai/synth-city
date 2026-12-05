@@ -33,6 +33,10 @@ The bottom bar opens **Overview**, **Work**, **Teams** and **Campaigns**. Switch
 
 **Needs you** puts attention and review counts first. Known zeros stay visible but muted. Tap a count to open that filtered work list; Back returns to the dashboard. Filter the list by category or pick a team by name; **All teams** clears the team filter. The picker reads the roster, not the teams’ summaries. If a team disappeared after the roster was read, the list says **No team with that ID**.
 
+For active campaigns, Overview and team detail show **N of M done** from the team summary. Issues **closed without delivery** are reported separately and do not count toward M. If the controller cannot determine scope, the headline says **N done · scope unknown**.
+
+Work defaults to **This campaign** when the selected team has an active campaign. With **All teams**, the same default applies only when there is a single live campaign. Choose **All time** to widen the list. The count names its scope; older controllers that ignore the campaign filter show **all time** without a scope control.
+
 Work cards show the controller’s state in words. An unfamiliar code is shown underneath an unknown-state label. If no work matches the selected category or team, **Clear filters** returns to all work.
 
 In the work list or an item’s details, tap **#1234** to open its issue or **PR #1240** to open its pull request. Android opens the link in the GitHub app or browser. Synth City does not fetch GitHub data or pass controller credentials to the other app. An invalid number or repository leaves the number as plain text; an item with no PR has no PR chip. Tap the work title to open its details without leaving Synth City.
@@ -62,6 +66,8 @@ EMULATOR="$EMULATOR" bash tool/test_disposable.sh
 EMULATOR="$EMULATOR" E2E_ROOT="$E2E_ROOT" bash tool/test_disposable_terminal.sh
 adb -s "$EMULATOR" reverse --remove tcp:18765
 ```
+
+The campaign-scope journey needs a separate fixture with an active campaign. From `clients/mobile/`, create a private directory with `export E2E_ROOT=$(mktemp -d /tmp/mobile-campaign.XXXXXXXX)` and run `bash tool/test_disposable_campaign.sh --serve`. In another terminal, with the same `E2E_ROOT` and the disposable emulator’s `EMULATOR` serial, run `bash tool/test_disposable_campaign.sh`. It compares the app with anonymous controller reads, including an issue closed without delivery and an in-scope issue with no tracked Work row. Stop the fixture with Ctrl+C.
 
 The runner checks that the controller reports a test instance and targets an emulator. Independent host reads provide expected counts, item details, team names and Supervisor observations for the device tests. It uses the repository’s seeded Release crew and Quiet team to exercise both bound and unbound states. Fixture and widget tests cover error paths, timing, authentication and navigation races. The path-scoped mobile workflow is independent of the product gates.
 

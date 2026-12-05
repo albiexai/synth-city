@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 
+import 'overview_campaign_fixture.dart';
+
 FactoryResponse _json(Object? value) =>
     FactoryResponse(HttpStatus.ok, utf8.encode(jsonEncode(value)));
 
@@ -61,6 +63,35 @@ void main() {
         null, // A quiet team can have a late Supervisor without an alert.
   };
   final epoch = DateTime.utc(2026, 12, 4, 8);
+
+  test('active and finishing campaigns preserve null scope and closed counts', () async {
+    var campaign = teamCampaign();
+    final client = FactoryClient(transport: _Transport((_) => _json({
+      'preset_id': 42,
+      'supervisor_observation': bound,
+      'campaign': campaign,
+    })));
+    addTearDown(client.close);
+    Future<TeamSummary> read() => client.teamSummary(origin, 42);
+    for (final (scope, closed) in [(18, 6), (0, 0), (null, null)]) {
+      campaign = teamCampaign(status: 'finishing', done: 0, scope: scope, closed: closed);
+      final p = (await read()).activeCampaign!;
+      expect((p.done, p.inScope, p.closed), (0, scope, closed));
+    }
+    campaign = {'campaign_status': 'active', 'done_count': 1};
+    final older = (await read()).activeCampaign!;
+    expect((older.done, older.inScope, older.closed), (1, null, null));
+    for (final status in [null, 'finished', 'future']) {
+      campaign = {'campaign_status': status, 'done_count': 99};
+      final summary = await read();
+      expect(summary.activeCampaign, isNull);
+      expect(summary.supervisor?.actorName, actor);
+    }
+    for (final field in ['done_count', 'in_scope_count', 'closed_without_delivery_count']) {
+      campaign = {...teamCampaign(), field: -1};
+      await expectLater(read(), _unavailable);
+    }
+  });
 
   test('reads raw presets, then only the selected cached summary', () async {
     const roster = {

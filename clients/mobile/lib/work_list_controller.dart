@@ -6,6 +6,8 @@ import 'factory_client.dart';
 
 enum WorkRead { firstPage, nextPage }
 
+enum _ScopeControl { hidden, available, unsupported }
+
 /// One route owns one controller; changing filters starts a new result set.
 class WorkListController extends ChangeNotifier {
   WorkListController(
@@ -30,6 +32,12 @@ class WorkListController extends ChangeNotifier {
   String? _nextCursor;
   int? _total;
   int? get total => _total;
+  WorkCampaign? _campaign;
+  WorkCampaign? get campaign => _campaign;
+  _ScopeControl _scopeControl = _ScopeControl.hidden;
+  bool get canChooseScope => _scopeControl == _ScopeControl.available;
+  bool _allTime = false;
+  bool get allTime => _allTime;
   WorkRead? _pending;
   WorkRead? get pending => _pending;
   WorkRead? _failed;
@@ -57,10 +65,21 @@ class WorkListController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void selectScope({required bool allTime}) {
+    if (!canChooseScope || _allTime == allTime || !eligible) return;
+    _generation++;
+    _allTime = allTime;
+    _clearResults();
+    _scopeControl = _ScopeControl.available;
+    notifyListeners();
+  }
+
   void _clearResults() {
     _items.clear();
     _nextCursor = null;
     _total = null;
+    _campaign = null;
+    _scopeControl = _ScopeControl.hidden;
     _unknownTeam = false;
     _failed = null;
     _loadedPages = 0;
@@ -73,10 +92,29 @@ class WorkListController extends ChangeNotifier {
     }
   }
 
-  Future<void> loadMore() async {
+  Future<void> loadMore({bool Function()? isVisible}) async {
     if (canRefresh && hasMore && _failed != WorkRead.firstPage) {
-      await _read(WorkRead.nextPage);
+      await _read(WorkRead.nextPage, isVisible: isVisible);
     }
+  }
+
+  Future<int?> _activeCampaignId() async {
+    final team = _teamId;
+    final page = await _client.campaigns(
+      _origin,
+      status: CampaignFilter.live,
+      teamId: team,
+      limit: 1,
+    );
+    if (page.items.length != 1 || (team == null && page.nextCursor != null)) {
+      return null;
+    }
+    final row = page.items.single;
+    if (row.teamId == null || (team != null && row.teamId != team)) return null;
+    return switch (row.status) {
+      CampaignStatus.active || CampaignStatus.finishing => row.id,
+      _ => null,
+    };
   }
 
   Future<void> _read(WorkRead mode, {bool Function()? isVisible}) async {
@@ -84,37 +122,77 @@ class WorkListController extends ChangeNotifier {
     _pending = mode;
     notifyListeners();
     try {
-      var page = await _client.workItems(
-        _origin,
-        category: _category,
-        teamId: _teamId,
-        cursor: mode == WorkRead.firstPage ? null : _nextCursor,
-      );
-      if (generation != _generation) return;
-      if (mode == WorkRead.firstPage) {
-        // Cursors are opaque and can change between snapshots. Reconcile
-        // the loaded window along the new chain, publishing it atomically.
-        // A failed or interrupted later page leaves the old window intact.
-        List<WorkItem>? earlier;
-        var pages = 1;
-        while (pages < _loadedPages && page.nextCursor != null) {
-          if (!(isVisible?.call() ?? true)) return;
-          (earlier ??= []).addAll(page.items);
-          page = await _client.workItems(
-            _origin,
-            category: _category,
-            teamId: _teamId,
-            cursor: page.nextCursor,
-          );
-          if (generation != _generation) return;
-          pages++;
+      var append = mode == WorkRead.nextPage;
+      var campaignId = _campaign?.id;
+      var control = _scopeControl;
+      if (!append) {
+        int? active;
+        try {
+          active = await _activeCampaignId();
+          control = active == null ? _ScopeControl.hidden : _ScopeControl.available;
+        } on FactoryReadException catch (error) {
+          // All time is an explicit choice, not a result of discovery. Its
+          // list is still useful if the optional campaign read is unavailable.
+          if (!_allTime || error is SignInRequired ||
+              error is FactoryRateLimited || error is UnknownTeam) rethrow;
         }
+        if (generation != _generation) return;
+        campaignId = _allTime ? null : active;
+        if (campaignId != null && _scopeControl != _ScopeControl.unsupported) {
+          // A controller can report a live campaign but fail to read its
+          // membership. Keep All time reachable without attributing any rows.
+          _scopeControl = _ScopeControl.available;
+        }
+      }
+
+      // Reconcile loaded pages along the new cursor chain only while they
+      // describe the same scope. Never append all-time rows to campaign rows.
+      var cursor = append ? _nextCursor : null;
+      List<WorkItem>? earlier;
+      var pages = 0;
+      late WorkPage page;
+      while (true) {
+        if (!(isVisible?.call() ?? true)) return;
+        page = await _client.workItems(
+          _origin,
+          category: _category,
+          teamId: _teamId,
+          campaignId: campaignId,
+          cursor: cursor,
+        );
+        if (generation != _generation) return;
+        if (campaignId != null && page.campaign == null) {
+          control = _ScopeControl.unsupported;
+          campaignId = null;
+          if (cursor != null) {
+            // The controller stopped honouring the filter mid-window. Its
+            // cursor page isn't the beginning of the all-time result set.
+            _clearResults();
+            _scopeControl = control;
+            _pending = mode = WorkRead.firstPage;
+            notifyListeners();
+            append = false;
+            earlier = null;
+            pages = 0;
+            cursor = null;
+            continue;
+          }
+        }
+        pages++;
+        if (append || pages >= _loadedPages || page.nextCursor == null ||
+            page.campaign?.id != _campaign?.id) break;
+        (earlier ??= []).addAll(page.items);
+        cursor = page.nextCursor;
+      }
+      if (append) {
+        _loadedPages++;
+      } else {
         _items.clear();
         if (earlier != null) _items.addAll(earlier);
         _loadedPages = pages;
-      } else {
-        _loadedPages++;
       }
+      _campaign = page.campaign;
+      _scopeControl = control;
       _items.addAll(page.items);
       _total = page.total;
       _nextCursor = page.nextCursor;

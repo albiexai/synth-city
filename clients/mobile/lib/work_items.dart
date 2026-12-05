@@ -148,19 +148,46 @@ final class WorkItem {
   }
 }
 
+/// Scope and progress confirmed by the Work projection, not the discovery read.
+final class WorkCampaign {
+  const WorkCampaign._(this.id, this.selector, this.inScope, this.done);
+
+  final int id;
+  final String selector;
+  final int? inScope;
+  final int done;
+
+  static WorkCampaign? _decode(Object? value, int? requestedId) {
+    if (value == null) return null; // Controllers before campaign-scoped Work.
+    final data = _expect<_Json>(value);
+    final id = _positiveId(data['id']);
+    final selector = _expect<String>(data['selector']);
+    if (id != requestedId || selector.trim().isEmpty || !data.containsKey('in_scope')) {
+      throw const FactoryReadException();
+    }
+    final scope = data['in_scope'];
+    return WorkCampaign._(
+      id, selector, scope == null ? null : _count(scope), _count(data['done']),
+    );
+  }
+}
+
 final class WorkPage {
-  const WorkPage._(this.items, this.nextCursor, this.total);
+  const WorkPage._(this.items, this.nextCursor, this.total, this.campaign);
 
   final List<WorkItem> items;
   final String? nextCursor;
   final int total;
+  final WorkCampaign? campaign;
 
-  static WorkPage _decode(_Json data, String category, int? teamId) {
+  static WorkPage _decode(_Json data, String category, int? teamId, int? campaignId) {
     final filters = _expect<_Json>(data['filters']);
     if (filters['category'] != category ||
-        _expect<int?>(filters['team_id']) != teamId) {
+        _expect<int?>(filters['team_id']) != teamId ||
+        (filters['campaign_id'] != null && _expect<int>(filters['campaign_id']) != campaignId)) {
       throw const FactoryReadException();
     }
+    final campaign = WorkCampaign._decode(data['campaign'], campaignId);
     final total = _expect<int>(data['total']);
     final rows = _expect<List<Object?>>(data['items']);
     final hasMore = _expect<bool>(data['has_more']);
@@ -182,6 +209,6 @@ final class WorkPage {
         return item;
       }),
     );
-    return WorkPage._(items, cursor, total);
+    return WorkPage._(items, cursor, total, campaign);
   }
 }

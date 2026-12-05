@@ -146,6 +146,8 @@ void main() {
     expect(_key('team-1'), findsOneWidget);
     expect(wire.visits.map((u) => u.path), [
       _overview,
+      _campaigns, // Overview headline discovery
+      _campaigns, // Work scope discovery
       _work,
       '$_work/12',
       _teams,
@@ -169,6 +171,8 @@ void main() {
       expect(find.text('All teams'), findsOneWidget);
       expect(wire.visits.map((u) => u.path), [
         _overview,
+        _campaigns,
+        _campaigns,
         _work,
         _teams,
         _teams,
@@ -191,21 +195,26 @@ void main() {
     await t.pumpAndSettle();
     expect(find.byType(AboutScreen), findsOneWidget);
     await t.pump(const Duration(minutes: 2));
-    expect(wire.visits.map((u) => u.path), [_overview, _teams]);
+    expect(wire.visits.map((u) => u.path), [_overview, _campaigns, _teams]);
     await _back(t);
-    expect(wire.visits.map((u) => u.path), [_overview, _teams, _teams]);
+    expect(wire.visits.map((u) => u.path), [
+      _overview,
+      _campaigns,
+      _teams,
+      _teams,
+    ]);
     await chooseOverflow(t, 'Change controller');
     await t.pump(const Duration(minutes: 2));
-    expect(wire.visits.length, 3);
+    expect(wire.visits.length, 4);
     await t.enterText(find.byType(TextField), 'https://other.invalid');
     await t.tap(find.text('Connect'));
     await t.pumpAndSettle();
     expect(wire.visits.last.host, 'other.invalid');
-    expect(wire.visits.last.path, _overview);
+    expect(wire.visits.last.path, _campaigns);
     expect(find.text('Roster at 127.0.0.1', skipOffstage: false), findsNothing);
     await _tab(t, 'teams');
     expect(find.text('Roster at other.invalid'), findsOneWidget);
-    expect(wire.visits.length, 5);
+    expect(wire.visits.length, 7);
   });
 
   testWidgets(
@@ -213,10 +222,10 @@ void main() {
     (t) async {
       final wire = _Wire();
       final pending = Completer<FactoryResponse>();
+      await _open(t, wire);
       wire.intercept = (uri) => uri.path == _campaigns && !pending.isCompleted
           ? pending.future
           : null;
-      await _open(t, wire);
       await t.tap(_key('nav-campaigns'));
       await t.pump();
       await t.pump();
@@ -225,11 +234,16 @@ void main() {
       await t.pump();
       pending.complete(_campaignPage(finished: 1));
       await t.pumpAndSettle();
-      expect(wire.visits.map((u) => u.path), [_overview, _campaigns, _teams]);
+      expect(wire.visits.map((u) => u.path), [
+        _overview,
+        _campaigns,
+        _campaigns,
+        _teams,
+      ]);
       await _tab(t, 'campaigns');
       expect(find.text('No campaigns'), findsOneWidget);
       expect(wire.visits.last.queryParameters['status'], 'live');
-      expect(wire.visits.length, 4);
+      expect(wire.visits.length, 5);
     },
   );
 
@@ -244,7 +258,6 @@ void main() {
           throttled = false;
           return const FactoryResponse(429, [], retryAfter: '60');
         }
-        if (uri.path == _campaigns) return pending.future;
         return null;
       };
       await _open(t, wire);
@@ -252,10 +265,11 @@ void main() {
       await _tab(t, 'teams');
       await _tab(t, 'overview');
       await expectRefreshDisabled(t);
-      expect(wire.visits.length, 3);
+      expect(wire.visits.length, 5);
       await t.pump(const Duration(seconds: 61));
       await t.pumpAndSettle();
-      expect(wire.visits.last.path, _overview);
+      expect(wire.visits.last.path, _campaigns);
+      wire.intercept = (uri) => uri.path == _campaigns ? pending.future : null;
       await t.tap(_key('nav-campaigns'));
       await t.pump();
       await t.pump();
@@ -272,15 +286,18 @@ void main() {
       );
       expect(wire.visits.map((u) => u.path), [
         _overview,
+        _campaigns,
+        _campaigns,
         _work,
         _teams,
         _overview,
+        _campaigns,
         _campaigns,
       ]);
       await t.tap(_key('nav-teams'));
       await t.pump(const Duration(minutes: 2));
       expect(find.text('Sign-in required'), findsOneWidget);
-      expect(wire.visits.length, 5);
+      expect(wire.visits.length, 8);
     },
   );
 
@@ -306,7 +323,7 @@ void main() {
       expect(route.reverseTransitionDuration, Duration.zero);
       await _back(t);
       expect(_key('team-1'), findsOneWidget);
-      expect(wire.visits.map((u) => u.path), [_overview, _teams]);
+      expect(wire.visits.map((u) => u.path), [_overview, _campaigns, _teams]);
     },
   );
 }

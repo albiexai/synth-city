@@ -213,17 +213,21 @@ final class FactoryClient {
   Future<CampaignPage> campaigns(
     Uri origin, {
     required CampaignFilter status,
+    int? teamId,
     String? cursor,
     int limit = 25,
   }) async {
     if (limit < 1 || limit > 100) throw const FactoryReadException();
+    if (teamId != null && teamId <= 0) throw const FactoryReadException();
     final envelope = await _read(
       origin,
       '/api/v1/factory/campaigns',
       allowNaiveUtc: true,
+      notFound: teamId == null ? null : const UnknownTeam(),
       query: {
         'status': status.name,
         'limit': '$limit',
+        if (teamId != null) 'team_id': '$teamId',
         if (cursor != null) 'cursor': cursor,
       },
     );
@@ -236,20 +240,23 @@ final class FactoryClient {
     Uri origin, {
     required String category,
     int? teamId,
+    int? campaignId,
     String? cursor,
   }) async {
     if (teamId != null && teamId <= 0) throw const FactoryReadException();
+    if (campaignId != null && campaignId <= 0) throw const FactoryReadException();
     final envelope = await _read(
       origin,
       _workPath,
-      notFound: teamId == null ? null : const UnknownTeam(),
+      notFound: teamId != null && campaignId == null ? const UnknownTeam() : null,
       query: {
         'category': category,
         if (teamId != null) 'team_id': '$teamId',
+        if (campaignId != null) 'campaign_id': '$campaignId',
         if (cursor != null) 'cursor': cursor,
       },
     );
-    return WorkPage._decode(envelope.data, category, teamId);
+    return WorkPage._decode(envelope.data, category, teamId, campaignId);
   }
 
   Future<WorkItem> workItem(Uri origin, int id) async {

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
+import 'campaign_headline.dart';
 import 'overview_controller.dart';
 import 'read_components.dart';
 import 'read_scaffold.dart' show ReadRefreshIndicator, localStamp;
@@ -61,6 +62,19 @@ class OverviewDashboard extends StatelessWidget {
                   ),
                 if (observation != null) ...[
                   const Divider(height: 1),
+                  if (controller.discovery == CampaignDiscovery.stale)
+                    const Text('Campaign progress is stale · refresh failed'),
+                  for (final row in controller.headlines)
+                    CampaignHeadline(
+                      team: row.team,
+                      progress: row.progress,
+                      stale: row.stale &&
+                          controller.discovery != CampaignDiscovery.stale,
+                    ),
+                  if (controller.discovery == CampaignDiscovery.incomplete)
+                    const Text('Some active campaigns could not be read'),
+                  if (controller.discovery == CampaignDiscovery.unavailable)
+                    const Text('Campaign progress unavailable'),
                   _CountSection(
                     title: 'Needs you',
                     categories: const ['attention', 'review'],

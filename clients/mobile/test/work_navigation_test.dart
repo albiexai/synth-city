@@ -12,13 +12,20 @@ import 'package:synth_mobile/work_screens.dart';
 
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
+import 'work_scope_fixture.dart';
 
 final class _Queue implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse> Function(Uri)>();
   final visits = <Uri>[];
+  FactoryResponse Function(Uri)? workCampaigns;
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path.endsWith('/campaigns')) {
+      return uri.queryParameters['limit'] == '1' && workCampaigns != null
+          ? workCampaigns!(uri)
+          : liveCampaigns();
+    }
     visits.add(uri);
     return replies.removeFirst()(uri);
   }
@@ -32,16 +39,22 @@ FactoryResponse page(
   List<int> ids, {
   String? next,
   int? total,
+  Map<String, dynamic>? campaign,
   Map<int, String> categories = const {},
 }) {
   final value = fixture('work-items', 'first_page');
   final template = value['items'][0] as Map<String, dynamic>;
-  final team = int.tryParse(uri.queryParameters['team_id'] ?? '') ?? 1;
+  final team = int.tryParse(uri.queryParameters['team_id'] ?? '') ??
+      (campaign == null ? 1 : 2);
   final category = uri.queryParameters['category'] ?? 'all';
   value['filters']['category'] = category;
   value['filters']['team_id'] = int.tryParse(
     uri.queryParameters['team_id'] ?? '',
   );
+  if (campaign != null) {
+    value['filters']['campaign_id'] = campaign['id'];
+    value['campaign'] = campaign;
+  }
   value['items'] = [
     for (final id in ids)
       {
@@ -96,6 +109,96 @@ Future<void> openWork(
 }
 
 void main() {
+  const scope = {'id': 42, 'selector': 'milestone:release', 'in_scope': 7, 'done': 2};
+
+  testWidgets('Work names its actual count scope and retains an explicit All time choice', (t) async {
+    final wire = _Queue()
+      ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42, status: 'finishing')]))
+      ..replies.addAll([
+        (uri) => page(uri, [1, 2], campaign: scope),
+        (uri) => page(uri, [3, 4], total: 348, next: 'all-time-next'),
+        (uri) => page(uri, [5], total: 18),
+        (uri) => page(uri, [6], total: 18),
+        (uri) => page(uri, [7], campaign: scope),
+      ]);
+    await openWork(t, wire, category: 'all');
+    expect(wire.visits.last.queryParameters['campaign_id'], '42');
+    expect(find.text('This campaign'), findsOneWidget);
+    expect(find.text('7 items in milestone:release'), findsOneWidget);
+    expect(find.text('2 tracked work items match.'), findsOneWidget);
+
+    Future<void> choose(String filter, String choice) async {
+      await t.tap(key('work-$filter'));
+      await t.pumpAndSettle();
+      await t.tap(key('work-$filter-$choice'));
+      await t.pumpAndSettle();
+    }
+    await choose('scope', 'all');
+    expect(find.text('348 items, all time'), findsOneWidget);
+    expect(find.textContaining('in milestone:'), findsNothing);
+    expect(wire.visits.last.queryParameters, {'category': 'all'});
+    await choose('category', 'review');
+    expect(find.text('All time'), findsOneWidget);
+    expect(wire.visits.last.queryParameters, {'category': 'review'});
+
+    await t.tap(key('nav-overview'));
+    await t.pumpAndSettle();
+    await t.tap(key('nav-work'));
+    await t.pumpAndSettle();
+    expect(find.text('All time'), findsOneWidget);
+    await refreshVisible(t);
+    expect(wire.visits.last.queryParameters, {'category': 'review'});
+    expect(find.text('18 items, all time'), findsOneWidget);
+    await choose('scope', 'campaign');
+    expect(wire.visits.last.queryParameters, {'category': 'review', 'campaign_id': '42'});
+    expect(find.text('1 item in milestone:release'), findsOneWidget);
+    expect(find.textContaining('7 items'), findsNothing);
+  });
+
+  testWidgets('an older controller ignoring campaign_id never labels its rows as campaign work', (t) async {
+    final wire = _Queue()
+      ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
+      ..replies.add((uri) => page(uri, [1], total: 348, next: 'old'));
+    await openWork(t, wire, category: 'all');
+    expect(wire.visits.last.queryParameters['campaign_id'], '42');
+    expect(find.text('348 items, all time'), findsOneWidget);
+    expect(key('work-scope'), findsNothing);
+    expect(find.textContaining('milestone:'), findsNothing);
+    expect(key('work-item-1'), findsOneWidget);
+  });
+
+  testWidgets('unknown campaign scope labels the tracked count and the missing total separately', (t) async {
+    final wire = _Queue()
+      ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
+      ..replies.add((uri) => page(uri, [], campaign: {...scope, 'in_scope': null}));
+    await openWork(t, wire, category: 'all');
+    expect(find.text('0 items in milestone:release'), findsOneWidget);
+    expect(find.text('Campaign total unavailable.'), findsOneWidget);
+    expect(find.text('No tracked work items'), findsOneWidget);
+  });
+
+  testWidgets('a failed scoped read can switch to All time even with discovery down', (t) async {
+    final wire = _Queue()
+      ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
+      ..replies.addAll([
+        (_) => const FactoryResponse(500, []),
+        (uri) => page(uri, [1]),
+      ]);
+    await openWork(t, wire, category: 'all');
+    expect(wire.visits.last.queryParameters['campaign_id'], '42');
+    expect(find.text('Work items unavailable'), findsOneWidget);
+    expect(key('work-count'), findsNothing);
+    wire.workCampaigns = (_) => const FactoryResponse(503, []);
+    await t.tap(key('work-scope'));
+    await t.pumpAndSettle();
+    await t.tap(key('work-scope-all'));
+    await t.pumpAndSettle();
+    expect(wire.visits.last.queryParameters, {'category': 'all'});
+    expect(find.text('1 item, all time'), findsOneWidget);
+    expect(find.text('All time'), findsOneWidget);
+    expect(key('work-item-1'), findsOneWidget);
+  });
+
   testWidgets(
     'row and detail expose separate, externally opened GitHub chips',
     (t) async {
@@ -552,12 +655,15 @@ void main() {
   testWidgets('a removed team is distinct from an unavailable work list', (
     t,
   ) async {
+    var teamDiscoveries = 0;
     final wire = _Queue()
+      ..workCampaigns = ((uri) => uri.queryParameters['team_id'] == '2' && ++teamDiscoveries == 2
+          ? const FactoryResponse(404, [])
+          : liveCampaigns())
       ..replies.addAll([
         (uri) => page(uri, [1]),
         (_) => roster(),
         (uri) => page(uri, [2]),
-        (_) => const FactoryResponse(404, []),
         (_) => roster(),
         (uri) => page(uri, [3]),
       ]);

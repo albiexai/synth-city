@@ -64,6 +64,7 @@ final class CampaignSource {
 final class Campaign {
   const Campaign._({
     required this.id,
+    required this.teamId,
     required this.teamName,
     required this.selector,
     required this.status,
@@ -75,6 +76,7 @@ final class Campaign {
   });
 
   final int id;
+  final int? teamId;
   final String? teamName;
   final String selector;
   final CampaignStatus status;
@@ -87,8 +89,10 @@ final class Campaign {
   static Campaign _decode(Object? value) {
     final row = _expect<_Json>(value);
     final finished = row['finished_at'];
+    final teamId = _expect<_Json?>(row['team'])?['id'];
     return Campaign._(
       id: _positiveId(row['id']),
+      teamId: teamId == null ? null : _positiveId(teamId),
       teamName: _optionalLabel(row['team'], 'name'),
       selector: _expect<String>(row['selector']),
       status: switch (_expect<String>(row['status'])) {

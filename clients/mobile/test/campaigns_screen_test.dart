@@ -362,6 +362,7 @@ void main() {
       final wire = _Wire()
         ..replies.addAll([
           _counts(),
+          _page([]), // Overview headline discovery.
           _page([_row(status: 'finishing')], finished: 1),
           const FactoryResponse(503, []),
           _page(
@@ -400,8 +401,9 @@ void main() {
         _path,
         _path,
         _path,
+        _path,
       ]);
-      expect(wire.visits.skip(1).map((uri) => uri.queryParameters['status']), [
+      expect(wire.visits.skip(2).map((uri) => uri.queryParameters['status']), [
         'live',
         'finished',
         'finished',
@@ -420,6 +422,7 @@ void main() {
       final wire = _Wire()
         ..replies.addAll([
           _counts(),
+          _page([]),
           first.future,
           _page([]),
           _page([_row()]),
@@ -466,7 +469,7 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('Sign-in required'), findsOneWidget);
       await t.pump(const Duration(minutes: 2));
-      expect(wire.visits.length, 6);
+      expect(wire.visits.length, 7);
     },
   );
 
@@ -478,6 +481,7 @@ void main() {
           const FactoryResponse(429, [], retryAfter: '60'),
           _page([_row()]),
           _counts(),
+          _page([]),
         ]);
       await _overviewApp(t, wire);
       await t.pumpAndSettle();
@@ -514,7 +518,12 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(wire.visits.map((u) => u.path), [_overview, _path, _overview]);
+      expect(wire.visits.map((u) => u.path), [
+        _overview,
+        _path,
+        _overview,
+        _path,
+      ]);
     },
   );
 }

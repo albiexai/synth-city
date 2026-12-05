@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show SemanticsAction;
 
@@ -8,6 +9,9 @@ import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/overview_controller.dart';
 import 'package:synth_mobile/overview_dashboard.dart';
 import 'package:synth_mobile/read_scaffold.dart' show localStamp;
+
+import 'factory_fixture.dart';
+import 'overview_campaign_fixture.dart';
 
 const _counts = {
   'total': 24,
@@ -38,10 +42,16 @@ class _Observation implements FactoryTransport {
   Map<String, int> counts = _counts;
   int status = 200;
   int reads = 0;
+  FutureOr<FactoryResponse> Function(Uri)? campaignRead;
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path == campaignListPath || uri.path.endsWith('/summary')) {
+      if (campaignRead != null) return campaignRead!(uri);
+      if (uri.path == campaignListPath) return liveCampaignPage(const []);
+      throw StateError('Unexpected read: $uri');
+    }
     reads++;
     if (status != 200) return FactoryResponse(status, []);
     return FactoryResponse(
@@ -101,6 +111,216 @@ Finder _tile(String category) => find.byKey(ValueKey('tile-$category'));
 Finder _number(String category) => find.byKey(ValueKey('count-$category'));
 
 void main() {
+  testWidgets('only live team summaries supply team-specific headlines', (
+    t,
+  ) async {
+    final requests = <Uri>[];
+    var empty = false;
+    final wire = _Observation(t.binding.clock.now())
+      ..campaignRead = (uri) {
+        requests.add(uri);
+        if (uri.path == campaignListPath) {
+          expect(uri.queryParameters['status'], 'live');
+          if (empty) return liveCampaignPage([]);
+          if (uri.queryParameters['cursor'] == 'next') {
+            return liveCampaignPage([
+              liveCampaignRow(22, 1),
+              liveCampaignRow(33, 2, status: 'finishing'),
+              liveCampaignRow(44, 3, status: 'finished'),
+            ]);
+          }
+          return liveCampaignPage([liveCampaignRow(11, 1)], next: 'next');
+        }
+        final team = int.parse(uri.pathSegments[4]);
+        expect(uri.hasQuery, isFalse);
+        return ok({
+          'preset_id': team,
+          'campaign': team == 1
+              ? teamCampaign()
+              : teamCampaign(status: 'finishing', done: 0, scope: null, closed: 0),
+        });
+      };
+    final controller = _controller(t, wire);
+    await controller.refresh();
+    await _open(t, controller);
+    expect(requests.map((u) => u.path), [
+      campaignListPath,
+      campaignListPath,
+      '/api/v1/agent-teams/presets/1/summary',
+      '/api/v1/agent-teams/presets/2/summary',
+    ]);
+    expect(find.text('Active campaign · Crew 1 · #1'), findsOneWidget);
+    expect(find.text('12 of 18 done'), findsOneWidget);
+    expect(find.text('6 closed without delivery'), findsOneWidget);
+    expect(find.text('Active campaign · Crew 2 · #2'), findsOneWidget);
+    expect(find.text('0 done'), findsOneWidget);
+    expect(find.text('scope unknown'), findsOneWidget);
+    expect(find.text('0 closed without delivery'), findsNothing);
+    empty = true;
+    await controller.refresh();
+    await t.pump();
+    expect(find.textContaining('Active campaign'), findsNothing);
+    expect(find.textContaining('scope unknown'), findsNothing);
+    expect(t.widget<Text>(_number('attention')).data, '3');
+  });
+
+  testWidgets('partial, failed and denied campaign reads do not invent counts', (
+    t,
+  ) async {
+    final wire = _Observation(t.binding.clock.now());
+    final controller = _controller(t, wire);
+    final slow = Completer<FactoryResponse>();
+    var listStatus = 200, firstTeamStatus = 200;
+    wire.campaignRead = (uri) {
+      if (uri.path == campaignListPath) {
+        return listStatus == 200
+            ? liveCampaignPage([liveCampaignRow(1, 1), liveCampaignRow(2, 2)])
+            : FactoryResponse(listStatus, []);
+      }
+      if (uri.path.endsWith('/1/summary')) {
+        return firstTeamStatus == 200
+            ? ok({'preset_id': 1, 'campaign': teamCampaign()})
+            : FactoryResponse(firstTeamStatus, []);
+      }
+      return slow.future;
+    };
+    final reading = controller.refresh();
+    await _open(t, controller);
+    expect(t.widget<Text>(_number('attention')).data, '3');
+    slow.complete(const FactoryResponse(503, []));
+    await reading;
+    await t.pump();
+    expect(find.text('12 of 18 done'), findsOneWidget);
+    expect(find.text('Campaign progress unavailable'), findsOneWidget);
+    expect(find.text('Live'), findsOneWidget);
+
+    listStatus = 503;
+    await controller.refresh();
+    await t.pump();
+    expect(find.text('Campaign progress is stale · refresh failed'), findsOneWidget);
+    expect(find.text('12 of 18 done'), findsOneWidget);
+    expect(t.widget<Text>(_number('attention')).data, '3');
+    listStatus = 200;
+    firstTeamStatus = 401;
+    await controller.refresh();
+    await t.pump();
+    expect(find.text('Sign-in required'), findsOneWidget);
+    expect(find.text('12 of 18 done'), findsNothing);
+    expect(_tile('attention'), findsNothing);
+  });
+
+  testWidgets('failed team progress is retained only for the same live identity', (
+    t,
+  ) async {
+    final wire = _Observation(t.binding.clock.now());
+    final controller = _controller(t, wire);
+    var status = 200, done = 2, campaignId = 11, teamId = 1;
+    wire.campaignRead = (uri) {
+      if (uri.path == campaignListPath) {
+        return liveCampaignPage([liveCampaignRow(campaignId, teamId)]);
+      }
+      return status == 200
+          ? ok({'preset_id': teamId, 'campaign': teamCampaign(done: done)})
+          : FactoryResponse(status, []);
+    };
+    await controller.refresh();
+    await _open(t, controller);
+    final stale = find.text('Campaign progress is stale · refresh failed');
+    final unavailable = find.text('Campaign progress unavailable');
+    Future<void> refresh() async {
+      await controller.refresh();
+      await t.pump();
+    }
+
+    status = 503;
+    await refresh();
+    expect(find.text('2 of 18 done'), findsOneWidget);
+    expect(stale, findsOneWidget);
+    expect(unavailable, findsNothing);
+    expect(find.text('Live'), findsOneWidget);
+    status = 200;
+    done = 5;
+    await refresh();
+    expect(find.text('5 of 18 done'), findsOneWidget);
+    expect(stale, findsNothing);
+
+    status = 503;
+    campaignId = 12;
+    await refresh();
+    expect(find.text('5 of 18 done'), findsNothing);
+    expect(unavailable, findsOneWidget);
+    expect(stale, findsNothing);
+    status = 200;
+    await refresh();
+    expect(find.text('5 of 18 done'), findsOneWidget);
+    status = 503;
+    teamId = 2;
+    await refresh();
+    expect(find.text('Active campaign · Crew 2 · #2'), findsOneWidget);
+    expect(find.text('5 of 18 done'), findsNothing);
+    expect(unavailable, findsOneWidget);
+    expect(stale, findsNothing);
+  });
+
+  testWidgets('backoff keeps every team label without borrowing progress', (t) async {
+    final wire = _Observation(t.binding.clock.now());
+    final controller = _controller(t, wire);
+    var limited = false;
+    final summaryReads = <String>[];
+    wire.campaignRead = (uri) {
+      if (uri.path == campaignListPath) {
+        return liveCampaignPage([
+          liveCampaignRow(11, 1),
+          liveCampaignRow(22, 2),
+          if (limited) liveCampaignRow(33, 3),
+        ]);
+      }
+      summaryReads.add(uri.path);
+      if (limited) return const FactoryResponse(429, [], retryAfter: '60');
+      final id = int.parse(uri.pathSegments[4]);
+      return ok({'preset_id': id, 'campaign': teamCampaign(done: id)});
+    };
+    await controller.refresh();
+    await _open(t, controller);
+    summaryReads.clear();
+    limited = true;
+    await controller.refresh();
+    await t.pump();
+    expect(summaryReads, ['/api/v1/agent-teams/presets/1/summary']);
+    for (final id in [1, 2, 3]) {
+      expect(find.text('Active campaign · Crew $id · #$id'), findsOneWidget);
+    }
+    expect(find.text('1 of 18 done'), findsOneWidget);
+    expect(find.text('2 of 18 done'), findsOneWidget);
+    expect(find.text('Campaign progress is stale · refresh failed'), findsNWidgets(2));
+    expect(find.text('Campaign progress unavailable'), findsOneWidget);
+    expect(find.textContaining('Rate limited'), findsOneWidget);
+  });
+
+  testWidgets('a broken cursor chain keeps only identified teams, once', (
+    t,
+  ) async {
+    final requests = <Uri>[];
+    final wire = _Observation(t.binding.clock.now())
+      ..campaignRead = (uri) {
+        requests.add(uri);
+        if (uri.path == campaignListPath) {
+          expect(requests.length, lessThanOrEqualTo(2));
+          return liveCampaignPage([
+            liveCampaignRow(1, null),
+            liveCampaignRow(2, 1),
+          ], next: 'repeated');
+        }
+        return ok({'preset_id': 1, 'campaign': teamCampaign()});
+      };
+    final controller = _controller(t, wire);
+    await controller.refresh();
+    await _open(t, controller);
+    expect(find.text('Some active campaigns could not be read'), findsOneWidget);
+    expect(find.text('12 of 18 done'), findsOneWidget);
+    expect(requests.where((u) => u.path.endsWith('/summary')), hasLength(1));
+  });
+
   testWidgets('urgency comes first and each whole tile opens its own filter', (
     t,
   ) async {

@@ -10,14 +10,21 @@ import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 
 import 'overflow_actions.dart';
+import 'overview_campaign_fixture.dart';
 
 class _Transport implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse> Function()>();
   final visits = <Uri>[];
+  FutureOr<FactoryResponse> Function(Uri)? campaignRead;
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path == campaignListPath || uri.path.endsWith('/summary')) {
+      if (campaignRead != null) return campaignRead!(uri);
+      if (uri.path == campaignListPath) return liveCampaignPage(const []);
+      throw StateError('Unexpected read: $uri');
+    }
     visits.add(uri);
     return replies.removeFirst()();
   }
@@ -77,6 +84,46 @@ Future<void> switchTo(WidgetTester t, String origin) async {
 }
 
 void main() {
+  for (final leaveTab in [true, false]) {
+    testWidgets('interrupted Overview discovery resumes ($leaveTab)', (t) async {
+      final page = Completer<FactoryResponse>();
+      final discoveries = <Uri>[];
+      final transport = _Transport()
+        ..replies.addAll([
+          () => counts(5),
+          if (leaveTab)
+            () => FactoryResponse(200, utf8.encode('{"presets":[]}')),
+          () => counts(7),
+        ])
+        ..campaignRead = (uri) {
+          discoveries.add(uri);
+          if (discoveries.length == 1) return page.future;
+          return liveCampaignPage([]);
+        };
+      await open(t, transport);
+      _expectAttention(5);
+      final lifecycle = t.binding.handleAppLifecycleStateChanged;
+      if (leaveTab) {
+        await t.tap(find.byKey(const ValueKey('nav-teams')));
+        await t.pumpAndSettle();
+      } else {
+        lifecycle(AppLifecycleState.paused);
+      }
+      page.complete(liveCampaignPage([liveCampaignRow(1, 1)], next: 'next'));
+      await t.pumpAndSettle();
+      expect(discoveries, hasLength(1));
+      if (leaveTab) {
+        await t.tap(find.byKey(const ValueKey('nav-overview')));
+      } else {
+        lifecycle(AppLifecycleState.resumed);
+      }
+      await t.pumpAndSettle();
+      expect(discoveries, hasLength(2));
+      expect(discoveries.last.queryParameters.containsKey('cursor'), isFalse);
+      _expectAttention(7);
+    });
+  }
+
   testWidgets(
     'overview actions and counts stay accessible at large scale after rotation',
     (t) async {

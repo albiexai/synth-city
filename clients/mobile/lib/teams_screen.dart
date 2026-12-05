@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
+import 'campaign_headline.dart';
 import 'factory_client.dart';
 import 'navigation_controls.dart';
 import 'read_components.dart';
@@ -85,7 +86,14 @@ class TeamsScreen extends StatelessWidget {
           content: (value, _) => SliverToBoxAdapter(
             child: value == null
                 ? null
-                : _SupervisorDetails(observation: value.supervisor),
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (value.activeCampaign case final progress?)
+                        CampaignHeadline(progress: progress),
+                      _SupervisorDetails(observation: value.supervisor),
+                    ],
+                  ),
           ),
         ),
       ),
