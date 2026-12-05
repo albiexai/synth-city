@@ -23,6 +23,8 @@ from app.models.database import (
     GithubWorkItem,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
+    GithubRequiredCheckWatch,
+    GithubRevisionReview,
     GithubWorkspace,
     MailReceipt,
     MailMessage,
@@ -497,8 +499,8 @@ class GithubDispatchService:
             old_result = await db.execute(update(GithubAttemptScopeRevision).where(
                 GithubAttemptScopeRevision.id == previous.id,
                 GithubAttemptScopeRevision.status == previous_status,
-                GithubAttemptScopeRevision.owner_member_id == owner_id,
-                GithubAttemptScopeRevision.owner_slot_id == owner_slot_id,
+                GithubAttemptScopeRevision.owner_member_id == previous.owner_member_id,
+                GithubAttemptScopeRevision.owner_slot_id == previous.owner_slot_id,
                 GithubAttemptScopeRevision.allowed_paths == revision.amendment_base_paths,
             ).values(status="superseded").execution_options(synchronize_session=False))
             if old_result.rowcount != 1:
@@ -2967,6 +2969,44 @@ class GithubDispatchService:
                         "owner must propose and receive approval for a fresh revision."
                     ),
                 )
+                if (active_revision.status == "submitted" and active_revision.phase == "implementation"
+                        and active_revision.owner_slot_id == old_owner_slot_id and active_revision.submitted_head_sha
+                        and item.pr_number is not None and lease_token is not None
+                        and github_approval_service.lease_token_matches(
+                            lease_token, active_revision.expected_lease_token_hash)):
+                    negative_review = exists(select(GithubRevisionReview.id).join(
+                        GithubRequiredCheckWatch, GithubRequiredCheckWatch.id == GithubRevisionReview.watch_id,
+                    ).where(
+                        GithubRevisionReview.work_item_id == item.id,
+                        GithubRevisionReview.revision_id == active_revision.id,
+                        GithubRevisionReview.dispatch_nonce == item.dispatch_nonce,
+                        GithubRevisionReview.head_sha == active_revision.submitted_head_sha,
+                        GithubRevisionReview.status == "active",
+                        GithubRevisionReview.verdict == "changes_required",
+                        GithubRevisionReview.expected_lease_token_hash == active_revision.expected_lease_token_hash,
+                        GithubRequiredCheckWatch.dispatch_nonce == item.dispatch_nonce,
+                        GithubRequiredCheckWatch.scope_revision == active_revision.revision,
+                        GithubRequiredCheckWatch.pr_number == item.pr_number,
+                        GithubRequiredCheckWatch.owner_slot_id == old_owner_slot_id,
+                        GithubRequiredCheckWatch.head_sha == active_revision.submitted_head_sha,
+                        GithubRequiredCheckWatch.reviewer_member_id == GithubRevisionReview.reviewer_member_id,
+                    ))
+                    if (await db.scalar(select(negative_review))
+                            and not await github_approval_service.amendment_count_limits_reached(db, item, scope)):
+                        item_update = item_update.where(
+                            GithubWorkItem.dispatch_status == item.dispatch_status,
+                            GithubWorkItem.dispatch_nonce == item.dispatch_nonce,
+                            GithubWorkItem.active_scope_revision == active_revision.revision,
+                            GithubWorkItem.pr_number == item.pr_number,
+                            negative_review,
+                            exists(select(GithubAttemptScopeRevision.id).where(
+                                GithubAttemptScopeRevision.id == active_revision.id,
+                                GithubAttemptScopeRevision.status == "submitted",
+                                GithubAttemptScopeRevision.submitted_head_sha == active_revision.submitted_head_sha,
+                            )),
+                        ).values(dispatch_status="dispatched", escalation_reason=None,
+                            status_note="Handoff accepted after changes required. The new owner needs a fresh "
+                                        "approved amendment before editing.")
             item_result = await db.execute(item_update)
             if item_result.rowcount != 1:
                 current_tier = (await db.execute(

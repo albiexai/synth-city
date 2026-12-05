@@ -316,6 +316,17 @@ current Leader decision and separate delivered owner activation. Requesting an a
 existing source authority until that round is approved and acknowledged. The attempt, lease,
 held edits and budget history remain bound; no retry, merge or lease release is granted.
 
+After acknowledging an implementation amendment that has no PR, open the first PR and
+report `pr_opened` or use `pr_ready` to create the tracked PR. The attempt stays dispatched
+until the owner reports `continuation_completed` at the current PR head. That report submits
+the amendment for independent review and verification.
+
+If the owner hands off a submitted revision after a current changes-required review, the
+accepted handoff supersedes the former owner's authority. With an amendment slot available,
+the new owner can request a fresh bounded amendment using the superseded revision's approved
+paths as the baseline. The new owner needs a new Leader approval and must acknowledge it before
+editing. The previous revision and approval retain their original owner in history.
+
 For a submitted implementation revision, the current Leader first assigns an independent reviewer
 for the exact attempt/revision/head through `synth_city_watch_required_checks`. That assignment
 identifies the reviewer; CI success alone is never review authority. The assigned reviewer calls
@@ -339,6 +350,12 @@ The item, PR and workspace lease stay bound to the attempt. The owner can use
 `synth_city_request_continuation` within the existing continuation budgets. The Leader must approve
 the proposal, and the owner must acknowledge the delivered revision before editing. Settlement alone
 grants no source, independent acceptance, CI, human review or merge authority.
+
+If a completed implementation revision's exact PR head conflicts with its base at an amendment
+limit, the controller can move the same attempt to `integration_update_conflict` when the scope
+permits that continuation reason. The owner can request a bounded implementation continuation
+within the completed revision's approved paths. It uses the existing continuation budgets and
+requires fresh Leader approval, owner acknowledgement, and independent review of the new head.
 
 An independent `accepted` fact for the exact submitted head is settled by the current Leader, who must
 differ from the owner, through `synth_city_settle_accepted_revision` or

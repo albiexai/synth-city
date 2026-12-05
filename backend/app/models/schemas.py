@@ -3024,7 +3024,7 @@ _ScopeCompanionPaths = Annotated[int, Field(strict=True, ge=0, le=128)]
 ContinuationReason = Literal[
     "retry_count_exhausted", "plan_blocked", "owner_idle_timeout", "owner_offline",
     "leader_offline", "leader_ack_timeout", "continuation_revision_exhausted",
-    "amendment_budget_exhausted",
+    "amendment_budget_exhausted", "integration_update_conflict",
 ]
 CONTINUABLE_ESCALATIONS = frozenset(get_args(ContinuationReason))
 DEFAULT_HEAD_VERIFIER_ROLES = ("verifier",)
