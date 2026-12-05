@@ -1,0 +1,180 @@
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from app.models.database import AgentTeamPreset, Campaign, CampaignPaceRequest, CampaignSnapshot, MailMessage
+from app.services import campaign_ask_service as asks
+from app.services import campaign_finish_service as finish
+from app.services import campaign_pace_service as pace
+from app.services import campaign_snapshot_service as snapshots
+from app.services.agent_team_supervisor_service import supervisor_inbox
+from app.services.campaign_pace_catalog import Finding, Submission, figure_failures, quotable_figures
+from tests.agent_teams.test_campaign_asks import OPERATOR, T0, db, fresh_cache, team, world  # noqa: F401
+from tests.agent_teams.test_campaign_record import FakeGithub
+
+pytestmark = pytest.mark.asyncio
+NOW = T0 + timedelta(days=2)
+QUEUE = "flow.queued.median_seconds"
+UNKNOWN = "flow.queued.p85_seconds"
+RATE = "reviews.overall.first_pass_rate"
+
+
+def _payload(campaign):
+    return {
+        "campaign_id": campaign.id, "selector": campaign.selector, "started_at": T0.isoformat(),
+        "as_of": NOW.isoformat(), "calculation_version": snapshots.CALCULATION_VERSION,
+        "metrics": [], "recorded_coverage": [],
+        "flow": {"coverage": "partial", "merges": 7, "unknown_merges": 2, "weeks": [], "markers": [],
+                 "marker_coverage": "full", "unknown_reasons": [],
+                 "days": [{"day": "2026-11-21", "merges": 3, "partial": True}],
+                 "queued": {"median_seconds": 542, "p85_seconds": None, "items": 5, "small_sample": True,
+                            "open": 2, "unknown": 1, "coverage": "partial", "unknown_reasons": []}},
+        "reviews": {"overall": {"items": 5, "rounds": {}, "median_rounds": 2, "first_pass_accepted": 3,
+                                "first_pass_rate": 0.6, "causes": []},
+                    "by_size": [], "coverage": "full", "unknown_reasons": []},
+        "item_time": {"items": 1, "timed": 1, "coverage": "partial", "unknown_reasons": [],
+                      "bands": [{"band": "101-400", "items": 1, "timed": 1, "median_seconds": 550,
+                                 "p85_seconds": None, "small_sample": True, "coverage": "partial", "unknown_reasons": []}]},
+        "untrusted": {"arbitrary_id": 123},
+    }
+
+
+def _quote(path=QUEUE, value="9.0", unit="minutes"):
+    return {"path": path, "value": value, "unit": unit}
+
+
+def _submission(*quotes, version=1, title="Queue", links=("#campaign-flow",)):
+    return Submission(snapshot_version=version, findings=[
+        Finding(title=title, figures=list(quotes) or [_quote()], reading="The **queue** slowed the handoff.", links=list(links)),
+    ])
+
+
+@pytest.mark.invariant
+async def test_catalog_addresses_figures_by_key_and_uses_written_precision(db, team):
+    figures = quotable_figures(_payload(team.campaign))
+    assert figures["flow.days[day=2026-11-21].merges"].value == 3
+    assert figures["item_time.bands[band=101-400].median_seconds"].coverage == "partial"
+    assert figures[UNKNOWN].value is None and figures[QUEUE].sample_count == 5
+    assert "untrusted.arbitrary_id" not in figures
+    good = _submission(_quote(), _quote(RATE, "60.0", "percent"))
+    assert figure_failures(good.findings, figures) == []
+    bad = _submission(_quote(QUEUE, "9.00"), _quote(RATE, "60.1", "percent"))
+    assert [row["path"] for row in figure_failures(bad.findings, figures)] == [QUEUE, RATE]
+
+
+@pytest.mark.invariant
+async def test_bad_figures_never_store_and_only_the_pinned_author_can_submit(db, team):
+    campaign, supervisor = team.campaign, team.actor.id
+    member = SimpleNamespace(team_preset_id=team.world.team, team_slot_id=team.leader_slot.id, member_id=team.leader.id)
+    campaign.status, campaign.finished_at = "finished", NOW
+    version = CampaignSnapshot(campaign_id=campaign.id, version=1, payload=_payload(campaign),
+                              calculation_version=snapshots.CALCULATION_VERSION, created_by="operator")
+    db.add(version)
+    await db.commit()
+    campaign_id, snapshot_id = campaign.id, version.id
+    assert (await pace.read(db, campaign_id))["status"] == "not_requested"
+    with pytest.raises(asks.AskError, match="campaign_ask_pin_not_found"):
+        await asks.read_pinned_snapshot(db, campaign_id, snapshot_id)
+    await pace.ask_again(db, campaign_id, now=NOW)
+    request = await db.scalar(select(CampaignPaceRequest))
+    request_id = request.mail_root_id
+    mail = await db.get(MailMessage, request_id)
+    assert f"`{QUEUE}` = 542 seconds (partial, n=5)" in mail.body_markdown
+    assert f"`{UNKNOWN}` = unknown" in mail.body_markdown
+    assert (await asks.read_pinned_snapshot(db, campaign_id, snapshot_id)).snapshot_version == 1
+
+    async def refused(code, request_data, *, actor=supervisor, session=None, key=request_id):
+        with pytest.raises(pace.PaceError, match=f"^{code}$") as error:
+            await pace.submit(db, key, request_data, actor_id=actor, session=session, now=NOW)
+        await db.rollback()
+        return error.value
+
+    await refused("campaign_summary_request_not_found", _submission(), key=request_id + 100)
+    await refused("campaign_summary_wrong_author", _submission(), actor=None, session=member)
+    await refused("campaign_summary_wrong_author", _submission(), actor=supervisor + 10)
+    await refused("campaign_summary_version_mismatch", _submission(version=2))
+    await refused("campaign_summary_path_unknown", _submission(_quote("flow.days[0].merges", 3, "count")))
+    await refused("campaign_summary_figure_unknown", _submission(_quote(UNKNOWN, 0, "seconds")))
+    rejection = await refused("campaign_summary_figure_mismatch",
+                              _submission(_quote(QUEUE, "9.00"), _quote(RATE, "61", "percent")))
+    assert [(row["path"], row["given"], row["recorded"]) for row in rejection.failures] == [
+        (QUEUE, "9.00", 542), (RATE, "61", 0.6),
+    ]
+    assert (await pace.read(db, campaign_id))["pace_summary"] is None
+    await refused("campaign_summary_size_invalid", _submission(title="x" * 81))
+    await refused("campaign_summary_anchor_unknown", _submission(links=("#another-page",)))
+    good = _submission(_quote(), _quote(RATE, "60.0", "percent"))
+    result = await pace.submit(db, request_id, good, actor_id=supervisor, now=NOW)
+    assert result["findings"][0]["figures"][0]["coverage"] == "partial"
+    assert await pace.submit(db, request_id, good, actor_id=supervisor, now=NOW) == result
+    await refused("campaign_summary_already_recorded", _submission(title="Different"))
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("role", ["supervisor", "leader", "no_author"])
+async def test_freeze_delivery_retries_and_ask_again_keeps_pinned_history(db, team, monkeypatch, role):
+    campaign_id = team.campaign.id
+    preset = await db.get(AgentTeamPreset, team.world.team)
+    if role != "supervisor":
+        preset.supervisor_actor_id = None
+    if role == "no_author":
+        preset.leader_slot_id = None
+    await db.commit()
+    client = FakeGithub()
+    await finish.start(db, campaign_id, client, actor=OPERATOR, expected_open_issues=[])
+    await finish.freeze(db, campaign_id, actor=OPERATOR)
+    await finish.freeze(db, campaign_id, actor=OPERATOR)
+    request_id, snapshot_id = (await db.execute(select(CampaignPaceRequest.id, CampaignPaceRequest.snapshot_id))).one()
+    assert (await pace.read(db, campaign_id))["status"] == "due"
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    if role == "no_author":
+        assert await finish.poll_once(sessions) == 0
+        assert (await pace.read(db, campaign_id))["status"] == "no_author"
+        with pytest.raises(pace.PaceError, match="campaign_ask_role_unavailable"):
+            await pace.ask_again(db, campaign_id)
+        return
+
+    async def failed_delivery(*args):
+        raise RuntimeError("simulated Mail failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pace, "_deliver", failed_delivery)
+        assert await finish.poll_once(sessions) == 1
+    assert (await db.get(Campaign, campaign_id, populate_existing=True)).status == "finished"
+    assert (await pace.read(db, campaign_id))["status"] == "due"
+    assert await pace.poll_once(sessions, now=NOW) == 0
+    assert await pace.poll_once(sessions, now=NOW) == 0
+    opened = await db.get(CampaignPaceRequest, request_id, populate_existing=True)
+    assert (opened.status, opened.author_role, opened.snapshot_id) == ("open", role, snapshot_id)
+    root = await db.get(MailMessage, opened.mail_root_id)
+    if role == "supervisor":
+        assert root.id in [message.id for message in await supervisor_inbox(db, team.actor)]
+        author = {"actor_id": team.actor.id}
+    else:
+        assert root.recipient_member_id == team.leader.id
+        author = {"session": SimpleNamespace(team_preset_id=team.world.team, team_slot_id=team.leader_slot.id,
+                                             member_id=team.leader.id)}
+
+    version = await db.get(CampaignSnapshot, snapshot_id)
+    path, figure = next((path, fig) for path, fig in quotable_figures(version.payload).items() if fig.value is not None)
+    submission = _submission(_quote(path, figure.value, figure.unit))
+    await pace.submit(db, root.id, submission, now=NOW, **author)
+    await snapshots.recompute(db, await db.get(Campaign, campaign_id), client, actor=OPERATOR)
+    assert (await pace.read(db, campaign_id))["pace_summary"]["stale"] is True
+    assert (await pace.ask_again(db, campaign_id, now=NOW))["status"] == "open"
+    old = await db.scalar(select(CampaignPaceRequest).where(CampaignPaceRequest.status == "open"))
+    assert old.snapshot_version == 2
+    old_id, old_root = old.id, old.mail_root_id
+    await pace.ask_again(db, campaign_id, now=NOW)
+    assert (await db.get(CampaignPaceRequest, old_id, populate_existing=True)).status == "closed"
+    assert (await db.get(MailMessage, old_root, populate_existing=True)).request_status == "superseded"
+    assert (await pace.read(db, campaign_id, version_id=snapshot_id))["pace_summary"]["snapshot_version"] == 1
+    expiry = NOW + pace.REQUEST_TIME
+    assert await pace.poll_once(sessions, now=expiry) == 0
+    assert (await pace.read(db, campaign_id, now=expiry))["status"] == "closed"
+    with pytest.raises(pace.PaceError, match="campaign_summary_request_closed"):
+        await pace.submit(db, old_root, submission, now=expiry, **author)

@@ -100,6 +100,9 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
     }
     if block_code:
         error["block_code"] = block_code
+    if detail_code in {"campaign_summary_path_unknown", "campaign_summary_figure_unknown",
+                       "campaign_summary_figure_mismatch"} and isinstance(detail, dict):
+        error["figures"] = detail.get("figures", [])
     return {
         "ok": False,
         "error": error,
@@ -1823,6 +1826,30 @@ def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_s
 
 def _review_cause_fields(cause, corrections) -> dict:
     return {key: value for key, value in {"cause": cause, "corrections": corrections}.items() if value is not None}
+
+
+@mcp.tool()
+def synth_city_submit_campaign_summary(
+    request_id: int, snapshot_version: int, findings: list[dict[str, Any]],
+) -> dict:
+    """Submit checked findings to a campaign pace request addressed to you.
+
+    Send 1–12 findings with a title, Markdown reading, 1–6 figures and optional section anchor links.
+    A figure has a catalog path, value and unit. Use catalog units for exact values, or convert seconds
+    to minutes/hours and fractions to percent. Converted values may differ by at most half a unit of
+    the last written decimal digit, inclusive. Use a decimal string to preserve trailing zeros.
+    Unknown and mismatched figures are refused together. Replaying the same content is safe.
+    """
+    path = f"/campaign-summaries/{request_id}"
+    payload = {"snapshot_version": snapshot_version, "findings": findings}
+    if _MANAGED_RUN:
+        return {"ok": False, "error": {"code": "supervisor_reporting_only"}}
+    credential = os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
+    if credential:
+        result = _synth_city_request("POST", "external/agent-mail", path, json=payload,
+                                     headers={"Authorization": f"Bearer {credential}"})
+        return _redact_actor_credential(result, credential)
+    return _revision_review_request(path, payload)
 
 
 @mcp.tool()

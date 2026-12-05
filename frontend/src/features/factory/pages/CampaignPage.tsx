@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
 import type { AgentTeamSummary } from "@/types/agentTeams";
-import type { CampaignAsk, CampaignPageResponse, CampaignSnapshot, RepositoryDetailResponse } from "@/types/factory";
+import type { CampaignAsk, CampaignPaceRead, CampaignPageResponse, CampaignSnapshot, RepositoryDetailResponse } from "@/types/factory";
 import { AgentViews } from "../components/campaign/AgentViews";
 import { AskDialog, FROZEN_ASK, type AskRole } from "../components/campaign/AskDialog";
 import { LessonDialog } from "../components/campaign/LessonDialog";
@@ -13,6 +13,7 @@ import { CampaignCI, CampaignCIDetail } from "../components/campaign/CampaignCI"
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
+import { CampaignPaceSummary } from "../components/campaign/CampaignPaceSummary";
 import { CampaignDesignReviews } from "../components/campaign/CampaignDesignReviews";
 import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
 import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinishing";
@@ -145,26 +146,34 @@ const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab 
   <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-6" : "hidden"} data-tab={name}>{children}</div>
 );
 
-function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, version, ciPage, tab = "all", asks, atTop }: {
+function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, version, ciPage, tab = "all", asks, atTop, pace }: {
   snapshot: CampaignSnapshot; diagnosis: ReactNode; lessons?: ReactNode; repositoryView?: boolean; teamId?: number;
   version?: number | null; // the snapshot version: 1 is the freeze, a later one a Director's recomputation (#1889)
   ciPage?: string; // where the per-check CI detail is (#1571 part 4); none for a pinned snapshot
   tab?: CampaignTab | "all"; asks?: ReactNode;
   atTop?: ReactNode; // the Finish prompt and the finishing status: the first section of Overview (#1571 section table)
+  pace?: ReactNode;
 }) {
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (!hash) return;
+    const frame = requestAnimationFrame(() => document.getElementById(hash.slice(1))?.scrollIntoView());
+    return () => cancelAnimationFrame(frame);
+  }, [hash, tab]);
   return (
     // A flex column with a gap: a hidden panel leaves no space behind it.
     <div className="flex min-w-0 flex-col gap-7">
       <Panel name="overview" show={tab}>
         {atTop}
         <CoverageLine snapshot={snapshot} note={recordingNote(snapshot)} />
+        {pace}
         <CampaignTiles snapshot={snapshot} teamWide={repositoryView} hideTitle={tab !== "all"} />
         <CampaignSize size={snapshot.size} atLimitSeconds={snapshot.flow?.queued?.split?.at_limit_seconds} />
       </Panel>
       <Panel name="analysis" show={tab}>
         {diagnosis}
-        <CampaignReviews reviews={snapshot.reviews} />
-        <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
+        {snapshot.reviews && <div id="review-rounds" className="min-w-0"><CampaignReviews reviews={snapshot.reviews} /></div>}
+        {snapshot.time_went && <div id="where-the-time-went" className="min-w-0"><CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} /></div>}
         <CampaignFlow snapshot={snapshot} teamId={teamId} />
         {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
       </Panel>
@@ -188,6 +197,7 @@ type Around = {
   waiting?: string | null; // a read is pending: no figure of another view is shown meanwhile
   failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
   asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views
+  pace?: ReactNode;
   // #1535: Ask, only with a Director key, on a live or finishing campaign. ``supervisor``: the team has a binding.
   ask?: { open: (role: AskRole, evidence?: string, verifier?: Verifier) => void; supervisor: boolean; verifiers: Verifier[] };
   lesson?: (ask: CampaignAsk) => void; // #1537: Record a lesson, under the same gate as Ask
@@ -256,7 +266,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
       ) : (
         <>
           <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"} />
-          <SnapshotSections tab={tab} atTop={finishing} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id} version={data.snapshot_version}
+          <SnapshotSections tab={tab} atTop={finishing} pace={around.pace} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id} version={data.snapshot_version}
             asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} />}
             ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
@@ -309,6 +319,8 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
   }, [attempt, campaignId, valid, version]);
 
   const current = valid ? read : "unknown";
+  const pace = useObservation<CampaignPaceRead>(current && typeof current !== "string"
+    ? `agent-teams/campaigns/${campaignId}/pace-summary?version_id=${current.snapshot_version_id}` : null);
   return (
     <section aria-labelledby="pinned-snapshot" className="min-w-0 space-y-4">
       <header className="space-y-2">
@@ -332,6 +344,8 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
           </div>
         ) : (
           <SnapshotSections snapshot={current.snapshot} version={current.snapshot_version}
+            pace={<CampaignPaceSummary campaignId={current.snapshot.campaign_id} data={pace.data} failed={Boolean(pace.error)}
+              pinnedVersion={current.snapshot_version_id} onRefresh={() => void pace.refresh()} />}
             diagnosis={<Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />}
             lessons={current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />} />
         )}
@@ -409,6 +423,8 @@ function LiveCampaignPage() {
   if (recording && recording.campaignId !== campaignNumber) setRecording(null);
   const read = whole.data ?? repo.data;
   const status = read?.campaign.status;
+  const pace = useObservation<CampaignPaceRead>(valid && hasSnapshot && status === "finished"
+    ? `agent-teams/campaigns/${campaignId}/pace-summary` : null);
   const teamId = read?.campaign.team?.id ?? null; // null when the team's lifetime is over: the page service omits it
   const canAsk = keyStored && hasSnapshot && status !== undefined && status !== "finished";
   // Design section 6: Ask the Supervisor only for a team with a binding. The binding is the current team's own summary
@@ -459,7 +475,7 @@ function LiveCampaignPage() {
   const { refresh: refreshAsks, ...asksState } = asks;
   const onRefresh = () => {
     setRosterTick((tick) => tick + 1);
-    void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined, refreshAsks()]);
+    void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined, refreshAsks(), pace.refresh()]);
   };
   const state = showRepository ? repoState : wholeState;
   const shown = option ?? chosen;
@@ -468,6 +484,9 @@ function LiveCampaignPage() {
     <>
       <CampaignView state={state} onRefresh={onRefresh} around={{
         picker, notes, header: wholeState.data, asks: { state: asksState, onRetry: () => void refreshAsks() }, repository: showRepository && repoState.data ? shown : null,
+        pace: status === "finished" && campaignNumber !== null && <CampaignPaceSummary key={campaignNumber} campaignId={campaignNumber}
+          data={pace.data} failed={Boolean(pace.error)} onRefresh={() => void pace.refresh()}
+          canAsk={keyStored} repositoryView={showRepository} />,
         waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null

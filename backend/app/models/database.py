@@ -1497,6 +1497,34 @@ class CampaignSnapshot(Base):
     fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
+class CampaignPaceRequest(Base):
+    """Durable pace request and its immutable checked answer, if one was submitted."""
+
+    __tablename__ = "campaign_pace_requests"
+    __table_args__ = (
+        CheckConstraint("status IN ('due', 'no_author', 'open', 'answered', 'closed')",
+                        name="ck_campaign_pace_status"),
+        Index("uix_campaign_pace_pending", "campaign_id", unique=True,
+              sqlite_where=text("status IN ('due', 'open')"),
+              postgresql_where=text("status IN ('due', 'open')")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    campaign_id: Mapped[int] = mapped_column(Integer, ForeignKey("campaigns.id", ondelete="CASCADE"), index=True)
+    snapshot_id: Mapped[int] = mapped_column(Integer, ForeignKey("campaign_snapshots.id", ondelete="CASCADE"))
+    snapshot_version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String, index=True)
+    mail_root_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    author_role: Mapped[str | None] = mapped_column(String)
+    author_member_id: Mapped[int | None] = mapped_column(Integer)
+    author_slot_id: Mapped[int | None] = mapped_column(Integer)
+    author_actor_id: Mapped[int | None] = mapped_column(Integer)
+    author_label: Mapped[str | None] = mapped_column(String)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime)
+    answered_at: Mapped[datetime | None] = mapped_column(DateTime)
+    findings: Mapped[list[dict] | None] = mapped_column(JSON)
+
+
 class CampaignFinishRun(Base):
     """The reply batch and clock for a Director-confirmed staged snapshot."""
 
