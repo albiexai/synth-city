@@ -61,7 +61,7 @@ The items are planned as **one PR each, under 1,500 changed lines**, following t
 
 | Part | Items (planned sizes) | Ready when |
 |---|---|---|
-| Installation health | about 3–4 items: the check framework and catalogue with fixes; Settings in force; Autonomy readiness; the multi-user checks | At launch, except the multi-user checks, which wait for step 1's item S1-a. |
+| Installation health | 6 items, IH-1 to IH-4, IH-5a and IH-5b (§0 and §0.1 of `2026-11-24-installation-v45-design.md`) | IH-1 at launch; IH-2 after IH-1; IH-3 and IH-4 after IH-2; IH-5a after S1-d; IH-5b after step 2's flows-and-allowlist item. Step 2's reads item comes after IH-3. |
 | Step 1 | about 4 items, from the 9-task plan: **S1-a** route-authority table, lockstep test and baseline (no behaviour change); **S1-b** schema, migration, bootstrap and the resolver; **S1-c** target-to-team resolution and the guards on the resolver; **S1-d** the users and Directors API, audit user, terminal and bridge authority, upgrade proof and docs | S1-a at launch. Then in order: S1-b → S1-c → S1-d. |
 | Step 2 | about 3 items: sessions and the resolver's session source; the browser OAuth and device flows with the allowlist; reads behind sign-in with the route enumeration test | Each after S1-b, the resolver. Reads behind sign-in also need S1-c. |
 | Step 3, web | about 2 items: Directors on the team pages; enabling actions by role | After S1-d, the API. Enabling by role also needs step 2's sessions item. |
@@ -116,14 +116,13 @@ The settings named as "left to the builder" in the multi-user design: the sessio
   - Sign-in is **on** only when both are present **and** an operator key is configured.
   - If they are set without an operator key, the server still starts with sign-in **off**, and installation health fails with that reason.
   - Settings in force shows the state, read-only.
-- **`/health` with sign-in on:** `/health` answers only up or down (design decision 6). Reasons and findings move to the authenticated operations-health read. Without sign-in, `/health` is unchanged. Step 2's route-enumeration test lists `/health` as the only anonymous route.
+- **`/health` with sign-in on:** `/health` answers only up or down (design decision 6). Reasons and findings move to the authenticated operations-health read. Without sign-in, `/health` keeps its `status`, while IH-3 adds installation reasons (the baseline compares `status` only; §0.1 of the installation design). Step 2's route-enumeration test lists `/health` as the only anonymous route.
 - **The environment credential check** covers the operator key, any GitHub token and the OAuth secret. It looks in the **controller process environment** and the **tmux global environment** (a known leak, readable from any pane), not each pane process.
-  - A hit in the tmux global environment is **required** (fail).
-  - A hit in the controller environment is **recommended** (warn), because `.env` loading may populate it legitimately.
+  - A hit anywhere is **required** (fail). Corrected after the Fable review: nothing loads `.env` into the process environment, and children inherit it. See §0.1 of the installation design.
   - If the live factory trips the required check, fixing it is part of the release.
 - **Installation health details:**
   - The `doctor` command ships in 4.5. It is a thin client of the same checks, and the installer builds on it later.
-  - The layout comes from the existing `InstallationProfile`; the layout file is for 5.0.
+  - The layout comes from a new `InstallationLayout` and its layout file (IH-1). This corrects an earlier note here; see §0 of `2026-11-24-installation-v45-design.md`. `InstallationProfile` is strict, private and maintenance-only.
   - Both modes are checked; each check declares its mode.
   - Checks run in the background with a cached result and raise `OperationsFinding`s (#941).
 
