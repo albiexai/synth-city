@@ -8,6 +8,31 @@ import 'blue_hour.dart';
 import 'factory_client.dart';
 import 'read_components.dart';
 
+void openTerminalWatch(
+  BuildContext context, {
+  required FactoryClient client,
+  required Uri origin,
+  required int teamId,
+  required int slotId,
+  required String? memberName,
+  required VoidCallback onSignInRequired,
+}) {
+  // The full-screen terminal must not enter Flutter's transition snapshots.
+  Navigator.of(context, rootNavigator: true).push<void>(
+    PageRouteBuilder<void>(
+      allowSnapshotting: false,
+      transitionDuration: Duration.zero,
+      reverseTransitionDuration: Duration.zero,
+      pageBuilder: (_, _, _) => TerminalScreen(
+        memberName: memberName ?? 'Team member #$slotId',
+        connect: () =>
+            client.watchTerminal(origin, teamId: teamId, slotId: slotId),
+        onSignInRequired: onSignInRequired,
+      ),
+    ),
+  );
+}
+
 class TerminalScreen extends StatefulWidget {
   const TerminalScreen({
     super.key,

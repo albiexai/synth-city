@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:ui' show SemanticsAction;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/teams_screen.dart';
@@ -173,6 +175,45 @@ void main() {
     expect(t.takeException(), isNull);
   });
 
+  testWidgets('only a verified slot opens the protected read-only viewer', (
+    t,
+  ) async {
+    final wire = _Wire()
+      ..replies.add(
+        _members(2, [
+          {'display_name': 'Other team', 'id': 86, 'preset_id': 1},
+          {'display_name': 'Reviewer', 'id': 87, 'preset_id': 2},
+        ]),
+      );
+    const channel = MethodChannel('synth_mobile/privacy');
+    final messenger = t.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => false);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await _open(t, wire);
+    await _select(t, 2);
+    await _showMembers(t);
+    await t.tap(find.text('Other team'));
+    await t.pumpAndSettle();
+    expect(find.text('Team members'), findsOneWidget);
+    final action = find.byKey(const ValueKey('watch-member-terminal-87'));
+    await t.ensureVisible(action);
+    final semantics = t.getSemantics(action).getSemanticsData();
+    expect(semantics.hasAction(SemanticsAction.tap), isTrue);
+    expect(semantics.label, contains('Reviewer'));
+    expect(semantics.hint, contains('read-only terminal'));
+    await t.tap(action);
+    await t.pumpAndSettle();
+    expect(
+      find.text(
+        'Screen protection is unavailable. The terminal was not opened.',
+      ),
+      findsOneWidget,
+    );
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(find.text('Reviewer'), findsOneWidget);
+  });
+
   testWidgets('switching teams rejects mismatches; removal clears rows', (
     t,
   ) async {
@@ -226,7 +267,7 @@ void main() {
     final wire = _Wire()
       ..replies.addAll([
         _members(1, [
-          {'display_name': 'Private member'},
+          {'display_name': 'Private member', 'id': 95, 'preset_id': 1},
         ]),
         const FactoryResponse(401, []),
       ]);
@@ -235,9 +276,12 @@ void main() {
     await _select(t, 1);
     await _showMembers(t);
     expect(find.text('Private member'), findsOneWidget);
+    final action = find.byKey(const ValueKey('watch-member-terminal-95'));
+    expect(action, findsOneWidget);
     await refreshVisible(t);
     expect(rejections, 1);
     expect(find.text('Private member'), findsNothing);
+    expect(action, findsNothing);
     expect(find.text('First team'), findsNothing);
     final reads = wire.paths.length;
     await t.pump(const Duration(minutes: 2));

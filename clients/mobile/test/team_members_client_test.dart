@@ -51,7 +51,7 @@ void main() {
   });
 
   test(
-    'projects only member display data on one anonymous preset read',
+    'projects only member display data and slot identity on one anonymous read',
     () async {
       const sensitiveOptions = {
         'prompt': 'private prompt',
@@ -65,6 +65,9 @@ void main() {
         'id': 42,
         'slots': [
           {
+            'id': 87,
+            'preset_id': 42,
+            'position': 0,
             'display_name': 'Ada',
             'role': 'Planner',
             'provider': 'claude-code',
@@ -107,9 +110,39 @@ void main() {
           (null, null, null, null, null),
         ],
       );
+      expect(members.map((member) => member.slotId), [87, null, null]);
       expect(members.clear, throwsUnsupportedError);
     },
   );
+
+  test('only unique slots in the requested team are watchable', () async {
+    final client = FactoryClient(
+      transport: _Transport(200, {
+        'id': 12,
+        'leader_slot_id': 68,
+        'slots': [
+          for (final fields in [
+            {'id': 68, 'preset_id': 12},
+            {'id': 69, 'preset_id': 13},
+            {'id': 70},
+            {'id': 71, 'preset_id': 12.0},
+            {'id': '72', 'preset_id': 12},
+            {'id': 0, 'preset_id': 12},
+            {'id': -1, 'preset_id': 12},
+            {'id': 73, 'preset_id': 12},
+            {'id': 73, 'preset_id': 12},
+            {'preset_id': 12, 'position': 1, 'member_id': 68, 'session_id': 68},
+          ])
+            {'display_name': 'Reviewer', ...fields},
+        ],
+      }),
+    );
+    addTearDown(client.close);
+    final members = await client.teamMembers(origin, 12);
+    expect(members.first.slotId, 68);
+    expect(members.skip(1).map((m) => m.slotId), everyElement(isNull));
+    expect(members.where((m) => m.name == 'Reviewer'), hasLength(10));
+  });
 
   test('shows the model without exposing its Bedrock provider path', () async {
     const cases = <(String?, String, String?)>[
