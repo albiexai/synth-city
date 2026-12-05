@@ -7620,10 +7620,16 @@ async def _check_dispatch_pending_queues_when_no_workspace_is_available(db, tmp_
 
 
 @pytest.mark.invariant
+@pytest.mark.parametrize("shared_area", [False, True], ids=["changed-label", "free-area-alternative"])
 @pytest.mark.asyncio
-async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monkeypatch):
-    _, slots, scope = await _team(db)
+async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monkeypatch, shared_area):
+    preset, slots, scope = await _team(db)
     owner = slots[1]
+    labels = ["changed-label"]
+    if shared_area:
+        owner = await _slot(db, preset, 2, "Prepared backend", area_labels=["area:backend"])
+        slots.append(owner)
+        labels = ["area:backend"]
     nonce = "0123456789abcdef"
     head = f"deck/slot-{owner.id}/issue-960-{nonce}"
     item = GithubWorkItem(
@@ -7662,7 +7668,7 @@ async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monke
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={960: ["changed-label"]},
+        issue_labels_by_number={960: labels},
     )
 
     request = captured["request"]
@@ -9986,6 +9992,67 @@ async def _dispatched(db, scope):
     rows = (await db.execute(select(GithubWorkItem).where(
         GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "dispatched"))).scalars().all()
     return sorted(row.issue_number for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("busy_positions", "ambiguous_first", "free_after_queue", "expected_position"),
+    [
+        pytest.param((), False, None, 0, id="selects-first-free"),
+        pytest.param((0,), False, None, 1, id="first-busy"),
+        pytest.param((), True, None, 1, id="first-ambiguous"),
+        pytest.param((0, 1), False, 0, 0, id="both-busy-first-frees"),
+        pytest.param((0, 1), False, 1, 1, id="both-busy-second-frees"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_shared_area_dispatch_chooses_first_available_slot(
+    db, monkeypatch, busy_positions, ambiguous_first, free_after_queue, expected_position,
+):
+    preset, slots, scope = await _team(db)
+    scope.max_concurrent_dispatched = 3
+    owners = [slots[1], await _slot(db, preset, 2, "Second backend", area_labels=["area:backend"])]
+    busy_items = {}
+    for position in busy_positions:
+        busy = _ranked_item(scope, 920 + position, 1)
+        busy.dispatch_status = "dispatched"
+        busy.owner_slot_id = owners[position].id
+        busy_items[position] = busy
+        db.add(busy)
+
+    if ambiguous_first:
+        first = owners[0]
+        await _seed_observed_panes(db, preset, first, [("%1", "w:0.1"), ("%2", "w:0.2")])
+        monkeypatch.setattr(
+            "app.services.agent_mail_service.discover_agent_sessions",
+            lambda: [
+                _pane(pane_id="%1", target="w:0.1", cwd=first.repo_path),
+                _pane(pane_id="%2", target="w:0.2", cwd=first.repo_path),
+            ],
+        )
+
+    item = _ranked_item(scope, 922, 1)
+    db.add(item)
+    await db.commit()
+    labels = {922: [scope.dispatch_label, "area:backend", "priority:1"]}
+    launched = []
+    await _poll(db, scope, [slots[0], *reversed(owners)], labels, launched)
+
+    if free_after_queue is not None:
+        await db.refresh(item)
+        assert item.dispatch_status == "pending"
+        assert item.pending_reason == "queued_slot_busy"
+        assert item.dispatch_nonce is None
+        assert launched == []
+        busy_items[free_after_queue].dispatch_status = "merged"
+        await db.commit()
+        await _poll(db, scope, [slots[0], *owners], labels, launched)
+
+    await db.refresh(item)
+    expected = owners[expected_position]
+    assert launched == [[expected.id]]
+    assert (item.dispatch_status, item.owner_slot_id, item.routing_method) == ("dispatched", expected.id, "label")
+    assert item.status_note and expected.display_name in item.status_note
+    assert "available slot matching" in item.status_note
 
 
 @pytest.mark.invariant

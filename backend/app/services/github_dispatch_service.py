@@ -1044,6 +1044,8 @@ class GithubDispatchService:
         issue_labels: list[str],
         classify=None,
         leader_slot_id: int | None = None,
+        *,
+        busy_slots: set[int] | None = None,
     ) -> tuple[int | None, str]:
         enabled = [
             slot for slot in preset_slots
@@ -1056,10 +1058,11 @@ class GithubDispatchService:
         issue_label_set = set(issue_labels)
         difficulty = difficulty_from_labels(issue_labels) if issue_labels else item.issue_difficulty
         eligible = [slot for slot in enabled if tier_allows_difficulty(slot.capability_tier, difficulty)]
-        for slot in eligible:
-            slot_areas = set(slot.area_labels or [])
-            if slot_areas & issue_label_set:
-                return slot.id, "label"
+        area_matches = [slot.id for slot in eligible if issue_label_set.intersection(slot.area_labels or [])]
+        if area_matches:
+            if len(area_matches) == 1:
+                return area_matches[0], "label"
+            return await self._route_shared_area(db, item.id, area_matches, busy_slots), "label"
 
         classifiable = [slot for slot in eligible if slot.expertise]
         if classifiable and classify is not None:
@@ -1077,6 +1080,26 @@ class GithubDispatchService:
         ):
             return None, "difficulty_above_tier"
         return None, "no_eligible_owner"
+
+    async def _route_shared_area(
+        self, db: AsyncSession, item_id: int, candidates: list[int], busy_slots: set[int] | None,
+    ) -> int:
+        # Reserve busy slots for higher-priority work until the next poll.
+        busy = busy_slots if busy_slots is not None else set()
+        first_ambiguous = None
+        for slot_id in candidates:
+            if slot_id in busy:
+                continue
+            if await self.slot_is_busy(db, slot_id, exclude_item_id=item_id):
+                busy.add(slot_id)
+                continue
+            if await self._session_ambiguity_note(db, slot_id) is None:
+                return slot_id
+            if first_ambiguous is None:
+                first_ambiguous = slot_id
+
+        # Keep the existing queue reason for the best remaining label match.
+        return first_ambiguous if first_ambiguous is not None else candidates[0]
 
     async def slot_is_busy(
         self, db: AsyncSession, slot_id: int, *, exclude_item_id: int | None = None,
@@ -1477,6 +1500,7 @@ class GithubDispatchService:
                 owner_slot_id, method = await self.route_item(
                     db, item, preset_slots, issue_labels, classify=classify,
                     leader_slot_id=preset.leader_slot_id if preset else None,
+                    busy_slots=busy_slots,
                 )
             if owner_slot_id is None:
                 if method == "difficulty_above_tier":
@@ -1676,6 +1700,11 @@ class GithubDispatchService:
                           dispatch_status="failed" if failed else "dispatched", pending_reason=None)
             if not failed:
                 values["dispatched_at"] = datetime.utcnow()
+                if state is AttemptState.UNPREPARED and method == "label":
+                    values["status_note"] = (
+                        f"Routed to {owner_slot.display_name} (slot {owner_slot_id}), "
+                        "the first available slot matching an area label."
+                    )
             if not await self._update_current_item(db, item, prepared_identity, **values):
                 # A launch can finish after an operator cancels its start.
                 # Keep that cancellation and its retained acquisition.
