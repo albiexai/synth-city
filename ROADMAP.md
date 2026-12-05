@@ -14,7 +14,7 @@ A short release that finishes what the earlier campaigns left open, so 4.5 can s
 - **Less supervision needed:** auto-merge no longer stalls on a pending optional check (#1955), and the remaining amendment, handoff and lease dead ends are closed.
 - **Work view fixes:** deferred, split and waiting items are shown like other categories, and filters survive navigation.
 - **Operations:** idle memory growth is fixed (#1576), the release script pins the version test and syncs the changelog (#1957), and mobile-only or TUI-only pull requests skip the product suites.
-- **The rest of the test-suite cut** (#1577): backend at most 5,600 cases.
+- **A stable test baseline:** the backend suite stays at about 7,500 cases, down from about 11,200 before 4.4.2. The remaining cut to 5,600 was dropped (#1577).
 
 ## Then: 4.5, a shared factory's foundation
 
