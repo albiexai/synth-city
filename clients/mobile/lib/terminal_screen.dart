@@ -1,0 +1,360 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:xterm2/xterm.dart' as xterm;
+
+import 'blue_hour.dart';
+import 'factory_client.dart';
+import 'read_components.dart';
+
+class TerminalScreen extends StatefulWidget {
+  const TerminalScreen({
+    super.key,
+    required this.memberName,
+    required this.connect,
+    required this.onSignInRequired,
+  });
+
+  final String memberName;
+  // Deliberately a stream, not a WebSocket: the view has no path back to a PTY.
+  final Stream<TerminalWatchEvent> Function() connect;
+  final VoidCallback onSignInRequired;
+
+  @override
+  State<TerminalScreen> createState() => _TerminalScreenState();
+}
+
+enum _Status {
+  connecting('Connecting', Icons.hourglass_empty, ChipTone.quiet),
+  live('Live', Icons.sensors, ChipTone.success),
+  ended('Ended', Icons.stop_circle_outlined, ChipTone.quiet),
+  failed('Failed', Icons.error_outline, ChipTone.warning);
+
+  const _Status(this.label, this.icon, this.tone);
+  final String label;
+  final IconData icon;
+  final ChipTone tone;
+}
+
+class _TerminalScreenState extends State<TerminalScreen>
+    with WidgetsBindingObserver {
+  static const _privacy = MethodChannel('synth_mobile/privacy');
+  int _generation = 0;
+  _Status _status = _Status.connecting;
+  String? _message;
+  xterm.Terminal? _terminal;
+  StreamSubscription<TerminalWatchEvent>? _feed;
+  ModalRoute<dynamic>? _route;
+  bool _started = false;
+  bool _protected = false;
+  double _fontSize = 14;
+  final _pointerPolicy = xterm.TerminalController(
+    pointerInputs: const xterm.PointerInputs.none(),
+  );
+  final _noFocus = FocusNode(canRequestFocus: false, skipTraversal: true);
+
+  bool get _visible {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    return (_route?.isCurrent ?? true) &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+    if (!_visible) {
+      _interrupt();
+    } else if (!_started) {
+      unawaited(_start());
+    }
+    _started = true;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    setState(() {
+      if (state != AppLifecycleState.resumed) _interrupt();
+    });
+  }
+
+  // reset (unlike clear) drops *both* buffers, including the current line,
+  // scrollback, title stack and link table. Never reuse the stream parser.
+  void _forgetTerminal() {
+    final terminal = _terminal;
+    if (terminal == null) return;
+    _pointerPolicy.clearSelection();
+    terminal.reset();
+    terminal.dispose();
+    _terminal = null;
+  }
+
+  void _stop() {
+    _generation++;
+    _feed?.cancel().ignore();
+    _feed = null;
+    _forgetTerminal();
+  }
+
+  void _interrupt() {
+    _stop();
+    _protected = false;
+    _status = _Status.ended;
+    _message = 'Terminal cleared. Reconnect to watch again.';
+  }
+
+  bool _current(int generation) =>
+      mounted && _generation == generation && _visible;
+
+  Future<void> _start() async {
+    if (!_visible) return;
+    _stop();
+    final generation = _generation;
+    setState(() {
+      _status = _Status.connecting;
+      _message = null;
+      _protected = false;
+    });
+
+    bool secure;
+    try {
+      secure = await _privacy.invokeMethod<Object?>('protectTerminal') == true;
+    } on PlatformException {
+      secure = false;
+    } on MissingPluginException {
+      secure = false;
+    }
+    if (!_current(generation)) return;
+    if (!secure) {
+      setState(() {
+        _status = _Status.failed;
+        _message =
+            'Screen protection is unavailable. The terminal was not opened.';
+      });
+      return;
+    }
+    setState(() => _protected = true);
+    try {
+      _feed = widget.connect().listen(
+        (event) {
+          if (!_current(generation)) return;
+          switch (event) {
+            case TerminalConnected():
+              setState(() {
+                // The relay can reconnect once after a grant expiry.
+                _forgetTerminal();
+                _terminal = _WatchTerminal();
+                _status = _Status.live;
+              });
+            case TerminalOutput(:final text):
+              try {
+                _terminal?.write(text);
+              } on Object {
+                _fail(generation, const FactoryReadException());
+              }
+          }
+        },
+        onError: (Object error) => _fail(generation, error),
+        onDone: () {
+          if (!_current(generation)) return;
+          setState(() {
+            _feed = null;
+            _status = _Status.ended;
+            _message = 'The terminal connection ended.';
+          });
+        },
+        cancelOnError: true,
+      );
+    } on Object catch (error) {
+      _fail(generation, error);
+    }
+  }
+
+  void _fail(int generation, Object error) {
+    if (!_current(generation)) return;
+    _stop();
+    setState(() {
+      _status = _Status.failed;
+      _message = error is TerminalWatchUnavailable
+          ? error.message
+          : 'Unable to watch this terminal.';
+    });
+    if (error is SignInRequired) widget.onSignInRequired();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stop();
+    _noFocus.dispose();
+    _pointerPolicy.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final terminal = _terminal;
+    final canReconnect = _status == _Status.ended || _status == _Status.failed;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          _protected ? widget.memberName : 'Watch terminal',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Decrease terminal text size',
+            onPressed: terminal != null && _fontSize > 10
+                ? () => setState(() => _fontSize -= 2)
+                : null,
+            icon: const Icon(Icons.text_decrease),
+          ),
+          IconButton(
+            tooltip: 'Increase terminal text size',
+            onPressed: terminal != null && _fontSize < 28
+                ? () => setState(() => _fontSize += 2)
+                : null,
+            icon: const Icon(Icons.text_increase),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const StatusChip(
+                    label: 'Read-only',
+                    icon: Icons.visibility_outlined,
+                  ),
+                  Semantics(
+                    liveRegion: true,
+                    child: StatusChip(
+                      label: _status.label,
+                      icon: _status.icon,
+                      tone: _status.tone,
+                    ),
+                  ),
+                  if (canReconnect)
+                    TextButton.icon(
+                      onPressed: _visible ? _start : null,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('Reconnect'),
+                    ),
+                ],
+              ),
+            ),
+            if (_message case final message?)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Text(message),
+              ),
+            Expanded(
+              child: terminal == null
+                  ? ColoredBox(color: _paneTheme.background)
+                  : Semantics(
+                      label: 'Read-only terminal output',
+                      excludeSemantics: true,
+                      child: ExcludeFocus(
+                        child: xterm.TerminalView(
+                          terminal,
+                          key: ObjectKey(terminal),
+                          theme: _paneTheme,
+                          padding: const EdgeInsets.all(8),
+                          textStyle: xterm.TerminalStyle(fontSize: _fontSize),
+                          controller: _pointerPolicy,
+                          focusNode: _noFocus,
+                          readOnly: true,
+                          hardwareKeyboardOnly: true,
+                          simulateScroll: false,
+                          shortcuts: const {},
+                          onCopy: (_) async {},
+                          onPaste: () async {},
+                          onLongPressStart: (_, _) {},
+                        ),
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WatchTerminal extends xterm.Terminal {
+  _WatchTerminal()
+    : super(
+        maxLines: 1000,
+        inputHandler: null,
+        mouseHandler: null,
+        // TerminalView otherwise installs an OS clipboard writer.
+        onClipboardStore: (_, _) {},
+        clipboardDecoder: (_, _) => null,
+        allowITerm2ClipboardCapture: false,
+        allowKittyClipboard: false,
+      );
+
+  // Only the local renderer supplies cell pixel dimensions. Ignore the
+  // remote xterm window operation (CSI 8 t), including its allocation sizes.
+  @override
+  void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {
+    if (pixelWidth != null && pixelHeight != null) {
+      super.resize(width, height, pixelWidth, pixelHeight);
+    }
+  }
+
+  // Display link text, not an actionable or retained OSC 8 URI.
+  @override
+  void setHyperlink(String params, String uri) {}
+}
+
+// ANSI applications generally assume a dark ground. Keep that contract even
+// with light app chrome, using the existing Blue Hour night palette.
+final _paneTheme = _blueHourTerminalTheme();
+
+xterm.TerminalTheme _blueHourTerminalTheme() {
+  final theme = blueHourTheme(Brightness.dark);
+  final colors = theme.colorScheme;
+  final roles = theme.extension<BlueHourRoles>()!;
+  return xterm.TerminalTheme(
+    cursor: colors.onSurface,
+    selection: roles.accent,
+    foreground: colors.onSurface,
+    background: colors.surface,
+    black: colors.surface,
+    white: colors.onSurface,
+    red: colors.error,
+    green: roles.success,
+    yellow: roles.warning,
+    blue: colors.secondary,
+    magenta: colors.primary,
+    cyan: roles.success,
+    brightBlack: colors.onSurfaceVariant,
+    brightRed: colors.error,
+    brightGreen: roles.success,
+    brightYellow: roles.warning,
+    brightBlue: colors.secondary,
+    brightMagenta: colors.primary,
+    brightCyan: roles.success,
+    brightWhite: roles.onAccent,
+    searchHitBackground: roles.warning,
+    searchHitBackgroundCurrent: roles.success,
+    searchHitForeground: colors.surface,
+  );
+}

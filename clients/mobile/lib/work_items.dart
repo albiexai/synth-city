@@ -77,6 +77,7 @@ final class WorkItem {
     required this.splitProgress,
     required this.category,
     required this.owner,
+    required this.ownerSlotId,
     required this.teamId,
     required this.teamName,
     required this.repository,
@@ -92,6 +93,7 @@ final class WorkItem {
   final ({int total, int merged})? splitProgress;
   final String category;
   final String? owner;
+  final int? ownerSlotId;
   final int teamId;
   final String teamName;
   final String? repository;
@@ -131,6 +133,10 @@ final class WorkItem {
       },
       category: _expect<String>(row['category']),
       owner: _optionalLabel(row['owner'], 'name'),
+      ownerSlotId: switch (row['owner']) {
+        {'slot_id': int slot} when slot > 0 => slot,
+        _ => null,
+      },
       teamId: _positiveId(team['id']),
       teamName: _expect<String>(team['name']),
       repository: switch (repository) {

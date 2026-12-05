@@ -3,6 +3,7 @@ package ai.albiex.synth_mobile
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -10,6 +11,18 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "synth_mobile/privacy")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "protectTerminal") {
+                    result.notImplemented()
+                } else {
+                    val flag = WindowManager.LayoutParams.FLAG_SECURE
+                    // Clearing this on route pop could expose a previously submitted
+                    // Flutter surface before Android presents its replacement.
+                    window.addFlags(flag)
+                    result.success((window.attributes.flags and flag) != 0)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "synth_mobile/github")
             .setMethodCallHandler { call, result ->
                 if (call.method != "openExternal") {
