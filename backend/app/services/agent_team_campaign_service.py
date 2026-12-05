@@ -231,11 +231,7 @@ class AgentTeamCampaignService:
             and observation.issues is not None for observation in observations.values())
         oldest_observation = min(observations.values(), key=lambda observation: observation.read_at) if available else None
         backlog: dict[progress.IssueKey, BacklogIssue] = {}
-        recorded: dict[progress.IssueKey, datetime] = {}
-        done_work: dict[progress.IssueKey, datetime] | None = None
-        unplaced_delivery = False
         if available:
-            repositories = {f"{scope.repo_owner}/{scope.repo_name}".lower() for scope in scopes}
             for scope in scopes:
                 repository = f"{scope.repo_owner}/{scope.repo_name}".lower()
                 for number, issue in observations[scope.id].issues:
@@ -245,19 +241,6 @@ class AgentTeamCampaignService:
                 if campaign is not None:
                     for departure in await campaigns.departures(db, campaign):
                         backlog.pop((departure.repo.lower(), departure.issue_number), None)
-            team_key = await audit.current_context_key(db, "team", preset_id)
-            if team_key is not None:
-                done_work = await progress.done_work_times(db, team_key)
-                for fact in await progress.delivery_rows(db, team_key, outcomes=("delivered",)):
-                    key = progress.delivery_issue(fact)
-                    if key is not None and key in backlog:
-                        at = fact.fact_time or fact.occurred_at
-                        recorded[key] = max(recorded.get(key, datetime.min), at)
-                    elif key is None:
-                        evidence = fact.context_snapshot or {}
-                        owner = evidence.get("repo_owner") or fact.repo_owner
-                        name = evidence.get("repo_name") or fact.repo_name
-                        unplaced_delivery |= not (owner and name) or f"{owner}/{name}".lower() in repositories
         rows = await self._work_rows(db, preset_id, scope_id, provider) if scopes else []
         # Dispatch watches the scope, while campaign counts may watch only a
         # milestone. Keep the complete pending queue independent of those counts.
@@ -283,8 +266,26 @@ class AgentTeamCampaignService:
                 work[key] = row
         states = ({key: issue.state for key, issue in backlog.items() if provider is None or key in work}
                   if available else dict.fromkeys(work, "open"))
-        known_done = (done_work.keys() if done_work is not None
-                      else {key for key, row in work.items() if is_done(row.dispatch_status)})
+        recorded: dict[progress.IssueKey, datetime] = {}
+        done_work: dict[progress.IssueKey, datetime] = {}
+        unplaced_delivery = False
+        team_key = await audit.current_context_key(db, "team", preset_id) if scopes else None
+        if team_key is None:
+            known_done = {key for key, row in work.items() if is_done(row.dispatch_status)}
+        else:
+            done_work = await progress.done_work_times(db, team_key)
+            known_done = set(done_work)
+            repositories = {f"{scope.repo_owner}/{scope.repo_name}".lower() for scope in scopes}
+            for fact in await progress.delivery_rows(db, team_key, outcomes=("delivered",)):
+                key = progress.delivery_issue(fact)
+                if key is not None and key in states:
+                    at = fact.fact_time or fact.occurred_at
+                    recorded[key] = max(recorded.get(key, datetime.min), at)
+                elif available and key is None:
+                    evidence = fact.context_snapshot or {}
+                    owner = evidence.get("repo_owner") or fact.repo_owner
+                    name = evidence.get("repo_name") or fact.repo_name
+                    unplaced_delivery |= not (owner and name) or f"{owner}/{name}".lower() in repositories
         delivered = recorded.keys() | known_done
         counts = progress.classify_progress(states, delivered,
             state_reasons={key: issue.state_reason for key, issue in backlog.items()},
@@ -295,9 +296,7 @@ class AgentTeamCampaignService:
         for key in counts.done:
             row = work.get(key)
             if row is None:
-                at = recorded.get(key)
-                if at is None and done_work is not None:
-                    at = done_work.get(key)
+                at = recorded.get(key) or done_work.get(key)
                 done.append((at, key[1], backlog[key].title))
                 continue
             scope = by_scope[row.scope_id]

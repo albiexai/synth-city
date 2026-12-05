@@ -592,7 +592,8 @@ def _restrict(membership, repository: str):
     return campaigns.CampaignMembership(
         members=[m for m in membership.members if m.repo.lower() == wanted],
         departures=[d for d in membership.departures if d.repo.lower() == wanted],
-        repositories=coverage, unavailable=membership.unavailable)
+        repositories=coverage, unavailable=membership.unavailable,
+        state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted})
 
 
 def clear_cache() -> None:
@@ -1006,8 +1007,7 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
     label = "full" if known else ("partial" if any(r.complete for r in membership.repositories) else "unavailable")
     campaign_progress = progress.classify_progress(
         {key: member.state for key, member in members.items()}, delivered.keys() | dated_work,
-        state_reasons={key: member.state_reason for key, member in members.items()},
-        unplaced_delivery=facts.unidentified,
+        state_reasons=membership.state_reasons, unplaced_delivery=facts.unidentified,
     )
 
     def membership_sample(name: str, value: int) -> FactoryMetricSample:
@@ -3101,7 +3101,8 @@ def _membership_part(membership) -> tuple:
     state (a closed issue is another measurement), and the departures."""
     return (membership.unavailable or "",
             tuple(sorted((r.repo.lower(), r.complete, r.reason or "") for r in membership.repositories)),
-            tuple(sorted((_identity(m.repo, m.issue_number), m.state, m.state_reason or "") for m in membership.members)),
+            tuple(sorted((_identity(m.repo, m.issue_number), m.state) for m in membership.members)),
+            tuple(sorted(membership.state_reasons.items())),
             tuple(sorted((_identity(d.repo, d.issue_number), d.outcome, d.destination, d.reason or "",
                           _naive_utc(d.at).isoformat()) for d in membership.departures)))
 

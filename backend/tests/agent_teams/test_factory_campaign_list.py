@@ -26,6 +26,7 @@ from app.models.database import (
 )
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
+from app.services import factory_audit_service as audit
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_campaign_list_service import campaign_list
 from app.services.factory_projection_service import FactoryReadError
@@ -88,14 +89,25 @@ async def test_a_live_snapshot_gives_the_counts_with_its_source_and_age(db, worl
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("done_status", ["merged", "completed"])
-async def test_milestone_progress_agrees_on_both_reads(db, world, done_status):
+@pytest.mark.parametrize("done_status,closure_outcome", [
+    ("merged", "closed_without_delivery"),
+    ("completed", "unknown"),
+])
+async def test_milestone_progress_agrees_on_both_reads(db, world, done_status, closure_outcome):
     team = await db.get(AgentTeamPreset, world.team)
     team.backlog_milestone = "Different backlog"
     team.parent_issue_url = "https://github.com/O/A1/issues/20"
     tracked = await db.get(GithubWorkItem, world.items[("a1", 1)])
     tracked.dispatch_status = done_status
     tracked.updated_at = T0 + timedelta(days=1)
+    closed = await db.get(GithubWorkItem, world.items[("a2", 3)])
+    closed.dispatch_status = "completed"
+    closed.updated_at = T0 + timedelta(days=1)
+    await audit.record_delivery_fact(
+        db, item_id=closed.id, delivery_outcome=closure_outcome,
+        completion_kind="issue_closed_not_planned" if closure_outcome == "closed_without_delivery" else "closed_unproven",
+        fact_source="github_issue_closed", fact_time=closed.updated_at,
+    )
     await _deliver(db, world.items[("a1", 2)], T0 + timedelta(days=2))
     # The durable merged-PR fact outlives the row that originally recorded it.
     await db.execute(delete(GithubWorkItem).where(GithubWorkItem.id == world.items[("a1", 2)]))

@@ -42,7 +42,6 @@ class CampaignMember:
     issue_number: int
     title: str
     state: str
-    state_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +68,7 @@ class CampaignMembership:
     repositories: list[RepositoryCoverage] = field(default_factory=list)
     # Why no repository could be read at all, e.g. "team_retired": the campaign's team lifetime has ended.
     unavailable: str | None = None
+    state_reasons: dict[tuple[str, int], str] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -299,11 +299,14 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
             membership.repositories.append(RepositoryCoverage(repo, False, "github_unreadable"))
             continue
         membership.repositories.append(RepositoryCoverage(repo, True))
-        membership.members.extend(
-            CampaignMember(repo, issue["number"], issue["title"], issue["state"], issue.get("state_reason"))
-            for issue in sorted(issues, key=lambda issue: issue["number"])
-            if "pull_request" not in issue and issue["number"] != parent_number
-            and (normalized_repo, issue["number"]) not in departed)
+        for issue in sorted(issues, key=lambda issue: issue["number"]):
+            number = issue["number"]
+            key = (normalized_repo, number)
+            if "pull_request" in issue or number == parent_number or key in departed:
+                continue
+            membership.members.append(CampaignMember(repo, number, issue["title"], issue["state"]))
+            if isinstance(reason := issue.get("state_reason"), str):
+                membership.state_reasons.setdefault(key, reason)
     return membership
 
 

@@ -5,7 +5,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import or_, select
 
 from app.models.database import FactoryAuditEvent, FactoryContextKey, GithubWorkItem, TeamGithubScope
 from app.services.work_item_states import DONE_STATUSES
@@ -77,20 +77,27 @@ def delivery_issue(row) -> IssueKey | None:
 
 
 async def done_work_times(db, team_key: str) -> dict[IssueKey, datetime]:
-    """Read fallback timestamps for done work that has no recorded delivery fact."""
-    foreign_delivery = exists(select(FactoryAuditEvent.id).where(
+    """Read done-work timestamps, excluding completed rows that only record closure."""
+    item_facts = select(FactoryAuditEvent.id).where(
         FactoryAuditEvent.item_id == GithubWorkItem.id,
         FactoryAuditEvent.event_kind == "delivery_evidence",
+    )
+    foreign_delivery = item_facts.where(
         FactoryAuditEvent.delivery_outcome == "delivered",
         FactoryAuditEvent.team_context_key != team_key,
-    ))
+    ).exists()
+    provisional_closure = item_facts.where(
+        FactoryAuditEvent.delivery_outcome.in_(("closed_without_delivery", "unknown")),
+        or_(FactoryAuditEvent.team_context_key == team_key, FactoryAuditEvent.team_context_key.is_(None)),
+    ).exists()
+    done_status = (GithubWorkItem.dispatch_status.in_(DONE_STATUSES) & ~foreign_delivery
+                   & ((GithubWorkItem.dispatch_status != "completed") | ~provisional_closure))
     rows = (await db.execute(
         select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, GithubWorkItem.issue_number,
                GithubWorkItem.auto_merged_at, GithubWorkItem.updated_at)
         .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
         .join(FactoryContextKey, team_lifetime(team_key))
-        .where(or_(GithubWorkItem.auto_merged_at.is_not(None),
-                   GithubWorkItem.dispatch_status.in_(DONE_STATUSES) & ~foreign_delivery)))).all()
+        .where(or_(GithubWorkItem.auto_merged_at.is_not(None), done_status)))).all()
     result: dict[IssueKey, datetime] = {}
     for row in rows:
         key = (f"{row.repo_owner}/{row.repo_name}".lower(), row.issue_number)
