@@ -72,6 +72,14 @@ The issue's "first task". It records today's routes and assigns each its step-1 
   - A route with no derivable team that the design does not list as admin gets `admin` with a `reason`; never invent a body-parameter resolver in this step.
   - Every `open` and every reason-bearing `admin` entry is listed in the PR description for the Director.
 - [ ] **Step 4: Run** the tests — expected PASS.
+- [ ] **Step 4b: Live read-only probe** (v4.5 campaign design §10). Create `scripts/single-user-probe.py` with `python3 scripts/single-user-probe.py --base-url URL [--out FILE]`.
+  - It calls every **read** route from `registered_routes()`' read counterpart (GET routes, excluding the WebSocket and terminal-ticket routes) **with no credential**.
+  - It calls every **write** route from `ROUTE_AUTHORITY` only in **refusal paths**: (a) with no key, and (b) with the fixed wrong key `probe-wrong-key-not-a-secret`.
+  - It records `{method, path, status, detail_code}` sorted as JSON. It never reads a real key and never sends a valid one, so it changes no state.
+  - Path parameters use the literal `0`, which no real target has.
+  - It refuses a non-loopback URL unless `--allow-remote` is passed.
+  - Tests in `backend/tests/users/test_single_user_probe.py`, run against the ASGI app: `test_probe_changes_no_rows` (row counts of every table equal before and after), `test_probe_never_sends_a_valid_key` (a spy on the outgoing headers), `test_probe_output_has_no_secrets`.
+  - The Supervisor runs it on the live factory before and after the v4.5 upgrade and diffs the two outputs. With sign-in not configured, the only allowed difference is the documented intended change.
 - [ ] **Step 5: Commit** `feat(users): route-authority table for every write and terminal route (#1961)`.
 
 ### Task 2: Users and team Directors schema, migration and bootstrap
@@ -270,10 +278,22 @@ The issue's "first task". It records today's routes and assigns each its step-1 
 - Create: `docs/guide/users-and-team-directors.md`; modify `docs/api/agent-teams.md` (Directors routes) and the changelog's Unreleased section
 
 - [ ] **Step 1: Extend** `test_single_user_unchanged.py` with a run on a database built with a pre-step-1 schema (inline legacy tables, as in `test_sqlite_compat_migrations.py`) and then migrated, using the literals from Task 1 unchanged.
+- [ ] **Step 1b:** add `test_single_user_unchanged.py::test_on_database_copy`. It is skipped unless `SINGLE_USER_BASELINE_DB` names a SQLite file; it copies that file to `tmp_path` and runs the Task 1 literals against the migrated copy. The Supervisor runs it on the isolated instance with a copy of the live database (never the live file).
 - [ ] **Step 2: Run** the full backend suite `cd backend && pytest tests/ -q` — PASS.
 - [ ] **Step 3: Write the guide:** what an admin, a member and a team Director can do; that the operator key is the first admin and a Director of every team, and cannot be demoted; that an operator key sent with an agent's Mail session is now refused everywhere; that sign-in arrives in step 2 (#1962); the error codes `admin_required`, `not_team_director`, `last_team_director`, `last_admin`, `user_exists`, `bootstrap_user_fixed`.
 - [ ] **Step 4: Commit** `docs(users): users and team Directors (#1961)`.
 
-## Delivery
+## Delivery (revised 2026-12-05 for the v4.5 campaign)
 
-Nine work items for the v4.5 campaign, in this order: 1 → 2 → (3, 4 in parallel) → 5 → (6, 8 in parallel) → 7 → 9. Task 1's PR is reviewed by the Director as well as the verifier: it is the authority decision for every route. Task 5 is the largest; if its diff exceeds ~400 lines, split it by module group, one work item each, all after Tasks 3 and 4.
+The v4.5 pace rule applies: **one work item and PR per item, under 1,500 changed lines**. Every item is labelled **`security`**, so V2 reviews first, then V1, who removes the hold. Each item re-runs `test_single_user_unchanged.py`; any diff from the Task 1 literals blocks.
+
+| Item | Tasks | Ready when | Notes |
+|---|---|---|---|
+| **S1-a** | 1 (table, lockstep test, baseline, live probe) | at launch | The Director also reviews the table (every `open` and reason-bearing `admin` entry). |
+| **S1-b** | 2 and 3 (schema, migration, bootstrap; the resolver) | after S1-a | Unblocks step 2's sessions item. |
+| **S1-c** | 4 and 5 (target-to-team resolution; the guards applied by the table) | after S1-b | If its diff would exceed 1,500 lines, split Task 5 by module group into **S1-c1, S1-c2, …**, each after Task 4's code, all before S1-d. |
+| **S1-d** | 6 and 7 (users and Directors API, team creators, last-admin and last-Director guards; audit records the user) | after S1-c | Unblocks installation-health IH-5a and step 3 (web). |
+| **S1-e** | 8 and 9 (terminal and bridge authority; upgrade proof, database-copy baseline, docs) | after S1-c (Task 8) and S1-d (Task 9's docs) | |
+
+**Not in step 1** (v4.5 campaign design §10 and §11): the bootstrap admin **claiming a GitHub login** is part of step 2. #1292 (external actors) is in v4.6.
+
