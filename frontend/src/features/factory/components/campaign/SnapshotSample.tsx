@@ -19,13 +19,15 @@ function valueText(sample: SnapshotMetric): string {
 }
 
 export function SnapshotSampleValues({ sample, as: Value = "dd" }: { sample?: SnapshotMetric | null; as?: "dd" | "span" }) {
+  const measuredSubset = sample?.name === "ci_item_time_share" && sample.coverage === "partial" && sample.value !== null;
   return (
     <>
       <Value className="block font-semibold">{sample == null ? "Unknown" : valueText(sample)}</Value>
       <Value className="block max-w-[60ch] text-xs text-muted-foreground">
         {sample == null ? "Not recorded" : (
           <>
-            n = {sample.sample_count} · {sample.coverage} coverage
+            {measuredSubset ? `${sample.sample_count} of ${sample.sample_count + sample.unknown_count} items`
+              : `n = ${sample.sample_count}`} · {sample.coverage} coverage
             {sample.unknown_count > 0 && ` · ${sample.unknown_count} unknown`}
             {sample.unknown_reasons.length > 0 && ` · ${[...new Set(sample.unknown_reasons)].join(", ").replaceAll("_", " ")}`}
           </>

@@ -803,7 +803,12 @@ describe("CI and friction", () => {
         { ...required, reruns: metric("reruns", 2), flaky_heads: metric("flaky_heads", 1) },
         { ...nonRequired, reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", 0) },
       ],
-      item_time_share: metric("ci_item_time_share", 0.19, { counting_unit: "fraction" }),
+      item_time_share: metric("ci_item_time_share", 0.19, {
+        counting_unit: "fraction", sample_count: 14,
+        ...(source === "live" && {
+          coverage: "partial", unknown_count: 1, unknown_reasons: ["no_attempt_recorded"],
+        }),
+      }),
       queue_under_load: { quiet_queue_seconds: seconds("quiet_queue_seconds", 0),
         loaded_queue_seconds: seconds("loaded_queue_seconds", null,
           { sample_count: 0, coverage: "unavailable", unknown_reasons: ["no_observations"] }) },
@@ -825,7 +830,11 @@ describe("CI and friction", () => {
     expect(frictionRegion.getByText("Pull request link unavailable")).toBeInTheDocument();
     expect(frictionRegion.getAllByRole("link")).toHaveLength(1);
     // The summary keeps the share of item time; the per-check detail is on its own page.
-    expect(within(screen.getByRole("region", { name: "CI" })).getByText("19%")).toBeInTheDocument();
+    const ciSummary = within(await screen.findByRole("region", { name: "CI" }));
+    expect(ciSummary.getByText("19%")).toBeInTheDocument();
+    expect(ciSummary.getByText(source === "live"
+      ? "14 of 15 items · partial coverage · 1 unknown · no attempt recorded"
+      : "n = 14 · full coverage")).toBeInTheDocument();
 
     // #1571 part 4: the per-check CI detail is on its own page, with the same numbers.
     cleanup();
