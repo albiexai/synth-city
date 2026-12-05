@@ -37,7 +37,7 @@ import time
 import uuid
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 from itertools import groupby, pairwise
@@ -115,7 +115,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v20 (#1853): the ranking credits the queue's below-the-limit time as "waiting for dispatch (a builder was free)".
 # v21 (#2019): campaign progress separates closed issues without delivery from the in-scope totals.
 # v23 (#2038): CI share can report a partial cohort against credited required-check stages.
-CALCULATION_VERSION = "campaign-snapshot-v23"
+# v24 (#2036): required-check completion, review intervals and current deferrals.
+CALCULATION_VERSION = "campaign-snapshot-v24"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -595,7 +596,9 @@ def _restrict(membership, repository: str):
         members=[m for m in membership.members if m.repo.lower() == wanted],
         departures=[d for d in membership.departures if d.repo.lower() == wanted],
         repositories=coverage, unavailable=membership.unavailable,
-        state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted})
+        state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted},
+        departures_matching_selector={key: member for key, member in
+                                      membership.departures_matching_selector.items() if key[0] == wanted})
 
 
 def clear_cache() -> None:
@@ -689,6 +692,8 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
              .join(FactoryContextKey, _lifetime(campaign.team_context_key)))
     scopes = select(TeamGithubScope.id).join(FactoryContextKey, _lifetime(campaign.team_context_key))
     watches = select(GithubRequiredCheckWatch.id).where(GithubRequiredCheckWatch.work_item_id.in_(items))
+    reviewers = select(GithubHeadReview.reviewer_member_id).where(GithubHeadReview.work_item_id.in_(items)).union(
+        select(GithubRevisionReview.reviewer_member_id).where(GithubRevisionReview.work_item_id.in_(items)))
     repositories = [f"repo:{owner}/{name}".lower() for owner, name in (await db.execute(
         select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
         .join(FactoryContextKey, _lifetime(campaign.team_context_key)))).all()]
@@ -697,7 +702,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                GithubCheckRunHistory.pr_number, GithubCheckRunHistory.check_name, GithubCheckRunHistory.app_slug,
                GithubCheckRunHistory.required, GithubCheckRunHistory.scope_id, GithubCheckRunHistory.app_id,
                GithubCheckRunHistory.conclusion, GithubCheckRunHistory.observed_at, GithubCheckRunHistory.job_created_at,
-               GithubCheckRunHistory.started_at, GithubCheckRunHistory.completed_at)
+               GithubCheckRunHistory.started_at, GithubCheckRunHistory.completed_at,
+               GithubCheckRunHistory.workflow_run_id, GithubCheckRunHistory.workflow_path,
+               GithubCheckRunHistory.run_attempt)
         .where(GithubCheckRunHistory.scope_id.in_(scopes))
         .order_by(GithubCheckRunHistory.repository, GithubCheckRunHistory.check_run_id),
         select(*GithubCommitStatusHistory.__table__.c)
@@ -724,6 +731,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                MailMessage.recipient_member_id, MailMessage.delivery_key, MailMessage.created_at)
         .outerjoin(MailMessage, MailMessage.id == GithubRequiredCheckRecipient.message_id)
         .where(GithubRequiredCheckRecipient.watch_id.in_(watches)).order_by(GithubRequiredCheckRecipient.id),
+        select(MailMessage.id, MailMessage.sender_member_id, MailMessage.recipient_member_id, MailMessage.created_at)
+        .where(MailMessage.recipient_member_id.in_(reviewers), *retro_attempt_collector.historical_review_handoff_filter())
+        .order_by(MailMessage.id),
         # #1497: the factory-caused spans rule 2 reads (V1 review 6100372271)
         select(GithubOwnerObservationPause.id, GithubOwnerObservationPause.status, GithubOwnerObservationPause.created_at,
                GithubOwnerObservationPause.paused_at, GithubOwnerObservationPause.resumed_at,
@@ -738,7 +748,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                GithubApprovalRequest.owner_member_id)
         .where(GithubApprovalRequest.work_item_id.in_(items)).order_by(GithubApprovalRequest.id),
         select(GithubAttemptScopeRevision.id, GithubAttemptScopeRevision.dispatch_nonce,
-               GithubAttemptScopeRevision.owner_member_id)
+               GithubAttemptScopeRevision.owner_member_id, GithubAttemptScopeRevision.revision,
+               GithubAttemptScopeRevision.phase, GithubAttemptScopeRevision.submitted_head_sha,
+               GithubAttemptScopeRevision.submitted_at)
         .where(GithubAttemptScopeRevision.work_item_id.in_(items)).order_by(GithubAttemptScopeRevision.id),
     ]
     rows = []
@@ -972,11 +984,42 @@ class _ScopeMeasures:
 _READ = object()  # #1685: a reader not given the build's coverage marker reads it itself
 
 
+def _latest_departures(membership, as_of):
+    return {
+        _identity(departure.repo, departure.issue_number): departure
+        for departure in sorted(membership.departures, key=lambda entry: _naive_utc(entry.at))
+        if _naive_utc(departure.at) <= as_of
+    }
+
+
+def _campaign_readmissions(membership, collected, as_of, observed):
+    """Resolve later admissions only against a readable selector at the cutoff."""
+    departures = _latest_departures(membership, as_of)
+    readable = {row.repo.lower() for row in membership.repositories if row.complete}
+    readmitted, unverified = set(), set()
+    for item_id, issue in collected.item_identity.items():
+        departure = departures.get(issue)
+        if departure is None or departure.outcome != "deferred" or item_id in collected.unstable_items:
+            continue
+        if departure.work_item_id == item_id:
+            continue
+        admitted_at = collected.item_created[item_id]
+        if not _naive_utc(departure.at) < admitted_at <= as_of:
+            continue
+        if departure.work_item_id is None or observed > as_of or issue[0] not in readable:
+            unverified.add(issue)
+        elif issue in membership.departures_matching_selector:
+            readmitted.add(issue)
+    restored = [membership.departures_matching_selector[key] for key in sorted(readmitted)]
+    return replace(membership, members=[*membership.members, *restored]), readmitted, unverified
+
+
 async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
                          only: str | None, pull_facts: dict[str, dict], *, facts: _Deliveries | None = None,
                          queue_pieces: list[QueuePiece] | None = None, marker=_READ,
                          merged_at: dict[str, datetime] | None = None,
-                         done_work: dict[progress.IssueKey, datetime] | None = None) -> _ScopeMeasures:
+                         done_work: dict[progress.IssueKey, datetime] | None = None,
+                         readmitted: set[tuple[str, int]], unverified_readmissions: set[tuple[str, int]]) -> _ScopeMeasures:
     """The counts and timings used by both a snapshot and a row in its repository table. ``queue_pieces`` are the
     snapshot's queue split (#1853); a repository row passes none (#1906). A build passes its coverage ``marker`` and
     its PRs' ``merged_at`` once for every scope (#1685); each one not given is read by its reader."""
@@ -1024,13 +1067,21 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
                        reasons=["delivery_identity_unknown"], coverage="unavailable" if unavailable else "partial",
                        unknown=len(campaign_progress.uncertain))
 
-    deferred = sum(1 for departure in membership.departures
-                   if departure.outcome == "deferred" and _naive_utc(departure.at) <= as_of)
+    still_deferred = {issue for issue, departure in _latest_departures(membership, as_of).items()
+                      if departure.outcome == "deferred" and issue not in readmitted
+                      and not any(_naive_utc(departure.at) <= closed_at <= as_of
+                                  for closed_at in (*facts.delivered.get(issue, ()), *facts.undelivered.get(issue, ())))}
+    deferred_unknown = len(still_deferred & unverified_readmissions)
+    deferred = len(still_deferred) - deferred_unknown
     metrics = {sample.name: sample for sample in (
         progress_sample("issues_in_scope", len(campaign_progress.in_scope)),
         progress_sample("merged", len(campaign_progress.done)),
         progress_sample("closed_without_delivery", len(campaign_progress.closed_without_delivery)),
-        _sample("deferred", "issue", deferred, deferred, source="factory_audit_events"),
+        _sample("deferred", "issue", deferred if deferred or not deferred_unknown else None, deferred,
+                source="factory_audit_events", coverage=("partial" if deferred else "unavailable")
+                if deferred_unknown else "full",
+                reasons=["readmission_selector_unavailable"] if deferred_unknown else [],
+                unknown=deferred_unknown or None),
     )}
     # Timing and PR statistics still need historical evidence for delivery placement.
     closed_without_history = campaign_progress.closed_without_delivery
@@ -1158,6 +1209,9 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     if repository is not None:
         membership = _restrict(membership, repository)
     only = None if repository is None else repository.lower()
+    collected = await retro_attempt_collector.collect_team_attempts(
+        db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
+    membership, readmitted, unverified_readmissions = _campaign_readmissions(membership, collected, as_of, observed)
     coverage = await upgrade.recorded_coverage(db, campaign)
     # #1685: the team lifetime's PR facts are read once; the recorded facts, every merge time and friction share them
     pull_rows = await _pull_fact_rows(db, campaign.team_context_key)
@@ -1169,8 +1223,6 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     if historical_sizes:
         facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}), merged_at=merged_at)
         pull_facts.update(await _historical_pull_sizes(db, campaign, client, members, facts, as_of, pull_facts))
-    collected = await retro_attempt_collector.collect_team_attempts(
-        db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
     # #1853: the queue and its split come first, so the ranking can credit the below-the-limit time. #1685: the build's
     # one read of the coverage marker, which every reader below shares
     marker = await audit.instrumentation_start(db)
@@ -1186,7 +1238,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
             split = _queue_split(pieces)
     measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only,
                                     pull_facts, facts=facts, queue_pieces=pieces, marker=marker, merged_at=merged_at,
-                                    done_work=done_work)
+                                    done_work=done_work, readmitted=readmitted,
+                                    unverified_readmissions=unverified_readmissions)
     gap_reasons = measured.gaps + measured.delivery_gaps
     rate_limit = await _rate_limited(db, coverage, started, as_of)
     flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
@@ -1221,7 +1274,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         if row.issues is not None:
             evidence = measured if only is not None else await _measure_scope(
                 db, campaign, _restrict(membership, row.repo), coverage, as_of, observed, collected,
-                row.repo.lower(), pull_facts, marker=marker, merged_at=merged_at, done_work=done_work)
+                row.repo.lower(), pull_facts, marker=marker, merged_at=merged_at, done_work=done_work,
+                readmitted=readmitted, unverified_readmissions=unverified_readmissions)
         repositories.append(_repository_row(row, evidence))
     snapshot = Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
@@ -1537,6 +1591,12 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         if group_coverage[group] == "full":
             group_coverage[group] = "partial"
         reasons.add(f"{group}: unattributed_evidence")
+    review_timing_gaps = {reason for item, missing in collected.review_timing_gaps.items()
+                          if member_items.get(item) in wanted for reason in missing}
+    if review_timing_gaps:
+        reasons.update(review_timing_gaps)
+        if group_coverage["process"] == "full":
+            group_coverage["process"] = "partial"
     known = bool(attempts)
     recorded = dict(group_coverage)  # #1853: what the recorders cover, whether or not an attempt was seen
     if not known:
@@ -2028,6 +2088,8 @@ def _stage_side(stage: str, side: _MarkerSideItems, empty: str, recorders: dict,
     if any(start < recording < end for start, end, _ in side.rows):
         reasons.add(late)  # what was recorded is kept, as a lower bound
     reasons |= {why for why in section_reasons if why == f"{group}: unattributed_evidence"}
+    if stage == "review" and "review_start_not_recorded" in section_reasons:
+        reasons.add("review_start_not_recorded")
     return MarkerStageSide(items=len(values), median_seconds=median(values),
                            coverage="partial" if reasons else "full", unknown_reasons=sorted(reasons))
 
@@ -2679,12 +2741,21 @@ def _check_queue(run: Row) -> float | None:
 
 
 def _check_row(identity: CheckIdentity, runs: list[Row] | list[StatusRun], gaps: list[str],
-               *, source: str = "github_check_run_history") -> CheckMeasureRow:
-    durations = [v for run in runs if (v := _elapsed(run.started_at, run.completed_at)) is not None and v >= 0]
+               *, source: str = "github_check_run_history",
+               required_starts: dict[tuple, datetime] | None = None) -> CheckMeasureRow:
+    runtimes = [v for run in runs if (v := _elapsed(run.started_at, run.completed_at)) is not None and v >= 0]
+    durations = runtimes
+    if required_starts is not None:
+        durations = [v for run in runs
+                     if (v := _elapsed(retro_attempt_collector.required_check_start(run, required_starts),
+                                       run.completed_at)) is not None and v >= 0]
     from_status = source == STATUS_SOURCE
     queues = [] if from_status else [v for run in runs if (v := _check_queue(run)) is not None and v >= 0]
-    missing_runtime = len(runs) - len(durations)
+    missing_runtime = len(runs) - len(runtimes)
     runtime_gaps = gaps + (["runtime_not_recorded"] if missing_runtime else [])
+    missing_duration = len(runs) - len(durations)
+    duration_gaps = gaps + (["runtime_not_recorded"] if missing_duration else [])
+    is_completion = required_starts is not None or (from_status and runs[0].required)
     known_app = identity.app_id is not None or identity.app_slug is not None
     if from_status or (known_app and not any(_is_actions(run) for run in runs)):
         queue_gaps = gaps + ["ci_does_not_report_queue_time"]
@@ -2693,10 +2764,11 @@ def _check_row(identity: CheckIdentity, runs: list[Row] | list[StatusRun], gaps:
     paths = set() if from_status else {run.workflow_path for run in runs}
     return CheckMeasureRow(
         **identity.model_dump(), workflow_path=next(iter(paths)) if len(paths) == 1 else None,
-        median_seconds=_retro_stat("median_seconds", "second", durations, source, runtime_gaps, missing=missing_runtime),
-        p85_seconds=_retro_stat("p85_seconds", "second", durations, source, runtime_gaps, reduce=_p85,
-                                missing=missing_runtime),
-        runner_seconds=_retro_stat("runner_seconds", "second", durations, source, runtime_gaps, reduce=sum,
+        median_seconds=_retro_stat("median_completion_seconds" if is_completion else "median_seconds", "second",
+                                   durations, source, duration_gaps, missing=missing_duration),
+        p85_seconds=_retro_stat("p85_completion_seconds" if is_completion else "p85_seconds", "second",
+                                durations, source, duration_gaps, reduce=_p85, missing=missing_duration),
+        runner_seconds=_retro_stat("runner_seconds", "second", runtimes, source, runtime_gaps, reduce=sum,
                                    missing=missing_runtime),
         queue_seconds=_retro_stat("median_queue_seconds", "second", queues, source, queue_gaps,
                                   missing=len(runs) - len(queues)))
@@ -2799,13 +2871,15 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
     required: list[CheckMeasureRow] = []
     optional: list[CheckMeasureRow] = []
     outcomes = []
+    workflow_starts = retro_attempt_collector.workflow_run_starts(runs)
     for (repo, name, app_id, _), checks in sorted(groups.items(), key=lambda pair: str(pair[0])):
         slug = next((run.app_slug for run in checks if run.app_slug), None)
         identity = CheckIdentity(repository=repo, check_name=name, app_id=app_id, app_slug=slug)
         for is_required, output in ((True, required), (False, optional)):
             cohort = [run for run in checks if run.required == is_required]
             if cohort:
-                output.append(_check_row(identity, cohort, check_gaps))
+                output.append(_check_row(identity, cohort, check_gaps,
+                                         required_starts=workflow_starts if is_required else None))
         outcomes.append(_check_outcomes(identity, checks, check_gaps))
     status_groups: dict[tuple[str, str], list[StatusRun]] = defaultdict(list)
     for status in statuses:
@@ -3135,8 +3209,10 @@ def _membership_part(membership) -> tuple:
             tuple(sorted((r.repo.lower(), r.complete, r.reason or "") for r in membership.repositories)),
             tuple(sorted((_identity(m.repo, m.issue_number), m.state) for m in membership.members)),
             tuple(sorted(membership.state_reasons.items())),
+            tuple((key, member.title, member.state) for key, member in
+                  sorted(membership.departures_matching_selector.items())),
             tuple(sorted((_identity(d.repo, d.issue_number), d.outcome, d.destination, d.reason or "",
-                          _naive_utc(d.at).isoformat()) for d in membership.departures)))
+                          _naive_utc(d.at).isoformat(), d.work_item_id or 0) for d in membership.departures)))
 
 
 def _rate_part(sample) -> tuple:

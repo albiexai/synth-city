@@ -20,19 +20,17 @@ The rules are the Supervisor's design answers on #1245 and the approved plan (20
 - Process (#1418): each required check run on a watched head of the scope's own repository (a reused scope id keeps
   another repository's history), per repository and check name, from its queue start
   (Actions' job creation, else its start; for an Actions job, its workflow run's first job on that head, #1565) to its
-  completion. Review per verifier runs from the review notice the
-  watch delivered to that member (its own message, under its delivery key) to their first verdict on the head in the
-  watch's review context (its PR and scope revision). The notice is the later of the reviewer's
-  binding and the checks' success, not an assignment time, which is not recorded. A missing notice, a verdict before
-  it, or a replaced reviewer without a verdict adds nothing; only the bound reviewer's unended review stays open.
+  completion. Review per verifier runs from an exact-head binding, revision submission or review notice to the
+  first matching verdict. A verdict without a recorded start leaves a coverage gap.
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, or_, select
 from sqlalchemy.orm import aliased
 
 from app.models.database import (
@@ -121,6 +119,7 @@ class TeamAttempts:
     item_scope: dict[int, int] = field(default_factory=dict)  # #1852: each item's scope, for its dispatch limit
     first_dispatched: dict[int, datetime] = field(default_factory=dict)
     review_gaps: dict[int, set[str]] = field(default_factory=dict)
+    review_timing_gaps: dict[int, set[str]] = field(default_factory=dict)
 
 
 def _naive(value: datetime | None) -> datetime | None:
@@ -314,6 +313,7 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
         every = [a for a in every if a.item_id not in out.unstable_items]
         for item_id in out.unstable_items:
             out.review_gaps.pop(item_id, None)
+            out.review_timing_gaps.pop(item_id, None)
     team_key = team_context_key or await audit.current_context_key(db, "team", preset_id)
     events = (await db.execute(_columns(FactoryAuditEvent).where(
         FactoryAuditEvent.team_context_key == team_key, FactoryAuditEvent.team_context_key.is_not(None),
@@ -405,16 +405,16 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     # Nonce to launch, on persisted evidence only
     revisions = (await db.execute(_columns(GithubAttemptScopeRevision)
                                   .where(GithubAttemptScopeRevision.work_item_id == item.id))).all()
-    revision_nonce = {r.id: r.dispatch_nonce for r in revisions}
+    revisions_by_id = {r.id: r for r in revisions}
     claims: dict[str, set[str]] = defaultdict(set)
     if item.dispatch_nonce and item.launch_id is not None:
         claims[item.dispatch_nonce].add(audit.launch_attempt_key(item.id, item.launch_id))
     for event in events:
         snapshot = event.context_snapshot or {}
         launch = snapshot.get("launch_attempt")
-        if (event.revision_id in revision_nonce and launch
+        if (event.revision_id in revisions_by_id and launch
                 and snapshot.get("attempt") == f"{launch}:revision:{event.revision_id}"):
-            claims[revision_nonce[event.revision_id]].add(launch)
+            claims[revisions_by_id[event.revision_id].dispatch_nonce].add(launch)
     claimants: dict[str, set[str]] = defaultdict(set)
     for nonce, launches_claimed in claims.items():
         for launch in launches_claimed:
@@ -455,9 +455,10 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     for verdict in verdicts:
         attempt, reason = mapped(verdict.dispatch_nonce)
         watch = watch_by_id.get(verdict.watch_id)
-        if attempt is not None and (watch is None or verdict.revision_id not in revision_nonce):
+        revision = revisions_by_id.get(verdict.revision_id)
+        if attempt is not None and (watch is None or revision is None):
             attempt, reason = None, "attempt_unproven"
-        elif attempt is not None and (revision_nonce[verdict.revision_id] != verdict.dispatch_nonce
+        elif attempt is not None and (revision.dispatch_nonce != verdict.dispatch_nonce
                                       or watch.dispatch_nonce != verdict.dispatch_nonce
                                       or watch.head_sha != verdict.head_sha):
             attempt, reason = None, "attempt_conflict"
@@ -518,16 +519,12 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             if following:
                 _place(out, period, attempt, "active", "building", "owner", begun, min(following))
         # Process: required checks per check, and review per verifier (#1418)
-        firsts = _workflow_run_starts(check_runs, watched)
+        firsts = workflow_run_starts(run for run in check_runs if (run.pr_number, run.head_sha) in watched)
         for run in _required_runs(check_runs, watched):
-            actions = run.app_id == ACTIONS_APP_ID and run.app_slug == "github-actions"
-            other_app = not actions and (run.app_id is not None or run.app_slug is not None)
-            queued = _naive(run.started_at if other_app else (run.job_created_at or run.started_at))
+            queued = required_check_start(run, firsts)
             ended = _naive(run.completed_at)
             if queued is None or ended is None:
                 continue
-            # #1565 audit W4: a required aggregator job (``needs:`` its shards) waits for its workflow run's first job
-            queued = min(queued, firsts.get(_workflow_run(run), queued))
             # Keep the app separate from the name, which can contain punctuation.
             app = f"[{run.app_slug}]" if run.app_slug else ""
             actor = f"{run.repository}{app}:{run.check_name}"
@@ -537,14 +534,12 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
                     and status.started_at is not None and status.completed_at is not None):
                 _place_required_run(out, period, attempt, status_actor(status.repository, status.check_name),
                                     status.started_at, status.completed_at, status.key)
-        for watch in mine["check_watch"]:
-            for member, noticed, verdict in await _reviews(db, watch, mine["head_review"], mine["revision_review"]):
-                _place(out, period, attempt, "process", "review", f"member:{member}", noticed, verdict)
+        await _place_reviews(db, out, period, item, attempt, mine["check_watch"], bound_reviews,
+                             revisions, events, heads, {r.leader_member_id for r in mine["approval_request"]})
 
     # Waiting on someone, by who had to answer
     by_request = {r.id: r for r in requests}
     ends, outcomes = _ends(events), _outcomes(events, period[1])
-    revisions_by_id = {r.id: r for r in revisions}
     initial_plans = await _initial_plans(db, requests)
     all_reviews = [*reviews, *verdicts]  # both kinds of exact-head verdict, whatever attempt they belong to
     for start in (e for e in events if e.event_kind in {f"{f}_wait_started" for f in ITEM_WAITS}):
@@ -718,49 +713,154 @@ def _workflow_run(run) -> tuple | None:
     workflow = run.workflow_run_id if run.workflow_run_id is not None else run.workflow_path
     if not workflow:
         return None
-    return run.pr_number, run.head_sha, workflow, run.run_attempt
+    return run.scope_id, run.repository.lower(), run.pr_number, run.head_sha, workflow, run.run_attempt
 
 
-def _workflow_run_starts(runs: list, pairs: set[tuple[int, str]]) -> dict[tuple, datetime]:
-    """#1565 audit W4: each watched head's Actions workflow runs, by their first job's queue start (job creation, else
-    start), required or not, in the scope's repository. A required gate that ``needs:`` the shards of its run starts
-    when the run's first job does, so the shards' time is the check's time."""
+def workflow_run_starts(runs) -> dict[tuple, datetime]:
+    """First job queued for each Actions workflow attempt, including jobs the gate depends on."""
     firsts: dict[tuple, datetime] = {}
     for run in runs:
         key, at = _workflow_run(run), _naive(run.job_created_at or run.started_at)
-        if key is not None and at is not None and (run.pr_number, run.head_sha) in pairs:
+        if key is not None and at is not None and run.conclusion != "skipped":
             firsts[key] = min(firsts.get(key, at), at)
     return firsts
 
 
-async def _reviews(db, watch, head_reviews, revision_verdicts):
-    """Each verifier's (member, notice, first verdict at or after it) on a watch whose checks succeeded."""
-    if watch.completion_kind != "success":
+def required_check_start(run, workflow_starts: dict[tuple, datetime]) -> datetime | None:
+    """Use one completion clock for required jobs in CI and the attempt timeline."""
+    actions = run.app_id == ACTIONS_APP_ID and run.app_slug == "github-actions"
+    other_app = not actions and (run.app_id is not None or run.app_slug is not None)
+    if other_app:
+        return _naive(run.started_at)
+    return workflow_starts.get(_workflow_run(run), _naive(run.job_created_at or run.started_at))
+
+
+_OWNER_HANDOFF = re.compile(
+    r"\ADraft PR ([0-9]{1,15}) \(item ([0-9]{1,15}), #([0-9]{1,15})\) targets \S+\. Exact head: ([0-9a-f]{40})\."
+)
+_LEADER_HANDOFF = re.compile(
+    r"\AReview PR #([0-9]{1,15}) for #([0-9]{1,15}) at ([0-9a-f]{40})\. "
+    r"Work item ([0-9]{1,15}) is revision ([0-9]{1,9})\."
+)
+
+
+def historical_review_handoff_filter():
+    """Direct review handoffs can predate durable binding events."""
+    return (
+        MailMessage.kind == "message", MailMessage.thread_root_id.is_(None), MailMessage.sender_type == "member",
+        or_(MailMessage.body_markdown.startswith("Draft PR "), MailMessage.body_markdown.startswith("Review PR #")),
+    )
+
+
+async def _historical_review_starts(db, item, attempt, verdicts, leaders):
+    senders = (leaders | {attempt.owner_member_id}) - {None}
+    if not senders or not verdicts:
         return []
-    # The notice must be this watch's own delivery to that member: a message id can be reused by an ordinary message.
-    notices = [(member, at) for member, at, recipient, key in (await db.execute(
-        select(GithubRequiredCheckRecipient.member_id, MailMessage.created_at, MailMessage.recipient_member_id,
-               MailMessage.delivery_key)
-        .join(MailMessage, MailMessage.id == GithubRequiredCheckRecipient.message_id)
-        .where(GithubRequiredCheckRecipient.watch_id == watch.id))).all()
-        if recipient == member and key == f"required-checks:{watch.id}:member:{member}"]
-    verdicts: dict[int, list[datetime]] = defaultdict(list)
-    for review in head_reviews:  # a verdict in the watch's review context: its dispatch, PR, commit and scope revision
-        if (review.dispatch_nonce, review.pr_number, review.head_sha, review.scope_revision or 0) == (
-                watch.dispatch_nonce, watch.pr_number, watch.head_sha, watch.scope_revision):
-            verdicts[review.reviewer_member_id].append(_naive(review.created_at))
-    for _, review in revision_verdicts:
-        if review.watch_id == watch.id:
-            verdicts[review.reviewer_member_id].append(_naive(review.created_at))
-    found = []
-    for member, noticed in notices:
-        noticed, own = _naive(noticed), verdicts.get(member, [])
-        if own:  # a verdict before the notice has no recorded start and leaves nothing open
-            if after := [t for t in own if t >= noticed]:
-                found.append((member, noticed, min(after)))
-        elif member == watch.reviewer_member_id:  # only the bound reviewer's unended review stays open
-            found.append((member, noticed, None))
-    return sorted(found, key=lambda review: (review[1], review[0]))
+    messages = (await db.execute(
+        select(MailMessage.sender_member_id, MailMessage.recipient_member_id, MailMessage.subject, MailMessage.body_markdown,
+               MailMessage.created_at).where(
+            *historical_review_handoff_filter(), MailMessage.sender_member_id.in_(senders),
+            MailMessage.recipient_member_id.in_({key[3] for key in verdicts}),
+            MailMessage.created_at >= attempt.dispatched_at, MailMessage.created_at <= attempt.window.end,
+        ))).all()
+    starts = []
+    for sender, recipient, subject, body, at in messages:
+        if sender == attempt.owner_member_id and (match := _OWNER_HANDOFF.match(body)):
+            pr, item_id, number, head = match.groups()
+            prefix = f"#{pr} ready for review at "
+            short_head = (subject or "").removeprefix(prefix)
+            if not (subject or "").startswith(prefix) or not 7 <= len(short_head) <= 40 or not head.startswith(short_head):
+                continue
+            revision = None
+        elif sender in leaders and (match := _LEADER_HANDOFF.match(body)):
+            pr, number, head, item_id, revision = match.groups()
+        else:
+            continue
+        if int(item_id) != item.id or int(number) != item.issue_number:
+            continue
+        keys = [key for key, ends in verdicts.items()
+                if key[:2] == (int(pr), head) and key[3] == recipient
+                and (revision is None or key[2] == int(revision)) and _naive(at) <= max(ends)]
+        if len(keys) == 1:  # an owner handoff without a revision cannot disambiguate a reused head
+            starts.append((keys[0], _naive(at)))
+    return starts
+
+
+async def _place_reviews(db, out, period, item, attempt, watches, reviews, revisions, events, observed_heads, leaders):
+    """Reconcile start and verdict evidence on the same attempt, PR, head, revision and verifier."""
+    watch_by_id = {watch.id: watch for watch in watches}
+    starts: dict[tuple, datetime] = {}
+    notice_starts: dict[tuple, datetime] = {}
+    verdicts: dict[tuple, list[datetime]] = defaultdict(list)
+    open_reviews: set[tuple] = set()
+
+    def record_start(key, at):
+        if at is not None and attempt.dispatched_at <= at <= period[1]:
+            starts[key] = min(starts.get(key, at), at)
+
+    for event in events:
+        snapshot, evidence = event.context_snapshot or {}, event.after_values or {}
+        if event.event_kind == "review_start" and snapshot.get("launch_attempt") == attempt.launch_attempt:
+            record_start((snapshot.get("pr_number"), evidence.get("head_sha"),
+                          evidence.get("active_scope_revision"), evidence.get("reviewer_member_id")), _when(event))
+
+    # A revision submission requests review of its submitted head. Its watch supplies the exact PR identity.
+    submissions = {(rev.dispatch_nonce, rev.revision, rev.submitted_head_sha): _naive(rev.submitted_at)
+                   for rev in revisions if rev.phase == "implementation" and rev.submitted_head_sha}
+    watch_contexts = {(watch.pr_number, watch.head_sha, watch.scope_revision): watch for watch in watches}
+    for pr, review in reviews:
+        watch = watch_by_id.get(getattr(review, "watch_id", None))
+        revision = watch.scope_revision if watch else review.scope_revision or 0
+        context = pr, review.head_sha, revision
+        key = (*context, review.reviewer_member_id)
+        verdicts[key].append(_naive(review.created_at))
+        if context in watch_contexts:
+            record_start(key, submissions.get((review.dispatch_nonce, revision, review.head_sha)))
+
+    for key, at in await _historical_review_starts(db, item, attempt, verdicts, leaders):
+        record_start(key, at)
+
+    # Older bindings may only have their checks-passed notice. Validate the message's recorded delivery identity.
+    if watch_by_id:
+        notices = (await db.execute(
+            select(GithubRequiredCheckRecipient.watch_id, GithubRequiredCheckRecipient.member_id,
+                   MailMessage.created_at, MailMessage.recipient_member_id, MailMessage.delivery_key)
+            .join(MailMessage, MailMessage.id == GithubRequiredCheckRecipient.message_id)
+            .where(GithubRequiredCheckRecipient.watch_id.in_(watch_by_id)))).all()
+        for watch_id, member, at, recipient, key in notices:
+            watch = watch_by_id[watch_id]
+            if (watch.completion_kind == "success" and member == recipient
+                    and key == f"required-checks:{watch_id}:member:{member}"):
+                at = _naive(at)
+                if attempt.dispatched_at <= at <= period[1]:
+                    notice_starts[(watch.pr_number, watch.head_sha, watch.scope_revision, member)] = at
+    for watch in watches:
+        if watch.reviewer_member_id is not None:
+            open_reviews.add((watch.pr_number, watch.head_sha, watch.scope_revision, watch.reviewer_member_id))
+
+    head_starts = dict(observed_heads)
+    for key, at in (*starts.items(), *notice_starts.items()):
+        pair = key[:2]
+        head_starts[pair] = min(head_starts.get(pair, at), at)
+    for key, ends in verdicts.items():
+        pair, first_verdict = key[:2], min(ends)
+        head_starts[pair] = min(head_starts.get(pair, first_verdict), first_verdict)
+    for key in sorted(starts.keys() | notice_starts.keys() | verdicts.keys(), key=str):
+        start = starts.get(key, notice_starts.get(key))
+        ends = sorted(verdicts.get(key, ()))
+        first = next((end for end in ends if start is not None and end >= start), None)
+        if any(period[0] <= end <= period[1] and (start is None or end < start) for end in ends):
+            out.review_timing_gaps.setdefault(item.id, set()).add("review_start_not_recorded")
+        if start is not None and (first is not None or not ends and key in open_reviews):
+            pr, head = key[:2]
+            head_started = head_starts[pr, head]
+            replaced_at = min((at for (other_pr, other_head), at in head_starts.items()
+                               if other_pr == pr and other_head != head and head_started < at <= period[1]),
+                              default=None)
+            end = min(first, replaced_at) if first is not None and replaced_at is not None else first or replaced_at
+            if key not in starts and (end is None or end > max(start, period[0])):
+                out.review_timing_gaps.setdefault(item.id, set()).add("review_start_not_recorded")
+            _place(out, period, attempt, "process", "review", f"member:{key[3]}", start, end)
 
 
 def _head_times(runs: list, pairs: set[tuple[int, str]]) -> dict[tuple[int, str], datetime]:
