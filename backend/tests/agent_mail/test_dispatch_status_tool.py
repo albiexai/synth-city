@@ -572,25 +572,78 @@ async def test_blocked_report_cannot_overwrite_late_merge_or_owner(wal_client_an
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_in_progress_records_activity_without_satisfying_ack(client_and_db):
+@pytest.mark.parametrize(
+    ("token_case", "expected_status"),
+    [("omitted", 200), ("current", 200), ("foreign", 403), ("released", 403),
+     ("empty", 403), ("unicode", 403)],
+)
+async def test_in_progress_records_activity_without_satisfying_ack(client_and_db, token_case, expected_status):
     ac, maker = client_and_db
-    item_id = await _seed_item(maker, last_nudge_at=datetime.utcnow())
+    current_token = "lease-current"
+    item_id, _, _, workspace_id, _ = await _seed_leased_item(
+        maker, dispatch_status="dispatched", lease_token=current_token,
+    )
+    before = datetime(2026, 1, 1)
+    tokens = {
+        "current": current_token,
+        "foreign": "lease-foreign",
+        "released": current_token,
+        "empty": "",
+        "unicode": "lease-é",
+    }
+    async with maker() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        item.last_nudge_at = before
+        item.updated_at = before
+        if token_case in {"omitted", "released"}:
+            workspace = await db.get(GithubWorkspace, workspace_id)
+            workspace.leased_item_id = None
+            workspace.lease_token = None
+            workspace.released_at = before
+        if token_case == "foreign":
+            other = GithubWorkItem(
+                scope_id=item.scope_id,
+                issue_number=2,
+                issue_title="Another work item",
+                issue_url="u2",
+                github_updated_at=before,
+                dispatch_status="dispatched",
+            )
+            db.add(other)
+            await db.flush()
+            db.add(GithubWorkspace(
+                scope_id=item.scope_id,
+                path="/tmp/other-workspace",
+                leased_item_id=other.id,
+                lease_token=tokens["foreign"],
+            ))
+        await db.commit()
+    report = {"work_item_id": item_id, "status": "in_progress", "pr_number": 9999}
+    if token_case != "omitted":
+        report["lease_token"] = tokens[token_case]
     resp = await ac.post(
         "/api/v1/agent-teams/dispatch-status",
-        json={
-            "work_item_id": item_id,
-            "status": "in_progress",
-            "pr_number": 9999,
-        },
+        json=report,
     )
-    assert resp.status_code == 200
+    assert resp.status_code == expected_status
     async with maker() as db:
         item = await db.get(GithubWorkItem, item_id)
         assert item.dispatch_status == "dispatched"
         assert item.ack_received_at is None
-        assert item.last_nudge_at is None
         assert item.pr_number is None
         assert agent_teams_routes.github_dispatch_service._ack_satisfied(item) is False
+        if expected_status == 200:
+            assert item.last_nudge_at is None
+            assert item.updated_at > before
+        else:
+            assert resp.json()["detail"] == "lease_token_mismatch"
+            assert item.last_nudge_at == item.updated_at == before
+            event = (await db.scalars(select(FactoryAuditEvent).where(
+                FactoryAuditEvent.item_id == item_id,
+                FactoryAuditEvent.event_kind == "owner_status_report",
+            ))).one()
+            assert event.action_outcome == "rejected"
+            assert event.sanitized_reason == "lease_token_mismatch"
 
 
 @pytest.mark.asyncio

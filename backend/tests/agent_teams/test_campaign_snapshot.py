@@ -1871,7 +1871,7 @@ class _SuiteHistory(FakeGithub):
                     "details_url": f"https://github.com/o/a1/actions/runs/{run_id}/job/{check_id}"}
         assert endpoint == "/repos/o/a1/actions/runs"
         assert params["branch"] == "release/historical" and params["event"] == "push"
-        assert params["status"] == "completed" and params["page"] == 1
+        assert params["status"] == "completed" and params["per_page"] == 100
         self.push_queries.append(params)
         lower, upper = [datetime.fromisoformat(value) for value in params["created"].split("..")]
         runs = []
@@ -1881,7 +1881,8 @@ class _SuiteHistory(FakeGithub):
                              "name": "Build", "path": workflow_path, "event": "push",
                              "head_branch": "release/historical", "status": "completed",
                              "repository": {"full_name": "o/a1"}})
-        return {"workflow_runs": runs, "total_count": len(runs)}
+        offset = (params["page"] - 1) * params["per_page"]
+        return {"workflow_runs": runs[offset:offset + params["per_page"]], "total_count": len(runs)}
 
 
 async def test_suite_growth_resolves_first_parent_anchors_at_the_historical_cutoff():
@@ -1982,6 +1983,77 @@ async def test_suite_growth_keeps_missing_and_incompatible_counts_explicit(monke
     row = await _suite_review_result(client, ("cases",))
     assert "workflow_name_ambiguous" in row.unknown_reasons
     assert (row.suites[0].start, row.suites[0].end, row.suites[0].last_two_days.n) == (None, None, 0)
+
+
+async def test_suite_growth_prioritizes_anchors_and_both_windows_in_a_large_run_pool(monkeypatch):
+    import asyncio
+
+    client = _SuiteHistory()
+    shards = [f"Test shard {number} of 4" for number in range(1, 5)]
+    static = "Browser tests"
+    recent = client.merge_time + timedelta(hours=2)
+    client.history[1] = _suite_commit(client.merge, client.merge_time, client.side)
+    client.push_runs.extend([
+        (104, recent - timedelta(hours=12), client.side, client.workflow_path),
+        (105, recent, client.merge, client.workflow_path),
+        *((identity, T0 + timedelta(hours=2, seconds=identity), client.base, client.workflow_path)
+          for identity in range(1000, 1000 + suite_metrics._MAX_RUNS + 1)),
+    ])
+    push_times = {identity: at for identity, at, _, _ in client.push_runs}
+    headline_reads = set()
+    stalled = asyncio.Event()
+
+    async def evidence(reader, owner, repo, suite, sha, *, token, run_id=None, run_attempt=None, source_cache=None):
+        if run_id is None:
+            assert suite.name == static
+            if sha in {reader.base, reader.merge}:
+                headline_reads.add((static, sha))
+            return RepositoryTestEvidence("o/a1", suite.workflow, suite.job, sha, "source",
+                                          SuiteCounts(120 if sha == reader.base else 122))
+        if run_id >= 1000:
+            assert headline_reads == {(name, head) for name in [*shards, static]
+                                      for head in [reader.base, reader.merge]}
+            await stalled.wait()
+        if suite.name == static:
+            if run_id not in {101, 104}:
+                return RepositoryTestEvidence("o/a1", suite.workflow, suite.job, sha, "unknown", None)
+            source, count, seconds = "check_output", 7, 42
+        else:
+            shard = shards.index(suite.name) + 1
+            if run_id in {100, 102, 105}:
+                headline_reads.add((suite.name, sha))
+            source, count, seconds = "report", (1000 if sha == reader.base else 900) + shard, 50 + shard
+        at = push_times[run_id].replace(tzinfo=UTC)
+        return RepositoryTestEvidence("o/a1", suite.workflow, suite.job, sha, source, SuiteCounts(count),
+                                      job_seconds=seconds, job_started_at=at,
+                                      job_completed_at=at + timedelta(seconds=seconds))
+
+    monkeypatch.setattr(suite_metrics, "observe_repository_test_evidence", evidence)
+    monkeypatch.setattr(suite_metrics, "_SUITE_HISTORY_RUN_SECONDS", 0.2)
+    scope = SimpleNamespace(
+        repo_owner="o", repo_name="a1", base_ref="origin/release/historical", github_auth_mode="ambient",
+        delivery_policy={},
+        test_suites=[
+            *({"name": name, "workflow": "Build", "job": name, "artifact_glob": f"test-shard-{i}-attempt-*",
+               "report_glob": f"**/junit-{i}.xml"} for i, name in enumerate(shards, 1)),
+            {"name": static, "workflow": "Build", "job": static, "detector": "playwright",
+             "source_globs": ["browser/**/*.spec.ts"]},
+        ],
+    )
+    growth = await suite_metrics.collect_campaign_suite_growth(
+        client, ["o/a1"], {"o/a1": [scope]}, {}, [], 0, T0, client.cutoff, membership_complete=True,
+    )
+    row = growth.repositories[0]
+    for i, suite in enumerate(row.suites[:4], 1):
+        assert (suite.start.value, suite.start.sha, suite.start.source) == (1000 + i, client.base, "report")
+        assert (suite.end.value, suite.end.sha, suite.end.source) == (900 + i, client.merge, "report")
+        assert (suite.first_two_days.n, suite.first_two_days.median_seconds) == (1, 50 + i)
+        assert suite.first_two_days.unknown > 0
+        assert (suite.last_two_days.n, suite.last_two_days.median_seconds) == (3, 50 + i)
+    browser = row.suites[-1]
+    assert (browser.start.value, browser.end.value, browser.end.unit) == (120, 122, "test_definitions")
+    assert (browser.first_two_days.n, browser.last_two_days.n, browser.last_two_days.median_seconds) == (1, 1, 42)
+    assert {"suite_run_observation_limit", "suite_run_history_observation_limit"} <= set(row.unknown_reasons)
 
 
 async def test_suite_runtime_excludes_zero_and_source_counts(monkeypatch):

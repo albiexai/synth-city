@@ -8,6 +8,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from itertools import zip_longest
 from statistics import median
 from typing import Literal
 
@@ -34,6 +35,10 @@ _MAX_DAYS = 90
 _MAX_PULLS = 300
 _MAX_RUNS = 600
 _MAX_HISTORY_PAGES = 30
+_MAX_RUNS_PER_ANCHOR = 3
+_CONCURRENT_READS = 6
+_CONCURRENT_SOURCE_READS = 2
+_SUITE_HISTORY_RUN_SECONDS = 40
 
 
 class SuiteCount(BaseModel):
@@ -447,12 +452,12 @@ async def _target_branch(client, scope, pulls: list[_Pull], token) -> str | None
 
 
 def _read_windows(began: datetime, end: datetime, days: list[date]) -> list[tuple[datetime, datetime]]:
-    # Keep both edge windows covered even when the daily series had to be bounded.
-    windows = [(began - 2 * _DAY, min(end, began + 2 * _DAY)), (max(began, end - 2 * _DAY), end)]
+    # Reserve listings for the start baseline and both timing windows before daily history.
+    windows = [(began - 2 * _DAY, began), (max(began, end - 2 * _DAY), end), (began, min(end, began + 2 * _DAY))]
     for day in days[::3]:
         start = datetime.combine(day, time.min)
         windows.append((max(began, start), min(end, start + 3 * _DAY)))
-    return sorted(set(windows))
+    return list(dict.fromkeys(windows))
 
 
 async def _observe_run(client, scope, suite: RepositoryTestSuite, run: _Run, end, token) -> RepositoryTestEvidence | None:
@@ -483,15 +488,52 @@ async def _require_bound(function, semaphore, *args):
 async def _observe_with_budget(observations, seconds):
     tasks = [asyncio.create_task(observation) for observation in observations]
     if not tasks:
-        return []
+        return [], True
     try:
-        done, _ = await asyncio.wait(tasks, timeout=seconds)
-        return [task.result() if task in done else None for task in tasks]
+        done, pending = await asyncio.wait(tasks, timeout=seconds)
+        return [task.result() if task in done else None for task in tasks], not pending
     finally:
         for task in tasks:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _interleave(*groups):
+    return [entry for group in zip_longest(*groups) for entry in group if entry is not None]
+
+
+async def _observe_suite_batch(batches, observe, seconds):
+    # Give each suite its next read before one suite can queue its entire history.
+    ordered = _interleave(*([(name, item) for item in items] for name, items in batches.items()))
+    remaining = iter(enumerate(ordered))
+    values = [None] * len(ordered)
+
+    async def read_next():
+        for index, (name, item) in remaining:
+            values[index] = await observe(name, item)
+
+    workers = min(len(ordered), _CONCURRENT_READS)
+    _, complete = await _observe_with_budget((read_next() for _ in range(workers)), seconds)
+    results = defaultdict(list)
+    for (name, item), value in zip(ordered, values, strict=True):
+        results[name].append((item, value))
+    return results, complete
+
+
+def _prioritize_windows(items, key, began, first_end, last_start):
+    by_time = sorted(items, key=key)
+    first = [item for item in by_time if began <= key(item)[0] < first_end]
+    last = [item for item in reversed(by_time) if key(item)[0] >= last_start]
+    priority = {key(item): item for item in _interleave(last, first)}
+    return [*priority.values(), *(item for item in by_time if key(item) not in priority)]
+
+
+def _anchor_runs(pool, start_sha, end_sha, began, end):
+    newest = sorted((run for run in pool if run.push), key=lambda run: (run.created, run.id), reverse=True)
+    first = [run for run in newest if run.sha == start_sha and run.created <= began][:_MAX_RUNS_PER_ANCHOR]
+    last = [run for run in newest if run.sha == end_sha and run.created <= end][:_MAX_RUNS_PER_ANCHOR]
+    return list(dict.fromkeys(_interleave(last, first)))
 
 
 def _measured_counts(observations) -> dict[str, list[tuple[datetime, SuiteCount]]]:
@@ -521,23 +563,14 @@ def _count_pair(measured, source, before: str | None, after: str | None, start, 
     return initial or static_initial, final or static_final
 
 
-async def _read_suite_counts(client, scope, suite, shas: set[str], preferred, token, seconds):
-    if not shas or not suite.detector or not suite.source_globs:
-        return {}, True
-    counts = {}
-    cache: dict[tuple[str, str], tuple[int, int]] = {}
-    # Start and end are the headline and should be observed before the remaining history.
-    ordered = list(dict.fromkeys([sha for sha in preferred if sha in shas] + sorted(shas)))
+async def _read_history_counts(read, name, shas, counts, seconds):
     try:
         async with asyncio.timeout(seconds):
-            for sha in ordered:
-                evidence = await observe_repository_test_evidence(
-                    client, scope.repo_owner, scope.repo_name, suite, sha, token=token, source_cache=cache,
-                )
-                counts[sha] = _count(evidence)
+            for sha in shas:
+                counts[sha] = await read(name, sha)
     except TimeoutError:
-        return counts, False
-    return counts, True
+        return False
+    return True
 
 
 def _empty_repository(repository, expected_pulls, reason) -> _RepositoryResult:
@@ -545,7 +578,8 @@ def _empty_repository(repository, expected_pulls, reason) -> _RepositoryResult:
                                               pulls=_pull_summary({}, expected_pulls)), {}, expected_pulls)
 
 
-async def _measure_repository(client, scope, repository, numbers, checks, began, end, days, semaphore) -> _RepositoryResult:
+async def _measure_repository(client, scope, repository, numbers, checks, began, end, days, semaphore,
+                              source_semaphore) -> _RepositoryResult:
     try:
         suites = _SUITES.validate_python(scope.test_suites or [])
         policy = FactoryDeliveryPolicy.model_validate(scope.delivery_policy or {})
@@ -554,7 +588,7 @@ async def _measure_repository(client, scope, repository, numbers, checks, began,
     if not suites:
         return _empty_repository(repository, len(numbers), "suites_not_configured")
     token = await _repository_token(scope)
-    observed_pulls = await _observe_with_budget((
+    observed_pulls, _ = await _observe_with_budget((
         _require_bound(_read_pull, semaphore, client, repository, number, began, end, token)
         for number in numbers[:_MAX_PULLS]
     ), 25)
@@ -583,10 +617,12 @@ async def _measure_repository(client, scope, repository, numbers, checks, began,
     run_coverage = branch is not None and end_sha is not None
     workflows = {suite.workflow for suite in suites}
     if run_coverage:
-        windows = await _observe_with_budget((
+        windows, listings_complete = await _observe_with_budget((
             _require_bound(_push_runs, semaphore, client, repository, branch, first, last, workflows, token)
             for first, last in _read_windows(began, end, days)
         ), 35)
+        if not listings_complete:
+            row.unknown_reasons.append("push_run_discovery_time_limit")
         for found in windows:
             if found is None:
                 run_coverage = False
@@ -620,16 +656,30 @@ async def _measure_repository(client, scope, repository, numbers, checks, began,
     for check in checks:
         if check.app_id == ACTIONS_APP_ID and check.app_slug == "github-actions":
             suite_checks[check.workflow_name, check.check_name].append(check)
+    check_batches = {}
+    for suite in suites:
+        matched = _prioritize_windows(suite_checks[suite.workflow, suite.job],
+                                      lambda check: (check.started_at or datetime.min, check.check_run_id),
+                                      began, first_end, last_start)
+        if len(matched) > _MAX_RUNS:
+            row.unknown_reasons.append("pull_run_discovery_count_limit")
+        check_batches[suite.name] = matched[:_MAX_RUNS]
+
+    async def link_check(_name, check):
+        return await _require_bound(_pull_run, semaphore, client, repository, check, token)
+
+    linked, link_complete = await _observe_suite_batch(check_batches, link_check, 22)
+    if not link_complete:
+        row.unknown_reasons.append("pull_run_discovery_time_limit")
+    if "pull_run_discovery_count_limit" in row.unknown_reasons or any(
+        run is None for batch in linked.values() for _, run in batch
+    ):
+        row.unknown_reasons.append("pull_run_discovery_incomplete")
+
+    anchors, history_runs = {}, {}
     for suite in suites:
         candidates = [run for run in runs_by_id.values() if run.workflow == suite.workflow]
-        matched_checks = suite_checks[suite.workflow, suite.job]
-        linked = await _observe_with_budget((
-            _require_bound(_pull_run, semaphore, client, repository, check, token)
-            for check in matched_checks[:_MAX_RUNS]
-        ), 30 / len(suites))
-        if sum(run is not None for run in linked) < len(matched_checks):
-            row.unknown_reasons.append("pull_run_discovery_incomplete")
-        candidates.extend(run for run in linked if run is not None)
+        candidates.extend(run for _, run in linked[suite.name] if run is not None)
         unique = {}
         for run in candidates:
             previous = unique.get(run.id)
@@ -640,25 +690,77 @@ async def _measure_repository(client, scope, repository, numbers, checks, began,
         if len({run.workflow_path for run in pool}) > 1:
             row.unknown_reasons.append("workflow_name_ambiguous")
             pool = []
-        pool.sort(key=lambda run: (not (run.created <= first_end or run.created >= last_start), run.created, run.id))
+        headline = _anchor_runs(pool, start_sha, end_sha, began, end)
+        headline_ids = {run.id for run in headline}
+        remaining_runs = _prioritize_windows((run for run in pool if run.id not in headline_ids),
+                                             lambda run: (run.created, run.id), began, first_end, last_start)
         if len(pool) > _MAX_RUNS:
             row.unknown_reasons.append("suite_run_observation_limit")
-        observed_runs = pool[:_MAX_RUNS]
-        evidence = await _observe_with_budget((
-            _require_bound(_observe_run, semaphore, client, scope, suite, run, end, token) for run in observed_runs
-        ), 75 / len(suites))
-        observations = list(zip(observed_runs, evidence, strict=True))
-        measured = _measured_counts(observations)
-        changes = [(start_sha, end_sha, began), *((previous, pull.merge_sha, end) for pull, previous in pairs)]
+        anchors[suite.name] = headline
+        history_runs[suite.name] = remaining_runs[:_MAX_RUNS - len(headline)]
+
+    by_name = {suite.name: suite for suite in suites}
+    source_names = {suite.name for suite in suites if suite.detector and suite.source_globs}
+    source_cache = {name: {} for name in source_names}
+
+    async def read_run(name, run):
+        return await _require_bound(_observe_run, semaphore, client, scope, by_name[name], run, end, token)
+
+    async def read_source(name, sha):
+        # A static count can read several blobs at once within the existing evidence reader.
+        async with source_semaphore, semaphore:
+            evidence = await observe_repository_test_evidence(
+                client, scope.repo_owner, scope.repo_name, by_name[name], sha, token=token,
+                source_cache=source_cache[name],
+            )
+        return _count(evidence)
+
+    # Reserve time for both headlines across all suites before opening either history queue.
+    anchor_observations, anchors_complete = await _observe_suite_batch(anchors, read_run, 42)
+    if not anchors_complete:
+        row.unknown_reasons.append("suite_run_anchor_observation_limit")
+    anchor_sources = {}
+    for suite in suites:
+        name = suite.name
+        if name not in source_names:
+            continue
+        measured = _measured_counts(anchor_observations[name])
+        if not (_report_at(measured, start_sha, began) and _report_at(measured, end_sha, end)):
+            anchor_sources[name] = list(dict.fromkeys(sha for sha in (end_sha, start_sha) if sha is not None))
+    sources, anchor_sources_complete = await _observe_suite_batch(anchor_sources, read_source, 58)
+    if not anchor_sources_complete:
+        row.unknown_reasons.append("suite_source_anchor_observation_limit")
+
+    history_observations, history_complete = await _observe_suite_batch(history_runs, read_run,
+                                                                        _SUITE_HISTORY_RUN_SECONDS)
+    if not history_complete:
+        row.unknown_reasons.append("suite_run_history_observation_limit")
+    observations_by_suite = {name: anchor_observations[name] + history_observations[name] for name in by_name}
+    measured_by_suite = {name: _measured_counts(observations) for name, observations in observations_by_suite.items()}
+    fallback_by_suite = {name: dict(sources[name]) for name in by_name}
+    changes = [(start_sha, end_sha, began), *((previous, pull.merge_sha, end) for pull, previous in pairs)]
+    source_history = []
+    for suite in suites:
+        name = suite.name
+        if name not in source_names:
+            continue
+        measured, fallback = measured_by_suite[name], fallback_by_suite[name]
         static = {sha for left, right, at in changes
                   if not (_report_at(measured, left, at) and _report_at(measured, right, end))
                   for sha in (left, right) if sha is not None}
         static.update(sha for day, sha in day_anchors.items()
                       if sha is not None and _report_at(measured, sha, day_limits[day]) is None)
-        preferred = [end_sha, start_sha, *day_anchors.values()]
-        fallback, source_complete = await _read_suite_counts(client, scope, suite, static, preferred, token, 90 / len(suites))
-        if not source_complete:
-            row.unknown_reasons.append("suite_source_observation_limit")
+        remaining = static.difference(fallback)
+        ordered = dict.fromkeys(sha for sha in day_anchors.values() if sha in remaining)
+        ordered.update(dict.fromkeys(sorted(remaining)))
+        source_history.append(_read_history_counts(read_source, name, ordered, fallback, 24))
+    if not all(await asyncio.gather(*source_history)):
+        row.unknown_reasons.append("suite_source_observation_limit")
+
+    for suite in suites:
+        name = suite.name
+        observations = observations_by_suite[name]
+        measured, fallback = measured_by_suite[name], fallback_by_suite[name]
         start, finish = _count_pair(measured, fallback, start_sha, end_sha, began, end)
         delta = finish.value - start.value if start and finish and start.unit == finish.unit else None
         required = suite.job in required_jobs
@@ -702,10 +804,12 @@ async def _measure_repository(client, scope, repository, numbers, checks, began,
     return _RepositoryResult(row, values, len(numbers))
 
 
-async def _observe_repository(client, scope, repository, numbers, checks, began, end, days, semaphore) -> _RepositoryResult:
+async def _observe_repository(client, scope, repository, numbers, checks, began, end, days, semaphore,
+                              source_semaphore) -> _RepositoryResult:
     try:
         async with asyncio.timeout(285), client.test_evidence_session() as reader:
-            return await _measure_repository(reader, scope, repository, numbers, checks, began, end, days, semaphore)
+            return await _measure_repository(reader, scope, repository, numbers, checks, began, end, days, semaphore,
+                                             source_semaphore)
     except _READ_ERRORS:
         return _empty_repository(repository, len(numbers), "repository_suite_evidence_unavailable")
 
@@ -754,7 +858,8 @@ async def collect_campaign_suite_growth(
     all_checks = defaultdict(list)
     for check in checks:
         all_checks[check.repository.casefold()].append(check)
-    semaphore = asyncio.Semaphore(6)
+    semaphore = asyncio.Semaphore(_CONCURRENT_READS)
+    source_semaphore = asyncio.Semaphore(_CONCURRENT_SOURCE_READS)
     repo_limit = asyncio.Semaphore(2)
     plan = []
     for repository in repositories:
@@ -771,9 +876,9 @@ async def collect_campaign_suite_growth(
             return _empty_repository(repository, len(pulls), "suites_not_configured")
         async with repo_limit:
             return await _observe_repository(client, scopes[0], repository, pulls, all_checks[repository.casefold()],
-                                             began, end, days, semaphore)
+                                             began, end, days, semaphore, source_semaphore)
 
-    observed = await _observe_with_budget((observe(*entry) for entry in plan), 300)
+    observed, _ = await _observe_with_budget((observe(*entry) for entry in plan), 300)
     results = [result or _empty_repository(repo, len(pulls), "campaign_observation_limit")
                for (repo, _, pulls), result in zip(plan, observed, strict=True)]
     rows = [result.row for result in results]
