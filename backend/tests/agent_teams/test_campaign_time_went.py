@@ -35,6 +35,8 @@ from app.models.database import (
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
+from app.services.github_check_observation import ACTIONS_APP_ID
+from app.services.github_ci_watch_service import record_review_start
 from tests.agent_teams.test_campaign_item_time import (
     CREATED,
     MARKER,
@@ -107,11 +109,12 @@ async def _watch(db, item, nonce, sha, *, completion=None, reviewer=None):
     return watch
 
 
-async def _run(db, world, sha, name, queued, done, *, app_slug=None):
+async def _run(db, world, sha, name, queued, done, *, app_slug=None, workflow=None, required=True):
     db.add(GithubCheckRunHistory(repository="o/a1", check_run_id=next(RUNS), head_sha=sha,
-                                 scope_id=world.scopes["a1"], pr_number=5, check_name=name, app_slug=app_slug, required=True,
+                                 scope_id=world.scopes["a1"], pr_number=5, check_name=name, app_slug=app_slug,
+                                 app_id=ACTIONS_APP_ID if workflow is not None else None, required=required,
                                  job_created_at=_m(queued), started_at=_m(queued), completed_at=_m(done),
-                                 observed_at=_m(done)))
+                                 observed_at=_m(done), workflow_run_id=workflow))
     await db.flush()
 
 
@@ -262,17 +265,28 @@ async def test_snapshot_recalculates_clipped_attempt_credits_for_recent_window(d
     assert recent.stages[0].items == 5
 
 
-async def test_each_checks_wall_time_is_kept_beside_its_share(db, world):
+@pytest.mark.invariant
+async def test_required_gate_completion_matches_analysis_and_keeps_runner_time(db, world):
     await _recording(db)
     a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    a.pr_number = 5
+    scope = await db.get(TeamGithubScope, world.scopes["a1"])
+    scope.created_at = T0
     await _dispatch(db, a.id, 0, launch=a.launch_id)
     await _watch(db, a, "nonce-a", "h1")
-    await _run(db, world, "h1", "e2e", 10, 20)
-    await _run(db, world, "h1", "backend", 10, 20)
-    went = (await _build(db, world, [10])).time_went
+    await _run(db, world, "h1", "Build shard", 10, 19, app_slug="github-actions", workflow=1, required=False)
+    await _run(db, world, "h1", "Release gate", 19, 20, app_slug="github-actions", workflow=1)
+    await _run(db, world, "h1", "Unit", 12, 20, app_slug="github-actions", workflow=2)
+    snapshot = await _build(db, world, [10])
+    went = snapshot.time_went
     checks = {row.actor: (row.share_seconds, row.wall_seconds) for row in went.stages if row.stage == "required_check"}
-    assert checks == {"o/a1:e2e": (5 * MIN, 10 * MIN), "o/a1:backend": (5 * MIN, 10 * MIN)}
-    assert went.overlap_seconds == 10 * MIN
+    assert checks == {"o/a1[github-actions]:Release gate": (6 * MIN, 10 * MIN),
+                      "o/a1[github-actions]:Unit": (4 * MIN, 8 * MIN)}
+    assert went.overlap_seconds == 8 * MIN
+    slowest = snapshot.ci.slowest_required_check
+    assert slowest.check_name == "Release gate"
+    assert slowest.median_seconds.value == checks["o/a1[github-actions]:Release gate"][1]
+    assert (slowest.runner_seconds.value, slowest.queue_seconds.value) == (MIN, 0)
 
 
 # Unknown, never zero
@@ -1038,23 +1052,45 @@ async def _three_reads(db, world, stage):
     return walls
 
 
-async def test_a_watch_completed_elsewhere_counts_its_review_for_every_reader(db, world):
-    """The reader holds the pending watch; another connection completes it, then the verifier's notice and verdict."""
+@pytest.mark.invariant
+@pytest.mark.parametrize("start_evidence", ["legacy_notice", "early_binding", "missing", "other_head"])
+async def test_a_watch_completed_elsewhere_counts_its_review_for_every_reader(db, world, start_evidence):
+    """The reader holds a pending watch while another connection records a verdict and its available evidence."""
     await _recording(db)
     item = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    item.pr_number = 5
+    head = "a" * 40
     await _dispatch(db, item.id, 0, launch=item.launch_id)
-    watch = await _watch(db, item, "nonce-a", "h1", reviewer=57)
-    await _run(db, world, "h1", "e2e", 10, 20)
+    watch = await _watch(db, item, "nonce-a", head, reviewer=57)
+    await _run(db, world, head, "e2e", 10, 20)
     assert _wall((await _build(db, world, [10], cached=True)).time_went, "review") == 0  # warm, nothing to review yet
     writer = async_sessionmaker(db.bind, expire_on_commit=False)()
     try:
         await writer.execute(text("UPDATE github_required_check_watches SET completion_kind = 'success', "
                                   "completed_at = :t WHERE id = :i"), {"t": _m(80), "i": watch.id})
-        await _review(writer, item, "nonce-a", watch, 85, 95)
+        if start_evidence in {"early_binding", "other_head"}:
+            await record_review_start(writer, item, head if start_evidence == "early_binding" else "b" * 40,
+                                      57, actor_member_id=57,
+                                      source="agent_teams.get_github_review_binding", occurred_at=_m(60))
+        await _review(writer, item, "nonce-a", watch, 85, 95 if start_evidence == "legacy_notice" else 75)
+        if start_evidence == "early_binding":
+            reviewer = await writer.get(MailTeamMember, 57)
+            slot = AgentTeamSlot(preset_id=world.team, display_name="V1 Codex", provider="codex-cli",
+                                 repo_id="r", repo_path="/r", repo_name="r", role="verifier")
+            writer.add(slot)
+            await writer.flush()
+            reviewer.team_preset_id, reviewer.team_slot_id = world.team, slot.id
         await writer.commit()
     finally:
         await writer.close()
-    assert await _three_reads(db, world, "review") == [10 * MIN] * 3
+    expected = {"legacy_notice": 10, "early_binding": 15, "missing": 0, "other_head": 0}
+    assert await _three_reads(db, world, "review") == [expected[start_evidence] * MIN] * 3
+    time_went = (await _build(db, world, [10])).time_went
+    assert time_went.group_coverage["process"] == ("full" if expected[start_evidence] else "partial")
+    if start_evidence == "early_binding":
+        assert any(row.actor == "member:57" and row.stage == "review" for row in time_went.stages)
+    if not expected[start_evidence]:
+        assert "review_start_not_recorded" in time_went.unknown_reasons
     assert (watch.completion_kind, watch in db.dirty) == (None, False)  # the held entity is not refreshed
 
 

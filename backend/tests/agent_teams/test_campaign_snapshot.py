@@ -202,11 +202,30 @@ async def test_a_campaign_without_a_recording_marker_is_unknown_not_zero(db, wor
 
 
 @pytest.mark.invariant
-async def test_a_departure_counts_as_deferred(db, world):
+@pytest.mark.parametrize("later_disposition", ["deferred", "superseded", "merged", "closed"])
+async def test_the_latest_departure_counts_once_per_issue(db, world, later_disposition):
     campaign = await _campaign(db, world)
     await _stopped(db, world.items[("a1", 1)], "deferred", T0 + timedelta(days=1), target_milestone="v4.5")
+    original = await db.get(GithubWorkItem, world.items[("a1", 1)])
+    original.milestone_replaced_at = T0 + timedelta(days=2)
+    await db.flush()
+    returned = GithubWorkItem(scope_id=world.scopes["a1"], issue_number=1, issue_title="Issue 1",
+                              issue_url="https://x/a1/1", github_updated_at=T0 + timedelta(days=2),
+                              created_at=T0 + timedelta(days=2))
+    db.add(returned)
+    await db.flush()
+    later = T0 + timedelta(days=3)
+    if later_disposition == "deferred":
+        await _stopped(db, returned.id, "deferred", later, target_milestone="v4.6")
+    elif later_disposition == "superseded":
+        await _stopped(db, returned.id, "superseded", later, superseding_pr_number=77)
+    elif later_disposition == "merged":
+        await _deliver(db, returned.id, later)
+    else:
+        await _close_undelivered(db, returned.id, later)
     by_name = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False))
-    assert (by_name["deferred"].value, by_name["issues_in_scope"].value) == (1, 1)
+    expected = int(later_disposition == "deferred")
+    assert (by_name["deferred"].value, by_name["deferred"].sample_count) == (expected, expected)
 
 
 # The cache
@@ -1206,13 +1225,13 @@ async def test_ci_measures_work_for_two_apps_and_preserve_their_evidence(db, wor
     first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     rows = {(row.repository, row.app_slug, row.check_name): row for row in first.ci.required_checks}
     actions = rows["o/a1", "github-actions", "Compile"]
-    assert actions.median_seconds.value == 30 and actions.p85_seconds.value == 70
+    assert actions.median_seconds.value == 40 and actions.p85_seconds.value == 90
     assert actions.median_seconds.sample_count == 3 and actions.median_seconds.coverage == "full"
     assert actions.queue_seconds.value == 10 and actions.queue_seconds.sample_count == 3
     outcomes = {(row.repository, row.app_slug, row.check_name): row for row in first.ci.check_outcomes}
     actions_outcomes = outcomes["o/a1", "github-actions", "Compile"]
     assert (actions_outcomes.reruns.value, actions_outcomes.flaky_heads.value) == (1, 1)
-    assert first.ci.slowest_required_check == rows["o/a2", "buildbot", "Nightly suite"]
+    assert first.ci.slowest_required_check == actions
     assert len(rows) == 3 and outcomes["o/a1", "buildbot", "Compile"].reruns.value == 0
     buildbot = rows["o/a2", "buildbot", "Nightly suite"]
     assert buildbot.median_seconds.value == 32.5

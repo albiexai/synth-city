@@ -114,7 +114,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v15 (#1765): exact-head commit status timing and CI source provenance.
 # v20 (#1853): the ranking credits the queue's below-the-limit time as "waiting for dispatch (a builder was free)".
 # v21 (#2019): campaign progress separates closed issues without delivery from the in-scope totals.
-CALCULATION_VERSION = "campaign-snapshot-v21"
+CALCULATION_VERSION = "campaign-snapshot-v22"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -695,7 +695,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                GithubCheckRunHistory.pr_number, GithubCheckRunHistory.check_name, GithubCheckRunHistory.app_slug,
                GithubCheckRunHistory.required, GithubCheckRunHistory.scope_id, GithubCheckRunHistory.app_id,
                GithubCheckRunHistory.conclusion, GithubCheckRunHistory.observed_at, GithubCheckRunHistory.job_created_at,
-               GithubCheckRunHistory.started_at, GithubCheckRunHistory.completed_at)
+               GithubCheckRunHistory.started_at, GithubCheckRunHistory.completed_at,
+               GithubCheckRunHistory.workflow_run_id, GithubCheckRunHistory.workflow_path,
+               GithubCheckRunHistory.run_attempt)
         .where(GithubCheckRunHistory.scope_id.in_(scopes))
         .order_by(GithubCheckRunHistory.repository, GithubCheckRunHistory.check_run_id),
         select(*GithubCommitStatusHistory.__table__.c)
@@ -736,7 +738,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                GithubApprovalRequest.owner_member_id)
         .where(GithubApprovalRequest.work_item_id.in_(items)).order_by(GithubApprovalRequest.id),
         select(GithubAttemptScopeRevision.id, GithubAttemptScopeRevision.dispatch_nonce,
-               GithubAttemptScopeRevision.owner_member_id)
+               GithubAttemptScopeRevision.owner_member_id, GithubAttemptScopeRevision.revision,
+               GithubAttemptScopeRevision.phase, GithubAttemptScopeRevision.submitted_head_sha,
+               GithubAttemptScopeRevision.submitted_at)
         .where(GithubAttemptScopeRevision.work_item_id.in_(items)).order_by(GithubAttemptScopeRevision.id),
     ]
     rows = []
@@ -1022,8 +1026,17 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
                        reasons=["delivery_identity_unknown"], coverage="unavailable" if unavailable else "partial",
                        unknown=len(campaign_progress.uncertain))
 
-    deferred = sum(1 for departure in membership.departures
-                   if departure.outcome == "deferred" and _naive_utc(departure.at) <= as_of)
+    latest_departures = {
+        _identity(departure.repo, departure.issue_number): departure
+        for departure in sorted(membership.departures, key=lambda entry: _naive_utc(entry.at))
+        if _naive_utc(departure.at) <= as_of
+    }
+    deferred = sum(
+        departure.outcome == "deferred"
+        and not any(_naive_utc(departure.at) <= closed_at <= as_of
+                    for closed_at in (*facts.delivered.get(issue, ()), *facts.undelivered.get(issue, ())))
+        for issue, departure in latest_departures.items()
+    )
     metrics = {sample.name: sample for sample in (
         progress_sample("issues_in_scope", len(campaign_progress.in_scope)),
         progress_sample("merged", len(campaign_progress.done)),
@@ -2673,12 +2686,21 @@ def _check_queue(run: Row) -> float | None:
 
 
 def _check_row(identity: CheckIdentity, runs: list[Row] | list[StatusRun], gaps: list[str],
-               *, source: str = "github_check_run_history") -> CheckMeasureRow:
-    durations = [v for run in runs if (v := _elapsed(run.started_at, run.completed_at)) is not None and v >= 0]
+               *, source: str = "github_check_run_history",
+               required_starts: dict[tuple, datetime] | None = None) -> CheckMeasureRow:
+    runtimes = [v for run in runs if (v := _elapsed(run.started_at, run.completed_at)) is not None and v >= 0]
+    durations = runtimes
+    if required_starts is not None:
+        durations = [v for run in runs
+                     if (v := _elapsed(retro_attempt_collector.required_check_start(run, required_starts),
+                                       run.completed_at)) is not None and v >= 0]
     from_status = source == STATUS_SOURCE
     queues = [] if from_status else [v for run in runs if (v := _check_queue(run)) is not None and v >= 0]
-    missing_runtime = len(runs) - len(durations)
+    missing_runtime = len(runs) - len(runtimes)
     runtime_gaps = gaps + (["runtime_not_recorded"] if missing_runtime else [])
+    missing_duration = len(runs) - len(durations)
+    duration_gaps = gaps + (["runtime_not_recorded"] if missing_duration else [])
+    is_completion = required_starts is not None or (from_status and runs[0].required)
     known_app = identity.app_id is not None or identity.app_slug is not None
     if from_status or (known_app and not any(_is_actions(run) for run in runs)):
         queue_gaps = gaps + ["ci_does_not_report_queue_time"]
@@ -2687,10 +2709,11 @@ def _check_row(identity: CheckIdentity, runs: list[Row] | list[StatusRun], gaps:
     paths = set() if from_status else {run.workflow_path for run in runs}
     return CheckMeasureRow(
         **identity.model_dump(), workflow_path=next(iter(paths)) if len(paths) == 1 else None,
-        median_seconds=_retro_stat("median_seconds", "second", durations, source, runtime_gaps, missing=missing_runtime),
-        p85_seconds=_retro_stat("p85_seconds", "second", durations, source, runtime_gaps, reduce=_p85,
-                                missing=missing_runtime),
-        runner_seconds=_retro_stat("runner_seconds", "second", durations, source, runtime_gaps, reduce=sum,
+        median_seconds=_retro_stat("median_completion_seconds" if is_completion else "median_seconds", "second",
+                                   durations, source, duration_gaps, missing=missing_duration),
+        p85_seconds=_retro_stat("p85_completion_seconds" if is_completion else "p85_seconds", "second",
+                                durations, source, duration_gaps, reduce=_p85, missing=missing_duration),
+        runner_seconds=_retro_stat("runner_seconds", "second", runtimes, source, runtime_gaps, reduce=sum,
                                    missing=missing_runtime),
         queue_seconds=_retro_stat("median_queue_seconds", "second", queues, source, queue_gaps,
                                   missing=len(runs) - len(queues)))
@@ -2793,13 +2816,15 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
     required: list[CheckMeasureRow] = []
     optional: list[CheckMeasureRow] = []
     outcomes = []
+    workflow_starts = retro_attempt_collector.workflow_run_starts(runs)
     for (repo, name, app_id, _), checks in sorted(groups.items(), key=lambda pair: str(pair[0])):
         slug = next((run.app_slug for run in checks if run.app_slug), None)
         identity = CheckIdentity(repository=repo, check_name=name, app_id=app_id, app_slug=slug)
         for is_required, output in ((True, required), (False, optional)):
             cohort = [run for run in checks if run.required == is_required]
             if cohort:
-                output.append(_check_row(identity, cohort, check_gaps))
+                output.append(_check_row(identity, cohort, check_gaps,
+                                         required_starts=workflow_starts if is_required else None))
         outcomes.append(_check_outcomes(identity, checks, check_gaps))
     status_groups: dict[tuple[str, str], list[StatusRun]] = defaultdict(list)
     for status in statuses:

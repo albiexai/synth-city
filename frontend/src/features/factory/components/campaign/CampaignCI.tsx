@@ -11,6 +11,10 @@ const columns = "grid grid-cols-1 gap-3 text-sm sm:grid-cols-2";
 const ACTIONS_APP_ID = 15368;
 type Check = SnapshotCheckMeasure | SnapshotCheckOutcome;
 
+function completionTiming(check: SnapshotCheckMeasure) {
+  return check.median_seconds.name === "median_completion_seconds" ? "time to completion" : "runtime";
+}
+
 function isCommitStatus(check: Check) {
   const sample = "reruns" in check ? check.reruns : (check.median_seconds ?? check.runner_seconds);
   return sample?.source === "github_commit_status_history";
@@ -151,8 +155,8 @@ function CheckTimings({ checks, required, coverage, linked }: { checks: Snapshot
               className={`space-y-2 border-t pt-3 ${marked(check) ? "rounded border-2 border-primary/60 p-3" : ""}`}>
               <CheckName check={check} />
               <dl className={columns}>
-                <SnapshotSample label="Median runtime" sample={check.median_seconds} />
-                <SnapshotSample label="p85 runtime" sample={check.p85_seconds} />
+                <SnapshotSample label={`Median ${completionTiming(check)}`} sample={check.median_seconds} />
+                <SnapshotSample label={`p85 ${completionTiming(check)}`} sample={check.p85_seconds} />
                 <SnapshotSample label="Median queue time" sample={check.queue_seconds} />
               </dl>
             </li>
@@ -211,7 +215,10 @@ export function CampaignCI({ ci, detail }: { ci?: SnapshotCI | null; detail?: st
             {ci.slowest_required_check === null ? <p className="text-sm text-muted-foreground">Unknown · no timed required check.</p> : (
               <>
                 <CheckName check={ci.slowest_required_check} />
-                <dl className="text-sm"><SnapshotSample label="Median runtime" sample={ci.slowest_required_check.median_seconds} /></dl>
+                <dl className="text-sm">
+                  <SnapshotSample label={`Median ${completionTiming(ci.slowest_required_check)}`}
+                    sample={ci.slowest_required_check.median_seconds} />
+                </dl>
               </>
             )}
           </div>
