@@ -19,6 +19,8 @@ from app.models.github_work_progress_schemas import (
 )
 from app.services.agent_team_campaign_service import AgentTeamCampaignService, BacklogIssue, BacklogObservation
 from app.services.agent_team_summary_service import AgentTeamSummaryService
+from app.services.campaign_record_service import start
+from app.services.factory_audit_service import derive_actor
 
 
 BACKLOG_START = datetime(2026, 10, 12, 12, tzinfo=timezone.utc)
@@ -284,9 +286,17 @@ async def test_the_http_summary_applies_the_filters(db, world, monkeypatch):
             url = f"/api/v1/agent-teams/presets/{world.team}/summary"
             plain = (await client.get(url)).json()
             filtered = (await client.get(url, params={"scope_id": world.scopes["a2"], "provider": "claude-code"})).json()
+            await start(db, world.team, "label:delivery", started_at=BACKLOG_START,
+                        actor=derive_actor(actor_kind="operator"))
+            current = (await client.get(url, params={"force": True})).json()["campaign"]
+            campaigns = await client.get("/api/v1/factory/campaigns", params={"team_id": world.team, "status": "live"})
+            assert campaigns.status_code == 200
+            row, = campaigns.json()["campaigns"]
     finally:
         app.dependency_overrides.clear()
     assert plain["campaign"]["done_count"] == 2 and plain["remaining_work"]["unfinished_items"] == 6
+    assert (plain["campaign"]["campaign_id"], plain["campaign"]["selector"]) == (None, None)
+    assert (current["campaign_id"], current["selector"]) == (row["id"], row["selector"])
     assert filtered["campaign"]["done_count"] == 1 and filtered["campaign"]["under_way_count"] == 1
     assert filtered["remaining_work"]["unfinished_items"] == 1
     assert filtered["next_actors"] == ["operator", "controller"]

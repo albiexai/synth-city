@@ -394,16 +394,22 @@ class AgentTeamCampaignService:
 
     @staticmethod
     async def _campaign_record(db, preset_id):
-        """The team lifetime's recorded campaigns (#1415): the open one's status, else ``finished`` when it has only
-        finished ones, and how many have finished. The key is read with the team, in the same statement (#1356), so a
-        replacement team's key never meets this team's campaigns."""
+        """Read the open campaign's identity and status, and count finishes in the current team lifetime."""
         from app.services.agent_team_supervisor_service import active_team_key_subquery
 
-        statuses = (await db.scalars(select(Campaign.status).select_from(AgentTeamPreset)
+        # Read the lifetime key with the team so a reused preset ID cannot expose an earlier team's campaigns.
+        rows = (await db.execute(select(Campaign.id, Campaign.selector, Campaign.status).select_from(AgentTeamPreset)
             .join(Campaign, Campaign.team_context_key == active_team_key_subquery())
             .where(AgentTeamPreset.id == preset_id))).all()
-        status = next((status for status in ("active", "finishing", "finished") if status in statuses), None)
-        return {"campaign_status": status, "finished_campaign_count": statuses.count("finished")}
+        current = next((row for row in rows if row.status in campaigns.OPEN_STATUSES), None)
+        finished_count = sum(row.status == "finished" for row in rows)
+        result = {
+            "campaign_status": "finished" if finished_count else None,
+            "finished_campaign_count": finished_count,
+        }
+        if current is not None:
+            result.update(campaign_id=current.id, selector=current.selector, campaign_status=current.status)
+        return result
 
 
 agent_team_campaign_service = AgentTeamCampaignService()
