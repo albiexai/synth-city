@@ -94,21 +94,41 @@ describe("delivery read authority and filters", () => {
     expect(requests).toHaveLength(2);
   });
 
-  it("does not inherit native preferences and links complete-set counts with URL filters", async () => { // invariant
+  it.each([undefined, 51])("links Overview counts with URL filters and campaign %s", async (campaignId) => { // invariant
     localStorage.setItem("albiex-synth-city:selected-provider", "pi-cli");
     localStorage.setItem("claude-deck:active-project", "/native/project");
-    const { requests } = fixtureFetch((path) => standard(path));
+    const { requests } = fixtureFetch((path) => {
+      if (campaignId !== undefined) {
+        if (path === "agent-teams/presets")
+          return jsonResponse({ presets: [{ id: 1, name: "Team", slots: [], autonomy_enabled: false }] });
+        if (path === "agent-teams/presets/1/summary")
+          return jsonResponse({
+            attention: [{ code: "attempt_stopped", issue_number: 31, work_item_id: 47 }],
+            human_actions: [], coverage_complete: true, next_actors: [], next_actor_coverage_complete: true,
+          });
+        if (path === "factory/campaigns")
+          return jsonResponse({ campaigns: [{ id: campaignId, team: { id: 1 } }], has_more: false });
+        if (path === "factory/work-items")
+          return jsonResponse({ ...first, counts: { ...first.counts, finished: 2 } });
+      }
+      return standard(path);
+    });
     renderRoute(<OverviewPage />, "/?team_id=1", "/");
     await settle();
     // The Overview no longer states the complete count in a sentence; the tiles carry it.
     expect(screen.queryByText(/matching work items/)).not.toBeInTheDocument();
+    const context = campaignId === undefined ? "" : `&campaign_id=${campaignId}`;
     expect(screen.getByRole("link", { name: /^Finished/ })).toHaveAttribute(
       "href",
-      "/work?team_id=1&category=finished",
+      `/work?team_id=1&category=finished${context}`,
     );
     expect(
       screen.getAllByRole("link", { name: /Needs attention/ })[0],
-    ).toHaveAttribute("href", "/work?team_id=1&category=attention");
+    ).toHaveAttribute("href", `/work?team_id=1&category=attention${context}`);
+    if (campaignId !== undefined) {
+      expect(screen.getByRole("link", { name: /Open #31/ })).toHaveAttribute("href", `/work/47?team_id=1${context}`);
+      expect(screen.getByRole("link", { name: /^Finished/ })).toHaveTextContent("2");
+    }
     expect(
       requests.every(
         (r) =>
@@ -128,6 +148,8 @@ describe("delivery read authority and filters", () => {
     fixtureFetch((path, q) =>
       path === "factory/repositories"
         ? jsonResponse(repositories.normal.response)
+        : path === "factory/campaigns"
+          ? jsonResponse({ campaigns: [] })
         : q.get("team_id") === "1"
           ? new Promise((resolve) => {
               release = resolve;

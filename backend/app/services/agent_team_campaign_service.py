@@ -85,6 +85,32 @@ class AgentTeamCampaignService:
         intervals = 1 if observation.issues is None else 3
         return observation.read_at + intervals * self.interval_seconds
 
+    def _fresh_observations(self, scopes, now):
+        observations = [self._cache.get(self._key(scope)) for scope in scopes]
+        if observations and all(row is not None and row.issues is not None and self._expires_at(row) > now
+                                for row in observations):
+            return observations
+        return None
+
+    @staticmethod
+    def _observed_backlog(scopes, observations):
+        return {(f"{scope.repo_owner}/{scope.repo_name}".lower(), number): issue
+                for scope, observation in zip(scopes, observations, strict=True)
+                for number, issue in observation.issues}
+
+    async def campaign_backlog(self, db, campaign: Campaign, scope_id: int | None):
+        """Reuse the active campaign observation when Work can read every selected scope."""
+        scopes = await self._scopes(db, preset_id=campaign.preset_id, scope_id=scope_id)
+        if not scopes or any(scope.campaign_id != campaign.id for scope in scopes):
+            return None
+        observations = self._fresh_observations(scopes, self.clock())
+        if observations is None:
+            return None
+        backlog = self._observed_backlog(scopes, observations)
+        for departure in await campaigns.departures(db, campaign):
+            backlog.pop((departure.repo.lower(), departure.issue_number), None)
+        return backlog
+
     async def _scopes(self, db, preset_id=None, scope_id=None):
         query = select(TeamGithubScope.id, TeamGithubScope.preset_id, TeamGithubScope.created_at,
             TeamGithubScope.repo_owner, TeamGithubScope.repo_name, TeamGithubScope.base_ref,
@@ -226,16 +252,12 @@ class AgentTeamCampaignService:
             scopes = []
         by_scope = {scope.id: scope for scope in scopes}
         now = self.clock()
-        observations = {scope.id: self._cache.get(self._key(scope)) for scope in scopes}
-        available = bool(scopes) and all(observation is not None and self._expires_at(observation) > now
-            and observation.issues is not None for observation in observations.values())
-        oldest_observation = min(observations.values(), key=lambda observation: observation.read_at) if available else None
+        observations = self._fresh_observations(scopes, now)
+        available = observations is not None
+        oldest_observation = min(observations, key=lambda observation: observation.read_at) if available else None
         backlog: dict[progress.IssueKey, BacklogIssue] = {}
         if available:
-            for scope in scopes:
-                repository = f"{scope.repo_owner}/{scope.repo_name}".lower()
-                for number, issue in observations[scope.id].issues:
-                    backlog[repository, number] = issue
+            backlog = self._observed_backlog(scopes, observations)
             if scopes[0].campaign_id is not None:
                 campaign = await db.get(Campaign, scopes[0].campaign_id)
                 if campaign is not None:
@@ -273,23 +295,13 @@ class AgentTeamCampaignService:
         if team_key is None:
             known_done = {key for key, row in work.items() if is_done(row.dispatch_status)}
         else:
-            done_work = await progress.done_work_times(db, team_key)
-            known_done = set(done_work)
             repositories = {f"{scope.repo_owner}/{scope.repo_name}".lower() for scope in scopes}
-            for fact in await progress.delivery_rows(db, team_key, outcomes=("delivered",)):
-                key = progress.delivery_issue(fact)
-                if key is not None and key in states:
-                    at = fact.fact_time or fact.occurred_at
-                    recorded[key] = max(recorded.get(key, datetime.min), at)
-                elif available and key is None:
-                    evidence = fact.context_snapshot or {}
-                    owner = evidence.get("repo_owner") or fact.repo_owner
-                    name = evidence.get("repo_name") or fact.repo_name
-                    unplaced_delivery |= not (owner and name) or f"{owner}/{name}".lower() in repositories
+            recorded, done_work, unplaced_delivery = await progress.delivery_evidence(db, team_key, states, repositories)
+            known_done = set(done_work)
         delivered = recorded.keys() | known_done
         counts = progress.classify_progress(states, delivered,
             state_reasons={key: issue.state_reason for key, issue in backlog.items()},
-            unplaced_delivery=unplaced_delivery)
+            unplaced_delivery=available and unplaced_delivery)
         done: list[tuple[datetime | None, int, str]] = []
         under_way, queued, dispositions = [], [], []
         other_branch = attention = 0

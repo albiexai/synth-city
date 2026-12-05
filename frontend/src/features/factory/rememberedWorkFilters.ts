@@ -4,7 +4,7 @@ import { useLocation, useSearchParams } from "react-router-dom";
 // #1938: the Work filters of this browser tab. One sessionStorage key holds the filter parameters only, never a
 // cursor, so nothing is shared between tabs and nothing outlives the tab. The URL stays the single source of truth.
 const KEY = "albiex-synth-city:work-filters";
-const FILTER_KEYS = ["team_id", "scope_id", "provider", "category", "owner_slot_id"] as const;
+const FILTER_KEYS = ["team_id", "scope_id", "provider", "category", "owner_slot_id", "campaign_id"] as const;
 
 /**
  * The navigation state of every change that the filter controls make (a chip, a select, Reset filters). An empty
@@ -50,6 +50,7 @@ export function useRememberedWorkFilters() {
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const cleared = (location.state as typeof WORK_FILTER_CHANGE | null)?.workFilterChange === true;
+  const restoring = !cleared && !filterParams(params).size && read().size > 0;
   useEffect(() => {
     const current = filterParams(params);
     if (!current.size && !cleared) {
@@ -63,4 +64,5 @@ export function useRememberedWorkFilters() {
     }
     write(current);
   }, [params, setParams, cleared, location.key]);
+  return restoring;
 }

@@ -25,7 +25,13 @@ function lastTileSpan(count: number) {
 }
 
 // Zero values are muted. Unknown, Split, Waiting and Deferred show only when they are above zero.
-export function StatusTiles({ counts, params }: { counts: FactoryCounts; params: URLSearchParams }) {
+export function StatusTiles({
+  counts, params, campaignId,
+}: {
+  counts: FactoryCounts;
+  params: URLSearchParams;
+  campaignId?: number;
+}) {
   const count = (id: TileId) => counts[id] ?? 0;
   const ids: TileId[] = [
     ...ORDER.filter((id) => id !== "unknown" || counts.unknown > 0),
@@ -39,7 +45,7 @@ export function StatusTiles({ counts, params }: { counts: FactoryCounts; params:
           className={`${panel} flex items-baseline justify-between space-y-0 p-3 hover:bg-accent focus-visible:outline-solid focus-visible:outline-2 ${
             id === "attention" && counts.attention > 0 ? "border-amber-500/60" : ""
           } ${index === ids.length - 1 ? lastTileSpan(ids.length) : ""}`}
-          to={workLink(params, id)}
+          to={workLink(params, id, campaignId)}
         >
           <span className="text-sm">{categories[id]}</span>
           <strong className={`text-xl ${count(id) === 0 ? "font-normal text-muted-foreground" : ""}`}>

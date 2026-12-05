@@ -37,6 +37,9 @@ export const harnesses = {
   "muse-cli": "Muse Code",
   "antigravity-cli": "Antigravity CLI",
 };
+export const isCampaignId = (value: string | null): value is string =>
+  value !== null && /^[1-9]\d{0,15}$/.test(value);
+
 export function factoryQuery(params: URLSearchParams, category = false) {
   const result = new URLSearchParams();
   for (const key of [
@@ -48,12 +51,15 @@ export function factoryQuery(params: URLSearchParams, category = false) {
     const value = params.get(key);
     if (value) result.set(key, value);
   }
+  const campaign = params.get("campaign_id");
+  if (category && isCampaignId(campaign)) result.set("campaign_id", campaign);
   return result.toString();
 }
-export function workLink(params: URLSearchParams, category: string) {
+export function workLink(params: URLSearchParams, category?: string, campaign?: number | "all") {
   const next = new URLSearchParams(factoryQuery(params));
-  next.set("category", category);
-  return `/work?${next}`;
+  if (category) next.set("category", category);
+  if (campaign !== undefined) next.set("campaign_id", String(campaign));
+  return next.size ? `/work?${next}` : "/work";
 }
 
 // The plain state of a watched repository: On, Off or Needs attention. The

@@ -92,5 +92,5 @@ export function useFactoryFilters(work = false) {
       ready = false;
     }
   }
-  return { params, unknown, ready, teams, repositories, owners };
+  return { params, unknown, ready, teams, repositories, owners, selectedTeam: ownerTeam };
 }

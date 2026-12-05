@@ -283,6 +283,7 @@ export type WorkDetailResponse = {
 };
 
 export type WorkFilters = {
+  campaign_id?: number;
   owner_slot_id?: number;
   category:
     | "all"
@@ -329,7 +330,15 @@ export type MilestoneStatesResponse = {
   waiting_truncated: boolean;
 };
 
+export type WorkCampaign = {
+  id: number;
+  selector: string;
+  in_scope: number | null;
+  done: number;
+};
+
 export type WorkListResponse = {
+  campaign?: WorkCampaign;
   counts: FactoryCounts;
   filters: WorkFilters;
   generated_at: string;

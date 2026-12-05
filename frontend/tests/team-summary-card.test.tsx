@@ -267,5 +267,5 @@ it('shows the complete observed queue for each repository name without promising
 it('keeps the link to the finished campaigns on the Teams page row', () => {
   const data = summary({ campaign: { ...noWork.campaign!, campaign_status: 'finished', finished_campaign_count: 2 } })
   render(<MemoryRouter><CampaignProgress presets={[preset]} summaries={[data]} /></MemoryRouter>)
-  expect(screen.getByRole('link', { name: '2 finished campaigns ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
+  expect(screen.getByRole('link', { name: '2 finished campaigns ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished&campaign_id=all')
 })

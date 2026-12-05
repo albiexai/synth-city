@@ -694,14 +694,14 @@ describe('finished campaigns', () => {
   it("links one finished campaign to its own team's finished work", async () => {
     serve({ presets: [crew(1, 'Release crew')], summaries: { 1: finished(1) }, overview: overviewWith({}) })
     await open()
-    expect(within(paragraph()).getByRole('link', { name: '1 finished campaign ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
+    expect(within(paragraph()).getByRole('link', { name: '1 finished campaign ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished&campaign_id=all')
   })
 
   it('keeps the page filters on the link', async () => {
     serve({ presets: [crew(1, 'Release crew', 'codex-cli')], summaries: { 1: finished(2) }, overview: overviewWith({}) })
     await open('/?provider=codex-cli')
     expect(within(paragraph()).getByRole('link', { name: '2 finished campaigns ›' }))
-      .toHaveAttribute('href', '/work?team_id=1&provider=codex-cli&category=finished')
+      .toHaveAttribute('href', '/work?team_id=1&provider=codex-cli&category=finished&campaign_id=all')
   })
 
   it('gives each team with finished campaigns its own link, and none to a team without one', async () => {
@@ -712,8 +712,8 @@ describe('finished campaigns', () => {
     await open()
     const links = within(paragraph())
     expect(paragraph()).toHaveTextContent('3 finished campaigns:')
-    expect(links.getByRole('link', { name: 'team-1 ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
-    expect(links.getByRole('link', { name: 'team-3 ›' })).toHaveAttribute('href', '/work?team_id=3&category=finished')
+    expect(links.getByRole('link', { name: 'team-1 ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished&campaign_id=all')
+    expect(links.getByRole('link', { name: 'team-3 ›' })).toHaveAttribute('href', '/work?team_id=3&category=finished&campaign_id=all')
     expect(links.queryByRole('link', { name: 'team-2 ›' })).not.toBeInTheDocument()
   })
 })
