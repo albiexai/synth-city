@@ -293,7 +293,6 @@ export function HarnessesPage() {
   const single = providerId && ids.length === 1 ? ids[0] : null;
   useDocumentTitle(single ? null : "Harnesses · Albiex Synth City");
   return <section className="space-y-5">
-    {!single && <HarnessBreadcrumb />}
     {!single && <h2 className="text-2xl font-semibold">Harnesses{providerId ? ` · ${harnesses[providerId as AgentProviderId] ?? providerId}` : ""}</h2>}
     {!single && !loading && !error && providers.length > 0 && (
       <p>{providers.filter(provider => provider.installed).length} installed · {providers.length} supported</p>
