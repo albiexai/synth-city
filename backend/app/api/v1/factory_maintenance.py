@@ -16,7 +16,9 @@ from app.services.github_terminal_revision_service import (
     finalize_merged_item, finalize_merged_preview, reconcile_terminal_revision, terminal_revision_report,
 )
 from app.services.accepted_source_imports import SourceImportRequest, register_source_import
-from app.services.github_client import GithubClientResponseError
+from app.services.github_accepted_delivery_service import merge_accepted_delivery
+from app.services.github_approval_service import GithubApprovalError
+from app.services.github_client import GithubClientResponseError, github_client
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
 from app.services.owner_observation_pause import resume_observation_pause
@@ -30,6 +32,11 @@ class ObservationResume(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     pause_id: int = Field(gt=0)
     reason: str = Field(min_length=1, max_length=240)
+
+
+class AcceptedDeliveryMerge(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
 class IntegrationOutcome(BaseModel):
@@ -239,3 +246,26 @@ async def finalize_merged_route(preset_id: int, item_id: int, request: FinalizeM
     except (IntegrityError, OperationalError):
         await db.rollback()
         raise HTTPException(status_code=409, detail="finalize_merged_context_changed") from None
+
+
+@router.post("/presets/{preset_id}/work-items/{item_id}/merge-accepted-delivery")
+async def merge_accepted_delivery_route(preset_id: int, item_id: int, request: AcceptedDeliveryMerge,
+                                        response: Response, _operator=Depends(require_operator),
+                                        db: AsyncSession = Depends(get_db),
+                                        write_context: dict | None = Depends(operator_write_context)):
+    response.headers["Cache-Control"] = "no-store"
+    item, scope = await context(db, preset_id, item_id)
+    try:
+        async with asyncio.timeout(45):
+            return await merge_accepted_delivery(db, item, scope, github_client,
+                                                 head=request.expected_head_sha,
+                                                 actor=operator_audit_actor(write_context))
+    except GithubApprovalError as error:
+        await db.rollback()
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from None
+    except (TimeoutError, GithubClientResponseError, GithubCheckObservationError, httpx.HTTPError):
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="accepted_delivery_evidence_unavailable") from None
+    except (ValueError, IntegrityError, OperationalError):
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="accepted_delivery_context_changed") from None
