@@ -62,7 +62,7 @@ The items are planned as **one PR each, under 1,500 changed lines**, following t
 | Part | Items (planned sizes) | Ready when |
 |---|---|---|
 | Installation health | 6 items, IH-1 to IH-4, IH-5a and IH-5b (§0 and §0.1 of `2026-11-24-installation-v45-design.md`) | IH-1 at launch; IH-2 after IH-1; IH-3 and IH-4 after IH-2; IH-5a after S1-d; IH-5b after step 2's flows-and-allowlist item. Step 2's reads item comes after IH-3. |
-| Step 1 | 5 items, S1-a to S1-e (Delivery section of `docs/superpowers/plans/2026-12-04-multi-user-step1-users-roles.md`): **S1-a** table, lockstep test, baseline and live read-only probe; **S1-b** schema, bootstrap and resolver; **S1-c** targets and guards (split by module group if over 1,500 lines); **S1-d** users and Directors API, creators, audit user; **S1-e** terminal and bridge authority, upgrade proof and docs | S1-a at launch, then S1-b → S1-c → S1-d. S1-e after S1-c and S1-d. |
+| Step 1 | 7 items, S1-a1, S1-a2, S1-b, S1-c1, S1-c2, S1-d, S1-e (Delivery section of `docs/superpowers/plans/2026-12-04-multi-user-step1-users-roles.md`) | S1-a1 at launch; S1-a2 and S1-b after S1-a1; then S1-c1 → S1-c2 → S1-d → S1-e. Step 2's sessions item after S1-b; IH-5a and step 3 (web) after S1-d. |
 | Step 2 | about 3 items: sessions and the resolver's session source; the browser OAuth and device flows with the allowlist; reads behind sign-in with the route enumeration test | Each after S1-b, the resolver. Reads behind sign-in also need S1-c. |
 | Step 3, web | about 2 items: Directors on the team pages; enabling actions by role | After S1-d, the API. Enabling by role also needs step 2's sessions item. |
 | Step 3, TUI | outside agent | After S1-d and step 2's device-flow item are on `master` |
@@ -98,7 +98,7 @@ The items are planned as **one PR each, under 1,500 changed lines**, following t
 
 1. This design.
 2. The installation-health spec refreshed for the 4.5 cut and the multi-user checks (#978), then its plan.
-3. The step 1 plan resized into items S1-a to S1-d.
+3. The step 1 plan resized into items S1-a1 to S1-e.
 4. The step 2 plan.
 5. The step 3 (web) plan.
 6. The v4.5 charters and launch plan.
@@ -110,7 +110,7 @@ The settings named as "left to the builder" in the multi-user design: the sessio
 ## 10. Settled after the builder check (Supervisor's calls, for the Director to check)
 
 - **The bootstrap admin claims a GitHub login.** The step 2 migration lets the first admin attach a GitHub login to the bootstrap user, an admin-only action under the operator key. It is not a new user, so its admin role, its Director memberships of every team and its audit history carry over. The allowlist is the set of users with a GitHub login plus pending invitations (logins only, design decision 7).
-- **The goal-7 baseline on the live factory** is a **read-only probe**: a script calling only read routes, plus write routes in their **refusal** paths (missing or wrong key, a Mail session), which change no state. It compares status and `detail` codes before and after the upgrade. The full pytest baseline also runs against a **copy** of the live database on the isolated instance. S1-a delivers both.
+- **The goal-7 baseline on the live factory** is a **read-only probe**: a script calling only read routes, plus write routes in their **refusal** paths (missing or wrong key only; a Mail-session refusal needs a real session and writes an audit row, so it is not probed), and only after a preflight proves a key is configured. The rules are in Revision R1 of the step 1 plan. It compares status and `detail` codes before and after the upgrade. The full pytest baseline also runs against a **copy** of the live database on the isolated instance. S1-a delivers both.
 - **Configuring sign-in:**
   - The OAuth client ID and secret live in `backend/.env`, like the other secrets. They never come from an exported environment, which tmux leaks.
   - Sign-in is **on** only when both are present **and** an operator key is configured.
