@@ -73,7 +73,6 @@ _SUCCESS_CONCLUSIONS = {"success", "neutral", "skipped"}
 _INCONCLUSIVE_CONCLUSIONS = {"cancelled", "timed_out"}
 _STATUS_SUCCESS_STATES = {"success"}
 _STATUS_FAILURE_STATES = {"failure", "error"}
-_TRANSIENT_MERGE_STATES = {"unstable", "blocked"}
 _HUMAN_MERGE_NOTE_PREFIXES = (
     "Auto-merge blocked",
     "Auto-merge budget exhausted",
@@ -3345,7 +3344,8 @@ class GithubVerificationService:
         if await self._wait_for_merge_checks(db, scope, item, client, current_head):
             return
         merge_state = pull.get("mergeable_state")
-        if merge_state in _TRANSIENT_MERGE_STATES:
+        # The exact-head checks below decide whether an "unstable" PR can proceed.
+        if merge_state == "blocked":
             await self._record_transient_merge_failure(
                 db,
                 scope,
