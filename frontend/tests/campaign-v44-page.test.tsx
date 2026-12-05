@@ -72,14 +72,31 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(flow.queryByText(/autonomy enabled/)).not.toBeInTheDocument();
   });
 
+  it("writes every date-time of the page in one format, with seconds only in a pause", async () => {
+    const body = page() as Json;
+    Object.assign(body, { source: "frozen", frozen_at: "2026-11-29T10:00:00" });
+    open(body);
+    mount();
+    const flow = await region("Flow");
+    const snapshot = (body.snapshot as { as_of: string });
+    const minute = { dateStyle: "medium", timeStyle: "short" } as const;
+    expect(await screen.findByText(/counts as of/)).toHaveTextContent(
+      `Frozen ${formatServerTime("2026-11-29T10:00:00", { dateStyle: "medium" })} · counts as of ${formatServerTime(snapshot.as_of, minute)}`);
+    const paused = within(flow.getByRole("list", { name: "Paused" })).getAllByRole("listitem")[0];
+    expect(paused.textContent).toMatch(/\d:\d\d:\d\d/);
+    expect(document.body.textContent).not.toMatch(/\d{1,2}\/\d{1,2}\/\d{4}/);
+  });
+
   it("shows each change's recorded before and after values in plain words", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [
-        marker("2026-11-26T01:32:31", { fields: ["max_concurrent_dispatched", "review_hold_label", "wake_followup_enabled"],
+        marker("2026-11-26T01:32:31", { fields: ["max_concurrent_dispatched", "max_plan_estimate_minutes", "review_hold_label", "wake_followup_enabled"],
           changes: [
             { field: "max_concurrent_dispatched", before: 4, after: 3, recorded: true },
             { field: "review_hold_label", before: null, after: "hold", recorded: true },
             { field: "wake_followup_enabled", before: true, after: false, recorded: true },
+            // #2037: an unset setting with a default shows the effective value; one without a default stays "none"
+            { field: "max_plan_estimate_minutes", before: null, after: 240, recorded: true },
           ] }),
         marker("2026-11-26T11:10:39", { fields: ["build_command_hint"],
           changes: [{ field: "build_command_hint", before: null, after: null, recorded: false }] }),
@@ -88,6 +105,7 @@ describe("before and after each change (#1565 item 8)", () => {
     mount();
     const changes = within((await region("Flow")).getByRole("list", { name: "Changes" })).getAllByRole("listitem");
     expect(changes[0]).toHaveTextContent("Max concurrent dispatched: 4 → 3");
+    expect(changes[0]).toHaveTextContent("Max plan estimate minutes: 60 (default) → 240");
     expect(changes[0]).toHaveTextContent("Review hold label: none → hold");
     expect(changes[0]).toHaveTextContent("Wake followup enabled: on → off");
     expect(changes[1]).toHaveTextContent("Build command hint: value not recorded");

@@ -11,7 +11,7 @@ from app.models.database import (
 from app.models.schemas import MailMessageCreate
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
-from app.services.campaign_pace_catalog import ANCHORS, Submission, figure_failures, quotable_figures
+from app.services.campaign_pace_catalog import ANCHORS, Submission, figure_failures, figure_label, quotable_figures
 
 logger = logging.getLogger(__name__)
 MAIL_KIND = "campaign_pace_summary"
@@ -201,7 +201,8 @@ async def ask_again(db, campaign_id, *, now=None):
 def _summary(row, latest):
     return {"snapshot_version_id": row.snapshot_id, "snapshot_version": row.snapshot_version,
             "author_role": row.author_role, "author_label": row.author_label,
-            "findings": row.findings, "created_at": row.answered_at.replace(tzinfo=UTC).isoformat(),
+            "findings": [finding | {"figures": [figure | {"label": figure_label(figure["path"])} for figure in finding["figures"]]}
+                         for finding in row.findings], "created_at": row.answered_at.replace(tzinfo=UTC).isoformat(),
             "stale": latest is not None and latest.version > row.snapshot_version}
 
 

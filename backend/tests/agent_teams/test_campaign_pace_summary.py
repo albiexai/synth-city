@@ -11,7 +11,7 @@ from app.services import campaign_finish_service as finish
 from app.services import campaign_pace_service as pace
 from app.services import campaign_snapshot_service as snapshots
 from app.services.agent_team_supervisor_service import supervisor_inbox
-from app.services.campaign_pace_catalog import Finding, Submission, figure_failures, quotable_figures
+from app.services.campaign_pace_catalog import Finding, Submission, figure_failures, figure_label, quotable_figures
 from tests.agent_teams.test_campaign_asks import OPERATOR, T0, db, fresh_cache, team, world
 from tests.agent_teams.test_campaign_record import FakeGithub
 
@@ -74,6 +74,16 @@ async def test_catalog_addresses_figures_by_key_and_uses_written_precision(db, t
     assert [row["path"] for row in figure_failures(bad.findings, figures)] == [QUEUE, RATE]
 
 
+@pytest.mark.parametrize("path, label", [
+    ("bottlenecks.whole_campaign.stages[stage=dispatch_builder_free,actor=dispatch].share", "Waiting for dispatch (builder free): share"),
+    ("item_time.bands[band=0-100].median_seconds", "Item time, 0–100 lines: median"),
+    ("friction.hand_merges.value", "Hand merges"),
+    ("untrusted.arbitrary_id", "untrusted.arbitrary_id"),
+])
+async def test_figure_label_is_short_and_unknown_paths_keep_the_path(path, label):
+    assert figure_label(path) == label
+
+
 @pytest.mark.invariant
 async def test_bad_figures_never_store_and_only_the_pinned_author_can_submit(db, team):
     campaign, supervisor = team.campaign, team.actor.id
@@ -121,6 +131,7 @@ async def test_bad_figures_never_store_and_only_the_pinned_author_can_submit(db,
     good = _submission(_quote(), _quote(RATE, "60.0", "percent"))
     result = await pace.submit(db, request_id, good, actor_id=supervisor, now=NOW)
     assert result["findings"][0]["figures"][0]["coverage"] == "partial"
+    assert result["findings"][0]["figures"][0]["label"] == "Flow, queued: median"
     assert await pace.submit(db, request_id, good, actor_id=supervisor, now=NOW) == result
     await refused("campaign_summary_already_recorded", _submission(title="Different"))
 

@@ -1,9 +1,9 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Bar, BarChart, CartesianGrid, ReferenceArea, ReferenceLine, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/button";
 import { ChartContainer } from "@/components/ui/chart";
-import { formatServerTime, parseServerTime } from "@/lib/serverTime";
+import { parseServerTime } from "@/lib/serverTime";
 import type {
   CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, CampaignSuiteGrowth, SnapshotMarkerShareSide, SnapshotMarkerSide,
   SnapshotMarkerStage, SnapshotMarkerStageSide, SnapshotPausedSpan, SnapshotQueueMeasure, SnapshotQueueSplit,
@@ -12,6 +12,7 @@ import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import { Coverage } from "./CampaignMeasures";
 import { reasonsText, Unknown } from "./campaignReasons";
+import { formatCampaignTime } from "./campaignFormat";
 import { Section } from "./SectionShell";
 import { DailyTrend } from "./CampaignSuiteTrend";
 
@@ -37,6 +38,24 @@ function buckets(flow: SnapshotFlow, startedAt: string, asOf: string) {
   return { daily, width, rows, name: daily ? "Daily" : "Weekly", unit: daily ? "day" : "week" };
 }
 
+/** #2037: the page keeps the tabs that are not shown mounted and hidden, and a chart in one has no size, so recharts warns of
+ * a width(0) and height(0). The chart mounts when its box has a width and leaves when the box has none. */
+function SizedChart({ children }: { children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [sized, setSized] = useState(false);
+  useEffect(() => {
+    const node = box.current;
+    if (!node) return;
+    const measure = () => setSized(node.clientWidth > 0);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  return <div ref={box} className="h-44 w-full">{sized && children}</div>;
+}
+
 function Throughput({ flow, startedAt, asOf, suiteGrowth }: { flow: SnapshotFlow; startedAt: string; asOf: string; suiteGrowth?: CampaignSuiteGrowth | null }) {
   const { width, rows, name, unit } = buckets(flow, startedAt, asOf);
   if (flow.coverage === "unavailable" || rows.length === 0) {
@@ -48,7 +67,7 @@ function Throughput({ flow, startedAt, asOf, suiteGrowth }: { flow: SnapshotFlow
   return (
     <>
       <figure aria-label={`${name} merges with configuration change markers`}>
-        <ChartContainer config={chartConfig} className="aspect-auto h-44 w-full">
+        <SizedChart><ChartContainer config={chartConfig} className="aspect-auto h-44 w-full">
           <BarChart data={rows} accessibilityLayer>
             <CartesianGrid vertical={false} />
             <XAxis type="number" dataKey="midpoint" domain={[start, end]} allowDataOverflow
@@ -64,7 +83,7 @@ function Throughput({ flow, startedAt, asOf, suiteGrowth }: { flow: SnapshotFlow
                 fill="hsl(var(--muted-foreground))" fillOpacity={0.15} ifOverflow="hidden" />
             ))}
           </BarChart>
-        </ChartContainer>
+        </ChartContainer></SizedChart>
         {(flow.markers.length > 0 || (flow.paused ?? []).length > 0) && (
           <figcaption className="text-xs text-muted-foreground">
             {[flow.markers.length > 0 && "Dashed lines mark configuration changes.",
@@ -102,15 +121,29 @@ function Comparison({ label, side }: { label: string; side: SnapshotMarkerSide }
 type Marker = SnapshotFlow["markers"][number];
 const markerKey = ({ at, source, fields }: Marker) => `${at}-${source}-${fields.join()}`;
 const fieldName = (field: string) => `${field.charAt(0).toUpperCase()}${field.slice(1).replaceAll("_", " ")}`;
-const value = (recorded: SnapshotFieldValue) => {
+// #2037: what an unset scope setting means, as the backend scope defaults set it (TeamGithubScope columns and
+// DEFAULT_* in schemas.py). A setting left out is a default, never "none". A free-text or optional setting has no default.
+const SCOPE_DEFAULTS: Record<string, SnapshotFieldValue> = {
+  max_plan_estimate_minutes: 60, max_item_effort_minutes: 120, merge_check_wait_minutes: 60,
+  effort_extension_cap_minutes: 30, effort_extension_cap_percent: 25, max_approval_rounds: 3,
+  max_concurrent_dispatched: 3, max_verification_retries: 2, max_auto_merges_per_day: 5, max_build_parallelism: 4,
+  initial_paths_required: false, continuation_enabled: false, max_continuation_revisions: 6,
+  max_continuation_failed_heads: 8, max_failed_heads_per_revision: 2, max_scope_paths: 32, max_scope_commands: 16,
+  max_scope_amendments: 3, max_scope_amendment_requests: 8, max_amendment_added_paths: 16, max_companion_paths: 32,
+  verifier_roles: ["verifier"],
+};
+const text = (recorded: SnapshotFieldValue) => {
   if (recorded === null || (Array.isArray(recorded) && recorded.length === 0)) return "none";
   if (typeof recorded === "boolean") return recorded ? "on" : "off";
   return Array.isArray(recorded) ? recorded.join(", ") : String(recorded);
 };
+/** A recorded "before" of null on a setting with a default shows the effective value, marked: "60 (default)". */
+const value = (recorded: SnapshotFieldValue, field?: string) =>
+  recorded === null && field !== undefined && field in SCOPE_DEFAULTS ? `${text(SCOPE_DEFAULTS[field])} (default)` : text(recorded);
 /** "Max concurrent dispatched: 4 → 3". A snapshot from before the values were carried names only the field. */
 const changeText = (field: string, change?: SnapshotFieldChange) =>
   change === undefined ? fieldName(field)
-    : `${fieldName(field)}: ${change.recorded ? `${value(change.before)} → ${value(change.after)}` : "value not recorded"}`;
+    : `${fieldName(field)}: ${change.recorded ? `${value(change.before, field)} → ${value(change.after, field)}` : "value not recorded"}`;
 
 // #1570: the ranked stages a marker compares. Every stage stays in the snapshot; a marker shows the ones that moved past
 // the threshold or that the changed setting is about.
@@ -148,7 +181,7 @@ function ItemTimeLine({ marker }: { marker: Marker }) {
   const small = before.small_sample || after.small_sample ? " · small sample" : "";
   return (
     <p className="wrap-anywhere">
-      <span className="text-xs text-muted-foreground">{formatServerTime(at)} · </span>
+      <span className="text-xs text-muted-foreground">{formatCampaignTime(at)} · </span>
       Item time · median {side(before)} → {after.items === 0 ? "no item dispatched and merged since" : side(after)} (n {before.items} → {after.items}){small}
       <span className="text-xs text-muted-foreground"> · excluded {straddling} across the change and {unknown} with unknown time</span>
     </p>
@@ -196,7 +229,7 @@ function markerEvidence(marker: Marker, disclosures: string[]) {
   const share = marker.ci_share;
   const mapped = stages.filter((stage) => stage.mapped).map((stage) => markerStageName(stage.stage));
   return [
-    `Change · ${formatServerTime(marker.at)}`,
+    `Change · ${formatCampaignTime(marker.at)}`,
     ...marker.fields.map((field) => changeText(field, marker.changes?.find((change) => change.field === field))),
     ...stages.map((stage) => `${stageComparison(stage)} · coverage ${stage.before.coverage} → ${stage.after.coverage}`),
     share ? `${shareComparison(share)} · coverage ${share.before.coverage} → ${share.after.coverage}` : "CI share · not recorded",
@@ -245,7 +278,7 @@ export function CampaignChangeComparisons({ markers, disclosures }: { markers: M
           </>
         ) : (
           <>
-            <p className="text-xs text-muted-foreground">{formatServerTime(at)} · Median item time</p>
+            <p className="text-xs text-muted-foreground">{formatCampaignTime(at)} · Median item time</p>
             <dl className="grid grid-cols-2 gap-2">
               <Comparison label="Before" side={before} />
               {after.items === 0 ? (
@@ -309,8 +342,8 @@ function PausedSpans({ spans, asOf }: { spans: SnapshotPausedSpan[]; asOf: strin
       {spans.map(({ field, start, end }) => (
         <li key={`${field}-${start}`} className="border-t border-dashed pt-2 wrap-anywhere">
           Paused · {PAUSED[field] ?? field.replaceAll("_", " ")} · {end === null
-            ? <>since {formatServerTime(start)} · still paused at the snapshot ({formatDuration((parseServerTime(asOf).getTime() - parseServerTime(start).getTime()) / 1000)})</>
-            : <>{formatServerTime(start)} to {formatServerTime(end)} · {formatDuration((parseServerTime(end).getTime() - parseServerTime(start).getTime()) / 1000)}</>}
+            ? <>since {formatCampaignTime(start, { seconds: true })} · still paused at the snapshot ({formatDuration((parseServerTime(asOf).getTime() - parseServerTime(start).getTime()) / 1000)})</>
+            : <>{formatCampaignTime(start, { seconds: true })} to {formatCampaignTime(end, { seconds: true })} · {formatDuration((parseServerTime(end).getTime() - parseServerTime(start).getTime()) / 1000)}</>}
         </li>
       ))}
     </ul>
