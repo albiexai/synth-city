@@ -45,7 +45,7 @@ From **Teams → Team members**, tap a member marked **Watch terminal**. You can
 
 Watching is read-only. All 80 columns fit the phone’s width, even after rotation, and the 24-row grid keeps status bars in place. Scroll vertically for history. Increase the text size to zoom in and pan sideways, then choose **Fit terminal to width** to see every column again. These gestures never resize the agent’s terminal or send input. Leaving the view or backgrounding the app disconnects it; reconnect explicitly for a new grant. The app does not save terminal output or credentials. Android blocks screenshots and Recents previews from the first watch until this app activity is destroyed.
 
-Rotate a live terminal to landscape for full-screen output. Tap the terminal to show the title and controls; tap again to hide them. Rotate back to portrait or use Android Back to leave the viewer. A disconnected viewer shows its reconnect action in either orientation.
+Rotate a live terminal to landscape for full-screen output. Tap the terminal to show or hide its controls. Rotate back to portrait to restore the usual layout, or use Android Back to leave the viewer. If Android’s first full-screen prompt interrupts the stream, dismiss it and tap **Reconnect**.
 
 Open **Teams**, then select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint. Refreshing does not force the controller to recompute the summary. Status and check-in times come from the controller; times are displayed in the device’s local timezone. A missing observation is not the same as an explicit unbound Supervisor. If a refresh fails, the last observation for that team is marked stale, not missed.
 

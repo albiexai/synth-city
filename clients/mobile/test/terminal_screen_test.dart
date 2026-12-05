@@ -298,6 +298,18 @@ void main() {
     expect(_model(tester), same(model));
     expect(feeds.attempts, hasLength(1));
     expect(nativeModes, [true, false, true, false]);
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pumpAndSettle();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(_view, findsNothing);
+    expect(nativeModes.last, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(find.text('Reconnect'), findsOneWidget);
+    expect(feeds.attempts, hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(nativeModes.last, isFalse);
   });
 
   testWidgets('scrollback is bounded, scrollable and local to this watch', (

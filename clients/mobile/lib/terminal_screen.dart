@@ -75,6 +75,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   ModalRoute<dynamic>? _route;
   bool _started = false;
   bool _protected = false;
+  bool _hasWatched = false;
   bool _showLandscapeControls = false;
   int _zoomSteps = 0; // Zero shows every column; each step enlarges by 25%.
   final _pointerPolicy = xterm.TerminalController(
@@ -183,6 +184,7 @@ class _TerminalScreenState extends State<TerminalScreen>
                 // The relay can reconnect once after a grant expiry.
                 _forgetTerminal();
                 _terminal = _WatchTerminal();
+                _hasWatched = true;
                 _status = _Status.live;
               });
             case TerminalOutput(:final text):
@@ -234,8 +236,9 @@ class _TerminalScreenState extends State<TerminalScreen>
   Widget build(BuildContext context) {
     final terminal = _terminal;
     final canReconnect = _status == _Status.ended || _status == _Status.failed;
-    final landscapeLive = _status == _Status.live &&
-        MediaQuery.orientationOf(context) == Orientation.landscape;
+    final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
+    final landscapeLive = landscape && _status == _Status.live;
+    final hideSystemBars = landscape && _hasWatched && !_showLandscapeControls;
     final fullscreen = landscapeLive && !_showLandscapeControls;
     void toggleControls() =>
         setState(() => _showLandscapeControls = !_showLandscapeControls);
@@ -280,7 +283,8 @@ class _TerminalScreenState extends State<TerminalScreen>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (fullscreen) const _ImmersiveBars() else
+            if (hideSystemBars) const _ImmersiveBars(),
+            if (!fullscreen)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Wrap(
@@ -356,8 +360,8 @@ class _TerminalScreenState extends State<TerminalScreen>
   }
 }
 
-// Scope the native bars to the visible live viewer. Leaving the route,
-// rotating back, or losing the feed removes this widget and restores them.
+// Android's first-use immersive prompt can take focus. Clear the stream on
+// focus loss, but leave the system prompt visible until the user dismisses it.
 class _ImmersiveBars extends StatefulWidget {
   const _ImmersiveBars();
 
