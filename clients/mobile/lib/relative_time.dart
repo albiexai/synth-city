@@ -33,10 +33,12 @@ class ReadAgeClock extends StatefulWidget {
     required this.clock,
     required this.builder,
     this.observedAt,
+    this.futureCountdown = false,
   });
 
   final DateTime time;
   final DateTime? observedAt;
+  final bool futureCountdown;
   final DateTime Function() clock;
   final Widget Function(BuildContext, DateTime) builder;
 
@@ -68,7 +70,10 @@ class _ReadAgeClockState extends State<ReadAgeClock>
     _timer?.cancel();
     if (current &&
         (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
-      var delay = nextAgeChange(now.difference(widget.time));
+      final age = now.difference(widget.time);
+      var delay = widget.futureCountdown && age.isNegative
+          ? _countdownDelay(-age)
+          : nextAgeChange(age);
       if (widget.observedAt case final observed?) {
         final next = nextAgeChange(now.difference(observed));
         if (next < delay) delay = next;
@@ -98,6 +103,72 @@ class RelativeReadTime extends StatelessWidget {
     clock: clock,
     builder: (_, now) => RelativeTimeLabel.read(time: time, now: now),
   );
+}
+
+Duration _countdownUnit(Duration left) {
+  if (left > const Duration(days: 1)) return const Duration(days: 1);
+  if (left > const Duration(hours: 1)) return const Duration(hours: 1);
+  return const Duration(minutes: 1);
+}
+
+Duration _countdownDelay(Duration left) {
+  final unit = _countdownUnit(left);
+  final remainder = left.inMicroseconds % unit.inMicroseconds;
+  return remainder == 0 ? unit : Duration(microseconds: remainder);
+}
+
+/// A reported event may be in the future; unlike an observation it carries no
+/// implication about freshness or health.
+class RelativeEventTime extends StatelessWidget {
+  const RelativeEventTime({super.key, required this.time, required this.clock});
+
+  final DateTime time;
+  final DateTime Function() clock;
+
+  static String _label(Duration age) {
+    if (age.isNegative) {
+      final left = -age;
+      final unit = _countdownUnit(left);
+      final count = (left.inMicroseconds / unit.inMicroseconds).ceil();
+      final suffix = unit.inDays > 0 ? 'd' : unit.inHours > 0 ? 'h' : 'm';
+      return 'in $count$suffix';
+    }
+    if (age.inMinutes == 0) return 'just now';
+    if (age.inHours == 0) return '${age.inMinutes}m ago';
+    if (age.inDays == 0) return '${age.inHours}h ago';
+    return '${age.inDays}d ago';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final offset = time.toLocal().timeZoneOffset;
+    String pad(int n) => n.abs().toString().padLeft(2, '0');
+    final absolute = '${localStamp(time)} UTC${offset.isNegative ? '-' : '+'}'
+        '${pad(offset.inHours)}:${pad(offset.inMinutes.abs() % 60)}';
+    return ReadAgeClock(
+      time: time,
+      clock: clock,
+      futureCountdown: true,
+      builder: (context, now) {
+        final relative = _label(now.difference(time));
+        return Tooltip(
+          message: absolute,
+          excludeFromSemantics: true,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Text(
+                relative,
+                semanticsLabel: '$relative. $absolute',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// Short visible time, with the full device-local timestamp available without

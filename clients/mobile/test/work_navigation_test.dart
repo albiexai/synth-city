@@ -158,6 +158,43 @@ void main() {
     expect(find.textContaining('issues in scope'), findsNothing);
   });
 
+  testWidgets('scope stays reachable ahead of overflowing filters at 200%', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 240));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    t.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    final wire = _Queue()
+      ..replies.addAll([
+        (uri) => page(uri, [1], campaign: scope),
+        (uri) => page(uri, [2]),
+      ]);
+    final client = FactoryClient(transport: wire, now: t.binding.clock.now);
+    addTearDown(client.close);
+    await t.pumpWidget(MaterialApp(
+      theme: blueHourTheme(Brightness.light),
+      home: WorkListScreen(
+        client: client,
+        origin: Uri.https('controller.invalid'),
+        campaignId: 42,
+        category: 'attention',
+        teamId: 1234567,
+        onSignInRequired: () => fail('Unexpected 401'),
+      ),
+    ));
+    await t.pumpAndSettle();
+    final scopeButton = key('work-scope');
+    expect(scopeButton.hitTestable(), findsOneWidget);
+    expect(t.getSize(scopeButton).height, greaterThanOrEqualTo(48));
+    expect(t.getRect(scopeButton).bottom, lessThanOrEqualTo(t.getRect(key('work-team')).top));
+    await t.tap(scopeButton);
+    await t.pumpAndSettle();
+    await t.tap(key('work-scope-all'));
+    await t.pumpAndSettle();
+    expect(find.text('All time').hitTestable(), findsOneWidget);
+    expect(wire.visits.last.queryParameters, {'category': 'attention', 'team_id': '1234567'});
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('one in-scope issue is distinct from an empty Work list', (t) async {
     final wire = _Queue()
       ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
@@ -232,6 +269,17 @@ void main() {
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       await openWork(t, wire, category: 'all');
+      final tile = key('work-item-${row['item']['id']}');
+      final card = find.ancestor(of: tile, matching: find.byType(ReadCard));
+      for (final text in ['fixture/paused', '#1234', 'PR #1240']) {
+        expect(find.descendant(of: card, matching: find.text(text)), findsOneWidget);
+      }
+      final detailTarget = t.getRect(tile);
+      expect(detailTarget.width, greaterThanOrEqualTo(48));
+      expect(detailTarget.height, greaterThanOrEqualTo(48));
+      for (final chip in ['#1234', 'PR #1240']) {
+        expect(detailTarget.overlaps(t.getRect(find.widgetWithText(ActionChip, chip))), isFalse);
+      }
 
       Future<void> tapLinks() async {
         for (final (label, action, path) in [
@@ -266,9 +314,9 @@ void main() {
 
       await tapLinks();
       expect(wire.visits.length, 2); // No detail read or GitHub fetch.
-      final tile = key('work-item-${row['item']['id']}');
       await t.ensureVisible(tile);
       await t.tap(tile);
+      expect(opened.length, 2); // Item detail did not open a GitHub URL.
       await t.pumpAndSettle();
       expect(find.text('Work item'), findsOneWidget);
       await tapLinks();
@@ -304,6 +352,7 @@ void main() {
       }
 
       expectPlainNumbers();
+      expect(find.text('Repository not reported'), findsOneWidget);
       await t.tap(find.text('#0'));
       await t.pumpAndSettle();
       expect(wire.visits.length, 2);
@@ -364,7 +413,12 @@ void main() {
           find.descendant(of: row, matching: find.byType(StatusChip)),
         );
         expect(chip.tone, tone);
-        expect(find.semantics.byLabel(RegExp('Category: $label')), findsOne);
+        if (id == 4) {
+          expect(find.semantics.byLabel(RegExp('State: Needs attention')), findsOne);
+          expect(find.semantics.byLabel(RegExp('Category: Needs attention')), findsNothing);
+        } else {
+          expect(find.semantics.byLabel(RegExp('Category: $label')), findsOne);
+        }
       }
 
       await t.tap(key('work-item-5'));
@@ -434,9 +488,10 @@ void main() {
     await t.tap(key('work-load-more'));
     await t.pumpAndSettle();
     expect(key('work-item-1'), findsOneWidget);
-    await t.ensureVisible(key('work-load-more'));
+    final retry = find.descendant(of: find.byType(ReadStaleBanner), matching: find.text('Retry'));
+    await t.ensureVisible(retry);
     await t.pump();
-    await t.tap(key('work-load-more'));
+    await t.tap(retry);
     await t.pumpAndSettle();
     expect(key('work-item-1'), findsOneWidget);
     expect(key('work-item-2'), findsOneWidget);
@@ -579,11 +634,13 @@ void main() {
         ]);
       await openWork(t, wire);
       expect(find.text('Work items unavailable'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Retry'), findsOneWidget);
       await t.drag(key('work-list'), const Offset(0, 450));
       await t.pumpAndSettle();
       await t.tap(key('work-item-1'));
       await t.pumpAndSettle();
       expect(find.text('Work item unavailable'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Retry'), findsOneWidget);
       await t.drag(find.byType(ListView), const Offset(0, 450));
       await t.pumpAndSettle();
       final stampFinder = find.byWidgetPredicate(

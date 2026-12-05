@@ -38,7 +38,16 @@ FactoryResponse _ok(Map<String, Object?> data) =>
 
 final _roster = _ok({
   'presets': [
-    {'id': 1, 'name': _teamName},
+    {
+      'id': 1,
+      'name': _teamName,
+      'description': 'Release engineering',
+      'autonomy_enabled': true,
+      'dispatch_paused': false,
+      'slots': [
+        {'enabled': false},
+      ],
+    },
     {'id': 2, 'name': 'Quiet team'},
   ],
 });
@@ -117,6 +126,7 @@ Future<void> _open(
 }
 
 Future<void> _detail(WidgetTester t, int id) async {
+  await t.ensureVisible(_key('team-$id'));
   await t.tap(_key('team-$id'));
   await t.pump();
   await t.pump(const Duration(milliseconds: 400));
@@ -310,7 +320,7 @@ void main() {
     await t.binding.handlePopRoute();
     await t.pumpAndSettle();
     await _detail(t, 2);
-    expect(t.widget<Text>(_key('team-detail-name')).data, 'Quiet team');
+    expect(find.widgetWithText(AppBar, 'Quiet team'), findsOneWidget);
     expect(find.text('First report'), findsNothing);
     expect(wire.visits.where((u) => u.path == '$_path/2/summary'), isEmpty);
     slow.complete(_summary(1, _observation()));
@@ -332,25 +342,27 @@ void main() {
   testWidgets(
     'literal names and reports, local times, and controller health survive a failed refresh',
     (t) async {
+      final now = t.binding.clock.now().toUtc();
+      final checked = now.subtract(const Duration(minutes: 6)).toIso8601String();
+      final next = now.add(const Duration(minutes: 14)).toIso8601String();
       final wire = _Wire()
         ..replies.addAll([
           _roster,
-          _summary(1, _observation()),
+          _summary(1, _observation(checked: checked, next: next)),
           const FactoryResponse(503, []),
           _summary(1, _observation(status: 'late', note: null)),
           const FactoryResponse(404, []),
         ]);
       await _open(t, wire);
       await _detail(t, 1);
-      expect(t.widget<Text>(_key('team-detail-name')).data, _teamName);
+      expect(find.widgetWithText(AppBar, _teamName), findsOneWidget);
       for (final literal in [_actor, _report]) {
         expect(t.widget<Text>(find.text(literal)).data, literal);
       }
-      for (final instant in [_checked, _next]) {
+      for (final (instant, relative) in [(checked, '6m ago'), (next, 'in 14m')]) {
         final absolute = _expectedLocal(instant);
-        final local = absolute.split(' UTC').first;
-        expect(find.text('$local (local)'), findsOneWidget);
-        await t.ensureVisible(find.text('$local (local)'));
+        expect(find.text(relative), findsOneWidget);
+        await t.ensureVisible(find.text(relative));
         await t.pumpAndSettle();
         expect(find.byTooltip(absolute), findsOneWidget);
         expect(
@@ -361,7 +373,7 @@ void main() {
       // The dates can be below the fold. A pull-to-refresh starts at the top.
       Scrollable.of(t.element(find.text(_actor))).position.jumpTo(0);
       await t.pumpAndSettle();
-      // These deadlines are long past; a healthy controller report stays healthy.
+      // The client presents the controller's health; the clock formats text only.
       expect(find.text('Check-in: Healthy'), findsOneWidget);
       expect(find.text('Supervisor check-in overdue'), findsNothing);
       final detailStamp = find.descendant(
@@ -420,7 +432,7 @@ void main() {
       await _open(t, wire);
       await _detail(t, 1);
       expect(find.text('Unknown Supervisor state'), findsOneWidget);
-      expect(t.widget<Text>(_key('team-detail-name')).data, _teamName);
+      expect(find.widgetWithText(AppBar, _teamName), findsOneWidget);
       expect(find.text(_actor), findsOneWidget);
       expect(t.widget<Text>(find.text(_report)).data, _report);
       expect(find.text('Team summary unavailable'), findsNothing);
@@ -495,6 +507,9 @@ void main() {
       await t.tap(find.text('Retry'));
       await t.pumpAndSettle();
       expect(find.text(_teamName), findsOneWidget);
+      expect(find.text('Autonomy on · Dispatch not paused · 1 member'), findsOneWidget);
+      expect(find.text('Autonomy unknown · Pause status unknown · Member count unknown'), findsOneWidget);
+      expect(find.text('Release engineering'), findsOneWidget);
       await refreshVisible(t);
       expect(find.text('Stale · refresh failed'), findsOneWidget);
       expect(find.text(_teamName), findsOneWidget);
@@ -596,11 +611,11 @@ void main() {
           ..replies.addAll([_roster, _summary(1, _observation())]);
         await _open(t, wire, textScale: 2);
         await t.scrollUntilVisible(_key('team-1').hitTestable(), 100);
-        expect(find.semantics.byLabel('$_teamName\nTeam #1'), findsOne);
+        expect(find.semantics.byLabel(RegExp('^${RegExp.escape(_teamName)}\\nTeam #1')), findsOne);
         await _detail(t, 1);
         await t.pumpAndSettle();
         expect(_key('team-detail'), findsOneWidget);
-        expect(find.semantics.byLabel('$_teamName\nTeam #1'), findsOne);
+        expect(find.semantics.byLabel(_teamName), findsOne);
         for (final (text, label) in [
           ('Check-in: Healthy', 'Supervisor health: Check-in: Healthy'),
           (_actor, 'Bound actor\n$_actor\nActor #3'),
@@ -624,6 +639,32 @@ void main() {
     },
     variant: viewport,
   );
+
+  testWidgets('a team route inherits backoff with or without a cached read', (t) async {
+    final wire = _Wire()
+      ..replies.addAll([
+        _roster,
+        _summary(1, _observation()),
+        const FactoryResponse(429, [], retryAfter: '60'),
+      ]);
+    await _open(t, wire);
+    await _detail(t, 1);
+    await refreshVisible(t);
+    await t.tap(_key('open-team-members'));
+    await t.pumpAndSettle();
+    expect(find.text('Reads paused'), findsOneWidget);
+    expect(find.textContaining('Rate limited.'), findsOneWidget);
+    expect(find.byType(ReadSkeleton), findsNothing);
+    expect(t.widget<FilledButton>(find.widgetWithText(FilledButton, 'Retry')).onPressed, isNull);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(find.text(_teamName), findsOneWidget);
+    expect(find.byType(ReadStaleBanner), findsOneWidget);
+    expect(t.widget<TextButton>(find.widgetWithText(TextButton, 'Retry')).onPressed, isNull);
+    expect(wire.visits.map((uri) => uri.path), [_path, '$_path/1/summary', '$_path/1/summary']);
+  });
 
   for (final detail in [false, true]) {
     for (final popped in [false, true]) {
@@ -666,7 +707,10 @@ void main() {
     testWidgets(
       '${detail ? 'detail' : 'roster'} suppresses reads during backoff and refreshes once at expiry',
       (t) async {
-        final success = detail ? _summary(1, _observation()) : _roster;
+        final due = t.binding.clock.now().toUtc().add(const Duration(seconds: 45));
+        final success = detail
+            ? _summary(1, _observation(next: due.toIso8601String()))
+            : _roster;
         final wire = _Wire()
           ..replies.addAll([
             if (detail) _roster,
@@ -680,12 +724,14 @@ void main() {
         final deadline = t.binding.clock.now().add(const Duration(minutes: 1));
         await refreshVisible(t);
         final count = wire.visits.length;
+        if (detail) expect(find.text('in 1m'), findsOneWidget);
         expect(
           find.textContaining('Rate limited. Try again at '),
           findsOneWidget,
         );
-        expect(find.text('Stale · refresh failed'), findsOneWidget);
-        expect(find.text('Retry'), findsNothing);
+        final retry = find.widgetWithText(TextButton, 'Retry');
+        expect(t.widget<TextButton>(retry).onPressed, isNull);
+        await t.tap(retry);
         await expectRefreshDisabled(t);
         await _pull(t, listKey);
         expect(wire.visits.length, count);
@@ -694,10 +740,14 @@ void main() {
               const Duration(seconds: 1),
         );
         expect(wire.visits.length, count);
+        if (detail) {
+          expect(find.text('just now'), findsOneWidget);
+          expect(find.text('Check-in: Healthy'), findsOneWidget);
+        }
         await t.pump(const Duration(seconds: 2));
         await t.pumpAndSettle();
         expect(wire.visits.length, count + 1);
-        expect(find.text('Stale · refresh failed'), findsNothing);
+        expect(find.byType(ReadStaleBanner), findsNothing);
       },
     );
   }

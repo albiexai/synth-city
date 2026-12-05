@@ -10,6 +10,7 @@ import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
+import 'overflow_actions.dart';
 
 // Use fixed local wall times so timezone differences cannot move card dates.
 final _now = DateTime(2026, 12, 4, 10, 15);
@@ -18,6 +19,7 @@ final class _Seed implements FactoryTransport {
   _Seed(this.screen);
   final String screen;
   Completer<FactoryResponse>? pending;
+  bool hasWork = false;
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
@@ -28,6 +30,10 @@ final class _Seed implements FactoryTransport {
       }
       if (screen == 'unavailable') return const FactoryResponse(503, []);
       if (screen == 'sign_in') return const FactoryResponse(401, []);
+    }
+    if (screen == 'stale' && uri.path.endsWith('/work-items')) {
+      if (hasWork) return const FactoryResponse(503, []);
+      hasWork = true;
     }
     final stamp = _now.toUtc().toIso8601String();
     final snapshot = switch (uri.path) {
@@ -55,8 +61,22 @@ final class _Seed implements FactoryTransport {
       },
       '/api/v1/agent-teams/presets' => {
         'presets': [
-          {'id': 1, 'name': 'Release crew'},
-          {'id': 2, 'name': 'Quiet team'},
+          {
+            'id': 1,
+            'name': 'Release crew',
+            'description': 'Coordinates the next release.',
+            'autonomy_enabled': true,
+            'dispatch_paused': false,
+            'slots': [{}, {}],
+          },
+          {
+            'id': 2,
+            'name': 'Quiet team',
+            'description': 'Maintains archived work.',
+            'autonomy_enabled': false,
+            'dispatch_paused': true,
+            'slots': [],
+          },
         ],
       },
       '/api/v1/agent-teams/presets/1/summary' => {
@@ -171,11 +191,26 @@ void main() {
         'campaigns',
         'about',
         'loading',
+        'stale',
         'unavailable',
         'sign_in',
-      ]) (screen, 1.0),
-      for (final root in ['overview', 'work', 'teams', 'campaigns'])
-        (root, 2.0),
+      ])
+        (screen, 1.0),
+      for (final screen in [
+        'overview',
+        'work',
+        'item',
+        'picker',
+        'teams',
+        'supervisor',
+        'members',
+        'campaigns',
+        'loading',
+        'stale',
+        'unavailable',
+        'sign_in',
+      ])
+        (screen, 2.0),
     ]) {
       final scaleSuffix = scale == 1.0 ? '' : '_200pct';
       testWidgets(
@@ -222,7 +257,7 @@ void main() {
             await t.pumpAndSettle();
           }
 
-          if (['work', 'item', 'picker'].contains(screen)) {
+          if (['work', 'item', 'picker', 'stale'].contains(screen)) {
             await tap(find.byKey(const ValueKey('nav-work')));
             final row = find.text('Fixture issue 132');
             expect(row, findsOneWidget);
@@ -230,6 +265,11 @@ void main() {
               find.text('63 issues in scope · milestone:Sample release'),
               findsOneWidget,
             );
+            if (screen == 'stale') {
+              await refreshVisible(t);
+              expect(find.text('Retry'), findsOneWidget);
+              expect(row, findsOneWidget);
+            }
             if (screen == 'item') {
               await tap(row);
               expect(find.text('Work item'), findsOneWidget);

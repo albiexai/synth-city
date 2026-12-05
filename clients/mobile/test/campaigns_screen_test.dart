@@ -142,6 +142,27 @@ Future<void> _overviewApp(WidgetTester t, _Wire wire) async {
 }
 
 void main() {
+  for (final (raw, title, kind) in [
+    ('milestone:Sample release', 'Sample release', 'Milestone'),
+    ('label:platform:android', 'platform:android', 'Label'),
+    ('project:Sample release', 'project:Sample release', null),
+    ('milestone: ', 'milestone: ', null),
+  ]) {
+    testWidgets('campaign display preserves selector meaning: $raw', (t) async {
+      final wire = _Wire()..replies.add(_page([_row(selector: raw)]));
+      await _screen(t, wire);
+      expect(find.text(title), findsOneWidget);
+      expect(find.bySemanticsLabel(kind == null ? title : '$title, $kind'), findsOneWidget);
+      if (kind != null) {
+        expect(find.text(kind), findsOneWidget);
+        expect(find.text(raw), findsNothing);
+      } else {
+        expect(find.text('Milestone'), findsNothing);
+        expect(find.text('Label'), findsNothing);
+      }
+    });
+  }
+
   for (final (reason, message) in [
     (
       'not_read_yet',
@@ -175,7 +196,7 @@ void main() {
         );
         await _screen(t, wire);
         expect(find.text('Retired team'), findsOneWidget);
-        expect(find.text('label:release'), findsOneWidget);
+        expect(find.bySemanticsLabel('release, Label'), findsOneWidget);
         expect(find.text(finished ? 'Finished' : 'Active'), findsOneWidget);
         expect(find.text('Started: ${_cardDate(t, _started)}'), findsOneWidget);
         if (finished)
@@ -385,9 +406,9 @@ void main() {
       await t.ensureVisible(find.text('Load more'));
       await t.tap(find.text('Load more'));
       await t.pumpAndSettle();
-      await t.ensureVisible(find.text('Retry next page'));
+      await t.ensureVisible(find.text('Retry'));
       expect(find.text('Retired backlog'), findsNothing);
-      await t.tap(find.text('Retry next page'));
+      await t.tap(find.text('Retry'));
       await t.pumpAndSettle();
       await t.ensureVisible(find.text('Retired backlog'));
       expect(
@@ -492,7 +513,7 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(find.text('Retry'), findsNothing);
+      expect(t.widget<FilledButton>(find.widgetWithText(FilledButton, 'Retry')).onPressed, isNull);
       expect(find.bySemanticsLabel('Reading campaigns'), findsNothing);
       await expectRefreshDisabled(t);
       await t.drag(find.byType(CustomScrollView), const Offset(0, 360));

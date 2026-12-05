@@ -51,6 +51,37 @@ Future<void> mount(
 }
 
 void main() {
+  testWidgets('Work announces the issue once, then the state and reason before its owner', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 960));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    t.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    final list = fixture('work-items', 'first_page');
+    final row = list['items'][0] as Map<String, dynamic>;
+    row['item']['issue_title'] = 'Release checklist';
+    row['display_state'] = {'kind': 'waiting'};
+    row['category'] = 'waiting';
+    row['waiting'] = {'summary': 'Review the release notes.'};
+    row['owner'] = null;
+    list.addAll({'items': [row], 'total': 1, 'has_more': false, 'next_cursor': null});
+    await mount(t, (_) => ok(list));
+
+    final labels = t.semantics.simulatedAccessibilityTraversal()
+        .map((node) => node.getSemanticsData().label).join('\n');
+    expect(RegExp(r'fixture/paused').allMatches(labels), hasLength(1));
+    expect(RegExp('#132').allMatches(labels), hasLength(1));
+    expect(
+      labels,
+      matches(RegExp(
+        'Repository: fixture/paused.*Open issue #132 on GitHub.*Release checklist'
+        '.*State: Waiting.*Review the release notes\\..*Owner: Not reported',
+        dotAll: true,
+      )),
+    );
+    expect(find.text('Review the release notes.'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets(
     'Work names every dispatch state and prefers the reported disposition',
     (t) async {
@@ -236,10 +267,13 @@ void main() {
       expect(find.text('Clear filters'), findsOneWidget);
       await t.pump(const Duration(seconds: 31));
       await t.pumpAndSettle();
-      expect(find.text('Stale · refresh paused'), findsOneWidget);
+      expect(find.textContaining('Stale · refresh paused'), findsOneWidget);
+      final retry = find.widgetWithText(TextButton, 'Retry');
+      expect(t.widget<TextButton>(retry).onPressed, isNull);
+      await t.tap(retry);
       expect(find.text('Clear filters'), findsNothing);
       final category = find.byKey(const ValueKey('work-category'));
-      expect(t.widget<OutlinedButton>(category).onPressed, isNull);
+      expect(t.widget<FilterChip>(category).onSelected, isNull);
       expect(
         find.descendant(of: category, matching: find.text('In review')),
         findsOneWidget,

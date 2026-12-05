@@ -182,7 +182,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
 
   Widget _filterMenu({
     required String filter,
-    required IconData icon,
+    required bool active,
     required String selected,
     required Map<String, String> labels,
     required ValueChanged<String> onSelect,
@@ -211,11 +211,11 @@ class _WorkListScreenState extends State<WorkListScreen> {
             ),
           ),
       ],
-      builder: (context, menu, _) => OutlinedButton.icon(
-        key: ValueKey('work-$filter'),
+      builder: (context, menu, _) => _FilterChoice(
+        filter: filter,
+        label: label,
+        active: active,
         onPressed: limited ? null : () => menu.isOpen ? menu.close() : menu.open(),
-        icon: Icon(icon),
-        label: Text(label, semanticsLabel: 'Filter by $filter: $label'),
       ),
     );
   }
@@ -225,33 +225,34 @@ class _WorkListScreenState extends State<WorkListScreen> {
         ? 'All teams'
         : selectedTeamName ?? 'Team ${work.teamId}';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
       child: Wrap(
-        spacing: 8,
+        spacing: 6,
         children: [
-          _filterMenu(
-            filter: 'category',
-            icon: Icons.filter_list,
-            selected: work.category,
-            labels: workCategoryLabels,
-            onSelect: (category) => selectFilter(category, work.teamId),
-            limited: limited,
-          ),
-          OutlinedButton.icon(
-            key: const ValueKey('work-team'),
-            onPressed: limited ? null : chooseTeam,
-            icon: const Icon(Icons.groups_outlined),
-            label: Text(team, semanticsLabel: 'Filter by team: $team'),
-          ),
+          // Scope comes first even if a long category or team needs another run.
           if (work.canChooseScope)
             _filterMenu(
               filter: 'scope',
-              icon: Icons.timelapse_outlined,
+              active: !work.allTime,
               selected: work.allTime ? 'all' : 'campaign',
               labels: const {'campaign': 'This campaign', 'all': 'All time'},
               onSelect: selectScope,
               limited: limited,
             ),
+          _filterMenu(
+            filter: 'category',
+            active: work.category != 'all',
+            selected: work.category,
+            labels: workCategoryLabels,
+            onSelect: (category) => selectFilter(category, work.teamId),
+            limited: limited,
+          ),
+          _FilterChoice(
+            filter: 'team',
+            label: team,
+            active: work.teamId != null,
+            onPressed: limited ? null : chooseTeam,
+          ),
         ],
       ),
     );
@@ -259,6 +260,12 @@ class _WorkListScreenState extends State<WorkListScreen> {
 
   Widget _list(BuildContext context, VoidCallback? refresh, String? rateLimit) {
     if (work.signInRequired) return const SizedBox.shrink();
+    final loadMore = refresh == null
+        ? null
+        : () => VisibleRefresh.manual(
+            context,
+            onRefresh: () => work.loadMore(isVisible: _isVisible),
+          );
     return CustomScrollView(
       key: const ValueKey('work-list'),
       controller: scroll,
@@ -276,7 +283,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
           itemBuilder: (context, index) {
             final item = work.items[index];
             return Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 6),
               child: _WorkCard(item: item, onTap: () => openItem(item.id)),
             );
           },
@@ -285,38 +292,23 @@ class _WorkListScreenState extends State<WorkListScreen> {
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
             sliver: SliverToBoxAdapter(
-              child: Column(
-                children: [
-                  if (work.failed == WorkRead.nextPage)
-                    ReadNotice(
-                      icon: Icons.cloud_off_outlined,
-                      title: 'Could not load the next page.',
-                      message:
-                          rateLimit ??
-                          'Your loaded work items are still available.',
-                    ),
-                  if (work.pending == WorkRead.nextPage)
-                    const ReadSkeleton(label: 'Reading next page'),
-                  if (rateLimit == null)
-                    OutlinedButton(
+              child: work.failed == WorkRead.nextPage
+                  ? ReadStaleBanner(
+                      message: rateLimit == null
+                          ? 'Could not load the next page. Showing loaded items.'
+                          : 'Next page paused. $rateLimit',
+                      onRetry: loadMore,
+                    )
+                  : work.pending == WorkRead.nextPage
+                  ? const ReadSkeleton(label: 'Reading next page')
+                  : OutlinedButton(
                       key: const ValueKey('work-load-more'),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Theme.of(context).colorScheme.primary,
                       ),
-                      onPressed: refresh == null
-                          ? null
-                          : () => VisibleRefresh.manual(
-                              context,
-                              onRefresh: () => work.loadMore(isVisible: _isVisible),
-                            ),
-                      child: Text(
-                        work.failed == WorkRead.nextPage
-                            ? 'Retry next page'
-                            : 'Load more',
-                      ),
+                      onPressed: loadMore,
+                      child: const Text('Load more'),
                     ),
-                ],
-              ),
             ),
           ),
       ],
@@ -397,6 +389,30 @@ class _WorkListScreenState extends State<WorkListScreen> {
       ],
     );
   }
+}
+
+class _FilterChoice extends StatelessWidget {
+  const _FilterChoice({
+    required this.filter,
+    required this.label,
+    required this.active,
+    required this.onPressed,
+  });
+
+  final String filter, label;
+  final bool active;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) => FilterChip(
+    key: ValueKey('work-$filter'),
+    label: Text(label, semanticsLabel: 'Filter by $filter: $label'),
+    selected: active,
+    selectedColor: BlueHourRoles.of(context).accent,
+    materialTapTargetSize: MaterialTapTargetSize.padded,
+    visualDensity: VisualDensity.standard,
+    onSelected: onPressed == null ? null : (_) => onPressed!(),
+  );
 }
 
 class _WorkDetailScreen extends StatefulWidget {
@@ -484,7 +500,7 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
       padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
       children: [
         if (current == null && (busy || (failure == null && rateLimit == null)))
-          const ReadSkeleton(label: 'Reading work item')
+          const ReadSkeleton(label: 'Reading work item', shape: ReadSkeletonShape.detail)
         else if (failure == _DetailFailure.gone)
           ReadNotice(
             icon: Icons.search_off,
@@ -516,14 +532,10 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
                   ),
                 ),
                 const SizedBox(height: 8),
+                _WorkMetadata(current),
                 _WorkStatus(current),
-                const SizedBox(height: 8),
-                Text(
-                  current.repository ?? 'Repository not reported',
-                  semanticsLabel:
-                      'Repository: ${current.repository ?? 'Not reported'}',
-                ),
-                _WorkLinks(current),
+                if (current.waitingSummary case final summary?)
+                  _DetailField('Waiting', summary),
                 _DetailField('Owner', current.owner ?? 'Not reported'),
                 if (current.ownerSlotId case final slot?)
                   TextButton.icon(
@@ -544,8 +556,6 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
                     label: const Text('Watch terminal'),
                   ),
                 _DetailField('Team', '${current.teamName} · ${current.teamId}'),
-                if (current.waitingSummary case final summary?)
-                  _DetailField('Waiting', summary),
               ],
             ),
           ),
@@ -561,39 +571,38 @@ class _WorkCard extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => ReadCard(
-    actionKey: ValueKey('work-item-${item.id}'),
-    onTap: onTap,
-    footer: Padding(
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-      child: _WorkLinks(item),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                item.title,
-                style: Theme.of(context).textTheme.titleMedium,
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ReadCard(
+      actionKey: ValueKey('work-item-${item.id}'),
+      onTap: onTap,
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      header: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
+        child: _WorkMetadata(item),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(item.title, style: theme.textTheme.titleMedium),
               ),
-            ),
-            const SizedBox(width: 8),
-            const Icon(Icons.chevron_right, size: 20),
-          ],
-        ),
-        const SizedBox(height: 8),
-        _WorkStatus(item),
-        const SizedBox(height: 4),
-        Text('Owner: ${item.owner ?? 'Not reported'}'),
-      ],
-    ),
-  );
+              const SizedBox(width: 8),
+              const Icon(Icons.chevron_right, size: 20),
+            ],
+          ),
+          const SizedBox(height: 4),
+          _WorkStatus(item, includeContext: true),
+        ],
+      ),
+    );
+  }
 }
 
-class _WorkLinks extends StatelessWidget {
-  const _WorkLinks(this.item);
+class _WorkMetadata extends StatelessWidget {
+  const _WorkMetadata(this.item);
   final WorkItem item;
 
   static const _platform = MethodChannel('synth_mobile/github');
@@ -646,6 +655,11 @@ class _WorkLinks extends StatelessWidget {
     spacing: 8,
     crossAxisAlignment: WrapCrossAlignment.center,
     children: [
+      Text(
+        item.repository ?? 'Repository not reported',
+        semanticsLabel: 'Repository: ${item.repository ?? 'Not reported'}',
+        style: Theme.of(context).textTheme.labelMedium,
+      ),
       _reference(context, item.issue),
       if (item.pullRequest case final pr?)
         _reference(context, pr, isPullRequest: true),
@@ -654,8 +668,9 @@ class _WorkLinks extends StatelessWidget {
 }
 
 class _WorkStatus extends StatelessWidget {
-  const _WorkStatus(this.item);
+  const _WorkStatus(this.item, {this.includeContext = false});
   final WorkItem item;
+  final bool includeContext;
 
   @override
   Widget build(BuildContext context) {
@@ -685,9 +700,7 @@ class _WorkStatus extends StatelessWidget {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Semantics(
-              label: category == state
-                  ? 'State: $state. Category: $category'
-                  : 'State: $state',
+              label: 'State: $state',
               excludeSemantics: true,
               child: StatusChip(
                 label: state,
@@ -695,6 +708,14 @@ class _WorkStatus extends StatelessWidget {
                 tone: label == null ? ChipTone.quiet : tone,
               ),
             ),
+            if (includeContext) ...[
+              if (item.waitingSummary case final reason?)
+                Text(reason, style: theme.textTheme.bodyMedium),
+              Text(
+                'Owner: ${item.owner ?? 'Not reported'}',
+                style: theme.textTheme.bodySmall,
+              ),
+            ],
             if (category != state)
               Text('Category: $category', style: secondary),
           ],
@@ -722,8 +743,8 @@ class _DetailField extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Divider(),
-        Text(label, style: Theme.of(context).textTheme.labelLarge),
-        Text(value, style: Theme.of(context).textTheme.bodyLarge),
+        Text(label, style: Theme.of(context).textTheme.labelMedium),
+        Text(value, style: Theme.of(context).textTheme.bodyMedium),
         const SizedBox(height: 4),
       ],
     ),
@@ -744,19 +765,22 @@ class _ReadFailure extends StatelessWidget {
   final VoidCallback? retry;
 
   @override
-  Widget build(BuildContext context) => ReadNotice(
-    icon: Icons.cloud_off_outlined,
-    title: !cached
-        ? '$resource unavailable'
-        : rateLimit == null
-        ? 'Stale · refresh failed'
-        : 'Stale · refresh paused',
-    message:
-        rateLimit ??
-        (cached
-            ? 'Showing the last successful read.'
-            : 'Check the controller connection, then retry.'),
-    action: retry == null ? null : 'Retry',
-    onAction: retry,
-  );
+  Widget build(BuildContext context) {
+    if (cached) {
+      return ReadStaleBanner(
+        message: rateLimit == null
+            ? 'Stale · refresh failed'
+            : 'Stale · refresh paused. $rateLimit',
+        onRetry: retry,
+      );
+    }
+    return ReadNotice(
+      icon: Icons.cloud_off_outlined,
+      title: '$resource unavailable',
+      message: rateLimit ?? 'Check the controller connection, then retry.',
+      action: 'Retry',
+      onAction: retry,
+      primaryAction: true,
+    );
+  }
 }
