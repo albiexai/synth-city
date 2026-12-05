@@ -1352,6 +1352,91 @@ async def test_ci_unknowns_and_queue_load_use_only_observed_overlapping_prs(db, 
 
 
 @pytest.mark.invariant
+async def test_ci_share_measures_only_the_recorded_cohort_and_reports_its_coverage(db, world):
+    campaign = await _ci_campaign(db, world)
+    launch = AgentTeamLaunch(preset_id=world.team, plan_hash="fixture-2038")
+    db.add(launch)
+    await db.flush()
+    scope_id = world.scopes["a1"]
+    measured = list(range(10, 24))
+    unmeasured, timed_without_ci = 24, 25
+    for issue in [*measured, timed_without_ci]:
+        offset = 240 if issue >= measured[7] else 0
+        dispatched_at = T0 + timedelta(seconds=offset)
+        pr = 100 + issue
+        item = GithubWorkItem(
+            scope_id=scope_id, issue_number=issue, issue_title=f"Issue {issue}",
+            issue_url=f"https://github.com/o/a1/issues/{issue}", github_updated_at=T0, pr_number=pr, created_at=T0,
+        )
+        db.add(item)
+        await db.flush()
+        nonce = f"fixture-2038-{issue}"
+        await _dispatch(db, item, launch.id, dispatched_at, current_nonce=nonce)
+        if issue in measured:
+            db.add(GithubRequiredCheckWatch(
+                work_item_id=item.id, dispatch_nonce=nonce, scope_revision=0, pr_number=pr, head_sha="a" * 40,
+                owner_slot_id=1, policy_digest=nonce, observed_at=dispatched_at, changed_at=dispatched_at,
+            ))
+            db.add(_ci_run(world, issue, pr=pr, queued=offset + 30, started=offset + 40, completed=offset + 60))
+        merged_at = dispatched_at + timedelta(seconds=120)
+        await _record_merge_fixture(db, item.id, observed_at=merged_at, fact_time=merged_at,
+                                    artifact=f"o/a1/pull/{pr}", launch_attempt=audit.launch_attempt_key(item.id, launch.id))
+    marker_at = T0 + timedelta(seconds=180)
+    await audit.record_event(
+        db, event_kind="policy_change", source="agent_teams.update_github_scope", occurred_at=marker_at,
+        actor=OPERATOR, team_preset_id=world.team, scope_id=scope_id,
+        before_values={"max_approval_rounds": 3}, after_values={"max_approval_rounds": 2},
+        operation_id="fixture-2038-policy-marker", action_outcome="applied",
+    )
+    await db.commit()
+
+    async def build(issues):
+        github = FakeGithub(labelled={"a1": [_issue("a1", issue) for issue in issues]})
+        return await snapshots.build_snapshot(db, campaign, github, as_of=AS_OF, cached=False)
+
+    for issues, value, coverage, count, unknown, reason in (
+        (measured, 0.25, "full", 14, 0, None),
+        ([*measured, unmeasured], 0.25, "partial", 14, 1, "no_attempt_recorded"),
+        ([unmeasured], None, "unavailable", 0, 1, "no_attempt_recorded"),
+        ([*measured[:4], unmeasured], None, "partial", 4, 1, "small_sample"),
+    ):
+        snapshot = await build(issues)
+        sample = snapshot.ci.item_time_share
+        assert (sample.coverage, sample.sample_count, sample.unknown_count) == (coverage, count, unknown)
+        if reason is None:
+            assert sample.unknown_reasons == []
+        else:
+            assert reason in sample.unknown_reasons
+        if value is None:
+            assert sample.value is None
+        else:
+            required = sum(row.share_seconds for row in snapshot.time_went.stages if row.stage == "required_check")
+            assert snapshot.time_went.total_seconds == count * 120
+            assert sample.value == pytest.approx(value)
+            assert sample.value == pytest.approx(required / snapshot.time_went.total_seconds)
+        assert next(row.ci_share for row in snapshot.repositories if row.repo == "o/a1") == sample
+
+    missing_ci = await build([*measured, timed_without_ci, unmeasured])
+    assert (missing_ci.time_went.items, missing_ci.time_went.total_seconds) == (15, 15 * 120)
+    sample = missing_ci.ci.item_time_share
+    assert (sample.coverage, sample.sample_count, sample.unknown_count) == ("partial", 14, 2)
+    assert sample.value == pytest.approx((14 * 30) / (14 * 120))
+    assert "ci_time_not_measured_for_item" in sample.unknown_reasons
+    [marker] = missing_ci.flow.markers
+    assert (marker.before.items, marker.after.items) == (7, 8)
+    for side in (marker.ci_share.before, marker.ci_share.after):
+        assert (side.share, side.coverage) == (None, "unavailable")
+        assert "ci_time_not_measured_for_item" in side.unknown_reasons
+
+    # A missing check identity for an otherwise substantial cohort cannot be hidden behind partial coverage.
+    db.add(_ci_run(world, 30, pr=100 + measured[0], head="b" * 40))
+    await db.commit()
+    unreconciled = (await build([*measured, unmeasured])).ci.item_time_share
+    assert unreconciled.value is None
+    assert "required_checks_not_reconciled_with_attempt_intervals" in unreconciled.unknown_reasons
+
+
+@pytest.mark.invariant
 async def test_friction_uses_scoped_merge_path_waits_and_errors_through_the_cutoff(db, world, monkeypatch):
     from app.services import retro_attempt_collector
     campaign = await _ci_campaign(db, world)
