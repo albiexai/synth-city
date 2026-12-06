@@ -112,7 +112,7 @@ describe("the Installation checks", () => { // invariant
   it("runs the checks now and reads the results again; a refused run is shown", async () => {
     const { requests } = open({});
     await settle();
-    fireEvent.click(await screen.findByRole("button", { name: "Check now" }));
+    fireEvent.click((await screen.findAllByRole("button", { name: "Check now" }))[0]);
     await waitFor(() => expect(requests.some(request => request.path === "installation/checks/refresh" && request.method === "POST")).toBe(true));
     expect(requests.filter(request => request.path === "installation/checks").length).toBeGreaterThan(1);
   });
@@ -163,7 +163,7 @@ describe("data the page cannot verify", () => { // invariant
     expect(passTile()).toHaveTextContent("2");
     // The reread fails: the failure is shown and no result counts as passing.
     read.readStatus = 503;
-    fireEvent.click(screen.getByRole("button", { name: "Check now" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Check now" })[0]);
     expect(await screen.findByRole("alert")).toHaveTextContent("none of them counts as passing");
     expect(passTile()).toHaveTextContent("0");
     expect(screen.queryByText("Pass")).not.toBeInTheDocument();
@@ -183,7 +183,7 @@ describe("data the page cannot verify", () => { // invariant
     open(read);
     await screen.findByRole("region", { name: "Secrets" });
     read.readStatus = 401;
-    fireEvent.click(screen.getByRole("button", { name: "Check now" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Check now" })[0]);
     expect(await screen.findByRole("alert")).toHaveTextContent("Enter the Director key to continue.");
     expect(screen.queryByRole("region", { name: "Secrets" })).not.toBeInTheDocument();
   });
@@ -208,5 +208,42 @@ describe("Settings in force when .env is not usable", () => { // invariant
   ] as const)("says so when the file is %s", async (dotenv, invalid_fields, text) => {
     open({ settings: { ...SETTINGS, dotenv, invalid_fields: [...invalid_fields], restart_needed: 0 } }, "/installation?tab=settings");
     expect(await screen.findByRole("status")).toHaveTextContent(text);
+  });
+});
+
+describe("Check now on a phone", () => {
+  it("has a second Check now button below the first two counts, and either button runs the checks", async () => {
+    const { requests } = open({});
+    await screen.findByText("Passing");
+    // Both buttons are in the DOM here, because jsdom has no CSS. The browser shows one of them (the e2e spec checks it).
+    const buttons = screen.getAllByRole("button", { name: "Check now" });
+    expect(buttons).toHaveLength(2);
+    const grid = screen.getByText("Required failing").closest("div")!.parentElement!;
+    expect([...grid.children].map(child => child.textContent?.replace(/\d+$/, ""))).toEqual(["Required failing", "Unknown", "Check now", "Warnings", "Passing"]);
+    fireEvent.click(buttons[1]);
+    await waitFor(() => expect(requests.some(request => request.path === "installation/checks/refresh" && request.method === "POST")).toBe(true));
+  });
+
+  it.each([
+    ["the first read is still running", () => new Promise<Response>(() => {})],
+    ["the first read failed", () => Promise.resolve(jsonResponse({ detail: "installation_checks_unknown" }, 503))],
+    ["the first read was refused", () => Promise.resolve(jsonResponse({ detail: "operator_token_required" }, 401))],
+  ])("keeps the header Check now visible on a phone when %s", async (_state, answer) => {
+    fixtureFetch(route => (route === "installation/checks" ? answer() as unknown as Response : jsonResponse({})));
+    renderRoute(<InstallationPage />, "/installation", "/installation");
+    await settle();
+    // With no counts on the page there is no second button, so this one is the only action. It is not hidden under md.
+    const [only, ...others] = screen.getAllByRole("button", { name: "Check now" });
+    expect(others).toHaveLength(0);
+    expect(only.className).not.toMatch(/max-md:hidden/);
+  });
+
+  it("hides the header Check now on a phone only while the counts show their own", async () => {
+    open({});
+    await screen.findByText("Passing");
+    const [header, grid] = screen.getAllByRole("button", { name: "Check now" });
+    expect(header.className).toMatch(/max-md:hidden/);
+    expect(grid.className).toMatch(/md:hidden/);
+    expect(grid.className).not.toMatch(/max-md:hidden/);
   });
 });
