@@ -1,9 +1,9 @@
 import { NavLink } from 'react-router-dom'
-import { LayoutDashboard, ClipboardList, FolderGit2, UsersRound, MonitorPlay, Settings, Mail, ScrollText, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import { LayoutDashboard, ClipboardList, FolderGit2, UsersRound, MonitorPlay, Settings, Mail, ScrollText, ShieldCheck, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSidebar } from '@/contexts/SidebarContext'
 const entries = [
-  ['Overview', '/', LayoutDashboard], ['Work', '/work', ClipboardList], ['Repositories', '/repositories', FolderGit2], ['Teams', '/teams', UsersRound], ['Live sessions', '/agent-bridge', MonitorPlay], ['Harnesses', '/harnesses', Settings], ['Agent Mail', '/agent-mail', Mail], ['Insights', '/insights', ScrollText],
+  ['Overview', '/', LayoutDashboard], ['Work', '/work', ClipboardList], ['Repositories', '/repositories', FolderGit2], ['Teams', '/teams', UsersRound], ['Live sessions', '/agent-bridge', MonitorPlay], ['Harnesses', '/harnesses', Settings], ['Agent Mail', '/agent-mail', Mail], ['Insights', '/insights', ScrollText], ['Installation', '/installation', ShieldCheck],
 ] as const
 export function Sidebar() {
   const { collapsed, setCollapsed } = useSidebar()

@@ -21,6 +21,7 @@ import { AuditAlias, InsightsIndexRedirect, InsightsPage } from './features/fact
 import { RetrospectivesList } from './features/factory/RetrospectivesList'
 import { CampaignPage } from './features/factory/pages/CampaignPage'
 import { CampaignCIPage } from './features/factory/pages/CampaignCIPage'
+import { InstallationPage } from './features/installation/InstallationPage'
 import { NotFoundPage } from './components/shared/NotFoundPage'
 
 function HarnessSummaryAlias() { const { providerId } = useParams(); const { search, hash } = useLocation(); return <Navigate replace to={`/harnesses/${encodeURIComponent(providerId ?? '')}${search}${hash}`} /> }
@@ -45,6 +46,7 @@ function App() {
                   <Route path="retrospectives/:campaignId/ci" element={<CampaignCIPage />} />
                   <Route path="audit" element={<AuditMetricsPage />} />
                 </Route>
+                <Route path="installation" element={<InstallationPage />} />
                 <Route path="work/:workItemId" element={<WorkDetailPage />} />
                 <Route path="repositories" element={<RepositoriesPage />} />
                 <Route path="repositories/new" element={<RepositorySetupPage />} />

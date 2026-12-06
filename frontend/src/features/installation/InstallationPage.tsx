@@ -1,0 +1,149 @@
+import { useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { toast } from 'sonner'
+import { Button } from '@/components/ui/button'
+import { ApiHttpError } from '@/lib/api'
+import { cn } from '@/lib/utils'
+import { useObservation } from '@/features/factory/reads'
+import { ChecksByArea } from './components/ChecksByArea'
+import { SettingsInForce } from './components/SettingsInForce'
+import { StateBanners } from './components/StateBanners'
+import { ageText, DOCTOR_COMMAND, minutesSince, refreshChecks } from './api'
+import type { InstallationChecks, InstallationSettings } from './types'
+
+const TABS = [['checks', 'Checks'], ['settings', 'Settings in force']] as const
+const MODES = { quick_start: 'Quick start', dedicated: 'Dedicated' } as const
+
+function Count({ label, value, tone }: { label: string; value: number; tone?: string }) {
+  return (
+    <div className="rounded-lg border bg-card p-4">
+      <p className="text-sm text-muted-foreground">{label}</p>
+      <p className={cn('text-2xl font-bold', tone)}>{value}</p>
+    </div>
+  )
+}
+
+function ReadFailure({ error, note }: { error: Error | null; note?: string }) {
+  return (
+    <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+      {error?.message}{error && note ? ' ' : ''}{note}
+    </p>
+  )
+}
+
+// A refused read (the Director key is missing or was rejected) removes the guarded data from the page.
+const refused = (error: Error | null) => error instanceof ApiHttpError && (error.status === 401 || error.status === 403)
+
+/** The browser clock, so a result that grows old on screen is noticed without a new read. */
+function useNow(periodMs = 30_000) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), periodMs)
+    return () => window.clearInterval(timer)
+  }, [periodMs])
+  return now
+}
+
+/** Unknown is never pass: when freshness cannot be shown, a passing result is shown as unknown. */
+function withoutPasses(data: InstallationChecks): InstallationChecks {
+  const results = data.results.map(row => row.state === 'pass' ? { ...row, state: 'unknown' as const, summary: `${row.summary} (last result out of date)` } : row)
+  return { ...data, results, counts: { ...data.counts, unknown: data.counts.unknown + data.counts.pass, pass: 0 } }
+}
+
+export function InstallationPage() {
+  const [params, setParams] = useSearchParams()
+  const tab = params.get('tab') === 'settings' ? 'settings' : 'checks'
+  const checks = useObservation<InstallationChecks>('installation/checks')
+  const settings = useObservation<InstallationSettings>(tab === 'settings' ? 'installation/settings' : null)
+  const [busy, setBusy] = useState(false)
+  const now = useNow()
+
+  async function checkNow() {
+    setBusy(true)
+    try {
+      await refreshChecks()
+      await checks.refresh()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'The checks could not run.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  const copyDoctor = () => navigator.clipboard.writeText(DOCTOR_COMMAND).then(
+    () => toast.success('Copied the doctor command.'), () => toast.error(`Copy failed. Run: ${DOCTOR_COMMAND}`),
+  )
+
+  const age = checks.data?.checked_at ? now - Date.parse(checks.data.checked_at) : null
+  const expired = age !== null && !Number.isNaN(age) && checks.data !== null && age > 2 * checks.data.interval_seconds * 1000
+  const unverified = checks.error !== null || expired
+  const data = checks.data && !refused(checks.error) ? (unverified ? withoutPasses(checks.data) : checks.data) : null
+  const where = data?.layout.source === 'file' ? `layout file ${data.layout.path}` : 'derived layout'
+  return (
+    <section className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <h2 className="text-2xl font-semibold">Installation</h2>
+          {tab === 'checks' && data && (
+            <p className="break-words text-muted-foreground">
+              {data.mode ? `${MODES[data.mode]} mode · ` : ''}{where} · checked {ageText(minutesSince(data.checked_at))}
+            </p>
+          )}
+        </div>
+        {tab === 'checks' && (
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={copyDoctor}>Copy doctor command</Button>
+            <Button onClick={checkNow} disabled={busy}>{busy ? 'Checking…' : 'Check now'}</Button>
+          </div>
+        )}
+      </div>
+      <div role="tablist" aria-label="Installation sections" className="flex flex-wrap gap-1 border-b">
+        {TABS.map(([key, name]) => (
+          <button
+            key={key} role="tab" aria-selected={tab === key} id={`installation-tab-${key}`} aria-controls="installation-panel"
+            onClick={() => setParams(key === 'checks' ? {} : { tab: key }, { replace: true })}
+            className={cn(
+              '-mb-px min-h-11 border-b-2 px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring',
+              tab === key ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground',
+            )}
+          >{name}</button>
+        ))}
+      </div>
+      <div role="tabpanel" id="installation-panel" aria-labelledby={`installation-tab-${tab}`} className="space-y-4">
+        {tab === 'checks' && (
+          refused(checks.error) || (checks.error && !checks.data) ? <ReadFailure error={checks.error} />
+            : !data ? <p className="text-muted-foreground">Loading the installation checks…</p>
+              : (
+                <>
+                  {unverified && (
+                    <ReadFailure
+                      error={checks.error}
+                      note={checks.error
+                        ? 'Results shown may be out of date, so none of them counts as passing.'
+                        : 'These results are older than two check intervals, so none of them counts as passing.'}
+                    />
+                  )}
+                  <StateBanners checks={data} onCheck={checkNow} busy={busy} />
+                  <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                    <Count label="Required failing" value={data.counts.required_failing} tone={data.counts.required_failing > 0 ? 'text-destructive' : undefined} />
+                    <Count label="Unknown" value={data.counts.unknown} />
+                    <Count label="Warnings" value={data.counts.warn} />
+                    <Count label="Passing" value={data.counts.pass} tone={data.counts.pass > 0 ? 'text-success' : undefined} />
+                  </div>
+                  <ChecksByArea results={data.results} onCheck={checkNow} busy={busy} />
+                </>
+              )
+        )}
+        {tab === 'settings' && (
+          refused(settings.error) || (settings.error && !settings.data) ? <ReadFailure error={settings.error} />
+            : !settings.data ? <p className="text-muted-foreground">Loading the settings…</p>
+              : (
+                <>
+                  {settings.error && <ReadFailure error={settings.error} note="The values shown may be out of date." />}
+                  <SettingsInForce settings={settings.data} />
+                </>
+              )
+        )}
+      </div>
+    </section>
+  )
+}

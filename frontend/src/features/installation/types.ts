@@ -1,0 +1,48 @@
+export type CheckState = 'pass' | 'warn' | 'fail' | 'unknown'
+export type CacheState = 'fresh' | 'stale' | 'warming_up' | 'never_stored'
+
+export interface CheckFix {
+  kind: 'command' | 'action' | 'info'
+  text: string
+  action_id: string | null
+}
+
+export interface CheckResult {
+  id: string
+  subject: string | null
+  area: string
+  severity: 'required' | 'recommended'
+  state: CheckState
+  summary: string
+  evidence: Record<string, string>
+  fix: CheckFix | null
+  checked_at: string
+}
+
+export interface InstallationChecks {
+  mode: 'quick_start' | 'dedicated' | null
+  layout: { source: 'file' | 'derived' | null; path: string | null; errors: string[] }
+  cache_state: CacheState
+  checked_at: string | null
+  interval_seconds: number
+  counts: { required_failing: number; unknown: number; warn: number; pass: number }
+  results: CheckResult[]
+}
+
+export interface SettingRow {
+  name: string
+  secret: boolean
+  value: string | null
+  is_set: boolean
+  source: 'default' | 'dotenv' | 'environment' | 'unknown'
+  restart_needed: boolean
+  pending_value: string | null
+  pending_change: boolean
+}
+
+export interface InstallationSettings {
+  dotenv: 'ok' | 'missing' | 'unreadable' | 'invalid'
+  invalid_fields: string[]
+  restart_needed: number
+  rows: SettingRow[]
+}
