@@ -152,10 +152,15 @@ async def test_unavailable_layout_prevents_tmux_probes(context, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fix_never_prints_a_configured_tmux_subcommand(context, monkeypatch):
-    context.layout.layout.tmux_command = ["tmux", "new-session"]
+@pytest.mark.parametrize("command", [
+    ["tmux", "new-session"], ["tmux", "-L", SECRET],
+], ids=["subcommand", "secret-value"])
+async def test_fix_never_prints_an_unsafe_tmux_prefix(context, monkeypatch, caplog, command):
+    context.layout.layout.tmux_command = command
     tmux_env(monkeypatch, global_vars=f'GITHUB_TOKEN="{SECRET}"; export GITHUB_TOKEN;\n')
     [result] = await results(context)
     assert result.state == "fail"
     assert result.fix.kind == "info"
-    assert "new-session" not in result.fix.text
+    assert "new-session" not in result.model_dump_json()
+    assert SECRET not in result.model_dump_json()
+    assert SECRET not in caplog.text

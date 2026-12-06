@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 
 from app.services.installation.engine import CheckContext, Fix
 
 from . import DEDICATED, MachineCheck, Reading, effective_agent_user, read_command, read_tmux
 
-PROC_STATUS = Path("/proc/self/status")
+PROC_ROOT = Path("/proc")
 PTRACE_SCOPE = Path("/proc/sys/kernel/yama/ptrace_scope")
 _REQUIRED_CAPS = (1 << 19) | (1 << 2)  # CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH
 
@@ -71,8 +72,8 @@ async def _socket(ctx: CheckContext) -> Reading:
     return Reading("pass", "The existing tmux server is reachable")
 
 
-def _inspect_ptrace() -> Reading:
-    with PROC_STATUS.open(encoding="utf-8") as file:
+def _inspect_ptrace(pid: str) -> Reading:
+    with (PROC_ROOT / pid / "status").open(encoding="utf-8") as file:
         effective = next((line.split(":", 1)[1] for line in file if line.startswith("CapEff:")), None)
     scope = int(PTRACE_SCOPE.read_text(encoding="utf-8"))
     if effective is None or scope not in {0, 1, 2, 3}:
@@ -88,8 +89,15 @@ def _inspect_ptrace() -> Reading:
 
 
 async def _ptrace(ctx: CheckContext) -> Reading:
+    unit = ctx.layout.layout.controller_unit
+    if not unit or unit.startswith("-"):
+        return Reading("unknown", "The controller service name is unavailable")
+    output = await read_command("systemctl", "show", "--property=MainPID", "--", unit)
+    match = re.fullmatch(r"MainPID=([1-9][0-9]*)", (output or "").strip())
+    if match is None:
+        return Reading("unknown", "The controller service process could not be identified")
     try:
-        return await asyncio.to_thread(_inspect_ptrace)
+        return await asyncio.to_thread(_inspect_ptrace, match[1])
     except (OSError, ValueError):
         return Reading("unknown", "Process tracing permissions could not be read")
 
@@ -99,5 +107,5 @@ CHECKS = (
                  modes=DEDICATED),
     MachineCheck("permissions.agent_config_helper", _helper_rule, modes=DEDICATED),
     MachineCheck("permissions.tmux_socket_reachable", _socket, frozenset({"mode", "install_root"})),
-    MachineCheck("permissions.ptrace", _ptrace, modes=DEDICATED),
+    MachineCheck("permissions.ptrace", _ptrace, frozenset({"controller_unit"}), modes=DEDICATED),
 )

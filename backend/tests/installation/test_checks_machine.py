@@ -155,18 +155,38 @@ async def test_agent_user_mismatch_warns(machine, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("scope", "capabilities", "state"), [
-    ("2", 0x80004, "pass"), ("3", 0x80004, "fail"), ("2", 0x80000, "fail"), (None, 0x80004, "unknown"),
-])
+@pytest.mark.parametrize(
+    ("main_pid", "scope", "capabilities", "state"),
+    [
+        ("314", "2", 0x80004, "pass"), ("314", "3", 0x80004, "fail"),
+        ("314", "2", 0x80000, "fail"), ("314", None, 0x80004, "unknown"),
+        ("314", "2", None, "unknown"), ("0", "2", 0x80004, "unknown"),
+        (None, "2", 0x80004, "unknown"),
+    ],
+    ids=["controller-capable", "ptrace-disabled", "missing-capability", "unreadable-policy",
+         "unreadable-status", "stopped-controller", "unreadable-unit"],
+)
 async def test_ptrace_does_not_pass_without_policy_and_capabilities(
-    machine, monkeypatch, tmp_path, scope, capabilities, state,
+    machine, monkeypatch, tmp_path, main_pid, scope, capabilities, state,
 ):
-    status = tmp_path / "status"
-    status.write_text(f"CapEff:\t{capabilities:x}\n", encoding="utf-8")
+    proc = tmp_path / "proc"
+    caller_status = proc / "self/status"
+    caller_status.parent.mkdir(parents=True)
+    caller_status.write_text("CapEff:\t0\n", encoding="utf-8")
+    controller = proc / "314/status"
+    controller.parent.mkdir()
+    if capabilities is not None:
+        controller.write_text(f"CapEff:\t{capabilities:x}\n", encoding="utf-8")
     policy = tmp_path / "ptrace_scope"
     if scope is not None:
         policy.write_text(scope, encoding="utf-8")
-    monkeypatch.setattr(permissions, "PROC_STATUS", status)
+
+    async def unit(*argv):
+        assert argv == ("systemctl", "show", "--property=MainPID", "--", "controller.service")
+        return f"MainPID={main_pid}\n" if main_pid is not None else None
+
+    monkeypatch.setattr(permissions, "read_command", unit)
+    monkeypatch.setattr(permissions, "PROC_ROOT", proc)
     monkeypatch.setattr(permissions, "PTRACE_SCOPE", policy)
     assert (await check(machine, "permissions.ptrace")).state == state
 
