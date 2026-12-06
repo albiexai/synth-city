@@ -1,5 +1,9 @@
 import com.android.ide.common.vectordrawable.Svg2Vector;
 import com.android.ide.common.vectordrawable.VdPreview;
+import java.awt.Color;
+import java.awt.Image;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -9,10 +13,63 @@ import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
 import javax.imageio.ImageIO;
+import javax.xml.parsers.DocumentBuilderFactory;
 
 // Run through generate_brand.sh. Use the Android SDK's vector importer and
 // renderer offline: all lettering in the official artwork is already outlined.
 class GenerateBrand {
+    static final Path RES = Path.of("android/app/src/main/res");
+
+    static BufferedImage render(String xml, int scale) {
+        var errors = new StringBuilder();
+        var image = VdPreview.getPreviewFromVectorXml(
+            VdPreview.TargetSize.createFromScale(scale), xml, errors);
+        if (image == null || errors.length() != 0) throw new IllegalStateException(errors.toString());
+        return image;
+    }
+
+    static void writePng(BufferedImage image, Path dest) throws Exception {
+        Files.createDirectories(dest.getParent());
+        ImageIO.write(image, "png", dest.toFile());
+    }
+
+    static void writeMarks(Path output, String headerVector) throws Exception {
+        // The controller header reserves the left 56 × 51 SVG units for its
+        // symbol; lettering starts at x=64. Crop the artwork, don't redraw it.
+        int scale = 10;
+        var header = render(headerVector, scale);
+        var square = new BufferedImage(56 * scale, 56 * scale, BufferedImage.TYPE_INT_ARGB);
+        var g = square.createGraphics();
+        var ground = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(RES.resolve("values/mark.xml").toFile()).getElementsByTagName("color").item(0);
+        g.setColor(Color.decode(ground.getTextContent().trim()));
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        int side = square.getWidth();
+        g.fillRoundRect(0, 0, side, side, side * 2 / 5, side * 2 / 5);
+        g.drawImage(header, 0, (side - header.getHeight()) / 2, null);
+        g.dispose();
+
+        var densities = List.of("mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi");
+        var sizes = List.of(48, 72, 96, 144, 192);
+        Path res = output.resolve(RES);
+        for (int i = 0; i < sizes.size(); i++) {
+            writePng(resize(square, sizes.get(i)),
+                res.resolve("mipmap-" + densities.get(i) + "/ic_launcher.png"));
+        }
+        Path mark = res.resolve("drawable-nodpi/synth_city_mark.png");
+        writePng(resize(square, 512), mark);
+        Files.copy(mark, output.resolve("assets/brand/synth_city_mark.png"),
+            StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    static BufferedImage resize(BufferedImage src, int size) {
+        var dest = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
+        var graphics = dest.createGraphics();
+        graphics.drawImage(src.getScaledInstance(size, size, Image.SCALE_AREA_AVERAGING), 0, 0, null);
+        graphics.dispose();
+        return dest;
+    }
+
     public static void main(String[] args) throws Exception {
         Locale.setDefault(Locale.ROOT);
         Path output = Path.of(args.length == 0 ? "." : args[0]);
@@ -24,20 +81,13 @@ class GenerateBrand {
             if (!warning.isEmpty()) throw new IllegalStateException(source + ": " + warning);
             String xml = vector.toString(StandardCharsets.UTF_8);
             for (int density = 1; density <= 4; density++) {
-                var errors = new StringBuilder();
-                var image = VdPreview.getPreviewFromVectorXml(
-                    VdPreview.TargetSize.createFromScale(density), xml, errors);
-                if (image == null || errors.length() != 0) {
-                    throw new IllegalStateException(source + ": " + errors);
-                }
+                var image = render(xml, density);
                 Path dir = output.resolve("assets/brand");
                 if (density > 1) dir = dir.resolve(density + ".0x");
-                Files.createDirectories(dir);
-                ImageIO.write(image, "png", dir.resolve(name + ".png").toFile());
+                writePng(image, dir.resolve(name + ".png"));
             }
+            if (suffix.isEmpty()) writeMarks(output, xml);
         }
-        Files.copy(Path.of("android/app/src/main/res/drawable-nodpi/synth_city_mark.png"),
-            output.resolve("assets/brand/synth_city_mark.png"), StandardCopyOption.REPLACE_EXISTING);
         var version = Pattern.compile("(?m)^version: +([0-9A-Za-z.+-]+) *$")
             .matcher(Files.readString(Path.of("pubspec.yaml")));
         if (!version.find()) throw new IllegalStateException("No version in pubspec.yaml");

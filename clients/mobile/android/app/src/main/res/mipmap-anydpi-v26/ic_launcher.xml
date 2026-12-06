@@ -1,6 +1,5 @@
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Ground matches frontend/public/favicon.svg. The bitmap is an unmodified
-         copy of frontend/public/icon-512.png; only the launcher mask changes. -->
+    <!-- Keep the lit controller skyline inside the launcher's mask. -->
     <background android:drawable="@color/mark_ground" />
     <foreground>
         <inset android:drawable="@drawable/synth_city_mark" android:inset="25%" />
