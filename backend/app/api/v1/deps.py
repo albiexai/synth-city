@@ -2,18 +2,23 @@
 
 import hmac
 from datetime import datetime, timezone
-from typing import AsyncIterator, Optional
+from typing import TYPE_CHECKING, AsyncIterator, Optional
 
 from fastapi import Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.route_authority import ROUTE_AUTHORITY, Authority, TargetKind
 from app.config import settings
 from app.database import get_db
-from app.models.database import AgentTeamPreset, MailAgentSession
+from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
+from app.services.team_targets import team_for_route
 from app.utils import peer_process
 from app.utils.path_utils import resolve_scope_user, set_scope_home, _scope_home
+
+if TYPE_CHECKING:
+    from app.services.principal import Principal
 
 
 def resolve_request_pane_detailed(
@@ -306,6 +311,104 @@ def require_director_action(confirm: str | None = None):
             })
 
     return dependency
+
+
+async def _is_team_director(
+    request: Request, db: AsyncSession, principal: "Principal", team_id: int | None,
+) -> bool:
+    if team_id is None:
+        return principal.role == "admin"
+    if principal.role == "admin" and principal.credential == "emergency_key":
+        try:
+            await require_operator(request.headers.get("x-synth-city-operator-token"))
+        except HTTPException:
+            pass
+        else:
+            return True
+    return await db.get(TeamDirector, (team_id, principal.user_id)) is not None
+
+
+async def _authorize_user_route(
+    request: Request, db: AsyncSession, context: dict, authority: Authority,
+) -> "Principal | MailAgentSession | None":
+    from app.services.principal import resolve_principal
+
+    holder = authority.holder
+    if holder == "settings" and not settings.operator_token:
+        return None
+    session_token = request.headers.get("x-synth-city-session-token")
+    if holder == "agent_or_team_director" and session_token:
+        return await mail_session(session_token, db)
+
+    principal = await resolve_principal(request, db, context, source=f"director_action.{request.scope['route'].name}")
+    if holder in {"admin", "settings"} and principal.role != "admin":
+        raise HTTPException(403, detail={"code": "admin_required"})
+
+    if holder in {"team_director", "agent_or_team_director"}:
+        parameters = dict(request.query_params)
+        parameters.update((name, str(value)) for name, value in request.path_params.items())
+        team_id = await team_for_route(db, authority.targets, parameters)
+        if not await _is_team_director(request, db, principal, team_id):
+            raise HTTPException(403, detail={"code": "not_team_director"})
+
+    if authority.confirm is not None:
+        try:
+            payload = await request.json()
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict) or payload.get("confirm") != authority.confirm:
+            raise HTTPException(400, detail={"code": "director_confirmation_required", "confirm": authority.confirm})
+    return principal
+
+
+def _user_authority_dependency(authority: Authority):
+    async def dependency(
+        request: Request,
+        context: dict = Depends(operator_write_context),
+        db: AsyncSession = Depends(get_db),
+    ) -> "Principal | MailAgentSession | None":
+        return await _authorize_user_route(request, db, context, authority)
+
+    return dependency
+
+
+def require_admin(confirm: str | None = None):
+    return _user_authority_dependency(Authority("admin", confirm=confirm))
+
+
+def require_team_director(targets: tuple[tuple[TargetKind, str], ...], confirm: str | None = None):
+    return _user_authority_dependency(Authority("team_director", targets, confirm))
+
+
+def require_any_user(confirm: str | None = None):
+    return _user_authority_dependency(Authority("any_user", confirm=confirm))
+
+
+def require_settings_admin():
+    return _user_authority_dependency(Authority("settings"))
+
+
+def require_mail_session_or_team_director(targets: tuple[tuple[TargetKind, str], ...]):
+    return _user_authority_dependency(Authority("agent_or_team_director", targets))
+
+
+async def require_route_authority(
+    request: Request,
+    context: dict = Depends(operator_write_context),
+    db: AsyncSession = Depends(get_db),
+) -> "Principal | MailAgentSession | None":
+    """Apply the table entry for a mounted route before its handler runs."""
+    # FastAPI keeps the original APIRoute in the scope for included routers.
+    # Use its matched context when available so the table key includes the mount prefix.
+    route = request.scope.get("fastapi", {}).get("effective_route_context") or request.scope["route"]
+    authority = ROUTE_AUTHORITY.get((request.method, route.path_format))
+    if authority is None:
+        if request.method in _READ_METHODS:
+            return None
+        raise HTTPException(500, detail="Route authority is not configured")
+    if authority.inline or authority.holder in {"agent", "open"}:
+        return None
+    return await _authorize_user_route(request, db, context, authority)
 
 
 async def require_operator_for_writes(
