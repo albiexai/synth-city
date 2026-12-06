@@ -2284,3 +2284,46 @@ async def test_the_normal_startup_order_keeps_every_team_and_gives_each_a_key(tm
             assert sorted(team_id for team_id, _, is_active in await _team_keys(conn) if is_active) == [1, 2]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_users_and_directors_schema_on_a_pre_step_one_database():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("PRAGMA foreign_keys=ON"))
+            await conn.execute(text("""CREATE TABLE agent_team_presets (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_by TEXT,
+                created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+            )"""))
+            await conn.execute(text("""INSERT INTO agent_team_presets
+                VALUES (1, 'Legacy fixture', 'fixture-client', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""))
+            # Startup creates missing tables, then upgrades the existing team table.
+            await conn.run_sync(Base.metadata.create_all)
+            assert "created_by_user_id" not in await _sqlite_columns(conn, "agent_team_presets")
+            await _run_sqlite_compat_migrations(conn)
+
+            tables = set((await conn.scalars(text("SELECT name FROM sqlite_master WHERE type='table'"))).all())
+            assert {"factory_users", "team_directors"} <= tables
+            assert "created_by_user_id" in await _sqlite_columns(conn, "agent_team_presets")
+            assert (await conn.execute(text("SELECT created_by, created_by_user_id FROM agent_team_presets"))).one() == (
+                "fixture-client", None,
+            )
+            indexes = (await conn.execute(text("PRAGMA index_list(factory_users)"))).mappings().all()
+            assert any(row["name"] == "uix_factory_users_bootstrap" and row["unique"] and row["partial"]
+                       for row in indexes)
+            creator_keys = (await conn.execute(text("PRAGMA foreign_key_list(agent_team_presets)"))).mappings().all()
+            assert any(row["from"] == "created_by_user_id" and row["table"] == "factory_users"
+                       and row["on_delete"] == "SET NULL" for row in creator_keys)
+            await conn.execute(text("""INSERT INTO factory_users
+                (id, display_name, role, is_bootstrap, created_at)
+                VALUES (100, 'Creator fixture', 'member', 0, CURRENT_TIMESTAMP)"""))
+            await conn.execute(text("UPDATE agent_team_presets SET created_by_user_id = 100 WHERE id = 1"))
+            await conn.execute(text("DELETE FROM factory_users WHERE id = 100"))
+            assert await conn.scalar(text("SELECT created_by_user_id FROM agent_team_presets WHERE id = 1")) is None
+            with pytest.raises(IntegrityError):
+                await conn.execute(text("""INSERT INTO factory_users
+                    (display_name, role, is_bootstrap, created_at)
+                    VALUES ('Invalid fixture', 'owner', 0, CURRENT_TIMESTAMP)"""))
+    finally:
+        await engine.dispose()
