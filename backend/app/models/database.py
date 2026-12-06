@@ -157,6 +157,9 @@ class AgentTeamPreset(Base):
     name: Mapped[str] = mapped_column(String, nullable=False, index=True)
     description: Mapped[str | None] = mapped_column(String, nullable=True)
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     autonomy_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -998,6 +1001,38 @@ class MailExternalActor(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_by: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class FactoryUser(Base):
+    """A factory user and their installation-wide role."""
+
+    __tablename__ = "factory_users"
+    __table_args__ = (CheckConstraint("role IN ('admin', 'member')", name="ck_factory_users_role"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    github_login: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
+    display_name: Mapped[str] = mapped_column(String, nullable=False)
+    role: Mapped[str] = mapped_column(String, nullable=False)
+    is_bootstrap: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+FACTORY_BOOTSTRAP_INDEX = Index(
+    "uix_factory_users_bootstrap", FactoryUser.is_bootstrap, unique=True,
+    sqlite_where=FactoryUser.is_bootstrap.is_(True), postgresql_where=FactoryUser.is_bootstrap.is_(True),
+)
+
+
+class TeamDirector(Base):
+    """A user's Director assignment for one team."""
+
+    __tablename__ = "team_directors"
+
+    preset_id: Mapped[int] = mapped_column(ForeignKey("agent_team_presets.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id"), primary_key=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    added_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id"), nullable=True)
 
 
 class ManagedSupervisorRun(Base):

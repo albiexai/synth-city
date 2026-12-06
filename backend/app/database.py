@@ -950,6 +950,18 @@ async def _run_sqlite_compat_migrations(conn) -> None:
 
     result = await conn.execute(text("PRAGMA table_info(agent_team_presets)"))
     preset_columns = {row[1] for row in result.fetchall()}
+    if preset_columns:
+        from app.models.database import FACTORY_BOOTSTRAP_INDEX, FactoryUser, TeamDirector
+
+        # A compatibility pass can also run against a legacy fixture directly.
+        await conn.run_sync(FactoryUser.__table__.create, checkfirst=True)
+        await conn.run_sync(FACTORY_BOOTSTRAP_INDEX.create, checkfirst=True)
+        await conn.run_sync(TeamDirector.__table__.create, checkfirst=True)
+        if "created_by_user_id" not in preset_columns:
+            await conn.execute(text(
+                "ALTER TABLE agent_team_presets ADD COLUMN created_by_user_id INTEGER "
+                "REFERENCES factory_users (id) ON DELETE SET NULL"
+            ))
     if preset_columns and "parent_issue_url" not in preset_columns:
         await conn.execute(text("ALTER TABLE agent_team_presets ADD COLUMN parent_issue_url VARCHAR"))
     if preset_columns and "backlog_milestone" not in preset_columns:
@@ -1468,6 +1480,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     if check_columns and "workflow_run_id" not in check_columns:
         await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
     await _sqlite_migrate_hot_lookup_indexes(conn)
+    if preset_columns:
+        from app.services.user_bootstrap import ensure_bootstrap_admin
+
+        await ensure_bootstrap_admin(conn)
     await conn.commit()
 
 
@@ -1480,6 +1496,7 @@ async def init_db() -> None:
     from app.services.github_check_history_service import install_check_history_coverage
     from app.services.github_merge_attempt_service import install_merge_attempt_coverage
     from app.services.github_rate_limit_history import install_rate_limit_history_coverage
+    from app.services.user_bootstrap import ensure_bootstrap_admin
     from app.upgrade_references import reference_startup, complete_reference_upgrade
 
     with reference_startup(settings.database_url, test_instance=settings.test_instance) as phase:
@@ -1490,6 +1507,11 @@ async def init_db() -> None:
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
                 await conn.execute(text(
                     "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
+                await conn.execute(text(
+                    "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER "
+                    "REFERENCES factory_users (id) ON DELETE SET NULL"
+                ))
+                await ensure_bootstrap_admin(conn)
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)
