@@ -1457,6 +1457,36 @@ async def test_ci_share_measures_only_the_recorded_cohort_and_reports_its_covera
             assert "ci_check_gaps_too_many" not in sample.unknown_reasons
         assert next(row.ci_share for row in snapshot.repositories if row.repo == "o/a1") == sample
 
+    zero_second, zero_second_with_gap = 26, 27
+    at = T0 + timedelta(seconds=480)
+    for issue in (zero_second, zero_second_with_gap):
+        pr = 100 + issue
+        item = GithubWorkItem(
+            scope_id=scope_id, issue_number=issue, issue_title=f"Issue {issue}",
+            issue_url=f"https://github.com/o/a1/issues/{issue}", github_updated_at=T0, pr_number=pr, created_at=T0,
+        )
+        db.add(item)
+        await db.flush()
+        await _dispatch(db, item, launch.id, at, current_nonce=f"fixture-2115-{issue}")
+        await _record_merge_fixture(db, item.id, observed_at=at, fact_time=at,
+                                    artifact=f"o/a1/pull/{pr}", launch_attempt=audit.launch_attempt_key(item.id, launch.id))
+    db.add(_ci_run(world, 89, pr=100 + zero_second_with_gap, queued=480, started=490, completed=510))
+    await db.commit()
+
+    # A recorded zero-second item counts for exclusion coverage, although it cannot add measured time.
+    at_limit = await build([*clean[:5], *gapped[:2], zero_second])
+    sample = at_limit.ci.item_time_share
+    assert at_limit.time_went.items == 8
+    assert (sample.sample_count, sample.unknown_count, sample.excluded_count) == (5, 1, 2)
+    assert sample.value == pytest.approx(0.25)
+
+    above_limit = await build([*clean[:7], *gapped[:2], zero_second_with_gap])
+    sample = above_limit.ci.item_time_share
+    assert above_limit.time_went.items == 10
+    assert (sample.sample_count, sample.unknown_count, sample.excluded_count) == (7, 0, 3)
+    assert sample.value is None
+    assert "ci_check_gaps_too_many" in sample.unknown_reasons
+
     db.add(_ci_run(world, 90, pr=100 + clean[0], observed=AS_OF + timedelta(seconds=1)))
     await db.commit()
     earlier = (await build([*clean[:7], gapped[0]])).ci.item_time_share

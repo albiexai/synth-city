@@ -116,7 +116,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v21 (#2019): campaign progress separates closed issues without delivery from the in-scope totals.
 # v23 (#2038): CI share can report a partial cohort against credited required-check stages.
 # v24 (#2036): required-check completion, review intervals and current deferrals.
-# v25 (#2115): CI share excludes timed items with locally reconciled evidence gaps.
+# v25 (#2115): CI share excludes timed items whose required checks cannot be reconciled.
 CALCULATION_VERSION = "campaign-snapshot-v25"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -3001,27 +3001,24 @@ def _ci_item_time_share(time_went: TimeWentSection, check_gaps: set[str], placem
     elif (coverage == "partial" and placement.process_usable
           and not check_gaps - {_CHECK_RECONCILIATION_GAP, _CHECK_RUNTIME_GAP}
           and not timing_gaps & {"no_forward_coverage_marker", "dispatch_before_instrumentation"}):
-        # A check gap excludes the member's whole contribution. A placed zero-duration check still qualifies
-        # as evidence. A timed member without any check observation contributes no assumed zero.
+        # A check gap excludes the member's whole contribution. A recorded zero-second attempt still counts
+        # toward the cap. A measured item supplies positive time and at least one placed check.
         known_ci, known_time = [], []
-        timed = 0
         for member, attempts in (time_went.member_stages or {}).items():
-            item_seconds = sum(stages["total"] for _, _, stages in attempts)
-            if item_seconds <= 0:
-                continue
-            timed += 1
             if member in gapped_members:
                 excluded += 1
             elif member in placement.runs_by_member:
-                known_time.append(item_seconds)
-                known_ci.append(sum(stages["required_check"] for _, _, stages in attempts))
+                item_seconds = sum(stages["total"] for _, _, stages in attempts)
+                if item_seconds > 0:
+                    known_time.append(item_seconds)
+                    known_ci.append(sum(stages["required_check"] for _, _, stages in attempts))
         measured = len(known_time)
         unknown = time_went.items + time_went.unknown_items - measured - excluded
         if measured + excluded < time_went.items:
             reasons.add("ci_time_not_measured_for_item")
         if 0 < measured < SMALL_SAMPLE:
             reasons.add("small_sample")
-        if excluded * 4 > timed:
+        if excluded * 4 > time_went.items:
             reasons.add("ci_check_gaps_too_many")
         elif measured >= SMALL_SAMPLE:
             share = sum(known_ci) / sum(known_time)
