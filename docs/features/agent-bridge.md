@@ -12,7 +12,7 @@ Session cards include:
 - `tmux` target
 - Current working directory
 - Live preview
-- Attach, fullscreen, image attachment, and kill controls
+- Watch/detach and kill controls (fullscreen, read-only/interactive toggle, and image drag-and-drop/paste live on the attached terminal pane)
 
 Agent Bridge also projects redacted Agent Mail state for each discovered pane: its matched member and repository, whether wake participation is enabled, and a wake state/reason. The state distinguishes wakeable, opted-out, stale, ambiguous, and unbound panes. A wake target is shown only after Agent Mail confirms that the pane has one fresh authenticated MCP binding and is actually wakeable. This projection is read-only; listing sessions does not synchronize observations or trigger a wake. Manual sessions are opted out by default, and only an operator can change participation through the Agent Mail API.
 
@@ -39,11 +39,12 @@ The **Team lanes** action opens a fullscreen vertical-lane layout for a team (wh
 Live terminal streaming runs over a WebSocket PTY relay (`tmux attach-session`) authenticated with single-use 30-second tokens from `/api/v1/agent-bridge/token` (passed via `Sec-WebSocket-Protocol` with same-origin checks when `Origin` is present):
 
 - **Read-only attach and preview** require no Director key.
-- **Interactive terminal mode, spawning a session, killing a session, and pasting image attachments** require the Director key (`X-Synth-City-Operator-Token`). Agent Mail session tokens cannot enable interactive mode or kill sessions.
+- **Interactive terminal mode and killing a session** strictly require the Director key (`X-Synth-City-Operator-Token`); Agent Mail session tokens cannot enable interactive mode or kill sessions.
+- **Spawning a session and pasting image attachments** require the Director key in the UI. Via the API, a qualifying authenticated MCP Mail session may spawn a `plain` session in its own repository without launch overrides (other modes, repositories, or overrides return `403 operator_spawn_override_required`), or paste an image attachment into its own bound pane.
 
 ## Image attachments
 
-From any attached terminal bar, open the image attachment dialog to upload an image (up to `BRIDGE_ATTACHMENT_MAX_BYTES`, default 10 MiB; retained `BRIDGE_ATTACHMENT_RETENTION_DAYS`, default 7 days), list or delete session attachments, and paste a prompt pointing the agent at the saved file path. Pasting into a session requires the Director key (or a matching authenticated Mail session for that pane via the `synth_city_attach_image_to_bridge_session` / `synth_city_paste_bridge_attachment` MCP tools). See the [Agent Bridge API](/api/agent-bridge).
+Paste an image from the clipboard or drag and drop an image onto an attached terminal pane to upload it (up to `BRIDGE_ATTACHMENT_MAX_BYTES`, default 10 MiB; retained `BRIDGE_ATTACHMENT_RETENTION_DAYS`, default 7 days) and send a prompt pointing the agent at the saved file path (**Paste reference** or **Paste and submit**). Listing and deleting stored attachments are available through the [Agent Bridge API](/api/agent-bridge) (and listing via `synth_city_list_bridge_attachments`, while agents can attach/paste for their own bound pane via `synth_city_attach_image_to_bridge_session` and `synth_city_paste_bridge_attachment`).
 
 ## Live sessions in Work context
 
@@ -68,16 +69,16 @@ The displayed order is the grid attachment order, the team-lane slot order, or t
 
 ## New Sessions
 
-The **New Session** dialog starts with a provider choice (requires the Director key when configured) and supports standalone launches across all registered harnesses:
+The **New session** dialog starts with a provider choice (requires the Director key when configured) and launches standalone sessions through `POST /api/v1/agent-bridge/sessions` across all registered harnesses:
 
-- **Claude Code:** plain session, worktree session, or resume session; Anthropic or Amazon Bedrock platform; optional model, reasoning effort, and skip-permissions.
-- **Codex CLI:** new session (`codex --cd <directory>`), resume by session ID or `--last`, fork by session ID or `--last`; OpenAI or Amazon Bedrock platform (passing `model_provider = "amazon-bedrock"` and optional AWS region/profile without collecting AWS secrets); model and profile fields, sandbox, approval policy, web search, prompt seed, and explicit dangerous bypass mode.
+- **Claude Code:** plain session, worktree session, or resume session; Anthropic or Amazon Bedrock platform (with `bedrock_model`, AWS region, and AWS profile on Bedrock) and skip-permissions in the UI dialog. Non-Bedrock `model`, `reasoning_effort`, and initial `prompt` are supported via `POST /api/v1/agent-bridge/sessions` and Teams slot launches rather than the standalone UI dialog.
+- **Codex CLI:** new session (`codex --cd <directory>`), resume by session ID or `--last`, fork by session ID or `--last`; OpenAI or Amazon Bedrock platform (passing `model_provider = "amazon-bedrock"` and optional AWS region/profile without collecting AWS secrets); model and profile fields, reasoning effort, sandbox, approval policy, web search, prompt seed, and explicit dangerous bypass mode.
 - **GitHub Copilot CLI:** new session (`copilot -C <directory>`), resume by session ID or `--continue`; optional model, custom agent, context tier, reasoning effort, plan mode, remote control, prompt seed, and explicit permissive flags.
-- **OpenCode CLI 2+:** new session or exact `--session <ses_...>` resume (`--standalone`), optional `provider/model` and skip-permissions (`--auto`).
-- **Pi:** new session or exact project-local resume with model and prompt options.
-- **Muse Code:** new session or `muse resume <session id>` with model, reasoning effort, and skip-permissions (`--yolo`).
-- **Antigravity CLI:** standalone new session or exact `--conversation <id>` resume with optional model, effort, and `--dangerously-skip-permissions`.
-- **oh-my-pi (isolated test instance only):** **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), using the exact UUIDv7 or absolute session-file path for the same workspace (missing or mismatched files are refused; the stub takes a literal initial prompt and rejects a leading `@`).
+- **OpenCode CLI 2+:** new session or exact `--session <ses_...>` resume (`--standalone`), optional `provider/model`, custom agent, prompt seed, and skip-permissions (`--auto`).
+- **Pi:** new session or resume (use last or exact project-local path/full ID) on OpenRouter with optional model, reasoning effort, and prompt seed.
+- **Muse Code:** standalone plain session in the UI dialog; `muse resume <session id>`, model, reasoning effort, initial prompt, and skip-permissions (`--yolo`) are supported through `POST /api/v1/agent-bridge/sessions` and Teams slot launches rather than the standalone UI dialog.
+- **Antigravity CLI:** standalone new session or exact `--conversation <id>` resume with optional model, reasoning effort, and prompt seed in the UI dialog (`--dangerously-skip-permissions` is supported via `POST /api/v1/agent-bridge/sessions` rather than a standalone UI checkbox).
+- **oh-my-pi (isolated test instance only):** **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), using the exact UUIDv7 or absolute session-file path for the same workspace, with optional model, reasoning effort, and literal initial prompt (missing or mismatched files are refused; the stub rejects a leading `@`).
 
 ## Terminals when agents run as another user
 

@@ -230,10 +230,11 @@ This is separate from the issue's delivery status:
 | Label | Meaning | Appearance |
 | --- | --- | --- |
 | Working | A native turn started and has recent native progress. | Gentle halo pulse; text stays readable. |
-| Waiting for input | The harness shows an unanswered question, trust prompt, or sign-in prompt (notified to Supervisor or Leader). | Attention indicator. |
 | Idle | The native turn finished or was interrupted. The harness can still be running. | Steady. |
 | Stopped | The bound process ended or was suspended. | Steady. |
 | Activity unknown | The binding, provider, log access or fresh observation cannot confirm activity. | Steady. |
+
+Unanswered questions, trust prompts, or sign-in prompts are reported separately as **Waiting for input** (and provider safety refusals as **Blocked: provider refusal**) in the Team Summary card, Overview's **Needs you** panel, and an Agent Mail notice to the Supervisor or Leader, while the member's activity badge shows **Idle**.
 
 The pulse respects the system's reduced-motion preference. Activity is shared
 across an owner's issues; it does not prove which specific issue is being worked
