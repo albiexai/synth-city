@@ -531,14 +531,25 @@ async def test_an_expired_mail_heartbeat_alerts_for_sustained_assigned_work_and_
         ).values(last_seen_at=(start + timedelta(seconds=elapsed)).replace(tzinfo=None)))
         await db.commit()
     await poll(expired + 121)
-    assert [finding.subject for finding in await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "open")] == [
-        f"scope:{seeded.scope_id}:member:{reviewer.id}"]
+    [reviewer_finding] = await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "open")
+    assert reviewer_finding.subject == f"scope:{seeded.scope_id}:member:{reviewer.id}"
+
+    async with ops.maker() as db:
+        db.add(MailTeamMember(
+            identity_key="fixture:ambiguous-reviewer", repo_id=reviewer.repo_id, repo_path=reviewer.repo_path,
+            repo_name=reviewer.repo_name, display_name="Second reviewer identity", participant_kind="team_slot",
+            team_preset_id=seeded.preset_id, team_slot_id=reviewer.team_slot_id,
+        ))
+        await db.commit()
+    await poll(expired + 182)
+    [still_open] = await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "open")
+    assert (still_open.id, still_open.occurrences) == (reviewer_finding.id, reviewer_finding.occurrences)
 
     async with ops.maker() as db:
         item = await db.get(GithubWorkItem, seeded.item_id)
         item.dispatch_status = "merged"
         await db.commit()
-    await poll(expired + 122)
+    await poll(expired + 183)
     assert len(await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "resolved")) == 2
     assert len(await _notices(ops)) == 2
 
@@ -584,6 +595,56 @@ async def test_only_a_known_wake_refusal_alerts_for_an_assigned_member(ops, monk
     assert len(findings) == len(await _notices(ops)) == expected_findings
     assert all(finding.subject == f"scope:{seeded.scope_id}:member:{member.id}" and reason in finding.detail
                for finding in findings)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_replacement_owner_resolves_the_old_findings_without_alerting_on_the_old_member(ops, monkeypatch):
+    from app.services import agent_status_service as status_module
+    from app.services.agent_mail_service import agent_mail_service
+    from app.utils import peer_process
+
+    seeded = await _seed(ops, status="dispatched", pr_number=None)
+    start = datetime(2026, 12, 6, tzinfo=timezone.utc)
+    elapsed = 0
+    monkeypatch.setattr(status_module, "utc_now", lambda: start + timedelta(seconds=elapsed))
+    monkeypatch.setattr(ops.service, "_wake_clock", lambda: elapsed)
+    monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_: True)
+    monkeypatch.setattr(agent_mail_service, "_pid_is_running", lambda *_: True)
+
+    async with ops.maker() as db:
+        previous = await _seed_wake_member(db, seeded.preset_id, 0, "Previous owner", start, wake_enabled=False)
+        previous.updated_at = start.replace(tzinfo=None)
+        item = await db.get(GithubWorkItem, seeded.item_id)
+        item.owner_slot_id = previous.team_slot_id
+        await db.commit()
+    await ops.service.record_assigned_mail_wakes(seeded.scope_id, interval_seconds=60)
+    elapsed = 61
+    await ops.service.record_assigned_mail_wakes(seeded.scope_id, interval_seconds=60)
+    [old_finding] = await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "open")
+    assert old_finding.subject == f"scope:{seeded.scope_id}:member:{previous.id}"
+
+    async with ops.maker() as db:
+        observed_at = start + timedelta(seconds=elapsed)
+        current = await _seed_wake_member(db, seeded.preset_id, 1, "Current owner", observed_at)
+        # Keep the work item on its slot while its Mail identity changes.
+        current.team_slot_id = previous.team_slot_id
+        current.updated_at = observed_at.replace(tzinfo=None)
+        await db.flush()
+        await db.execute(update(MailAgentSession).where(MailAgentSession.member_id == current.id)
+                         .values(team_slot_id=previous.team_slot_id))
+        await db.commit()
+        assert (await agent_mail_service._slot_member(db, previous.team_slot_id)).id == current.id
+        [status] = (await status_module.agent_status_service.for_members(db, [current], activities={})).values()
+        assert status.wake_state == "can_wake"
+
+    elapsed = 62
+    await ops.service.record_assigned_mail_wakes(seeded.scope_id, interval_seconds=60)
+    elapsed = 123
+    await ops.service.record_assigned_mail_wakes(seeded.scope_id, interval_seconds=60)
+    [finding] = await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE)
+    assert (finding.id, finding.status) == (old_finding.id, "resolved")
+    assert len(await _notices(ops)) == 1
 
 
 # ---- detector 4: a poll whose writes were rolled back ----

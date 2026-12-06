@@ -326,6 +326,8 @@ class OperationsHealthService:
 
     async def record_assigned_mail_wakes(self, scope_id: int, interval_seconds: int) -> None:
         """Observe assigned owners and current reviewers without sending a wake."""
+        from app.services.github_verification_service import _latest_member
+
         try:
             async with self._session() as db:
                 preset_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
@@ -350,18 +352,25 @@ class OperationsHealthService:
                         GithubWorkItem.verification_head_sha == GithubRequiredCheckWatch.head_sha,
                     ),
                 ).where(*active_items)
-                members = (await db.scalars(
-                    select(MailTeamMember).join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
+                current_owner = and_(AgentTeamSlot.id.in_(owners), MailTeamMember.id == _latest_member(AgentTeamSlot.id))
+                # Required-check delivery also treats duplicate reviewer identities on a slot as unknown.
+                unique_slots = (select(MailTeamMember.team_slot_id)
+                                .where(MailTeamMember.team_preset_id == preset_id)
+                                .group_by(MailTeamMember.team_slot_id).having(func.count() == 1))
+                resolved = or_(current_owner, MailTeamMember.team_slot_id.in_(unique_slots))
+                assignments = (await db.execute(
+                    select(MailTeamMember, resolved).join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
                     .where(MailTeamMember.participant_kind == "team_slot", MailTeamMember.team_preset_id == preset_id,
                            AgentTeamSlot.preset_id == preset_id, AgentTeamSlot.enabled.is_(True),
-                           or_(MailTeamMember.team_slot_id.in_(owners), MailTeamMember.id.in_(reviewers)))
+                           or_(current_owner, MailTeamMember.id.in_(reviewers)))
                 )).all()
+                members = [member for member, is_resolved in assignments if is_resolved]
                 # Wakeability uses the Mail projection; native activity is unnecessary for this finding.
                 statuses = await agent_status_service.for_members(db, members, activities={})
                 now = self._wake_clock()
                 previous = self._assigned_unwakeable_since.get(scope_id, {})
                 current: dict[int, float] = {}
-                assigned = {f"scope:{scope_id}:member:{member.id}" for member in members}
+                assigned = {f"scope:{scope_id}:member:{member.id}" for member, _ in assignments}
                 healthy: set[str] = set()
                 for member in members:
                     status = statuses.get(member.id)

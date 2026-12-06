@@ -206,6 +206,42 @@ def test_heartbeat_retries_registration_after_an_invalid_success_response(monkey
     assert "private response" not in caplog.text
 
 
+@pytest.mark.invariant
+def test_heartbeat_retries_when_registration_lock_outlasts_its_budget(monkeypatch):
+    from threading import Event, Lock, Thread
+
+    from mcp_shim import agent_mail_server as shim
+
+    registration_lock = Lock()
+    finished = Event()
+    requests = []
+    intervals = []
+
+    def request(*args, **kwargs):
+        requests.append((args, kwargs))
+        return {"ok": False}
+
+    def tick():
+        try:
+            intervals.append(shim._heartbeat_once())
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(shim, "PROVIDER", "codex-cli")
+    monkeypatch.setattr(shim, "_register_lock", registration_lock)
+    monkeypatch.setattr(shim, "HEARTBEAT_REQUEST_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(shim, "_request", request)
+    worker = Thread(target=tick)
+    with registration_lock:
+        worker.start()
+        finished_while_held = finished.wait(2)
+    worker.join(timeout=2)
+
+    assert finished_while_held
+    assert intervals == [shim.HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS]
+    assert requests == []
+
+
 def test_synth_city_reply_only_uses_answer_for_context_requests(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 

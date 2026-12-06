@@ -285,7 +285,14 @@ def _ensure_registered() -> dict:
     # cannot turn this startup probe into a synthetic authenticated session.
     if _UPGRADE_PROBE:
         return {"ok": False, "error": {"code": "upgrade_probe_read_only"}}
-    with _register_lock:
+    outer_deadline = getattr(_request_budget, "deadline", None)
+    if outer_deadline is None:
+        _register_lock.acquire()
+    else:
+        remaining = outer_deadline - time.monotonic()
+        if remaining <= 0 or not _register_lock.acquire(timeout=remaining):
+            return {"ok": False, "error": {"code": "mail_startup_expired"}}
+    try:
         if _state.get("closing"):
             return {"ok": False, "error": {"code": "mail_generation_closing"}}
         payload = {
@@ -304,7 +311,6 @@ def _ensure_registered() -> dict:
         if team_slot_id is not None:
             payload["team_slot_id"] = team_slot_id
         deadline = time.monotonic() + 15.0
-        outer_deadline = getattr(_request_budget, "deadline", None)
         if outer_deadline is not None:
             deadline = min(deadline, outer_deadline)
         delay = 0.25
@@ -334,6 +340,8 @@ def _ensure_registered() -> dict:
             if PROVIDER in _EXTENSION_PROVIDERS and _heartbeat_thread is None and not _heartbeat_stop.is_set():
                 _start_heartbeat_thread()
         return result
+    finally:
+        _register_lock.release()
 
 
 def _heartbeat_once() -> float:
