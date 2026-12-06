@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     # Database settings
     database_url: str = Field(default="sqlite+aiosqlite:///./synth_city.db", repr=False)
 
+    # Installation health settings.
+    installation_layout_path: str | None = None
+    installation_check_interval_seconds: int = Field(default=600, ge=1)
+
     # Process-local admission for the shared factory read projections.
     factory_read_concurrency: int = Field(default=3, ge=1, le=32)
     factory_read_requests_per_second: float = Field(default=4, ge=0.1, le=100)
