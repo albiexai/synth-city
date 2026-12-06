@@ -79,6 +79,9 @@ async def remaining_work_context(item_id: int, response: Response,
                 row.dispatch_status not in _TERMINAL_REPORT_STATUSES or row.leased_workspace_id is not None
                 or row.last_verified_sha != context.source_sha):
             raise HTTPException(status_code=409, detail="progress_context_unavailable")
+        if result.remaining_work_context_basis == "merged_head" and (
+                row.dispatch_status != "merged" or row.leased_workspace_id is not None):
+            raise HTTPException(status_code=409, detail="progress_context_unavailable")
         # The nonce binds this check privately; the response the Leader receives never carries it.
         return result.model_copy(update={"dispatch_nonce": None})
     except CoordinationError as error:

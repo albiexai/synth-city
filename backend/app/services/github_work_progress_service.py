@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.config import settings
 from app.models.database import (
-    AgentTeamPreset, GithubApprovalRequest, GithubBacklogCoordination,
+    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubBacklogCoordination,
     GithubWorkItem, GithubWorkspace, TeamGithubScope,
 )
 from app.models.github_work_progress import GithubWorkProgressSnapshot
@@ -24,6 +24,7 @@ from app.models.github_work_progress_schemas import (
     GithubPublicationObservation, GithubWorkProgressResponse, GithubWorkRemainingView,
 )
 from mcp_shim.work_remaining_protocol import RemainingReport, ReportContext, parse_report, public_generation, report_reason
+from app.services.factory_audit_service import item_attempt
 from app.services.github_client import GithubClientResponseError, github_client
 from app.services.github_coordination_service import hold_code
 from app.services.github_dispatch_service import dispatch_ref_contains_private_binding
@@ -39,6 +40,26 @@ _TERMINAL_REPORT_STATUSES = frozenset((*FINISHED_STATUSES, "closed"))
 _REPO_PART = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 _REF = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}")
 _CACHE_SECONDS = 15
+
+
+async def _merged_heads(db: AsyncSession, item: GithubWorkItem, scope: TeamGithubScope) -> set[str]:
+    """The full head SHAs of the current attempt's recorded merge of its own pull request.
+
+    Every merge writer (the poll, a recovery finalize, the watcher reconciliation) records the merged PR head in
+    the R02 delivery fact. ``last_verified_sha`` is not moved by a recovery merge, so it can name an older head.
+    """
+    if item.pr_number is None:
+        return set()
+    attempt, _, _ = await item_attempt(db, item)
+    artifact = f"{scope.repo_owner}/{scope.repo_name}/pull/{item.pr_number}"
+    facts = (await db.scalars(select(FactoryAuditEvent.context_snapshot).where(
+        FactoryAuditEvent.item_id == item.id, FactoryAuditEvent.event_kind == "delivery_evidence",
+        FactoryAuditEvent.delivery_outcome == "delivered",
+        FactoryAuditEvent.fact_source == "github_pull_request_merged"))).all()
+    return {snapshot["artifact_version"] for snapshot in facts
+            if isinstance(snapshot, dict) and snapshot.get("attempt") == attempt
+            and snapshot.get("artifact") == artifact
+            and isinstance(snapshot.get("artifact_version"), str) and _SHA.fullmatch(snapshot["artifact_version"])}
 
 
 @dataclass(frozen=True)
@@ -451,14 +472,22 @@ class GithubWorkProgressService:
                 source_sha=publication.local_sha, phase=phase)
             basis = "workspace"
         elif (facts_stable and item.dispatch_status in _TERMINAL_REPORT_STATUSES and final_workspace is None
-                and check_head is not None and item.dispatch_nonce and item.owner_slot_id
+                and item.dispatch_nonce and item.owner_slot_id
                 and _base_identity(item, scope) == started_identity):
             # A merged or closed item has no workspace to observe, so the local-sha rule above can never hold.
-            # Its report is bound to the recorded verified head instead; every other binding is unchanged.
-            context = ReportContext(work_item_id=item_id, generation=public_generation(item_id, item.dispatch_nonce),
-                owner_slot_id=item.owner_slot_id, scope_revision=item.active_scope_revision,
-                source_sha=check_head, phase=phase)
-            basis = "recorded_head"
+            # A merged item's report is bound to the head its PR merged at; any other terminal item's report to the
+            # recorded verified head. Two different merged heads for one attempt are ambiguous and bind nothing.
+            merged = await _merged_heads(db, item, scope) if item.dispatch_status == "merged" else set()
+            if merged:
+                source_sha, source_basis = (merged.pop(), "merged_head") if len(merged) == 1 else (None, None)
+            else:
+                source_sha, source_basis = check_head, "recorded_head"
+            if source_sha is not None:
+                context = ReportContext(work_item_id=item_id,
+                    generation=public_generation(item_id, item.dispatch_nonce),
+                    owner_slot_id=item.owner_slot_id, scope_revision=item.active_scope_revision,
+                    source_sha=source_sha, phase=phase)
+                basis = source_basis
         issue_url = (f"https://github.com/{scope.repo_owner}/{scope.repo_name}/issues/{item.issue_number}#work-remaining"
                      if all(_REPO_PART.fullmatch(part or "") and part not in {".", ".."}
                             for part in (scope.repo_owner, scope.repo_name)) else None)
