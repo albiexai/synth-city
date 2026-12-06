@@ -234,7 +234,7 @@ This is separate from the issue's delivery status:
 | Stopped | The bound process ended or was suspended. | Steady. |
 | Activity unknown | The binding, provider, log access or fresh observation cannot confirm activity. | Steady. |
 
-Unanswered questions, trust prompts, or sign-in prompts are reported separately as **Waiting for input** (and provider safety refusals as **Blocked: provider refusal**) in the Team Summary card, Overview's **Needs you** panel, and an Agent Mail notice to the Supervisor or Leader, while the member's activity badge shows **Idle**.
+Unanswered questions, trust prompts, or sign-in prompts are reported separately as **Waiting for input** in the Team Summary card and Overview's **Needs you** panel, and trigger a **Waiting for input** Agent Mail notice to the Supervisor (or the Leader when no Supervisor is configured), while the member's activity badge shows **Idle**. Provider safety refusals appear as **Blocked: provider refusal** in the Team Summary card (and under **Waiting for input** in Overview's **Needs you** panel) and send a **Provider refusal** Agent Mail notice to the Supervisor and Leader when present.
 
 The pulse respects the system's reduced-motion preference. Activity is shared
 across an owner's issues; it does not prove which specific issue is being worked

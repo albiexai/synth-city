@@ -40,7 +40,7 @@ Live terminal streaming runs over a WebSocket PTY relay (`tmux attach-session`) 
 
 - **Read-only attach and preview** require no Director key.
 - **Interactive terminal mode and killing a session** strictly require the Director key (`X-Synth-City-Operator-Token`); Agent Mail session tokens cannot enable interactive mode or kill sessions.
-- **Spawning a session and pasting image attachments** require the Director key in the UI. Via the API, a qualifying authenticated MCP Mail session may spawn a `plain` session in its own repository without launch overrides (other modes, repositories, or overrides return `403 operator_spawn_override_required`), or paste an image attachment into its own bound pane.
+- **Spawning a session and pasting image attachments** require the Director key in the UI. Via the API, a qualifying authenticated MCP Mail session may spawn a `plain` session for its own provider in its own repository without launch overrides (other providers, modes, repositories, or overrides return `403 operator_spawn_override_required`), or paste an image attachment into its own bound pane.
 
 ## Image attachments
 
@@ -78,7 +78,7 @@ The **New session** dialog starts with a provider choice (requires the Director 
 - **Pi:** new session or resume (use last or exact project-local path/full ID) on OpenRouter with optional model, reasoning effort, and prompt seed.
 - **Muse Code:** standalone plain session in the UI dialog; `muse resume <session id>`, model, reasoning effort, initial prompt, and skip-permissions (`--yolo`) are supported through `POST /api/v1/agent-bridge/sessions` and Teams slot launches rather than the standalone UI dialog.
 - **Antigravity CLI:** standalone new session or exact `--conversation <id>` resume with optional model, reasoning effort, and prompt seed in the UI dialog (`--dangerously-skip-permissions` is supported via `POST /api/v1/agent-bridge/sessions` rather than a standalone UI checkbox).
-- **oh-my-pi (isolated test instance only):** **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), using the exact UUIDv7 or absolute session-file path for the same workspace, with optional model, reasoning effort, and literal initial prompt (missing or mismatched files are refused; the stub rejects a leading `@`).
+- **oh-my-pi (isolated test instance only):** **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), using the exact UUIDv7 or absolute session-file path for the same workspace, with the fixed stub model (`kitstub/stub`, read-only in the UI), optional reasoning effort, and a literal initial prompt (missing or mismatched files are refused, non-stub models fail with `omp_real_provider_unavailable`, and the stub rejects a leading `@`).
 
 ## Terminals when agents run as another user
 
