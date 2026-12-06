@@ -19,6 +19,7 @@ from app.models.database import AgentTeamPreset, AgentTeamSlot, TeamGithubScope
 from app.services.github_client import GithubClient
 from app.services.installation import engine
 from app.services.installation.checks import git_github, harnesses, multi_user, scopes
+from app.services.provider_readiness_service import ANTIGRAVITY_UNPROVEN_GATES
 from app.services.installation.layout import InstallationLayout, LayoutResult
 from app.utils.path_utils import _scope_home, get_user_home
 
@@ -278,6 +279,64 @@ async def test_dedicated_unreadable_evidence_is_unknown(database, tmp_path, monk
     finally:
         evidence.parent.chmod(0o700)
         evidence.chmod(0o600)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "relative", "installed"), [
+    ("muse-cli", ".config/muse/settings.json", ("pass", None)),
+    ("antigravity-cli", ".gemini/config/mcp_config.json", ("fail", ANTIGRAVITY_UNPROVEN_GATES[0])),  # by design
+])
+async def test_dedicated_agent_mail_judges_the_settings_it_read(database, tmp_path, monkeypatch, provider, relative,
+                                                                installed):
+    """V1 on #2110: a settings read that fails is unknown, not "not installed"; a missing or readable file still judges."""
+    from app.services import agent_mail_install_service as mail
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    monkeypatch.delenv("MUSE_CONFIG_DIR", raising=False)
+    dedicated_agent(monkeypatch, agent)
+    await team(database, (provider, "builder", None))
+    evidence = agent / relative
+
+    async def outcome():
+        [row] = await harnesses._agent_mail(context(database, tmp_path, "dedicated"))
+        assert row.subject == f"provider:{provider}"
+        return row.state, row.evidence.get("reason")
+
+    def install():
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        if provider == "muse-cli":
+            evidence.write_text(json.dumps({
+                "mcpServers": {mail.MCP_SERVER_NAME: mail._muse_mcp_entry()},
+                "hooks": {event: [mail._muse_hook_entry(slug)] for event, slug in mail.MUSE_MAIL_HOOK_EVENTS.items()},
+            }), encoding="utf-8")
+            return
+        hooks = {}
+        mail._set_antigravity_hooks(hooks, True)
+        evidence.write_text(json.dumps({"mcpServers": {mail.ANTIGRAVITY_MCP_SERVER_KEY: mail._antigravity_mcp_entry()}}),
+                            encoding="utf-8")
+        (evidence.parent / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
+
+    missing = await outcome()
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text("{}", encoding="utf-8")
+    readable = await outcome()  # readable, without Agent Mail
+    install()
+    assert await outcome() == installed
+    assert missing == readable and readable[0] == "fail" and readable != installed
+    real_read_text = Path.read_text
+
+    def failing_read(path, *args, **kwargs):
+        if path == evidence:
+            raise OSError(5, "Input/output error")
+        return real_read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", failing_read)
+        assert await outcome() == ("unknown", "settings could not be read")
+    evidence.unlink()
+    evidence.mkdir()  # a folder where the settings file belongs
+    assert await outcome() == ("unknown", "settings could not be read")
 
 
 @pytest.mark.asyncio

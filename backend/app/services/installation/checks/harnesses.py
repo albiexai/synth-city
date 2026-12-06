@@ -205,17 +205,28 @@ def _claude_agent_mail() -> SimpleNamespace:
 
 def _file_agent_mail(provider: str) -> SimpleNamespace:
     """Muse and Antigravity readiness from their configuration files alone; whether the binary is installed is
-    ``harness.binary``'s result."""
+    ``harness.binary``'s result. Each file is read once and the verdict comes from what was read, so a read that fails
+    raises ``ValueError`` instead of looking like a missing installation; a missing file is an empty document."""
     from app.services import agent_mail_install_service as mail
 
     if provider == "muse-cli":
-        hooks = mail.installed_muse_hooks()
-        return SimpleNamespace(muse_cli_available=True, muse_mcp_installed=mail.muse_mcp_installed(),
-                               muse_hooks_missing=[event for event in mail.MUSE_MAIL_HOOK_EVENTS if event not in hooks])
-    hooks = mail.installed_antigravity_hooks()
-    return SimpleNamespace(antigravity_cli_available=True, antigravity_mcp_installed=mail.antigravity_mcp_installed(),
+        settings = mail._load_muse_settings()
+        entry = settings.get("mcpServers", {}).get(mail.MCP_SERVER_NAME)
+        hooks = settings.get("hooks", {})
+        installed = [event for event, slug in mail.MUSE_MAIL_HOOK_EVENTS.items()
+                     if any(mail._muse_hook_group_is_current(group, slug) for group in hooks.get(event, []) or [])]
+        return SimpleNamespace(muse_cli_available=True,
+                               muse_mcp_installed=isinstance(entry, dict) and mail.shim_path() in entry.get("args", []),
+                               muse_hooks_missing=[event for event in mail.MUSE_MAIL_HOOK_EVENTS if event not in installed])
+    servers = mail._load_antigravity_mcp().get("mcpServers", {})
+    hooks = mail._load_antigravity_hooks()
+    installed = [event for event in mail.ANTIGRAVITY_MAIL_HOOKS
+                 if mail._antigravity_has_ours(event, mail._antigravity_event_entries(hooks, event))]
+    return SimpleNamespace(antigravity_cli_available=True,
+                           antigravity_mcp_installed=any(mail._is_our_antigravity_entry(servers.get(key))
+                                                         for key in mail._ANTIGRAVITY_MCP_KEYS),
                            antigravity_hooks_missing=[event for event in mail.ANTIGRAVITY_MAIL_HOOKS
-                                                      if event not in hooks])
+                                                      if event not in installed])
 
 
 def _agent_mail_fix(ctx: CheckContext, provider: str) -> Fix:
@@ -245,7 +256,11 @@ async def _agent_mail(ctx: CheckContext) -> list[Reading]:
         if provider == "claude-code":
             status = await asyncio.to_thread(_in_home, home, _claude_agent_mail)
         elif home is not None:
-            status = await asyncio.to_thread(_in_home, home, lambda: _file_agent_mail(provider))
+            try:
+                status = await asyncio.to_thread(_in_home, home, lambda: _file_agent_mail(provider))
+            except ValueError:  # the settings exist but could not be read or understood: no verdict either way
+                return Reading("unknown", "The harness's Agent Mail settings could not be read",
+                               {"reason": "settings could not be read"})
         else:
             if not shared:
                 shared.append(await asyncio.to_thread(asyncio.run, get_install_status()))
