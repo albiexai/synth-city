@@ -283,6 +283,7 @@ async def test_dedicated_unreadable_evidence_is_unknown(database, tmp_path, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("provider", "relative", "installed"), [
+    ("claude-code", ".claude/settings.json", ("pass", None)),
     ("muse-cli", ".config/muse/settings.json", ("pass", None)),
     ("antigravity-cli", ".gemini/config/mcp_config.json", ("fail", ANTIGRAVITY_UNPROVEN_GATES[0])),  # by design
 ])
@@ -303,8 +304,15 @@ async def test_dedicated_agent_mail_judges_the_settings_it_read(database, tmp_pa
         assert row.subject == f"provider:{provider}"
         return row.state, row.evidence.get("reason")
 
-    def install():
+    async def install():
         evidence.parent.mkdir(parents=True, exist_ok=True)
+        if provider == "claude-code":  # the real installer, writing into the agent home
+            token = _scope_home.set(agent)
+            try:
+                await mail.apply_claude_code_install(None)
+            finally:
+                _scope_home.reset(token)
+            return
         if provider == "muse-cli":
             evidence.write_text(json.dumps({
                 "mcpServers": {mail.MCP_SERVER_NAME: mail._muse_mcp_entry()},
@@ -321,7 +329,7 @@ async def test_dedicated_agent_mail_judges_the_settings_it_read(database, tmp_pa
     evidence.parent.mkdir(parents=True)
     evidence.write_text("{}", encoding="utf-8")
     readable = await outcome()  # readable, without Agent Mail
-    install()
+    await install()
     assert await outcome() == installed
     assert missing == readable and readable[0] == "fail" and readable != installed
     real_read_text = Path.read_text
@@ -337,6 +345,42 @@ async def test_dedicated_agent_mail_judges_the_settings_it_read(database, tmp_pa
     evidence.unlink()
     evidence.mkdir()  # a folder where the settings file belongs
     assert await outcome() == ("unknown", "settings could not be read")
+
+
+@pytest.mark.asyncio
+async def test_dedicated_onboarding_signal_must_be_readable(database, tmp_path, monkeypatch):
+    """V2 on #2110: a signal that exists but cannot be read as a regular file is unknown; the launch gate stays False."""
+    from app.services.providers import antigravity_cli
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    dedicated_agent(monkeypatch, agent)
+    await team(database, ("antigravity-cli", "builder", None))
+    signal = agent / ".gemini/antigravity-cli/cache/onboarding.json"
+
+    async def outcome():
+        [row] = await harnesses._login(context(database, tmp_path, "dedicated"))
+        assert row.subject == "provider:antigravity-cli"
+        launch_gate = harnesses._in_home(agent, antigravity_cli.antigravity_onboarding_complete)
+        return row.state, row.evidence.get("reason"), launch_gate
+
+    assert await outcome() == ("fail", None, False)  # missing
+    signal.parent.mkdir(parents=True)
+    signal.write_text(json.dumps({"onboardingComplete": False}), encoding="utf-8")
+    assert await outcome() == ("fail", None, False)
+    signal.write_text(json.dumps({"onboardingComplete": True}), encoding="utf-8")
+    assert await outcome() == ("pass", None, True)
+    unreadable = ("unknown", "onboarding signal could not be read", False)
+    with monkeypatch.context() as patch:
+        patch.setattr(antigravity_cli.os, "read", lambda fd, size: (_ for _ in ()).throw(OSError(5, "I/O error")))
+        assert await outcome() == unreadable
+    target = signal.with_name("elsewhere.json")
+    signal.rename(target)
+    signal.symlink_to(target)  # refused, never followed
+    assert await outcome() == unreadable
+    signal.unlink()
+    signal.mkdir()  # a folder where the signal belongs
+    assert await outcome() == unreadable
 
 
 @pytest.mark.asyncio

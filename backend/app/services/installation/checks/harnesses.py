@@ -172,13 +172,17 @@ def _login_file(provider: str) -> Path | None:
 
 
 async def _login(ctx: CheckContext) -> list[Reading]:
-    from app.services.providers.antigravity_cli import antigravity_onboarding_complete
+    from app.services.providers.antigravity_cli import antigravity_onboarding_state
 
     async def judge(provider: str, home: Path | None) -> Reading:
         if (unreadable := await _unreadable_evidence(home, provider, "login")) is not None:
             return unreadable
         if provider == "antigravity-cli":
-            if await asyncio.to_thread(_in_home, home, antigravity_onboarding_complete):
+            complete = await asyncio.to_thread(_in_home, home, antigravity_onboarding_state)
+            if complete is None:
+                return Reading("unknown", "The Antigravity onboarding signal could not be read",
+                               {"reason": "onboarding signal could not be read"})
+            if complete:
                 return Reading("pass", "Antigravity onboarding is complete")
             return Reading("fail", "Antigravity onboarding is not complete",
                            fix=Fix(kind="info", text="Run agy once as the agent user and finish onboarding."))
@@ -200,6 +204,37 @@ def _claude_agent_mail() -> SimpleNamespace:
                if any(mail._hook_is_current(hook, event, slug) for hook in installed)}
     server = asyncio.run(mail.mcp_service.get_server(mail.MCP_SERVER_NAME, "user"))
     return SimpleNamespace(claude_code_mcp_installed=server is not None,
+                           claude_code_hooks_missing=[event for event in mail.MAIL_HOOK_EVENTS if event not in current])
+
+
+def _read_settings(path: Path) -> dict:
+    """One read of a JSON settings file: a missing file is an empty document; a failed read or parse raises
+    ``ValueError``."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"could not read {path.name}") from exc
+    if not isinstance(document, dict):
+        raise ValueError(f"{path.name} is not a JSON object")
+    return document
+
+
+def _claude_file_agent_mail() -> SimpleNamespace:
+    """Claude Code readiness from one read of its settings and its user config, the files the shared readers use."""
+    from app.services import agent_mail_install_service as mail
+    from app.utils.path_utils import get_claude_user_config_file, get_claude_user_settings_file
+
+    settings = _read_settings(get_claude_user_settings_file())
+    config = _read_settings(get_claude_user_config_file())
+    hooks = [hook for hook in mail.hook_service._iter_hooks_from_settings(settings.get("hooks", {}), "user")
+             if hook.type == "command" and hook.command
+             and (mail._HOOK_URL_MARKER in hook.command or mail._managed_question_command(hook.command))]
+    current = {event for event, slug in mail.MAIL_HOOK_EVENTS.items()
+               if any(mail._hook_is_current(hook, event, slug) for hook in hooks)}
+    servers, _scoped = mail.mcp_service._user_mcp_locations(config, None)
+    return SimpleNamespace(claude_code_mcp_installed=servers.get(mail.MCP_SERVER_NAME) is not None,
                            claude_code_hooks_missing=[event for event in mail.MAIL_HOOK_EVENTS if event not in current])
 
 
@@ -253,11 +288,12 @@ async def _agent_mail(ctx: CheckContext) -> list[Reading]:
                            {"reason": "requires running as the agent user"}, _agent_mail_fix(ctx, provider))
         if (unreadable := await _unreadable_evidence(home, provider, "agent_mail")) is not None:
             return unreadable
-        if provider == "claude-code":
-            status = await asyncio.to_thread(_in_home, home, _claude_agent_mail)
+        if provider == "claude-code" and home is None:
+            status = await asyncio.to_thread(_claude_agent_mail)
         elif home is not None:
+            read = _claude_file_agent_mail if provider == "claude-code" else lambda: _file_agent_mail(provider)
             try:
-                status = await asyncio.to_thread(_in_home, home, lambda: _file_agent_mail(provider))
+                status = await asyncio.to_thread(_in_home, home, read)
             except ValueError:  # the settings exist but could not be read or understood: no verdict either way
                 return Reading("unknown", "The harness's Agent Mail settings could not be read",
                                {"reason": "settings could not be read"})
