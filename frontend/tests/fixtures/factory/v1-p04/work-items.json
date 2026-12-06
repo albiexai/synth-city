@@ -182,8 +182,8 @@
           },
           "waiting": {
             "actor": "unknown",
-            "reason_code": "checks_running",
-            "summary": "Checks are being verified."
+            "reason_code": "no_head_recorded",
+            "summary": "No verification head is recorded yet."
           },
           "workspace": null
         }

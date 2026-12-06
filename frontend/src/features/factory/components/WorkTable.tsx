@@ -5,7 +5,7 @@ import { GithubLink } from "./GithubLink";
 import { RelativeTime } from "./RelativeTime";
 import { PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "./ScopeEffortLimit";
 import { anchor } from "./styles";
-import { waitingActorLabel } from "../waitingActor";
+import { waitingPhrase } from "../waitingActor";
 
 const STATE_STYLE: Record<WorkProjection["category"], string> = {
   attention: "border-destructive/60 text-destructive",
@@ -22,7 +22,7 @@ const STATE_STYLE: Record<WorkProjection["category"], string> = {
 // "Waiting for" is shown only while the work is not finished and someone is awaited.
 function waitingText(work: WorkProjection) {
   if (!work.waiting || work.category === "finished" || work.display_state) return null;
-  return `Waiting for ${waitingActorLabel(work.waiting.actor)}: ${work.waiting.summary}`;
+  return waitingPhrase(work.waiting);
 }
 
 /** The state word of one item (#1905). A held item names the issue that it waits for, as a link. */
