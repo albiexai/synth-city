@@ -182,10 +182,14 @@ describe("data the page cannot verify", () => { // invariant
     const read: Read = {};
     open(read);
     await screen.findByRole("region", { name: "Secrets" });
+    expect(screen.getByText(/layout file \/etc\/synth-city\/layout\.toml/)).toBeInTheDocument();
     read.readStatus = 401;
     fireEvent.click(screen.getByRole("button", { name: "Check now" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Enter the Director key to continue.");
     expect(screen.queryByRole("region", { name: "Secrets" })).not.toBeInTheDocument();
+    // #2135: the header line (mode and layout file) goes with the checks, not only the check list.
+    expect(screen.queryByText(/layout file \/etc\/synth-city\/layout\.toml/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Dedicated mode/)).not.toBeInTheDocument();
   });
 
   it("removes the settings after a refused reread", async () => {
@@ -208,5 +212,12 @@ describe("Settings in force when .env is not usable", () => { // invariant
   ] as const)("says so when the file is %s", async (dotenv, invalid_fields, text) => {
     open({ settings: { ...SETTINGS, dotenv, invalid_fields: [...invalid_fields], restart_needed: 0 } }, "/installation?tab=settings");
     expect(await screen.findByRole("status")).toHaveTextContent(text);
+  });
+
+  it("lets long refused field names wrap (#2135)", async () => {
+    const names = ["github_continuation_proposal_expiry_seconds", "port"];
+    open({ settings: { ...SETTINGS, dotenv: "invalid", invalid_fields: names, restart_needed: 0 } }, "/installation?tab=settings");
+    const status = await screen.findByRole("status");
+    expect(within(status).getByText(names.join(", "))).toHaveClass("break-all");
   });
 });

@@ -64,6 +64,40 @@ for (const theme of ['light', 'dark'] as Theme[]) {
   })
 }
 
+// #2135: a refused field name longer than the banner is wide wraps inside it instead of running past its edge.
+test('@active a long refused field name wraps inside its banner at 390 px', async ({ page }) => {
+  const long = 'github_continuation_proposal_expiry_seconds'
+  await page.route('**/api/v1/installation/checks', route => route.fulfill({ json: checks() }))
+  await page.route('**/api/v1/installation/settings', route => route.fulfill({
+    json: { ...settings(), dotenv: 'invalid', invalid_fields: [long, 'port'], restart_needed: 0 } }))
+  await page.goto('/installation?tab=settings')
+  const banner = page.getByRole('status').filter({ hasText: 'would refuse' })
+  const names = banner.getByText(`${long}, port`)
+  await expect(names).toBeVisible()
+  const [inner, outer] = [await names.boundingBox(), await banner.boundingBox()]
+  expect(inner && outer, 'both boxes are measured').toBeTruthy()
+  expect(inner!.x + inner!.width, 'the names end inside the banner').toBeLessThanOrEqual(outer!.x + outer!.width + 0.5)
+  await expectNoSidewaysScroll(page)
+})
+
+// #2135: after a refused reread, the header line (mode and layout file) is removed with the checks.
+test('@active a refused reread removes the header line', async ({ page, guard }) => {
+  guard.expectStatus('GET', /\/api\/v1\/installation\/checks$/, 401)  // the refusal this test serves
+  let refused = false
+  await page.route('**/api/v1/installation/checks/refresh', route => route.fulfill({ json: { results: [] } }))
+  await page.route('**/api/v1/installation/checks', route => refused
+    ? route.fulfill({ status: 401, json: { detail: 'operator_token_required' } })
+    : route.fulfill({ json: checks() }))
+  await page.route('**/api/v1/installation/settings', route => route.fulfill({ json: settings() }))
+  await page.goto('/installation')
+  const header = page.getByText(/layout file \/etc\/synth-city\/layout\.toml/)
+  await expect(header).toBeVisible()
+  refused = true
+  await page.getByRole('button', { name: 'Check now' }).click()
+  await expect(page.getByRole('alert')).toContainText('Enter the Director key to continue.')
+  await expect(header).toHaveCount(0)
+})
+
 test('@active the Installation entry is in the main navigation', async ({ page }) => {
   await serve(page)
   await page.goto('/')
