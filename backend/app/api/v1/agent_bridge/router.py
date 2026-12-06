@@ -285,12 +285,6 @@ async def _project_mail_wake_state(
             }:
                 status.wake_state = "cannot_wake"
                 status.wake_reason = pane["mail_wake_reason"]
-        elif pane["mail_wake_reason"] == "wake_target_stale":
-            # This reason is specific to the pane. Other panes can share the member status.
-            status = status.model_copy(update={
-                "wake_state": "cannot_wake",
-                "wake_reason": "wake_target_stale",
-            })
         pane["agent_status"] = status.model_dump(mode="json")
     return projected
 

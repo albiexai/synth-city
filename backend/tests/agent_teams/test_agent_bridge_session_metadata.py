@@ -232,6 +232,7 @@ async def test_agent_bridge_mail_projection_marks_stale_binding_without_mutation
             mailbox_status="connected",
             last_seen_at=now if stale_observation else now - timedelta(hours=2),
             capability_token_hash=agent_mail_service.hash_capability_token("stale-secret"),
+            wake_enabled=True,
             bound_pane_pid=8000,
             bound_pane_proc_start="old-start",
         )
@@ -255,7 +256,8 @@ async def test_agent_bridge_mail_projection_marks_stale_binding_without_mutation
     assert projected[0]["mail_wake_reason"] == "wake_target_stale"
     assert projected[0]["agent_status"]["session_state"] == "online"
     assert projected[0]["agent_status"]["wake_state"] == "cannot_wake"
-    assert projected[0]["agent_status"]["wake_reason"] == "wake_target_stale"
+    expected_member_reason = "wake_target_stale" if stale_observation else "wake_target_unbound"
+    assert projected[0]["agent_status"]["wake_reason"] == expected_member_reason
     assert projected[0]["mail_mcp_session_id"] is None
     assert projected[0]["mail_wake_target"] is None
     assert observed.last_seen_at == before
