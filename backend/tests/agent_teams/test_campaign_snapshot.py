@@ -1428,12 +1428,40 @@ async def test_ci_share_measures_only_the_recorded_cohort_and_reports_its_covera
         assert (side.share, side.coverage) == (None, "unavailable")
         assert "ci_time_not_measured_for_item" in side.unknown_reasons
 
-    # A missing check identity for an otherwise substantial cohort cannot be hidden behind partial coverage.
-    db.add(_ci_run(world, 30, pr=100 + measured[0], head="b" * 40))
+    # Each gapped item still has some placed CI. An unmatched check or a clipped check makes the whole item
+    # unsuitable for the share, including its already credited CI and its item time.
+    gapped, clean = measured[:3], measured[3:]
+    for issue in gapped[:2]:
+        db.add(_ci_run(world, 30 + issue, pr=100 + issue, head="b" * 40, queued=65, completed=90))
+        db.add(_ci_run(world, 50 + issue, pr=100 + issue, queued=65, completed=90))
+    db.add(_ci_run(world, 50 + gapped[2], pr=100 + gapped[2], queued=105, completed=140))
     await db.commit()
-    unreconciled = (await build([*measured, unmeasured])).ci.item_time_share
-    assert unreconciled.value is None
-    assert "required_checks_not_reconciled_with_attempt_intervals" in unreconciled.unknown_reasons
+
+    for clean_count, gap_items, value, reason in (
+        (7, gapped[:1], 0.25, None),
+        (7, gapped[-1:], 0.25, None),
+        (3, gapped[:2], None, "small_sample"),
+        (6, gapped, None, "ci_check_gaps_too_many"),
+        (6, gapped[1:], 0.25, None),  # exactly 25% excluded remains eligible
+    ):
+        snapshot = await build([*clean[:clean_count], *gap_items])
+        sample = snapshot.ci.item_time_share
+        assert (sample.coverage, sample.sample_count, sample.unknown_count, sample.excluded_count) == (
+            "partial", clean_count, 0, len(gap_items))
+        assert "required_checks_not_reconciled_with_attempt_intervals" in sample.unknown_reasons
+        if reason:
+            assert sample.value is None
+            assert reason in sample.unknown_reasons
+        else:
+            assert sample.value == pytest.approx(value)
+            assert "ci_check_gaps_too_many" not in sample.unknown_reasons
+        assert next(row.ci_share for row in snapshot.repositories if row.repo == "o/a1") == sample
+
+    db.add(_ci_run(world, 90, pr=100 + clean[0], observed=AS_OF + timedelta(seconds=1)))
+    await db.commit()
+    earlier = (await build([*clean[:7], gapped[0]])).ci.item_time_share
+    assert earlier.value is None
+    assert "required_check_evidence_after_cutoff" in earlier.unknown_reasons
 
 
 @pytest.mark.invariant

@@ -116,7 +116,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v21 (#2019): campaign progress separates closed issues without delivery from the in-scope totals.
 # v23 (#2038): CI share can report a partial cohort against credited required-check stages.
 # v24 (#2036): required-check completion, review intervals and current deferrals.
-CALCULATION_VERSION = "campaign-snapshot-v24"
+# v25 (#2115): CI share excludes timed items with locally reconciled evidence gaps.
+CALCULATION_VERSION = "campaign-snapshot-v25"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -228,7 +229,6 @@ class TimeWentSection(BaseModel):
     _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
     _rankings_without_queue: CampaignBottlenecks | None = PrivateAttr(default=None)  # #1853: never serialized
     _member_stages: dict | None = PrivateAttr(default=None)  # #1570: never serialized
-    _required_check_members: set[tuple[str, int]] = PrivateAttr(default_factory=set)
 
     @property
     def total_exact(self) -> Fraction | None:
@@ -617,11 +617,12 @@ def cached_snapshot(campaign_id: int) -> Snapshot | None:
 
 
 def _sample(name: str, unit: str, value: float | None, sample_count: int, *, source: str,
-            reasons: list[str] | None = None, coverage: str = "full", unknown: int | None = None) -> FactoryMetricSample:
+            reasons: list[str] | None = None, coverage: str = "full", unknown: int | None = None,
+            excluded: int = 0) -> FactoryMetricSample:
     reasons = sorted(set(reasons or []))  # #1565: a reason once, also when two recorders give the same one
     unknown = unknown if unknown is not None else (1 if value is None else 0)
     return FactoryMetricSample(name=name, counting_unit=unit, value=value, sample_count=sample_count,
-                               unknown_count=unknown, unknown_reasons=reasons, source=source,
+                               unknown_count=unknown, excluded_count=excluded, unknown_reasons=reasons, source=source,
                                coverage=coverage, calculation_version=CALCULATION_VERSION)
 
 
@@ -1096,11 +1097,12 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
     item_time = await _item_time(db, campaign, list(members), facts, coverage, as_of,
                                  gaps + delivery_gaps, label, spans, span_members,
                                  pull_facts=pull_facts, item_bands=item_bands, marker=marker)
-    time_went, bottlenecks, wait_durations, placed_required_runs = await _time_went(
+    time_went, bottlenecks, wait_durations, required_check_placement = await _time_went(
         db, campaign, list(members), coverage, as_of, gaps, collected=collected,
         **({} if queue_pieces is None else {"queue_pieces": queue_pieces}), **({} if marker is _READ else {"marker": marker}))
     scoped = {} if only is None else {"only": only}
-    ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs, **scoped)
+    ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went,
+                            required_check_placement, **scoped)
     ready = None
     if known:
         ready = bool(members or membership.departures) and not campaign_progress.remaining
@@ -1497,10 +1499,17 @@ def _marker_stage(row) -> str | None:
     return row.stage if row.group == "process" and row.stage in ("review", "required_check") else None
 
 
+@dataclass
+class _RequiredCheckPlacement:
+    runs_by_member: dict[tuple[str, int], Counter[RequiredRunKey]]
+    gapped_members: set[tuple[str, int]]
+    process_usable: bool
+
+
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
                      gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None,
                      queue_pieces: list | None = None, marker=_READ
-                     ) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
+                     ) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], _RequiredCheckPlacement]:
     """The campaign members' attempt time, split by the stage engine and summed; it reconciles with item time.
 
     A member whose attempts come from two overlapping item lifetimes (two rows tracking one issue) is ambiguous and
@@ -1534,16 +1543,14 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     ranking_attempts = []
     wait_durations: list[float] = []
     gapped: list[tuple[int, list[tuple[datetime, datetime]]]] = []  # #1564: each attempt's unaccounted spans
-    placed_required_runs: Counter[RequiredRunKey] = Counter()
-    required_check_members = set()
+    placed_required_runs: dict[tuple[str, int], Counter[RequiredRunKey]] = defaultdict(Counter)
     member_stages: dict[tuple[str, int], list[tuple[datetime, datetime, dict[str, float]]]] = {}  # #1570
     for attempt in attempts:
         wait_durations.extend((span.end - span.start).total_seconds() for span in attempt.intervals
                               if _is_decision_wait(span))
-        placed_required_runs.update(attempt.placed_required_runs)
         member = member_items[attempt.item_id]
         if attempt.placed_required_runs:
-            required_check_members.add(member)
+            placed_required_runs[member].update(attempt.placed_required_runs)
         result = breakdown(attempt.window, attempt.intervals)
         gapped.append((attempt.item_id, result.gaps))
         summed = dict.fromkeys((*_RECORDED_MARKER_STAGES, "total"), 0.0)
@@ -1586,6 +1593,16 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         elif earliest is not None and _naive_utc(entry.started_at) > earliest:
             group_coverage[group] = "partial"  # what was recorded is kept, as a lower bound
             reasons.add(f"{measure}: recording_started_late")
+    # A recorded check loss can be assigned to an item. Other process losses or recorder gaps cannot be
+    # repaired by excluding an individual member from the CI share.
+    process_usable = group_coverage["process"] == "full"
+    check_gap_members = set()
+    for event in lost:
+        if _LOST_GROUP.get(event.source) == "process":
+            if event.source == "required_check" and (member := member_items.get(event.item_id)) is not None:
+                check_gap_members.add(member)
+            else:
+                process_usable = False
     # Evidence the collector couldn't place makes the group it would have fed a lower bound (V1 review 119).
     for group in sorted({_LOST_GROUP[u.source] for u in lost if u.source in _LOST_GROUP}):
         if group_coverage[group] == "full":
@@ -1616,7 +1633,6 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     section._total_exact = total_exact if known else None
     section._factory_results = factory_results if known else None
     section._member_stages = member_stages if known else None
-    section._required_check_members = required_check_members
     # The waiting denominator needs the whole population: every member timed, the membership read complete and no
     # earlier attempt possibly missing (V1 reviews 523, 527). The waiting group's coverage already carries its own
     # recording gaps and unplaced waits; process-only gaps don't bear on it.
@@ -1632,7 +1648,9 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         section._rankings_without_queue = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
                                                             group_coverage=group_coverage,
                                                             unknown_reasons=section.unknown_reasons)
-    return section, rankings, wait_durations, placed_required_runs
+    placement = _RequiredCheckPlacement(placed_required_runs, check_gap_members,
+                                        process_usable and not review_timing_gaps)
+    return section, rankings, wait_durations, placement
 
 
 def _p85(values: list[float]) -> float:
@@ -2652,9 +2670,22 @@ async def _scope_repositories(db) -> dict[str, str]:
         .where(FactoryContextKey.key_kind == "scope", FactoryContextKey.retired_at.is_(None)))).all()}
 
 
+@dataclass
+class _RequiredCheckObservations:
+    runs_by_member: dict[tuple[str, int], Counter[RequiredRunKey]] = field(default_factory=lambda: defaultdict(Counter))
+    ambiguous_member: bool = False
+    after_cutoff: bool = False
+
+    def record(self, candidates: set[tuple[str, int]], key: RequiredRunKey) -> None:
+        if len(candidates) == 1:
+            self.runs_by_member[next(iter(candidates))][key] += 1
+        else:
+            self.ambiguous_member = True
+
+
 async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
                            began: datetime, as_of: datetime, only: str | None = None
-                           ) -> tuple[list[Row], list[StatusRun], int, int, bool]:
+                           ) -> tuple[list[Row], list[StatusRun], int, int, _RequiredCheckObservations]:
     """Use the tracked PR, earlier watched PRs and durable deliveries. A run has one recorded scope and PR."""
     items = (await db.execute(
         select(TeamGithubScope.id.label("scope_id"), TeamGithubScope.repo_owner, TeamGithubScope.repo_name,
@@ -2690,7 +2721,8 @@ async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
                              .where(GithubCheckRunHistory.scope_id.in_(scopes), boundary >= began,
                                     first_time <= as_of)
                              .order_by(GithubCheckRunHistory.repository, GithubCheckRunHistory.check_run_id))).all()
-    runs, unknown, future_process_evidence = [], 0, False
+    runs, unknown = [], 0
+    required_checks = _RequiredCheckObservations()
     for run in rows:
         if run.conclusion == "skipped":
             continue  # #1565 audit C1: a job that never ran, e.g. a skipped matrix job under its unexpanded name
@@ -2702,9 +2734,11 @@ async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
         candidates = pulls.get((run.scope_id, run.pr_number), set()) if run.pr_number is not None else set()
         matching = not candidates.isdisjoint(members)
         if run.observed_at > as_of or (run.completed_at is not None and run.completed_at > as_of):
-            future_process_evidence |= matching and run.required
+            required_checks.after_cutoff |= matching and run.required
         elif matching and candidates.issubset(members) and run.check_name and (run.app_id is not None or run.app_slug):
             runs.append(run)
+            if run.required:
+                required_checks.record(candidates, (repo, run.check_run_id))
         elif matching or run.pr_number is None:
             unknown += 1
     statuses = GithubCommitStatusHistory
@@ -2723,9 +2757,11 @@ async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
         candidates = pulls.get((status.scope_id, status.pr_number), set())
         if candidates and candidates.issubset(members):
             status_attempts.append(status)
+            if status.required is True:
+                required_checks.record(candidates, status.key)
         elif not candidates.isdisjoint(members):
             unknown_statuses += 1
-    return runs, status_attempts, unknown, unknown_statuses, future_process_evidence
+    return runs, status_attempts, unknown, unknown_statuses, required_checks
 
 
 def _elapsed(start: datetime | None, end: datetime | None) -> float | None:
@@ -2846,9 +2882,13 @@ def _queue_under_load(runs: list[Row], gaps: list[str]) -> QueueLoadSection:
     return section
 
 
+_CHECK_RECONCILIATION_GAP = "required_checks_not_reconciled_with_attempt_intervals"
+_CHECK_RUNTIME_GAP = "required_check_runtime_not_recorded"
+
+
 async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went: TimeWentSection,
-                       placed_required_runs: Counter[RequiredRunKey], only: str | None = None) -> CiSection:
-    runs, statuses, unknown, unknown_statuses, future_process_evidence = await _campaign_checks(
+                       placement: _RequiredCheckPlacement, only: str | None = None) -> CiSection:
+    runs, statuses, unknown, unknown_statuses, required_observations = await _campaign_checks(
         db, campaign, members, facts, _naive_utc(campaign.started_at), as_of, only)
     check_gaps = gaps + _recording_gaps(coverage, "check_runs") + (["check_attribution_missing"] if unknown else [])
     ids_by_slug: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -2901,18 +2941,30 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
     timed = [(row.median_seconds.value, row) for row in required if row.median_seconds.value is not None]
     slowest = max(timed, key=lambda pair: pair[0])[1] if timed else None
     check_share_gaps = set(check_gaps) | set(status_gaps)
+    if required_observations.ambiguous_member:
+        check_share_gaps.add("check_attribution_missing")
     if not required:
         check_share_gaps.add("no_required_check_observations")
-    if future_process_evidence:
+    if required_observations.after_cutoff:
         # The stage collector clips intervals to the attempt. Later observations must not inform an earlier share.
         check_share_gaps.add("required_check_evidence_after_cutoff")
+    observed = required_observations.runs_by_member
+    placed = placement.runs_by_member
+    gapped_members = placement.gapped_members | {
+        member for member in observed.keys() | placed.keys() if observed.get(member) != placed.get(member)
+    }
     if any(row.median_seconds.unknown_count for row in required):
-        check_share_gaps.add("required_check_runtime_not_recorded")
-    required_runs: Counter[RequiredRunKey] = Counter(
-        (run.repository.lower(), run.check_run_id) for run in runs if run.required)
-    required_runs.update(status.key for status in statuses if status.required is True)
-    if placed_required_runs != required_runs:
-        check_share_gaps.add("required_checks_not_reconciled_with_attempt_intervals")
+        check_share_gaps.add(_CHECK_RUNTIME_GAP)
+        missing_runtime: set[RequiredRunKey] = {
+            (run.repository.lower(), run.check_run_id) for run in runs if run.required
+            and ((seconds := _elapsed(retro_attempt_collector.required_check_start(run, workflow_starts),
+                                      run.completed_at)) is None or seconds < 0)
+        }
+        missing_runtime.update(status.key for status in statuses if status.required is True
+                               and ((seconds := _elapsed(status.started_at, status.completed_at)) is None or seconds < 0))
+        gapped_members.update(member for member, checks in observed.items() if not missing_runtime.isdisjoint(checks))
+    if gapped_members:
+        check_share_gaps.add(_CHECK_RECONCILIATION_GAP)
     return CiSection(
         observed_checks=_retro_population_sample(
             "observed_checks", "check_run", len(runs) + len(statuses), len(runs) + len(statuses),
@@ -2920,43 +2972,52 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
             [*check_gaps, *status_gaps], missing=unknown + ambiguous_apps + unknown_statuses,
         ),
         required_checks=required, non_required_checks=optional, check_outcomes=outcomes, slowest_required_check=slowest,
-        item_time_share=_ci_item_time_share(time_went, check_share_gaps),
+        item_time_share=_ci_item_time_share(time_went, check_share_gaps, placement, gapped_members),
         queue_under_load=_queue_under_load(runs, check_gaps))
 
 
-def _ci_item_time_share(time_went: TimeWentSection, check_gaps: set[str]) -> FactoryMetricSample:
+def _ci_item_time_share(time_went: TimeWentSection, check_gaps: set[str], placement: _RequiredCheckPlacement,
+                        gapped_members: set[tuple[str, int]]) -> FactoryMetricSample:
     timing_gaps = set(time_went.unknown_reasons)
     reasons = check_gaps | timing_gaps
     process_complete = time_went.group_coverage["process"] == "full" and not check_gaps
     share = None
     measured, unknown = time_went.items, time_went.unknown_items
-    coverage = "partial" if time_went.coverage == "partial" else "unavailable"
+    excluded = 0
+    coverage = "partial" if time_went.coverage == "partial" or gapped_members else "unavailable"
     if time_went.total_seconds and process_complete and time_went.coverage == "full" and not reasons:
         share = sum(row.share_seconds for row in time_went.stages if row.stage == "required_check") / time_went.total_seconds
         coverage = "full"
-    elif coverage == "partial" and process_complete and not timing_gaps & {
-        "no_forward_coverage_marker", "dispatch_before_instrumentation",
-    }:
-        # Keep the numerator and denominator on the same recorded items. A placed zero-duration check is evidence;
-        # a timed item with no check evidence cannot contribute an assumed zero to the partial cohort.
+    elif (coverage == "partial" and placement.process_usable
+          and not check_gaps - {_CHECK_RECONCILIATION_GAP, _CHECK_RUNTIME_GAP}
+          and not timing_gaps & {"no_forward_coverage_marker", "dispatch_before_instrumentation"}):
+        # A check gap excludes the member's whole contribution. A placed zero-duration check still qualifies
+        # as evidence. A timed member without any check observation contributes no assumed zero.
         known_ci, known_time = [], []
+        timed = 0
         for member, attempts in (time_went.member_stages or {}).items():
-            if member in time_went._required_check_members:
-                item_seconds = sum(stages["total"] for _, _, stages in attempts)
-                if item_seconds > 0:
-                    known_time.append(item_seconds)
-                    known_ci.append(sum(stages["required_check"] for _, _, stages in attempts))
+            item_seconds = sum(stages["total"] for _, _, stages in attempts)
+            if item_seconds <= 0:
+                continue
+            timed += 1
+            if member in gapped_members:
+                excluded += 1
+            elif member in placement.runs_by_member:
+                known_time.append(item_seconds)
+                known_ci.append(sum(stages["required_check"] for _, _, stages in attempts))
         measured = len(known_time)
-        unknown = time_went.items + time_went.unknown_items - measured
-        if measured < time_went.items:
+        unknown = time_went.items + time_went.unknown_items - measured - excluded
+        if measured + excluded < time_went.items:
             reasons.add("ci_time_not_measured_for_item")
-        if measured >= SMALL_SAMPLE:
-            share = sum(known_ci) / sum(known_time)
-        elif measured:
+        if 0 < measured < SMALL_SAMPLE:
             reasons.add("small_sample")
+        if excluded * 4 > timed:
+            reasons.add("ci_check_gaps_too_many")
+        elif measured >= SMALL_SAMPLE:
+            share = sum(known_ci) / sum(known_time)
     return _sample("ci_item_time_share", "fraction", share, measured, source="campaign_time_went",
                    reasons=sorted(reasons) or (["item_time_unavailable"] if share is None else []),
-                   coverage=coverage, unknown=unknown or None)
+                   coverage=coverage, unknown=unknown if excluded else unknown or None, excluded=excluded)
 
 
 def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime
