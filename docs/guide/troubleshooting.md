@@ -87,7 +87,7 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 ### `agent_config_refused` or `agent_config_busy` on team launch
 
 - **`agent_config_refused`:** When `TEAM_WORKSPACE_TRUST_HELPER_ENABLED=true`, Synth City failed to prepare workspace trust for `codex-cli` or `claude-code`. Check that `/etc/albiex-synth-city/agent-config.json` is root-owned, not group/world-writable, symlink-free, and valid JSON, and that the controller user's `NOPASSWD` sudoers entry matches `agent_config_helper_path`.
-- **`agent_config_busy`:** The agent's configuration file was temporarily locked during trust preparation; launch again to retry.
+- **`agent_config_busy`:** During `claude-code` workspace-trust preparation, a `claude` process is still running under the agent user (or `/proc` cannot be inspected to verify Claude Code is idle). Wait for active Claude Code sessions under the agent user to exit (or check `/proc` readability) and launch again to retry.
 
 ## Harnesses and Agent Mail
 
@@ -97,7 +97,10 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 - **Cause:** v4.0.0 renamed all Agent Mail tools to `synth_city_*` under the `albiex-synth-city-mail` MCP server with no aliases, or an automatic provider upgrade could not verify a hand-edited config.
 - **Fix:**
   1. Inspect `GET /api/v1/agent-mail/install/status` (send `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`) and `~/.albiex-synth-city/provider-upgrade-status.json`.
-  2. Open **Harnesses → `<harness>` → Set up** in the UI and re-run Mail setup for that provider.
+  2. Resolve the state reported for the provider:
+     - **`incomplete`:** Fix the transient condition named in `stage` (such as a missing provider CLI or unwritable config directory) and **restart Synth City** so startup `upgrade_providers()` retries and verifies the upgrade (the UI hides **Set up** and the install API refuses changes while an upgrade is blocked).
+     - **`needs_attention`:** Inspect `~/.albiex-synth-city/provider-upgrade-status.json` and the provider's config file to resolve the unrecognized or conflicting entry manually, then restart Synth City.
+     - **No blocked provider upgrade (missing or partial install):** Open **Harnesses → `<harness>` → Set up** in the UI and re-run Mail setup for that provider.
   3. Update any custom charters, skills, or scripts referencing `deck_*` tools or `X-Deck-*` headers, then relaunch affected agent sessions.
 
 ### `401 session_token_stale` or agents register unbound
