@@ -11,7 +11,7 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.services.installation import engine
 from app.services.installation.engine import CheckContext, CheckResult, run_checks
-from app.services.installation.layout import LayoutResult, load_layout
+from app.services.installation.layout import LayoutResult, _layout_path, load_layout
 
 logger = logging.getLogger(__name__)
 
@@ -24,10 +24,15 @@ class InstallationRunner:
     def __init__(self) -> None:
         self.layout: LayoutResult | None = None
         self._checked_layout: LayoutResult | None = None
+        self._file_layout_declared = False
         self._lock = asyncio.Lock()
 
     def contributes_health(self) -> bool:
-        return not settings.test_instance and self.layout is not None and self.layout.source == "file"
+        if settings.test_instance:
+            return False
+        if self.layout is None:
+            return self._file_layout_declared
+        return self.layout.source == "file"
 
     def health_is_unknown(self) -> bool:
         if not self.contributes_health():
@@ -40,10 +45,22 @@ class InstallationRunner:
             return True
         return any(row.severity == "required" and row.state == "unknown" for row in engine.check_cache.results(now))
 
+    async def _observe_layout_declaration(self) -> None:
+        # Determine file participation before the full load can fail or time out.
+        try:
+            selected = settings.installation_layout_path or await asyncio.wait_for(
+                asyncio.to_thread(_layout_path, None), timeout=10,
+            )
+            self._file_layout_declared = bool(selected)
+        except Exception as error:
+            logger.warning("Installation layout source could not be determined (%s)", type(error).__name__)
+
     async def refresh(self) -> list[CheckResult] | None:
         from app.services.operations_health_service import operations_health_service
 
         async with self._lock:
+            if self.layout is None and not settings.test_instance:
+                await self._observe_layout_declaration()
             try:
                 layout, dotenv_readable = await asyncio.wait_for(
                     asyncio.gather(asyncio.to_thread(load_layout), asyncio.to_thread(os.access, ".env", os.R_OK)),

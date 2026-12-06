@@ -512,16 +512,28 @@ class OperationsHealthService:
                 if not enabled:
                     await self._resolve(db, findings)
                     return
-                known = {
+                observed = {
                     f"{row.id}@{row.subject}" if row.subject is not None else row.id: row
-                    for row in results if row.state != "unknown"
+                    for row in results
                 }
-                failed = {subject for subject, row in known.items() if row.severity == "required" and row.state == "fail"}
+                failed = {subject for subject, row in observed.items()
+                          if row.severity == "required" and row.state == "fail"}
                 for subject in sorted(failed):
                     await self._open(db, kind=INSTALLATION_CHECK_FAILED, subject=subject,
-                                     detail=f"Required installation check {known[subject].id} failed.")
-                await self._resolve(db, [finding for finding in findings
-                                         if finding.subject in known and finding.subject not in failed])
+                                     detail=f"Required installation check {observed[subject].id} failed.")
+
+                # An unscoped unknown means a check could not enumerate its subjects.
+                unknown_checks = {row.id for row in results if row.subject is None and row.state == "unknown"}
+                resolved = []
+                for finding in findings:
+                    subject = finding.subject
+                    row = observed.get(subject)
+                    if row is None:
+                        if subject.partition("@")[0] not in unknown_checks:
+                            resolved.append(finding)
+                    elif row.state != "unknown" and subject not in failed:
+                        resolved.append(finding)
+                await self._resolve(db, resolved)
         except Exception as error:
             logger.warning("Installation findings could not be recorded (%s)", type(error).__name__)
 

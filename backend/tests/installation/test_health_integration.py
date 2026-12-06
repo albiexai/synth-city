@@ -12,7 +12,7 @@ from app.api.v1.operations import list_operations_findings
 from app.api.v1.router import health_check
 from app.config import settings
 from app.models.database import MailMessage
-from app.services.installation import engine
+from app.services.installation import engine, layout as layout_module
 from app.services.installation import runner as runner_module
 from app.services.installation.layout import InstallationLayout, LayoutResult
 from tests.test_operations_health import ops  # noqa: F401
@@ -24,7 +24,10 @@ async def installation_health(ops, monkeypatch, tmp_path):
     start = datetime(2026, 12, 6, tzinfo=UTC)
     cache = engine.CheckCache(60, start)
     installation = runner_module.InstallationRunner()
-    scenario = SimpleNamespace(now=start, source="file", state="fail", error=None)
+    scenario = SimpleNamespace(
+        now=start, source="file", state="fail", subject="scope:7", error=None, layout_error=None,
+        default_layout=tmp_path / "layout.toml",
+    )
     layout = InstallationLayout(
         mode="quick_start", controller_user="controller", agent_user="agent",
         shared_group=None, install_root=tmp_path, state_dir=tmp_path / "state",
@@ -32,19 +35,25 @@ async def installation_health(ops, monkeypatch, tmp_path):
     )
 
     def load():
-        return LayoutResult(layout, scenario.source, tmp_path / "layout.toml", [])
+        if scenario.layout_error is not None:
+            raise scenario.layout_error
+        return LayoutResult(layout, scenario.source, scenario.default_layout, [])
 
     async def checks(ctx):
         if scenario.error is not None:
             raise scenario.error
+        if scenario.state is None:
+            return []
         return [engine.CheckResult(
-            id="scope.ready_label", subject="scope:7", area="scope", severity="required",
+            id="scope.ready_label", subject=scenario.subject, area="scope", severity="required",
             state=scenario.state, summary="installation probe fixture",
             evidence={"fixture": "private-evidence-fixture"}, fix=None, checked_at=ctx.now,
         )]
 
     monkeypatch.setattr(settings, "test_instance", False)
     monkeypatch.setattr(settings, "installation_check_interval_seconds", 60)
+    monkeypatch.setattr(settings, "installation_layout_path", "")
+    monkeypatch.setattr(layout_module, "DEDICATED_LAYOUT_PATH", scenario.default_layout)
     monkeypatch.setattr(engine, "check_cache", cache)
     monkeypatch.setattr(runner_module, "installation_runner", installation)
     monkeypatch.setattr(runner_module, "load_layout", load)
@@ -82,16 +91,33 @@ async def test_failed_required_check_degrades_health_and_opens_unscoped_finding(
 
 
 @pytest.mark.asyncio
-async def test_passing_again_resolves_finding(ops, installation_health):
+@pytest.mark.parametrize("state", ["pass", None], ids=["pass", "subject-gone"])
+async def test_passing_again_resolves_finding(ops, installation_health, state):
     scenario, runner = installation_health
     await runner.refresh()
-    scenario.state = "pass"
+    scenario.state = state
     await runner.refresh()
     result = await _public_health(ops)
     assert result.health == "ok"
     assert result.reasons == []
     [finding] = result.findings
     assert finding.status == "resolved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subject", ["scope:7", None], ids=["scope-unknown", "check-unknown"])
+async def test_unknown_evidence_keeps_the_last_confirmed_finding(ops, installation_health, subject):
+    scenario, runner = installation_health
+    await runner.refresh()
+    scenario.state = "unknown"
+    scenario.subject = subject
+    await runner.refresh()
+
+    result = await _public_health(ops)
+    assert result.health == "degraded"
+    assert result.reasons == ["installation_check_failed", "installation_checks_unknown"]
+    [finding] = result.findings
+    assert (finding.subject, finding.status) == ("scope.ready_label@scope:7", "open")
 
 
 @pytest.mark.asyncio
@@ -109,13 +135,22 @@ async def test_stale_cache_degrades_health_as_unknown(ops, installation_health, 
 
 
 @pytest.mark.asyncio
-async def test_never_populated_cache_is_unknown(ops, installation_health, caplog):
+@pytest.mark.parametrize("failure", ["checks", "configured-layout", "default-layout", "derived-layout"])
+async def test_never_populated_cache_is_unknown(ops, installation_health, caplog, monkeypatch, failure):
     scenario, runner = installation_health
-    scenario.error = RuntimeError("private-bootstrap-fixture")
+    if failure == "checks":
+        scenario.error = RuntimeError("private-bootstrap-fixture")
+    else:
+        scenario.layout_error = OSError("private-bootstrap-fixture")
+        if failure == "configured-layout":
+            monkeypatch.setattr(settings, "installation_layout_path", str(scenario.default_layout))
+        elif failure == "default-layout":
+            scenario.default_layout.touch()
     assert await runner.refresh() is None
     assert (await _public_health(ops)).reasons == []
     scenario.now += timedelta(seconds=120)
-    assert (await _public_health(ops)).reasons == ["installation_checks_unknown"]
+    expected = [] if failure == "derived-layout" else ["installation_checks_unknown"]
+    assert (await _public_health(ops)).reasons == expected
     assert "private-bootstrap-fixture" not in caplog.text
 
 
