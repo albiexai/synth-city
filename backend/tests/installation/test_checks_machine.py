@@ -31,7 +31,7 @@ async def check(context, check_id):
 
 def test_machine_catalogue_registers_every_expected_id():
     ids = [row.id for row in checks.registered_checks()]
-    assert len(ids) == len(set(ids)) == len(checks.EXPECTED_CHECK_IDS) == 19
+    assert len(ids) == len(set(ids)) == len(checks.EXPECTED_CHECK_IDS) == 42
     assert set(ids) == checks.EXPECTED_CHECK_IDS
 
 
