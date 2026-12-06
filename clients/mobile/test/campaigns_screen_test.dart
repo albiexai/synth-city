@@ -11,6 +11,7 @@ import 'package:synth_mobile/main.dart';
 import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'overflow_actions.dart';
+import 'recent_history_fixture.dart';
 import 'retrospective_fixture.dart';
 
 const _path = '/api/v1/factory/campaigns';
@@ -152,6 +153,7 @@ Future<void> _openRetro(WidgetTester t) async {
 }
 
 void main() {
+  setUp(mockRecentControllerHistory);
   const healthPath = '/api/v1/factory/campaigns/9/health';
   const pacePath = '/api/v1/agent-teams/campaigns/9/pace-summary';
 

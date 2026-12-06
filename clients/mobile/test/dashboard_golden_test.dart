@@ -11,6 +11,7 @@ import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
+import 'recent_history_fixture.dart';
 import 'retrospective_fixture.dart';
 
 const _historyScreens = ['finished_campaign', 'retrospective', 'not_recorded'];
@@ -226,6 +227,7 @@ Future<void> _loadSdkFonts() async {
 }
 
 void main() {
+  setUp(mockRecentControllerHistory);
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(_loadSdkFonts);
 

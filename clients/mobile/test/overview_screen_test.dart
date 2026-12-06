@@ -13,6 +13,7 @@ import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'overflow_actions.dart';
 import 'factory_fixture.dart' show quietAttention;
+import 'recent_history_fixture.dart';
 import 'overview_campaign_fixture.dart';
 
 class _Transport implements FactoryTransport {
@@ -88,6 +89,7 @@ Future<void> switchTo(WidgetTester t, String origin) async {
 }
 
 void main() {
+  setUp(mockRecentControllerHistory);
   for (final leaveTab in [true, false]) {
     testWidgets('interrupted Overview discovery resumes ($leaveTab)', (t) async {
       final page = Completer<FactoryResponse>();

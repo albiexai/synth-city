@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,12 +15,14 @@ import 'overview_campaign_fixture.dart';
 class _Transport implements FactoryTransport {
   final names = <String, Future<FactoryResponse>>{};
   final rejected = <String>{};
+  final offline = <String>{};
   final visits = <Uri>[];
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
     visits.add(uri);
     expect(authorization, isNull);
+    if (offline.contains(uri.host)) throw const SocketException('offline');
     return switch (uri.path) {
       '/api/v1/status' =>
         await (names[uri.host] ?? Future.value(_name(uri.host))),
@@ -69,6 +72,106 @@ void main() {
     await t.pumpWidget(SynthMobile(client: FactoryClient(transport: wire)));
     await t.pumpAndSettle();
   }
+
+  const first = 'https://workshop.invalid:8443';
+  const second = 'https://workshop.invalid:9443';
+  const loopback = 'http://127.0.0.1:18765';
+  final saved = jsonEncode([
+    {'origin': 'http://insecure.invalid'},
+    {'origin': first, 'name': 'Outdated alias'},
+    {'origin': second},
+  ]);
+
+  void expectOnlyOrigin(String origin) {
+    expect(wire.visits.map((uri) => uri.origin).toSet(), {origin});
+    expect(
+      wire.visits.map((uri) => uri.path),
+      containsAll(['/api/v1/status', '/api/v1/factory/overview']),
+    );
+  }
+
+  testWidgets('cold launch waits for history before any controller read', (
+    t,
+  ) async {
+    final history = Completer<String>();
+    final identity = Completer<FactoryResponse>();
+    wire.names[Uri.parse(first).host] = identity.future;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'read') return history.future;
+      if (call.method == 'write') return null;
+      throw StateError('Unexpected storage method');
+    });
+    await t.pumpWidget(SynthMobile(client: FactoryClient(transport: wire)));
+    await t.pump(const Duration(seconds: 1));
+    expect(wire.visits, isEmpty);
+
+    history.complete(saved);
+    await t.pumpAndSettle();
+    expectOnlyOrigin(first);
+    expect(find.textContaining('Outdated alias'), findsNothing);
+    identity.complete(_name('Live workshop'));
+    await t.pumpAndSettle();
+    expect(find.text('Live workshop'), findsWidgets);
+    expectOnlyOrigin(first);
+  });
+
+  for (final (scenario, snapshot) in [
+    ('fresh', null),
+    ('corrupt', '[broken'),
+    ('unreadable', PlatformException(code: 'storage_unavailable')),
+    ('invalid-only', '[{"origin":"http://insecure.invalid"}]'),
+  ]) {
+    testWidgets('$scenario history opens only the original loopback', (
+      t,
+    ) async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'read');
+        if (snapshot is PlatformException) throw snapshot;
+        return snapshot;
+      });
+      await start(t);
+      expectOnlyOrigin(loopback);
+    });
+  }
+
+  for (final denied in [false, true]) {
+    final failure = denied ? '401' : 'offline';
+    testWidgets('restored $failure controller does not fail over', (t) async {
+      disk = saved;
+      (denied ? wire.rejected : wire.offline).add(Uri.parse(first).host);
+      await start(t);
+      expect(
+        find.text(denied ? 'Sign-in required' : 'Overview unavailable'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Outdated alias'), findsNothing);
+      expectOnlyOrigin(first);
+      if (denied) {
+        expect((jsonDecode(disk) as List).map((e) => e['origin']), [second]);
+      }
+    });
+  }
+
+  testWidgets('cold restart skips the controller forgotten in the picker', (
+    t,
+  ) async {
+    disk = saved;
+    await start(t);
+    expectOnlyOrigin(first);
+    await chooseOverflow(t, 'Change controller');
+    final forget = find.byTooltip('Forget $first');
+    await t.ensureVisible(forget);
+    await t.tap(forget);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Cancel'));
+    await t.pumpAndSettle();
+    expectOnlyOrigin(first);
+
+    await t.pumpWidget(const SizedBox.shrink());
+    wire = _Transport();
+    await start(t);
+    expectOnlyOrigin(second);
+  });
 
   testWidgets('a late identity can only label its own successful selection', (
     t,

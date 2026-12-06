@@ -8,6 +8,7 @@ import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
+import 'recent_history_fixture.dart';
 
 const _overview = '/api/v1/factory/overview';
 const _work = '/api/v1/factory/work-items';
@@ -109,6 +110,7 @@ Future<void> _back(WidgetTester t) async {
 }
 
 void main() {
+  setUp(mockRecentControllerHistory);
   testWidgets('a reminder opens its exact item, Back restores Overview, and 401 purges both', (t) async {
     final wire = _Wire();
     var deny = false;

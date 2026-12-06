@@ -12,6 +12,7 @@ import 'package:synth_mobile/work_screens.dart';
 
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
+import 'recent_history_fixture.dart';
 import 'work_scope_fixture.dart';
 
 final class _Queue implements FactoryTransport {
@@ -112,6 +113,7 @@ Future<void> openWork(
 }
 
 void main() {
+  setUp(mockRecentControllerHistory);
   const scope = {'id': 42, 'selector': 'milestone:release', 'in_scope': 7, 'done': 2};
 
   testWidgets('Work names its actual count scope and retains an explicit All time choice', (t) async {
