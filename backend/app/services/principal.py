@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from fastapi import HTTPException, Request
@@ -18,7 +18,7 @@ class Principal:
     role: Literal["admin", "member"]
     credential: Literal["emergency_key"]
     via: str
-    is_bootstrap_operator: bool = False
+    is_bootstrap_operator: bool = field(default=False, compare=False, repr=False)
 
 
 current_principal: ContextVar[Principal | None] = ContextVar("current_principal", default=None)
