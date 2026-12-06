@@ -95,7 +95,10 @@ export default defineConfig({
           text: 'API Reference',
           items: [
             { text: 'Overview', link: '/api/' },
+            { text: 'System & Health', link: '/api/system' },
             { text: 'Factory', link: '/api/factory' },
+            { text: 'Campaigns', link: '/api/campaigns' },
+            { text: 'Projects', link: '/api/projects' },
             { text: 'Config', link: '/api/config' },
             { text: 'Providers', link: '/api/providers' },
             { text: 'MCP Servers', link: '/api/mcp' },

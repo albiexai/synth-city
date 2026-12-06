@@ -163,6 +163,14 @@ PUT /api/v1/mcp/approval-settings
 GET /api/v1/mcp/registry/search?q={query}&limit={limit}&cursor={cursor}
 ```
 
+### List Server Versions
+
+```http
+GET /api/v1/mcp/registry/servers/{server_name}/versions
+```
+
+Returns all available versions for a registry server (`502` on upstream registry errors).
+
 ### Get Server Details
 
 ```http

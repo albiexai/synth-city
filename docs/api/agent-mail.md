@@ -60,6 +60,23 @@ POST /api/v1/agent-mail/messages
 
 This route requires the caller's Agent Mail session token. Supported kinds are `message`, `context_request`, `handoff`, and `answer`. Direct messages create receipts for the recipient; a message without a recipient or thread is rejected rather than sent globally.
 
+### Message Bound Supervisor
+
+```http
+POST /api/v1/agent-mail/supervisor/messages
+X-Synth-City-Session-Token: {session_token}
+```
+
+```json
+{
+  "actor_id": 4,
+  "subject": "Status update",
+  "body_markdown": "Blocked on upstream dependency."
+}
+```
+
+Sends a message from an authenticated team member session to the team's currently bound Supervisor external actor (`actor_id` positive integer, optional `subject`, `body_markdown` 1–12000 chars; unknown fields forbidden). Lease tokens are redacted from the returned `MailMessageResponse`. Returns `403 supervisor_address_not_bound` if `actor_id` is not bound to the caller's team.
+
 ### Send An Operator-Global Broadcast
 
 ```http
@@ -131,6 +148,22 @@ This operator-only endpoint opts one session in or out of Agent Mail wake attemp
 `reason` is required and must be a lowercase reason code (3–64 characters; letters, digits, and underscores). Other request fields are rejected. The response contains only `session_id` and `wake_enabled`. This changes wake participation only; it does not reassign a member, team, or slot. Enabling requires a fresh authenticated MCP session bound to exactly one matching observed pane; multiple bindings to one pane are refused. Manually registered sessions are opted out by default, and a change of process, repository, provider, member, or team context clears a prior opt-in.
 
 Wake participation changes are recorded in the operator-only `GET /api/v1/agent-mail/wake-attempts` audit. The audit records the actor type, reason code, target session, and enabled/disabled result without capability tokens or message content.
+
+### Retire Dead Pane
+
+```http
+POST /api/v1/agent-mail/sessions/retire-dead-pane
+X-Synth-City-Operator-Token: {operator_token}
+```
+
+```json
+{
+  "pane_pid": 42100,
+  "pane_proc_start": "18293401"
+}
+```
+
+Operator-only (`require_operator`) cleanup endpoint that verifies via `/proc` that the pane process identified by `pane_pid` (positive integer) and `pane_proc_start` (digits-only process start ticks) is confirmed dead (`409 pane_not_confirmed_dead` otherwise), records the pane retirement, and closes any open `MailAgentSession` rows bound to that pane (`mailbox_status="offline"`, `wake_enabled=false`). Returns `{"retired_count": N}`.
 
 ## Agent-Facing Endpoints
 
@@ -230,6 +263,69 @@ External broadcasts require `audience_type` and `audience_id`. Supported scoped 
 ```
 
 Receipt recipients are snapshotted when the message is stored. A keyed replay uses those receipts, not current membership. Existing messages retain their historical receipts and have no inferred audience.
+
+## Work-Item Approvals, Continuations, and Check Watches
+
+These Agent Mail routes require an authenticated `X-Synth-City-Session-Token` (`require_mail_session`). Agents normally invoke them through the bundled MCP tools.
+
+### Request Initial Work-Item Approval
+
+```http
+POST /api/v1/agent-mail/approval-requests
+X-Synth-City-Session-Token: {session_token}
+```
+
+```json
+{
+  "work_item_id": 193,
+  "dispatch_nonce": "...",
+  "summary": "Implement the requested fix within the planned files.",
+  "plan_metadata": {
+    "allowed_paths": ["backend/app/services/example.py"],
+    "estimate_active_minutes": { "low": 20, "high": 40 }
+  }
+}
+```
+
+Submits the owner's initial plan for Leader approval (`summary` 1–12000 chars; requires a current bound session). Returns `GithubApprovalRequestResponse` and best-effort nudges the Leader when `status` is `pending`. Retries once on transient SQLite lock contention and returns `503 approval_database_busy` with `Retry-After: 1` if the database remains locked.
+
+### Decide a Continuation or Scope Amendment Request
+
+```http
+POST /api/v1/agent-mail/continuation-decisions
+X-Synth-City-Session-Token: {session_token}
+```
+
+```json
+{
+  "approval_request_id": 88,
+  "work_item_id": 193,
+  "dispatch_nonce": "...",
+  "decision": "approved",
+  "reason": "Scoped paths and verification commands match the failure evidence."
+}
+```
+
+Records the authenticated Leader's `approved` or `rejected` decision on a pending continuation or work-item scope amendment request and delivers the decision Mail message (`MailMessageResponse`). Returns `404 work_item_not_found` if absent or `409 stale_nonce` if `dispatch_nonce` does not match.
+
+### Register a Required-Check Watch
+
+```http
+POST /api/v1/agent-mail/required-check-watch
+X-Synth-City-Session-Token: {session_token}
+```
+
+```json
+{
+  "work_item_id": 193,
+  "dispatch_nonce": "...",
+  "scope_revision": 1,
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "reviewer_member_id": 7
+}
+```
+
+Registers a required-check watch for the exact 40-character lowercase `head_sha` and assigns an independent reviewer (`reviewer_member_id`, nullable positive integer) using a current session (`extra="forbid"`). Returns `403` on permission failures, or `409` with one of `full_head_required`, `stale_check_watch_context`, `named_required_checks_required`, `current_pr_head_required`, `check_watch_policy_changed`, `reviewer_not_current_team_member`, `settled_head_amendment_required`, or `check_watch_unavailable`.
 
 ## Reroute a pending initial plan
 
@@ -333,18 +429,18 @@ descriptions that the campaign can safely publish.
 The repository poll creates a linked issue in the same campaign for each unresolved finding. A lost GitHub
 response leaves the finding uncertain until the poll can read the original issue. The Director can accept a
 specific finding with a reason through `POST /api/v1/agent-teams/campaign-design-findings/{finding_id}/accept`.
-An acceptance preserves any existing follow-up link.
+An acceptance preserves any existing follow-up link. See [Campaigns API — Campaign Design Reviews](/api/campaigns#campaign-design-reviews) for all design review endpoints and schemas.
 
 ### Set issue difficulty during triage
 
-Send `{"difficulty":"low"}` with any one of `low`, `medium`, or `high` to the route
-for your authenticated role.
+Send `{"difficulty":"low"}` with any one of `low`, `medium`, or `high` (`extra="forbid"`) to the route
+for your authenticated role:
 
-| Role | PUT route |
+| Role | Endpoint |
 | --- | --- |
-| Current Leader, using the active Mail session | `/api/v1/agent-mail/work-items/{id}/difficulty` |
-| Director, using the shared operator credential through a direct access path | `/api/v1/agent-teams/github-work-items/{id}/difficulty` |
-| Team's bound Supervisor, using an external actor bearer token | `/api/v1/external/agent-mail/work-items/{id}/difficulty` |
+| Current Leader, using the active Mail session | `PUT /api/v1/agent-mail/work-items/{work_item_id}/difficulty` |
+| Director, using the shared operator credential through a direct access path | `PUT /api/v1/agent-teams/github-work-items/{work_item_id}/difficulty` |
+| Team's bound Supervisor, using an external actor bearer token | `PUT /api/v1/external/agent-mail/work-items/{work_item_id}/difficulty` |
 
 The Leader can use `synth_city_set_issue_difficulty(work_item_id, difficulty)`.
 A successful write returns `difficulty`, `source`, and `actor_reference`.
