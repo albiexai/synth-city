@@ -12,14 +12,14 @@ Each section links to the reference page that has the details. This page does no
 4. **Team.** Create a team, add its slots and choose the Leader. See [The team](#the-team) and [Slots](#slots-one-per-team-member).
 5. **Repository scope.** Add a repository scope. Save it disabled. See [The repository scope](#the-repository-scope).
 6. **Policies.** Set the delivery policy and the continuation policy. See [Delivery policy](#delivery-policy) and [Continuation policy](#continuation-policy).
-7. **Workspaces.** Register one dispatch workspace for each item that may run at the same time. See [Dispatch workspaces](#dispatch-workspaces).
+7. **Workspaces.** Enabling a repository scope automatically provisions sibling dispatch workspaces (`dispatch-1`, `dispatch-2`, …) up to `max_concurrent_dispatched`; you can also register or adopt workspaces manually beforehand. See [Dispatch workspaces](#dispatch-workspaces).
 8. **Launch.** Launch the team and check that each member is ready.
 9. **Readiness.** Read the activation readiness of the scope. Resolve every blocker.
 10. **Review.** Look at the other enabled scopes of the team, and at overlaps with other teams. Turning team autonomy on resumes every enabled scope of the team.
 11. **Autonomy.** Turn team autonomy on. Then enable the scope. Use low concurrency. Watch the first item from plan to merge.
 12. **Ready labels.** Add the ready label to the first issues.
 
-The guided setup on the [Repositories](/features/repositories) page does steps 4 to 8 for you. It saves the new scope disabled, and it keeps saving, launching and activating as separate, reviewed actions. See [Turn it on](#turn-it-on).
+The guided setup on the [Repositories](/features/repositories) page (**Add a repository**) handles steps 4, 5 and 8 for you (creating or choosing a team, configuring the repository scope, merge policy and test suites, and reviewing launch). It saves the new scope disabled and keeps saving, launching and activating as separate, reviewed actions. Configure delivery policy, required checks and recovery limits on the repository's settings page afterwards. See [Turn it on](#turn-it-on).
 
 ## Server settings
 
@@ -47,10 +47,10 @@ chmod 600 backend/.env
 | `GITHUB_DISPATCH_INTERVAL_SECONDS` | `60` | `60` | How often the watcher polls GitHub. |
 | `GITHUB_MIN_AVAILABLE_MEMORY_MB` | `3000` | `3000` | Dispatch waits while the available memory (`MemAvailable`) is below this value. |
 | `GITHUB_LEADER_ACK_TIMEOUT_SECONDS`, `GITHUB_LEADER_ACK_MAX_WAIT_SECONDS` | `300`, `1800` | — | How long the Leader has to answer a plan. Each team can override them. See [The team](#the-team). |
-| `GITHUB_OWNER_IDLE_TIMEOUT_SECONDS` | `900` | — | When an idle builder gets a nudge. |
-| `MAIL_REQUEST_UNANSWERED_SECONDS` | `1200` | — | When an unanswered Mail request counts as stalled (60 to 86400). |
+| `GITHUB_OWNER_IDLE_TIMEOUT_SECONDS` | `900` | — | When an idle builder gets a nudge. Each team can override this in **Edit team → Work settings**. |
+| `MAIL_REQUEST_UNANSWERED_SECONDS` | `1200` | — | When an unanswered Mail request counts as stalled (60 to 86400). Each team can override this in **Edit team → Work settings**. |
 | `GITHUB_COORDINATION_HOLD_PATHS` | empty list | `["/path/to/HOLD.json"]` | An emergency stop. While any listed file exists, new dispatch, automatic merge, reminders and Leader coordination hold. Agents that already run keep running. Use absolute paths. |
-| `GITHUB_PUBLISH_SUMMARIES_ENABLED` | `false` | `true` | Synth City keeps one comment on each PR that shows the head, the checks, the review verdict and the remaining work. It edits that comment in place. Each team can override this. |
+| `GITHUB_PUBLISH_SUMMARIES_ENABLED` | `false` | `true` | Synth City keeps one comment on each PR that shows the head, the checks, the review verdict and the remaining work. It edits that comment in place. Each team can override this in **Edit team → Work settings**. |
 
 ::: tip Why so many timers?
 An agent cannot tell you that it is stuck. It stops talking. Synth City watches for silence, not for errors. Each timer means: after this long without news, do something. It nudges the builder, reminds the Leader, tells the Supervisor or escalates. Change a timer only after you have seen a real problem.
@@ -58,9 +58,9 @@ An agent cannot tell you that it is stuck. It stops talking. Synth City watches 
 
 These timers and limits change rarely. The default value is in brackets.
 
-- `GITHUB_CHECK_SIGNAL_GRACE_SECONDS` (120), `GITHUB_OWNER_REGISTRATION_GRACE_SECONDS` (120), `GITHUB_NUDGE_GRACE_SECONDS` (180)
+- `GITHUB_CHECK_SIGNAL_GRACE_SECONDS` (120), `GITHUB_OWNER_REGISTRATION_GRACE_SECONDS` (120), `GITHUB_NUDGE_GRACE_SECONDS` (180; per-team override available)
 - `GITHUB_DESIGN_ACK_MULTIPLIER` (3): design issues get this multiple of the Leader windows.
-- `GITHUB_TEAM_IDLE_TIMEOUT_SECONDS` (1800), `WAKE_FOLLOWUP_ENABLED` (true), `WAKE_FOLLOWUP_DELAY_SECONDS` (120)
+- `GITHUB_TEAM_IDLE_TIMEOUT_SECONDS` (1800), `WAKE_FOLLOWUP_ENABLED` (true), `WAKE_FOLLOWUP_DELAY_SECONDS` (120) — each can be overridden per team in **Edit team → Work settings**.
 - `GITHUB_STALE_LEASE_BACKSTOP_SECONDS` (21600), `GITHUB_BRIEF_DELIVERY_MAX_NUDGES` (2), `GITHUB_CONTINUATION_PROPOSAL_EXPIRY_SECONDS` (3600)
 - Three `…_NUDGE_COOLDOWN_SECONDS` settings (180 each).
 - `BRIDGE_ATTACHMENT_*`: where pasted images are kept, and their limits (10 MB each, 7 days, 100 for each session each day).
@@ -74,7 +74,7 @@ The factory reads labels. It does not read minds. A label is visible on the issu
 | **Ready label** (`dispatch_label`) | `my-project-ready` | Adding it queues the issue. Removing it while the item is pending or running escalates the item. |
 | **Design label** (`design_label`) | `my-project-design` | The issue becomes a design item. A person always reviews a design PR. |
 | **Review hold label** (`review_hold_label`) | `my-project-review-hold` | While the PR or its issue has this label, automatic merge waits. The backend only reads the label. People and agents add and remove it. |
-| **Area labels** | `area-core`, `area-ui` | Routing. The first enabled builder, in roster order, whose `area_labels` include one of the issue's labels gets the issue. The match is exact and case-sensitive. If none matches, the issue stays pending with the reason `no_eligible_owner`. |
+| **Area labels** | `area-core`, `area-ui` | Routing. Among eligible enabled builders whose capability tier allows the issue's difficulty and whose `area_labels` include one of the issue's labels, Synth City picks the first free builder without session ambiguity in roster order (falling back to the first matching builder in roster order if all matching builders are busy). The match is exact and case-sensitive. If none matches, the issue stays pending with `no_eligible_owner` (or `difficulty_above_tier` when capability tier excludes all matches). |
 | **Difficulty labels** | `difficulty:low`, `difficulty:medium`, `difficulty:high` | Only builders whose capability tier allows the difficulty can get the issue. See [Slots](#slots-one-per-team-member). |
 | **Priority labels** | `priority:1` to `priority:9999` | Queue order. The lowest number goes first. An issue without a priority label goes after all the others. |
 | **Milestone** | `v1.0` | The team's `backlog_milestone`. The team admits only issues in that milestone. See [The team](#the-team). |
@@ -143,7 +143,7 @@ A team is a preset: a roster of slots with one Leader, and the campaign settings
 | **Leader** (`PUT …/presets/{id}/leader`) | none | the Leader slot | The Leader approves plans. It never owns an issue. You can change it only while autonomy is off and the team is quiet (no dispatched item, pending approval or leased workspace). |
 | `autonomy_enabled` | `false` | `false` until launch | The master switch for dispatch. Turning it on needs an enabled Leader slot. |
 
-The UI shows the milestone, the planned decisions and the Leader timers, but it does not edit them. Change them with `PATCH /api/v1/agent-teams/presets/{preset_id}` and the operator token. See the [Agent Teams API](/api/agent-teams).
+On the **Teams** page, **Edit team → Work settings** edits per-team overrides for `mail_request_unanswered_seconds`, `github_team_idle_timeout_seconds`, `github_owner_idle_timeout_seconds`, `github_nudge_grace_seconds`, `wake_followup_enabled`, `wake_followup_delay_seconds` and `github_publish_summaries_enabled`. The UI shows the milestone, planned decisions and Leader timers, but does not edit them; change those with `PATCH /api/v1/agent-teams/presets/{preset_id}` and the Director key (`X-Synth-City-Operator-Token`). See the [Agent Teams API](/api/agent-teams).
 
 ::: tip Why a Leader, and why a deadline?
 Builders are good at doing, but not at judging scope. They tend to do too much. The Leader reads each plan before any code exists, when a correction is cheap. It never builds, so it never approves its own work.
@@ -162,7 +162,7 @@ A slot is one seat in the team. The agent in it is the member. Add the slots on 
 | Field | Default | Example | What it decides |
 |---|---|---|---|
 | `display_name` | required | `Builder 1 (core)` | Shown everywhere. Name the role and the model. |
-| `provider` | `codex-cli` | `claude-code` | The harness: `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli` or `antigravity-cli`. |
+| `provider` | `codex-cli` | `claude-code` | The harness: `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli` or `antigravity-cli` (team launch stays blocked for `antigravity-cli`). `omp-cli` (`oh-my-pi`) is registered for isolated loopback-stub trials only; real-provider launches remain blocked pending a separate decision. |
 | `role` | none | `coordinator`, `implementer`, `verifier` | Free text. Two values have a meaning in the code. A `coordinator` slot never gets routed work. A `verifier` slot can accept a head for automatic merge. The Leader is chosen with the Leader field, not with the role. |
 | `repo_path` | required | `/home/agentuser/work/build-1` | The member's own folder. It must be an absolute path under the home folder. Keep it in the same repository as the scope. |
 | `area_labels` | none | `["area-core"]` | Routing: which issues this builder takes. |
@@ -185,8 +185,10 @@ An agent that reviews its own work sees what it meant to write, not what it wrot
 `plain` starts a new conversation. The agent knows only its charter and its first message. `resume` continues a saved conversation (`session_id`) with everything that the agent learned.
 
 - **Claude Code:** the modes are `plain`, `worktree` (needs `launch_options.worktree_name`) and `resume`. After a plain launch, Synth City writes the new `session_id` into the slot and switches the slot to `resume`.
-- **Codex CLI:** the modes are `plain`, `resume` and `fork`. A plain launch stays plain. You switch to `resume` yourself. Synth City can see the activity of a Codex member only in `resume` mode with an explicit session id. Before that, the activity shows as unknown.
-- **Other harnesses:** `plain` and `resume`.
+- **Codex CLI:** the modes are `plain`, `resume` and `fork`. After a plain launch, Synth City captures the new rollout `session_id` from the bound process, writes it into the slot and switches the slot to `resume` automatically, and observes native activity directly on that plain-launched session once captured. Non-plain Codex starts without a pinned `session_id` report `restart_needed_for_observation` until restarted through Synth City.
+- **OpenCode CLI and oh-my-pi (isolated trials):** `plain` and `resume`; Synth City switches the slot to `resume` automatically when a session id is saved on launch.
+- **Muse Code and Antigravity CLI:** `plain` and `resume`; after capturing a newly discovered session id on first launch, Synth City switches the slot to `resume` and reports `restart_needed_for_observation` until restarted through Synth City.
+- **GitHub Copilot CLI and Pi:** `plain` and `resume`.
 
 ### Launch options
 
@@ -256,9 +258,9 @@ A repository scope is one team's watch on one GitHub repository. Add it on the [
 | `builds_out_of_tree`, `build_dir_template`, `build_command_hint`, `max_build_parallelism` | `false`, `build`, none, `4` | defaults | For compiled projects that build outside the source folder. |
 | `enabled` | `true` by API | `false` until launch | Whether the watcher polls this scope. Guided setup saves a new scope disabled, with lower limits (one concurrent item, one verification retry, and no automatic merges under Human policy). |
 
-The Repositories page edits the review hold label, the effort ceiling and `initial_paths_required` (the **Review hold and effort limit** dialog), and the continuation policy. The other fields change with `PATCH /api/v1/agent-teams/github-scopes/{scope_id}` and the Director key. See the [Agent Teams API](/api/agent-teams).
+On the **Repositories** page (`/repositories/<scope_id>`), six settings sections provide UI edit dialogs: **Labels and routing** (including design review settings), **Merging and limits** (merge policy, concurrency, review rounds, verification retries, auto-merges a day, build settings, test suites), **Review hold and effort limit**, **Required checks**, **Delivery policy** and **Recovery** (continuation policy). The remaining scope fields (`max_plan_estimate_minutes`, `effort_extension_cap_*`, `merge_check_wait_minutes` and `github_auth_mode`) change via `PATCH /api/v1/agent-teams/github-scopes/{scope_id}` with the Director key. See [Repositories](/features/repositories) and the [Agent Teams API](/api/agent-teams).
 
-The **Review hold and effort limit** dialog also includes the four amendment safety bounds. It shows what each increase permits before asking the Director to type `safety_bounds`. Decreases save with the Director key alone.
+The **Review hold and effort limit** dialog edits nine fields: review hold label, effort ceiling, `initial_paths_required`, the four amendment safety bounds (`max_scope_amendments`, `max_scope_amendment_requests`, `max_amendment_added_paths`, `max_companion_paths`), allowed continuation reasons (`continuation_allowed_reasons`) and verifier roles (`verifier_roles`). Widening any safety bound explains what the increase permits and asks the Director to type `safety_bounds`. Narrowing or decreasing saves with the Director key alone.
 
 ::: tip Why limits on the scope?
 Each limit stops a different kind of runaway.
@@ -311,7 +313,7 @@ An item can stop. Synth City then calls it **escalated**. CI can fail twice, a c
 
 Letting a builder go on outside its approved plan is not a supported way. Work outside the plan needs a new approval: an amendment (healthy item), a continuation (escalated item) or a new issue.
 
-A continuation is possible when the item is escalated, has a PR, and stopped for one of these reasons: `retry_count_exhausted`, `plan_blocked`, `owner_idle_timeout`, `owner_offline`, `leader_offline`, `leader_ack_timeout`, `continuation_revision_exhausted` or `amendment_budget_exhausted`. The Leader approves the revision as it approved the first plan.
+A continuation is possible when the item is escalated, has a PR, and stopped for an allowed reason (by default any of nine reasons: `retry_count_exhausted`, `plan_blocked`, `owner_idle_timeout`, `owner_offline`, `leader_offline`, `leader_ack_timeout`, `continuation_revision_exhausted`, `amendment_budget_exhausted` or `integration_update_conflict`; a repository scope can narrow `continuation_allowed_reasons`). The Leader approves the revision as it approved the first plan.
 
 ::: warning Enforced by Synth City
 When the builder reports a continuation complete, Synth City compares every changed file with the approved list (`allowed_paths`). A file outside the list is refused with `continuation_paths_out_of_scope`. A file that came from the base branch, or from a recorded integration update, is not refused. A first plan gets a comparison only when it names files (see `initial_paths_required`). Then a file outside the list holds automatic merge (`initial_paths_out_of_scope`). A first plan without a file list has no automatic comparison, and the verifier is the safeguard.
@@ -339,7 +341,7 @@ When a limit runs out, the item stays escalated. The Leader or the operator then
 
 | Situation | Use | Why |
 |---|---|---|
-| The item is healthy, and the builder needs one more file | **Amendment**: the Leader approves the extra files. | Nothing failed. The plan grows a little. Each attempt has fixed limits: 3 approved amendments, 8 requests and 16 added files. |
+| The item is healthy, and the builder needs one more file | **Amendment**: the Leader approves the extra files. | Nothing failed. The plan grows a little. Default per-attempt limits are 3 approved amendments, 8 requests, 16 added paths and 32 companion paths (configurable per repository scope). |
 | The item is escalated, and the next step is small and clear | **Continuation** | It keeps the branch, the PR and the review history. |
 | The work is a different or much bigger problem | **A new issue** | A new plan, a new review and honest counts. |
 | A review asks for corrections inside the approved files | **None of these**, while the initial approval is active and the item is not escalated. The builder fixes and pushes to the same PR. | The plan already covers it. If a revision was submitted or settled, or the item is escalated, the builder waits for the route that the Leader gives before it edits. |
@@ -374,7 +376,7 @@ When the controller and the agents run as different operating-system users, you 
 
 A supervisor is optional. It is recommended for teams that run without a person at the keyboard. The Leader is inside the team. It cannot restart a crashed member, upgrade the factory or notice that it is stuck itself. The Supervisor watches from outside. It checks in on a schedule, reads the state of the team and its Mail, and handles incidents. It can be a person or an agent. You then decide only what only you can decide: the roster, the models, the budget and the releases. See the [Factory Operating Model](/guide/operating-model).
 
-1. **Create an external actor.** Call `POST /api/v1/external/agent-mail/actors` with an `actor_key`, a `display_name` and a `kind`. The call works from the same machine only. When an operator token is configured, send it in the header `X-Synth-City-Operator-Token`. The call returns an actor token, and it shows that token once. The actor token is a different credential: the Supervisor sends it as a bearer token in later calls. Keep it in a file that only that user can read. Calling it again with the same `actor_key` rotates the token.
+1. **Create an external actor.** Call `POST /api/v1/external/agent-mail/actors` with an `actor_key`, a `display_name` and a `kind`. The call works from the same machine only. When an operator token is configured, send it in the header `X-Synth-City-Operator-Token`. The call returns an actor token, and it shows that token once. The actor token is a different credential: the Supervisor sends it as a bearer token in later calls. Keep it in a file that only that user can read. Calling it again with the same `actor_key` rotates the token; you can also list, rotate, revoke and restore external actor tokens in the UI at **Agent Mail → External actors** (`/agent-mail/external-actors`).
 2. **Bind the actor to the team.** Call `PUT /api/v1/agent-teams/presets/{preset_id}/supervisor` with `actor_id` and, if you want, `grace_seconds`. Or use **Edit** in the supervisor section of the team page. One team has one supervisor.
 3. **Check in.** The Supervisor calls `POST /api/v1/external/agent-mail/supervisor-checkin` with the `preset_id` and the time of its next check-in (`next_check_at`, at most 24 hours ahead). It gets the supervisor observation back. It reads its Mail with the supervisor inbox.
 
@@ -414,6 +416,7 @@ Before you turn autonomy on, follow these steps in this order:
 | Stop now | Create a file that `GITHUB_COORDINATION_HOLD_PATHS` lists, or send Mail with a stop word in the subject. | `pkill` |
 | Split a big item | The Leader proposes the parts. You file them and remove the ready label from the original. | Closing an issue whose item is not finished. |
 | Upgrade the factory | Follow the upgrade steps in the [Supervised Factory Playbook](/guide/supervised-factory-playbook). | Upgrading with items that are mid-flight. |
+| Merge an accepted PR on an escalated item | `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/merge-accepted-delivery` with `expected_head_sha`. | Hand-merging on GitHub. |
 | Unstick a merged item | `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/finalize-merged`. Run it first with `dry_run`. | Editing the database. |
 | End a stopped item | `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/end-stopped` | — |
 | Free a stale workspace | `POST …/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` | Deleting the folder. |

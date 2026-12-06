@@ -134,7 +134,7 @@ The script lists the pull requests of the scope's base branch with GitHub GET re
 
 1. The verdict is the latest active head review for this attempt, this PR and this exact head.
 2. The verdict is `accepted`.
-3. The reviewer holds an enabled `verifier` slot of this team, and is neither the owner nor the Leader.
+3. The reviewer holds an enabled `verifier` slot of this team, and is neither the owner nor the Leader. (Note: `audit_merges.py` checks only the literal role `verifier`, even if a repository scope customized `verifier_roles`.)
 4. The reviewer is the slot's current occupant.
 
 | Line | Meaning |
@@ -175,7 +175,7 @@ python3 -B scripts/supervisor/split.py --plan plan.json --execute  # writes to G
 |---|---|
 | `--plan` | The plan file. Required. |
 | `--execute` | Write to GitHub. Without it the helper only reads. |
-| `--ready-label` | The label to remove from the original. The default is the ready label of this release. |
+| `--ready-label` | The label to remove from the original. Defaults to `synth-city-v44-ready`; pass `--ready-label <your-dispatch-label>` explicitly if your repository scope uses a different ready label (such as the default `albiex-synth-city-ready`). |
 
 The plan file is JSON of up to 65536 bytes.
 
@@ -210,6 +210,7 @@ To roll back, use the operation record and the matching code, UI and database ba
 
 These routes need the operator token in the header `x-synth-city-operator-token`. Read the answer of each call before you go on.
 
+- **Merge an accepted delivery on an escalated item** (for example when a code PR was accepted on its exact head and passes every merge gate, but its attempt escalated after budget exhaustion): `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/merge-accepted-delivery` with `{"expected_head_sha": "<40-char-lowercase-hex-sha>"}`. Synth City re-checks autonomy, `auto` merge policy, HOLD markers, daily merge cap, active Leader approval, exact-head verifier acceptance, review hold absence, and green required checks before merging through GitHub rather than hand-merging.
 - **Finalize a merged item** that did not settle: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/finalize-merged`. Send `{"dry_run": true}` first. A real call sends the returned `expected_context_sha256`, an `operation_id` and a `reason` of up to 240 characters.
 - **End a stopped item**: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/end-stopped`. Send `operation_id`, `expected_dispatch_generation` (64 hex characters, or null), `expected_scope_revision` (the item's `active_scope_revision`), `reason`, and an outcome. Use `deferred` with `target_milestone`, or `superseded` with `superseding_pr_number`. The PR must differ from the item's own PR.
 - **Free a stale workspace**: `POST /api/v1/agent-teams/github-scopes/SCOPE/workspaces/WORKSPACE/force-release`. The call measures the dirty paths and the unpushed commits and releases the lease in one step, so the answer comes too late to save work. Before the call, inspect the exact lease and its workspace for dirty paths and unpushed commits, with the authorized identity. Preserve unpublished work, or record an explicit decision to discard it. Use the call only when the owner has stopped. Then send `force: true`, the lease's `expected_leased_at` and a `reason`, and read `unpushed_commits` and `discarded_paths` in the answer to confirm what was lost.

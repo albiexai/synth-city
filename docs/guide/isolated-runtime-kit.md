@@ -30,12 +30,12 @@ scripts/isolated-runtime-kit.sh down   --root /tmp/kit [--keep]
 
 | Command | Deadline | What it does |
 |---|---|---|
-| `up` | 90 s (`RUNTIME_KIT_UP_DEADLINE`) | Preflight (10 s), stub (5 s), backend health (30 s), launch and registration (30 s). A failure stops every process and keeps the root for its logs. |
+| `up` | 90 s inner / 105 s outer (`RUNTIME_KIT_UP_DEADLINE`) | Preflight (10 s), stub (5 s), backend health (30 s), launch and registration (30 s). A failure stops every process and keeps the root for its logs. |
 | `status` | 15 s | Checks the instance, every recorded process, the backend's health and the registration before it writes anything. It then builds the evidence and the summary in a new attempt directory and publishes them; see [Evidence](#evidence) for the commit point and exit codes. |
 | `exec` | 120 s by default, at most 600 s | Runs a command inside the namespaces with the kit's environment. |
 | `down` | 30 s | Stops every process of the instance, including ones started later inside its namespace, proves none remains, checks the evidence manifest, and removes the root (`--keep` keeps it). If it can't prove cleanup, it fails as incomplete and keeps the root. |
 | `crash --role cli` | 15 s | Kills only the recorded CLI, for a crash test. It opens a pidfd first, proves the CLI's full recorded identity, sends `SIGKILL` through that pidfd, and writes `state/crash.json` only after the pidfd shows the exit. Any other role, a failed proof, a CLI that is already gone, or an existing crash marker is refused before any signal. An exit it can't prove records nothing and is incomplete. |
-| `relaunch` | 75 s | After a `crash`, relaunches the slot through the isolated backend so the member resumes its exact saved session. It needs an `opencode-cli` slot saved for resume with a `ses_…` session id. It records the new pane under the recorded tmux server and waits for that pane's own registration: an open, connected MCP session of the kit provider and slot, bound to the new CLI's exact pid and start time. Another pane's leftover row never ends the wait. It then checks that the saved session is unchanged, and only then clears the crash marker. The tmux server is set to outlive its sessions, so a crashed pane doesn't stop it. |
+| `relaunch` | 60 s inner / 75 s outer | After a `crash`, relaunches the slot through the isolated backend so the member resumes its exact saved session. It needs an `opencode-cli` slot saved for resume with a `ses_…` session id. It records the new pane under the recorded tmux server and waits for that pane's own registration: an open, connected MCP session of the kit provider and slot, bound to the new CLI's exact pid and start time. Another pane's leftover row never ends the wait. It then checks that the saved session is unchanged, and only then clears the crash marker. The tmux server is set to outlive its sessions, so a crashed pane doesn't stop it. |
 
 **Exit codes:** 0 means success, 1 a failure, a deadline or an incomplete proof, and 2 a refusal.
 
@@ -166,6 +166,10 @@ The end-to-end test `backend/tests/test_isolated_runtime_kit.py` runs a fake pro
 
 
 ## oh-my-pi
+
+::: warning Isolated trials only
+`oh-my-pi` (`omp-cli`) is supported for **isolated loopback-stub trials only**. Real-provider launches remain blocked pending the credential boundary and subscription-terms decision.
+:::
 
 Use the pinned oh-my-pi 19.4.4 and Bun 1.4.5 executables. Prepare the Agent Mail extension dependencies as described in [isolated installation](installation.md#oh-my-pi-isolated-test-setup).
 
