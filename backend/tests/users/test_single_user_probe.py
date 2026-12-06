@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -64,7 +65,7 @@ async def _run(tmp_path, configured_key: str) -> dict:
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'probe.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    sent, calls = [], []
+    sent, calls, timeouts = [], [], []
 
     async def isolated_db():
         async with sessions() as session:
@@ -72,6 +73,7 @@ async def _run(tmp_path, configured_key: str) -> dict:
 
     async def remember(request: httpx.Request):
         sent.append((request.method, request.url.path, request.headers.get(probe.OPERATOR_HEADER), request.content))
+        timeouts.append((request.url.path, request.extensions.get("timeout")))
 
     try:
         async with engine.begin() as conn:
@@ -94,7 +96,8 @@ async def _run(tmp_path, configured_key: str) -> dict:
         after = (await _row_counts(engine), await _row_counts(app_engine))
     finally:
         await engine.dispose()
-    return {"output": output, "refusal": refusal, "sent": sent, "calls": calls, "before": before, "after": after}
+    return {"output": output, "refusal": refusal, "sent": sent, "calls": calls, "timeouts": timeouts,
+            "before": before, "after": after}
 
 
 @pytest.mark.asyncio
@@ -148,6 +151,39 @@ async def test_probe_skips_unprobed_holders(tmp_path):
     skipped = {(row["method"], row["path"]): row["reason"] for row in run["output"]["skipped"]}
     assert {"skipped: not allowlisted", "skipped: holder open is never probed"} <= set(skipped.values())
     assert skipped[("GET", "/api/v1/health")] == "skipped: excluded: the health read sweeps findings"
+
+
+@pytest.mark.asyncio
+async def test_probe_uses_the_safe_pane_target(tmp_path):
+    """R1: a pane parameter gets a name no pane can have, never 0, which can be a real tmux session (V2 on #2120)."""
+    run = await _run(tmp_path, _CONFIGURED_KEY)
+    sent = {(method, path) for method, path, *_rest in run["sent"]}
+
+    checked = set()
+    for (method, path), entry in probe.load_route_authority().items():
+        panes = {parameter for kind, parameter in entry.targets if kind == "pane"}
+        if not panes or entry.inline or entry.holder not in probe.PROBED_HOLDERS or probe.excluded(path):
+            continue
+        safe = re.sub(r"\{([^}:]+)(?::[^}]*)?\}",
+                      lambda match: "__probe_no_such_pane__" if match.group(1) in panes else "0", path)
+        assert (method, safe) in sent, (method, path)
+        assert (method, safe.replace("__probe_no_such_pane__", "0")) not in sent, (method, path)
+        checked.add((method, path))
+    assert {("DELETE", "/api/v1/cc-bridge/sessions/{target}"),
+            ("DELETE", "/api/v1/agent-bridge/sessions/{target}")} <= checked
+
+
+@pytest.mark.asyncio
+async def test_probe_requests_carry_a_ten_second_timeout(tmp_path):
+    """R1: every request, the preflight and the schema read included, has a 10 s timeout (V2 on #2120)."""
+    run = await _run(tmp_path, _CONFIGURED_KEY)
+
+    paths = {path for path, _timeout in run["timeouts"]}
+    assert {probe.PREFLIGHT[1], "/openapi.json"} <= paths
+    assert all(timeout == {"connect": 10.0, "read": 10.0, "write": 10.0, "pool": 10.0}
+               for _path, timeout in run["timeouts"]), {path for path, timeout in run["timeouts"]
+                                                        if timeout != {"connect": 10.0, "read": 10.0,
+                                                                       "write": 10.0, "pool": 10.0}}
 
 
 def test_read_allowlist_entries_are_real_gets():
