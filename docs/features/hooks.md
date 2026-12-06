@@ -10,13 +10,13 @@ Hooks execute shell commands, inject prompts, spawn subagents, or call HTTP webh
 
 ### Browsing Hooks
 
-The Hooks page shows hooks organized in tabs across all 26 supported event types. Stats cards at the top show **Total Hooks**, **User Hooks**, and **Project Hooks**.
+The Hooks page shows hooks organized in tabs across 26 Claude Code event types. Stats cards at the top show **Total Hooks**, **User Hooks**, and **Project Hooks**.
 
 ### Creating a Hook
 
 Click **Add Hook** to open the 4-step wizard:
 
-1. **Select Event Type** — choose when the hook triggers (26 events below)
+1. **Select Event Type** — choose when the hook triggers
 2. **Configure Matcher (Optional)** — optional pattern to filter which tools or inputs trigger the hook
 3. **Choose Type and Configure** — choose **Command**, **Prompt**, or **Agent**, or load a starter template:
    - **Command** — shell command to execute
@@ -25,32 +25,33 @@ Click **Add Hook** to open the 4-step wizard:
 4. **Scope & Options** — set `user` or `project` scope and configure **Run Async**, **Run Once**, **Status Message**, and (for `command` hooks) **Timeout**
 
 ::: info
-`http` webhook hooks (and optional `if` permission-rule filters or `shell` selection) are supported in `settings.json`, in **Configuration → Settings Editor**, and via the [Hooks API](/api/hooks) (`url`, optional `headers`, and `allowedEnvVars`). The **Add Hook** wizard creates `command`, `prompt`, and `agent` hooks.
+- **Event validation in v4.4.4:** The Hooks UI displays all 26 event tabs and reads any event already present in `settings.json`, but the **Add Hook** wizard and Hooks write API (`POST`/`PUT /api/v1/hooks`) currently validate against the 12 events in `VALID_HOOK_EVENTS` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PermissionRequest`, `Notification`, `SubagentStart`, `SubagentStop`, `PreCompact`). To create or edit hooks for the other 14 events, use **Configuration → Settings Editor** (`PUT /api/v1/config/settings`) or edit `settings.json` directly.
+- **`http` webhook hooks** (and optional `if` permission-rule filters or `shell` selection) are supported in `settings.json`, in **Configuration → Settings Editor**, and via the [Hooks API](/api/hooks) (`url`, optional `headers`, and `allowedEnvVars`). The **Add Hook** wizard creates `command`, `prompt`, and `agent` hooks.
 :::
 
 ### Hook Events
 
-Synth City supports all 26 Claude Code hook events:
+All 26 Claude Code hook events displayed in Synth City (events marked `*` are accepted by the **Add Hook** wizard and `POST`/`PUT /api/v1/hooks`; the remaining 14 are configured via **Configuration → Settings Editor** or `settings.json`):
 
 | Event | When It Fires |
 |-------|---------------|
-| `PreToolUse` | Before Claude executes a tool |
-| `PostToolUse` | After Claude executes a tool |
-| `PostToolUseFailure` | When a tool execution fails |
-| `Stop` | After Claude responds |
+| `PreToolUse`\* | Before Claude executes a tool |
+| `PostToolUse`\* | After Claude executes a tool |
+| `PostToolUseFailure`\* | When a tool execution fails |
+| `Stop`\* | After Claude responds |
 | `StopFailure` | On an API error during a turn |
-| `SessionStart` | When a session starts |
-| `SessionEnd` | When a session ends |
-| `UserPromptSubmit` | When the user submits a prompt |
-| `PermissionRequest` | When a permission dialog appears |
+| `SessionStart`\* | When a session starts |
+| `SessionEnd`\* | When a session ends |
+| `UserPromptSubmit`\* | When the user submits a prompt |
+| `PermissionRequest`\* | When a permission dialog appears |
 | `PermissionDenied` | When auto mode denies a tool |
-| `Notification` | On notifications |
-| `SubagentStart` | When a subagent starts |
-| `SubagentStop` | When a subagent finishes |
+| `Notification`\* | On notifications |
+| `SubagentStart`\* | When a subagent starts |
+| `SubagentStop`\* | When a subagent finishes |
 | `TeammateIdle` | When a team member becomes idle |
 | `TaskCreated` | When a task is created via `TaskCreate` |
 | `TaskCompleted` | When a task is marked complete |
-| `PreCompact` | Before context compaction |
+| `PreCompact`\* | Before context compaction |
 | `PostCompact` | After context compaction |
 | `InstructionsLoaded` | When `CLAUDE.md` or rules are loaded |
 | `ConfigChange` | When a settings file changes |

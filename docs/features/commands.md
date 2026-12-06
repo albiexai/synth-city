@@ -22,10 +22,10 @@ Use the search bar to filter by name, description, or content. Stats at the top 
 
 Click **Add Command** to open the 4-step wizard:
 
-1. **Name and Namespace** — enter the command name and optional namespace (for example, `tools:analyze` becomes `/tools:analyze`)
+1. **Name & Namespace** — enter the command name and optional namespace (for example, `tools:analyze` becomes `/tools:analyze`)
 2. **Scope** — choose `user` (global) or `project` (version-controlled)
-3. **Frontmatter Options** — add a description and select allowed tools
-4. **Initial Content** — start from a built-in template (`blank`, `review`, `test`, `explain`, `refactor`, `debug`) or write custom markdown
+3. **Frontmatter** — add a description and select allowed tools
+4. **Content** — start from a built-in template (`blank`, `review`, `test`, `explain`, `refactor`, `debug`) or write custom markdown
 
 ### Editing Commands
 
@@ -33,17 +33,19 @@ Click a command card to view its details, then click **Edit** to modify the desc
 
 ### Allowed Tools
 
-Commands can restrict which tools they use via the `allowed-tools` frontmatter:
+Commands can restrict which tools they use via the `allowed-tools` YAML list in frontmatter:
 
 ```yaml
 ---
 description: Run the test suite
-allowed-tools: Bash, Read
+allowed-tools:
+  - Bash
+  - Read
 ---
 Run all tests and report results.
 ```
 
-The wizard offers 15 built-in tools: `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `WebFetch`, `Task`, `LSP`, `Skill`, `AskUserQuestion`, `TodoWrite`, `NotebookEdit`, `EnterPlanMode`, and `ExitPlanMode`.
+The **Add Command** wizard offers 8 core tools (`Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `WebFetch`, `Task`). When editing an existing command, the editor exposes all 15 built-in tools: `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `WebFetch`, `Task`, `LSP`, `Skill`, `AskUserQuestion`, `TodoWrite`, `NotebookEdit`, `EnterPlanMode`, and `ExitPlanMode`.
 
 ## Configuration and Access
 

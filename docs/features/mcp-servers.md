@@ -1,6 +1,6 @@
 # MCP Servers
 
-Manage Model Context Protocol (MCP) servers under **Harnesses → Claude Code → MCP servers** (`/harnesses/claude-code/mcp`) and **Harnesses → Codex → MCP servers** (`/harnesses/codex-cli/mcp`). The other six registered harnesses do not have native MCP UI pages.
+Manage Model Context Protocol (MCP) servers under **Harnesses → Claude Code → MCP servers** (`/harnesses/claude-code/mcp`) and **Harnesses → Codex CLI → MCP servers** (`/harnesses/codex-cli/mcp`). The other six registered harnesses do not have native MCP UI pages.
 
 ## Overview
 
@@ -19,7 +19,7 @@ The **My Servers** tab shows configured servers as cards displaying:
 
 - Server name and connection status (connected, failed, needs-auth, not-tested)
 - Transport type (`stdio` command or `http`/`sse` URL)
-- Scope badge (`user`, `project`, `plugin`, or `managed`)
+- Scope badge (`user`, `project`, `plugin`, or red `enforced` badge for managed servers)
 - Tool, resource, and prompt counts (from cached test results)
 - Enable/disable toggle
 
@@ -40,21 +40,20 @@ To add or edit custom **HTTP Headers** on an `http` or `sse` server, edit the se
 Click the **test button** on a server card or **Test All** to verify connectivity. Testing:
 
 - Verifies the command or URL is reachable
-- Communicates via the MCP JSON-RPC protocol
-- Discovers available tools, resources, and prompts (up to 200 items cached per category)
-- Caches results for display on the card and detail view
+- For `stdio` and `http` servers, communicates via the MCP JSON-RPC protocol, discovers available tools, resources, and prompts (up to 200 items cached per category), and caches results for display on the card and detail view
+- For `sse` servers, performs an HTTP `GET` reachability check only (no MCP JSON-RPC discovery or cached tool/resource/prompt listing)
 
 ::: info
-Tests use a 30-second timeout for `stdio` and `http` servers (10 seconds for `sse`). `npx`-based servers may need extra startup time on first run.
+Timeouts depend on transport: `stdio` uses 30 seconds (`npx`-based servers may need extra startup time on first run); `http` uses 10 seconds for `initialize` and `tools/list` and 5 seconds for `resources/list` and `prompts/list`; `sse` uses 5 seconds.
 :::
 
 ### Server Detail View
 
 Click a server card to open full details:
 
-- Complete configuration (command, arguments, environment variables, HTTP headers)
+- Configuration details (command and arguments or URL, environment variables with sensitive keys masked, and HTTP header count)
 - Cached connection test results, server version, and capabilities
-- Lists of discovered tools, resources, and prompts (up to 200 items each)
+- Lists of discovered tools, resources, and prompts (up to 200 items each, for `stdio` and `http` servers)
 - **Authentication** section for `http`/`sse` servers (**Authenticate** / **Re-authenticate** via OAuth popup)
 - Per-server **Approval Override**
 
@@ -72,7 +71,7 @@ Per-server overrides let you set different policies for individual servers.
 
 ### Browsing the Registry
 
-Switch to the **Registry** tab to discover pre-built MCP servers. Search by name, inspect versions, and install servers directly into user or project configuration.
+Switch to the **Registry** tab to discover pre-built MCP servers. Search by name, inspect the latest version, and install servers directly into user or project configuration.
 
 ## Codex CLI
 
@@ -104,5 +103,5 @@ Plugin-provided and managed servers are read-only and shown with distinct badges
 - Use **project-scoped** servers for tools specific to a codebase (for example, database access).
 - Use **user-scoped** servers for tools you want across repositories.
 - **Test servers** after adding them to verify connectivity and cache discovered tools.
-- **Managed servers** appear with an amber badge and cannot be modified.
-- Environment variable values are masked in the UI for security.
+- **Managed servers** appear under an amber **Enterprise** section header with red **`enforced`** badges on each card and cannot be modified.
+- Sensitive environment variable values (keys containing `key`, `token`, `secret`, `password`, or `credential`) are masked in API responses and the UI; non-sensitive environment variable values are shown in plaintext.

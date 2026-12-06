@@ -12,7 +12,7 @@ The Session Transcripts page displays conversation history from Claude Code sess
 
 The session list shows recorded conversations with:
 
-- Session date and time
+- Relative last-modified time (for example, `"2 hours ago"`)
 - Message count
 - Project name
 
@@ -24,8 +24,7 @@ Click a session to open the conversation viewer (`/harnesses/claude-code/session
 
 - **User messages** — prompts
 - **Assistant messages** — Claude's responses with full text
-- **Tool calls** — tool name, arguments, and results
-- **Content blocks** — code, text, thinking, images, and structured output
+- **Content blocks** — text (Markdown with syntax-highlighted fenced code), thinking, tool use, tool results, and images
 
 Conversations are paginated (5 prompts per page) for performance.
 
@@ -38,7 +37,7 @@ Sessions are read-only. Claude Code stores transcripts as JSONL files in:
 ```
 
 - **Caching:** Albiex Synth City caches parsed session summaries in SQLite with a **60-minute TTL** (`CACHE_TTL_MINUTES = 60`) and file-stat hash validation (`size:mtime_ns:ino`) so modified transcripts refresh automatically.
-- **Global scope:** Session reads follow the **Global scope of** selector (`X-Harness-Scope-User`, defaulting to `HARNESS_AGENT_USER` when set) and display a scope notice if the selected user's projects folder cannot be read.
+- **Harness scope:** This page does not render the **Global scope of** UI selector bar. It reads the server's default harness scope user (`HARNESS_AGENT_USER` when set, otherwise the controller) and honors `X-Harness-Scope-User` via the API or `?scope_user=` in the URL. A scope banner always indicates which directory is being read (or shows an error alert if unreadable).
 
 ## Tips
 

@@ -1,6 +1,6 @@
 # Config
 
-The Configuration page lets you view, edit, and inspect native harness configuration under **Harnesses → Claude Code → Configuration** (`/harnesses/claude-code/config`) and **Harnesses → Codex → Configuration** (`/harnesses/codex-cli/config`). Claude Code uses JSON settings across multiple scopes; Codex CLI uses TOML files under `$CODEX_HOME`. The other six registered harnesses do not have native Configuration pages.
+The Configuration page lets you view, edit, and inspect native harness configuration under **Harnesses → Claude Code → Configuration** (`/harnesses/claude-code/config`) and **Harnesses → Codex CLI → Configuration** (`/harnesses/codex-cli/config`). Claude Code uses JSON settings across multiple scopes; Codex CLI uses TOML files under `$CODEX_HOME`. The other six registered harnesses do not have native Configuration pages.
 
 ## Overview
 
@@ -23,7 +23,7 @@ The **Settings Editor** tab provides form controls for common Claude Code settin
 | Model | Dropdown | Claude model selection, including current Opus, Sonnet, Haiku, and Fable aliases |
 | Advisor Model | Text input | Optional model alias or full model ID for Claude Code's advisor tool |
 | Fallback Models | List | Ordered model chain to try when the primary model is overloaded or unavailable |
-| Permission Mode | Dropdown | `default`, `acceptEdits`, `dontAsk`, `plan`, `bypassPermissions`, `delegate` |
+| Permission Mode | Dropdown | `default`, `acceptEdits`, `auto`, `dontAsk`, `plan`, `bypassPermissions`, `delegate` |
 | Update Channel | Dropdown | `stable` or `latest` |
 | Teammate Mode | Dropdown | `auto`, `in-process`, or `tmux` |
 | Remote Control & Notifications | Toggles/dropdowns | Remote Control startup, mobile push notifications, and terminal notification channel |
@@ -64,7 +64,7 @@ Sensitive values (tokens, secrets, passwords, API keys) are automatically masked
 
 ## Access and Scope
 
-- **Director key:** When `SYNTH_CITY_OPERATOR_TOKEN` is configured, saving configuration changes requires the Director key (`X-Synth-City-Operator-Token`). Reading raw file contents in **Raw Viewer** (`GET /api/v1/config/raw`, `GET /api/v1/codex-config/file`, `GET /api/v1/codex-config/raw`) also requires the Director key whenever one is configured.
+- **Director key:** When `OPERATOR_TOKEN` is configured in `backend/.env`, saving configuration changes requires the Director key (`X-Synth-City-Operator-Token`). Reading raw file contents in **Raw Viewer** (`GET /api/v1/config/raw`, `GET /api/v1/codex-config/file`, `GET /api/v1/codex-config/raw`) also requires the Director key whenever one is configured.
 - **Global scope on two-user installs:** Claude Code Configuration follows the **Global scope of** selector (`X-Harness-Scope-User`, defaulting to `HARNESS_AGENT_USER` when set). Codex Configuration always reads and writes the controller user's `$CODEX_HOME`.
 
 ## Codex CLI
@@ -74,13 +74,11 @@ At `/harnesses/codex-cli/config`, the **Overview** tab shows Codex-specific card
 - General settings such as model, reasoning effort, and profile
 - Runtime settings such as sandbox, approval policy, search, strict config, and alternate screen behavior
 - Feature flags reported by `codex features list`
-- Project trust entries
-- Profile v2 files and profile resolution
-- Rules files
-- MCP and plugin inventory
+- Profile resolution (active/default profiles, inherited and overridden settings, and profile files)
 - Diagnostics from `codex doctor`
+- MCP and plugin inventory
 
-Codex config writes are intentionally narrower than Claude Code settings. Synth City only updates allowlisted TOML keys, creates a backup before saving, and refuses unsafe paths. Auth, history, model cache, and log files are not shown in the raw viewer.
+Codex `config.toml`, profile config files, and `rules/*.rules` files can be inspected in **Raw Viewer**. Codex config writes are intentionally narrower than Claude Code settings. Synth City only updates allowlisted TOML keys, creates a backup before saving, and refuses unsafe paths. Auth, history, model cache, and log files are not shown in the raw viewer.
 
 ### Codex Settings Editor
 

@@ -28,7 +28,7 @@ Click **Create Backup** to open the 4-step wizard:
 2. **Scope** — choose what to archive:
    - **User** — user settings, installed skills with dependencies, plugins configuration, custom commands and agents, and user MCP server configurations
    - **Project** — the active registered project's `.claude/` directory, `.mcp.json`, and `CLAUDE.md`
-   - **Full** — both User and Project scopes combined *(**Project** and **Full** require an active registered project)*
+   - **Complete** (API scope `full`) — both User and Project scopes combined *(**Project** and **Complete** require an active registered project)*
 3. **Confirm** — review backup name, scope, description, and project path, then create the ZIP archive
 4. **Complete** — view archive size, summary, and detected external dependencies
 
@@ -36,7 +36,7 @@ Click **Create Backup** to open the 4-step wizard:
 
 Click **Restore** on a Claude Code backup to open the 6-step restore wizard:
 
-1. **Select** — review backup details and target scope
+1. **Select** — review the backup's details and recorded scope
 2. **Contents** — inspect the files and manifest inside the ZIP archive
 3. **Components** — choose which components to restore
 4. **Dependencies** — review missing plugins, skills, or MCP server dependencies and optional dependency installation

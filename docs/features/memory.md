@@ -53,13 +53,13 @@ The **Imports** tab shows the dependency tree of `@path` references across memor
 ```markdown
 <!-- In CLAUDE.md -->
 @./docs/coding-standards.md
-@~/global-rules.md
+@~/.claude/global-rules.md
 ```
 
-Import syntax:
+Import syntax (Synth City's file-read allowlist permits `.md` files under `~/.claude/`, registered project roots, or `/etc/claude-code/CLAUDE.md`):
 - `@./relative/path` — relative to current file
-- `@~/user/path` — relative to home directory
-- `@/absolute/path` — absolute path
+- `@~/.claude/path` — under your Claude configuration directory
+- `@/absolute/path` — absolute path inside an allowlisted directory
 
 The import viewer detects circular references and shows them as warnings.
 
@@ -67,7 +67,7 @@ The import viewer detects circular references and shows them as warnings.
 
 Memory files are standard markdown read from and written to the filesystem under allowlisted paths.
 
-- **Director key:** When `SYNTH_CITY_OPERATOR_TOKEN` is configured, all memory writes **and** file-content reads (`GET /api/v1/memory/file` and `GET /api/v1/memory/imports`) require the Director key (`X-Synth-City-Operator-Token`).
+- **Director key:** When `OPERATOR_TOKEN` is configured in `backend/.env`, all memory writes **and** file-content reads (`GET /api/v1/memory/file` and `GET /api/v1/memory/imports`) require the Director key (`X-Synth-City-Operator-Token`).
 - **Registered projects only:** Project-scoped memory, rules, and auto-memory routes only accept project folders registered in Synth City; unregistered paths return `403 project_not_registered`.
 - **Global scope:** User-scope `CLAUDE.md` and auto-memory follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 

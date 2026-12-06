@@ -67,7 +67,7 @@ The Skills page (`/harnesses/claude-code/skills`) has two tabs:
 - **Installed** — skills on your system (grouped by user, project, and plugin) with dependency status badges and search
 - **Discover** — browse and install from the [skills.sh](https://skills.sh) registry
 
-Each skill card shows the name, description, scope badge, dependency status, and metadata tags (`context`, `allowed-tools`, `user-invocable`, `disable-model-invocation`). Clicking a skill opens its detail view with supporting files and dependency installation.
+Each skill card shows the name, description, scope badge, dependency status, and quick tags (`Fork`, `{N} tools`, and `Hidden` when `user-invocable` is `false`). Clicking a skill opens its detail view with full metadata (including `disable-model-invocation`), supporting files, and dependency installation.
 
 ### Skill Metadata
 
@@ -102,10 +102,10 @@ argument-hint: "path to review"
 ## Access and Scope
 
 - **Director key:** Creating, updating, or deleting agents, installing skill dependencies, and installing skills from the registry require the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
-- **Global scope:** User-scope agents and skills follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
+- **Global scope:** Reading user-scope agents and skills (and writing user-scope agents) follows the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs. CLI-backed global skill installs from the **Discover** tab (`npx -y skills add ... --global`) run as the controller user in the controller's home directory.
 
 ## Tips
 
-- **Plugin agents and skills** are read-only — you can inspect them but not edit or delete them.
+- **Plugin agents** are read-only, and **installed skills** across all scopes are view/install-only in the UI (edit or remove skill files directly on disk).
 - Skills show dependency status (green = satisfied, amber = missing) to help troubleshoot missing binaries or packages.
 - Agents can reference installed skills in their frontmatter to compose capabilities.

@@ -1,6 +1,6 @@
 # Plugins
 
-Browse, install, enable/disable, and update plugins under **Harnesses → Claude Code → Plugins** (`/harnesses/claude-code/plugins`) and inspect/manage Codex plugins under **Harnesses → Codex → Plugins** (`/harnesses/codex-cli/plugins`). The other six registered harnesses do not have native Plugins UI pages.
+Browse, install, enable/disable, and update plugins under **Harnesses → Claude Code → Plugins** (`/harnesses/claude-code/plugins`) and inspect/manage Codex plugins under **Harnesses → Codex CLI → Plugins** (`/harnesses/codex-cli/plugins`). The other six registered harnesses do not have native Plugins UI pages.
 
 ## Overview
 
@@ -33,7 +33,7 @@ Filter installed plugins by status (enabled/disabled), update availability, or s
 3. Browse or search for plugins
 4. Click a plugin card to preview its README and details
 5. Click **Install** to open the install wizard
-6. Choose installation scope (`user`, `project`, or `local`)
+6. Choose installation scope (`user`, `project`, or `local`) *(note: `POST /api/v1/plugins/install` currently delegates scope handling directly to `claude plugin install <name>`)*
 7. Wait for installation to complete
 
 ### Updating and Bulk Operations
@@ -49,14 +49,14 @@ The **Installed** tab action bar supports:
 
 | Location | Scope |
 |----------|-------|
-| `~/.claude/plugins/` | User plugins |
+| `~/.claude/plugins/` | User plugins, `installed_plugins.json`, `known_marketplaces.json`, `marketplace_settings.json`, and cloned `marketplaces/` |
 | `<project>/.claude/plugins/` | Project plugins |
 | `~/.claude/settings.json` → `enabledPlugins` | Enable/disable state |
 
-Marketplace URLs are configured through **Manage Marketplaces** and stored in Claude Code settings.
+Marketplace registries are tracked in `~/.claude/plugins/known_marketplaces.json` (with auto-update preferences in `~/.claude/plugins/marketplace_settings.json`), managed through **Manage Marketplaces**.
 
 - **Director key:** Installing, updating, toggling, removing plugins, and modifying marketplaces require the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
-- **Global scope:** Claude Code Plugins follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs. Codex Plugins operate on the controller user's `$CODEX_HOME`.
+- **Global scope:** Reading user-scope plugins and toggling `enabledPlugins` follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs, while CLI-backed Claude plugin and marketplace commands run as the controller user in the controller's home directory. Codex Plugins operate on the controller user's `$CODEX_HOME`.
 
 ## Codex CLI
 
@@ -71,6 +71,6 @@ Claude Code Plugins remains the source of truth for Claude plugin enable/disable
 
 ## Tips
 
-- **Local plugins** can be uninstalled; marketplace plugins support enable/disable and updates.
-- Plugin cards show component counts so you can see what a plugin provides at a glance.
+- Installed marketplace plugins (tracked in `~/.claude/plugins/installed_plugins.json`) can be enabled/disabled, updated, or uninstalled (from the **Marketplace** tab); standalone local plugin directories are managed directly on disk.
+- Plugin cards show up to 3 component name badges plus `+N`; open **Plugin Details** to see full numeric component counts.
 - Plugins can provide their own MCP servers — check the detail view for MCP badges.
