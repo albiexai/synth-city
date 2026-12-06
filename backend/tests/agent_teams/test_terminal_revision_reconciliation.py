@@ -317,11 +317,11 @@ async def test_maintenance_routes_require_operator_for_reads_and_writes():
 
 
 async def _check_maintenance_routes_require_operator_for_reads_and_writes(db, monkeypatch, header):
-    from app.api.v1.factory_maintenance import router
+    from app.api.v1.router import router
     scope, item, revision, _workspace = await seed(db)
     monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
     app = FastAPI()
-    app.include_router(router, prefix="/api/v1/agent-teams")
+    app.include_router(router, prefix=settings.api_v1_prefix)
     async def database():
         yield db
     app.dependency_overrides[get_db] = database

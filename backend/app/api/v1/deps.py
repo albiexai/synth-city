@@ -5,8 +5,10 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, AsyncIterator, Optional
 
 from fastapi import Depends, Header, HTTPException, Query, Request
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import HTTPConnection
 
 from app.api.v1.route_authority import ROUTE_AUTHORITY, Authority, TargetKind
 from app.config import settings
@@ -171,6 +173,7 @@ async def require_operator(
 
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_PRESET_PATH_ID = TypeAdapter(int)
 
 
 async def factory_read_visibility(
@@ -281,38 +284,6 @@ async def enforce_director_access_path(
     })
 
 
-def require_director_action(confirm: str | None = None):
-    """Require operator authority, a direct access path and optional typed confirmation."""
-    async def refuse_mail(
-        request: Request,
-        x_synth_city_operator_token: str | None = Header(default=None),
-        context: dict = Depends(operator_write_context),
-        db: AsyncSession = Depends(get_db),
-    ) -> None:
-        await enforce_director_access_path(
-            db, context, operator_token=x_synth_city_operator_token,
-            source=f"director_action.{request.scope['route'].name}",
-        )
-
-    async def dependency(
-        request: Request,
-        _mail: None = Depends(refuse_mail),
-        _operator: None = Depends(require_operator),
-    ) -> None:
-        if confirm is None:
-            return
-        try:
-            payload = await request.json()
-        except ValueError:
-            payload = None
-        if not isinstance(payload, dict) or payload.get("confirm") != confirm:
-            raise HTTPException(status_code=400, detail={
-                "code": "director_confirmation_required", "confirm": confirm,
-            })
-
-    return dependency
-
-
 async def _is_team_director(
     request: Request, db: AsyncSession, principal: "Principal", team_id: int | None,
 ) -> bool:
@@ -329,7 +300,7 @@ async def _is_team_director(
 
 
 async def _authorize_user_route(
-    request: Request, db: AsyncSession, context: dict, authority: Authority,
+    request: Request, db: AsyncSession, authority: Authority, context: dict | None = None,
 ) -> "Principal | MailAgentSession | None":
     from app.services.principal import resolve_principal
 
@@ -340,7 +311,18 @@ async def _authorize_user_route(
     if holder == "agent_or_team_director" and session_token:
         return await mail_session(session_token, db)
 
-    principal = await resolve_principal(request, db, context, source=f"director_action.{request.scope['route'].name}")
+    if context is None:
+        context = await operator_write_context(origin=request.headers.get("origin"),
+                                               x_synth_city_session_token=session_token, db=db)
+    route_name = request.scope["route"].name
+    preset_id = None
+    # Preserve the team attribution of the preset patch's existing Mail refusal.
+    if route_name == "update_preset" and context["via"] == "mail_tool":
+        try:
+            preset_id = _PRESET_PATH_ID.validate_python(request.path_params.get("preset_id"))
+        except ValidationError:
+            pass
+    principal = await resolve_principal(request, db, context, source=f"director_action.{route_name}", preset_id=preset_id)
     if holder in {"admin", "settings"} and principal.role != "admin":
         raise HTTPException(403, detail={"code": "admin_required"})
 
@@ -367,13 +349,18 @@ def _user_authority_dependency(authority: Authority):
         context: dict = Depends(operator_write_context),
         db: AsyncSession = Depends(get_db),
     ) -> "Principal | MailAgentSession | None":
-        return await _authorize_user_route(request, db, context, authority)
+        return await _authorize_user_route(request, db, authority, context)
 
     return dependency
 
 
 def require_admin(confirm: str | None = None):
     return _user_authority_dependency(Authority("admin", confirm=confirm))
+
+
+def require_director_action(confirm: str | None = None):
+    """Keep the existing dependency factory available to standalone callers."""
+    return require_admin(confirm)
 
 
 def require_team_director(targets: tuple[tuple[TargetKind, str], ...], confirm: str | None = None):
@@ -393,11 +380,13 @@ def require_mail_session_or_team_director(targets: tuple[tuple[TargetKind, str],
 
 
 async def require_route_authority(
-    request: Request,
-    context: dict = Depends(operator_write_context),
+    request: HTTPConnection,
     db: AsyncSession = Depends(get_db),
 ) -> "Principal | MailAgentSession | None":
     """Apply the table entry for a mounted route before its handler runs."""
+    if not isinstance(request, Request):
+        # Terminal WebSockets enforce their tickets inline.
+        return None
     # FastAPI keeps the original APIRoute in the scope for included routers.
     # Use its matched context when available so the table key includes the mount prefix.
     route = request.scope.get("fastapi", {}).get("effective_route_context") or request.scope["route"]
@@ -408,7 +397,22 @@ async def require_route_authority(
         raise HTTPException(500, detail="Route authority is not configured")
     if authority.inline or authority.holder in {"agent", "open"}:
         return None
-    return await _authorize_user_route(request, db, context, authority)
+    identity = await _authorize_user_route(request, db, authority)
+    request.state.route_authority_identity = identity
+    return identity
+
+
+def route_authority_identity(request: Request) -> "Principal | MailAgentSession | None":
+    """Read the result of the router's authority check without authenticating again."""
+    return getattr(request.state, "route_authority_identity", None)
+
+
+def route_mail_session(request: Request) -> MailAgentSession | None:
+    """Project the Mail branch of a mixed-authority route for its handler."""
+    identity = route_authority_identity(request)
+    if identity is None:
+        raise HTTPException(500, detail="Route authority is not configured")
+    return identity if isinstance(identity, MailAgentSession) else None
 
 
 async def require_operator_for_writes(

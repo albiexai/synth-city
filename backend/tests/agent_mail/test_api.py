@@ -3620,9 +3620,15 @@ async def _case_member_metadata_changes_require_the_director(auth_client, db, mo
     owner = await member(db, "metadata-owner")
     session = await session_headers(db, owner)
     endpoint = f"/api/v1/agent-mail/members/{owner.id}"
-    for headers in ({}, {"X-Synth-City-Operator-Token": "wrong"}, session):
+    for headers, expected_status in (
+        ({}, 401),
+        ({"X-Synth-City-Operator-Token": "wrong"}, 401),
+        (session, 403),
+    ):
         response = await auth_client.patch(endpoint, headers=headers, json={"display_name": "Updated owner"})
-        assert response.status_code == 401
+        assert response.status_code == expected_status
+        if expected_status == 403:
+            assert response.json()["detail"]["code"] == "director_action_not_via_mail"
         await db.refresh(owner)
         assert owner.display_name == "metadata-owner"
     response = await auth_client.patch(endpoint, headers=DIRECTOR_HEADERS, json={"display_name": "Updated owner"})

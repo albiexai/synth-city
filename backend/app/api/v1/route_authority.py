@@ -409,7 +409,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "agent_or_team_director", (("pane", "target"),), reason="authorized by an attachment ticket issued to the principal", inline=True,
     ),
     ("POST", "/agent-bridge/sessions/{target}/attachments/{attachment_id}/paste"): Authority(
-        "agent_or_team_director", (("pane", "target"),), inline=True,
+        "agent_or_team_director", (("pane", "target"),),
     ),
     ("DELETE", "/agent-bridge/sessions/{target}/attachments/{attachment_id}"): Authority(
         "agent_or_team_director", (("pane", "target"),), reason="authorized by an attachment ticket issued to the principal", inline=True,
@@ -459,7 +459,12 @@ ROUTE_AUTHORITY: dict[tuple[str, str], Authority] = {
 }
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_TICKET_PATHS = frozenset({"/agent-bridge/token", "/cc-bridge/token"})
+_AUTHORITY_GET_PATHS = frozenset({
+    "/agent-bridge/token",
+    "/cc-bridge/token",
+    "/agent-teams/{preset_id}/campaign/start",
+    "/agent-teams/campaigns/{campaign_id}/finish",
+})
 
 
 def _route_dependencies(dependant: Dependant) -> Iterator[Dependant]:
@@ -494,7 +499,7 @@ def _registered_route_entries() -> Iterator[tuple[tuple[str, str], Dependant]]:
             yield ("WEBSOCKET", full_path), route.dependant
             continue
         methods = route.methods - _READ_METHODS
-        if "GET" in route.methods and (path in _TICKET_PATHS or _director_action_dependencies(route.dependant)):
+        if "GET" in route.methods and path in _AUTHORITY_GET_PATHS:
             methods.add("GET")
         for method in sorted(methods):
             yield (method, full_path), route.dependant
