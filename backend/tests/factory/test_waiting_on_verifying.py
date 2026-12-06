@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubAttemptScopeRevision, GithubHeadReview, GithubRequiredCheckWatch,
-    GithubRevisionReview, GithubWorkItem, GithubWorkspace, MailTeamMember, TeamGithubScope,
+    GithubOwnerObservationPause, GithubRevisionReview, GithubWorkItem, GithubWorkspace, MailTeamMember, TeamGithubScope,
 )
 from app.services import factory_projection_service as projection
 from app.services.factory_delivery_policy import effective_policy
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.invariant
 
 NOW = datetime(2026, 9, 30, 12)
 HEAD = "a" * 40
-REQUIRED = (("backend", "actions"), ("e2e", "actions"))
+REQUIRED = (("backend", "github-actions"), ("e2e", "github-actions"))
 POLICY = {"required_checks": [{"name": name, "app_slug": slug} for name, slug in REQUIRED]}
 GREEN = [{"name": name, "app_slug": slug, "result": "success"} for name, slug in REQUIRED]
 
@@ -36,7 +36,7 @@ def facts(**changes) -> VerifyingFacts:
     base = VerifyingFacts(head=HEAD, checks=tuple(GREEN), required=REQUIRED, observed_at=NOW - timedelta(seconds=30),
                           unreadable=False, bound_member_id=7, bound_current=True, bound_name="V1", changes_requested=False,
                           head_accepted=(), head_declined=False, settled=(), open_accepted=(), blocking_negative_review=False,
-                          draft=False, owner_name="B4", leader_name="L1")
+                          negative_state=None, settle_ok=True, draft=False, owner_name="B4", leader_name="L1")
     return replace(base, **changes)
 
 
@@ -86,6 +86,21 @@ BRANCHES = [
     ("an open negative review changes nothing without a settlement outstanding", {"blocking_negative_review": True},
      ("verifier", "verifier_acceptance_missing", "V1")),
     ("an open negative review changes nothing after a head acceptance", {**ACCEPTED, "blocking_negative_review": True}, ACCEPTED_ROW),
+    ("a negative review nobody can dispose of, the reviewer is still eligible", {"negative_state": "reviewer_unbound"},
+     ("leader", "revision_negative_review_reviewer_unbound", "L1")),
+    ("a negative review nobody can dispose of, the reviewer can no longer act", {"negative_state": "unresolvable"},
+     ("leader", "revision_negative_review_unresolvable", "L1")),
+    ("an undisposable negative review with a settlement outstanding is a blocked settlement",
+     {"negative_state": "reviewer_unbound", "open_accepted": ((7, True),), "blocking_negative_review": True},
+     ("leader", "revision_negative_review_open", "L1")),
+    ("an undisposable negative review comes after a running check", {"negative_state": "unresolvable", "checks": with_check("pending")},
+     ("ci", "checks_running", None)),
+    ("an undisposable negative review comes after a failed check", {"negative_state": "unresolvable", "checks": with_check("failure")},
+     ("owner", "checks_failing", "B4")),
+    ("the stored requirements of the settlement do not hold", {"open_accepted": ((7, True),), "settle_ok": False},
+     ("verifier", "verifier_acceptance_missing", "V1")),
+    ("the stored requirements do not hold and the head was accepted", {**ACCEPTED, "open_accepted": ((7, True),), "settle_ok": False},
+     ACCEPTED_ROW),
     ("a matched negative review still goes to the owner first",
      {"open_accepted": ((7, True),), "blocking_negative_review": True, "changes_requested": True}, ("owner", "changes_requested", "B4")),
     ("another reviewer accepted at the head and the bound reviewer's acceptance waits",
@@ -251,7 +266,12 @@ def _revise(db, store, w, *, verdict="accepted", status="consumed", settled=True
         db.add(GithubRevisionReview(work_item_id=w.item.id, revision_id=revision.id, watch_id=w.watch.id, dispatch_nonce="nonce-1",
             head_sha=HEAD, reviewer_member_id=reviewer or w.v1.member.id, expected_lease_token_hash=review_lease or lease, verdict=verdict, summary="s",
             evidence_url="https://github.com/x", status=status, settled_by_member_id=7 if settled else None))
-        if negative:
+        if negative in ("reviewer", "otheritem"):  # a second review of the same revision, head and watch
+            db.add(GithubRevisionReview(work_item_id=store.ids.by_status["dispatched"] if negative == "otheritem" else w.item.id,
+                revision_id=revision.id, watch_id=w.watch.id, dispatch_nonce="nonce-1", head_sha=HEAD,
+                reviewer_member_id=w.v2.member.id if negative == "reviewer" else w.v1.member.id, expected_lease_token_hash=lease,
+                verdict="changes_required", summary="s", evidence_url="https://github.com/x", status=negative_status))
+        elif negative:
             other = "b" * 40
             extra = GithubRequiredCheckWatch(work_item_id=w.item.id, dispatch_nonce="nonce-1", scope_revision=1, pr_number=41, head_sha=other,
                 owner_slot_id=w.item.owner_slot_id, policy_digest="other" if negative == "digest" else w.watch.policy_digest,
@@ -279,12 +299,41 @@ def _set(obj, **values):
         setattr(obj, key, value)
 
 
+async def _other_provider(db, store, w):
+    """A policy that names another check provider, with a watch and results that match it."""
+    other = {"required_checks": [{"name": name, "app_slug": "other-app"} for name, _ in REQUIRED]}
+    w.item.delivery_policy = other
+    w.watch.policy_digest = _digest(effective_policy(w.item, w.scope))
+    w.watch.checks = [{"name": name, "app_slug": "other-app", "result": "success"} for name, _ in REQUIRED]
+
+
+async def _no_leader_member(db, store, w):
+    slot = AgentTeamSlot(preset_id=w.team.id, position=30, display_name="Empty Leader", role="Leader", provider="codex-cli",
+                         repo_id="fixture", repo_name="shared", repo_path="/x", launch_options={})
+    db.add(slot)
+    await db.flush()
+    w.team.leader_slot_id = slot.id
+
+
+def _observation_pause(db, w):
+    db.add(GithubOwnerObservationPause(work_item_id=w.item.id, wait_key=f"wait-{w.item.id}", authority_sha256="a" * 64,
+                                       status="waiting", deadline=NOW + timedelta(hours=1)))
+
+
+def _second_registration(db, w):
+    db.add(MailTeamMember(identity_key="second", repo_id="fixture", repo_name="shared", repo_path="/x", display_name="Second",
+                          participant_kind="team_slot", team_preset_id=w.team.id, team_slot_id=w.v1.slot.id, updated_at=datetime(2000, 1, 1)))
+
+
 VERIFIER_1 = ("verifier", "verifier_acceptance_missing", "Verifier 1")
 NOT_CURRENT = ("verifier", "verifier_acceptance_not_current", "Verifier 1")
 NOT_OBSERVED = ("unknown", "checks_not_observed", None)
 INCOMPLETE = ("unknown", "checks_incomplete", None)
 UNSETTLED = ("leader", "revision_acceptance_unsettled", None)  # the loader does not know the Leader's name
 GONE_ROW = ("leader", "reviewer_unavailable", None)
+UNBOUND = ("leader", "revision_negative_review_reviewer_unbound", None)
+UNRESOLVABLE = ("leader", "revision_negative_review_unresolvable", None)
+BLOCKED = ("leader", "revision_negative_review_open", None)
 OWNER_CHANGES = ("owner", "changes_requested", None)
 DRAFT = {"status_note": "PR #41 is draft. The owner must mark it ready."}
 OLD_DRAFT = {**DRAFT, "updated_at": NOW - timedelta(hours=1)}
@@ -362,6 +411,29 @@ STORED = [
      lambda db, store, w: _revise(db, store, w, negative="head", negative_status="withdrawn", **OPEN), UNSETTLED),
     ("an incompatible negative review that was consumed does not block",
      lambda db, store, w: _revise(db, store, w, negative="head", negative_status="consumed", **OPEN), UNSETTLED),
+    # Review 239: who can dispose of a negative review, and what the settlement service sees and requires.
+    ("a negative review of the bound reviewer is the owner's to correct", lambda db, store, w: _revise(db, store, w, verdict="changes_required", **OPEN),
+     OWNER_CHANGES),
+    ("a negative review of a reviewer that the watch no longer binds", lambda db, store, w: (
+        _revise(db, store, w, verdict="changes_required", **OPEN), _set(w.watch, reviewer_member_id=w.v2.member.id)), UNBOUND),
+    ("a negative review of a bound reviewer whose slot was disabled", lambda db, store, w: (
+        _revise(db, store, w, verdict="changes_required", **OPEN), _disable(w)), UNRESOLVABLE),
+    ("a negative review of a reviewer that a newer member replaced", lambda db, store, w: (
+        _revise(db, store, w, verdict="changes_required", **OPEN), db.add(_newer_member(w))), UNRESOLVABLE),
+    ("a negative review of another reviewer on the same head and watch", lambda db, store, w: _revise(db, store, w,
+     verdict="changes_required", reviewer=w.v2.member.id, **OPEN), UNBOUND),
+    ("a valid acceptance and a negative review of another reviewer on the same head and watch",
+     lambda db, store, w: _revise(db, store, w, negative="reviewer", **OPEN), BLOCKED),
+    ("a valid acceptance and a negative review whose own work item is another item", lambda db, store, w: _revise(db, store, w,
+     negative="otheritem", **OPEN), BLOCKED),
+    ("a negative review of another work item's revision does not block", lambda db, store, w: _revise(db, store, w, negative="otheritem",
+     rev_item=store.ids.by_status["dispatched"], **OPEN), VERIFIER_1),
+    ("two registered members on the reviewer's slot", lambda db, store, w: (_revise(db, store, w, **OPEN), _second_registration(db, w)), GONE_ROW),
+    ("a leased workspace that is disabled", lambda db, store, w: (_revise(db, store, w, **OPEN), _set(w.workspace, enabled=False)), VERIFIER_1),
+    ("a policy that names another check provider", lambda db, store, w: (_revise(db, store, w, **OPEN), _other_provider(db, store, w)), VERIFIER_1),
+    ("a team Leader slot without a registered member", lambda db, store, w: (_revise(db, store, w, **OPEN), _no_leader_member(db, store, w)),
+     VERIFIER_1),
+    ("an owner observation that is waiting", lambda db, store, w: (_revise(db, store, w, **OPEN), _observation_pause(db, w)), VERIFIER_1),
     ("an incompatible negative review of a completed revision is not an owner action", lambda db, store, w: _revise(db, store, w, negative="head",
      verdict="accepted", status="consumed", settled=False), VERIFIER_1),
     ("an open revision review that requires changes", lambda db, store, w: _revise(db, store, w, verdict="changes_required", **OPEN),
@@ -369,13 +441,13 @@ STORED = [
     ("an open negative review of a superseded revision", lambda db, store, w: _revise(db, store, w, verdict="changes_required",
      rev_status="superseded", **OPEN), VERIFIER_1),
     ("an open negative review of another submitted head", lambda db, store, w: _revise(db, store, w, verdict="changes_required",
-     submitted="b" * 40, **OPEN), VERIFIER_1),
+     submitted="b" * 40, **OPEN), UNBOUND),
     ("an open negative review of another revision", lambda db, store, w: _revise(db, store, w, verdict="changes_required",
      number=2, **OPEN), VERIFIER_1),
     ("an open negative review linked to another work item's revision", lambda db, store, w: _revise(db, store, w,
      verdict="changes_required", rev_item=store.ids.by_status["dispatched"], **OPEN), VERIFIER_1),
     ("an open negative review whose watch is for another policy", lambda db, store, w: (_revise(db, store, w, verdict="changes_required", **OPEN),
-     _set(w.watch, policy_digest="other")), NOT_OBSERVED),
+     _set(w.watch, policy_digest="other")), UNBOUND),
     # The watch and the check matrix.
     ("a watch for another PR", lambda db, store, w: _set(w.watch, pr_number=99), NOT_OBSERVED),
     ("a watch for another owner slot", lambda db, store, w: _set(w.watch, owner_slot_id=w.item.owner_slot_id + 99), NOT_OBSERVED),
