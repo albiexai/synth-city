@@ -21,6 +21,7 @@ from app.services.installation.engine import CheckResult
 @pytest.fixture(autouse=True)
 def isolate_default_layout(tmp_path, monkeypatch):
     monkeypatch.setattr(layout, "DEDICATED_LAYOUT_PATH", tmp_path / "absent.toml")
+    monkeypatch.setattr(checks, "EXPECTED_CHECK_IDS", frozenset())
 
 
 def fixture_check(state, *, severity="required", subject=None, run=None):
@@ -130,7 +131,19 @@ def test_doctor_launcher_loads_backend_dotenv_from_tmp(tmp_path):
     backend = sandbox / "backend"
     scripts.mkdir(parents=True)
     backend.mkdir()
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    for command in ("bash", "dirname"):
+        (commands / command).symlink_to(shutil.which(command))
     (backend / "venv").symlink_to(sys.prefix, target_is_directory=True)
+    # This subprocess exercises the real launcher and dotenv path while the
+    # fixture supplies a registry that cannot run live machine probes.
+    (backend / "sitecustomize.py").write_text(
+        "from app.services.installation import checks\n"
+        "checks.EXPECTED_CHECK_IDS = frozenset()\n"
+        "checks.registered_checks = lambda: ()\n",
+        encoding="utf-8",
+    )
     home = tmp_path / "home"
     home.mkdir()
     shutil.copyfile(repository / "scripts" / "synth-city", scripts / "synth-city")
@@ -151,7 +164,8 @@ def test_doctor_launcher_loads_backend_dotenv_from_tmp(tmp_path):
     process = subprocess.run(
         ["bash", str(scripts / "synth-city"), "doctor", "--json"],
         cwd=tempfile.gettempdir(),
-        env={"PATH": os.defpath, "HOME": str(home), "PYTHONPATH": str(repository / "backend"),
+        env={"PATH": str(commands), "HOME": str(home),
+             "PYTHONPATH": os.pathsep.join((str(backend), str(repository / "backend"))),
              "PYTHONDONTWRITEBYTECODE": "1"},
         capture_output=True, text=True, timeout=10,
     )

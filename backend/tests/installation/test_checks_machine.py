@@ -1,0 +1,293 @@
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+
+from app.config import settings
+from app.services.installation import checks
+from app.services.installation.checks import layout_checks, permissions, resources, secrets_env, services
+from app.services.installation.engine import CheckContext, run_checks
+from app.services.installation.layout import InstallationLayout, LayoutResult
+
+
+@pytest.fixture
+def machine(tmp_path, monkeypatch):
+    layout = InstallationLayout(
+        mode="dedicated", controller_user="controller", agent_user="agent", shared_group="operators",
+        install_root=tmp_path, state_dir=tmp_path, work_root=tmp_path,
+        controller_unit="controller.service", tmux_unit="agent-tmux.service", wsl=False,
+    )
+    monkeypatch.setattr(settings, "test_instance", True)
+    monkeypatch.setattr(settings, "harness_agent_user", None)
+    return CheckContext(LayoutResult(layout, "file", None, []), settings, datetime.now(UTC), None, True)
+
+
+async def check(context, check_id):
+    [result] = await run_checks(context, ids={check_id})
+    return result
+
+
+def test_machine_catalogue_registers_every_expected_id():
+    ids = [row.id for row in checks.registered_checks()]
+    assert len(ids) == len(set(ids)) == len(checks.EXPECTED_CHECK_IDS) == 19
+    assert set(ids) == checks.EXPECTED_CHECK_IDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check_id", ["permissions.agent_tmux_sudoers", "permissions.agent_config_helper"])
+async def test_sudo_listing_unavailable_is_unknown(machine, monkeypatch, check_id):
+    monkeypatch.setattr(settings, "team_workspace_trust_helper_enabled", True)
+    calls = []
+
+    async def unavailable(*argv):
+        calls.append(argv)
+        return None
+
+    monkeypatch.setattr(permissions, "read_command", unavailable)
+    result = await check(machine, check_id)
+
+    assert (result.state, calls) == ("unknown", [("sudo", "-n", "-l")])
+
+
+@pytest.mark.asyncio
+async def test_helper_disabled_is_info_not_fail(machine, monkeypatch):
+    monkeypatch.setattr(settings, "team_workspace_trust_helper_enabled", False)
+
+    async def forbidden(*argv):
+        pytest.fail("A disabled helper must not run a command")
+
+    monkeypatch.setattr(permissions, "read_command", forbidden)
+    result = await check(machine, "permissions.agent_config_helper")
+
+    assert result.state == "pass"
+    assert result.fix.kind == "info"
+    assert result.fix.text == "agent-config helper not enabled; extending it arrives with 5.0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scoped_default", "extra_rule", "state"), [
+    (True, "", "pass"), (False, "", "unknown"), (True, "    (root) NOPASSWD: ALL\n", "fail"),
+])
+async def test_tmux_sudo_listing_requires_the_scoped_rule(machine, monkeypatch, scoped_default, extra_rule, state):
+    wrapper = machine.layout.layout.install_root / "libexec/agent-tmux"
+
+    async def listing(*argv):
+        assert argv == ("sudo", "-n", "-l")
+        defaults = f"    Defaults!{wrapper} !use_pty\n" if scoped_default else ""
+        return (
+            f"Matching Defaults entries:\n{defaults}"
+            f"User controller may run the following commands:\n    (agent) NOPASSWD: {wrapper}\n"
+            f"{extra_rule}"
+        )
+
+    monkeypatch.setattr(permissions, "read_command", listing)
+    result = await check(machine, "permissions.agent_tmux_sudoers")
+    assert result.state == state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uses_wrapper", [True, False])
+async def test_dedicated_tmux_refuses_a_different_path(machine, monkeypatch, uses_wrapper):
+    wrapper = machine.layout.layout.install_root / "bin/tmux"
+    monkeypatch.setattr(checks.shutil, "which", lambda binary: str(wrapper) if uses_wrapper else "/usr/bin/tmux")
+    calls = []
+
+    async def read(*argv):
+        calls.append(argv)
+        return "$1\n"
+
+    monkeypatch.setattr(checks, "read_command", read)
+    row = await check(machine, "permissions.tmux_socket_reachable")
+
+    assert row.state == ("pass" if uses_wrapper else "unknown")
+    assert calls == ([(str(wrapper), "list-sessions", "-F", "#{session_id}")] if uses_wrapper else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_uid", [0, 1001, 1002])
+async def test_dedicated_user_accounts_must_be_distinct_and_non_root(machine, monkeypatch, agent_uid):
+    monkeypatch.setattr(settings, "harness_agent_user", "effective-agent")
+    accounts = {"controller": 1001, "effective-agent": agent_uid}
+    monkeypatch.setattr(layout_checks.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=accounts[user]))
+    monkeypatch.setattr(layout_checks.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=123))
+
+    result = await check(machine, "layout.users")
+
+    assert result.state == ("pass" if agent_uid == 1002 else "fail")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readable", [True, False])
+async def test_resources_low_is_warn_not_fail(machine, monkeypatch, tmp_path, readable):
+    memory = tmp_path / "meminfo"
+    if readable:
+        memory.write_text("MemAvailable: 1024 kB\n", encoding="utf-8")
+    monkeypatch.setattr(resources, "MEMINFO", memory)
+    monkeypatch.setattr(resources.shutil, "disk_usage", lambda path: SimpleNamespace(free=1024))
+
+    mem = await check(machine, "resources.memory")
+    disk = await check(machine, "resources.disk")
+
+    assert mem.state == ("warn" if readable else "unknown")
+    assert disk.state == "warn"
+    assert mem.severity == disk.severity == "recommended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "severity", "state"), [
+    ("quick_start", "recommended", "warn"), ("dedicated", "required", "fail"),
+])
+async def test_operator_key_severity_by_mode(machine, monkeypatch, mode, severity, state):
+    monkeypatch.setattr(settings, "operator_token", "")
+    machine.layout.layout.mode = mode
+    result = await check(machine, "users.operator_key_present")
+    assert (result.severity, result.state) == (severity, state)
+
+
+@pytest.mark.asyncio
+async def test_agent_user_mismatch_warns(machine, monkeypatch):
+    monkeypatch.setattr(settings, "harness_agent_user", "different-agent")
+    result = await check(machine, "layout.agent_user_consistent")
+    assert (result.state, result.severity) == ("warn", "recommended")
+    assert result.evidence["effective_agent_user"] == "different-agent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("main_pid", "scope", "capabilities", "state"),
+    [
+        ("314", "2", 0x80004, "pass"), ("314", "3", 0x80004, "fail"),
+        ("314", "2", 0x80000, "fail"), ("314", None, 0x80004, "unknown"),
+        ("314", "2", None, "unknown"), ("0", "2", 0x80004, "unknown"),
+        (None, "2", 0x80004, "unknown"),
+    ],
+    ids=["controller-capable", "ptrace-disabled", "missing-capability", "unreadable-policy",
+         "unreadable-status", "stopped-controller", "unreadable-unit"],
+)
+async def test_ptrace_does_not_pass_without_policy_and_capabilities(
+    machine, monkeypatch, tmp_path, main_pid, scope, capabilities, state,
+):
+    proc = tmp_path / "proc"
+    caller_status = proc / "self/status"
+    caller_status.parent.mkdir(parents=True)
+    caller_status.write_text("CapEff:\t0\n", encoding="utf-8")
+    controller = proc / "314/status"
+    controller.parent.mkdir()
+    if capabilities is not None:
+        controller.write_text(f"CapEff:\t{capabilities:x}\n", encoding="utf-8")
+    policy = tmp_path / "ptrace_scope"
+    if scope is not None:
+        policy.write_text(scope, encoding="utf-8")
+
+    async def unit(*argv):
+        assert argv == ("systemctl", "show", "--property=MainPID", "--", "controller.service")
+        return f"MainPID={main_pid}\n" if main_pid is not None else None
+
+    monkeypatch.setattr(permissions, "read_command", unit)
+    monkeypatch.setattr(permissions, "PROC_ROOT", proc)
+    monkeypatch.setattr(permissions, "PTRACE_SCOPE", policy)
+    assert (await check(machine, "permissions.ptrace")).state == state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tmux", "state"), [("active", "pass"), ("inactive", "fail"), (None, "unknown")])
+async def test_unavailable_service_state_does_not_pass(machine, monkeypatch, tmux, state):
+    async def unit(*argv):
+        assert argv[:3] == ("systemctl", "show", "--property=LoadState,ActiveState")
+        active = "active" if argv[-1] == "controller.service" else tmux
+        return f"LoadState=loaded\nActiveState={active}\n" if active else None
+
+    monkeypatch.setattr(services, "read_command", unit)
+    assert (await check(machine, "services.units_active")).state == state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condition", ["existing", "missing", "disappears"])
+async def test_database_probe_targets_existing_configured_file(machine, monkeypatch, tmp_path, condition):
+    database = tmp_path / "configured fixture.sqlite"
+    if condition != "missing":
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("CREATE TABLE fixture (id INTEGER)")
+            connection.commit()
+        before = database.read_bytes()
+    if condition == "disappears":
+        connect = sqlite3.connect
+
+        def lose_file(*args, **kwargs):
+            database.unlink()
+            return connect(*args, **kwargs)
+
+        monkeypatch.setattr(services.sqlite3, "connect", lose_file)
+    monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{database}")
+    result = await check(machine, "services.database_writable")
+    existing = condition == "existing"
+    assert result.state == ("pass" if existing else "unknown")
+    assert database.exists() is existing
+    if existing:
+        assert database.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_database_probe_detects_write_lock(machine, monkeypatch, tmp_path):
+    database = tmp_path / "locked.sqlite"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{database}")
+        monkeypatch.setattr(services, "SQLITE_PROBE_TIMEOUT_SECONDS", 0.01)
+        result = await check(machine, "services.database_writable")
+        assert result.state == "unknown"
+    finally:
+        connection.rollback()
+        connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("restrictions", "state"), [
+    ("mode=ro", "fail"), ("immutable=1", "fail"), ("immutable=true", "fail"),
+    ("immutable=ON", "fail"), ("immutable=yes", "fail"), ("immutable=off", "pass"),
+    ("nolock=true", "unknown"), ("vfs=unix-none", "unknown"), ("mode=memory", "unknown"),
+    ("immutable=maybe", "unknown"), ("mode=rw&mode=rwc", "unknown"),
+])
+async def test_database_probe_respects_configured_read_only_mode(machine, monkeypatch, tmp_path, restrictions, state):
+    database = tmp_path / "read-only.sqlite"
+    with closing(sqlite3.connect(database)):
+        pass
+    monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{database.as_uri()}?{restrictions}&uri=true")
+    result = await check(machine, "services.database_writable")
+    assert result.state == state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "state"), [(0o600, "pass"), (0o644, "fail")])
+async def test_operator_key_file_checks_mode_without_revealing_value(machine, monkeypatch, tmp_path, caplog, mode, state):
+    settings_file = tmp_path / "fixture.env"
+    key = "synthetic-operator-key"
+    settings_file.write_text(f"OPERATOR_TOKEN={key}\n", encoding="utf-8")
+    settings_file.chmod(mode)
+    monkeypatch.setattr(secrets_env, "DOTENV", settings_file)
+    monkeypatch.setattr(secrets_env.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=settings_file.stat().st_uid))
+
+    result = await check(machine, "secrets.operator_key_file")
+
+    assert result.state == state
+    assert result.evidence["mode"] == oct(mode)
+    assert key not in result.model_dump_json()
+    assert key not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_check_commands_do_not_inherit_secret_variables(monkeypatch):
+    monkeypatch.setenv("OPERATOR_TOKEN", "synthetic-operator-key")
+    monkeypatch.setenv("OTHER_TOKEN_NAME", "synthetic-operator-key")
+
+    def run(argv, *, env, timeout, **kwargs):
+        assert argv == ("sudo", "-n", "-l")
+        assert "OPERATOR_TOKEN" not in env and "OTHER_TOKEN_NAME" not in env
+        assert 0 < timeout <= 10
+        return SimpleNamespace(returncode=0, stdout=b"fixture")
+
+    monkeypatch.setattr(checks.subprocess, "run", run)
+    assert await checks.read_command("sudo", "-n", "-l") == "fixture"
