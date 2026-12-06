@@ -90,7 +90,9 @@ test('@active a refused reread removes the header line', async ({ page, guard })
     : route.fulfill({ json: checks() }))
   await page.route('**/api/v1/installation/settings', route => route.fulfill({ json: settings() }))
   await page.goto('/installation')
-  const header = page.getByText(/layout file \/etc\/synth-city\/layout\.toml/)
+  // The mode stays visible at every width (the layout path may be hidden on a phone, #2137), so the header
+  // line is found by it.
+  const header = page.getByText(/Dedicated mode ·/)
   await expect(header).toBeVisible()
   refused = true
   await page.getByRole('button', { name: 'Check now' }).click()
