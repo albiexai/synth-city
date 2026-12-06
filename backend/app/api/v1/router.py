@@ -22,6 +22,7 @@ from .agent_teams import router as agent_teams_router
 from .campaign_asks import router as campaign_asks_router
 from .campaigns import router as campaigns_router
 from .operations import router as operations_router
+from .installation import router as installation_router
 from .factory import router as factory_router
 from .github_coordination import router as github_coordination_router
 from .github_work_progress import router as github_work_progress_router
@@ -84,6 +85,7 @@ router.include_router(agent_teams_router, prefix="/agent-teams", tags=["Agent Te
 router.include_router(campaigns_router, prefix="/agent-teams", tags=["Agent Teams"])
 router.include_router(campaign_asks_router, prefix="/agent-teams", tags=["Agent Teams"])
 router.include_router(operations_router)
+router.include_router(installation_router)
 router.include_router(factory_router, prefix="/factory", tags=["Factory"])
 router.include_router(github_coordination_router, prefix="/agent-teams", tags=["Agent Teams"])
 router.include_router(github_work_progress_router, prefix="/agent-teams", tags=["Agent Teams"])

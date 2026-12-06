@@ -52,6 +52,7 @@ async def _run_doctor(registry: Sequence[Check] | None, scope: int | None) -> tu
     from app.services.installation import checks
     from app.services.installation.engine import CheckContext, _run_checks
     from app.services.installation.layout import load_layout
+    from app.services.installation.readiness import readiness_section
 
     available = checks.registered_checks() if registry is None else registry
     missing_ids = sorted(checks.EXPECTED_CHECK_IDS - {check.id for check in available})
@@ -88,7 +89,7 @@ async def _run_doctor(registry: Sequence[Check] | None, scope: int | None) -> tu
         exit_code = 2
     else:
         exit_code = 1 if "fail" in required_states else 0
-    return {
+    report = {
         "mode": layout.layout.mode,
         "layout": {
             "source": layout.source,
@@ -97,7 +98,10 @@ async def _run_doctor(registry: Sequence[Check] | None, scope: int | None) -> tu
         },
         "results": [row.model_dump(mode="json") for row in rows],
         "missing_check_ids": missing_ids,
-    }, exit_code
+    }
+    if scope is not None:
+        report["readiness"] = readiness_section(scope, rows, "fresh")
+    return report, exit_code
 
 
 def _print_report(report: dict) -> None:
@@ -118,6 +122,14 @@ def _print_report(report: dict) -> None:
             print(f"         {label}: {value}")
         if row["fix"] is not None:
             print(row["fix"]["text"])
+
+    if "readiness" in report:
+        readiness = report["readiness"]
+        print("\nActivation readiness (display only)")
+        for label, key in (("Would block", "would_block"), ("Warnings", "warnings")):
+            print(label)
+            for entry in readiness[key]:
+                print(f'  {entry["state"].upper():7}  {entry["code"]}: {entry["summary"]}')
 
 
 def main(argv: list[str] | None = None, *, registry: Sequence[Check] | None = None) -> int:

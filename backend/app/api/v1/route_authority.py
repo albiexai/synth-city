@@ -44,6 +44,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("PUT", "/config/settings"): _SETTINGS,
     ("POST", "/config/validate-settings"): _SETTINGS,
 
+    # installation
+    ("POST", "/installation/checks/refresh"): _SETTINGS,
+
     # projects
     ("POST", "/projects"): _SETTINGS,
     ("POST", "/projects/discover"): _SETTINGS,
