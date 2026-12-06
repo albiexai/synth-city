@@ -4,7 +4,7 @@ import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
 import type { InstallationSettings, SettingRow } from '../types'
 
-const SOURCES = { default: 'default', dotenv: 'backend/.env', environment: 'environment' } as const
+const SOURCES = { default: 'default', dotenv: 'backend/.env', environment: 'environment', unknown: 'unknown' } as const
 
 function ValueCell({ row }: { row: SettingRow }) {
   if (row.secret) {
@@ -32,7 +32,13 @@ export function SettingsInForce({ settings }: { settings: InstallationSettings }
     <div className="space-y-4">
       <p className="text-muted-foreground">What the controller is running with right now. Read-only: change values in backend/.env, then restart.</p>
       {settings.dotenv === 'unreadable' && (
-        <p role="status" className="rounded-md border border-warning/50 bg-warning/15 p-3 text-sm">backend/.env could not be read, so changes waiting for a restart are not shown.</p>
+        <p role="status" className="rounded-md border border-warning/50 bg-warning/15 p-3 text-sm">backend/.env could not be read, so the source of each value and the changes waiting for a restart are not shown.</p>
+      )}
+      {settings.dotenv === 'invalid' && (
+        <p role="status" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+          backend/.env has values the controller would refuse: <span className="font-mono">{settings.invalid_fields.join(', ')}</span>.
+          A restart would fail until they are fixed, so no restart changes are shown. The values are not shown here.
+        </p>
       )}
       <div className="flex flex-wrap items-end gap-3">
         <div className="space-y-1">

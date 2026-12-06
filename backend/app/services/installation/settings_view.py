@@ -8,10 +8,10 @@ import json
 import logging
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args, get_origin
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
 
@@ -82,7 +82,7 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "test_instance",
 })
 
-DotenvState = Literal["ok", "missing", "unreadable"]
+DotenvState = Literal["ok", "missing", "unreadable", "invalid"]
 
 
 class UnclassifiedSettingError(RuntimeError):
@@ -94,10 +94,17 @@ class SettingRow(BaseModel):
     secret: bool
     value: str | None  # never set for a secret
     is_set: bool
-    source: Literal["default", "dotenv", "environment"]
+    # "unknown" when .env cannot be read: the file may be where the value came from.
+    source: Literal["default", "dotenv", "environment", "unknown"]
     restart_needed: bool
     pending_value: str | None = None  # a non-secret whose .env value differs from the value in force
     pending_change: bool = False  # a secret whose .env value differs; the value is never shown
+
+
+class SettingsReport(BaseModel):
+    dotenv: DotenvState
+    invalid_fields: list[str] = []  # names only: a refused value is never shown
+    rows: list[SettingRow]
 
 
 def classify(settings_cls: type[Settings] = Settings) -> None:
@@ -123,15 +130,55 @@ def read_dotenv(path: Path) -> tuple[dict[str, str | None], DotenvState]:
         return {}, "unreadable"
 
 
-def _parse(settings_cls: type[Settings], name: str, raw: str | None) -> tuple[bool, Any]:
-    """Parse one .env string the way Settings would. The error text is dropped: it can echo the value."""
-    adapter = TypeAdapter(settings_cls.model_fields[name].annotation)
-    for parse in (adapter.validate_strings, adapter.validate_json):
+def read_dotenv(path: Path) -> tuple[dict[str, str | None], DotenvState]:
+    """The .env entries by lower-case name. An unreadable file is reported, never guessed."""
+    if not path.exists():
+        return {}, "missing"
+    try:
+        return {key.lower(): value for key, value in dotenv_values(path).items()}, "ok"
+    except Exception as error:  # noqa: BLE001 - a decode error can quote the file
+        logger.warning("Settings file could not be read (%s)", type(error).__name__)
+        return {}, "unreadable"
+
+
+def _decode(settings_cls: type[Settings], name: str, raw: str) -> Any:
+    """A list or mapping value is JSON in .env, like at startup. Anything else stays a string for validation."""
+    annotation = settings_cls.model_fields[name].annotation if name in settings_cls.model_fields else None
+    kinds = {get_origin(annotation), *(get_origin(arg) for arg in get_args(annotation))}
+    if kinds & {list, dict, tuple, set, frozenset}:
         try:
-            return True, parse(raw if raw is not None else "")
-        except Exception:  # noqa: BLE001 - a validation error can contain the raw value
-            continue
-    return False, None
+            return json.loads(raw)
+        except ValueError:
+            return raw  # validation then refuses it
+    return raw
+
+
+def _after_restart(
+    settings_cls: type[Settings], dotenv: Mapping[str, str | None], env_names: set[str],
+) -> tuple[Settings | None, list[str]]:
+    """What the next start would load from the .env entries already read, through the real startup validation.
+
+    Types and constraints are the model's own. A name in the environment is left out: the environment wins over
+    .env. The second value lists the fields the controller would refuse, by name only: the messages echo the
+    values. A refused file means the controller would not start.
+    """
+    values = {
+        name: _decode(settings_cls, name, raw)
+        for name, raw in dotenv.items() if raw is not None and name not in env_names
+    }
+
+    class _FromDotenvOnly(settings_cls):  # type: ignore[valid-type, misc]
+        @classmethod
+        def settings_customise_sources(cls, settings_cls_, init_settings, env_settings, dotenv_settings, file_secret_settings):
+            return (lambda: values,)
+
+    try:
+        return _FromDotenvOnly(), []
+    except ValidationError as error:
+        return None, sorted({str(item["loc"][0]) for item in error.errors() if item["loc"]})
+    except Exception as error:  # noqa: BLE001
+        logger.warning("Settings file could not be validated (%s)", type(error).__name__)
+        return None, []
 
 
 def _render(value: Any) -> str | None:
@@ -144,37 +191,45 @@ def _render(value: Any) -> str | None:
     return str(value)
 
 
-def settings_in_force(settings: Settings, env: Mapping[str, str], dotenv_path: Path) -> list[SettingRow]:
-    """One row per setting: secrets first, then the rest, each in definition order."""
+def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Path) -> SettingsReport:
+    """One row per setting: secrets first, then the rest, each in definition order. .env is read once."""
     settings_cls = type(settings)
     classify(settings_cls)
-    dotenv, _state = read_dotenv(dotenv_path)
+    dotenv, state = read_dotenv(dotenv_path)
     env_names = {key.lower() for key in env}
+    after, invalid = (None, [])
+    if state == "ok":
+        after, invalid = _after_restart(settings_cls, dotenv, env_names)
+        if after is None:
+            state = "invalid"
+    elif state == "missing":  # no file: the next start uses the defaults and the environment
+        after, invalid = _after_restart(settings_cls, {}, env_names)
     rows: list[SettingRow] = []
-    for name, field in settings_cls.model_fields.items():
+    for name in settings_cls.model_fields:
         secret = name in SECRET_SETTINGS
         current = getattr(settings, name)
         if name in env_names:
             source = "environment"
-        elif name in dotenv:
-            source = "dotenv"
+        elif state == "unreadable":
+            source = "unknown"
         else:
-            source = "default"
+            source = "dotenv" if name in dotenv else "default"
         row = SettingRow(
             name=name, secret=secret, value=None if secret else _render(current),
             is_set=current not in (None, "", [], {}), source=source, restart_needed=False,
         )
-        # An environment value wins over .env, so a .env change then has no effect on the next start.
-        if source != "environment":
-            if name in dotenv:
-                parsed, after = _parse(settings_cls, name, dotenv[name])
-            else:
-                parsed, after = True, field.get_default(call_default_factory=True)
-            if parsed and after != current:
+        # An environment value wins over .env. With no usable prediction there is no restart claim.
+        if source != "environment" and after is not None:
+            predicted = getattr(after, name)
+            if predicted != current:
                 row.restart_needed = True
                 if secret:
                     row.pending_change = True
                 else:
-                    row.pending_value = _render(after)
+                    row.pending_value = _render(predicted)
         rows.append(row)
-    return sorted(rows, key=lambda row: not row.secret)
+    return SettingsReport(dotenv=state, invalid_fields=invalid, rows=sorted(rows, key=lambda row: not row.secret))
+
+
+def settings_in_force(settings: Settings, env: Mapping[str, str], dotenv_path: Path) -> list[SettingRow]:
+    return settings_report(settings, env, dotenv_path).rows

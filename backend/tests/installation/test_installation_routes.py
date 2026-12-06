@@ -1,4 +1,5 @@
 """The IH-3 routes preserve the current operator boundary."""
+import json
 from datetime import UTC, datetime
 
 import httpx
@@ -100,6 +101,12 @@ async def test_installation_settings_read_needs_key_when_configured(monkeypatch,
         rows = {row["name"]: row for row in allowed.json()["rows"]}
         assert rows["operator_token"]["is_set"] and rows["operator_token"]["value"] is None
         assert allowed.json()["dotenv"] == "missing"
+
+        # A value the controller would refuse is reported by field name only, with no restart advice.
+        (tmp_path / ".env").write_text("port=oops-value-1234\n")
+        refused = (await client.get(SETTINGS_PATH, headers=OPERATOR_HEADER)).json()
+        assert refused["dotenv"] == "invalid" and refused["invalid_fields"] == ["port"] and refused["restart_needed"] == 0
+        assert "oops-value-1234" not in json.dumps(refused)
 
         monkeypatch.setattr(settings, "operator_token", "")
         keyless = await client.get(SETTINGS_PATH)

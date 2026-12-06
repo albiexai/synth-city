@@ -34,14 +34,15 @@ export interface SettingRow {
   secret: boolean
   value: string | null
   is_set: boolean
-  source: 'default' | 'dotenv' | 'environment'
+  source: 'default' | 'dotenv' | 'environment' | 'unknown'
   restart_needed: boolean
   pending_value: string | null
   pending_change: boolean
 }
 
 export interface InstallationSettings {
-  dotenv: 'ok' | 'missing' | 'unreadable'
+  dotenv: 'ok' | 'missing' | 'unreadable' | 'invalid'
+  invalid_fields: string[]
   restart_needed: number
   rows: SettingRow[]
 }

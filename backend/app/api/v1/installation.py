@@ -54,13 +54,15 @@ async def read_installation_checks():
 
 @router.get("/settings", dependencies=[Depends(require_operator_for_file_access)])
 async def read_installation_settings():
-    dotenv_path = Path(Settings.model_config["env_file"])
-    _, dotenv_state = await asyncio.to_thread(settings_view.read_dotenv, dotenv_path)
-    rows = await asyncio.to_thread(settings_view.settings_in_force, settings, dict(os.environ), dotenv_path)
+    # One read of .env serves the file state and every comparison.
+    report = await asyncio.to_thread(
+        settings_view.settings_report, settings, dict(os.environ), Path(Settings.model_config["env_file"]),
+    )
     return {
-        "dotenv": dotenv_state,
-        "restart_needed": sum(row.restart_needed for row in rows),
-        "rows": rows,
+        "dotenv": report.dotenv,
+        "invalid_fields": report.invalid_fields,
+        "restart_needed": sum(row.restart_needed for row in report.rows),
+        "rows": report.rows,
     }
 
 

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import { resetFactoryReads } from "../src/features/factory/reads";
@@ -29,7 +29,7 @@ const checks = (over: Partial<InstallationChecks> = {}): InstallationChecks => (
   ], ...over,
 });
 const SETTINGS: InstallationSettings = {
-  dotenv: "ok", restart_needed: 2, rows: [
+  dotenv: "ok", invalid_fields: [], restart_needed: 2, rows: [
     { name: "operator_token", secret: true, value: null, is_set: true, source: "dotenv", restart_needed: true, pending_value: null, pending_change: true },
     { name: "github_token", secret: true, value: null, is_set: false, source: "default", restart_needed: false, pending_value: null, pending_change: false },
     { name: "port", secret: false, value: "8000", source: "dotenv", is_set: true, restart_needed: true, pending_value: "9001", pending_change: false },
@@ -37,12 +37,15 @@ const SETTINGS: InstallationSettings = {
   ],
 };
 
-function open(read: { checks?: InstallationChecks; settings?: InstallationSettings; status?: number }, path = "/installation") {
+type Read = { checks?: InstallationChecks; settings?: InstallationSettings; status?: number; readStatus?: number };
+function open(read: Read, path = "/installation") {
   const clipboard = vi.fn(() => Promise.resolve());
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: clipboard } });
   const fetched = fixtureFetch((route, _query, options) => {
     if (read.status) return jsonResponse({ detail: "operator_token_required" }, read.status);
     if (route === "installation/checks/refresh") return jsonResponse({ results: [] });
+    // A later read that fails or is refused, after earlier reads succeeded.
+    if (read.readStatus) return jsonResponse({ detail: read.readStatus === 401 ? "operator_token_required" : "installation_checks_unknown" }, read.readStatus);
     if (route === "installation/checks") return jsonResponse(read.checks ?? checks());
     if (route === "installation/settings") return jsonResponse(read.settings ?? SETTINGS);
     return jsonResponse({}, options ? 404 : 404);
@@ -52,7 +55,7 @@ function open(read: { checks?: InstallationChecks; settings?: InstallationSettin
 }
 
 beforeEach(() => resetFactoryReads());
-afterEach(() => { cleanup(); resetFactoryReads(); clearOperatorToken(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); cleanup(); resetFactoryReads(); clearOperatorToken(); vi.unstubAllGlobals(); });
 
 describe("the Installation checks", () => { // invariant
   it("groups the checks by area with their subjects, counts and a fix for each kind", async () => {
@@ -147,5 +150,63 @@ describe("Settings in force", () => { // invariant
     fireEvent.click(screen.getByRole("tab", { name: "Settings in force" }));
     expect(await screen.findByText("operator_token")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Settings in force" })).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+describe("data the page cannot verify", () => { // invariant
+  const passTile = () => screen.getByText("Passing").nextElementSibling;
+
+  it("never shows a result as passing after a failed reread or when it is older than two intervals", async () => {
+    const read: Read = { checks: checks({ counts: { required_failing: 0, unknown: 0, warn: 0, pass: 2 }, results: [result({}), result({ id: "layout.users" })] }) };
+    open(read);
+    await screen.findByText("Passing");
+    expect(passTile()).toHaveTextContent("2");
+    // The reread fails: the failure is shown and no result counts as passing.
+    read.readStatus = 503;
+    fireEvent.click(screen.getByRole("button", { name: "Check now" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("none of them counts as passing");
+    expect(passTile()).toHaveTextContent("0");
+    expect(screen.queryByText("Pass")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Unknown").length).toBeGreaterThan(0);
+  });
+
+  it("treats a result older than two intervals as unknown even when the server called it fresh", async () => {
+    const old = new Date(Date.now() - 25 * 60_000).toISOString(); // the interval is 600 s: the limit is 20 minutes
+    open({ checks: checks({ checked_at: old, counts: { required_failing: 0, unknown: 0, warn: 0, pass: 1 }, results: [result({ checked_at: old })] }) });
+    expect(await screen.findByRole("alert")).toHaveTextContent("older than two check intervals");
+    expect(passTile()).toHaveTextContent("0");
+    expect(screen.queryByText("Pass")).not.toBeInTheDocument();
+  });
+
+  it("removes the checks after a refused reread", async () => {
+    const read: Read = {};
+    open(read);
+    await screen.findByRole("region", { name: "Secrets" });
+    read.readStatus = 401;
+    fireEvent.click(screen.getByRole("button", { name: "Check now" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Enter the Director key to continue.");
+    expect(screen.queryByRole("region", { name: "Secrets" })).not.toBeInTheDocument();
+  });
+
+  it("removes the settings after a refused reread", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "setInterval"] });
+    const read: Read = {};
+    open(read, "/installation?tab=settings");
+    await settle();
+    expect(screen.getByText("operator_token")).toBeInTheDocument();
+    read.readStatus = 401;
+    await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter the Director key to continue.");
+    expect(screen.queryByText("operator_token")).not.toBeInTheDocument();
+  });
+});
+
+describe("Settings in force when .env is not usable", () => { // invariant
+  it.each([
+    ["unreadable", [], /could not be read, so the source of each value and the changes waiting for a restart are not shown/],
+    ["invalid", ["installation_check_interval_seconds"], /would refuse: installation_check_interval_seconds\..*A restart would fail/],
+  ] as const)("says so when the file is %s", async (dotenv, invalid_fields, text) => {
+    open({ settings: { ...SETTINGS, dotenv, invalid_fields: [...invalid_fields], restart_needed: 0 } }, "/installation?tab=settings");
+    expect(await screen.findByRole("status")).toHaveTextContent(text);
   });
 });
