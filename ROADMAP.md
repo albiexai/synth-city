@@ -30,7 +30,7 @@ Today a factory serves one person: one shared key, no users. 4.5 starts making i
 
 ## Backlog
 
-Valuable but unscheduled: more harnesses (OpenCode v2-only, Antigravity), read-only Codex session history, acting on a bottleneck from the retrospective, and smaller settings and UI improvements. See the Backlog milestone.
+Valuable but unscheduled: full team launch support for preview harnesses (such as Antigravity CLI and real-provider oh-my-pi), additional harnesses, read-only Codex session history, acting on a bottleneck from the retrospective, and smaller settings and UI improvements. See the Backlog milestone.
 
 ## How this roadmap is made
 

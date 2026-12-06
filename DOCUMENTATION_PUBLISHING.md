@@ -42,7 +42,7 @@ git clone https://github.com/albiexai/synth-city.git
 git clone https://github.com/albiexai/synth-city-website.git
 ```
 
-Install Node.js 18 or newer, then install the docs dependencies from the lockfile:
+Install Node.js 22.12 or newer (matching the repository's supported Node.js baseline), then install the docs dependencies from the lockfile:
 
 ```bash
 cd ~/repos/synth-city/docs
