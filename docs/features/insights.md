@@ -37,7 +37,7 @@ Clicking a campaign opens `/insights/retrospectives/:campaignId`. Live and finis
 ### Header and Repository Picker
 
 - **Header metadata:** Campaign selector, status badge, team name, start/finish timestamps, snapshot timestamp, and — on frozen whole-campaign views — **Snapshot version** and **Calculation version**.
-- **Repository picker:** Multi-repository campaigns show a repository selector (`?repository=owner/name`) that recalculates member-based sections for that single repository. Team-wide figures (such as cost, Agent Mail counts, team size, model/member changes, and rate-limited time) remain campaign-wide and are noted accordingly. Finished campaigns store campaign-wide frozen snapshots only; choose **All repositories** to view a finished campaign's frozen snapshot.
+- **Repository picker:** Multi-repository campaigns show a repository selector (`?repository=owner/name`) that recalculates member-based sections for that single repository. Team-wide figures (such as cost, Agent Mail counts, team size, model/harness/member changes, and rate-limited time) remain campaign-wide and are noted accordingly. Finished campaigns store campaign-wide frozen snapshots only; choose **All repositories** to view a finished campaign's frozen snapshot.
 - **Refresh:** Refreshes the snapshot, asks, pace summary, and verifier roster.
 
 ### Tabs and Attention Indicators
@@ -60,20 +60,20 @@ The campaign page uses four tabs stored in `?tab=` (`overview`, `analysis`, `qua
   - **Hand merges** (PRs merged outside Synth City)
   - **Waits on a decision** (count, total duration, median, and longest)
   - **Tests** (test-count growth and slowest required suite CI trend, when suite growth is recorded)
-- **Size:** Lines/files changed, PR counts, Agent Mail volume, team size, and model/member changes.
+- **Size:** Lines/files changed, PR counts, Agent Mail volume, team size, and model/harness/member changes.
 
 #### Analysis
 
-- **Top bottlenecks** (`#campaign-bottlenecks`, live/finishing and pinned views): Ranks waiting and process stages meeting thresholds (5+ distinct issues and 10%+ share) across **Whole campaign** and **Last 4 hours**, along with starter diagnosis rules, fix levers (`standing_decision`, `setting`, or `repository_change`), and direct **Ask** buttons for Directors.
-- **Review rounds** (`#review-rounds`): First-pass rates and review iteration counts.
+- **Top bottlenecks** (`#campaign-bottlenecks`, live/finishing and pinned views): Ranks whole-campaign waiting and process stages meeting thresholds (5+ distinct issues and 10%+ share — up to 3 full cards plus an "Also above the thresholds" summary line), with **Copy evidence**, settings/CI links, and Director **Ask** buttons on live/finishing views (settings/CI links and **Ask** buttons are omitted on pinned views). This UI section does not display the `Last 4 hours` window, starter diagnosis rules, or fix levers — it states that it names no kind of fix and never applies anything.
+- **Review rounds and first-pass acceptance** (`#review-rounds`): First-pass acceptance rates, review round counts, and blocking causes.
 - **Where the time went** (`#where-the-time-went`): Shared stage credit breakdown across active, waiting, and process stages with actor labels.
-- **Flow** (`#campaign-flow`): Daily merges, queued-time split (at limit, below limit, paused, unknown), and applied configuration change markers.
-- **Repositories** (campaign-wide view): Per-repository delivery and timing breakdown.
+- **Flow** (`#campaign-flow`): Daily merges (for campaigns under 3 weeks) or weekly merges (for longer campaigns), shaded paused spans, queued-time split (at limit, below limit, paused, unknown), and applied configuration change markers.
+- **By repository** (`#campaign-repositories`, multi-repository campaign-wide views): Per-repository delivery and timing breakdown.
 
 #### Quality
 
-- **CI** (`#campaign-ci`): Summary of observed checks, CI share of item time, queue time under load, and suite growth, with a link to the dedicated per-check detail page at `/insights/retrospectives/:campaignId/ci`. That page preserves `?repository=` and highlights `?check=` when navigated from a bottleneck card, grouping non-required checks by workflow file with runner and median queue timings. *(Pinned snapshot views render CI detail inline instead of linking out.)*
-- **Friction** (`#campaign-friction`): Hand merges, decision waits, escalations, and rate-limited intervals.
+- **CI** (`#campaign-ci`): Summary of **Observed check runs** (or **Observed check runs and commit statuses**), **CI share of item time**, **Slowest required check**, **Flakiest check**, and the **All CI checks ›** link to `/insights/retrospectives/:campaignId/ci`. The dedicated CI detail page displays **Queue under load**, suite/test growth, per-check timings (grouping non-required checks by workflow file with runner and median queue timings), and **Reruns and flaky heads**, preserving `?repository=` and highlighting `?check=` when navigated from a bottleneck card. *(Pinned snapshot views render CI detail inline under `#campaign-ci-detail` titled **CI checks** instead of linking out.)*
+- **Friction** (`#campaign-friction`): **Hand merges**, **Waits on decisions** (count, total, median, longest), **GitHub rate limit time**, **Synth City errors that blocked an agent**, and **Pull requests merged outside the policy**.
 - **Design reviews** (campaign-wide view): Recorded independent design review verdicts and notes.
 
 #### Lessons
@@ -81,13 +81,13 @@ The campaign page uses four tabs stored in `?tab=` (`overview`, `analysis`, `qua
 - **Agents' views** (`#agents-views`): Lists Director and finish asks sent via Agent Mail (`GET /api/v1/agent-teams/campaigns/{campaign_id}/asks`).
   - On a **live or finishing** campaign with a stored Director key, Directors can ask the **Leader**, the bound **Supervisor**, or an eligible **verifier**. Creating an ask (`POST /api/v1/agent-teams/campaigns/{campaign_id}/asks`) saves the current snapshot as a pinned version without freezing the campaign, sends the role question plus an optional Director question (up to 2,000 characters), and shows the reply as judgement alongside a link to the pinned snapshot.
   - Once an ask is answered (before the campaign freezes), a Director can click **Record a lesson** (`POST /api/v1/agent-teams/campaigns/{campaign_id}/asks/{request_id}/lesson`, up to 2,000 characters). Each lesson is recorded once, stays immutable, and is carried into the frozen campaign's lessons.
-- **Frozen Lessons (`#campaign-lessons`):** On frozen whole-campaign views, displays **Applied changes** (with change and timing coverage), **Unacted suggestions**, and finish views received before the freeze.
+- **Frozen Lessons (`#campaign-lessons`):** Displays **Applied changes** (with change and timing coverage), **Unacted suggestions**, and a count link (`N of M finish views received before the freeze`) pointing to `#agents-views` on frozen whole-campaign views (or renders the finish view bodies directly inline on pinned snapshot views).
 
 ### Finishing, Freezing, Recomputing, and Pinned Versions
 
 | Action | Availability | What it does |
 | --- | --- | --- |
-| **Finish** | Active campaign (whole-campaign view, Director key) | Previews open issues and any design review blockers (allowing Director acceptance of eligible findings or deliveries with a reason). Confirming with **`FINISH`** takes an immutable staged snapshot (version `0`), transitions to `finishing`, and asks eligible roles for finish views. Auto-freezes to version `1` once all finish views are answered, at the deadline (default 2 hours), or when no live team sessions remain. |
+| **Finish campaign…** | Active campaign (whole-campaign view, Director key) | Previews open issues and any design review blockers (allowing Director acceptance of eligible findings or deliveries with a reason). Confirming via **Finish campaign** (which submits `confirm: "FINISH"`) takes an immutable staged snapshot (version `0`), transitions to `finishing`, and asks eligible roles for finish views. Auto-freezes to version `1` once all finish views are answered, at the deadline (default 2 hours), or when no live team sessions remain. |
 | **Freeze now…** | Finishing campaign (whole-campaign view, Director key) | Immediately seals any pending finish views, publishes frozen snapshot version `1`, marks the campaign `finished`, and enqueues the pace summary request. |
 | **Recompute…** | Finished campaign (whole-campaign view, Director key) | Saves a new frozen snapshot version alongside earlier versions (`POST /api/v1/agent-teams/campaigns/{campaign_id}/snapshot/recompute`) without overwriting older versions. |
 | **Pinned snapshot** | Any `?version=<versionId>` link | Opens `/insights/retrospectives/:campaignId?version=:versionId` (`GET /api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}`), displaying the exact historical snapshot referenced by an ask or pace summary across the same four tabs. |
@@ -98,15 +98,16 @@ The campaign page uses four tabs stored in `?tab=` (`overview`, `analysis`, `qua
 
 ### Filters
 
-- **Team** and **Repository:** Populated from `GET /api/v1/factory/context-keys` once unlocked. Current teams and repositories appear first alphabetically; deleted resources remain selectable with their deletion date (`name (deleted 12 Oct)`). Raw internal context keys are never exposed in the UI.
+- **Team** and **Repository:** Populated from `GET /api/v1/factory/context-keys` once unlocked. Current teams and repositories appear first alphabetically; deleted resources remain selectable with their deletion date (`name (deleted 12 Oct)`). Raw internal context keys are hidden in the filter controls (they appear only inside each event's expandable **Technical detail** drawer).
 - **Window:** **Last 7 days** (default), **Last 30 days**, or **Since recording started** (from the installation's `instrumentation_start` marker, falling back to 30 days before the first metrics load).
 - **Campaign configuration changes:** Navigating from a campaign flow marker (`?campaignTeam=<id>&campaignFrom=<iso>&campaignTo=<iso>`) narrows the event list to configuration changes within that campaign window, with a **Show all events** reset button.
 
 ### Sections
 
-1. **Delivery in this window (public read):** Loads from `GET /api/v1/factory/metrics` without requiring the Director key. Displays the coverage summary sentence, headline cards (each with a `?` help toggle), and a collapsible **All metrics (technical)** table showing requested window, instrumentation start, available interval, missing intervals, counting units, sample/unknown/excluded counts, and footnotes.
+1. **Delivery in this window (public read):** Loads from `GET /api/v1/factory/metrics` without requiring the Director key. Displays the coverage summary sentence and headline cards (each with a `?` help toggle).
 2. **Needs a look (this window) (Director key required):** Scans up to 5 pages of 100 newest request events (`500` events max, noting when truncated) to group refused agent requests by member and work item. Repeated refusals are called out as likely factory defects rather than agent mistakes, with **Open …** (to the work item) and **Show events** (filtering the Audit events list to that item's refusals) buttons.
 3. **Audit events (Director key required):** Paginated (`25` events per page, **Previous page** / **Next page**) activity feed backed by `GET /api/v1/factory/audit-events`. When no Director key is entered, this section and **Needs a look** show a **Locked** state with **Unlock events** / **Unlock** buttons while safe delivery metrics stay usable. Agents cannot read audit events.
+4. **All metrics (technical) (public read):** Collapsible panel at the bottom of the page below **Audit events** showing the requested window, filter scope, instrumentation start, available interval, missing intervals, counting unit note, and the full metric table (value, samples, unknown, excluded, coverage, and footnotes).
 
 ## Related Documentation
 

@@ -4,9 +4,9 @@ Browse and search local execution plans written by **Claude Code** or `update_pl
 
 ## Routes and Availability
 
-- **Claude Code:** `/harnesses/claude-code/plans` (detail `/harnesses/claude-code/plans/:filename`) under **Harnesses → Claude Code → History & usage → Plans**.
-- **Codex CLI (read-only):** `/harnesses/codex-cli/plans` (detail `/harnesses/codex-cli/plans/:filename`) under **Harnesses → Codex CLI → History & usage → Plans** (displays a **View only** indicator).
-- Legacy `/plans` and `/plans/:filename` routes redirect to the active harness path. Other harnesses do not have a Plans page.
+- **Claude Code (read-only):** `/harnesses/claude-code/plans` (detail `/harnesses/claude-code/plans/:filename`) under **Harnesses → Claude Code → History & usage → Plans**.
+- **Codex CLI (read-only):** `/harnesses/codex-cli/plans` (detail `/harnesses/codex-cli/plans/:filename`) under **Harnesses → Codex CLI → History & usage → Plans**.
+- Both Claude Code and Codex CLI Plans pages are read-only and display a **View only** indicator. Legacy `/plans` and `/plans/:filename` routes redirect to the active harness path. Other harnesses do not have a Plans page.
 
 ## Claude Code Plans
 
@@ -18,16 +18,16 @@ Albiex Synth City reads Markdown plan files from `~/.claude/plans/` by default, 
 
 ## Codex CLI Plan Snapshots
 
-For `codex-cli`, Synth City extracts structured `update_plan` tool payloads from local Codex session history (`CODEX_HOME` or `~/.codex` under the scoped user's home) without exposing prompt text or raw tool outputs.
+For `codex-cli`, Synth City extracts structured `update_plan` tool payloads from local Codex session history (`CODEX_HOME` or `~/.codex` for the controller user, and `<scoped_home>/.codex` when scoped to another user) without exposing prompt text or raw tool outputs.
 
 - **Summary cards:** **Plan Snapshots** (latest snapshot per Codex thread), **Date Range**, and **Source Size** (source JSONL data).
-- **Search & detail view:** Filter by step text, repository, or session. Opening a snapshot renders the latest plan steps with step and update counts plus a **Source Session** card showing the Codex thread ID, project path, and git branch.
+- **Search & detail view:** Client-side UI filtering matches the snapshot's title, excerpt (repository basename and current `in_progress` step summary), and thread slug; full-content search across all steps is available via `GET /api/v1/plans/search`. Opening a snapshot renders the latest plan steps with step and update counts plus a **Source Session** card showing the Codex thread ID, project path, and git branch.
 
 ## Scope and Permissions
 
 - **Read-only:** Plans pages do not modify or delete plan files or Codex session history.
-- **Project selector:** Both Claude Code and Codex CLI Plans pages render the **Project** selector (`?project=<path>`) to resolve project-level `plansDirectory` (Claude Code) or filter snapshots by project path (Codex CLI).
-- **Global user scope:** Plans pages do **not** display the **Global scope of** user selector bar; instead, they display a scope notice naming the directory read (or noting when the controller cannot read another user's plans folder). On the API side, `/api/v1/plans*` honors `X-Harness-Scope-User` and defaults to `HARNESS_AGENT_USER` when configured.
+- **Project selector (list page):** Both Claude Code and Codex CLI Plans list pages render the **Project** selector (`?project=<path>`) to resolve project-level `plansDirectory` (Claude Code) or filter snapshots by project path (Codex CLI). The detail view (`/harnesses/:providerId/plans/:filename`) omits the selector and scope notice.
+- **Global user scope:** Plans pages do **not** display the **Global scope of** user selector bar; instead, the list page displays a scope notice naming the default home directory (or generically referring to the "configured plans folder" when a custom `plansDirectory` is set, or "this data folder" when read access is denied). On the API side, `/api/v1/plans*` honors `X-Harness-Scope-User` and defaults to `HARNESS_AGENT_USER` when configured.
 
 ## Related Documentation
 
