@@ -27,6 +27,22 @@ GET /api/v1/providers/{provider_id}/status
 
 Returns status for one provider.
 
+### Provider Capabilities
+
+```http
+GET /api/v1/providers/{provider_id}/capabilities
+```
+
+Returns `provider`, `provider_display_name`, the flat `capabilities` boolean map, and the structured `capability_matrix` for one registered provider (`404 unknown_provider` if unrecognized).
+
+### Provider Launch Options
+
+```http
+GET /api/v1/providers/{provider_id}/launch-options
+```
+
+Returns the launch-options descriptor consumed by team setup and session launch UIs: `provider`, `provider_display_name`, `supported_launch_modes`, `supported_launch_options`, `platform_options`, `default_platform`, `bedrock_supported`, `reasoning_effort_supported`, `reasoning_effort_options`, `context_tier_options`, `model_options`, `profile_options`, `model_examples`, and `warnings` (for example, `pi-cli` reports its OpenRouter default and extension notice, and `omp-cli` warns that launches are limited to the stub in an isolated test instance).
+
 ### Operating Catalog and Readiness
 
 ```http
@@ -95,9 +111,11 @@ Adds or removes Codex MCP servers through the Codex CLI with strict validation.
 ```http
 POST /api/v1/providers/codex-cli/plugins
 DELETE /api/v1/providers/codex-cli/plugins/{plugin_name}
+POST /api/v1/providers/codex-cli/plugins/{plugin_name}/enable
+POST /api/v1/providers/codex-cli/plugins/{plugin_name}/disable
 ```
 
-Installs or removes Codex plugins through the Codex CLI when the installed CLI exposes safe commands. Codex plugin enable/disable remains unsupported until Codex exposes a stable safe contract.
+Installs or removes Codex plugins through the Codex CLI when the installed CLI exposes safe commands (`DELETE` accepts an optional `marketplace` query parameter). Calling `/enable` or `/disable` on `codex-cli` validates the plugin selector and returns `400` because Codex CLI does not expose plugin enable/disable commands; calling any Codex-only `/providers/{provider_id}/*` route with another provider ID returns `400 unsupported_provider_operation`.
 
 ### Codex Config & Profile Resolution
 
@@ -106,6 +124,14 @@ GET /api/v1/codex-config
 ```
 
 Returns redacted Codex config summaries, `profile_resolution` (profile-file diagnostics and active/default profile resolution), and parse errors. Auth, history, cache, and raw secret values are omitted or redacted. See [Config API](/api/config#codex-config-endpoints).
+
+### Codex History Diagnostics
+
+```http
+GET /api/v1/providers/codex-cli/history-diagnostics
+```
+
+Returns a redacted structural summary of Codex `history.jsonl` and `models_cache.json` (`decision`, `history`, `models_cache`: file existence, byte sizes, row counts, observed keys, `sensitive_fields_omitted`, unique session counts, and timestamp bounds). Prompt text and sensitive fields are omitted.
 
 ### Codex Usage/Context Diagnostics
 

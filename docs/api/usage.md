@@ -49,6 +49,18 @@ GET /api/v1/usage/blocks?project_path={path}&recent={bool}&active={bool}
 
 Returns 5-hour billing block data.
 
+### Export Usage
+
+```http
+GET /api/v1/usage/export?dataset={dataset}&format={format}&project_path={path}
+```
+
+Downloads usage data as an attachment (`Content-Disposition: attachment; filename="claude-usage-{dataset}-{YYYY-MM-DD}.{format}"` using the UTC date).
+
+- `dataset`: `summary`, `daily` (default), `sessions` (up to 500 sessions), `monthly`, or `blocks` (`400` for any other value).
+- `format`: `json` (default, `application/json`) or `csv` (`text/csv`, flattening list fields; `400` for any other value).
+- `project_path`: optional project directory filter.
+
 ### Invalidate Cache
 
 ```http

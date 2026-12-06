@@ -108,7 +108,10 @@ FastAPI generates interactive API docs at:
 
 | Module | Prefix | Description |
 |--------|--------|-------------|
-| [Factory](/api/factory) | `/factory` | Observational work counts/details, repository scope intake, poll and overlap reads, campaign views, delivery metrics, protected audit events, protected review declarations and protected setup preflight |
+| [System & Health](/api/system) | `/health`, `/api/v1/health`, `/status`, `/harness-scope` | Liveness, operational findings, memory diagnostics, header status, and multi-user harness scope discovery |
+| [Factory](/api/factory) | `/factory` | Observational work counts/details, milestone states, repository scope intake, campaign views, delivery metrics, protected audit events/context keys, protected review declarations, and protected setup preflight |
+| [Campaigns](/api/campaigns) | `/agent-teams` | Campaign start/finish lifecycle, freeze and snapshot recompute, pace summaries, Director asks and lessons, and campaign design review verdicts |
+| [Projects](/api/projects) | `/projects` | Tracked project registration, home-directory discovery/browsing, active project switching, and merged project config |
 | [Config](/api/config) | `/config` and `/codex-config` | Configuration management |
 | [Providers](/api/providers) | `/providers` | Provider metadata, status, diagnostics, and inventory |
 | [MCP Servers](/api/mcp) | `/mcp` | MCP server management |

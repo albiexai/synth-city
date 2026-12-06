@@ -1,6 +1,6 @@
 # Factory API
 
-These five observational routes return versioned Albiex Synth City factory work and repository observations. Availability depends on the installed version. Two more routes read the audit ledger and the delivery metrics, and one protected route records review acceptance declarations; see [Audit events and delivery metrics](#audit-events-and-delivery-metrics). One protected route checks repository setup prerequisites without writing; see [Setup preflight](#setup-preflight).
+These observational routes return versioned Albiex Synth City factory work, milestone, repository, and campaign observations. Availability depends on the installed version. Protected audit routes read the audit ledger and context keys, record review acceptance declarations, and run read-only setup preflight checks; see [Audit events and delivery metrics](#audit-events-and-delivery-metrics) and [Setup preflight](#setup-preflight). Campaign lifecycle mutations live in the [Campaigns API](/api/campaigns).
 
 ## Route classification
 
@@ -30,14 +30,17 @@ All paths below begin with `/api/v1/factory`. These GET routes read local factor
 
 | Method and path | Response |
 | --- | --- |
-| GET `/overview` | Selected work counts, configured automation and observed intake |
-| GET `/work-items` | Paginated safe work projections and complete filtered counts |
-| GET `/work-items/{item_id}` | One safe work projection |
-| GET `/repositories` | Paginated repository scopes with intake, poll and overlap observations |
-| GET `/repositories/{scope_id}` | One repository scope observation |
-| GET `/campaigns` | Paginated campaigns with their repositories and recorded issue counts (see [Campaigns list](#campaigns-list)) |
-| GET `/campaigns/{campaign_id}/health` | Item time, cost and the last-four-hours bottleneck for the Overview health block (see [Campaign health](#campaign-health)) |
-| GET `/campaigns/{campaign_id}/snapshot` | The campaign header and its full snapshot for the live campaign page (see [Campaign snapshot](#campaign-snapshot)) |
+| `GET /api/v1/factory/overview` | Selected work counts, configured automation and observed intake |
+| `GET /api/v1/factory/work-items` | Paginated safe work projections and complete filtered counts |
+| `GET /api/v1/factory/work-items/{item_id}` | One safe work projection |
+| `GET /api/v1/factory/milestone-states` | Bounded lists of `waiting` and `deferred` milestone issues (see [Milestone states](#milestone-states)) |
+| `GET /api/v1/factory/repositories` | Paginated repository scopes with intake, poll and overlap observations |
+| `GET /api/v1/factory/repositories/{scope_id}` | One repository scope observation |
+| `GET /api/v1/factory/campaigns` | Paginated campaigns with their repositories and recorded issue counts (see [Campaigns list](#campaigns-list)) |
+| `GET /api/v1/factory/campaigns/{campaign_id}/bottlenecks` | Whole-campaign and last-4-hours bottleneck ranking and starter diagnosis rules |
+| `GET /api/v1/factory/campaigns/{campaign_id}/health` | Item time, cost and the last-four-hours bottleneck for the Overview health block (see [Campaign health](#campaign-health)) |
+| `GET /api/v1/factory/campaigns/{campaign_id}/snapshot` | The campaign header and its full snapshot for the live campaign page (see [Campaign snapshot](#campaign-snapshot)) |
+| `GET /api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | Stored snapshot pinned by a campaign ask's `referenced_version_id` (see [Pinned snapshot version](#pinned-snapshot-version)) |
 
 ## Filters and pagination
 
@@ -175,6 +178,12 @@ The following overview comes from checked-in disposable fixtures, not a live fac
 
 Complete nested schemas, nullable fields and bounded reason mappings are in `backend/app/models/factory_schemas.py` and `backend/tests/factory/fixtures/v1/`. The checked-in fixtures are synthetic examples of this versioned contract.
 
+## Milestone states
+
+`GET /api/v1/factory/milestone-states` returns bounded lists of waiting and deferred issues across watched scopes (`team_id` and `scope_id` optional filters, positive integers up to `2^63 - 1`; `scope_id` must belong to `team_id` when both are set).
+
+The response uses the standard versioned envelope (`schema_version: 1`, `generated_at`) plus `filters`, `waiting`, `waiting_truncated`, `deferred`, and `deferred_truncated`.
+
 ## Campaigns list
 
 `GET /api/v1/factory/campaigns` lists the campaigns of every team for Insights, Retrospectives. It reads the database and the snapshot cache in memory. It never calls GitHub and never builds, refreshes or freezes a snapshot.
@@ -244,14 +253,23 @@ The response also has `total`, `counts` (`live` and `finished`, before the `stat
 - In a repository read, evidence that another repository recorded does not make this repository's figures unknown: a check run, a member error or a delivery is counted for the repository that it names. Evidence that names this repository, or whose repository cannot be established, keeps its uncertainty.
 - A repository read has its own short cache entry, so it never replaces the campaign-wide entry that the Overview and the list read.
 
+### Pinned snapshot version
+
+`GET /api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` returns the stored snapshot identified by a campaign ask's `referenced_version_id` (see [Campaigns API — Director Asks and Lessons](/api/campaigns#director-asks-and-lessons)). Both path IDs must be positive integers up to `2^63 - 1` (`422 invalid_filter` otherwise).
+
+The response contains `snapshot_version_id`, `snapshot_version`, `calculation_version`, `cutoff`, and `snapshot`. Missing campaigns return `404 resource_not_found`; missing pinned versions return `404` (`campaign_ask_pin_not_found`); other `AskError` conditions return `409` with `{"code": ..., "message": ...}`.
+
 ## Audit events and delivery metrics
 
-These two GET routes read the observation ledger. They never fetch GitHub facts and never change a record. The [audit and metrics guide](/guide/factory-audit-and-metrics) explains the numbers.
+These GET routes read the observation ledger and its context-key index. They never fetch GitHub facts and never change a record. The [audit and metrics guide](/guide/factory-audit-and-metrics) explains the numbers.
 
 | Method and path | Authentication | Parameters |
 | --- | --- | --- |
-| GET `/audit-events` | Operator token header `X-Synth-City-Operator-Token` | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id`, `occurred_after`, `occurred_before` |
-| GET `/metrics` | None | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
+| `GET /api/v1/factory/audit-events` | Operator token header `X-Synth-City-Operator-Token` | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id`, `occurred_after`, `occurred_before` |
+| `GET /api/v1/factory/context-keys` | Operator token header `X-Synth-City-Operator-Token` | None |
+| `GET /api/v1/factory/metrics` | None | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
+
+`GET /api/v1/factory/context-keys` returns `{"teams": [...], "repositories": [...]}` for populating Audit filters across current and retired resources without allocating keys. Each entry has `context_key` (`null` for a live resource with no recorded events yet), `display_name` (current name or last stored snapshot name), `retired_at`, `event_count`, and `current` (`bool`). A renamed team keeps its context key and appears once under its current name.
 
 Audit events accept pagination, context filters, and optional `occurred_after` / `occurred_before` UTC timestamps (naive timestamps are treated as UTC). Metrics accept a required time window and context filters, without pagination. Agent session tokens do not authorize audit reads. A missing backend operator token returns 503; a missing or invalid header returns 401.
 
