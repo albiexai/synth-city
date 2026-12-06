@@ -134,6 +134,13 @@ class _ShellState extends State<_Shell> {
                 controller: controller,
                 openWork: openWork,
                 openCampaign: (id) => openWork('all', campaignId: id),
+                openItem: (id) => openWorkItem(
+                  context,
+                  client: widget.client,
+                  origin: origin,
+                  id: id,
+                  onSignInRequired: controller.onSignInRequired,
+                ),
                 changeController: changeController,
               ),
             ),
@@ -164,6 +171,10 @@ class _ShellState extends State<_Shell> {
   Widget branch(int index, ModalRoute<dynamic> shellRoute) {
     if (!visited.contains(index)) return const SizedBox.shrink();
     final active = index == tab && shellRoute.isCurrent;
+    final navigator = Navigator(
+      key: navigators[index],
+      onGenerateRoute: (_) => mobileRoute<void>(context, (_) => root(index)),
+    );
     return ReadBranch(
       active: active,
       isCurrent: () =>
@@ -177,11 +188,17 @@ class _ShellState extends State<_Shell> {
         child: ExcludeFocus(
           excluding: !active,
           child: HeroControllerScope.none(
-            child: Navigator(
-              key: navigators[index],
-              onGenerateRoute: (_) =>
-                  mobileRoute<void>(context, (_) => root(index)),
-            ),
+            // Overview is normally the system Back exit; a reminder can now
+            // have an item detail above it, without mounting the Work list.
+            child: index == 0
+                ? NavigatorPopHandler<void>(
+                    enabled: active,
+                    onPopWithResult: (_) {
+                      if (active) navigators[0].currentState?.maybePop();
+                    },
+                    child: navigator,
+                  )
+                : navigator,
           ),
         ),
       ),

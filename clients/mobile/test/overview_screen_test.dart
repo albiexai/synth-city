@@ -12,6 +12,7 @@ import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/read_scaffold.dart' show localStamp;
 
 import 'overflow_actions.dart';
+import 'factory_fixture.dart' show quietAttention;
 import 'overview_campaign_fixture.dart';
 
 class _Transport implements FactoryTransport {
@@ -41,6 +42,7 @@ FactoryResponse counts(int attention) => FactoryResponse(
     jsonEncode({
       'schema_version': 1,
       'generated_at': '2026-01-01T10:00:00Z',
+      ...quietAttention(DateTime.utc(2026, 1, 1, 10)),
       'counts': {
         'total': attention,
         'attention': attention,

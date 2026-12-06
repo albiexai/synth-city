@@ -136,14 +136,15 @@ final class TeamPreset {
 }
 
 final class TeamSummary {
-  const TeamSummary._(this.supervisor, this.activeCampaign);
+  const TeamSummary._(this.supervisor, this.activeCampaign, this.attentionPreview);
 
   // Null means that the controller supplied no observation, not that it
   // observed an unbound team. The legacy `supervisor: "none"` is not a report.
   final SupervisorObservation? supervisor;
   final TeamCampaignProgress? activeCampaign;
+  final AttentionPreview attentionPreview;
 
-  static TeamSummary _decode(_Json data, int requestedId) {
+  static TeamSummary _decode(_Json data, int requestedId, DateTime now) {
     if (_positiveId(data['preset_id']) != requestedId) {
       throw const FactoryReadException();
     }
@@ -151,6 +152,7 @@ final class TeamSummary {
     return TeamSummary._(
       value == null ? null : SupervisorObservation._decode(value),
       TeamCampaignProgress._active(data['campaign']),
+      _teamAttention(data, now),
     );
   }
 }

@@ -21,6 +21,15 @@ final class _Seed implements FactoryTransport {
   Completer<FactoryResponse>? pending;
   bool hasWork = false;
 
+  Map<String, dynamic> _workPage() {
+    final page = fixture('work-items', 'first_page');
+    for (final row in page['items'] as List) {
+      row['owner']['slot_id'] = 42;
+      row['owner']['name'] = 'Release coordinator';
+    }
+    return page;
+  }
+
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
     if (uri.path.endsWith('/overview')) {
@@ -40,9 +49,15 @@ final class _Seed implements FactoryTransport {
       '/api/v1/status' => {
         'instance': {'name_configured': true, 'name': 'Atlas Factory'},
       },
-      '/api/v1/factory/overview' => fixture('overview', 'normal'),
+      '/api/v1/factory/overview' => {
+        ...fixture('overview', 'normal'),
+        'reminder_attention': [
+          {'kind': 'workspace_release', 'scope_id': 8, 'work_item_id': 132,
+           'issue_number': 132, 'reminder_count': 3, 'reminder_cap': 3},
+        ],
+      },
       '/api/v1/factory/work-items' => {
-        ...fixture('work-items', 'first_page'),
+        ..._workPage(),
         if (uri.queryParameters['campaign_id'] == '7') ...{
           'total': 2,
           'has_more': false,
@@ -57,7 +72,7 @@ final class _Seed implements FactoryTransport {
       },
       '/api/v1/factory/work-items/132' => {
         'schema_version': 1,
-        'work_item': fixture('work-items', 'first_page')['items'][0],
+        'work_item': _workPage()['items'][0],
       },
       '/api/v1/agent-teams/presets' => {
         'presets': [
@@ -81,6 +96,20 @@ final class _Seed implements FactoryTransport {
       },
       '/api/v1/agent-teams/presets/1/summary' => {
         'preset_id': 1,
+        'checked_at': stamp,
+        'valid_until': _now.add(const Duration(minutes: 5)).toUtc().toIso8601String(),
+        'coverage_complete': true,
+        'coverage_reason': [],
+        'next_actor_coverage_complete': true,
+        'next_actors': ['operator'],
+        'waiting_input': [],
+        'attention': [],
+        'required_ci_unreadable': [],
+        'hold_code': null,
+        'human_actions': [
+          {'scope_id': 8, 'issue_number': 132, 'work_item_id': 132, 'kind': 'review_pr',
+           'state': 'requested', 'assessment_current': true, 'source': 'dispatch'},
+        ],
         'campaign': {
           'campaign_status': 'active',
           'done_count': 34,
@@ -261,10 +290,8 @@ void main() {
             await tap(find.byKey(const ValueKey('nav-work')));
             final row = find.text('Fixture issue 132');
             expect(row, findsOneWidget);
-            expect(
-              find.text('63 issues in scope · milestone:Sample release'),
-              findsOneWidget,
-            );
+            expect(find.text('63 issues in scope'), findsOneWidget);
+            expect(find.text('Sample release'), findsOneWidget);
             if (screen == 'stale') {
               await refreshVisible(t);
               expect(find.text('Retry'), findsOneWidget);
@@ -304,8 +331,14 @@ void main() {
             expect(t.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
           }
           if (screen == 'overview' || screen == 'supervisor') {
-            expect(find.text('34 of 63 done'), findsOneWidget);
+            final headline = find.text('34 of 63 done');
+            await t.scrollUntilVisible(headline, 200);
+            await t.pumpAndSettle();
+            expect(headline, findsOneWidget);
             expect(find.text('2 closed without delivery'), findsOneWidget);
+            // Prove the campaign remains reachable, then capture the entry view.
+            Scrollable.of(t.element(headline)).position.jumpTo(0);
+            await t.pumpAndSettle();
           }
           await expectLater(
             find.byKey(frame),
