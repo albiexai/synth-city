@@ -54,6 +54,7 @@ SUMMARIES = {
     "checks_unreadable": "The required checks could not be read at the current head.",
     "checks_not_reported": "A required check has not reported at the current head.",
     "accepted_awaiting_merge": "Accepted at the current head; waiting for the merge gates.",
+    "acceptance_recorded_not_settled": "An acceptance is recorded at this head, but the revision is not settled.",
 }
 
 _DRAFT_NOTE = "PR #{number} is draft. The owner must mark it ready."
@@ -155,6 +156,10 @@ def _acceptance(facts: VerifyingFacts) -> tuple[str, str | None, str]:
             return "unknown", "accepted_awaiting_merge", None
     elif gate_ok and bound in answered:
         return "unknown", "accepted_awaiting_merge", None
+    if bound is not None and (bound, True) in facts.open_accepted:
+        # The bound reviewer's acceptance is recorded, so branch 4 ("an acceptance is still missing") does not apply.
+        # Only a stored prerequisite of the settlement is missing: say what is recorded, as a fact.
+        return "unknown", "acceptance_recorded_not_settled", None
     if gate_stale or any(not current for _, current in facts.open_accepted) and not gate_ok:
         return "verifier", "verifier_acceptance_not_current", name
     return "verifier", "verifier_acceptance_missing", name

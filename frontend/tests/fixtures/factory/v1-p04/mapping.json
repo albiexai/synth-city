@@ -92,6 +92,7 @@
   "fallback_category": "unknown",
   "reason_summaries": {
     "abandoned_by_operator": "Operator requested stop. Retry may remain available.",
+    "acceptance_recorded_not_settled": "An acceptance is recorded at this head, but the revision is not settled.",
     "accepted_awaiting_merge": "Accepted at the current head; waiting for the merge gates.",
     "active_continuation": "Resolve the active continuation before retrying.",
     "approval_pending": "Waiting for the designated Leader's decision.",

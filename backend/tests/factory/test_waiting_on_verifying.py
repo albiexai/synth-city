@@ -55,6 +55,7 @@ NO_REVIEWER = {"bound_member_id": None, "bound_current": False, "bound_name": No
 ACCEPTED_ROW = ("unknown", "accepted_awaiting_merge", None)
 LEADER_SETTLES = ("leader", "revision_acceptance_unsettled", "L1")
 GONE = ("leader", "reviewer_unavailable", "L1")
+RECORDED = ("unknown", "acceptance_recorded_not_settled", None)
 
 # Each case differs from the base facts in one deciding fact.
 BRANCHES = [
@@ -97,8 +98,11 @@ BRANCHES = [
      ("ci", "checks_running", None)),
     ("an undisposable negative review comes after a failed check", {"negative_state": "unresolvable", "checks": with_check("failure")},
      ("owner", "checks_failing", "B4")),
-    ("the stored requirements of the settlement do not hold", {"open_accepted": ((7, True),), "settle_ok": False},
-     ("verifier", "verifier_acceptance_missing", "V1")),
+    ("the stored requirements of the settlement do not hold", {"open_accepted": ((7, True),), "settle_ok": False}, RECORDED),
+    ("the stored requirements do not hold and another reviewer accepted at the head",
+     {"head_accepted": ((9, True),), "open_accepted": ((7, True),), "settle_ok": False}, RECORDED),
+    ("the stored requirements do not hold and the open acceptance is another reviewer's",
+     {"open_accepted": ((9, True),), "settle_ok": False}, ("verifier", "verifier_acceptance_missing", "V1")),
     ("the stored requirements do not hold and the head was accepted", {**ACCEPTED, "open_accepted": ((7, True),), "settle_ok": False},
      ACCEPTED_ROW),
     ("a matched negative review still goes to the owner first",
@@ -331,6 +335,7 @@ NOT_OBSERVED = ("unknown", "checks_not_observed", None)
 INCOMPLETE = ("unknown", "checks_incomplete", None)
 UNSETTLED = ("leader", "revision_acceptance_unsettled", None)  # the loader does not know the Leader's name
 GONE_ROW = ("leader", "reviewer_unavailable", None)
+RECORDED_ROW = ("unknown", "acceptance_recorded_not_settled", None)
 UNBOUND = ("leader", "revision_negative_review_reviewer_unbound", None)
 UNRESOLVABLE = ("leader", "revision_negative_review_unresolvable", None)
 BLOCKED = ("leader", "revision_negative_review_open", None)
@@ -429,11 +434,13 @@ STORED = [
     ("a negative review of another work item's revision does not block", lambda db, store, w: _revise(db, store, w, negative="otheritem",
      rev_item=store.ids.by_status["dispatched"], **OPEN), VERIFIER_1),
     ("two registered members on the reviewer's slot", lambda db, store, w: (_revise(db, store, w, **OPEN), _second_registration(db, w)), GONE_ROW),
-    ("a leased workspace that is disabled", lambda db, store, w: (_revise(db, store, w, **OPEN), _set(w.workspace, enabled=False)), VERIFIER_1),
-    ("a policy that names another check provider", lambda db, store, w: (_revise(db, store, w, **OPEN), _other_provider(db, store, w)), VERIFIER_1),
+    ("a leased workspace that is disabled", lambda db, store, w: (_revise(db, store, w, **OPEN), _set(w.workspace, enabled=False)), RECORDED_ROW),
+    ("a policy that names another check provider", lambda db, store, w: (_revise(db, store, w, **OPEN), _other_provider(db, store, w)), RECORDED_ROW),
     ("a team Leader slot without a registered member", lambda db, store, w: (_revise(db, store, w, **OPEN), _no_leader_member(db, store, w)),
-     VERIFIER_1),
-    ("an owner observation that is waiting", lambda db, store, w: (_revise(db, store, w, **OPEN), _observation_pause(db, w)), VERIFIER_1),
+     RECORDED_ROW),
+    ("an owner observation that is waiting", lambda db, store, w: (_revise(db, store, w, **OPEN), _observation_pause(db, w)), RECORDED_ROW),
+    ("a head acceptance of the bound reviewer and a disabled workspace", lambda db, store, w: (db.add(_review(w)), _revise(db, store, w, **OPEN),
+     _set(w.workspace, enabled=False)), ACCEPTED_ROW),
     ("an incompatible negative review of a completed revision is not an owner action", lambda db, store, w: _revise(db, store, w, negative="head",
      verdict="accepted", status="consumed", settled=False), VERIFIER_1),
     ("an open revision review that requires changes", lambda db, store, w: _revise(db, store, w, verdict="changes_required", **OPEN),
