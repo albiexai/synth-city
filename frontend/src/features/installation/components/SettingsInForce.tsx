@@ -36,7 +36,7 @@ export function SettingsInForce({ settings }: { settings: InstallationSettings }
       )}
       {settings.dotenv === 'invalid' && (
         <p role="status" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
-          backend/.env has values the controller would refuse: <span className="font-mono">{settings.invalid_fields.join(', ')}</span>.
+          backend/.env has values the controller would refuse: <span className="break-all font-mono">{settings.invalid_fields.join(', ')}</span>.
           A restart would fail until they are fixed, so no restart changes are shown. The values are not shown here.
         </p>
       )}
