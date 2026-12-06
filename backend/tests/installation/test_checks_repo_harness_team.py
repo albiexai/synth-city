@@ -202,6 +202,41 @@ async def test_dedicated_harness_uses_agent_home_contextvar(database, tmp_path, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["codex-expiry", "antigravity-onboarding", "muse-agent-mail"])
+async def test_dedicated_reads_the_agent_home_not_the_controllers(database, tmp_path, monkeypatch, case):
+    """Only the controller's home holds a passing state, so reading it instead of the agent's would pass."""
+    from app.services import agent_mail_install_service as mail
+    controller, agent = tmp_path / "controller", tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(controller))
+    for variable in ("CODEX_HOME", "MUSE_CONFIG_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+    dedicated_agent(monkeypatch, agent)
+    if case == "codex-expiry":
+        codex_login(agent / ".codex", NOW - timedelta(days=1))
+        codex_login(controller / ".codex", NOW + timedelta(days=30))
+        provider, check = "codex-cli", harnesses._codex_login_expiry
+    elif case == "antigravity-onboarding":
+        signal = controller / ".gemini/antigravity-cli/cache/onboarding.json"
+        signal.parent.mkdir(parents=True)
+        signal.write_text(json.dumps({"onboardingComplete": True}), encoding="utf-8")
+        provider, check = "antigravity-cli", harnesses._login
+    else:
+        settings_file = controller / ".config/muse/settings.json"
+        settings_file.parent.mkdir(parents=True)
+        settings_file.write_text(json.dumps({
+            "mcpServers": {mail.MCP_SERVER_NAME: mail._muse_mcp_entry()},
+            "hooks": {event: [mail._muse_hook_entry(slug)] for event, slug in mail.MUSE_MAIL_HOOK_EVENTS.items()},
+        }), encoding="utf-8")
+        provider, check = "muse-cli", harnesses._agent_mail
+    await team(database, (provider, "builder", None))
+
+    [row] = await check(context(database, tmp_path, "dedicated"))
+
+    assert (row.subject, row.state) == (f"provider:{provider}", "fail")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("check", "provider"), [("_binary", "claude-code"), ("_agent_mail", "codex-cli")])
 async def test_dedicated_harness_binary_subresult_unknown(database, tmp_path, monkeypatch, check, provider):
     dedicated_agent(monkeypatch, tmp_path)
