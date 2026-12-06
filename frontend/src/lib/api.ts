@@ -20,7 +20,7 @@ export function notifyApiWrite(method?: string, endpoint?: string) {
 
 // Codebase audit 2026-11-30 (WS-3 CRIT-1): these reads return the content of a file the caller names, so the backend
 // asks for the Director key on them too when one is configured.
-const FILE_CONTENT_READS = ['config/raw', 'codex-config/file', 'codex-config/raw', 'memory/file', 'memory/imports']
+const FILE_CONTENT_READS = ['config/raw', 'codex-config/file', 'codex-config/raw', 'memory/file', 'memory/imports', 'installation/checks', 'installation/settings']
 
 function isFileContentRead(endpoint?: string): boolean {
   if (!endpoint) return false
@@ -79,6 +79,7 @@ const operatorErrorMessages: Record<string, string> = {
   operator_token_required: 'Enter the Director key to continue.',
   operator_token_invalid: 'The Director key was rejected. Clear it and enter a valid key.',
   operator_token_unconfigured: 'The Director key is not configured on the backend.',
+  installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
 }
 

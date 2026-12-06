@@ -37,12 +37,12 @@ afterEach(() => {
 });
 
 describe("the Insights entry in the main navigation", () => {
-  it("shows Insights, not Audit, and keeps the 8 entries", async () => {
+  it("shows Insights, not Audit, and keeps the 9 entries", async () => {
     openApp("/insights/retrospectives");
     await settle();
     expect(within(nav()).getByRole("link", { name: "Insights" })).toHaveAttribute("href", "/insights");
     expect(within(nav()).queryByRole("link", { name: "Audit" })).not.toBeInTheDocument();
-    expect(within(nav()).getAllByRole("link")).toHaveLength(8);
+    expect(within(nav()).getAllByRole("link")).toHaveLength(9);
   });
 
   it.each(["/insights/retrospectives", "/insights/audit"])("is the current page on %s", async (path) => { // invariant
