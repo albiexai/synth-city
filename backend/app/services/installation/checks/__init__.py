@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Awaitable, Callable, Sequence
@@ -18,6 +19,13 @@ if TYPE_CHECKING:
 
 
 EXPECTED_CHECK_IDS: frozenset[str] = frozenset({
+    "layout.mode", "layout.users", "layout.work_root", "layout.tool_versions", "layout.agent_user_consistent",
+    "permissions.agent_tmux_sudoers", "permissions.agent_config_helper",
+    "permissions.tmux_socket_reachable", "permissions.ptrace",
+    "services.units_active", "services.database_writable", "services.backup_age",
+    "secrets.operator_key_file", "secrets.env_credentials",
+    "resources.memory", "resources.disk", "network.loopback_only", "platform.wsl_systemd",
+    "users.operator_key_present",
     "git.safe_directory", "github.auth", "github.repo_fetchable", "github.base_branch", "github.ci_on_base",
     "github.agent_token_rights",
     "harness.binary", "harness.login", "harness.agent_mail", "harness.codex_login_expiry",
@@ -40,11 +48,15 @@ def register(check: Check) -> Check:
 
 
 def registered_checks() -> tuple[Check, ...]:
-    from . import git_github, harnesses, multi_user, scopes, teams
+    from . import (
+        git_github, harnesses, layout_checks, multi_user, permissions, platform_checks, resources, scopes,
+        secrets_env, services, teams,
+    )
 
     return (
-        *git_github.CHECKS, *harnesses.CHECKS, *scopes.CHECKS, *teams.CHECKS, *multi_user.CHECKS,
-        *_registry.values(),
+        *layout_checks.CHECKS, *permissions.CHECKS, *services.CHECKS, *secrets_env.CHECKS,
+        *resources.CHECKS, *platform_checks.CHECKS, *git_github.CHECKS, *harnesses.CHECKS, *scopes.CHECKS,
+        *teams.CHECKS, *multi_user.CHECKS, *_registry.values(),
     )
 
 
@@ -104,14 +116,46 @@ async def read_command(*argv: str) -> str | None:
     return await asyncio.to_thread(_capture_command, argv)
 
 
-async def read_tmux(ctx: CheckContext, *argv: str) -> str | None:
+def _socket_path(value: str) -> bool:
+    return Path(value).is_absolute() and not any(char in value for char in "\0\r\n;")
+
+
+async def _configured_tmux(ctx: CheckContext) -> tuple[str, ...] | None:
     layout = ctx.layout.layout
-    if layout.mode == "dedicated":
-        binary = await asyncio.to_thread(shutil.which, "tmux")
-        if binary is None or Path(binary) != layout.install_root / "bin/tmux":
-            return None
-        return await read_command(binary, *argv)
-    return await read_command("tmux", *argv)
+    binary = await asyncio.to_thread(shutil.which, "tmux")
+    if binary is None or not Path(binary).is_absolute():
+        return None
+    if layout.mode == "dedicated" and Path(binary) != layout.install_root / "bin/tmux":
+        return None
+    if layout.tmux_command[0] not in {"tmux", binary}:
+        return None
+    options = layout.tmux_command[1:]
+    if not options:
+        return (binary,)
+    if len(options) != 2:
+        return None
+    flag, value = options
+    valid_path = flag == "-S" and _socket_path(value)
+    valid_name = flag == "-L" and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value) is not None
+    if valid_path or valid_name:
+        return (binary, flag, value)
+    return None
+
+
+async def read_tmux(ctx: CheckContext, *argv: str) -> str | None:
+    command = await _configured_tmux(ctx)
+    return await read_command(*command, *argv) if command is not None else None
+
+
+async def resolve_tmux_socket(ctx: CheckContext) -> tuple[str, ...] | None:
+    command = await _configured_tmux(ctx)
+    if command is None:
+        return None
+    output = await read_command(*command, "display-message", "-p", "#{socket_path}")
+    path = (output or "").removesuffix("\n")
+    if not _socket_path(path):
+        return None
+    return (command[0], "-S", path)
 
 
 def effective_agent_user(ctx: CheckContext) -> str:
