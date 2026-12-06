@@ -4,7 +4,7 @@ Albiex Synth City is a full-stack application with a Python backend and React fr
 
 ## Overview
 
-```
+```text
 ┌─────────────────────────┐     ┌─────────────────────────┐
 │   Frontend (React 19)   │────▶│   Backend (FastAPI)      │
 │   Port 5173 (dev)       │     │   Port 8000              │
@@ -23,7 +23,7 @@ Albiex Synth City is a full-stack application with a Python backend and React fr
 
 **Stack:** FastAPI + async SQLAlchemy + aiosqlite + SQLite
 
-```
+```text
 backend/
 ├── app/
 │   ├── main.py          # FastAPI app, CORS, lifespan
@@ -44,9 +44,9 @@ All routes live under `/api/v1/`. The frontend's Vite dev server proxies `/api` 
 
 `router.py` defines `/health` and includes these route modules:
 
-- Native and configuration modules: `config`, `codex_config`, `providers`, `projects`, `cli`, `mcp` (`/mcp`), `commands`, `plugins`, `hooks`, `permissions`, `agents`, `backup`, `output_styles`, `statusline`, `sessions`, `usage`, `memory`, `context`, `plans`, `status`
+- Native and configuration modules: `harness_scope` (`/harness-scope`), `config`, `codex_config`, `providers`, `projects`, `cli`, `mcp` (`/mcp`), `commands`, `plugins`, `hooks`, `permissions`, `agents`, `backup`, `output_styles`, `statusline`, `sessions`, `usage`, `memory`, `context`, `plans`, `status`, `operations` (`/health/findings`, `/health/memory-diagnostics`)
 - Coordination modules: `agent_mail` (`/agent-mail`), `external_agent_mail` (`/external/agent-mail`), `agent_bridge` (`/agent-bridge`), `cc_bridge` (`/cc-bridge`)
-- Team and factory modules: `agent_teams` (`/agent-teams`, which also includes the `factory_delivery` routes), `github_coordination`, `github_work_progress` and `factory_maintenance` (all under `/agent-teams`), and `factory` (`/factory`)
+- Team and factory modules: `agent_teams` (`/agent-teams`, which also includes the `factory_delivery` routes), `campaigns`, `campaign_asks`, `github_coordination`, `github_work_progress` and `factory_maintenance` (all under `/agent-teams`), and `factory` (`/factory`)
 
 ### Provider Boundaries
 
@@ -60,9 +60,9 @@ SQLite at `backend/synth_city.db`, auto-created on first run via `create_all()`.
 
 ## Frontend
 
-**Stack:** React 19 + Vite 7 + TypeScript + TailwindCSS + shadcn/ui
+**Stack:** React 19 + Vite 8 + TypeScript + TailwindCSS + shadcn/ui
 
-```
+```text
 frontend/src/
 ├── App.tsx              # Routes
 ├── features/            # Feature modules
@@ -88,7 +88,9 @@ Each feature is self-contained in `frontend/src/features/<name>/` with its own p
 ### State Management
 
 - **ProjectContext** — tracks the active project, persists across navigation
+- **ProviderContext** — tracks installed harnesses and active provider selection
 - **DashboardContext** — caches dashboard stats, refreshes on demand or project change
+- **SidebarContext** — tracks sidebar collapsed/expanded state
 - **ThemeContext** — dark/light mode
 - **React Router** — client-side routing with sidebar navigation
 

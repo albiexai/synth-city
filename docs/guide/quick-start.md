@@ -1,6 +1,6 @@
 # Quick Start
 
-New to Synth City? Read [Start here: how Synth City works](/guide/how-it-works) first.
+New to Synth City? Read [Start here: how Synth City works](/guide/how-it-works) first, then complete [Installation](/guide/installation) (clone the repository and run `./scripts/install.sh`) before starting the servers below.
 
 Start Albiex Synth City, inspect existing work, or launch a manual session before deciding whether to connect a repository.
 
@@ -35,11 +35,17 @@ Use [Harnesses](/features/harnesses) for guarded native pages. Local projects sc
 
 ## Connect a backlog with the current flow
 
-Open Repositories and select **Set up a repository** for [guided configuration](/features/repositories#guided-configuration). It checks access and labels without changes, then saves an inactive team or uses an existing team, with a disabled scope. Launch and activation are separate, reviewed steps. You can also add an existing primary checkout in Teams > Autonomy. [Configure the factory](/guide/configure-the-factory) lists every setting, in the order to set it.
+Before connecting a repository:
 
-The Leader is the team's explicit `leader_slot_id`. Guided setup names it for a new team; for an existing team, use **Set Leader** in the roster while automation is off. Slot order and Role text do not select it. Configure GitHub polling access on the host and dispatch/design/area labels on GitHub, as described in [Autonomous GitHub dispatch](/autonomy). Choose merge policy and finite budgets; review the enable confirmation only when ready.
+1. Set `OPERATOR_TOKEN` (shown in the UI as the **Director key**) and `GITHUB_TOKEN` in `backend/.env` (`chmod 600 backend/.env`), then restart the backend. See [Configure the factory](/guide/configure-the-factory#server-settings).
+2. Clone your target repository under `$HOME` and run `gh auth login` (when using ambient GitHub pushes).
+3. Connect Agent Mail for each harness you plan to launch under **Harnesses → `<harness>` → Set up**.
 
-The operator credential uses the existing per-tab flow, separately from GitHub polling access and authenticated agent sessions. No cookie login is included. A team pause or a repository scope pause controls intake; inspect existing attempts separately rather than assuming processes stopped.
+Open **Repositories** and select **Add a repository** for [guided configuration](/features/repositories#guided-configuration). It checks access and labels without changes, then saves an inactive team or uses an existing team, with a disabled scope. Launch and activation are separate, reviewed steps. You can also start guided setup for a specific team using **Add a repository** on **Teams > Autonomy**. [Configure the factory](/guide/configure-the-factory) lists every setting, in the order to set it.
+
+The Leader is the team's explicit `leader_slot_id`. Guided setup names it for a new team; for an existing team, use **Set Leader** from the slot menu on the **Members** tab while automation is off. Slot order and Role text do not select it. Configure GitHub polling access on the host and dispatch/design/area labels on GitHub, as described in [Autonomous GitHub dispatch](/autonomy). Choose merge policy and finite budgets; review the enable confirmation only when ready.
+
+The **Director key** (`operator_token` in `backend/.env`, sent in API requests as `X-Synth-City-Operator-Token`) uses a per-tab browser flow, separate from GitHub polling access and authenticated agent sessions. No cookie login is included. A team pause or a repository scope pause controls intake; inspect existing attempts separately rather than assuming processes stopped.
 
 ## Identify the Backend Instance
 
@@ -67,6 +73,7 @@ The instance name appears in the header, Agent Bridge terminal panes, and kill-s
 | [Teams](/features/agent-teams) | Rosters, launch plans and current repository/autonomy configuration |
 | [Live sessions](/features/agent-bridge) | Standalone sessions and explicit terminal interaction |
 | [Agent Mail](/features/agent-mail) | Coordination and read-only work context |
+| [Insights](/guide/factory-audit-and-metrics) | Campaign retrospectives, delivery metrics and audit log |
 
 ## Production Build
 

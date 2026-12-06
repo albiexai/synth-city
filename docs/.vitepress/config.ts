@@ -6,9 +6,9 @@ const guideSidebar = [
     items: [
       { text: 'Introduction', link: '/guide/' },
       { text: 'Start here: how Synth City works', link: '/guide/how-it-works' },
-      { text: 'Configure the factory', link: '/guide/configure-the-factory' },
       { text: 'Installation', link: '/guide/installation' },
       { text: 'Quick Start', link: '/guide/quick-start' },
+      { text: 'Configure the factory', link: '/guide/configure-the-factory' },
       { text: 'Moving to v4.0.0', link: '/guide/migration-v4' },
       { text: 'Autonomous GitHub Dispatch', link: '/autonomy' },
       { text: 'Factory Operating Model', link: '/guide/operating-model' },

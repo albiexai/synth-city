@@ -20,31 +20,27 @@ Agents propose plans for designated Leader decisions. Operators configure polici
 
 ## What this release covers
 
-This reference describes the integrated product source candidate. Earlier packaged releases and separately pinned runtime or pilot environments can retain previous navigation and capabilities; integrating source does not upgrade those environments.
-
-[Harnesses](/features/harnesses) includes the versioned operations/readiness catalog for all six harnesses, bounded local configuration observations and guarded native pages. See the [Providers API](/api/providers) for the catalog contract. Native adapters remain provider-specific; catalog support does not create an editor or grant authority.
-
-Configuration checks do not verify model access. Credential readiness remains unknown, and generic provider cards do not establish a team-slot session binding. Conditional operating support still requires the current identity, workspace and approval authority.
-
-Feature pages describe the capabilities in the integrated source. A source update does not grant milestone or pilot acceptance. The manual Bridge trial is unperformed; pilot participants, human benefit measurements and timing comparisons are unavailable. Promotion, publication, paid execution and deployment require separate authorization.
-
-Repository setup uses a guided, observation-only access and label check. Leader authority uses the preset's explicit `leader_slot_id`; slot order and descriptive Role text do not select it. [Guided configuration](/features/repositories#guided-configuration) keeps the saved configuration, the reviewed launch and the activation as separate steps.
+- [Harnesses](/features/harnesses) provides the versioned operations and readiness catalog for all registered harnesses (Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Pi, Muse Code, Antigravity CLI in preview, and oh-my-pi for isolated loopback-stub trials only), along with bounded local configuration observations and guarded native pages. See the [Providers API](/api/providers) for the catalog contract. Native editors remain provider-specific (Claude Code and Codex CLI), and configuration checks do not verify model access or credentials.
+- [Guided configuration](/features/repositories#guided-configuration) checks repository access and labels without changing anything, then keeps saving configuration, reviewing a team launch, and enabling autonomy as separate steps.
+- Leader authority uses the team's explicit `leader_slot_id`; slot order and descriptive Role text do not select it.
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|------------|
 | Backend | Python 3.11+ with FastAPI |
-| Frontend | React 19 + TypeScript 6 + Vite 7 |
+| Frontend | React 19 + TypeScript 6 + Vite 8 |
 | UI | shadcn/ui + Tailwind CSS |
 | Charts | Recharts |
 | Database | SQLite (async via SQLAlchemy + aiosqlite) |
 
 ## Next steps
 
+- [Start here: how Synth City works](/guide/how-it-works) — the concepts, roles and issue lifecycle.
+- [Installation](/guide/installation) — prerequisites and native setup on your host.
+- [Quick Start](/guide/quick-start) — start the servers, explore the UI and connect your first repository.
+- [Configure the factory](/guide/configure-the-factory) — every setting in day-one order.
 - [Supervised factory playbook](./supervised-factory-playbook.md) — delegate a backlog, provision a team, supervise delivery, review fixes and maintain the factory.
 - [Supervisor guide](./supervisor-guide.md) — run a check-in and a merge audit, split an issue, upgrade the factory and recover an item, with the supported scripts.
-- [Installation](/guide/installation)
-- [Quick Start](/guide/quick-start)
 - [Factory API](/api/factory)
 - [Architecture](/guide/architecture)

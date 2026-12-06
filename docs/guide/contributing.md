@@ -11,7 +11,7 @@ git clone https://github.com/<your-username>/synth-city.git
 cd synth-city
 ```
 
-2. Run the install script (requires Python 3.11+ and Node.js 18+):
+2. Run the install script (requires Python 3.11+ and Node.js 22.12+; running frontend tests requires Node.js 22.22.2+, 24.15+, or 26+):
 
 ```bash
 ./scripts/install.sh
@@ -54,7 +54,11 @@ Each feature lives in its own module under `frontend/src/features/`. When adding
 
 1. Create a branch for your change
 2. Make your changes and test them locally
-3. Run `cd frontend && npm run lint` to check for lint errors
+3. Run the relevant checks before opening a pull request:
+   - Backend tests: `(cd backend && source venv/bin/activate && pytest)`
+   - Frontend lint, dark-mode check, tests and build: `(cd frontend && npm run lint && npm run check:dark-pairs && npm test && npm run build)`
+   - Docs build (when editing `docs/`): `(cd docs && npm run build)`
+   - Factory fixtures check (when changing fixture data): `backend/venv/bin/python scripts/factory-fixtures.py --check`
 4. Open a pull request with a clear description of what you changed and why
 
 ## Reporting Issues
