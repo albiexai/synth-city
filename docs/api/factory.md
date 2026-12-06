@@ -41,7 +41,7 @@ All paths below begin with `/api/v1/factory`. These GET routes read local factor
 
 ## Filters and pagination
 
-Overview and both lists accept optional `team_id`, `scope_id` and `provider`. IDs must be positive integers no larger than 2^63−1. A scope selected with a team must belong to that team. `provider` must be a registered harness ID (`claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, or `omp-cli`).
+Overview and both lists accept optional `team_id`, `scope_id` and `provider`. IDs must be positive integers no larger than 2^63−1. A scope selected with a team must belong to that team. `provider` must be a registered harness ID (`claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, or `omp-cli` *(isolated loopback-stub trials only)*).
 
 For work counts/lists, provider matches the assigned owner's currently configured harness. An unassigned or invalid owner is not replaced with a default provider and does not match a provider filter. For repository selection, provider matches a configured slot in that scope's team roster; scopes have no assigned owner. These filters therefore describe different sets. Configured harness and observed session provider are separate fields.
 
@@ -222,7 +222,7 @@ The response also has `total`, `counts` (`live` and `finished`, before the `stat
 
 - `source` is `live`, `frozen`, `building` (a live campaign whose initial snapshot is still being built), or `unavailable` (a finished campaign with no snapshot). `as_of` is the cutoff that the numbers describe.
 - `item_time` is the snapshot's item time by size band: for each band, the delivered items, the timed items, the median and the p85 in seconds, `small_sample`, `coverage` and `unknown_reasons`. When it is missing, `item_time` is `null` and `item_time_reason` says why (`snapshot_building`, `no_snapshot`, `snapshot_without_item_time`, or `item_time_invalid`).
-- `bottleneck` is the `last_four_hours` window of the ranking, with the window label, its start and cutoff, and its stages. When it is missing, `bottleneck` is `null` and `bottleneck_reason` says why (`snapshot_building`, `no_snapshot`, `snapshot_without_bottlenecks`, or `bottlenecks_invalid`).
+- `bottleneck` is the `last_four_hours` window of the ranking, with the window label, its start and cutoff, and its stages. When it is missing, `bottleneck` is `null` and `bottleneck_reason` says why (`snapshot_building`, `no_snapshot`, `snapshot_without_bottlenecks`, or `last_four_hours_invalid`).
 - `actor_labels` maps snapshot member actor identifiers to their display names for the bottleneck window's stages.
 - `cost` is the API-equivalent cost headline so far (covering readable Claude Code and Codex CLI sessions), with `value_usd`, `coverage` (`full`, `partial`, or `unavailable`), `members_total`, `members_known`, `unknown_members` (each with `member` and `reason`), `prices_as_of`, `reasons`, and optional `unattributed` (`events`, `value_usd`, `reasons` when usage events cannot be attributed to a member). Unknown is never zero: `value_usd` is `null` when nothing can be established, with reasons such as `cost_not_recorded`, `snapshot_building`, `no_snapshot`, or `cost_section_invalid`.
 
@@ -299,7 +299,7 @@ POST `/api/v1/factory/setup-preflight` checks repository setup prerequisites for
 | `dispatch_label`, `design_label` | 1–100 characters |
 | `dispatch_auth_mode` | `token` or `github_app` |
 | `base_ref` | Default `origin/HEAD`, 1–255 characters |
-| `include_suite_suggestions` | Boolean, default `false`. When `true`, inspects the checkout and populates `test_suite_suggestions`. |
+| `include_suite_suggestions` | Boolean, default `false`. When `true` and repository/base-branch checks succeed, samples GitHub Actions workflow jobs on the resolved base branch to populate `test_suite_suggestions`. |
 
 The response has:
 

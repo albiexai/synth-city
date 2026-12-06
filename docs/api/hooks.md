@@ -73,7 +73,7 @@ POST /api/v1/hooks?project_path={path}
 }
 ```
 
-Supported `type` values: `command` (requires `command`), `prompt` (requires `prompt`), `agent` (requires `prompt`, optional `model`), and `http` (requires `url`, optional `headers` and `allowedEnvVars`). Optional fields across types include `matcher`, `async` (`async_`), `statusMessage`, `once`, and `timeout`.
+Supported `type` values: `command` (requires `command`), `prompt` (requires `prompt`), `agent` (optional `prompt` and `model`), and `http` (requires `url`, forbids `command`/`prompt`, optional `headers` and `allowedEnvVars`). Optional fields across types include `matcher`, `async_` (written out as `"async"` in `settings.json`; sending `"async"` in the request JSON is ignored), `statusMessage`, `once`, and `timeout`.
 
 ### Update Hook
 
@@ -81,7 +81,7 @@ Supported `type` values: `command` (requires `command`), `prompt` (requires `pro
 PUT /api/v1/hooks/{hook_id}?scope={scope}&project_path={path}
 ```
 
-Accepts partial updates for `event`, `matcher`, `type`, `command`, `prompt`, `model`, `async`, `statusMessage`, `once`, `timeout`, `url`, `headers`, and `allowedEnvVars`.
+Accepts partial updates for `event`, `matcher`, `type`, `command`, `prompt`, `model`, `async_` (persisted as `"async"` in `settings.json`), `statusMessage`, `once`, `timeout`, `url`, `headers`, and `allowedEnvVars`.
 
 ### Delete Hook
 

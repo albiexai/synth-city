@@ -9,7 +9,7 @@ Provider-aware live terminal monitoring for Claude Code, Codex CLI, GitHub Copil
 | `GET /sessions`, `GET /sessions/{target}/preview`, `GET /token?purpose=readonly`, `GET /token?purpose=attachment` | None |
 | `GET /token?purpose=interactive` | Strict Operator token (`X-Synth-City-Operator-Token`, `require_operator`); agent session tokens are never accepted |
 | `WS /sessions/{target}/terminal` | Single-use 30-second token via `Sec-WebSocket-Protocol: deck-terminal.{token}` (plus same-origin check when `Origin` is present) |
-| `POST`/`GET`/`DELETE /sessions/{target}/attachments` | Fresh `purpose=attachment` token in `X-Synth-City-Terminal-Token` (plus same-origin check when `Origin` is present) |
+| `POST`/`GET /sessions/{target}/attachments`, `DELETE /sessions/{target}/attachments/{attachment_id}` | Fresh `purpose=attachment` token in `X-Synth-City-Terminal-Token` (plus same-origin check when `Origin` is present) |
 | `POST /sessions/{target}/attachments/{attachment_id}/paste` | Fresh `purpose=attachment` token in `X-Synth-City-Terminal-Token` **and** `require_mail_session_or_operator` (`X-Synth-City-Operator-Token`, or a qualifying connected MCP Mail session bound to that exact live pane) |
 | `POST /sessions` | `require_mail_session_or_operator` — `X-Synth-City-Operator-Token`, or a qualifying connected MCP Mail session (`mail_capability_tokens_required=true`) for a `plain` session using its own provider and repository with no launch overrides (`403 operator_spawn_override_required` otherwise) |
 | `DELETE /sessions/{target}` | Strict Operator token (`X-Synth-City-Operator-Token`, `require_operator`) |

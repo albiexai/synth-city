@@ -111,7 +111,7 @@ Validates permission patterns without saving.
 GET /api/v1/codex-config
 ```
 
-Returns safe Codex config metadata, file list, summary values, `profile_resolution` (default/active profile and profile-file diagnostics), and parse errors. The full parsed TOML config is not returned automatically.
+Returns safe Codex config metadata, summary values, `profile_resolution` (default/active profile and profile-file diagnostics), and parse errors. The full parsed TOML config is not returned automatically.
 
 ### List Codex Config Files
 
