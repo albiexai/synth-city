@@ -84,6 +84,11 @@ async def test_rejects_malformed_or_out_of_range_ids(db, targets, raw):
     assert await team_for(db, "preset", raw) is None
 
 
+@pytest.mark.parametrize("raw", ["1", "01", "+1", " 1 ", "1.0"])
+async def test_resolves_equivalent_route_integers(db, targets, raw):
+    assert await team_for(db, "preset", raw) == 1
+
+
 async def test_largest_supported_id(db):
     last_id = 2**63 - 1
     db.add(AgentTeamPreset(id=last_id, name="Largest supported ID"))

@@ -1,5 +1,7 @@
 """Exercise the new authority dependencies on isolated routes."""
 
+from urllib.parse import quote
+
 import pytest
 import pytest_asyncio
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
@@ -159,6 +161,13 @@ async def test_team_director_checked_for_the_target_team(client):
     for path, headers in (("/scope/12", MEMBER), ("/scope/11", ADMIN)):
         assert _failure(await client.post(path, headers=headers)) == (403, "not_team_director")
     assert (await client.post("/scope/12", headers=OPERATOR)).json() == {"role": "admin"}
+
+
+@pytest.mark.parametrize("scope_id", ["11", "011", "+11", " 11 ", "11.0"])
+async def test_equivalent_route_integers_have_one_membership_decision(client, scope_id):
+    path = "/scope/" + quote(scope_id, safe="")
+    assert (await client.post(path, headers=MEMBER)).json() == {"role": "member"}
+    assert _failure(await client.post(path, headers=ADMIN)) == (403, "not_team_director")
 
 
 async def test_emergency_key_does_not_depend_on_a_director_assignment(client, db):

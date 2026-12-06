@@ -1,7 +1,9 @@
 """Resolve the resources named by a route to their current team."""
 
 from collections.abc import Mapping
+from typing import Annotated
 
+from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import BigInteger, bindparam, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +20,8 @@ from app.models.database import (
     TeamGithubScope,
 )
 
+# Match the route handlers' integer validation before applying the database ID bounds.
+_ROUTE_ID = TypeAdapter(Annotated[int, Field(ge=1, le=2**63 - 1)])
 _TARGET_ID = bindparam("target_id", type_=BigInteger)
 _PRESET = select(AgentTeamPreset.id)
 _SCOPE_TEAM = _PRESET.join(TeamGithubScope, TeamGithubScope.preset_id == AgentTeamPreset.id)
@@ -46,13 +50,11 @@ _TEAM_QUERIES = {
 async def team_for(db: AsyncSession, kind: TargetKind, raw: str) -> int | None:
     """Look up a team using the target's live binding. Pane lookup is deferred to Task 8."""
     statement = _TEAM_QUERIES.get(kind)
-    if statement is None or not raw.isascii() or not raw.isdecimal():
+    if statement is None:
         return None
     try:
-        target_id = int(raw)
-    except ValueError:
-        return None
-    if not 1 <= target_id <= 2**63 - 1:
+        target_id = _ROUTE_ID.validate_python(raw)
+    except ValidationError:
         return None
     return await db.scalar(statement, {"target_id": target_id})
 
