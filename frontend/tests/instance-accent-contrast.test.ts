@@ -53,10 +53,22 @@ const themes = [
   { theme: 'dark', selector: '\\.dark', prefix: 'dark:' },
 ]
 
-/** The colour utility, such as `bg-green-500/10`, with its accent, shade and opacity (1 when none is given). */
+// Text size and alignment utilities share the `text-` prefix but set no colour.
+const NOT_A_COLOUR = /^text-(?:xs|sm|base|lg|\d*xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip)$/
+
+/**
+ * The colour utility for this theme, such as `bg-green-500/10`, with its accent, shade and opacity
+ * (1 when none is given). It is null only when the badge sets none. A class this test cannot
+ * evaluate, such as `dark:bg-[var(--color-green-300)]`, or a second class for the same property,
+ * fails by name, so it never passes as the base colour.
+ */
 function utility(badge: string, prefix: string, property: string) {
-  const match = new RegExp(`(?<![:\\w])${prefix}${property}-([a-z]+)-(\\d+)(?:/(\\d+))?(?![\\w/])`).exec(badge)
-  return match && { accent: match[1], shade: match[2], opacity: match[3] === undefined ? 1 : Number(match[3]) / 100 }
+  const classes = badge.split(/\s+/).filter(name => name.startsWith(`${prefix}${property}-`) && !NOT_A_COLOUR.test(name.slice(prefix.length)))
+  if (classes.length > 1) throw new Error(`The badge sets ${property} colour twice for this theme: ${classes.join(' ')}`)
+  if (classes.length === 0) return null
+  const match = new RegExp(`^${prefix}${property}-([a-z]+)-(\\d+)(?:/(\\d+))?$`).exec(classes[0])
+  if (!match) throw new Error(`This test cannot evaluate the class ${classes[0]}`)
+  return { accent: match[1], shade: match[2], opacity: match[3] === undefined ? 1 : Number(match[3]) / 100 }
 }
 
 describe('instance accent badge contrast', () => { // invariant
