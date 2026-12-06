@@ -4,19 +4,44 @@ Albiex Synth City exposes a RESTful API under `/api/v1/`. The frontend communica
 
 ## Base URL
 
-```
+```text
 http://localhost:8000/api/v1
 ```
 
 In development, the Vite dev server proxies `/api` requests from port 5173 to the backend at port 8000.
 
-## Authentication
+## Authentication and Headers
 
-Authentication is endpoint-specific. The five observational [Factory GET routes](/api/factory) have no operator or session credential dependency. Protected recovery, policy and mutation routes require their documented operator or authenticated Mail-session principal, with state and actor checks on the server. An action eligibility observation does not authenticate its viewer.
+Authentication is endpoint-specific and follows seven distinct regimes enforced server-side. An action eligibility observation in a read response never authenticates its viewer.
+
+| Header | Purpose |
+|--------|---------|
+| `X-Synth-City-Operator-Token` | Director key matching `OPERATOR_TOKEN` in `backend/.env` |
+| `X-Synth-City-Session-Token` | Per-session Agent Mail capability token minted on `POST /api/v1/agent-mail/agent/register` |
+| `Authorization: Bearer <token>` | External local actor bearer token for `/api/v1/external/agent-mail/*` |
+| `X-Synth-City-Terminal-Token` | Single-use 30-second attachment token from `GET /api/v1/agent-bridge/token?target=...&purpose=attachment` |
+| `X-Harness-Scope-User` | Optional OS user name (`controller` user or configured `HARNESS_AGENT_USER`) on harness-scoped routers (`SCOPED` / `SCOPED_SETTINGS`); defaults to `HARNESS_AGENT_USER` when set, otherwise the controller user |
+
+### Authentication Regimes
+
+1. **Public observational reads:** Safe Factory GET routes (`/api/v1/factory/overview`, `/work-items`, `/work-items/{item_id}`, `/repositories`, `/repositories/{scope_id}`, `/campaigns`, `/campaigns/{id}/health`, `/campaigns/{id}/snapshot`, `/campaigns/{id}/bottlenecks`, `/milestone-states`, `/metrics`), read-only team/preset views, and read-only harness/session/usage/plan/context views require no credential. Shared Factory read projections partition their short process-local cache by verified caller visibility (`operator`, `member`, or `public`) and support `ETag` / `If-None-Match` (`304 Not Modified`).
+2. **Strict Operator token (`require_operator`):** Always requires `X-Synth-City-Operator-Token`. Returns `503 operator_token_unconfigured` if `OPERATOR_TOKEN` is unset in `backend/.env`, and `401 operator_token_required` / `operator_token_invalid` if missing or wrong. Used by protected Factory/audit/setup-preflight routes, Agent Teams operator controls, Agent Bridge interactive tokens & session kill, and Agent Mail operator controls.
+3. **Director action (`require_director_action`):** Requires `require_operator` **and** a direct access path (UI or operator API). Any request carrying a current Mail session is refused with `403 director_action_not_via_mail` (even without an operator token) and audited with `via = mail_tool`. Routes with typed confirmation also require the exact confirmation string in `"confirm"` (returning `400 director_confirmation_required` if missing or wrong).
+4. **Harness settings writes (`SETTINGS_WRITES` / `SCOPED_SETTINGS`):** When `OPERATOR_TOKEN` is configured in `backend/.env`, every non-read method (`POST`, `PUT`, `PATCH`, `DELETE`) requires `X-Synth-City-Operator-Token`; reads stay open. On a single-user install without `OPERATOR_TOKEN`, writes continue to work locally. `SCOPED_SETTINGS` routers also apply `X-Harness-Scope-User`.
+5. **File-content reads (`require_operator_for_file_access`) & `registered_project`:** Routes returning arbitrary allowlisted file contents (`GET /api/v1/config/raw`, `GET /api/v1/codex-config/file`, `GET /api/v1/codex-config/raw`, `GET /api/v1/memory/file`, `GET /api/v1/memory/imports`) require `X-Synth-City-Operator-Token` on **reads as well as writes** whenever `OPERATOR_TOKEN` is configured, and enforce path allowlists (`403 path_not_allowed`). Project-scoped routes in Memory, Commands, and Backup plan/restore also enforce `registered_project` (`403 project_not_registered` for unregistered folders).
+6. **Agent Mail sessions (`require_mail_session`, `mail_read_session`, `require_mail_session_or_operator`):** Agent Mail writes and `/agent-teams/github-work-items/*` workflow/recovery routes authenticate via `X-Synth-City-Session-Token`. Routes accepting either principal check a non-empty session token first (even if both headers are sent), then fall back to `require_operator`.
+7. **External actors & terminal/attachment tokens:** `/api/v1/external/agent-mail/*` operational routes require `Authorization: Bearer <token>` (actor creation requires `require_mail_director`; revoke/rotate/restore require `require_director_action`). Live terminal WebSockets require a single-use 30-second token sent via `Sec-WebSocket-Protocol: deck-terminal.{token}` (with same-origin checks when `Origin` is present).
 
 ## Request/Response Format
 
-All request and response bodies use JSON. Set `Content-Type: application/json` for requests with bodies.
+Most request and response bodies use JSON (`Content-Type: application/json`). Exceptions include:
+
+- **Multipart form uploads:** `POST /api/v1/agent-bridge/sessions/{target}/attachments` (`multipart/form-data`)
+- **Binary ZIP downloads:** `GET /api/v1/backup/{backup_id}/download` (`application/zip`)
+- **CSV exports:** `GET /api/v1/usage/export?format=csv` (`text/csv`)
+- **HTML OAuth callback:** `GET /api/v1/mcp/auth/callback` (`text/html`)
+- **NDJSON diagnostics:** `GET /api/v1/health/memory-diagnostics` (`application/x-ndjson`)
+- **Query-parameter text upload:** `POST /api/v1/statusline/script?script_content=...`
 
 ## UTC timestamps
 
@@ -36,8 +61,8 @@ Naive input stays unchanged. Database predicates, lease token checks, and author
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `project_path` | string | Optional. Project directory path for project-scoped resources. |
-| `scope` | string | `user`, `project`, `plugin`, or `managed` — depends on the endpoint. |
+| `project_path` | string | Optional (required on some endpoints such as `/api/v1/memory/auto-memory`). Project directory path for project-scoped resources. Must be a registered project where `registered_project` is enforced. |
+| `scope` | string | `user`, `project`, `local`, `user_local`, `plugin`, or `managed` — depends on the endpoint. |
 
 ## Error Handling
 
@@ -46,11 +71,19 @@ Naive input stays unchanged. Database predicates, lease token checks, and author
 | `200` | Success |
 | `201` | Resource created |
 | `204` | Deleted (no content) |
-| `400` | Validation error |
+| `304` | Not modified (unchanged `ETag` on `If-None-Match`) |
+| `400` | Bad request, invalid scope/user, missing confirmation (`director_confirmation_required`), or business validation error |
+| `401` | Missing or invalid credential (`operator_token_required`, `operator_token_invalid`, `session_token_required`, invalid bearer/terminal token) |
+| `403` | Forbidden (`director_action_not_via_mail`, `path_not_allowed`, `project_not_registered`, `current_leader_required`, `operator_spawn_override_required`, or unreadable harness scope home) |
 | `404` | Resource not found |
-| `500` | Server error |
+| `409` | State, revision, lease, replay, or plan conflict |
+| `422` | Request schema, query filter, or cursor validation error |
+| `429` | Rate limit or admission limit exceeded on shared read projections |
+| `500` | Server or projection error |
+| `502` | Upstream notice or gateway failure (for example, `recovery_notice_failed`) |
+| `503` | Service or prerequisite unavailable (for example, `operator_token_unconfigured` or missing scope user) |
 
-Error responses return JSON with a `detail` field:
+Error responses return JSON with a `detail` field (either a string/error code or a structured object such as `{"code": "...", "message": "..."}`):
 
 ```json
 {
@@ -58,7 +91,7 @@ Error responses return JSON with a `detail` field:
 }
 ```
 
-Provider-aware endpoints may also map failures into normalized states such as unsupported capability, missing binary, unavailable CLI command, CLI failure, parse failure, or validation failure. Sensitive CLI stdout/stderr and raw provider payloads should be redacted or omitted before they are returned.
+Provider-aware endpoints may also map failures into normalized states such as unsupported capability, missing binary, unavailable CLI command, CLI failure, parse failure, or validation failure. Sensitive CLI stdout/stderr and raw provider payloads are redacted or omitted before they are returned.
 
 ### Factory read errors
 
@@ -75,7 +108,7 @@ FastAPI generates interactive API docs at:
 
 | Module | Prefix | Description |
 |--------|--------|-------------|
-| [Factory](/api/factory) | `/factory` | Observational work counts/details, repository scope intake, poll and overlap reads, delivery metrics, protected audit events, protected review declarations and the protected setup preflight |
+| [Factory](/api/factory) | `/factory` | Observational work counts/details, repository scope intake, poll and overlap reads, campaign views, delivery metrics, protected audit events, protected review declarations and protected setup preflight |
 | [Config](/api/config) | `/config` and `/codex-config` | Configuration management |
 | [Providers](/api/providers) | `/providers` | Provider metadata, status, diagnostics, and inventory |
 | [MCP Servers](/api/mcp) | `/mcp` | MCP server management |
@@ -89,9 +122,9 @@ FastAPI generates interactive API docs at:
 | [Plans](/api/plans) | `/plans` | Implementation plans |
 | [Output Styles](/api/output-styles) | `/output-styles` | Response formatting |
 | [Status Line](/api/statusline) | `/statusline` | Terminal status bar |
-| [Agent Bridge](/api/agent-bridge) | `/agent-bridge` | Provider-aware live terminal monitoring |
+| [Agent Bridge](/api/agent-bridge) | `/agent-bridge` | Provider-aware live terminal monitoring and image attachments |
 | [Agent Mail](/api/agent-mail) | `/agent-mail` and `/external/agent-mail` | Local agent mailbox coordination and external same-machine orchestration |
-| [Agent Teams](/api/agent-teams) | `/agent-teams` | Saved agent rosters, launch planning, and team slot context |
+| [Agent Teams](/api/agent-teams) | `/agent-teams` | Saved agent rosters, launch planning, work-item revisions/reviews/recovery, delivery policy, and maintenance |
 | [CC Bridge](/api/cc-bridge) | `/cc-bridge` | Legacy Claude Code terminal monitoring route |
 | [Usage](/api/usage) | `/usage` | Token usage tracking |
 | [Memory](/api/memory) | `/memory` | Memory hierarchy |

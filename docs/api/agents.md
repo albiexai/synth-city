@@ -1,6 +1,11 @@
 # Agents API
 
-Manage agents and skills.
+Manage Claude Code custom agents and skills.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED_SETTINGS`):** All write methods (`POST`, `PUT`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Harness scope (`X-Harness-Scope-User`):** Agent reads/writes and skill reads follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set). CLI-backed global skill installs (`POST /api/v1/agents/skills/registry/install` with `global_install: true`) run as the controller user in the controller's home directory.
 
 ## Agent Endpoints
 
@@ -29,13 +34,15 @@ POST /api/v1/agents?project_path={path}
   "description": "Code review specialist",
   "tools": ["Read", "Grep", "Glob"],
   "disallowed_tools": ["Write", "Bash"],
-  "model": "claude-sonnet-5",
+  "model": "sonnet",
   "permission_mode": "default",
   "skills": ["code-review"],
   "memory": "user",
   "prompt": "You are a code review specialist..."
 }
 ```
+
+Valid `memory` scopes: `none`, `local`, `project`, `user`.
 
 ### Update Agent
 
@@ -84,7 +91,7 @@ GET /api/v1/agents/skills/{location}/{name}/files?project_path={path}
 ### Search Registry
 
 ```http
-GET /api/v1/agents/skills/registry?query={q}&limit={n}
+GET /api/v1/agents/skills/registry?query={q}&limit={n}&project_path={path}&force_refresh={bool}
 ```
 
 ### Install from Registry

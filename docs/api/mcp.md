@@ -1,6 +1,11 @@
 # MCP Servers API
 
-Manage MCP server connections, test connectivity, and browse the registry.
+Manage Claude Code MCP server connections, test connectivity, configure approvals, and browse the MCP registry. *(For Codex CLI MCP endpoints, see [Providers API](/api/providers#codex-inventory).)*
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED_SETTINGS`):** All write and action methods (`POST`, `PUT`, `DELETE` — including `/test`, `/test-all`, `/toggle`, `/auth/start`, `/approval-settings`, and `/registry/install`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Harness scope (`X-Harness-Scope-User`):** User-scope MCP config reads and writes follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Server Management
 
@@ -10,7 +15,7 @@ Manage MCP server connections, test connectivity, and browse the registry.
 GET /api/v1/mcp/servers?project_path={path}
 ```
 
-Returns all configured MCP servers across user and project scopes.
+Returns all configured MCP servers across user, project, plugin, and managed scopes (sensitive env var values are masked).
 
 **Response:**
 
@@ -24,9 +29,9 @@ Returns all configured MCP servers across user and project scopes.
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-postgres"],
       "disabled": false,
-      "tools": [...],
-      "resources": [...],
-      "prompts": [...]
+      "tools": [],
+      "resources": [],
+      "prompts": []
     }
   ]
 }
@@ -57,7 +62,7 @@ POST /api/v1/mcp/servers?project_path={path}
 }
 ```
 
-Types: `stdio`, `http`, `sse`
+Types: `stdio`, `http`, `sse`.
 
 ### Update Server
 
@@ -70,6 +75,8 @@ PUT /api/v1/mcp/servers/{name}?scope={scope}&project_path={path}
 ```http
 DELETE /api/v1/mcp/servers/{name}?scope={scope}&project_path={path}
 ```
+
+`scope`: `user`, `project`, or `local`.
 
 ### Toggle Server
 
@@ -89,7 +96,7 @@ POST /api/v1/mcp/servers/{name}/toggle
 POST /api/v1/mcp/servers/{name}/test?scope={scope}&project_path={path}
 ```
 
-Tests connectivity and discovers tools, resources, and prompts. 30-second timeout.
+Tests connectivity and, for `stdio` and `http` servers, discovers and caches up to 200 tools, resources, and prompts per category. Timeouts: `stdio` 30s; `http` 10s (`initialize`, `tools/list`) and 5s (`resources/list`, `prompts/list`); `sse` 5s HTTP `GET` reachability check only (no JSON-RPC discovery or caching).
 
 ### Test All Servers
 
@@ -97,7 +104,7 @@ Tests connectivity and discovers tools, resources, and prompts. 30-second timeou
 POST /api/v1/mcp/servers/test-all?project_path={path}
 ```
 
-Tests all servers sequentially, returns results for each.
+Tests all servers and returns results for each.
 
 ## OAuth
 
@@ -113,13 +120,15 @@ GET /api/v1/mcp/servers/{name}/auth-status?scope={scope}
 POST /api/v1/mcp/servers/{name}/auth/start?scope={scope}
 ```
 
-Returns `{ "auth_url": "...", "state": "..." }`
+Returns `{ "auth_url": "...", "state": "..." }`.
 
 ### OAuth Callback
 
 ```http
 GET /api/v1/mcp/auth/callback?code={code}&state={state}
 ```
+
+Returns an HTML page (`text/html`) that posts the OAuth result back to the browser window.
 
 ## Approval Settings
 
@@ -138,22 +147,26 @@ PUT /api/v1/mcp/approval-settings
 ```json
 {
   "default_mode": "ask-every-time",
-  "server_overrides": { "postgres": "always-allow" }
+  "server_overrides": [
+    { "server_name": "postgres", "mode": "always-allow" }
+  ]
 }
 ```
+
+`default_mode` and each override's `mode` accept `ask-every-time`, `always-allow`, or `always-deny`. `server_overrides` must be a JSON array of `{server_name, mode}` objects (sending an object/map returns `422`).
 
 ## Registry
 
 ### Search
 
 ```http
-GET /api/v1/mcp/registry/search?q={query}&limit={limit}
+GET /api/v1/mcp/registry/search?q={query}&limit={limit}&cursor={cursor}
 ```
 
 ### Get Server Details
 
 ```http
-GET /api/v1/mcp/registry/servers/{name}/versions/{version}
+GET /api/v1/mcp/registry/servers/{server_name}/versions/{version}
 ```
 
 ### Install from Registry

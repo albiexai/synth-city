@@ -1,6 +1,16 @@
 # Backup API
 
-Create, restore, and manage configuration backups.
+Create, restore, and manage Claude Code configuration backups and redacted Codex CLI exports.
+
+::: warning Does not back up factory state
+This API archives Claude Code configuration files (and redacted Codex exports) on the controller user's home directory only. It does **not** back up `backend/synth_city.db` or `backend/.env`.
+:::
+
+## Authentication and Scope
+
+- **Router guard (`SETTINGS_WRITES`):** All write methods (`POST`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Registered projects (`registered_project`):** `GET /api/v1/backup/{backup_id}/plan` and `POST /api/v1/backup/{backup_id}/restore` validate `project_path` against projects registered in Synth City (`403 project_not_registered` otherwise).
+- **Controller home only:** Backups read from and restore to the controller user's home directory (`~/.albiex-synth-city/backups/` and `~/.claude/`); this router does not use `X-Harness-Scope-User`.
 
 ## Endpoints
 
@@ -25,7 +35,7 @@ POST /api/v1/backup/create
 }
 ```
 
-Use `"scope": "codex"` for a Codex export. Codex exports are redacted and export-only.
+Valid `scope` values: `user`, `project`, `full`, or `codex`. `project_path` is required for `project` and `full`. Use `"scope": "codex"` for a redacted, export-only Codex archive.
 
 ### Get Backup
 
@@ -55,7 +65,7 @@ Returns full metadata including dependencies and component lists.
 GET /api/v1/backup/{backup_id}/plan?project_path={path}
 ```
 
-Analyzes what will be restored and identifies missing dependencies.
+Analyzes what will be restored and identifies missing dependencies. `project_path`, if provided, must be a registered project (`403 project_not_registered` otherwise).
 
 ### Validate Backup
 
@@ -69,7 +79,7 @@ POST /api/v1/backup/{backup_id}/validate
 GET /api/v1/backup/{backup_id}/download
 ```
 
-Returns the ZIP archive file.
+Returns the ZIP archive file (`application/zip`).
 
 ### Restore
 
@@ -77,7 +87,7 @@ Returns the ZIP archive file.
 POST /api/v1/backup/{backup_id}/restore?project_path={path}
 ```
 
-Claude Code backups can be restored according to the restore plan. Codex backups refuse automatic restore and return an explicit failure because the archive excludes auth, history, cache, SQLite state, raw prompt text, and raw cache payloads.
+Claude Code backups are restored only to allowlisted Claude configuration paths inside the target directory (`.claude.json`, `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, and files inside `.claude/`). `project_path`, if provided, must be a registered project (`403 project_not_registered` otherwise). Codex backups refuse automatic restore and return an explicit failure because the archive excludes auth, history, cache, SQLite state, raw prompt text, and raw cache payloads.
 
 ### Install Dependencies
 
@@ -86,24 +96,19 @@ POST /api/v1/backup/{backup_id}/install-dependencies
 ```
 
 ```json
-{ "npm": true, "pip": true, "plugins": true }
+{
+  "install_npm": true,
+  "install_pip": true,
+  "install_plugins": true,
+  "skill_names": null,
+  "plugin_names": null
+}
 ```
+
+`install_npm`, `install_pip`, and `install_plugins` each default to `true`. Pass optional `skill_names` or `plugin_names` lists to restrict installation to specific skills or plugins.
 
 ### Delete
 
 ```http
 DELETE /api/v1/backup/{backup_id}
-```
-
-### Export Config
-
-```http
-POST /api/v1/backup/export
-```
-
-```json
-{
-  "paths": ["~/.claude/settings.json", "~/.claude/agents/"],
-  "name": "settings-export"
-}
 ```

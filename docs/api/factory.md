@@ -10,9 +10,9 @@ A route with **Operator token** access accepts only the operator token; a sessio
 
 | Class | Route | Access | Behavior |
 | --- | --- | --- | --- |
-| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns` | None | Reads local records and a bounded scheduler observation |
+| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/milestone-states`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns`, `/api/v1/factory/campaigns/{campaign_id}/bottlenecks`, `/api/v1/factory/campaigns/{campaign_id}/health`, `/api/v1/factory/campaigns/{campaign_id}/snapshot`, `/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | None | Reads local records, cached campaign snapshots, and a bounded scheduler observation (shared reads partition cache by verified visibility and support `ETag` / `If-None-Match` `304`) |
 | Safe observation | GET `/api/v1/factory/metrics` | None | Reads ledger aggregates |
-| Protected observation | GET `/api/v1/factory/audit-events` | Operator token | Reads ledger history |
+| Protected observation | GET `/api/v1/factory/audit-events`, GET `/api/v1/factory/context-keys` | Operator token | Reads ledger history and context-key lookup tables |
 | Protected observation | POST `/api/v1/factory/setup-preflight` | Operator token | Checks the checkout, GitHub access, labels, base branch and selected authentication presence; creates or changes no records |
 | Protected observation | GET `/api/v1/agent-teams/github-work-items/{item_id}/scope-revisions` | Operator token, or a Mail session of the same team | Reads revision history; private commands only for the operator or the matched current owner |
 | Protected declaration | POST `/api/v1/factory/review-acceptances` | Operator token | Records one audit declaration; never changes work state, approvals, merges, retries, leases or counters |
@@ -41,15 +41,20 @@ All paths below begin with `/api/v1/factory`. These GET routes read local factor
 
 ## Filters and pagination
 
-Overview and both lists accept optional `team_id`, `scope_id` and `provider`. IDs must be positive integers no larger than 2^63−1. A scope selected with a team must belong to that team. `provider` must be a registered harness ID: `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli` or `pi-cli`.
+Overview and both lists accept optional `team_id`, `scope_id` and `provider`. IDs must be positive integers no larger than 2^63−1. A scope selected with a team must belong to that team. `provider` must be a registered harness ID (`claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, or `omp-cli`).
 
 For work counts/lists, provider matches the assigned owner's currently configured harness. An unassigned or invalid owner is not replaced with a default provider and does not match a provider filter. For repository selection, provider matches a configured slot in that scope's team roster; scopes have no assigned owner. These filters therefore describe different sets. Configured harness and observed session provider are separate fields.
 
-The work list also accepts `category`: `all` (default), `queued`, `active`, `review`, `attention`, `finished` or `unknown`. Both lists accept `limit` from 1 to 100 (default 50) and optional `cursor`. Details accept their path ID, without list filters or pagination.
+The work list also accepts:
+- `category`: `all` (default), `open`, `queued`, `active`, `review`, `attention`, `split`, `waiting`, `deferred`, `finished`, or `unknown`
+- `campaign_id`: optional positive integer (1 to 2^63−1) scoping the list to one campaign
+- `owner_slot_id`: optional positive integer (1 to 2^63−1) scoping the list to one team slot
+- `issue_number`: optional positive integer (1 to 2^63−1) matching the exact GitHub issue number (not Factory work item ID); because issue numbers are local to a repository, more than one work item can match
+- `sort`: `updated` (default), `status`, or `priority`
 
-Pass `issue_number` to search the work list by exact GitHub issue number, not Factory work item ID. It combines with the other filters. Since issue numbers are local to a repository, more than one work item can match.
+Both lists accept `limit` from 1 to 100 (default 50) and optional `cursor`. Details accept their path ID, without list filters or pagination.
 
-The workboard defaults to `sort=updated`: most recently updated first, higher Factory ID first on ties. `sort=status` groups by the displayed category: attention, review, active, queued, waiting, split, deferred, finished, then unknown. Split parents and deliberate holds sort as split and waiting, never as attention. An item that a milestone move ended sorts as deferred, never as finished (#1937). `sort=priority` puts the smallest recorded `priority:N` first (1–9999), then items without a recorded priority. Both alternative sorts break ties by update time and Factory ID, newest first. Ordering applies to the complete filtered set, before pagination; it does not change dispatch order. An owner-filtered queued list keeps its dispatch-queue order by default. Repository lists retain update-time order.
+The workboard defaults to `sort=updated`: most recently updated first, higher Factory ID first on ties. `sort=status` groups by the displayed category: attention, review, active, queued, waiting, split, deferred, finished, then unknown. Split parents and deliberate holds sort as split and waiting, never as attention. An item that a milestone move ended sorts as deferred, never as finished. `sort=priority` puts the smallest recorded `priority:N` first (1–9999), then items without a recorded priority. Both alternative sorts break ties by update time and Factory ID, newest first. Ordering applies to the complete filtered set, before pagination; it does not change dispatch order. An owner-filtered queued list keeps its dispatch-queue order by default. Repository lists retain update-time order.
 
 Treat the cursor as opaque; pass `next_cursor` back with the same filters, sort and list type. Changing any of them requires starting from the first page. A response's count/list/authority reads share a database snapshot; subsequent pages can observe later changes. `updated_at` describes a persisted record update, not an execution heartbeat.
 
@@ -215,11 +220,11 @@ The response also has `total`, `counts` (`live` and `finished`, before the `stat
 
 `GET /api/v1/factory/campaigns/{campaign_id}/health` returns what the Overview campaign health block shows. It is read only and applies nothing. A finished campaign reads its latest frozen snapshot and builds nothing. A live campaign uses the campaign snapshot service and its short cache, as the bottleneck route does.
 
-- `source` is `live`, `frozen` or `unavailable` (a finished campaign with no snapshot). `as_of` is the cutoff that the numbers describe.
-- `item_time` is the snapshot's item time by size band: for each band, the delivered items, the timed items, the median and the p85 in seconds, `small_sample`, `coverage` and `unknown_reasons`. When it is missing, `item_time` is `null` and `item_time_reason` says why (`no_snapshot` or `snapshot_without_item_time`).
-- `bottleneck` is the `last_four_hours` window of the ranking, with the window label, its start and cutoff, and its stages. When it is missing, `bottleneck` is `null` and `bottleneck_reason` says why.
-- `cost` is the API-equivalent cost so far, with what it covers: `value_usd`, `coverage` (`full`, `partial` or `unavailable`), `members_total`, `members_known`, `unknown_members` (a member and a reason each), `prices_as_of` and `reasons`. Unknown is never zero: `value_usd` is `null` when nothing can be said.
-- **The cost section (for #1250).** The route reads an optional `cost` section of the snapshot payload and passes it through in that shape. No snapshot has the section yet, so the route returns `value_usd: null`, `coverage: unavailable` and `reasons: ["cost_not_recorded"]`. When the cost headline adds a `cost` section to the snapshot with those fields, the Overview block shows the value, a partial badge and "covers N of M members" with no change to the route or the block. A section that does not fit the shape reads `cost_section_invalid`.
+- `source` is `live`, `frozen`, `building` (a live campaign whose initial snapshot is still being built), or `unavailable` (a finished campaign with no snapshot). `as_of` is the cutoff that the numbers describe.
+- `item_time` is the snapshot's item time by size band: for each band, the delivered items, the timed items, the median and the p85 in seconds, `small_sample`, `coverage` and `unknown_reasons`. When it is missing, `item_time` is `null` and `item_time_reason` says why (`snapshot_building`, `no_snapshot`, `snapshot_without_item_time`, or `item_time_invalid`).
+- `bottleneck` is the `last_four_hours` window of the ranking, with the window label, its start and cutoff, and its stages. When it is missing, `bottleneck` is `null` and `bottleneck_reason` says why (`snapshot_building`, `no_snapshot`, `snapshot_without_bottlenecks`, or `bottlenecks_invalid`).
+- `actor_labels` maps snapshot member actor identifiers to their display names for the bottleneck window's stages.
+- `cost` is the API-equivalent cost headline so far (covering readable Claude Code and Codex CLI sessions), with `value_usd`, `coverage` (`full`, `partial`, or `unavailable`), `members_total`, `members_known`, `unknown_members` (each with `member` and `reason`), `prices_as_of`, `reasons`, and optional `unattributed` (`events`, `value_usd`, `reasons` when usage events cannot be attributed to a member). Unknown is never zero: `value_usd` is `null` when nothing can be established, with reasons such as `cost_not_recorded`, `snapshot_building`, `no_snapshot`, or `cost_section_invalid`.
 
 ### Campaign snapshot
 
@@ -245,10 +250,10 @@ These two GET routes read the observation ledger. They never fetch GitHub facts 
 
 | Method and path | Authentication | Parameters |
 | --- | --- | --- |
-| GET `/audit-events` | Operator token header `X-Synth-City-Operator-Token` | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id` |
+| GET `/audit-events` | Operator token header `X-Synth-City-Operator-Token` | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id`, `occurred_after`, `occurred_before` |
 | GET `/metrics` | None | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
 
-Audit events accept pagination and context filters, without a time window. Metrics accept a time window and context filters, without pagination. Agent session tokens do not authorize audit reads. A missing backend operator token returns 503; a missing or invalid header returns 401.
+Audit events accept pagination, context filters, and optional `occurred_after` / `occurred_before` UTC timestamps (naive timestamps are treated as UTC). Metrics accept a required time window and context filters, without pagination. Agent session tokens do not authorize audit reads. A missing backend operator token returns 503; a missing or invalid header returns 401.
 
 An audit page has `items`, `total`, `page`, `page_size`, the applied keys and `snapshot_labels` (the observed snapshot keys in the page). Each item has its kind, source, record kind, fact source and fact time, actor kind and reference, live links and context keys, a typed safe `context_snapshot`, a sanitized reason, allowlisted before and after values, and the action, delivery and completion outcomes. Member and session IDs, operation identities and replay keys are not returned. `live_links_available` is false when every live link was removed by deletion.
 
@@ -294,12 +299,14 @@ POST `/api/v1/factory/setup-preflight` checks repository setup prerequisites for
 | `dispatch_label`, `design_label` | 1–100 characters |
 | `dispatch_auth_mode` | `token` or `github_app` |
 | `base_ref` | Default `origin/HEAD`, 1–255 characters |
+| `include_suite_suggestions` | Boolean, default `false`. When `true`, inspects the checkout and populates `test_suite_suggestions`. |
 
 The response has:
 
 - `status`: `ready`, `blocked` or `unknown`.
 - `observed_at` and `checked_at`.
 - `checks`: one entry for each check, with `status` (`ready`, `blocked` or `unknown`), a short `code` and a `remedy`.
+- `test_suite_suggestions`: list of suggested repository test suites (empty unless `include_suite_suggestions` is `true`).
 - `configuration_presence`: allowlisted setting names mapped to `true` or `false` only. It never contains values, key-file paths, hashes or raw environment output.
 - `host_guidance`: static host-procedure steps.
 

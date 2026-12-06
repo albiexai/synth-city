@@ -1,6 +1,11 @@
 # Sessions API
 
-Query session transcripts and statistics.
+Query Claude Code session transcripts and dashboard statistics.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED`):** Read-only; no operator token is required.
+- **Harness scope (`X-Harness-Scope-User`):** Reads follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Endpoints
 
@@ -15,8 +20,10 @@ Returns all projects with session counts.
 ### List Sessions
 
 ```http
-GET /api/v1/sessions?project_folder={folder}&limit={n}&sort_by={field}&sort_order={asc|desc}
+GET /api/v1/sessions?project_folder={folder}&limit={n}&sort_by={date|size}&sort_order={asc|desc}
 ```
+
+`limit`: 1–100 (default 50). `sort_by`: `date` (default) or `size`. `sort_order`: `desc` (default) or `asc`.
 
 **Response:**
 
@@ -44,7 +51,7 @@ GET /api/v1/sessions?project_folder={folder}&limit={n}&sort_by={field}&sort_orde
 GET /api/v1/sessions/dashboard/stats
 ```
 
-Returns aggregate session statistics (total sessions, messages, tool calls, average size).
+Returns aggregate session statistics: `total_sessions`, `sessions_today`, `sessions_this_week`, `most_active_project`, and `total_messages`.
 
 ### Get Session Detail
 

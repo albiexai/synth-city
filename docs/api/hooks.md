@@ -1,6 +1,11 @@
 # Hooks API
 
-Manage event-triggered hooks.
+Manage Claude Code event-triggered hooks.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED_SETTINGS`):** All write methods (`POST`, `PUT`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Harness scope (`X-Harness-Scope-User`):** User-scope hooks follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Endpoints
 
@@ -9,6 +14,8 @@ Manage event-triggered hooks.
 ```http
 GET /api/v1/hooks?project_path={path}
 ```
+
+Returns all hooks present in user and (if `project_path` is provided) project `settings.json`.
 
 **Response:**
 
@@ -33,7 +40,7 @@ GET /api/v1/hooks?project_path={path}
 GET /api/v1/hooks/{event}?project_path={path}
 ```
 
-Valid events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PermissionRequest`, `Notification`, `SubagentStart`, `SubagentStop`, `PreCompact`
+`VALID_HOOK_EVENTS` accepted by `POST` and `PUT` on this router: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PermissionRequest`, `Notification`, `SubagentStart`, `SubagentStop`, `PreCompact`. *(To write hooks for the remaining 14 Claude Code lifecycle events, use `PUT /api/v1/config/settings`.)*
 
 ### Create Hook
 
@@ -41,7 +48,7 @@ Valid events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `Sessio
 POST /api/v1/hooks?project_path={path}
 ```
 
-**Request Body:**
+**Request Body (`command` example):**
 
 ```json
 {
@@ -53,13 +60,28 @@ POST /api/v1/hooks?project_path={path}
 }
 ```
 
-Hook types: `command`, `prompt`, `agent`
+**Request Body (`http` example):**
+
+```json
+{
+  "event": "Notification",
+  "type": "http",
+  "url": "https://example.invalid/hooks/notify",
+  "headers": { "X-Custom": "value" },
+  "allowedEnvVars": ["MY_WEBHOOK_TOKEN"],
+  "scope": "user"
+}
+```
+
+Supported `type` values: `command` (requires `command`), `prompt` (requires `prompt`), `agent` (requires `prompt`, optional `model`), and `http` (requires `url`, optional `headers` and `allowedEnvVars`). Optional fields across types include `matcher`, `async` (`async_`), `statusMessage`, `once`, and `timeout`.
 
 ### Update Hook
 
 ```http
 PUT /api/v1/hooks/{hook_id}?scope={scope}&project_path={path}
 ```
+
+Accepts partial updates for `event`, `matcher`, `type`, `command`, `prompt`, `model`, `async`, `statusMessage`, `once`, `timeout`, `url`, `headers`, and `allowedEnvVars`.
 
 ### Delete Hook
 
