@@ -1,0 +1,210 @@
+# Troubleshooting
+
+This guide maps concrete error codes and symptoms in Albiex Synth City **v4.4.4** to their verified causes and fixes.
+
+::: info Automated host diagnostics (`synth-city doctor`) are coming in v4.5
+Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/install/status` (requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is set in strict mode), and the runbooks below to diagnose host issues. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md) for v4.5 installation health checks.
+:::
+
+## Installation and startup
+
+### `Node.js ... is too old. Please install Node.js 22.12+` (or frontend test failures)
+
+- **Cause:** `./scripts/install.sh` requires Node.js **22.12+** for Vite 8 and Vitest 5. Running the frontend unit test suite (`jsdom` 31) additionally requires Node.js **22.22.2+**, **24.15+**, or **26+** (Node.js 23 and 25 are not supported for tests).
+- **Fix:** Upgrade Node.js to a supported LTS release (for example 22.22.2+ or 24.15+) and re-run `./scripts/install.sh`.
+
+### `./scripts/dev.sh` fails with missing venv or port already in use
+
+- **Symptoms:**
+  - `Error: Backend virtual environment not found. Run ./scripts/install.sh first.`
+  - `Error: Backend port 8000 is already in use by another process` (or frontend port `5173`)
+- **Fix:**
+  1. Run `./scripts/install.sh` once after cloning or updating dependencies.
+  2. Stop stale dev servers from this checkout with `./scripts/dev.sh stop`, or stop the unrelated process holding port `8000` / `5173`.
+
+### Settings in `.env` are silently ignored
+
+- **Cause:** `./scripts/dev.sh` changes directory into `backend/` before starting `uvicorn`, so `backend/app/config.py` reads `backend/.env`. A `.env` file in the repository root is ignored.
+- **Fix:** Move your settings into `backend/.env`, restrict permissions with `chmod 600 backend/.env`, and restart the backend. Also verify that you used `OPERATOR_TOKEN` (not `SYNTH_CITY_OPERATOR_TOKEN`, which is only read by the Go TUI client).
+
+### Startup warning mentions `CLAUDE_DECK_*` environment variables
+
+- **Cause:** Legacy `CLAUDE_DECK_*` variables are ignored in v4.x (never translated). The backend logs their names once at startup without printing values.
+- **Fix:** Rename every `CLAUDE_DECK_*` variable in your shell profile, service unit, or scripts to `SYNTH_CITY_*` (see [Environment variables](/reference/environment-variables#runtime-mcp-shim-and-client-variables-synth-city) and [Moving to v4.0.0](/guide/migration-v4)).
+
+## Authentication and access errors
+
+### `503 operator_token_unconfigured`
+
+- **Cause:** A strict operator route (`require_operator`, `require_director_action`, or `GET /api/v1/agent-bridge/token?purpose=interactive`) was called while `OPERATOR_TOKEN` is empty in `backend/.env`.
+- **Fix:** Generate a secret, store it in `backend/.env`, lock permissions, and restart:
+
+  ```bash
+  umask 077
+  printf '\nOPERATOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> backend/.env
+  chmod 600 backend/.env
+  ```
+
+### `401 operator_token_required` or `401 operator_token_invalid`
+
+- **Cause:** The request omitted `X-Synth-City-Operator-Token` or sent a value that does not match `OPERATOR_TOKEN` in `backend/.env`.
+- **Fix:**
+  - In the UI, click **Set Director key** (or **Clear Director key** and re-enter it). The browser stores the key in `sessionStorage` per tab, so opening a new tab requires entering it again.
+  - In API scripts, send `-H "X-Synth-City-Operator-Token: $OPERATOR_TOKEN"`.
+
+### `403 director_action_not_via_mail` or `400 director_confirmation_required`
+
+- **`director_action_not_via_mail`:** A Director-only endpoint (`require_director_action`) was called with a current `X-Synth-City-Session-Token` header. Call it from the UI or directly via the operator API without an Agent Mail session header.
+- **`director_confirmation_required`:** The endpoint requires a typed confirmation string. Read the expected `"confirm"` value from the error payload and include `"confirm": "<exact-string>"` in the JSON request body.
+
+### `403 path_not_allowed` or `403 project_not_registered`
+
+- **`path_not_allowed`:** `GET /api/v1/config/raw`, `/api/v1/memory/file`, or `/api/v1/memory/imports` rejected the requested path because its resolved real path is outside `~/.claude` and registered project folders, or matches a credential filename/directory (`.env*`, `*.pem`, `*.key`, `.credentials.json`, `.ssh/`, etc.). Codex raw routes return `400` for disallowed paths.
+- **`project_not_registered`:** Project-scoped Memory, Commands, or Backup routes require the project folder to be registered in Synth City first. Register it under **Harnesses → Folders** (or `POST /api/v1/projects`). Team slot working directories do not automatically register projects.
+
+### `400 wake_principal_ambiguous`
+
+- **Cause:** Both `X-Synth-City-Operator-Token` and `X-Synth-City-Session-Token` were sent to `POST /api/v1/agent-mail/members/{member_id}/queue-inbox-check`.
+- **Fix:** Send only one credential header.
+
+## Two-user installs, harness scope, and live terminals
+
+### `403 The controller cannot read/write ... It belongs to <user>` (or `503` on harness scope)
+
+- **Cause:** On a two-user install with `HARNESS_AGENT_USER` set, either the configured user does not exist on the host (`503`), an unknown `X-Harness-Scope-User` value was sent (`400`), or the controller user lacks OS read/write permissions on the agent user's `~/.claude` directory (`403`).
+- **Fix:** Verify `HARNESS_AGENT_USER` matches an existing OS user (`id <user>`), check directory permissions on that user's `~/.claude`, or use the **Global scope of** selector in the UI to switch to the controller user when inspecting controller files. Synth City never modifies file permissions automatically.
+
+### Cross-user Live session attach fails or hangs
+
+- **Cause:** When the controller and agents run as different OS users, `sudo` allocates a PTY by default (`use_pty`), which breaks the Agent Bridge terminal relay's `tmux` attach.
+- **Fix:** Configure the command-scoped `Defaults!<tmux> !use_pty` rule in `sudoers` as documented in [Terminals when agents run as another user](/features/agent-bridge#what-you-must-set-up-a-command-scoped-use-pty).
+
+### Terminal WebSocket closes with `4403` or `4401`
+
+- **`4403 Invalid origin`:** The browser's `Origin` host did not match the backend's `Host` header or loopback (`localhost`, `127.0.0.1`, `[::1]`). Ensure your reverse proxy preserves the `Host` header.
+- **`4401 Invalid or expired token`:** Bridge tokens from `GET /api/v1/agent-bridge/token` are **single-use** and expire after **30 seconds**, and must match both `target` and `mode` (`readonly` vs `interactive`) in `Sec-WebSocket-Protocol: deck-terminal.{token}`. Request a fresh token before reconnecting.
+
+### `agent_config_refused` or `agent_config_busy` on team launch
+
+- **`agent_config_refused`:** When `TEAM_WORKSPACE_TRUST_HELPER_ENABLED=true`, Synth City failed to prepare workspace trust for `codex-cli` or `claude-code`. Check that `/etc/albiex-synth-city/agent-config.json` is root-owned, not group/world-writable, symlink-free, and valid JSON, and that the controller user's `NOPASSWD` sudoers entry matches `agent_config_helper_path`.
+- **`agent_config_busy`:** During `claude-code` workspace-trust preparation, a `claude` process is still running under the agent user (or `/proc` cannot be inspected to verify Claude Code is idle). Wait for active Claude Code sessions under the agent user to exit (or check `/proc` readability) and launch again to retry.
+
+## Harnesses and Agent Mail
+
+### Stale `deck_*` Mail tools or incomplete provider upgrade
+
+- **Symptom:** Agents report missing `deck_*` tools, or `GET /api/v1/agent-mail/install/status` shows `incomplete` or `needs_attention`.
+- **Cause:** v4.0.0 renamed all Agent Mail tools to `synth_city_*` under the `albiex-synth-city-mail` MCP server with no aliases, or an automatic provider upgrade could not verify a hand-edited config.
+- **Fix:**
+  1. Inspect `GET /api/v1/agent-mail/install/status` (send `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`) and `~/.albiex-synth-city/provider-upgrade-status.json`.
+  2. Resolve the state reported for the provider:
+     - **`incomplete`:** Fix the transient condition named in `stage` (such as a missing provider CLI or unwritable config directory) and **restart Synth City** so startup `upgrade_providers()` retries and verifies the upgrade (the UI hides **Set up** and the install API refuses changes while an upgrade is blocked).
+     - **`needs_attention`:** Inspect `~/.albiex-synth-city/provider-upgrade-status.json` and the provider's config file to resolve the unrecognized or conflicting entry manually, then restart Synth City.
+     - **No blocked provider upgrade (missing or partial install):** Open **Harnesses → `<harness>` → Set up** in the UI and re-run Mail setup for that provider.
+  3. Update any custom charters, skills, or scripts referencing `deck_*` tools or `X-Deck-*` headers, then relaunch affected agent sessions.
+
+### `401 session_token_stale` or agents register unbound
+
+- **Cause:** Either the agent's `tmux` pane exited/restarted after registration, or Synth City is running on macOS/Windows where Linux `/proc/net/tcp` and `/proc/<pid>/stat` do not exist.
+- **Fix:**
+  - On Linux, relaunch or re-register the agent from inside its live `tmux` pane.
+  - On macOS/Windows, slot-bound capability-token enforcement cannot run (`MAIL_CAPABILITY_TOKENS_REQUIRED=true` requires Linux `/proc` pane binding).
+
+### `opencode_version_unsupported` (`OpenCode 2 or later is required`)
+
+- **Cause:** Synth City requires OpenCode CLI **2.x+** and verifies the exact `opencode` binary on the backend's `PATH` (`opencode --version`) plus the executable identity of the running pane process. OpenCode 1.x, unreadable version output, or a wrapper executing a different binary fails closed.
+- **Fix:** Install OpenCode 2 or later so `which opencode` in the backend environment resolves to it, confirm `opencode --version` prints a `2.x` version, and launch OpenCode panes using that same binary.
+
+### Pi extension not ready, or `oh-my-pi` real-provider launch blocked
+
+- **Pi (`pi-cli`):** Run `npm ci` inside `integrations/pi-agent-mail`, confirm Node.js `22.19.0+` and Pi `0.87.1`, and re-check **Harnesses → Pi**.
+- **oh-my-pi (`omp-cli`):** Real-provider launches are intentionally blocked in v4.4.4. `oh-my-pi` is restricted to isolated loopback-stub test trials (`kitstub/stub`) via the [Isolated Runtime Kit](/guide/isolated-runtime-kit#oh-my-pi).
+
+## Autonomous dispatch, workspaces, and rate limits
+
+### `github_rate_limited` in `/health` or work-item notes
+
+- **Cause:** GitHub API requests hit the primary or secondary rate limit.
+- **Fix:** Check `GET /api/v1/health` for `github_rate_limit.remaining` and `github_rate_limit.retry_at`. Polling resumes automatically after `retry_at`. If rate limiting recurs, increase `GITHUB_DISPATCH_INTERVAL_SECONDS` (default `60`) or switch from a shared PAT to a dedicated GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`).
+
+### Dispatch halted with `hold`, `recovery_only`, or `hold_unavailable`
+
+- **Cause:**
+  - `hold`: a path configured in `GITHUB_COORDINATION_HOLD_PATHS` currently exists on disk (even a dangling symlink counts as a hold marker).
+  - `recovery_only`: `GITHUB_RECOVERY_ONLY_ATTEMPT` is set to a valid recovery target in `backend/.env`, restricting dispatch to that single preserved recovery attempt.
+  - `hold_unavailable`: `GITHUB_COORDINATION_HOLD_PATHS` contains a relative or unreadable path, or `GITHUB_RECOVERY_ONLY_ATTEMPT` is malformed.
+- **Fix:** Remove the external hold marker file when safe, fix any relative or unreadable entries in `GITHUB_COORDINATION_HOLD_PATHS`, and clear or correct `GITHUB_RECOVERY_ONLY_ATTEMPT` once recovery finishes.
+
+### Dispatch will not launch new work because of low memory
+
+- **Cause:** Host available memory dropped below `GITHUB_MIN_AVAILABLE_MEMORY_MB` (default `3000` MiB).
+- **Fix:** Free host memory (stop idle panes or services) or tune `GITHUB_MIN_AVAILABLE_MEMORY_MB` in `backend/.env` for your host size.
+
+### A dispatch workspace stays leased (`stuck workspace`)
+
+- **Cause:** A work item ended abnormally or a pane exited while holding a dispatch workspace lease (the automatic stale-lease backstop `GITHUB_STALE_LEASE_BACKSTOP_SECONDS` defaults to 6 hours).
+- **Fix:**
+  - Inspect the workspace under **Repositories → `<scope>`** (requires Director key for workspace status and release actions).
+  - Operator release: `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` (send `{"force": true, "expected_leased_at": "...", "reason": "..."}` using `expected_leased_at` from the workspace record and `X-Synth-City-Operator-Token`).
+  - Leader recovery release: `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace` (from the current Leader's session).
+
+## Operations findings, SQLite locks, and load shedding
+
+### `/health` or `/api/v1/health` reports `health: "degraded"`
+
+Query `GET /api/v1/health/findings` to see open findings first, followed by recently resolved ones:
+
+```bash
+curl -fsS http://127.0.0.1:8000/api/v1/health/findings
+```
+
+| Reason code | Trigger | What to check |
+|---|---|---|
+| `verifying_after_merge` | A work item is still `verifying` 15+ minutes after GitHub reports its PR merged | Check dispatch scheduler logs, GitHub token access, and the work item's PR state in **Work** |
+| `item_skipped` | Verification skipped the same work item on 5 consecutive polls | Inspect the work item detail and backend logs for transient check or workspace errors |
+| `admission_missing` | A labeled ready issue had no work item for 3 consecutive polls | Check repository scope labels, issue admission filters, and `GET /api/v1/factory/repositories/{scope_id}` |
+| `poll_rolled_back` | A repository poll raised an exception and rolled back its uncommitted writes | Check backend logs for the repo name and failing stage; resolves automatically on the next clean poll |
+| `team_summary_overload` | 10+ timeouts or busy refusals on `/agent-teams` summary reads within 5 minutes | Reduce polling concurrency or inspect DB lock contention; activates `FACTORY_READ_OVERLOAD_FACTOR` until a 10-minute clean recovery window elapses |
+| `campaign_finish_poll_failed` | The background campaign-finish poller failed a tick | Check backend logs; clears on the next clean tick |
+| `github_rate_limited` | GitHub API quota temporarily exhausted | Check `github_rate_limit.retry_at` on `/api/v1/health` |
+| `findings_unreadable` | Operations findings table could not be queried (schema damage or DB lock) | Check `backend/synth_city.db` integrity and SQLite lock status immediately |
+
+### `503 {"detail": "database_busy"}` with `Retry-After: 1`
+
+- **Cause:** A SQLite write lock outlasted the 15-second `busy_timeout` (`backend/app/main.py` converts SQLite busy/locked `OperationalError` into a retryable `503`).
+- **Fix:**
+  1. Retry after the `Retry-After` delay.
+  2. Check whether an external `sqlite3` CLI session, backup copy, or second Synth City process is holding a lock against `backend/synth_city.db`.
+  3. Confirm only one backend instance is running against that database file.
+
+### `429 read_budget_exceeded` or `429 read_pool_busy`
+
+- **Cause:** A client exceeded the process-local admission budget or concurrency limit on shared Factory read projections (tightened by `FACTORY_READ_OVERLOAD_FACTOR` whenever `team_summary_overload` is open).
+- **Fix:** Respect the `Retry-After` header, send `If-None-Match` with the previous response's `ETag` (`304 Not Modified`), check `read_admission` on `GET /health`, and tune `FACTORY_READ_*` in `backend/.env` only if legitimate traffic requires higher concurrency.
+
+### Diagnosing controller memory growth
+
+1. Enable opt-in memory sampling in `backend/.env`:
+
+   ```ini
+   MEMORY_DIAGNOSTICS_ENABLED=true
+   MEMORY_DIAGNOSTICS_INTERVAL_SECONDS=300
+   ```
+
+2. Restart the backend. Samples are appended as NDJSON to `~/.albiex-synth-city/memory-diagnostics.jsonl` (capped at 1 MiB per file with one rotated backup `memory-diagnostics.jsonl.1`, up to 2 MiB total; recording RSS, cgroup current/peak memory, and the top 20 `tracemalloc` allocation diffs).
+3. Fetch the log through the operator API:
+
+   ```bash
+   curl -fsS -H "X-Synth-City-Operator-Token: $OPERATOR_TOKEN" \
+     http://127.0.0.1:8000/api/v1/health/memory-diagnostics
+   ```
+
+4. Disable `MEMORY_DIAGNOSTICS_ENABLED` once diagnosis is complete to avoid `tracemalloc` overhead.
+
+## See also
+
+- [Installation](/guide/installation)
+- [Environment variables and configuration](/reference/environment-variables)
+- [Security model](/guide/security)
+- [Upgrades and factory backups](/guide/upgrades-and-backups)
+- [System, Health & Harness Scope API](/api/system)

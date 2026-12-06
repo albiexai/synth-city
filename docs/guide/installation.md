@@ -92,6 +92,10 @@ Optional: verify a full production build of the frontend and documentation site:
 
 Synth City runs from a clone of the repository. An upgrade changes the source. It keeps your database, your operator and GitHub settings in `backend/.env`, and your agent configuration files.
 
+### Upgrading within v4.x
+
+For v4.x-to-v4.y upgrades, safe SQLite WAL backups (`backend/synth_city.db`), and rollback procedures, follow [Upgrades and factory backups](/guide/upgrades-and-backups).
+
 ### Upgrading from v3.1 to v4.0.0
 
 Version 4.0.0 is the rename release, and its upgrade renames data and settings as well as the product. Follow [Moving to Albiex Synth City v4.0.0](/guide/migration-v4) for that upgrade, including its complete backup and restore contract. Do not use the historical procedure below for a v4 upgrade: its filenames predate the rename.
@@ -137,7 +141,9 @@ Records written after the upgrade are not in the copy. They are lost when you re
 
 ## Configuration
 
-The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env` (restrict permissions with `chmod 600 backend/.env` once you add secrets). Factory polling (`github_token`) and protected actions (`operator_token`, shown in the UI as the **Director key**) need host settings; see [Configure the factory](/guide/configure-the-factory) and [Autonomous GitHub dispatch](/autonomy). The SQLite database is created automatically on first run at `backend/synth_city.db`.
+The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env` (restrict permissions with `chmod 600 backend/.env` once you add secrets). Factory polling (`github_token`) and protected actions (`operator_token`, shown in the UI as the **Director key**) need host settings; see [Configure the factory](/guide/configure-the-factory), [Autonomous GitHub dispatch](/autonomy), and the full [Environment variables and configuration](/reference/environment-variables) reference. The SQLite database is created automatically on first run at `backend/synth_city.db`.
+
+For deployment hardening and authentication rules, see [Security model](/guide/security). If installation, startup, or runtime checks fail, see [Troubleshooting](/guide/troubleshooting).
 
 ## Remote Use
 

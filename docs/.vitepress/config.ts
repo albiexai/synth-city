@@ -9,7 +9,11 @@ const guideSidebar = [
       { text: 'Installation', link: '/guide/installation' },
       { text: 'Quick Start', link: '/guide/quick-start' },
       { text: 'Configure the factory', link: '/guide/configure-the-factory' },
+      { text: 'Security model', link: '/guide/security' },
+      { text: 'Upgrades & Factory Backups', link: '/guide/upgrades-and-backups' },
       { text: 'Moving to v4.0.0', link: '/guide/migration-v4' },
+      { text: 'Troubleshooting', link: '/guide/troubleshooting' },
+      { text: 'Environment Variables', link: '/reference/environment-variables' },
       { text: 'Autonomous GitHub Dispatch', link: '/autonomy' },
       { text: 'Factory Operating Model', link: '/guide/operating-model' },
       { text: 'Supervised Factory Playbook', link: '/guide/supervised-factory-playbook' },
@@ -57,6 +61,7 @@ export default defineConfig({
 
     sidebar: {
       '/guide/': guideSidebar,
+      '/reference/': guideSidebar,
       // autonomy.md and changelog.md live at the docs root, so no prefix above matches them;
       // without these keys VitePress renders both pages with no sidebar.
       '/autonomy': guideSidebar,
