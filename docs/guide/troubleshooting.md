@@ -3,7 +3,7 @@
 This guide maps concrete error codes and symptoms in Albiex Synth City **v4.4.4** to their verified causes and fixes.
 
 ::: info Automated host diagnostics (`synth-city doctor`) are coming in v4.5
-Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/install-status`, and the runbooks below to diagnose host issues. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md) for v4.5 installation health checks.
+Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/install/status` (requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is set in strict mode), and the runbooks below to diagnose host issues. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md) for v4.5 installation health checks.
 :::
 
 ## Installation and startup
@@ -93,10 +93,10 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 
 ### Stale `deck_*` Mail tools or incomplete provider upgrade
 
-- **Symptom:** Agents report missing `deck_*` tools, or `GET /api/v1/agent-mail/install-status` shows `incomplete` or `needs_attention`.
+- **Symptom:** Agents report missing `deck_*` tools, or `GET /api/v1/agent-mail/install/status` shows `incomplete` or `needs_attention`.
 - **Cause:** v4.0.0 renamed all Agent Mail tools to `synth_city_*` under the `albiex-synth-city-mail` MCP server with no aliases, or an automatic provider upgrade could not verify a hand-edited config.
 - **Fix:**
-  1. Inspect `GET /api/v1/agent-mail/install-status` and `~/.albiex-synth-city/provider-upgrade-status.json`.
+  1. Inspect `GET /api/v1/agent-mail/install/status` (send `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`) and `~/.albiex-synth-city/provider-upgrade-status.json`.
   2. Open **Harnesses → `<harness>` → Set up** in the UI and re-run Mail setup for that provider.
   3. Update any custom charters, skills, or scripts referencing `deck_*` tools or `X-Deck-*` headers, then relaunch affected agent sessions.
 
@@ -124,10 +124,13 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 - **Cause:** GitHub API requests hit the primary or secondary rate limit.
 - **Fix:** Check `GET /api/v1/health` for `github_rate_limit.remaining` and `github_rate_limit.retry_at`. Polling resumes automatically after `retry_at`. If rate limiting recurs, increase `GITHUB_DISPATCH_INTERVAL_SECONDS` (default `60`) or switch from a shared PAT to a dedicated GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`).
 
-### Dispatch halted with `hold` or `hold_unavailable`
+### Dispatch halted with `hold`, `recovery_only`, or `hold_unavailable`
 
-- **Cause:** `GITHUB_COORDINATION_HOLD_PATHS` contains a path that currently exists on disk (even a dangling symlink triggers `hold`), or contains a relative/unreadable path (`hold_unavailable`). Alternatively, `GITHUB_RECOVERY_ONLY_ATTEMPT` is set in `backend/.env`, restricting dispatch to a single preserved recovery attempt.
-- **Fix:** Remove the external hold marker file when safe, fix any relative or unreadable entries in `GITHUB_COORDINATION_HOLD_PATHS`, and clear `GITHUB_RECOVERY_ONLY_ATTEMPT` once recovery finishes.
+- **Cause:**
+  - `hold`: a path configured in `GITHUB_COORDINATION_HOLD_PATHS` currently exists on disk (even a dangling symlink counts as a hold marker).
+  - `recovery_only`: `GITHUB_RECOVERY_ONLY_ATTEMPT` is set to a valid recovery target in `backend/.env`, restricting dispatch to that single preserved recovery attempt.
+  - `hold_unavailable`: `GITHUB_COORDINATION_HOLD_PATHS` contains a relative or unreadable path, or `GITHUB_RECOVERY_ONLY_ATTEMPT` is malformed.
+- **Fix:** Remove the external hold marker file when safe, fix any relative or unreadable entries in `GITHUB_COORDINATION_HOLD_PATHS`, and clear or correct `GITHUB_RECOVERY_ONLY_ATTEMPT` once recovery finishes.
 
 ### Dispatch will not launch new work because of low memory
 
@@ -139,7 +142,7 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 - **Cause:** A work item ended abnormally or a pane exited while holding a dispatch workspace lease (the automatic stale-lease backstop `GITHUB_STALE_LEASE_BACKSTOP_SECONDS` defaults to 6 hours).
 - **Fix:**
   - Inspect the workspace under **Repositories → `<scope>`** (requires Director key for workspace status and release actions).
-  - Operator release: `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` (pass `expected_leased_at` from the workspace record and `X-Synth-City-Operator-Token`).
+  - Operator release: `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` (send `{"force": true, "expected_leased_at": "...", "reason": "..."}` using `expected_leased_at` from the workspace record and `X-Synth-City-Operator-Token`).
   - Leader recovery release: `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace` (from the current Leader's session).
 
 ## Operations findings, SQLite locks, and load shedding
@@ -185,7 +188,7 @@ curl -fsS http://127.0.0.1:8000/api/v1/health/findings
    MEMORY_DIAGNOSTICS_INTERVAL_SECONDS=300
    ```
 
-2. Restart the backend. Samples are appended as NDJSON to `~/.albiex-synth-city/memory-diagnostics.jsonl` (capped at 1 MiB, recording RSS, cgroup current/peak memory, and the top 20 `tracemalloc` allocation diffs).
+2. Restart the backend. Samples are appended as NDJSON to `~/.albiex-synth-city/memory-diagnostics.jsonl` (capped at 1 MiB per file with one rotated backup `memory-diagnostics.jsonl.1`, up to 2 MiB total; recording RSS, cgroup current/peak memory, and the top 20 `tracemalloc` allocation diffs).
 3. Fetch the log through the operator API:
 
    ```bash

@@ -37,7 +37,7 @@ All 56 `Settings` fields shipped in v4.4.4 are grouped below.
 | `HOST` | `str` | `"127.0.0.1"` | Defined in `Settings`, not passed to `uvicorn` automatically; control bind address via `uvicorn --host` or `./scripts/dev.sh --host <host>` |
 | `PORT` | `int` | `8000` | Used by Agent Mail setup to build the default loopback URL (`http://127.0.0.1:{PORT}`); control the listening port via `uvicorn --port` |
 | `DATABASE_URL` | `str` | `"sqlite+aiosqlite:///./synth_city.db"` | Relative to `backend/`; hidden from `repr`. SQLite connections configure `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, and `busy_timeout=15000` ms |
-| `MEMORY_DIAGNOSTICS_ENABLED` | `bool` | `false` | Opt-in `tracemalloc` + RSS/cgroup sampler writing NDJSON to `~/.albiex-synth-city/memory-diagnostics.jsonl` (capped at 1 MiB, top 20 allocation sites) |
+| `MEMORY_DIAGNOSTICS_ENABLED` | `bool` | `false` | Opt-in `tracemalloc` + RSS/cgroup sampler writing NDJSON to `~/.albiex-synth-city/memory-diagnostics.jsonl` (capped at 1 MiB per file with one rotated backup `memory-diagnostics.jsonl.1`, up to 2 MiB total; top 20 allocation sites) |
 | `MEMORY_DIAGNOSTICS_INTERVAL_SECONDS` | `int` | `600` | `>= 1`; sampling interval when `MEMORY_DIAGNOSTICS_ENABLED=true` |
 
 ### Shared Factory read admission
@@ -96,7 +96,7 @@ Nine of these timing/publication fields can be overridden per team preset (seven
 | `GITHUB_DISPATCH_INTERVAL_SECONDS` | `int` | `60` | Interval between autonomous GitHub dispatch polling cycles |
 | `GITHUB_CHECK_SIGNAL_GRACE_SECONDS` | `int` | `120` | Grace period while waiting for initial GitHub check signals after a push or PR update |
 | `GITHUB_OWNER_REGISTRATION_GRACE_SECONDS` | `int` | `120` | Grace window for a newly launched owner pane to register in Agent Mail before dispatch treats it as missing |
-| `GITHUB_LEADER_ACK_TIMEOUT_SECONDS` | `int` | `300` | Initial timeout waiting for Leader acknowledgment of a dispatched brief (overridable per team via `leader_ack_timeout_seconds`) |
+| `GITHUB_LEADER_ACK_TIMEOUT_SECONDS` | `int` | `300` | Initial timeout waiting for Leader acknowledgment of a dispatched brief (overridable per team via `leader_ack_timeout_seconds`, `30..86400`) |
 | `GITHUB_LEADER_ACK_MAX_WAIT_SECONDS` | `int` | `1800` | `30..86400`; maximum total wait for Leader acknowledgment (overridable per team via `leader_ack_max_wait_seconds`, must be `>=` initial timeout) |
 | `GITHUB_DESIGN_ACK_MULTIPLIER` | `int` | `3` | Multiplier applied to Leader acknowledgment waits on design-review items |
 | `GITHUB_OWNER_IDLE_TIMEOUT_SECONDS` | `int` | `900` | Default idle threshold before nudging an active work-item owner (overridable per team via `TeamWorkSettings`, `60..86400`) |
@@ -151,11 +151,11 @@ Set these in the backend process environment to distinguish multiple or remote S
 
 | Variable | Read by | Purpose |
 |---|---|---|
-| `SYNTH_CITY_URL` | MCP shim, hooks, Pi/`oh-my-pi` launchers, Go TUI | Base URL of the Synth City backend (defaults to `http://127.0.0.1:8000` or `http://127.0.0.1:{PORT}` during Mail setup) |
+| `SYNTH_CITY_URL` | MCP shim, hooks, OpenCode plugin, Pi/`oh-my-pi` launchers, Supervisor runner | Base URL of the Synth City backend (defaults to `http://127.0.0.1:8000` or `http://127.0.0.1:{PORT}` during Mail setup; the Go TUI uses `--server URL` instead) |
 | `SYNTH_CITY_PROVIDER` | MCP shim, hooks, Mail setup | Identifies the calling agent provider (for example `claude-code`, `codex-cli`, `pi-cli`) |
 | `SYNTH_CITY_OPERATOR_TOKEN` | Go TUI (`clients/synth`) | Client-side Director key sent as `X-Synth-City-Operator-Token` by the Go TUI. Not read by the backend (the backend reads `OPERATOR_TOKEN`) |
 | `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` | MCP shim | External local actor bearer token for `/api/v1/external/agent-mail/*` |
-| `SYNTH_CITY_SUPERVISOR_RUN_ID` | MCP shim, Supervisor runner | When set on an MCP shim process, restricts exposed tools to `synth_city_supervisor_checkin` only |
+| `SYNTH_CITY_SUPERVISOR_RUN_ID` | MCP shim, Supervisor runner | When set on an MCP shim process, refuses all `tools/call` invocations except `synth_city_supervisor_checkin` (`supervisor_reporting_only`), disables the Mail heartbeat thread, attaches `run_id`, and reads the bearer credential from `$CREDENTIALS_DIRECTORY/report` instead of `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` |
 | `SYNTH_CITY_MAIL_OPT_IN` | Pi and `oh-my-pi` launchers (`"1"`) | Opts a launched Pi / `oh-my-pi` session into the repository-local Agent Mail extension |
 | `SYNTH_CITY_MAIL_PYTHON` | Pi and `oh-my-pi` launchers | Absolute path to the backend Python interpreter used by the Pi Agent Mail extension |
 | `SYNTH_CITY_MAIL_SHIM` | Pi and `oh-my-pi` launchers | Absolute path to `backend/mcp_shim/agent_mail_server.py` |

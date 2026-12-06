@@ -27,7 +27,7 @@ A complete v4.x factory backup consists of:
    - `backups/` — ZIP archives created by Backup & Restore and provider-upgrade safety captures
    - `bridge-attachments/` — uploaded Agent Bridge terminal image attachments (or your custom `BRIDGE_ATTACHMENT_DIR`)
    - `provider-upgrades/` and `provider-upgrade-status.json` — durable provider MCP upgrade records
-   - `memory-diagnostics.jsonl` — opt-in controller memory diagnostic samples (if enabled)
+   - `memory-diagnostics.jsonl` (and rotated `memory-diagnostics.jsonl.1`) — opt-in controller memory diagnostic samples (if enabled)
 
 ### Taking a safe SQLite backup
 
