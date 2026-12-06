@@ -49,17 +49,38 @@ function contrast(a: Rgb, b: Rgb) {
 }
 
 const themes = [
-  { theme: 'light', selector: ':root', textClass: /(?<![:\w])text-([a-z]+)-(\d+)/ },
-  { theme: 'dark', selector: '\\.dark', textClass: /dark:text-([a-z]+)-(\d+)/ },
+  { theme: 'light', selector: ':root', prefix: '' },
+  { theme: 'dark', selector: '\\.dark', prefix: 'dark:' },
 ]
+
+// Text size and alignment utilities share the `text-` prefix but set no colour.
+const NOT_A_COLOUR = /^text-(?:xs|sm|base|lg|\d*xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip)$/
+
+/**
+ * The colour utility for this theme, such as `bg-green-500/10`, with its accent, shade and opacity
+ * (1 when none is given). It is null only when the badge sets none. A class this test cannot
+ * evaluate, such as `dark:bg-[var(--color-green-300)]`, or a second class for the same property,
+ * fails by name, so it never passes as the base colour.
+ */
+function utility(badge: string, prefix: string, property: string) {
+  const classes = badge.split(/\s+/).filter(name => name.startsWith(`${prefix}${property}-`) && !NOT_A_COLOUR.test(name.slice(prefix.length)))
+  if (classes.length > 1) throw new Error(`The badge sets ${property} colour twice for this theme: ${classes.join(' ')}`)
+  if (classes.length === 0) return null
+  const match = new RegExp(`^${prefix}${property}-([a-z]+)-(\\d+)(?:/(\\d+))?$`).exec(classes[0])
+  if (!match) throw new Error(`This test cannot evaluate the class ${classes[0]}`)
+  return { accent: match[1], shade: match[2], opacity: match[3] === undefined ? 1 : Number(match[3]) / 100 }
+}
 
 describe('instance accent badge contrast', () => { // invariant
   const cases = Object.entries(INSTANCE_ACCENT_CLASSES).flatMap(([accent, classes]) => themes.map(t => ({ accent, badge: classes.badge, ...t })))
-  it.each(cases)('$accent badge text is at least 4.5:1 in the $theme theme', ({ accent, badge, selector, textClass }) => {
-    const text = textClass.exec(badge)
+  it.each(cases)('$accent badge text is at least 4.5:1 in the $theme theme', ({ accent, badge, selector, prefix }) => {
+    const text = utility(badge, prefix, 'text')
+    // The dark theme uses the base background unless the badge sets a dark one.
+    const fill = utility(badge, prefix, 'bg') ?? utility(badge, '', 'bg')
     if (!text) throw new Error(`The ${accent} badge has no text colour for this theme`)
+    if (!fill) throw new Error(`The ${accent} badge has no background colour for this theme`)
     const ground = pageBackground(selector)
-    const tint = swatch(accent, '500').map((v, i) => v * 0.1 + ground[i] * 0.9) as Rgb
-    expect(contrast(swatch(text[1], text[2]), tint)).toBeGreaterThanOrEqual(4.5)
+    const tint = swatch(fill.accent, fill.shade).map((v, i) => v * fill.opacity + ground[i] * (1 - fill.opacity)) as Rgb
+    expect(contrast(swatch(text.accent, text.shade), tint)).toBeGreaterThanOrEqual(4.5)
   })
 })
