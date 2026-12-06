@@ -1,8 +1,8 @@
 """Harness checks for the providers of enabled members: binary, login, Agent Mail and the Codex login expiry.
 
-In Dedicated mode the harnesses run as the agent user, so the checks read that user's home. Only Claude Code's paths
-follow the scope-home context (``set_scope_home``); the other providers' homes do not yet (#2101), so their reads
-are unknown rather than reading the controller's own home.
+In Dedicated mode the harnesses run as the agent user, so the checks read that user's home through the scope-home
+context (``set_scope_home``). Providers whose paths do not follow it are unknown rather than reading the controller's
+own home. A sub-result that would run a harness binary as the controller is unknown too.
 """
 from __future__ import annotations
 
@@ -24,7 +24,9 @@ from app.services.installation.engine import CheckContext, Fix
 
 from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, effective_agent_user, read_database
 
-AGENT_HOME_PROVIDERS = frozenset({"claude-code"})
+AGENT_HOME_PROVIDERS = frozenset({"claude-code", "codex-cli", "copilot-cli", "opencode-cli", "muse-cli",
+                                  "antigravity-cli"})
+FILE_AGENT_MAIL_PROVIDERS = frozenset({"claude-code", "muse-cli", "antigravity-cli"})  # readiness from files only
 NOT_IN_SCOPE_CONTEXT = "agent home not readable through the scope context"
 SCOPE_CONTEXT_FIX = Fix(kind="info", text="Reading this harness in the agent user's home is tracked in "
                                           "https://github.com/albiexai/synth-city/issues/2101")
@@ -126,7 +128,7 @@ async def _login(ctx: CheckContext) -> list[Reading]:
 
     async def judge(provider: str, home: Path | None) -> Reading:
         if provider == "antigravity-cli":
-            if await asyncio.to_thread(antigravity_onboarding_complete):
+            if await asyncio.to_thread(_in_home, home, antigravity_onboarding_complete):
                 return Reading("pass", "Antigravity onboarding is complete")
             return Reading("fail", "Antigravity onboarding is not complete",
                            fix=Fix(kind="info", text="Run agy once as the agent user and finish onboarding."))
@@ -151,6 +153,21 @@ def _claude_agent_mail() -> SimpleNamespace:
                            claude_code_hooks_missing=[event for event in mail.MAIL_HOOK_EVENTS if event not in current])
 
 
+def _file_agent_mail(provider: str) -> SimpleNamespace:
+    """Muse and Antigravity readiness from their configuration files alone; whether the binary is installed is
+    ``harness.binary``'s result."""
+    from app.services import agent_mail_install_service as mail
+
+    if provider == "muse-cli":
+        hooks = mail.installed_muse_hooks()
+        return SimpleNamespace(muse_cli_available=True, muse_mcp_installed=mail.muse_mcp_installed(),
+                               muse_hooks_missing=[event for event in mail.MUSE_MAIL_HOOK_EVENTS if event not in hooks])
+    hooks = mail.installed_antigravity_hooks()
+    return SimpleNamespace(antigravity_cli_available=True, antigravity_mcp_installed=mail.antigravity_mcp_installed(),
+                           antigravity_hooks_missing=[event for event in mail.ANTIGRAVITY_MAIL_HOOKS
+                                                      if event not in hooks])
+
+
 def _agent_mail_fix(ctx: CheckContext, provider: str) -> Fix:
     from app.services.agent_mail_install_service import synth_city_base_url
 
@@ -170,13 +187,18 @@ async def _agent_mail(ctx: CheckContext) -> list[Reading]:
     shared = []  # every other provider shares one install status read
 
     async def judge(provider: str, home: Path | None) -> Reading:
+        if home is not None and provider not in FILE_AGENT_MAIL_PROVIDERS:
+            return Reading("unknown", "Agent Mail readiness for this harness runs it as the controller",
+                           {"reason": "requires running as the agent user"}, _agent_mail_fix(ctx, provider))
         if provider == "claude-code":
             status = await asyncio.to_thread(_in_home, home, _claude_agent_mail)
+        elif home is not None:
+            status = await asyncio.to_thread(_in_home, home, lambda: _file_agent_mail(provider))
         else:
             if not shared:
                 shared.append(await asyncio.to_thread(asyncio.run, get_install_status()))
             status = shared[0]
-        reason = agent_mail_ready_reason(provider, status)
+        reason = await asyncio.to_thread(_in_home, home, lambda: agent_mail_ready_reason(provider, status))
         if reason is not None:
             return Reading("fail", "Agent Mail is not ready for this harness", {"reason": reason},
                            _agent_mail_fix(ctx, provider))
@@ -206,7 +228,7 @@ def _codex_expiry() -> datetime | None:
 async def _codex_login_expiry(ctx: CheckContext) -> list[Reading]:
     async def judge(provider: str, home: Path | None) -> Reading:
         try:
-            expires = await asyncio.to_thread(_codex_expiry)
+            expires = await asyncio.to_thread(_in_home, home, _codex_expiry)
         except FileNotFoundError:
             return Reading("unknown", "No Codex login was found")
         except (OSError, ValueError, KeyError, IndexError, TypeError):

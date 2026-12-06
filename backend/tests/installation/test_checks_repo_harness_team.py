@@ -182,30 +182,32 @@ def dedicated_agent(monkeypatch, home: Path):
 @pytest.mark.asyncio
 async def test_dedicated_harness_uses_agent_home_contextvar(database, tmp_path, monkeypatch):
     agent_home = tmp_path / "agent"
-    (agent_home / ".claude").mkdir(parents=True)
-    (agent_home / ".claude/.credentials.json").write_text("{}", encoding="utf-8")
+    for login in (".claude/.credentials.json", ".codex/auth.json"):
+        (agent_home / login).parent.mkdir(parents=True, exist_ok=True)
+        (agent_home / login).write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "controller-codex"))  # the controller's own setting is not read
     dedicated_agent(monkeypatch, agent_home)
     homes = []
     real_login_file = harnesses._login_file
     monkeypatch.setattr(harnesses, "_login_file", lambda provider: homes.append(get_user_home())
                         or real_login_file(provider))
-    await team(database, ("claude-code", "builder", None), ("codex-cli", "builder", None))
+    await team(database, ("claude-code", "builder", None), ("codex-cli", "builder", None), ("pi-cli", "builder", None))
 
     rows = by_subject(await harnesses._login(context(database, tmp_path, "dedicated")))
 
-    assert homes == [agent_home] and _scope_home.get() is None
-    assert rows["provider:claude-code"].state == "pass"
-    codex = rows["provider:codex-cli"]
-    assert (codex.state, codex.evidence) == ("unknown", {"reason": "agent home not readable through the scope context"})
-    assert "issues/2101" in codex.fix.text
+    assert homes == [agent_home, agent_home] and _scope_home.get() is None
+    assert (rows["provider:claude-code"].state, rows["provider:codex-cli"].state) == ("pass", "pass")
+    pi = rows["provider:pi-cli"]  # a provider whose paths do not follow the scope stays unknown
+    assert (pi.state, pi.evidence) == ("unknown", {"reason": "agent home not readable through the scope context"})
 
 
 @pytest.mark.asyncio
-async def test_dedicated_harness_binary_subresult_unknown(database, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("check", "provider"), [("_binary", "claude-code"), ("_agent_mail", "codex-cli")])
+async def test_dedicated_harness_binary_subresult_unknown(database, tmp_path, monkeypatch, check, provider):
     dedicated_agent(monkeypatch, tmp_path)
-    await team(database, ("claude-code", "builder", None))
+    await team(database, (provider, "builder", None))
 
-    [row] = await harnesses._binary(context(database, tmp_path, "dedicated"))
+    [row] = await getattr(harnesses, check)(context(database, tmp_path, "dedicated"))
 
     assert (row.state, row.evidence) == ("unknown", {"reason": "requires running as the agent user"})
 

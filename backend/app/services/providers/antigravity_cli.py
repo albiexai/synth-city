@@ -14,13 +14,14 @@ from pathlib import Path
 
 from app.services.providers.base import AgentProvider, ProviderLaunchError, SpawnCommandOptions, argv0_name
 from app.services.providers.launch_contract import ANTIGRAVITY_EFFORTS
+from app.utils.path_utils import scoped_user_home
 
 # Conversation ids are UUIDs (`conversations/<uuid>.db`; observed live on agy 1.5.9, #952).
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 def antigravity_home() -> Path:
-    return Path("~/.gemini").expanduser()
+    return (scoped_user_home() or Path.home()) / ".gemini"
 
 
 # The Director's human trial on #995 recorded that completing onboarding writes this file with
