@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -46,7 +47,10 @@ def tmux_env(monkeypatch, *, global_vars="", sessions=None, hidden_global="", hi
             return "".join(f"${index}\t{name}\n" for index, name in enumerate(sessions, 1))
         if command[:3] in {("show-environment", "-s", "-t"), ("show-environment", "-hs", "-t")}:
             name = list(sessions)[int(command[3][1:]) - 1]
-            return hidden_sessions.get(name, "") if command[1] == "-hs" else sessions[name]
+            output = hidden_sessions.get(name, "") if command[1] == "-hs" else sessions[name]
+            if output is Ellipsis:
+                await asyncio.Event().wait()
+            return output
         pytest.fail(f"Unexpected synthetic read: {command[:2]}")
 
     monkeypatch.setattr(checks, "read_command", read)
@@ -59,12 +63,14 @@ async def results(context):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unavailable", ["global", "session", "hidden-global", "hidden-session", "socket"])
+@pytest.mark.parametrize("unavailable", ["global", "session", "hidden-global", "hidden-session", "socket", "timeout"])
 async def test_env_check_unknown_without_tmux(context, monkeypatch, unavailable):
+    monkeypatch.setattr(secrets_env, "TMUX_SESSION_TIMEOUT_SECONDS", 0.02)
+    session = {"session": None, "timeout": Ellipsis}.get(unavailable, "")
     tmux_env(
         monkeypatch,
         global_vars=None if unavailable == "global" else "",
-        sessions={"s1": "", "s2": None if unavailable == "session" else ""},
+        sessions={"s1": "", "s2": session},
         hidden_global=None if unavailable == "hidden-global" else "",
         hidden_sessions={"s2": None} if unavailable == "hidden-session" else {},
         socket=None if unavailable == "socket" else "/fixture/tmux.sock",
@@ -144,14 +150,19 @@ async def test_shell_rendering_decodes_values_without_evaluating_them(context, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("known_name", [False, True])
-async def test_credentials_cannot_be_echoed_via_session_or_variable_name(context, monkeypatch, caplog, known_name):
-    secret = "FAKE_SECRET_IDENTIFIER"
-    if not known_name:
+@pytest.mark.parametrize("case", ["configured", "known-name", "subject", "rendered-fix"])
+async def test_credentials_cannot_be_echoed_via_session_or_variable_name(context, monkeypatch, caplog, case):
+    secret = {"subject": "global", "rendered-fix": "set-environment"}.get(case, "FAKE_SECRET_IDENTIFIER")
+    if case == "configured":
         monkeypatch.setattr(settings, "operator_token", secret)
-    variable = "GH_TOKEN" if known_name else secret
-    tmux_env(monkeypatch, sessions={secret: f'{variable}="{secret}"; export {variable};\n'},
-             socket=f"/fixture/{secret}.sock")
+    variable = secret if case == "configured" else "GH_TOKEN"
+    entry = f'{variable}="{secret}"; export {variable};\n'
+    if case == "subject":
+        tmux_env(monkeypatch, global_vars=entry)
+    elif case == "rendered-fix":
+        tmux_env(monkeypatch, sessions={"synthetic-session": entry})
+    else:
+        tmux_env(monkeypatch, sessions={secret: entry}, socket=f"/fixture/{secret}.sock")
     [result] = await results(context)
     assert result.state == "fail"
     assert secret not in result.model_dump_json()

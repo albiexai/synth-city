@@ -248,7 +248,8 @@ async def test_database_probe_detects_write_lock(machine, monkeypatch, tmp_path)
 @pytest.mark.parametrize(("restrictions", "state"), [
     ("mode=ro", "fail"), ("immutable=1", "fail"), ("immutable=true", "fail"),
     ("immutable=ON", "fail"), ("immutable=yes", "fail"), ("immutable=off", "pass"),
-    ("nolock=true", "unknown"),
+    ("nolock=true", "unknown"), ("vfs=unix-none", "unknown"), ("mode=memory", "unknown"),
+    ("immutable=maybe", "unknown"), ("mode=rw&mode=rwc", "unknown"),
 ])
 async def test_database_probe_respects_configured_read_only_mode(machine, monkeypatch, tmp_path, restrictions, state):
     database = tmp_path / "read-only.sqlite"

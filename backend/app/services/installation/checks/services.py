@@ -56,7 +56,7 @@ def _database_path(url: URL, use_uri: bool) -> Path | None:
     if use_uri:
         parsed = urlsplit(url.database)
         if (parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}
-                or not parsed.path or unquote(parsed.path) == ":memory:" or parsed.query):
+                or not parsed.path or unquote(parsed.path) == ":memory:"):
             return None
         return Path(unquote(parsed.path))
     return Path(url.database)

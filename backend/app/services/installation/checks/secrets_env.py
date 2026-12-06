@@ -19,6 +19,7 @@ from . import DEDICATED, MachineCheck, Reading, read_command, resolve_tmux_socke
 SECRET_VALUE_SETTINGS = ("operator_token", "github_token")
 KNOWN_SECRET_NAMES = ("OPERATOR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
 DOTENV = Path(".env")
+TMUX_SESSION_TIMEOUT_SECONDS = 20
 _VARIABLE = r"[A-Za-z_][A-Za-z0-9_]*"
 _SESSION_ID = re.compile(r"\$[0-9]+")
 _SESSION_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
@@ -81,7 +82,7 @@ async def _tmux_environments(
         names[session_id] = name
     # Leave room to report exposures found before a slow or unavailable session.
     try:
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(TMUX_SESSION_TIMEOUT_SECONDS):
             for session_id in names:
                 reads = await asyncio.gather(
                     read_command(*command, "show-environment", "-s", "-t", session_id),
