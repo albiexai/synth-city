@@ -24,6 +24,7 @@ from app.api.v1.deps import (
     require_mail_session_or_operator,
     route_authority_identity,
     route_mail_session,
+    route_principal,
     operator_write_context,
     require_operator,
     require_session_slot,
@@ -2508,9 +2509,11 @@ async def list_presets(db: AsyncSession = Depends(get_db)):
 async def create_preset(
     request: AgentTeamPresetCreate,
     db: AsyncSession = Depends(get_db),
+    http_request: Request = None,
 ):
     try:
-        return await agent_team_service.create_preset(db, request)
+        principal = route_principal(http_request) if http_request is not None else None
+        return await agent_team_service.create_preset(db, request, principal=principal)
     except ValueError as exc:
         raise _bad_request(exc) from exc
 
@@ -2518,10 +2521,11 @@ async def create_preset(
 @router.post("/presets/from-agent-mail", response_model=AgentTeamPresetResponse)
 async def create_preset_from_agent_mail(
     request: AgentTeamCreateFromMailRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await agent_team_service.create_from_agent_mail(db, request)
+        return await agent_team_service.create_from_agent_mail(db, request, principal=route_principal(http_request))
     except ValueError as exc:
         raise _bad_request(exc) from exc
 
@@ -2529,10 +2533,11 @@ async def create_preset_from_agent_mail(
 @router.post("/presets/from-agent-bridge", response_model=AgentTeamPresetResponse)
 async def create_preset_from_agent_bridge(
     request: AgentTeamCreateFromBridgeRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await agent_team_service.create_from_agent_bridge(db, request)
+        return await agent_team_service.create_from_agent_bridge(db, request, principal=route_principal(http_request))
     except ValueError as exc:
         raise _bad_request(exc) from exc
 
@@ -3613,10 +3618,13 @@ async def abandon_github_work_item(
 async def duplicate_preset(
     preset_id: int,
     request: AgentTeamPresetUpdate,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await agent_team_service.duplicate_preset(db, preset_id, name=request.name)
+        return await agent_team_service.duplicate_preset(
+            db, preset_id, name=request.name, principal=route_principal(http_request),
+        )
     except ValueError as exc:
         raise _bad_request(exc) from exc
 

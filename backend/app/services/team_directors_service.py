@@ -1,0 +1,227 @@
+"""User and team Director mutations with transactional membership safeguards."""
+
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.database import AgentTeamPreset, FactoryUser, TeamDirector
+from app.services.factory_audit_service import derive_actor, record_event
+
+if TYPE_CHECKING:
+    from app.services.principal import Principal
+
+
+class UserPolicyError(ValueError):
+    def __init__(self, status: int, reason: str, **detail):
+        super().__init__(reason)
+        self.status = status
+        self.detail = {"code": reason, **detail} if status == 409 else reason
+
+
+async def _serialize_policy_write(db: AsyncSession) -> None:
+    # Users are soft-deleted, so the oldest row is a stable common lock.
+    # A SQLite write acquires its writer lock. On PostgreSQL, the row lock
+    # serializes decisions even when the writes target different users.
+    anchor = select(FactoryUser.id).order_by(FactoryUser.id).limit(1)
+    if db.get_bind().dialect.name == "sqlite":
+        await db.execute(
+            update(FactoryUser).where(FactoryUser.id == anchor.scalar_subquery())
+            .values(id=FactoryUser.id).execution_options(synchronize_session=False)
+        )
+    else:
+        await db.execute(anchor.with_for_update())
+
+
+async def _active_user(db: AsyncSession, user_id: int) -> FactoryUser:
+    user = await db.get(FactoryUser, user_id, populate_existing=True)
+    if user is None or user.removed_at is not None:
+        raise UserPolicyError(404, "User not found")
+    return user
+
+
+async def _team(db: AsyncSession, preset_id: int, *, for_update: bool = False) -> AgentTeamPreset:
+    preset = await db.get(AgentTeamPreset, preset_id, with_for_update=for_update)
+    if preset is None:
+        raise UserPolicyError(404, "Team not found")
+    return preset
+
+
+def _active_admin_count():
+    return (
+        select(func.count()).select_from(FactoryUser)
+        .where(FactoryUser.role == "admin", FactoryUser.removed_at.is_(None))
+        .correlate(None).scalar_subquery()
+    )
+
+
+def _teams_without_another_director(user_id: int):
+    departing = TeamDirector.__table__.alias("departing")
+    remaining = TeamDirector.__table__.alias("remaining")
+    another_director = (
+        select(remaining.c.user_id)
+        .join(FactoryUser, FactoryUser.id == remaining.c.user_id)
+        .where(
+            remaining.c.preset_id == departing.c.preset_id,
+            remaining.c.user_id != user_id,
+            FactoryUser.removed_at.is_(None),
+        )
+        .correlate(departing)
+    )
+    return select(departing.c.preset_id).where(
+        departing.c.user_id == user_id, ~another_director.exists(),
+    )
+
+
+async def _record_change(db: AsyncSession, principal: "Principal", action: str, user_id: int,
+                         preset_id: int | None = None) -> None:
+    await record_event(
+        db,
+        event_kind="policy_change",
+        source="user_management",
+        occurred_at=datetime.utcnow(),
+        actor=derive_actor(actor_kind="operator", via=principal.via),
+        action_outcome="applied",
+        team_preset_id=preset_id,
+        sanitized_reason=f"{action} user {user_id}.",
+    )
+
+
+async def assign_preset_creator(db: AsyncSession, preset: AgentTeamPreset, principal: "Principal") -> None:
+    """Attach the creator and initial Director inside the preset transaction."""
+    await _serialize_policy_write(db)
+    creator = await _active_user(db, principal.user_id)
+    preset.created_by_user_id = creator.id
+    db.add(TeamDirector(preset_id=preset.id, user_id=creator.id, added_by_user_id=creator.id))
+
+
+async def list_users(db: AsyncSession):
+    return (await db.scalars(
+        select(FactoryUser).where(FactoryUser.removed_at.is_(None)).order_by(FactoryUser.id)
+    )).all()
+
+
+async def create_user(db: AsyncSession, principal: "Principal", *, github_login: str,
+                      display_name: str, role: str) -> FactoryUser:
+    await _serialize_policy_write(db)
+    if await db.scalar(select(FactoryUser.id).where(FactoryUser.github_login == github_login)) is not None:
+        raise UserPolicyError(409, "user_exists")
+    user = FactoryUser(github_login=github_login, display_name=display_name, role=role)
+    db.add(user)
+    await db.flush()
+    await _record_change(db, principal, "Created", user.id)
+    return user
+
+
+async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
+                      role: str | None, display_name: str | None) -> FactoryUser:
+    await _serialize_policy_write(db)
+    user = await _active_user(db, user_id)
+    changes = {}
+    if display_name is not None and display_name != user.display_name:
+        changes["display_name"] = display_name
+    query = update(FactoryUser).where(FactoryUser.id == user_id, FactoryUser.removed_at.is_(None))
+    if role is not None and role != user.role:
+        changes["role"] = role
+        query = query.where(FactoryUser.is_bootstrap.is_(False))
+        if role == "member":
+            query = query.where(or_(FactoryUser.role != "admin", _active_admin_count() > 1))
+    if not changes:
+        return user
+
+    changed = await db.scalar(
+        query.values(**changes).returning(FactoryUser).execution_options(populate_existing=True)
+    )
+    if changed is None:
+        raise UserPolicyError(409, "bootstrap_user_fixed" if user.is_bootstrap else "last_admin")
+    await _record_change(db, principal, "Updated", user_id)
+    return changed
+
+
+async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) -> None:
+    await _serialize_policy_write(db)
+    user = await _active_user(db, user_id)
+    sole_teams = _teams_without_another_director(user_id)
+    removed = await db.scalar(
+        update(FactoryUser)
+        .where(
+            FactoryUser.id == user_id,
+            FactoryUser.removed_at.is_(None),
+            FactoryUser.is_bootstrap.is_(False),
+            or_(FactoryUser.role != "admin", _active_admin_count() > 1),
+            ~sole_teams.exists(),
+        )
+        .values(removed_at=datetime.utcnow())
+        .returning(FactoryUser.id)
+    )
+    if removed is None:
+        if user.is_bootstrap:
+            raise UserPolicyError(409, "bootstrap_user_fixed")
+        if user.role == "admin" and (await db.scalar(select(_active_admin_count()))) <= 1:
+            raise UserPolicyError(409, "last_admin")
+        team_ids = (await db.scalars(sole_teams.order_by("preset_id"))).all()
+        raise UserPolicyError(409, "last_team_director", team_ids=list(team_ids))
+
+    team_ids = (await db.scalars(
+        delete(TeamDirector).where(TeamDirector.user_id == user_id).returning(TeamDirector.preset_id)
+    )).all()
+    for team_id in sorted(team_ids) or [None]:
+        await _record_change(db, principal, "Removed", user_id, team_id)
+
+
+def _director_view(assignment: TeamDirector, display_name: str) -> dict:
+    return {
+        "user_id": assignment.user_id,
+        "display_name": display_name,
+        "added_at": assignment.added_at,
+        "added_by_user_id": assignment.added_by_user_id,
+    }
+
+
+async def list_directors(db: AsyncSession, preset_id: int) -> dict:
+    preset = await _team(db, preset_id)
+    rows = await db.execute(
+        select(TeamDirector, FactoryUser.display_name)
+        .join(FactoryUser, FactoryUser.id == TeamDirector.user_id)
+        .where(TeamDirector.preset_id == preset_id, FactoryUser.removed_at.is_(None))
+        .order_by(TeamDirector.user_id)
+    )
+    return {
+        "created_by_user_id": preset.created_by_user_id,
+        "directors": [_director_view(assignment, display_name) for assignment, display_name in rows],
+    }
+
+
+async def add_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> dict:
+    await _serialize_policy_write(db)
+    await _team(db, preset_id, for_update=True)
+    user = await _active_user(db, user_id)
+    assignment = await db.get(TeamDirector, (preset_id, user_id))
+    if assignment is None:
+        assignment = TeamDirector(preset_id=preset_id, user_id=user_id, added_by_user_id=principal.user_id)
+        db.add(assignment)
+        await db.flush()
+        await _record_change(db, principal, "Added a Director assignment for", user_id, preset_id)
+    return _director_view(assignment, user.display_name)
+
+
+async def remove_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> None:
+    await _serialize_policy_write(db)
+    await _team(db, preset_id, for_update=True)
+    active_count = (
+        select(func.count()).select_from(TeamDirector)
+        .join(FactoryUser, FactoryUser.id == TeamDirector.user_id)
+        .where(TeamDirector.preset_id == preset_id, FactoryUser.removed_at.is_(None))
+        .correlate(None).scalar_subquery()
+    )
+    removed = await db.scalar(
+        delete(TeamDirector)
+        .where(TeamDirector.preset_id == preset_id, TeamDirector.user_id == user_id, active_count > 1)
+        .returning(TeamDirector.user_id)
+    )
+    if removed is None:
+        if await db.get(TeamDirector, (preset_id, user_id), populate_existing=True) is None:
+            raise UserPolicyError(404, "Director assignment not found")
+        raise UserPolicyError(409, "last_team_director")
+    await _record_change(db, principal, "Removed a Director assignment for", user_id, preset_id)

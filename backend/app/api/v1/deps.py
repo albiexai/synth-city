@@ -330,7 +330,8 @@ async def _authorize_user_route(
         parameters = dict(request.query_params)
         parameters.update((name, str(value)) for name, value in request.path_params.items())
         team_id = await team_for_route(db, authority.targets, parameters)
-        if not await _is_team_director(request, db, principal, team_id):
+        admin_override = authority.allow_admin_without_directorship and principal.role == "admin"
+        if not admin_override and not await _is_team_director(request, db, principal, team_id):
             raise HTTPException(403, detail={"code": "not_team_director"})
 
     if authority.confirm is not None:
@@ -405,6 +406,15 @@ async def require_route_authority(
 def route_authority_identity(request: Request) -> "Principal | MailAgentSession | None":
     """Read the result of the router's authority check without authenticating again."""
     return getattr(request.state, "route_authority_identity", None)
+
+
+def route_principal(request: Request) -> "Principal":
+    from app.services.principal import Principal
+
+    identity = route_authority_identity(request)
+    if not isinstance(identity, Principal):
+        raise HTTPException(500, detail="Route user authority is not configured")
+    return identity
 
 
 def route_mail_session(request: Request) -> MailAgentSession | None:

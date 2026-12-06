@@ -83,6 +83,13 @@ const operatorErrorMessages: Record<string, string> = {
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
 }
 
+const userPolicyMessages: Record<string, string> = {
+  user_exists: 'A user with that GitHub login already exists.',
+  last_admin: 'The factory must have at least one admin.',
+  bootstrap_user_fixed: 'The bootstrap admin cannot be demoted or removed.',
+  last_team_director: 'Each team must have at least one Director.',
+}
+
 export function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {
   if (typeof error.detail === 'string') return operatorErrorMessages[error.detail] ?? error.detail
   if (Array.isArray(error.detail)) {
@@ -92,6 +99,8 @@ export function apiErrorMessage(error: ApiError, fallback = 'An error occurred')
   if (error.detail && !Array.isArray(error.detail) && typeof error.detail === 'object') {
     if (error.detail.message) return error.detail.message
     if (error.detail.msg) return error.detail.msg
+    const code = error.detail.code
+    if (code && Object.hasOwn(userPolicyMessages, code)) return userPolicyMessages[code]
   }
   return error.message || fallback
 }

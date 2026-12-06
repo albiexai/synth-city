@@ -33,6 +33,7 @@ from .providers import router as providers_router
 from .codex_config import router as codex_config_router
 from .status import router as status_router
 from .factory_maintenance import router as factory_maintenance_router
+from .users import router as users_router
 from .deps import apply_harness_scope, require_route_authority
 from .harness_scope import router as harness_scope_router
 
@@ -80,6 +81,7 @@ router.include_router(context_router, tags=["Context"], dependencies=SCOPED)
 router.include_router(plans_router, tags=["Plans"], dependencies=SCOPED)
 router.include_router(agent_mail_router, prefix="/agent-mail", tags=["Agent Mail"], dependencies=ROUTE_GUARD)
 router.include_router(agent_teams_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
+router.include_router(users_router, tags=["Users"], dependencies=ROUTE_GUARD)
 router.include_router(campaigns_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(campaign_asks_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(operations_router)
