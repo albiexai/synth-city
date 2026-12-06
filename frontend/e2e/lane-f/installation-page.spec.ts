@@ -1,0 +1,73 @@
+import type { Page } from '@playwright/test'
+import { contrastFailures, useTheme, type Theme } from '../support/contrast'
+import { expect, test } from '../support/guard'
+
+// IH-4a: the Installation page does not scroll sideways at 390 px, and its text meets AA contrast in both
+// themes, on the Checks tab and on the Settings in force tab. The reads are served in the browser, with long
+// names and fix text, so the page is tested with content the instance does not have.
+
+test.use({ viewport: { width: 390, height: 844 } })
+
+const NOW = () => new Date().toISOString()
+const LONG = 'secrets.env_credentials_for_a_very_long_check_identifier_that_must_wrap_inside_the_card'
+const checks = () => ({
+  mode: 'dedicated', layout: { source: 'file', path: '/etc/synth-city/layout.toml', errors: ['agent_user: required field missing'] },
+  cache_state: 'fresh', checked_at: NOW(), interval_seconds: 600, counts: { required_failing: 1, unknown: 1, warn: 1, pass: 1 },
+  results: [
+    { id: LONG, subject: 'tmux:synth-team-9', area: 'secrets', severity: 'required', state: 'fail', summary: 'A credential is in a tmux environment',
+      evidence: { variable: 'OPERATOR_TOKEN' }, checked_at: NOW(),
+      fix: { kind: 'command', text: 'agent-tmux set-environment -u -t synth-team-9-with-a-long-session-name OPERATOR_TOKEN_NAME_THAT_IS_LONG', action_id: null } },
+    { id: 'github.agent_token_rights', subject: null, area: 'github', severity: 'required', state: 'unknown', summary: 'Agent token rights could not be read', evidence: {}, fix: null, checked_at: NOW() },
+    { id: 'services.backup_age', subject: null, area: 'services', severity: 'recommended', state: 'warn', summary: 'Backup is old', evidence: {}, checked_at: NOW(),
+      fix: { kind: 'info', text: 'Create a fresh backup from the operator interface.', action_id: null } },
+    { id: 'layout.mode', subject: null, area: 'layout', severity: 'required', state: 'pass', summary: 'Layout mode is set', evidence: {}, fix: null, checked_at: NOW() },
+  ],
+})
+const settings = () => ({
+  dotenv: 'ok', restart_needed: 1, rows: [
+    { name: 'operator_token', secret: true, value: null, is_set: true, source: 'dotenv', restart_needed: false, pending_value: null, pending_change: false },
+    { name: 'installation_check_interval_seconds', secret: false, value: '600', is_set: true, source: 'default', restart_needed: true, pending_value: '1200', pending_change: false },
+  ],
+})
+
+async function serve(page: Page): Promise<void> {
+  await page.route('**/api/v1/installation/checks', route => route.fulfill({ json: checks() }))
+  await page.route('**/api/v1/installation/settings', route => route.fulfill({ json: settings() }))
+}
+
+async function expectNoSidewaysScroll(page: Page): Promise<void> {
+  const widths = await page.evaluate(() => ({ document: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth }))
+  expect(widths.document, 'the page is wider than the viewport').toBeLessThanOrEqual(widths.viewport)
+}
+
+for (const theme of ['light', 'dark'] as Theme[]) {
+  test(`@active the Checks tab fits 390 px and meets AA contrast in the ${theme} theme`, async ({ page }) => {
+    await useTheme(page, theme)
+    await serve(page)
+    await page.goto('/installation')
+    await expect(page.getByRole('region', { name: 'Secrets' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Copy fix command' })).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    const failures = await contrastFailures(page.locator('main'))
+    expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
+  })
+
+  test(`@active the Settings in force tab fits 390 px and meets AA contrast in the ${theme} theme`, async ({ page }) => {
+    await useTheme(page, theme)
+    await serve(page)
+    await page.goto('/installation?tab=settings')
+    await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+    await expect(page.getByText('Restart needed: backend/.env now says 1200')).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    const failures = await contrastFailures(page.locator('main'))
+    expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
+  })
+}
+
+test('@active the Installation entry is in the main navigation', async ({ page }) => {
+  await serve(page)
+  await page.goto('/')
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Installation' }).click()
+  await expect(page).toHaveURL(/\/installation$/)
+  await expect(page.getByRole('heading', { name: 'Installation', exact: true })).toBeVisible()
+})
