@@ -10,14 +10,14 @@ import re
 
 import httpx
 from pydantic import ValidationError
-from sqlalchemy import JSON, exists, insert, literal, select, update
+from sqlalchemy import JSON, and_, exists, insert, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.config import settings
 from app.models.database import (
-    AgentTeamPreset, GithubApprovalRequest, GithubBacklogCoordination,
-    GithubWorkItem, GithubWorkspace, TeamGithubScope,
+    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubAttemptScopeRevision,
+    GithubBacklogCoordination, GithubWorkItem, GithubWorkspace, TeamGithubScope,
 )
 from app.models.github_work_progress import GithubWorkProgressSnapshot
 from app.models.github_work_progress_schemas import (
@@ -39,6 +39,73 @@ _TERMINAL_REPORT_STATUSES = frozenset((*FINISHED_STATUSES, "closed"))
 _REPO_PART = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 _REF = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}")
 _CACHE_SECONDS = 15
+
+
+@dataclass(frozen=True)
+class TerminalSource:
+    """One coherent read of a released item's binding facts and the source its terminal report binds to."""
+    scope_id: int
+    dispatch_nonce: str | None
+    owner_slot_id: int | None
+    active_scope_revision: int
+    dispatch_status: str
+    last_verified_sha: str | None
+    leased_workspace_id: int | None
+    source_sha: str | None
+    basis: str | None
+
+
+async def read_terminal_source(db: AsyncSession, item_id: int) -> TerminalSource | None:
+    """ONE statement: the item, its workspace lease and the current attempt's merge facts for its own pull request.
+
+    Every merge writer (the poll, a recovery finalize, the watcher reconciliation) records the merged PR head in the
+    R02 delivery fact. ``last_verified_sha`` is not moved by a recovery merge, so it can name an older head. A merged
+    item binds to its one merged head and two different merged heads bind nothing. Without a merge fact, and for any
+    other terminal item, the report binds to the recorded verified head.
+    """
+    rows = (await db.execute(
+        select(GithubWorkItem.scope_id, GithubWorkItem.dispatch_nonce, GithubWorkItem.owner_slot_id,
+               GithubWorkItem.active_scope_revision, GithubWorkItem.dispatch_status,
+               GithubWorkItem.last_verified_sha, GithubWorkItem.launch_id, GithubWorkItem.pr_number,
+               TeamGithubScope.repo_owner, TeamGithubScope.repo_name,
+               GithubWorkspace.id.label("leased_workspace_id"),
+               GithubAttemptScopeRevision.id.label("revision_id"),
+               FactoryAuditEvent.context_snapshot.label("merge_fact"))
+        .select_from(GithubWorkItem)
+        .outerjoin(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+        .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id)
+        .outerjoin(GithubAttemptScopeRevision, and_(
+            GithubAttemptScopeRevision.work_item_id == GithubWorkItem.id,
+            GithubAttemptScopeRevision.dispatch_nonce == GithubWorkItem.dispatch_nonce,
+            GithubAttemptScopeRevision.revision == GithubWorkItem.active_scope_revision))
+        .outerjoin(FactoryAuditEvent, and_(
+            FactoryAuditEvent.item_id == GithubWorkItem.id, FactoryAuditEvent.event_kind == "delivery_evidence",
+            FactoryAuditEvent.delivery_outcome == "delivered",
+            FactoryAuditEvent.fact_source == "github_pull_request_merged"))
+        .where(GithubWorkItem.id == item_id))).all()
+    if not rows:
+        return None
+    row = rows[0]
+    # The attempt identity factory_audit_service.item_attempt gives every merge fact.
+    attempt = f"item:{item_id}:launch:{row.launch_id}:revision:{row.revision_id}"
+    artifact = f"{row.repo_owner}/{row.repo_name}/pull/{row.pr_number}"
+    merged = set() if row.dispatch_status != "merged" or row.pr_number is None else {
+        fact["artifact_version"] for fact in (each.merge_fact for each in rows)
+        if isinstance(fact, dict) and fact.get("attempt") == attempt and fact.get("artifact") == artifact
+        and isinstance(fact.get("artifact_version"), str) and _SHA.fullmatch(fact["artifact_version"])}
+    if merged:
+        source_sha, basis = (merged.pop(), "merged_head") if len(merged) == 1 else (None, None)
+    elif isinstance(row.last_verified_sha, str) and _SHA.fullmatch(row.last_verified_sha):
+        source_sha, basis = row.last_verified_sha, "recorded_head"
+    else:
+        source_sha, basis = None, None
+    return TerminalSource(
+        scope_id=row.scope_id, dispatch_nonce=row.dispatch_nonce, owner_slot_id=row.owner_slot_id,
+        active_scope_revision=row.active_scope_revision, dispatch_status=row.dispatch_status,
+        last_verified_sha=row.last_verified_sha,
+        leased_workspace_id=next((each.leased_workspace_id for each in rows
+                                  if each.leased_workspace_id is not None), None),
+        source_sha=source_sha, basis=basis)
 
 
 @dataclass(frozen=True)
@@ -451,14 +518,19 @@ class GithubWorkProgressService:
                 source_sha=publication.local_sha, phase=phase)
             basis = "workspace"
         elif (facts_stable and item.dispatch_status in _TERMINAL_REPORT_STATUSES and final_workspace is None
-                and check_head is not None and item.dispatch_nonce and item.owner_slot_id
+                and item.dispatch_nonce and item.owner_slot_id
                 and _base_identity(item, scope) == started_identity):
             # A merged or closed item has no workspace to observe, so the local-sha rule above can never hold.
-            # Its report is bound to the recorded verified head instead; every other binding is unchanged.
-            context = ReportContext(work_item_id=item_id, generation=public_generation(item_id, item.dispatch_nonce),
-                owner_slot_id=item.owner_slot_id, scope_revision=item.active_scope_revision,
-                source_sha=check_head, phase=phase)
-            basis = "recorded_head"
+            # Its report binds to the source read_terminal_source selects; the Leader route re-reads it last.
+            source = await read_terminal_source(db, item_id)
+            if (source is not None and source.source_sha is not None and source.leased_workspace_id is None
+                    and (source.dispatch_status, source.last_verified_sha)
+                    == (item.dispatch_status, item.last_verified_sha)):
+                context = ReportContext(work_item_id=item_id,
+                    generation=public_generation(item_id, item.dispatch_nonce),
+                    owner_slot_id=item.owner_slot_id, scope_revision=item.active_scope_revision,
+                    source_sha=source.source_sha, phase=phase)
+                basis = source.basis
         issue_url = (f"https://github.com/{scope.repo_owner}/{scope.repo_name}/issues/{item.issue_number}#work-remaining"
                      if all(_REPO_PART.fullmatch(part or "") and part not in {".", ".."}
                             for part in (scope.repo_owner, scope.repo_name)) else None)

@@ -679,10 +679,11 @@ async def test_remaining_context_requires_current_scoped_leader_and_rechecks_aft
 
 # --- #976: the remaining-work context of a TERMINAL item after its workspace is released -----------------------
 
-async def _released(db, status="merged", last_verified=SHA):
+async def _released(db, status="merged", last_verified=SHA, pr_number=None):
     item, scope, preset, workspace = await seed(db)
     item.dispatch_status = status
     item.last_verified_sha = last_verified
+    item.pr_number = pr_number
     workspace.leased_item_id = None
     workspace.lease_token = None
     await db.commit()
@@ -925,27 +926,35 @@ async def _assert_the_leader_route_response_never_carries_the_dispatch_nonce(db,
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_route_refuses_a_terminal_context_whose_facts_changed_after_the_service_read():
-    for late in ['nonterminal', 'replaced_head', 'workspace_leased']:
+    for basis, late in [('recorded_head', 'nonterminal'), ('recorded_head', 'replaced_head'),
+                        ('recorded_head', 'workspace_leased'), ('recorded_head', 'merge_recorded'),
+                        ('merged_head', 'workspace_leased'), ('merged_head', 'second_merge')]:
         with pytest.MonkeyPatch.context() as monkeypatch:
             async with _progress_database(monkeypatch) as db:
                 await _assert_the_route_refuses_a_terminal_context_whose_facts_changed_after_the_service_read(
-                    db, monkeypatch, late,
+                    db, monkeypatch, basis, late,
                 )
 
 
-async def _assert_the_route_refuses_a_terminal_context_whose_facts_changed_after_the_service_read(db, monkeypatch, late):
-    item, scope, preset, workspace = await _released(db)
+async def _assert_the_route_refuses_a_terminal_context_whose_facts_changed_after_the_service_read(
+        db, monkeypatch, basis, late):
+    item, scope, preset, workspace = await (_released(db, pr_number=7) if basis == "recorded_head"
+                                            else _merged_at(db, REMOTE))
     item_id, workspace_id = item.id, workspace.id
     real = GithubWorkProgressService(Observer(), Client())
 
     class Racing:
         async def summary(self, session, row_id):
             result = await real.summary(session, row_id)
-            assert result.remaining_work_context_basis == "recorded_head"
+            assert result.remaining_work_context_basis == basis
             if late == "nonterminal":
                 await session.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(dispatch_status="dispatched"))
             elif late == "replaced_head":
                 await session.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(last_verified_sha=REMOTE))
+            elif late in ("merge_recorded", "second_merge"):  # a merge fact that changes or splits the selected head
+                from app.services import factory_audit_service as audit
+                await audit.record_merged_delivery(session, await session.get(GithubWorkItem, item_id),
+                    _merged_pull(REMOTE if late == "merge_recorded" else "c" * 40), source="test.reconcile")
             else:
                 await session.execute(update(GithubWorkspace).where(GithubWorkspace.id == workspace_id).values(
                     leased_item_id=item_id, lease_token="private-lease-value", leased_at=datetime.utcnow()))
@@ -955,6 +964,48 @@ async def _assert_the_route_refuses_a_terminal_context_whose_facts_changed_after
     async with http:
         response = await http.get(path, headers=headers)
     assert response.status_code == 409 and response.json()["detail"] == "progress_context_unavailable"
+
+
+def _merged_pull(head):
+    return {"number": 7, "merged": True, "merged_at": "2026-12-05T12:00:00Z", "head": {"sha": head, "ref": "task"}}
+
+
+async def _merged_at(db, *heads, verified=SHA):
+    """A released item merged by the real merge writer at PR head ``heads[0]``. A further head is a second merge
+    fact for the same attempt, recorded the way the watcher's reconciliation records one."""
+    from app.services import factory_audit_service as audit
+    from app.services.github_verification_service import github_verification_service as verification
+    item, scope, preset, workspace = await seed(db)
+    item.pr_number, item.last_verified_sha = 7, verified
+    workspace.leased_item_id = workspace.lease_token = None
+    await db.commit()
+    await verification._mark_merged_with_fact(db, item, _merged_pull(heads[0]), source="test.merge")
+    for head in heads[1:]:
+        await audit.record_merged_delivery(db, item, _merged_pull(head), source="test.reconcile")
+    await db.commit()
+    return item, scope, preset, workspace
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heads, expected", [
+    ((REMOTE,), REMOTE),         # #2024: a recovery merge at a later accepted head; last_verified_sha is older
+    ((SHA,), SHA),               # an ordinary merge at the verified head is unchanged
+    ((REMOTE, "c" * 40), None),  # two merged heads for one attempt are ambiguous and bind nothing
+])
+async def test_a_merged_item_binds_its_terminal_context_to_the_merged_pull_head(db, monkeypatch, heads, expected):
+    item, scope, preset, _ = await _merged_at(db, *heads)
+    service = GithubWorkProgressService(Observer(), Client())
+    context = (await service.summary(db, item.id)).remaining_work_context
+    assert (context.source_sha if context else None) == expected
+    http, path, headers = await _leader_http(db, monkeypatch, item, scope, preset, service)
+    async with http:
+        response = await http.get(path, headers=headers)
+    if expected is None:
+        assert response.status_code == 409 and response.json()["detail"] == "progress_context_unavailable"
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json()["remaining_work_context"]["source_sha"] == expected
 
 
 @pytest.mark.invariant
