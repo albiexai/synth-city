@@ -46,7 +46,7 @@ Starts a new active campaign for the team (returns `201 Created`). Requires type
 ```
 
 - `selector` (required): campaign issue selector string.
-- `started_at` (optional): UTC timestamp (defaults to current server UTC time). Future timestamps return `422 campaign_start_in_future`; unparseable or out-of-range timestamps return `422 campaign_start_invalid`.
+- `started_at` (optional): UTC timestamp (defaults to current server UTC time). Malformed timestamps fail standard `422` schema validation; out-of-range/overflowing timestamps return `422 campaign_start_invalid`, and future timestamps return `422 campaign_start_in_future`.
 - Returns `{"campaign_id", "preset_id", "selector", "status", "started_at"}`.
 
 ### Adjust Campaign Start
@@ -116,7 +116,7 @@ Sets the freeze deadline of a `finishing` campaign to `staged.created_at + durat
 }
 ```
 
-- `duration_seconds` must be a positive integer (`422 campaign_finish_deadline_invalid` if invalid or out of range).
+- `duration_seconds` must be a positive integer (non-positive or non-integer values fail standard `422` schema validation; overflowing deadlines return `422 campaign_finish_deadline_invalid`).
 - Returns `{"campaign_id", "deadline_at"}`. Returns `409 campaign_not_finishing` if the campaign is not in `finishing` state.
 
 ### Freeze Campaign Now
@@ -150,7 +150,7 @@ GET /api/v1/agent-teams/campaigns/{campaign_id}/pace-summary?version_id=42
 
 Public read-only endpoint returning the latest pace summary request state and answered summary:
 
-- `status`: `not_requested`, `due`, `open`, `answered`, or `closed` (open requests expire 24 hours after delivery).
+- `status`: `not_requested`, `due`, `open`, `answered`, `closed` (open requests expire 24 hours after delivery), or `no_author` (set when no bound Supervisor or enabled Leader was available at delivery time).
 - `author_role`: `supervisor`, `leader`, or `null`.
 - `pace_summary`: `null` or `{snapshot_version_id, snapshot_version, author_role, author_label, findings, created_at, stale}`. When `version_id` is provided, filters answered summaries to that snapshot version ID.
 
@@ -181,9 +181,9 @@ Used by the assigned team Leader (MCP tool `synth_city_submit_campaign_summary`)
     {
       "title": "CI checks dominated waiting time",
       "figures": [
-        { "path": "counts.merged", "value": 18, "unit": "count" }
+        { "path": "ci.item_time_share.value", "value": "0.42", "unit": "fraction" }
       ],
-      "reading": "Required checks accounted for the largest share of waiting time.",
+      "reading": "Required checks accounted for the largest share of item time.",
       "links": ["#campaign-ci"]
     }
   ]
@@ -203,7 +203,7 @@ Used by the assigned team Leader (MCP tool `synth_city_submit_campaign_summary`)
 GET /api/v1/agent-teams/campaigns/{campaign_id}/asks
 ```
 
-Public read-only endpoint returning `list[CampaignAskView]`. Each ask includes `id`, `campaign_id`, `role` (`leader`, `supervisor`, or `verifier`), `agent_key`, `agent_label`, `status` (`open`, `answered`, or `superseded`), `kind` (`director` or `finish`), `role_question`, `director_question`, `referenced_version_id`, `referenced_version`, `page_link`, `calculation_version`, `current_version_id`, `version_changed`, `stale`, `metrics_unchanged`, `state` (`known` or `unknown`), `unknown_reason`, `reply`, and `lesson`.
+Public read-only endpoint returning `list[CampaignAskView]`. Each ask includes `id`, `campaign_id`, `role` (`leader`, `supervisor`, or `verifier`), `agent_key`, `agent_label`, `status` (`open`, `answered`, or `superseded`), `kind` (`director` or `finish`), `role_question`, `director_question`, `created_at`, `referenced_version_id`, `referenced_version`, `page_link`, `calculation_version`, `current_version_id`, `version_changed`, `stale`, `metrics_unchanged`, `state` (`known` or `unknown`), `unknown_reason`, `reply`, and `lesson`.
 
 To inspect the exact snapshot pinned by an ask, call `GET /api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` (see [Factory API](/api/factory#pinned-snapshot-version)).
 
@@ -294,6 +294,7 @@ Records an independent verifier verdict for the exact 40-character integration c
 
 - `verdict`: `matches`, `differs`, or `missing`. `findings` must be empty when `verdict` is `matches`, and non-empty (up to 50 items, at least one matching `verdict`) when `verdict` is `differs` or `missing`.
 - `evidence` (at least 1 item): `kind` is `screenshot` (requires positive `viewport`) or `output` (`viewport` must be `null`); `url` must be a stable HTTPS URL without credentials, query parameters, or whitespace.
+- Refusals include `403 design_reviewer_required`, `404 design_review_not_found`, `409 design_review_context_changed` / `design_verdict_already_recorded` / `design_integration_head_changed` / `design_integration_head_unavailable` / `design_membership_unavailable`, and `422 design_evidence_viewports_mismatch`.
 
 ### Accept a Design Review Finding
 
@@ -302,7 +303,7 @@ POST /api/v1/agent-teams/campaign-design-findings/{finding_id}/accept
 X-Synth-City-Operator-Token: <operator_token>
 ```
 
-Director-only action accepting one unresolved design finding with an explicit `reason` (1–2000 characters). Preserves any existing follow-up issue link.
+Director-only action accepting one unresolved design finding with an explicit `reason` (1–2000 characters). Preserves any existing follow-up issue link. Refusals include `403 design_acceptance_director_required`, `404 design_finding_not_found`, `409 design_review_context_changed` / `design_finding_already_accepted`, and `422 design_acceptance_reason_required`.
 
 ```json
 {
@@ -317,7 +318,7 @@ POST /api/v1/agent-teams/campaigns/{campaign_id}/design-delivery/{scope_id}/{iss
 X-Synth-City-Operator-Token: <operator_token>
 ```
 
-Director-only action accepting design delivery for a specific feature issue in the campaign, bound to the exact 64-character lowercase SHA-256 `feature_digest` observed in the finish preview.
+Director-only action accepting design delivery for a specific feature issue in the campaign, bound to the exact 64-character lowercase SHA-256 `feature_digest` observed in the finish preview. Refusals include `403 design_acceptance_director_required`, `409 design_review_context_changed` / `design_membership_unavailable` / `design_delivery_already_accepted`, and `422 design_acceptance_reason_required`.
 
 ```json
 {
@@ -331,7 +332,7 @@ Director-only action accepting design delivery for a specific feature issue in t
 | Status | Codes | Meaning |
 | --- | --- | --- |
 | `400` | `director_confirmation_required` | Typed confirmation (`"START"` or `"FINISH"`) missing or mismatched |
-| `403` | `director_action_not_via_mail`, `campaign_summary_wrong_author` | Mail session tried a Director action, or wrong author submitted a pace summary |
-| `404` | `campaign_not_found`, `campaign_team_not_found`, `campaign_ask_not_found`, `campaign_ask_role_unavailable`, `campaign_summary_request_not_found` | Target team, campaign, ask, author role, or pace request absent |
-| `409` | `campaign_already_active`, `campaign_not_active`, `campaign_start_changed`, `campaign_not_finishing`, `campaign_finish_preview_changed`, `campaign_finish_design_blocked`, `campaign_snapshot_not_frozen`, `campaign_summary_not_frozen`, `campaign_summary_request_closed`, `campaign_summary_version_mismatch`, `campaign_summary_already_recorded`, `campaign_ask_not_available`, `campaign_ask_open`, `campaign_ask_verifier_warning`, `campaign_ask_not_answered`, `campaign_ask_lesson_recorded` | State conflict, stale compare-and-set value, or design blocker |
-| `422` | `campaign_selector_invalid`, `campaign_start_invalid`, `campaign_start_in_future`, `campaign_finish_deadline_invalid`, `campaign_summary_path_unknown`, `campaign_summary_figure_unknown`, `campaign_summary_figure_mismatch`, `campaign_summary_size_invalid`, `campaign_summary_anchor_unknown` | Schema, selector, timestamp, deadline, or pace-figure validation error |
+| `403` | `director_action_not_via_mail`, `campaign_summary_wrong_author`, `design_reviewer_required`, `design_acceptance_director_required` | Mail session tried a Director action, wrong author submitted a pace summary, or caller lacks verifier/Director design-review authority |
+| `404` | `campaign_not_found`, `campaign_team_not_found`, `campaign_ask_not_found`, `campaign_ask_role_unavailable`, `campaign_summary_request_not_found`, `design_review_not_found`, `design_finding_not_found` | Target team, campaign, ask, author role, pace request, design review, or finding absent |
+| `409` | `campaign_already_active`, `campaign_not_active`, `campaign_start_changed`, `campaign_not_finishing`, `campaign_finish_preview_changed`, `campaign_finish_design_blocked`, `campaign_snapshot_not_frozen`, `campaign_summary_not_frozen`, `campaign_summary_request_closed`, `campaign_summary_version_mismatch`, `campaign_summary_already_recorded`, `campaign_ask_not_available`, `campaign_ask_open`, `campaign_ask_verifier_warning`, `campaign_ask_not_answered`, `campaign_ask_lesson_recorded`, `design_review_context_changed`, `design_verdict_already_recorded`, `design_integration_head_changed`, `design_integration_head_unavailable`, `design_membership_unavailable`, `design_finding_already_accepted`, `design_delivery_already_accepted` | State conflict, stale compare-and-set value, duplicate verdict/acceptance, or design blocker |
+| `422` | `campaign_selector_invalid`, `campaign_start_invalid`, `campaign_start_in_future`, `campaign_finish_deadline_invalid`, `campaign_summary_path_unknown`, `campaign_summary_figure_unknown`, `campaign_summary_figure_mismatch`, `campaign_summary_size_invalid`, `campaign_summary_anchor_unknown`, `design_evidence_viewports_mismatch`, `design_acceptance_reason_required` | Schema, selector, timestamp, deadline, pace-figure, or design-evidence validation error |
