@@ -13,6 +13,7 @@ handler. Once the response is sent the peer socket enters TIME_WAIT, its
 import logging
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 from dataclasses import dataclass
@@ -244,6 +245,44 @@ def list_tmux_pane_pids() -> dict[int, str]:
         except ValueError:
             continue
     return panes
+
+
+@dataclass(frozen=True)
+class TmuxPane:
+    session_id: str
+    session_name: str
+    target: str
+    pane_id: str
+    pid: int
+    dead: bool
+
+
+def list_tmux_panes() -> tuple[TmuxPane, ...]:
+    """Read the complete pane inventory or return no usable evidence."""
+    output = _run_tmux(
+        "list-panes", "-a", "-F",
+        "#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
+    )
+    panes = []
+    for line in (output or "").splitlines():
+        fields = line.split("\t")
+        if len(fields) != 6:
+            return ()
+        session_id, name, position, pane_id, pid, dead = fields
+        if (
+            not name or not re.fullmatch(r"\$[0-9]+", session_id)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", position)
+            or not re.fullmatch(r"%[0-9]+", pane_id)
+            or not re.fullmatch(r"[1-9][0-9]{0,9}", pid) or dead not in {"0", "1"}
+        ):
+            return ()
+        panes.append(TmuxPane(session_id, name, f"{name}:{position}", pane_id, int(pid), dead == "1"))
+    return tuple(panes)
+
+
+def live_tmux_pane_start(pane: TmuxPane) -> str | None:
+    stat = read_proc_stat(pane.pid) if not pane.dead else None
+    return stat[1] if stat is not None and stat[1].isdigit() else None
 
 
 def resolve_peer_pane_detailed(

@@ -5,7 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 pytestmark = pytest.mark.invariant
@@ -188,6 +188,65 @@ async def test_operator_key_results_unchanged(mode, tmp_path):
         await _check_operator_key(_CREDENTIAL_CASES[mode], engine, tmp_path)
     finally:
         await engine.dispose()
+
+
+@asynccontextmanager
+async def migrated_legacy_fixture(path):
+    from app.database import Base, _run_sqlite_compat_migrations
+    from app.main import app  # noqa: F401 - register API models
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    try:
+        async with engine.connect() as conn:
+            # These two v4.4 tables predate the Step 1 identity columns.
+            await conn.execute(text("""CREATE TABLE agent_team_presets (
+                id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, description VARCHAR, created_by VARCHAR,
+                created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, autonomy_enabled BOOLEAN NOT NULL,
+                dispatch_paused BOOLEAN DEFAULT 0 NOT NULL, dispatch_pause_reason VARCHAR, dispatch_paused_by VARCHAR,
+                leader_slot_id INTEGER, leader_ack_timeout_seconds INTEGER, leader_ack_max_wait_seconds INTEGER,
+                mail_request_unanswered_seconds INTEGER, github_team_idle_timeout_seconds INTEGER,
+                github_publish_summaries_enabled BOOLEAN, github_owner_idle_timeout_seconds INTEGER,
+                github_nudge_grace_seconds INTEGER, wake_followup_enabled BOOLEAN, wake_followup_delay_seconds INTEGER,
+                parent_issue_url VARCHAR, backlog_milestone VARCHAR, planned_decisions JSON,
+                supervisor_actor_id INTEGER REFERENCES mail_external_actors(id) ON DELETE SET NULL,
+                supervisor_checked_at DATETIME, supervisor_next_check_at DATETIME, supervisor_note VARCHAR,
+                supervisor_last_run_id VARCHAR, supervisor_grace_seconds INTEGER,
+                supervisor_binding_version INTEGER DEFAULT 0 NOT NULL, supervisor_observed_status VARCHAR
+            )"""))
+            await conn.execute(text("""CREATE TABLE factory_audit_events (
+                id INTEGER PRIMARY KEY, occurred_at DATETIME NOT NULL, recorded_at DATETIME NOT NULL,
+                event_kind VARCHAR NOT NULL, source VARCHAR NOT NULL, record_kind VARCHAR NOT NULL,
+                fact_source VARCHAR, fact_time DATETIME, actor_kind VARCHAR NOT NULL, actor_member_id INTEGER,
+                actor_session_id INTEGER, actor_reference VARCHAR, via VARCHAR,
+                team_preset_id INTEGER REFERENCES agent_team_presets(id) ON DELETE SET NULL,
+                team_slot_id INTEGER REFERENCES agent_team_slots(id) ON DELETE SET NULL,
+                scope_id INTEGER REFERENCES team_github_scopes(id) ON DELETE SET NULL,
+                item_id INTEGER REFERENCES github_work_items(id) ON DELETE SET NULL,
+                revision_id INTEGER REFERENCES github_attempt_scope_revisions(id) ON DELETE SET NULL,
+                request_id INTEGER REFERENCES github_approval_requests(id) ON DELETE SET NULL,
+                team_context_key VARCHAR, scope_context_key VARCHAR, item_context_key VARCHAR,
+                context_snapshot JSON, correlation_id VARCHAR, operation_id VARCHAR, replay_key VARCHAR UNIQUE,
+                sanitized_reason TEXT, before_values JSON, after_values JSON, action_outcome VARCHAR,
+                delivery_outcome VARCHAR, completion_kind VARCHAR, human_review_evidence JSON
+            )"""))
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("""INSERT INTO factory_audit_events
+                (id, occurred_at, recorded_at, event_kind, source, record_kind, actor_kind, actor_reference, via)
+                VALUES (1, '2026-12-01 08:00:00', '2026-12-01 08:00:01', 'policy_change', 'legacy-fixture',
+                        'observed', 'operator', 'shared-operator-credential', 'ui')
+            """))
+            await _run_sqlite_compat_migrations(conn)
+            await _run_sqlite_compat_migrations(conn)
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _CREDENTIAL_CASES)
+async def test_migrated_legacy_database_preserves_operator_key_results(mode, tmp_path):
+    async with migrated_legacy_fixture(tmp_path / "legacy.db") as engine:
+        await _check_operator_key(_CREDENTIAL_CASES[mode], engine, tmp_path)
 
 
 def test_on_database_copy(tmp_path):

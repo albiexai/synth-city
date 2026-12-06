@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Factory users and team Directors.** The operator key resolves to the bootstrap admin, and new operator audit events record the acting user. Interactive terminal tickets require an admin on both bridges. Team Directors can terminate Agent Bridge sessions whose live panes all belong to their team. Human sign-in follows in a later step (#1961, #2082).
+
 ## [4.4.4] - 2026-12-05
 
 Albiex Synth City 4.4.4 is a short release that ran alongside planning for 4.5. It makes the campaign retrospectives' numbers right, adds a way to deliver accepted work after its budget runs out, and brings oh-my-pi (omp) in as a harness for isolated trials.

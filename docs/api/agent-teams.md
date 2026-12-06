@@ -20,6 +20,9 @@ Naive confirmation values keep their existing UTC meaning. Stale instants still 
 | --- | --- |
 | GET `/api/v1/agent-teams/presets/{preset_id}/summary` | None |
 | GET `/api/v1/agent-teams/presets`, GET `/api/v1/agent-teams/presets/{preset_id}`, GET `/api/v1/agent-teams/presets/{preset_id}/activity`, GET `/api/v1/agent-teams/presets/{preset_id}/github-scopes` | None |
+| GET `/api/v1/agent-teams/presets/{preset_id}/directors` | None in Step 1 |
+| POST `/api/v1/agent-teams/presets/{preset_id}/directors` | Team Director or admin |
+| DELETE `/api/v1/agent-teams/presets/{preset_id}/directors/{user_id}` | Team Director |
 | POST `/api/v1/agent-teams/presets`, `/api/v1/agent-teams/presets/from-agent-mail`, `/api/v1/agent-teams/presets/from-agent-bridge`, `/api/v1/agent-teams/presets/{preset_id}/duplicate` | Director action |
 | PATCH `/api/v1/agent-teams/presets/{preset_id}` | Director action for campaign metadata and enabling autonomy. Operator token for other writes. |
 | DELETE `/api/v1/agent-teams/presets/{preset_id}`, PUT `/api/v1/agent-teams/presets/{preset_id}/leader`, PUT `/api/v1/agent-teams/presets/{preset_id}/supervisor` | Director action |
@@ -125,6 +128,16 @@ PATCH /api/v1/agent-teams/presets/{preset_id}
 POST /api/v1/agent-teams/presets/{preset_id}/duplicate
 DELETE /api/v1/agent-teams/presets/{preset_id}
 ```
+
+### Team Directors
+
+`GET /api/v1/agent-teams/presets/{preset_id}/directors` returns `created_by_user_id` and a `directors` list. Each assignment has `user_id`, `display_name`, `added_at`, and `added_by_user_id`.
+
+`POST /api/v1/agent-teams/presets/{preset_id}/directors` takes `{"user_id": 42}` and returns the assignment with 201. An admin can add themselves as a Director of any team.
+
+`DELETE /api/v1/agent-teams/presets/{preset_id}/directors/{user_id}` returns 204 on success. Removing the last Director returns 409 `last_team_director`. An acting user without the required directorship receives 403 `not_team_director`.
+
+See [Users and team Directors](/guide/users-and-team-directors) for the role rules and terminal authority.
 
 ### Set Leader
 

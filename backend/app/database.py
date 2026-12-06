@@ -1470,6 +1470,11 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     audit_columns = await _sqlite_columns(conn, "factory_audit_events")
     if audit_columns and "via" not in audit_columns:
         await conn.execute(text("ALTER TABLE factory_audit_events ADD COLUMN via VARCHAR"))
+    if audit_columns and "actor_user_id" not in audit_columns:
+        await conn.execute(text(
+            "ALTER TABLE factory_audit_events ADD COLUMN actor_user_id INTEGER "
+            "REFERENCES factory_users (id) ON DELETE SET NULL"
+        ))
     if audit_columns:
         from app.services.factory_audit_service import install_forward_coverage
 
@@ -1509,6 +1514,10 @@ async def init_db() -> None:
                     "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
                 await conn.execute(text(
                     "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER "
+                    "REFERENCES factory_users (id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE factory_audit_events ADD COLUMN IF NOT EXISTS actor_user_id INTEGER "
                     "REFERENCES factory_users (id) ON DELETE SET NULL"
                 ))
                 await ensure_bootstrap_admin(conn)

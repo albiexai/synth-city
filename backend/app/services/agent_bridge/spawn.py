@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from app.services.agent_config_client import AgentConfigError, uses_agent_config
 from app.services.providers import get_provider
@@ -20,6 +21,9 @@ from app.services.providers.omp_cli import (
 from app.services.providers.pi_cli import pi_launch_model
 from app.services.providers.platform_env import build_platform_env
 from app.services.team_workspace_trust import prepare_workspace_trust
+
+if TYPE_CHECKING:
+    from app.services.team_targets import BoundPaneSession
 
 logger = logging.getLogger(__name__)
 
@@ -246,12 +250,21 @@ def spawn_session(
     }
 
 
-def kill_session(session_name: str, cleanup_worktree: bool = False) -> dict:
+def kill_session(session_name: str, cleanup_worktree: bool = False, *,
+                 authorized_session: BoundPaneSession | None = None) -> dict:
     """Kill a tmux session and optionally clean up a Claude Code worktree."""
     metadata = _spawned_sessions.get(session_name)
+    target = session_name
+    if authorized_session is not None:
+        target = authorized_session.session_id
+        if metadata and not any(
+            (metadata.get("pane_id"), metadata.get("pane_pid")) == (pane_id, pid)
+            for pane_id, pid, _ in authorized_session.processes
+        ):
+            metadata = None
     try:
         result = subprocess.run(
-            ["tmux", "kill-session", "-t", session_name],
+            ["tmux", "kill-session", "-t", target],
             capture_output=True,
             text=True,
             timeout=10,

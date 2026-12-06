@@ -25,7 +25,8 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession,
+    AgentTeamPreset, FactoryAuditEvent, FactoryUser, GithubApprovalRequest, GithubWorkItem, GithubWorkspace,
+    MailAgentSession,
     TeamGithubScope,
 )
 from app.models.schemas import MailAgentRegisterRequest
@@ -251,14 +252,21 @@ async def test_table_guards_refuse_current_mail_before_reaching_the_handler(clie
         ("resume-observation", "resume_observation_pause", {"pause_id": 1, "reason": "test"}),
     ],
 )
-async def test_maintenance_operator_routes_forward_the_audit_actor(client, preset, monkeypatch, endpoint, service, body):
+async def test_maintenance_operator_routes_forward_the_audit_actor(
+    client, db, preset, monkeypatch, endpoint, service, body,
+):
     monkeypatch.setattr(factory_maintenance, "context", AsyncMock(return_value=(None, None)))
     handler = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr(factory_maintenance, service, handler)
     response = await client.post(f"{PATH}/{preset.id}/work-items/1/{endpoint}", json=body)
     assert response.status_code == 200, response.text
     handler.assert_awaited_once()
-    assert handler.await_args.kwargs["actor"] == audit.derive_actor(actor_kind="operator", via="api")
+    bootstrap_id = await db.scalar(select(FactoryUser.id).where(FactoryUser.is_bootstrap.is_(True)))
+    assert bootstrap_id is not None
+    assert handler.await_args.kwargs["actor"] == {
+        **audit.derive_actor(actor_kind="operator", via="api"),
+        "actor_user_id": bootstrap_id,
+    }
 
 
 # --- derive_actor ---------------------------------------------------------------------------------------------------------

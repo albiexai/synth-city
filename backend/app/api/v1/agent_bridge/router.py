@@ -21,7 +21,7 @@ from app.models.schemas import (
     BridgeAttachmentResponse,
 )
 from app.config import settings
-from app.api.v1.deps import require_operator, route_mail_session
+from app.api.v1.deps import authorize_admin, route_mail_session
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
@@ -34,6 +34,7 @@ from app.services.bridge_terminal_tokens import (
 )
 from app.services.providers import get_provider
 from app.services.providers.base import ProviderLaunchError, SpawnCommandOptions
+from app.services.team_targets import pane_session_is_current
 from app.services.agent_mail_service import (
     MCP_HEARTBEAT_TTL_SECONDS,
     OBSERVED_TTL_SECONDS,
@@ -313,13 +314,14 @@ def get_session_preview(target: str):
 
 @router.get("/token")
 async def get_terminal_token(
+    request: Request,
     response: Response,
     target: str = Query(min_length=1),
     purpose: TerminalPurpose = "readonly",
-    x_synth_city_operator_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
 ):
     if purpose == "interactive":
-        await require_operator(x_synth_city_operator_token)
+        await authorize_admin(request, db)
     response.headers["Cache-Control"] = "no-store"
     return {"token": _terminal_tokens.issue(target, purpose)}
 
@@ -554,7 +556,14 @@ def spawn_session_endpoint(
 
 @router.delete("/sessions/{target}")
 def kill_session_endpoint(
+    request: Request,
     target: str,
     cleanup_worktree: bool = False,
 ):
+    session = getattr(request.state, "authorized_pane_session", None)
+    if session is not None:
+        if not pane_session_is_current(session):
+            raise HTTPException(403, detail={"code": "admin_required"})
+        return kill_session(session_name=session.session_name, cleanup_worktree=cleanup_worktree,
+                            authorized_session=session)
     return kill_session(session_name=target, cleanup_worktree=cleanup_worktree)

@@ -1,6 +1,7 @@
 """Resolve user authority through the current credential sources."""
 
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -17,6 +18,9 @@ class Principal:
     role: Literal["admin", "member"]
     credential: Literal["emergency_key"]
     via: str
+
+
+current_principal: ContextVar[Principal | None] = ContextVar("current_principal", default=None)
 
 
 PrincipalSource = Callable[[Request, AsyncSession], Awaitable[Principal | None]]

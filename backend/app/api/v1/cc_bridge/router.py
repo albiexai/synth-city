@@ -3,10 +3,12 @@ import logging
 from typing import Literal, Optional
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Header, HTTPException, Query, Response, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import require_operator
+from app.api.v1.deps import authorize_admin
+from app.database import get_db
 from app.services.cc_bridge.discovery import discover_cc_sessions, capture_pane_preview
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import (
@@ -49,13 +51,14 @@ def get_session_preview(target: str):
 
 @router.get("/token")
 async def get_terminal_token(
+    request: Request,
     response: Response,
     target: str = Query(min_length=1),
     purpose: Literal["readonly", "interactive"] = "readonly",
-    x_synth_city_operator_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
 ):
     if purpose == "interactive":
-        await require_operator(x_synth_city_operator_token)
+        await authorize_admin(request, db)
     response.headers["Cache-Control"] = "no-store"
     return {"token": _terminal_tokens.issue(target, purpose)}
 

@@ -1,0 +1,30 @@
+# Users and team Directors
+
+Albiex Synth City records factory users and the Directors of each team. The operator key resolves to the first admin. That user cannot be demoted or removed, and the key has Director authority for every team. Human sign-in arrives in [step 2](https://github.com/albiexai/synth-city/issues/1962).
+
+## Roles
+
+| Role | Authority |
+| --- | --- |
+| Admin | Manage factory settings and users. Add Directors to any team, including themselves. Issue interactive terminal tickets on either bridge. |
+| Member | Read factory data and create teams. The creator becomes the team's first Director. |
+| Team Director | Manage the team's roster, launches, campaign and work settings. Add and remove its Directors. Terminate an Agent Bridge session when every pane has a live binding to that team. |
+
+An admin is required to terminate a mixed or unbound Agent Bridge session. Read-only and attachment tickets keep their existing access rules in this step.
+
+A current Agent Mail session cannot supply human authority. Sending an operator key together with a current Mail session to a user-authority route returns `403 director_action_not_via_mail`. Routes that explicitly support agent actions retain their separate Mail authority.
+
+Authorized operator writes record the acting user's ID in new audit events, along with the existing actor kind, reference and access path. Director changes also identify the affected user and team.
+
+## API refusals
+
+| Code | Meaning |
+| --- | --- |
+| `admin_required` | The operation requires an admin. |
+| `not_team_director` | The acting user lacks Director authority for the target team. |
+| `last_team_director` | The change would leave a team without a Director. |
+| `last_admin` | The change would leave the factory without an admin. |
+| `user_exists` | The GitHub login already has a user record. |
+| `bootstrap_user_fixed` | The bootstrap admin's role and membership are fixed. |
+
+See the [Directors API](/api/agent-teams#team-directors) for the endpoints.

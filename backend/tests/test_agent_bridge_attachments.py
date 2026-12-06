@@ -52,6 +52,7 @@ def attachment_boundaries(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "bridge_attachment_max_bytes", 1024)
     monkeypatch.setattr(settings, "bridge_attachment_retention_days", 7)
     monkeypatch.setattr(settings, "bridge_attachment_max_per_session_per_day", 100)
+    monkeypatch.setattr("app.utils.peer_process._run_tmux", lambda *_: None)
     monkeypatch.setattr(
         "app.services.agent_bridge.attachments.discover_agent_sessions",
         lambda: [
@@ -161,11 +162,11 @@ async def test_pane_writes_require_an_admin_when_the_team_is_unresolved(client, 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("bridge", "kill_handler", "member_refusal"), [
-    ("agent-bridge", "app.api.v1.agent_bridge.router.kill_session", "not_team_director"),
-    ("cc-bridge", "app.services.cc_bridge.spawn.kill_session", "admin_required"),
+@pytest.mark.parametrize(("bridge", "kill_handler"), [
+    ("agent-bridge", "app.api.v1.agent_bridge.router.kill_session"),
+    ("cc-bridge", "app.services.cc_bridge.spawn.kill_session"),
 ])
-async def test_pane_deletion_checks_user_role(client, monkeypatch, bridge, kill_handler, member_refusal):
+async def test_pane_deletion_checks_user_role(client, monkeypatch, bridge, kill_handler):
     role = "member"
 
     async def session_source(request, db):
@@ -183,7 +184,7 @@ async def test_pane_deletion_checks_user_role(client, monkeypatch, bridge, kill_
     path = f"/api/v1/{bridge}/sessions/synthetic:0.0"
 
     refused = await client.delete(path)
-    assert (refused.status_code, refused.json()["detail"]["code"]) == (403, member_refusal)
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (403, "admin_required")
     assert calls == []
 
     role = "admin"
