@@ -2,17 +2,18 @@
 import asyncio
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import require_mail_session
 from app.database import get_db
-from app.models.database import GithubWorkItem, GithubWorkspace, MailAgentSession, TeamGithubScope
+from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.models.github_work_progress_schemas import GithubWorkProgressResponse
 from app.services.github_client import github_client
 from app.services.github_coordination_service import CoordinationError, github_coordination_service
 from app.services.github_summary_publication_service import SummaryUnavailable, github_summary_publication_service
-from app.services.github_work_progress_service import _TERMINAL_REPORT_STATUSES, github_work_progress_service
+from app.services.github_work_progress_service import (
+    _TERMINAL_REPORT_STATUSES, github_work_progress_service, read_terminal_source,
+)
 from mcp_shim.work_remaining_protocol import public_generation
 
 router = APIRouter()
@@ -53,20 +54,14 @@ async def remaining_work_context(item_id: int, response: Response,
         await github_coordination_service.require_leader(db, scope_id, principal)
         result = await _progress(item_id, response, db)
         # Progress observation ends its DB snapshot. Recheck current membership and scope after its asynchronous
-        # source reads: the FINAL awaited Leader check comes first, then ONE coherent joined projection of the item
-        # and its workspace lease, then only synchronous comparisons and the return. Nothing awaits after the
-        # projection, so no later change can slip between a check and the answer.
+        # source reads: the FINAL awaited Leader check comes first, then ONE coherent joined projection of the item,
+        # its workspace lease and its merge facts, then only synchronous comparisons and the return. Nothing awaits
+        # after the projection, so no later change can slip between a check and the answer.
         current = await db.get(MailAgentSession, principal_id, populate_existing=True)
         if current is None:
             raise HTTPException(status_code=409, detail="progress_context_changed")
         await github_coordination_service.require_leader(db, scope_id, current)
-        row = (await db.execute(
-            select(GithubWorkItem.scope_id, GithubWorkItem.dispatch_nonce, GithubWorkItem.owner_slot_id,
-                   GithubWorkItem.active_scope_revision, GithubWorkItem.dispatch_status,
-                   GithubWorkItem.last_verified_sha, GithubWorkspace.id.label("leased_workspace_id"))
-            .select_from(GithubWorkItem)
-            .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id)
-            .where(GithubWorkItem.id == item_id))).first()
+        row = await read_terminal_source(db, item_id)
         context = result.remaining_work_context
         if row is None or row.scope_id != scope_id:
             raise HTTPException(status_code=409, detail="progress_context_changed")
@@ -75,12 +70,11 @@ async def remaining_work_context(item_id: int, response: Response,
                 or context.generation != public_generation(item_id, row.dispatch_nonce or "")
                 or result.remaining_work_context_status != row.dispatch_status):
             raise HTTPException(status_code=409, detail="progress_context_unavailable")
-        if result.remaining_work_context_basis == "recorded_head" and (
+        # A terminal context must still be the one the current facts select: a merge fact recorded after the
+        # service read can change the selected head or make it ambiguous.
+        if result.remaining_work_context_basis in {"recorded_head", "merged_head"} and (
                 row.dispatch_status not in _TERMINAL_REPORT_STATUSES or row.leased_workspace_id is not None
-                or row.last_verified_sha != context.source_sha):
-            raise HTTPException(status_code=409, detail="progress_context_unavailable")
-        if result.remaining_work_context_basis == "merged_head" and (
-                row.dispatch_status != "merged" or row.leased_workspace_id is not None):
+                or (row.source_sha, row.basis) != (context.source_sha, result.remaining_work_context_basis)):
             raise HTTPException(status_code=409, detail="progress_context_unavailable")
         # The nonce binds this check privately; the response the Leader receives never carries it.
         return result.model_copy(update={"dispatch_nonce": None})
