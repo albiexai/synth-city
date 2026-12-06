@@ -11,12 +11,18 @@ Synth City includes the Overview, Work, Repositories and Harnesses pages (added 
 - **Python 3.11+**
 - **Node.js 22.12+**
   - Running the frontend tests needs a newer Node.js than the installer checks for: 22.22.2 or later in the 22 line, 24.15 or later in the 24 line, or 26 and later (jsdom 31). Node.js 23 and 25 are not supported for the tests.
+- **`tmux`** — required for Teams and Live sessions (Agent Bridge)
+- **`git`** — required for cloning repositories and dispatch workspaces
+- **`gh` (GitHub CLI)** — required for autonomous GitHub workflows and supervisor scripts (run `gh auth login` as the agent user when using ambient pushes; see [Which GitHub account the factory uses](/guide/configure-the-factory#which-github-account-the-factory-uses))
 - At least one supported local agent CLI installed on the same host:
   - Claude Code
   - Codex CLI
   - GitHub Copilot CLI
   - OpenCode CLI 2 or later
   - Pi
+  - Muse Code
+  - Antigravity CLI *(Live sessions and read-only observation only; team launch stays blocked; see [Harnesses](/features/harnesses#antigravity-cli))*
+  - oh-my-pi (`omp`) *(isolated loopback-stub trials only; see [oh-my-pi isolated test setup](#oh-my-pi-isolated-test-setup))*
 
 Synth City requires OpenCode 2 or later. It reads the version from `opencode --version` (for example `opencode v2.0.29` or `2.0.29`). With OpenCode 1, or a version it cannot read, the OpenCode harness shows a blocked configuration with the reason "OpenCode 2 or later is required", and OpenCode team members cannot launch.
 
@@ -26,7 +32,7 @@ Pi has additional requirements:
 - Node.js 22.19.0 or later
 - The dependencies of the repository-local Agent Mail extension in `integrations/pi-agent-mail`, prepared before you launch Pi from Synth City
 
-Agent Mail has no Pi install action. Its **Pi Agent Mail** card on the Install tab only checks whether the extension is ready.
+Agent Mail has no Pi install action. The **Pi** page under **Harnesses** checks whether the extension is ready.
 
 Pi supports OpenRouter (default model `moonshotai/kimi-k3`), plain launches and exact project-local resume. No global Pi configuration is installed, and Synth City does not sandbox Pi tools. Read [Pi rollout and team migration](https://github.com/albiexai/synth-city/blob/master/docs/deploy/pi-provider-rollout.md) before deploying Pi or replacing existing team sessions.
 
@@ -72,10 +78,13 @@ Synth City starts the backend at `http://localhost:8000` and the frontend dev se
 4. Verify the installation:
 
 ```bash
-# Check backend
-(cd backend && source venv/bin/activate && python -c "import fastapi; print('Backend OK')")
+# In a second terminal, while ./scripts/dev.sh is running:
+curl -fsS http://localhost:8000/api/v1/health
+```
 
-# Check frontend and docs
+Optional: verify a full production build of the frontend and documentation site:
+
+```bash
 ./scripts/build.sh
 ```
 
@@ -128,7 +137,7 @@ Records written after the upgrade are not in the copy. They are lost when you re
 
 ## Configuration
 
-The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env`. Factory polling (`github_token`) and operator-protected actions (`operator_token`) need host settings; see [Autonomous GitHub dispatch](/autonomy). The SQLite database is created automatically on first run at `backend/synth_city.db`.
+The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env` (restrict permissions with `chmod 600 backend/.env` once you add secrets). Factory polling (`github_token`) and protected actions (`operator_token`, shown in the UI as the **Director key**) need host settings; see [Configure the factory](/guide/configure-the-factory) and [Autonomous GitHub dispatch](/autonomy). The SQLite database is created automatically on first run at `backend/synth_city.db`.
 
 ## Remote Use
 

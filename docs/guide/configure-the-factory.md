@@ -6,9 +6,9 @@ Each section links to the reference page that has the details. This page does no
 
 ## Day one, in order
 
-1. **Server settings.** Set the operator token and the GitHub token in `.env`. Restart the backend. See [Server settings](#server-settings).
-2. **GitHub.** Create the labels. Make sure that CI runs on pull requests (PRs) into your base branch. See [GitHub: labels, branch and CI](#github-labels-branch-and-ci).
-3. **Agent Mail.** Install the Agent Mail hooks and the MCP server for each harness (the agent program) that you use. See [Installation](/guide/installation) and [Agent Mail](/features/agent-mail).
+1. **Server settings.** Set the operator token (`OPERATOR_TOKEN`, shown in the UI as the **Director key**) and the GitHub token (`GITHUB_TOKEN`) in `backend/.env`, restrict permissions with `chmod 600 backend/.env`, and restart the backend. See [Server settings](#server-settings).
+2. **GitHub and local checkout.** Create the labels, make sure CI runs on pull requests (PRs) into your base branch, clone the target repository under `$HOME`, and run `gh auth login` as the agent user (ambient mode; see [Which GitHub account the factory uses](#which-github-account-the-factory-uses)). See [GitHub: labels, branch and CI](#github-labels-branch-and-ci).
+3. **Agent Mail.** Connect Agent Mail for each harness (agent program) you plan to use from **Harnesses → `<harness>` → Set up** (Pi and oh-my-pi have no **Set up** button: Synth City adds Agent Mail at launch, and their harness page checks readiness; for Antigravity CLI, **Set up** does not unblock team readiness). See [Harnesses](/features/harnesses) and [Agent Mail](/features/agent-mail).
 4. **Team.** Create a team, add its slots and choose the Leader. See [The team](#the-team) and [Slots](#slots-one-per-team-member).
 5. **Repository scope.** Add a repository scope. Save it disabled. See [The repository scope](#the-repository-scope).
 6. **Policies.** Set the delivery policy and the continuation policy. See [Delivery policy](#delivery-policy) and [Continuation policy](#continuation-policy).
@@ -23,13 +23,21 @@ The guided setup on the [Repositories](/features/repositories) page does steps 4
 
 ## Server settings
 
-These settings live in `.env`. Nothing here is needed to start Synth City. They matter when you run teams and autonomy. Setting names are not case-sensitive: `operator_token` and `OPERATOR_TOKEN` are the same setting.
+These settings live in `backend/.env`. Nothing here is needed to start Synth City. They matter when you run teams and autonomy. Setting names are not case-sensitive: `operator_token` and `OPERATOR_TOKEN` are the same setting.
 
-The backend reads `.env` from its working folder. Real environment variables override the file. A setting that holds a list needs a JSON value, for example `GITHUB_COORDINATION_HOLD_PATHS=["/path/to/HOLD.json"]`.
+The backend reads `.env` from its working folder (`backend/` when started with `./scripts/dev.sh`). Real environment variables override the file. A setting that holds a list needs a JSON value, for example `GITHUB_COORDINATION_HOLD_PATHS=["/path/to/HOLD.json"]`.
+
+```bash
+# From the repository root: create backend/.env safely and add OPERATOR_TOKEN if not already set
+(umask 077; touch backend/.env)
+grep -qi '^OPERATOR_TOKEN=' backend/.env || printf 'OPERATOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> backend/.env
+chmod 600 backend/.env
+# Then add GITHUB_TOKEN=... in an editor so your GitHub token stays out of shell history
+```
 
 | Setting | Default | Example | What it decides |
 |---|---|---|---|
-| `OPERATOR_TOKEN` | empty | the output of `openssl rand -hex 32` | Protects every operator change. **Set it.** |
+| `OPERATOR_TOKEN` | empty | the output of `openssl rand -hex 32` | Protects every operator change (shown in the UI as the **Director key**, sent in API calls as `X-Synth-City-Operator-Token`). **Set it.** |
 | `GITHUB_TOKEN` | empty | a token with access to the repository | Polls issues, PRs and checks, and merges. Autonomy needs it. |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_APP_BOT_LOGIN` | empty | — | Optional. Set all three to let the factory act as a GitHub App. A partial set is an error. |
 | `HOST`, `PORT` | the local loopback address, `8000` | the local loopback address, `8011` | `PORT` is the port that agents use to call back (the Mail shim and the git credential helper). The address that the backend listens on comes from the command that starts it (`--host`, `--port`). Keep it on localhost. |

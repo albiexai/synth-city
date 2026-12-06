@@ -35,7 +35,7 @@ Every action is done by a person, by an agent that uses a tool, by the Synth Cit
 |---|---|
 | **Supervisor or Director** | A person, or an agent that acts as Supervisor. Works on GitHub and in the Synth City pages. |
 | **Synth City backend** | The server process. Its watcher loop polls GitHub every 60 seconds by default. It updates its database, prepares folders and sends messages. It never writes code. |
-| **Leader, builder, verifier** | Agent sessions that run in a terminal multiplexer. They use `git`, the GitHub command-line tool (`gh`) and the [Agent Mail](/features/agent-mail) tools. |
+| **Leader, builder, verifier** | Agent sessions that run in a terminal multiplexer (`tmux`). They use `git`, the GitHub command-line tool (`gh`) and the [Agent Mail](/features/agent-mail) tools. |
 | **GitHub** | Runs CI (GitHub Actions). It closes an issue from a closing keyword in a PR description when the PR merges into the default branch. |
 
 ### Step by step
@@ -81,14 +81,15 @@ Settings sit in layers. Each layer has its own place and its own owner.
 | Delivery policy, Supervisor binding, review hold label, effort limit | The repository settings and the API. See [Repositories](/features/repositories) and [Agent Teams](/features/agent-teams#supervisor-binding). | Rarely | The operator |
 | Autonomy | The [Teams](/features/agent-teams) page | At every start and stop | The operator |
 
-The **operator token** (`operator_token` in `backend/.env`) protects every change to teams, repository scopes, autonomy and recovery. The pages ask for it once for each browser tab. API calls send it in the header `X-Synth-City-Operator-Token`. Never paste it into Agent Mail, an issue or a chat.
+The **operator token** (`operator_token` in `backend/.env`, shown in the UI as the **Director key**) protects every change to teams, repository scopes, autonomy and recovery. The pages ask for it once for each browser tab. API calls send it in the header `X-Synth-City-Operator-Token`. Never paste it into Agent Mail, an issue or a chat.
 
 Why a token, when it is your own machine? The agents can call the Synth City API too. That is how Agent Mail works. Without a token, any agent could switch its own team's autonomy on, change its limits or approve its own work. The token marks a change as the operator's change, not an agent's. In single-user mode the protection is weaker, because the agents run as you. A dedicated factory is stronger.
 
 ## Where to go next
 
-- [Configure the factory](/guide/configure-the-factory): what to set, and in which order, after the installation.
-- [Quick Start](/guide/quick-start): start the product and look at existing work.
+- [Installation](/guide/installation): prerequisites and native setup on your host.
+- [Quick Start](/guide/quick-start): start the product, inspect existing work and connect your first repository.
+- [Configure the factory](/guide/configure-the-factory): what to set, and in which order, after installation.
 - [Teams](/features/agent-teams): rosters, Leaders, charters, Supervisor binding.
 - [Repositories](/features/repositories): repository scopes and guided setup.
 - [Work](/features/work): owners, waiting reasons and PR context.
