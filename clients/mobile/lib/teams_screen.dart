@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'attention_preview.dart';
 import 'blue_hour.dart';
 import 'campaign_headline.dart';
 import 'factory_client.dart';
@@ -9,6 +10,7 @@ import 'read_scaffold.dart';
 import 'relative_time.dart';
 import 'terminal_screen.dart';
 import 'visible_refresh.dart';
+import 'work_screens.dart' show openWorkItem;
 
 /// A null route result cancels; a selection with no team clears the filter.
 class TeamSelection {
@@ -46,7 +48,7 @@ class TeamsScreen extends StatelessWidget {
           client: client,
           origin: origin,
           read: () => client.teamMembers(origin, team.id),
-          heading: _TeamHeading(team),
+          heading: (_, _) => _TeamHeading(team),
           content: (members, refresh) => _memberList(
             members,
             refresh,
@@ -84,7 +86,7 @@ class TeamsScreen extends StatelessWidget {
           client: client,
           origin: origin,
           read: () => client.teamSummary(origin, team.id),
-          heading: Column(
+          heading: (summary, blocked) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
@@ -92,6 +94,20 @@ class TeamsScreen extends StatelessWidget {
                 style: Theme.of(context).textTheme.labelMedium,
               ),
               const SizedBox(height: 8),
+              if (summary != null || blocked)
+                _TeamAttention(
+                  team: team,
+                  preview: summary?.attentionPreview ?? AttentionPreview.unknown,
+                  blocked: blocked && summary != null,
+                  clock: client.now,
+                  onOpenItem: (id) => openWorkItem(
+                    context,
+                    client: client,
+                    origin: origin,
+                    id: id,
+                    onSignInRequired: onSignInRequired,
+                  ),
+                ),
               _TeamRow(
                 rowKey: const ValueKey('open-team-members'),
                 title: 'Team members',
@@ -172,6 +188,91 @@ class TeamsScreen extends StatelessWidget {
       ],
     ),
   );
+}
+
+// A team-only reason has no item to open. Reveal its source and evidence
+// window on this route, without another request or a trip back to the roster.
+class _TeamAttention extends StatefulWidget {
+  const _TeamAttention({
+    required this.team,
+    required this.preview,
+    required this.blocked,
+    required this.clock,
+    required this.onOpenItem,
+  });
+
+  final TeamPreset team;
+  final AttentionPreview preview;
+  final bool blocked;
+  final DateTime Function() clock;
+  final ValueChanged<int> onOpenItem;
+
+  @override
+  State<_TeamAttention> createState() => _TeamAttentionState();
+}
+
+class _TeamAttentionState extends State<_TeamAttention> {
+  final _anchor = GlobalKey();
+  AttentionReason? _selected;
+
+  void _open(AttentionReason reason) {
+    final until = widget.preview.validUntil;
+    if (widget.blocked || until == null || !widget.clock().isBefore(until)) {
+      return;
+    }
+    if (reason.workItemId case final id?) {
+      widget.onOpenItem(id);
+      return;
+    }
+    setState(() => _selected = reason);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final anchor = _anchor.currentContext;
+      if (anchor != null) Scrollable.ensureVisible(anchor);
+    });
+  }
+
+  Widget _section(bool fresh) {
+    final preview = widget.preview;
+    final reason = _selected;
+    final until = preview.validUntil;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          AttentionSection(
+            preview: until == null ? AttentionPreview.unknown : preview,
+            fresh: fresh,
+            onOpen: _open,
+          ),
+          if (fresh && until != null && reason != null && preview.rows.contains(reason)) ...[
+            const SizedBox(height: 8),
+            ReadNotice(
+              key: _anchor,
+              icon: Icons.groups_outlined,
+              title: '${widget.team.name} · Team #${widget.team.id}',
+              message: '${reason.label}\nSummary valid until ${localStamp(until)} (local).',
+              action: 'Hide detail',
+              onAction: () => setState(() => _selected = null),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.blocked) return _section(false);
+    final until = widget.preview.validUntil;
+    // Missing evidence of a validity window is incomplete, not an all-clear.
+    if (until == null) return _section(true);
+    return ReadAgeClock(
+      time: until,
+      clock: widget.clock,
+      builder: (_, now) => _section(now.isBefore(until)),
+    );
+  }
 }
 
 class _TeamRow extends StatelessWidget {
@@ -291,7 +392,7 @@ class _TeamReadPage<T extends Object> extends StatefulWidget {
   final Uri origin;
   final Future<T> Function() read;
   final Widget Function(T?, VoidCallback?) content;
-  final Widget? heading;
+  final Widget Function(T?, bool blocked)? heading;
   final ReadSkeletonShape skeletonShape;
 
   @override
@@ -404,7 +505,7 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
                         ),
                       ),
                     if (widget.heading case final heading? when error is! UnknownTeam)
-                      SliverToBoxAdapter(child: heading),
+                      SliverToBoxAdapter(child: heading(value, blocked)),
                     widget.content(value, error == null ? refresh : null),
                   ],
                 ),

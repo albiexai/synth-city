@@ -9,6 +9,7 @@ import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/teams_screen.dart';
 
+import 'factory_fixture.dart' show fixture;
 import 'overflow_actions.dart';
 import 'overview_campaign_fixture.dart';
 
@@ -72,6 +73,39 @@ Map<String, Object?> _observation({
 FactoryResponse _summary(int id, [Map<String, Object?>? observation]) => _ok({
   'preset_id': id,
   if (observation != null) 'supervisor_observation': observation,
+});
+
+FactoryResponse _attentionSummary(
+  DateTime checked,
+  DateTime until, {
+  bool hold = false,
+  bool review = false,
+  bool complete = true,
+}) => _ok({
+  'preset_id': 1,
+  'checked_at': checked.toUtc().toIso8601String(),
+  'valid_until': until.toUtc().toIso8601String(),
+  'coverage_complete': complete,
+  'coverage_reason': [if (!complete) {'code': 'observation_timeout'}],
+  'next_actor_coverage_complete': complete,
+  'next_actors': [if (hold || review) 'operator'],
+  'hold_code': hold ? 'hold' : null,
+  'attention': [if (hold) {'code': 'hold'}],
+  'human_actions': [
+    if (review)
+      {
+        'scope_id': 51,
+        'issue_number': 123,
+        'work_item_id': 789,
+        'kind': 'review_pr',
+        'state': 'requested',
+        'source': 'dispatch',
+        'assessment_current': true,
+      },
+  ],
+  'waiting_input': [],
+  'required_ci_unreadable': [],
+  'supervisor_observation': _observation(),
 });
 
 Finder _key(String key) => find.byKey(ValueKey(key));
@@ -149,6 +183,177 @@ String _expectedLocal(String instant) {
 }
 
 void main() {
+  const review = 'PR review requested · #123';
+  const hold = 'Team on hold';
+  const clear = 'No Director action reported.';
+  const stale = 'Reasons unknown · observation is stale.';
+  const incomplete = 'Reasons unknown · observation is incomplete.';
+
+  testWidgets('team evidence opens locally; only an item reason reads the exact item', (t) async {
+    final now = t.binding.clock.now();
+    final until = now.add(const Duration(seconds: 25));
+    final detail = fixture('work-item', 'pending');
+    final item = detail['work_item']['item'];
+    item['id'] = 789;
+    item['issue_number'] = 123;
+    item['issue_title'] = 'Requested review';
+    final wire = _Wire()
+      ..replies.addAll([
+        _roster,
+        _attentionSummary(now, until, hold: true, review: true),
+        _ok(detail),
+        const FactoryResponse(401, []),
+      ]);
+    var auth = 0;
+    await _open(t, wire, onAuth: () => auth++);
+    await _detail(t, 1);
+    final labels = t.semantics.simulatedAccessibilityTraversal()
+        .map((node) => node.getSemanticsData().label).join('\n');
+    for (final reason in [review, hold]) {
+      expect(labels, matches(RegExp(
+        'Read just now.*Team #1.*Why it needs you.*${RegExp.escape(reason)}.*Team members',
+        dotAll: true,
+      )));
+      final target = t.getSemantics(find.text(reason));
+      expect(target.rect.height, greaterThanOrEqualTo(48));
+      expect(target.rect.width, greaterThanOrEqualTo(48));
+    }
+
+    await t.tap(find.text(hold));
+    await t.pumpAndSettle();
+    expect(find.text('$_teamName · Team #1'), findsOneWidget);
+    expect(find.textContaining('$hold\nSummary valid until '), findsOneWidget);
+    final dismiss = find.widgetWithText(OutlinedButton, 'Hide detail');
+    expect(t.getSize(dismiss).height, greaterThanOrEqualTo(48));
+    await t.ensureVisible(dismiss);
+    await t.tap(dismiss);
+    await t.pumpAndSettle();
+    expect(find.text('$_teamName · Team #1'), findsNothing);
+    expect(wire.visits.map((u) => u.path), [_path, '$_path/1/summary']);
+
+    await Scrollable.ensureVisible(t.element(find.text(review)), alignment: .5);
+    await t.pumpAndSettle();
+    await t.tap(find.text(review).hitTestable());
+    await t.pumpAndSettle();
+    expect(find.widgetWithText(AppBar, 'Work item'), findsOneWidget);
+    expect(find.text('Requested review'), findsOneWidget);
+    await refreshVisible(t);
+    expect(auth, 1);
+    expect(find.text('Requested review'), findsNothing);
+    expect(find.text(hold), findsNothing);
+    expect(wire.visits.map((u) => u.toString()), [
+      'https://factory.test$_path',
+      'https://factory.test$_path/1/summary',
+      'https://factory.test/api/v1/factory/work-items/789',
+      'https://factory.test/api/v1/factory/work-items/789',
+    ]);
+  });
+
+  testWidgets('both positive and quiet team evidence expire at valid_until without a read', (t) async {
+    final now = t.binding.clock.now();
+    final first = now.add(const Duration(seconds: 5));
+    final second = now.add(const Duration(seconds: 10));
+    final wire = _Wire()
+      ..replies.addAll([
+        _roster,
+        _attentionSummary(now, first, hold: true),
+        _attentionSummary(now, second),
+      ]);
+    await _open(t, wire);
+    await _detail(t, 1);
+    await t.tap(find.text(hold));
+    await t.pumpAndSettle();
+    expect(find.text('Hide detail'), findsOneWidget);
+    await t.pump(first.difference(t.binding.clock.now()));
+    expect(find.text(stale), findsOneWidget);
+    expect(find.text(hold), findsNothing);
+    expect(find.text('Hide detail'), findsNothing);
+    expect(find.text(clear), findsNothing);
+    await refreshVisible(t);
+    await t.pump(second.difference(t.binding.clock.now()) - const Duration(milliseconds: 1));
+    expect(find.text(clear), findsOneWidget);
+    await t.pump(const Duration(milliseconds: 1));
+    expect(find.text(stale), findsOneWidget);
+    expect(find.text(clear), findsNothing);
+    expect(wire.visits.map((u) => u.path), [_path, '$_path/1/summary', '$_path/1/summary']);
+  });
+
+  testWidgets('missing, partial, failed, and rate-limited team reads never claim clear', (t) async {
+    final now = t.binding.clock.now();
+    final until = now.add(const Duration(minutes: 2));
+    final wire = _Wire()
+      ..replies.addAll([
+        _roster,
+        const FactoryResponse(503, []),
+        _attentionSummary(now, until, review: true, complete: false),
+        const FactoryResponse(503, []),
+        const FactoryResponse(429, [], retryAfter: '60'),
+      ]);
+    await _open(t, wire);
+    await _detail(t, 1);
+    expect(find.text('Team summary unavailable'), findsOneWidget);
+    expect(find.text(incomplete), findsOneWidget);
+    expect(find.text(clear), findsNothing);
+    await refreshVisible(t);
+    expect(find.text('Other reasons unknown · observation is incomplete.'), findsOneWidget);
+    expect(find.text(review), findsOneWidget);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      await refreshVisible(t);
+      expect(find.text(stale), findsOneWidget);
+      expect(find.text(review), findsNothing);
+      expect(find.text(clear), findsNothing);
+      expect(find.text('Check-in: Healthy'), findsOneWidget);
+    }
+    await expectRefreshDisabled(t);
+    expect(wire.visits.map((u) => u.path), [_path, ...List.filled(4, '$_path/1/summary')]);
+  });
+
+  testWidgets('a summary 401 clears both the reason preview and expanded team evidence', (t) async {
+    final now = t.binding.clock.now();
+    final wire = _Wire()
+      ..replies.addAll([
+        _roster,
+        _attentionSummary(now, now.add(const Duration(minutes: 1)), hold: true),
+        const FactoryResponse(401, []),
+      ]);
+    var auth = 0;
+    await _open(t, wire, onAuth: () => auth++);
+    await _detail(t, 1);
+    await t.tap(find.text(hold));
+    await t.pumpAndSettle();
+    expect(find.text('$_teamName · Team #1'), findsOneWidget);
+    await refreshVisible(t);
+    expect(auth, 1);
+    expect(find.text('Why it needs you'), findsNothing);
+    expect(find.text(hold), findsNothing);
+    expect(find.text('$_teamName · Team #1'), findsNothing);
+    expect(find.text(_report), findsNothing);
+    await t.pump(const Duration(minutes: 1));
+    expect(wire.visits.map((u) => u.path), [_path, '$_path/1/summary', '$_path/1/summary']);
+  });
+
+  testWidgets('a backoff from Members hides even an unexpired team all-clear', (t) async {
+    final now = t.binding.clock.now();
+    final wire = _Wire()
+      ..replies.addAll([
+        _roster,
+        _attentionSummary(now, now.add(const Duration(minutes: 2))),
+        const FactoryResponse(429, [], retryAfter: '60'),
+      ]);
+    await _open(t, wire);
+    await _detail(t, 1);
+    expect(find.text(clear), findsOneWidget);
+    await t.tap(_key('open-team-members'));
+    await t.pumpAndSettle();
+    expect(find.text('Reads paused'), findsOneWidget);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(find.text(clear), findsNothing);
+    expect(find.text(stale), findsOneWidget);
+    expect(find.text('Check-in: Healthy'), findsOneWidget);
+    expect(wire.visits.map((u) => u.path), [_path, '$_path/1/summary', '$_path/1']);
+  });
+
   testWidgets('one selected summary drives the campaign headline and Supervisor', (t) async {
     FactoryResponse summary(Map<String, Object?> campaign) => _ok({
       'preset_id': 1,

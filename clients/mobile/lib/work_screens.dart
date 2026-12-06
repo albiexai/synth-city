@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'blue_hour.dart';
+import 'campaign_title.dart';
 import 'factory_client.dart';
 import 'navigation_controls.dart';
 import 'read_components.dart';
@@ -49,6 +50,23 @@ String? _stateLabel(WorkItem item) {
     return 'Split into ${progress.total} $parts · ${progress.merged} merged';
   }
   return _workStateLabels[item.state];
+}
+
+void openWorkItem(
+  BuildContext context, {
+  required FactoryClient client,
+  required Uri origin,
+  required int id,
+  required VoidCallback onSignInRequired,
+}) {
+  Navigator.of(context).push<void>(
+    mobileRoute(context, (_) => _WorkDetailScreen(
+      client: client,
+      origin: origin,
+      id: id,
+      onSignInRequired: onSignInRequired,
+    )),
+  );
 }
 
 class WorkListScreen extends StatefulWidget {
@@ -139,16 +157,6 @@ class _WorkListScreenState extends State<WorkListScreen> {
     if (choice != null && mounted) {
       selectFilter(work.category, choice.team?.id, teamName: choice.team?.name);
     }
-  }
-
-  void openItem(int id) {
-    final detail = _WorkDetailScreen(
-      client: widget.client,
-      origin: widget.origin,
-      id: id,
-      onSignInRequired: widget.onSignInRequired,
-    );
-    Navigator.of(context).push<void>(mobileRoute(context, (_) => detail));
   }
 
   bool _isVisible() {
@@ -284,7 +292,16 @@ class _WorkListScreenState extends State<WorkListScreen> {
             final item = work.items[index];
             return Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 6),
-              child: _WorkCard(item: item, onTap: () => openItem(item.id)),
+              child: _WorkCard(
+                item: item,
+                onTap: () => openWorkItem(
+                  context,
+                  client: widget.client,
+                  origin: widget.origin,
+                  id: item.id,
+                  onSignInRequired: widget.onSignInRequired,
+                ),
+              ),
             );
           },
         ),
@@ -354,13 +371,11 @@ class _WorkListScreenState extends State<WorkListScreen> {
         if (count != null)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: Text(
-              showScopeTotal && campaign.inScope != null
-                  ? '$count ${count == 1 ? 'issue' : 'issues'} in scope · ${campaign.selector}'
-                  : '$count ${count == 1 ? 'item' : 'items'}'
-                      '${campaign == null ? ', all time' : ' in ${campaign.selector}'}',
-              key: const ValueKey('work-count'),
-              style: Theme.of(context).textTheme.labelLarge,
+            child: _countHeading(
+              context,
+              count: count,
+              campaign: campaign,
+              scopeTotal: showScopeTotal && campaign.inScope != null,
             ),
           ),
         if (showScopeTotal && campaign.inScope == null)
@@ -387,6 +402,33 @@ class _WorkListScreenState extends State<WorkListScreen> {
             ),
         ],
       ],
+    );
+  }
+
+  Widget _countHeading(
+    BuildContext context, {
+    required int count,
+    required WorkCampaign? campaign,
+    required bool scopeTotal,
+  }) {
+    final style = Theme.of(context).textTheme.labelLarge;
+    final items = '$count ${count == 1 ? 'item' : 'items'}';
+    const key = ValueKey('work-count');
+    if (campaign == null) return Text('$items, all time', key: key, style: style);
+    final title = CampaignTitle(campaign.selector);
+    final label = scopeTotal
+        ? '$count ${count == 1 ? 'issue' : 'issues'} in scope'
+        : items;
+    return Semantics(
+      key: key,
+      header: true,
+      container: true,
+      excludeSemantics: true,
+      label: '${title.spoken}, $label',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [title, Text(label, style: style)],
+      ),
     );
   }
 }
@@ -505,8 +547,8 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
           ReadNotice(
             icon: Icons.search_off,
             title: 'Work item no longer available',
-            message: 'Go back to the work list to choose another item.',
-            action: 'Back to work items',
+            message: 'The controller no longer reports this item.',
+            action: 'Go back',
             onAction: () => Navigator.pop(context),
           )
         else if (failure == _DetailFailure.unavailable ||

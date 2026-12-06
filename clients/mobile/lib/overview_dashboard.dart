@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'attention_preview.dart';
 import 'blue_hour.dart';
 import 'campaign_headline.dart';
 import 'overview_status_strip.dart';
@@ -17,12 +18,14 @@ class OverviewDashboard extends StatelessWidget {
     required this.controller,
     required this.openWork,
     required this.openCampaign,
+    required this.openItem,
     required this.changeController,
   });
 
   final OverviewController controller;
   final ValueChanged<String> openWork;
   final ValueChanged<int> openCampaign;
+  final ValueChanged<int> openItem;
   final VoidCallback changeController;
 
   @override
@@ -70,6 +73,10 @@ class OverviewDashboard extends StatelessWidget {
                       final fresh = !limited && controller.status == OverviewStatus.current &&
                           isRecentObservation(now.difference(observation.generatedAt));
                       final counts = observation.counts;
+                      final preview = observation.attentionPreview;
+                      final clear = fresh && preview.complete && preview.rows.isEmpty &&
+                          preview.contextNote == null && counts['attention'] == 0 &&
+                          counts['review'] == 0 && counts['unknown'] == 0;
                       return Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -85,18 +92,25 @@ class OverviewDashboard extends StatelessWidget {
                               onRetry: canRefresh ? refresh : null,
                             ),
                           const _SectionHeading('Needs you'),
-                          if (fresh && counts['attention'] == 0 && counts['review'] == 0)
+                          if (clear)
                             Semantics(
                               container: true,
                               child: const Text('No work items need attention or review.'),
                             )
-                          else
+                          else ...[
                             _CountGrid(
                               categories: const ['attention', 'review'],
                               counts: counts,
                               openWork: openWork,
                               maxColumns: 2,
                             ),
+                            AttentionSection(
+                              preview: preview,
+                              fresh: fresh,
+                              emptyLabel: 'No item-specific reminder reported.',
+                              onOpen: (reason) => openItem(reason.workItemId!),
+                            ),
+                          ],
                         ],
                       );
                     },

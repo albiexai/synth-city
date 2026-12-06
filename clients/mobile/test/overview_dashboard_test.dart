@@ -41,6 +41,7 @@ class _Observation implements FactoryTransport {
   _Observation(this.observed);
   DateTime observed;
   Map<String, int> counts = _counts;
+  Map<String, Object?>? evidence;
   int status = 200;
   int reads = 0;
   FutureOr<FactoryResponse> Function(Uri)? campaignRead;
@@ -62,6 +63,7 @@ class _Observation implements FactoryTransport {
           'schema_version': 1,
           'generated_at': observed.toUtc().toIso8601String(),
           'counts': counts,
+          ...(evidence ?? quietAttention(observed)),
         }),
       ),
     );
@@ -89,6 +91,7 @@ Future<void> _open(
   double scale = 1,
   ValueChanged<String>? openWork,
   ValueChanged<int>? openCampaign,
+  ValueChanged<int>? openItem,
 }) async {
   t.view.devicePixelRatio = 1;
   t.view.physicalSize = const Size(390, 844);
@@ -103,6 +106,7 @@ Future<void> _open(
           controller: controller,
           openWork: openWork ?? (_) => fail('Unexpected navigation'),
           openCampaign: openCampaign ?? (_) => fail('Unexpected campaign navigation'),
+          openItem: openItem ?? (_) => fail('Unexpected item navigation'),
           changeController: () => fail('Unexpected controller change'),
         ),
       ),
@@ -114,6 +118,48 @@ Finder _tile(String category) => find.byKey(ValueKey('tile-$category'));
 Finder _number(String category) => find.byKey(ValueKey('count-$category'));
 
 void main() {
+  testWidgets('a partial preview keeps verified item links but never issues an all-clear', (t) async {
+    final wire = _Observation(t.binding.clock.now())
+      ..counts = {for (final key in _counts.keys) key: 0}
+      ..evidence = {
+        ...quietAttention(t.binding.clock.now()),
+        'reminder_attention_complete': false,
+        'reminder_attention': [
+          for (var n = 1; n <= 4; n++)
+            {'kind': 'workspace_release', 'scope_id': 9, 'work_item_id': n + 20,
+             'issue_number': n, 'reminder_count': 3, 'reminder_cap': 3},
+        ],
+      };
+    final controller = _controller(t, wire);
+    final opened = <int>[];
+    await controller.refresh();
+    await _open(t, controller, scale: 2, openItem: opened.add);
+    final clear = find.text('No work items need attention or review.');
+    expect(clear, findsNothing);
+    expect(find.text('Other reasons unknown · observation is incomplete.'), findsOneWidget);
+    expect(find.textContaining('Workspace release overdue'), findsNWidgets(3));
+    for (var n = 1; n <= 3; n++) {
+      final label = find.text('Workspace release overdue · #$n');
+      await Scrollable.ensureVisible(t.element(label), alignment: .5);
+      await t.pumpAndSettle();
+      await t.tap(label.hitTestable());
+      expect(opened.last, n + 20);
+    }
+    expect(wire.reads, 1);
+    wire.status = 503;
+    await controller.refresh();
+    await t.pump();
+    expect(find.text('Reasons unknown · observation is stale.'), findsOneWidget);
+    expect(find.textContaining('Workspace release overdue'), findsNothing);
+    expect(clear, findsNothing);
+    wire.status = 200;
+    wire.evidence = {}; // Older controller: unreported is not empty.
+    await controller.refresh();
+    await t.pump();
+    expect(find.text('Reasons unknown · observation is incomplete.'), findsOneWidget);
+    expect(clear, findsNothing);
+  });
+
   testWidgets('only live team summaries supply team-specific headlines', (
     t,
   ) async {

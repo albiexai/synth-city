@@ -109,6 +109,44 @@ Future<void> _back(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets('a reminder opens its exact item, Back restores Overview, and 401 purges both', (t) async {
+    final wire = _Wire();
+    var deny = false;
+    wire.intercept = (uri) {
+      if (uri.path == _overview) {
+        return ok({
+          ...fixture('overview', 'normal'),
+          'generated_at': t.binding.clock.now().toUtc().toIso8601String(),
+          'reminder_attention': [
+            {'kind': 'workspace_release', 'scope_id': 91, 'issue_number': 48,
+             'work_item_id': 12, 'reminder_count': 3, 'reminder_cap': 3},
+          ],
+        });
+      }
+      if (deny && uri.path == '$_work/12') return const FactoryResponse(401, []);
+      return null;
+    };
+    await _open(t, wire);
+    final reason = find.text('Workspace release overdue · #48');
+    final tap = find.ancestor(of: reason, matching: find.byType(TextButton));
+    await t.ensureVisible(reason);
+    expect(t.getSize(tap).shortestSide, greaterThanOrEqualTo(48));
+    await t.tap(tap);
+    await t.pumpAndSettle();
+    expect(find.text('Detail twelve'), findsOneWidget);
+    expect(wire.visits.map((u) => u.path), [_overview, _campaigns, '$_work/12']);
+    await _back(t);
+    expect(reason, findsOneWidget);
+    expect(find.text('Detail twelve'), findsNothing);
+    deny = true;
+    await t.tap(reason);
+    await t.pumpAndSettle();
+    expect(find.text('Sign-in required'), findsOneWidget);
+    expect(reason, findsNothing);
+    expect(find.text('Detail twelve'), findsNothing);
+    expect(wire.visits.map((u) => u.path), [_overview, _campaigns, '$_work/12', '$_work/12']);
+  });
+
   testWidgets('Refresh moves to overflow when identity needs the width', (
     t,
   ) async {

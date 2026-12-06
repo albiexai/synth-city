@@ -82,6 +82,24 @@ void main() {
     expect(t.takeException(), isNull);
   });
 
+  testWidgets('Work shows the assigned slot name on the card and in detail', (t) async {
+    final page = fixture('work-items', 'first_page');
+    final row = page['items'][0];
+    // WorkProjection.owner.name is the assigned slot's display_name.
+    row['owner']['name'] = 'Night shift reviewer';
+    await mount(t, (uri) => uri.path.endsWith('/work-items')
+        ? ok(page)
+        : ok(fixture('work-item', 'pending')..['work_item'] = row));
+    expect(find.text('Owner: Night shift reviewer'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('work-item-132')));
+    await t.pumpAndSettle();
+    final value = find.text('Night shift reviewer');
+    await t.scrollUntilVisible(value, 150);
+    await t.pumpAndSettle();
+    expect(value.hitTestable(), findsOneWidget);
+    expect(find.semantics.byLabel(RegExp('Owner: Night shift reviewer')), findsOne);
+  });
+
   testWidgets(
     'Work names every dispatch state and prefers the reported disposition',
     (t) async {

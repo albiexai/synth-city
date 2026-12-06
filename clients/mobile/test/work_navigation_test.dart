@@ -127,7 +127,11 @@ void main() {
     await openWork(t, wire, category: 'all', fromTab: true);
     expect(wire.visits.last.queryParameters['campaign_id'], '42');
     expect(find.text('This campaign'), findsOneWidget);
-    expect(find.text('7 issues in scope · milestone:release'), findsOneWidget);
+    expect(find.text('7 issues in scope'), findsOneWidget);
+    expect(find.text('release'), findsOneWidget);
+    expect(find.text('Milestone'), findsOneWidget);
+    expect(find.textContaining('milestone:'), findsNothing);
+    expect(find.bySemanticsLabel('release, Milestone, 7 issues in scope'), findsOneWidget);
     expect(find.text('2 tracked work items match.'), findsOneWidget);
 
     Future<void> choose(String filter, String choice) async {
@@ -154,7 +158,7 @@ void main() {
     expect(find.text('18 items, all time'), findsOneWidget);
     await choose('scope', 'campaign');
     expect(wire.visits.last.queryParameters, {'category': 'review', 'campaign_id': '42'});
-    expect(find.text('1 item in milestone:release'), findsOneWidget);
+    expect(find.bySemanticsLabel('release, Milestone, 1 item'), findsOneWidget);
     expect(find.textContaining('issues in scope'), findsNothing);
   });
 
@@ -200,7 +204,7 @@ void main() {
       ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
       ..replies.add((uri) => page(uri, [], campaign: {...scope, 'in_scope': 1, 'done': 0}));
     await openWork(t, wire, category: 'all', fromTab: true);
-    expect(find.text('1 issue in scope · milestone:release'), findsOneWidget);
+    expect(find.text('1 issue in scope'), findsOneWidget);
     expect(find.text('0 tracked work items match.'), findsOneWidget);
   });
 
@@ -212,16 +216,21 @@ void main() {
     expect(wire.visits.last.queryParameters['campaign_id'], '42');
     expect(find.text('348 items, all time'), findsOneWidget);
     expect(key('work-scope'), findsNothing);
-    expect(find.textContaining('milestone:'), findsNothing);
+    expect(find.text('Milestone'), findsNothing);
     expect(key('work-item-1'), findsOneWidget);
   });
 
   testWidgets('unknown campaign scope labels the tracked count and the missing total separately', (t) async {
     final wire = _Queue()
       ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
-      ..replies.add((uri) => page(uri, [], campaign: {...scope, 'in_scope': null}));
+      ..replies.add((uri) => page(uri, [], campaign: {
+        ...scope,
+        'selector': 'future:release:rc1',
+        'in_scope': null,
+      }));
     await openWork(t, wire, category: 'all', fromTab: true);
-    expect(find.text('0 items in milestone:release'), findsOneWidget);
+    expect(find.text('future:release:rc1'), findsOneWidget);
+    expect(find.bySemanticsLabel('future:release:rc1, 0 items'), findsOneWidget);
     expect(find.text('Campaign total unavailable.'), findsOneWidget);
     expect(find.text('No tracked work items'), findsOneWidget);
   });
@@ -467,7 +476,7 @@ void main() {
       await t.pumpAndSettle();
       expect(wire.visits.last.path, '/api/v1/factory/work-items/16');
       expect(find.text('Work item no longer available'), findsOneWidget);
-      await t.tap(find.text('Back to work items'));
+      await t.tap(find.text('Go back'));
       await t.pumpAndSettle();
       expect(key('work-item-16'), findsOneWidget);
       expect(t.state<ScrollableState>(scroll).position.pixels, offset);

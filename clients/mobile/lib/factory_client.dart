@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 
+part 'attention_models.dart';
 part 'campaign_models.dart';
 part 'team_models.dart';
 part 'terminal_watch.dart';
@@ -102,12 +103,17 @@ final class OverviewAutomation {
 }
 
 final class Overview {
-  Overview._(this.generatedAt, Map<String, int> counts, this.automation)
-    : counts = Map.unmodifiable(counts);
+  Overview._(
+    this.generatedAt,
+    Map<String, int> counts,
+    this.automation,
+    this.attentionPreview,
+  ) : counts = Map.unmodifiable(counts);
 
   final DateTime generatedAt;
   final Map<String, int> counts;
   final OverviewAutomation automation;
+  final AttentionPreview attentionPreview;
 
   static const _categories = [
     'total',
@@ -136,10 +142,12 @@ final class Overview {
       if (value is! int || value < 0) throw const FactoryReadException();
       counts[category] = value;
     }
+    final automation = OverviewAutomation._decode(envelope.data['automation']);
     return Overview._(
       envelope.generatedAt,
       counts,
-      OverviewAutomation._decode(envelope.data['automation']),
+      automation,
+      _overviewAttention(envelope, automation),
     );
   }
 }
@@ -257,6 +265,7 @@ final class FactoryClient {
         notFound: const UnknownTeam(),
       ),
       id,
+      now(),
     );
   }
 

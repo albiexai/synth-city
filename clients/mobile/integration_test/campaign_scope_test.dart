@@ -19,6 +19,8 @@ void main() {
       '${expected['done']} of ${expected['scope']} done',
     );
     final closed = find.text('${expected['closed']} closed without delivery');
+    final scopeCount = find.text('${expected['scope']} issues in scope');
+    final campaignName = (expected['selector'] as String).substring('milestone:'.length);
     Finder keyed(String id) => find.byKey(ValueKey(id));
 
     Future<void> waitFor(Finder finder) async {
@@ -44,6 +46,13 @@ void main() {
 
     app.main();
     await checkHeadline();
+    final reminder = find.text('Workspace release overdue · #${expected['reminderIssue']}');
+    await tap(reminder);
+    await waitFor(find.text(expected['reminderTitle'] as String));
+    expect(find.text('Work item'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await waitFor(reminder);
     await tap(keyed('nav-teams'));
     await tap(keyed('team-${expected['team']}'));
     await checkHeadline();
@@ -53,9 +62,9 @@ void main() {
     Finder selected(String label) =>
         find.descendant(of: scope, matching: find.text(label));
     await waitFor(selected('This campaign'));
-    await waitFor(
-      find.text('${expected['scope']} issues in scope · ${expected['selector']}'),
-    );
+    await waitFor(scopeCount);
+    await waitFor(find.text(campaignName));
+    expect(find.text('Milestone'), findsOneWidget);
     await waitFor(keyed('work-item-${expected['mergedItem']}'));
     final outside = keyed('work-item-${expected['outsideItem']}');
     expect(outside, findsNothing);
@@ -92,7 +101,8 @@ void main() {
     // Open this exact campaign from the dashboard, not the last Work filter.
     await tap(keyed('nav-overview'));
     await tap(headline);
-    await waitFor(find.text('${expected['scope']} issues in scope · ${expected['selector']}'));
+    await waitFor(scopeCount);
+    await waitFor(find.text(campaignName));
     for (final id in expected['campaignItems'] as List) {
       await tester.scrollUntilVisible(
         keyed('work-item-$id'), 150,
