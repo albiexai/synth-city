@@ -63,7 +63,7 @@ Press `?` inside `synth` for the live keyboard legend:
 - `SYNTH_CITY_OPERATOR_TOKEN` is read client-side and sent as `X-Synth-City-Operator-Token` only on protected calls (Supervisor `S` and interactive terminal token issuance `w`). The backend itself reads `OPERATOR_TOKEN` from `backend/.env`.
 - **HTTPS or loopback enforcement:** `synth` refuses to transmit `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to non-loopback hosts. Use HTTPS or an SSH loopback forward.
 - For interactive terminal attachment, the Director key is sent only to `/api/v1/agent-bridge/token`; the WebSocket uses the short-lived `Sec-WebSocket-Protocol: deck-terminal.{token}` grant.
-- Redirects are disabled (`http.ErrUseLastResponse`), responses are capped at 8 MiB, and untrusted control/bidi sequences are stripped before terminal rendering.
+- Redirects are disabled (`http.ErrUseLastResponse`), Factory controller responses are capped at 8 MiB (GitHub API responses at 1 MiB), and untrusted control and bidi sequences are neutralized before rendering TUI views, GitHub issues, and pane previews (live attached terminals pass raw PTY output and reset terminal modes on detach).
 
 See [`clients/synth/README.md`](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md) for the complete reference.
 
@@ -106,7 +106,7 @@ The bottom navigation bar switches between four read-only tabs while preserving 
 3. **Teams:** Team roster descriptions, autonomy/pause status, cached Supervisor health observations, and **Team members** (role, harness, model, reasoning effort — missing names, roles, and harnesses show **Unknown**; missing models and reasoning efforts show **Not reported**).
 4. **Campaigns:** Live and finished campaigns (with snapshot live/frozen provenance) and read-only stored retrospectives (**View retrospective** on finished cards, reading stored pace summaries and final snapshots without triggering recomputation or GitHub reads).
 
-**Read-only live terminal viewer:** From **Teams → Team members** or an assigned work item's details, tap **Watch terminal** to open a read-only `80×24` terminal stream (landscape full-screen supported, pinch/text zoom with **Fit terminal to width**, never resizes the agent's terminal or sends input). Leaving the screen or backgrounding the app disconnects the stream.
+**Read-only live terminal viewer:** From **Teams → Team members** or an assigned work item's details, tap **Watch terminal** to open a read-only `80×24` terminal stream (landscape full-screen supported, toolbar text-size zoom with horizontal/vertical panning and **Fit terminal to width**, never resizes the agent's terminal or sends input). Leaving the screen or backgrounding the app disconnects the stream.
 
 ### Security and transport behavior (`clients/mobile`)
 

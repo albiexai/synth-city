@@ -90,7 +90,7 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 
 ### Live agent terminal picker (`m`)
 
-- `↑`/`↓` or `j`/`k` selects a discovered pane; `r` refreshes; `Esc` or `m` returns to the board.
+- `↑`/`↓` or `j`/`k` selects a discovered pane; `r` refreshes; `Esc` or `m` returns to the previous view.
 - `v` opens a read-only pane preview without attaching (`↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` scroll; `r` refreshes; `Esc` closes the preview).
 - `Enter` attaches to the selected pane **read-only**.
 - `w` attaches **interactively** so you can type into the pane (requires `SYNTH_CITY_OPERATOR_TOKEN` and an HTTPS or loopback controller).
@@ -103,4 +103,4 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 - **HTTPS or loopback guard:** `synth` refuses to send `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to any non-loopback host (`operator credentials require HTTPS or a loopback controller`). Use HTTPS or an SSH loopback tunnel (`ssh -L 8000:127.0.0.1:8000 ...` with `--server-name`).
 - **Terminal tokens:** For interactive terminal attachment, `SYNTH_CITY_OPERATOR_TOKEN` is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant.
 - **GitHub issue credentials:** Reading private GitHub issues (`i`) calls `api.github.com` directly using your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com`. Those credentials are never sent to the Synth City controller, and the controller's Director key is never sent to GitHub.
-- **Transport hardening:** `synth` does not follow HTTP redirects, caps API responses at 8 MiB, and neutralizes untrusted terminal control and bidi sequences before rendering.
+- **Transport hardening:** `synth` does not follow HTTP redirects, caps Factory controller responses at 8 MiB (GitHub API responses at 1 MiB), and neutralizes untrusted terminal control and bidi sequences before rendering TUI views, GitHub issues, and pane previews (live attached terminals stream raw PTY output and reset terminal modes on detach).
