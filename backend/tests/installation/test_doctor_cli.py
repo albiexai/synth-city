@@ -56,12 +56,20 @@ def test_exit_2_when_expected_id_missing(monkeypatch, capsys):
     assert data["missing_check_ids"] == ["absent"]
 
 
-def test_unreadable_declared_layout_exits_unknown(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(settings, "installation_layout_path", str(tmp_path / "missing.toml"))
+@pytest.mark.parametrize(
+    ("contents", "error"),
+    [(None, "layout: unreadable"), ('agent_user = "agent"\n', "mode: missing")],
+    ids=["unreadable", "missing-mode"],
+)
+def test_unreadable_declared_layout_exits_unknown(tmp_path, monkeypatch, capsys, contents, error):
+    path = tmp_path / "layout.toml"
+    if contents is not None:
+        path.write_text(contents, encoding="utf-8")
+    monkeypatch.setattr(settings, "installation_layout_path", str(path))
 
     assert doctor.main(["--json"], registry=[]) == 2
     data = json.loads(capsys.readouterr().out)
-    assert data["layout"]["errors"] == ["layout: unreadable"]
+    assert error in data["layout"]["errors"]
 
 
 def test_usage_error_exit_3(capsys):
@@ -132,7 +140,13 @@ def test_doctor_launcher_loads_backend_dotenv_from_tmp(tmp_path):
         "TEST_INSTANCE=true\n",
         encoding="utf-8",
     )
-    (backend / "fixture-layout.toml").write_text('mode = "dedicated"\n', encoding="utf-8")
+    (backend / "fixture-layout.toml").write_text(
+        'mode = "dedicated"\ncontroller_user = "controller"\nagent_user = "agent"\n'
+        'shared_group = "operators"\ninstall_root = "/example/install"\n'
+        'state_dir = "/example/state"\nwork_root = "/example/work"\n'
+        'controller_unit = "controller.service"\ntmux_unit = "agent-tmux.service"\n',
+        encoding="utf-8",
+    )
 
     process = subprocess.run(
         ["bash", str(scripts / "synth-city"), "doctor", "--json"],

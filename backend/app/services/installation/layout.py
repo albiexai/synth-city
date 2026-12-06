@@ -114,7 +114,11 @@ def load_layout(path: Path | None = None) -> LayoutResult:
         return LayoutResult(derived, "file", selected, ["layout: unreadable"])
 
     defaults = derived.model_dump()
-    errors = set()
+    errors = {
+        f"{field}: missing"
+        for field, definition in InstallationLayout.model_fields.items()
+        if field != "wsl" and definition.is_required() and field not in payload
+    }
     if "wsl" in payload:
         payload.pop("wsl")
         errors.add("wsl: detected_only")

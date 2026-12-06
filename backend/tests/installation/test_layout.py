@@ -44,6 +44,9 @@ def test_dedicated_file_parsed(tmp_path, monkeypatch, selection):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(
                 f'mode = "dedicated"\ncontroller_user = "{name}"\nagent_user = "operator-agent"\n'
+                'shared_group = "operators"\ninstall_root = "/example/install"\n'
+                'state_dir = "/example/state"\nwork_root = "/example/work"\n'
+                'controller_unit = "controller.service"\ntmux_unit = "agent-tmux.service"\n'
                 'tmux_command = ["/example/agent-tmux"]\n',
                 encoding="utf-8",
             )
@@ -60,11 +63,25 @@ def test_dedicated_file_parsed(tmp_path, monkeypatch, selection):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unreadable", [False, True])
-async def test_partial_layout_marks_dependent_checks_unknown(tmp_path, unreadable):
+@pytest.mark.parametrize(
+    ("contents", "field", "valid_field", "agent_user", "error"),
+    [
+        ('work_root = 17\nagent_user = "retained-agent"\n',
+         "work_root", "agent_user", "retained-agent", "work_root"),
+        (None, "work_root", None, "current-user", "unreadable"),
+        ('mode = "dedicated"\ncontroller_user = "retained-controller"\n',
+         "agent_user", "controller_user", "current-user", "agent_user: missing"),
+        ('controller_user = "retained-controller"\nagent_user = "retained-agent"\n',
+         "mode", "agent_user", "retained-agent", "mode: missing"),
+    ],
+    ids=["invalid-value", "unreadable", "missing-agent-user", "missing-mode"],
+)
+async def test_partial_layout_marks_dependent_checks_unknown(
+    tmp_path, contents, field, valid_field, agent_user, error,
+):
     path = tmp_path / "partial.toml"
-    if not unreadable:
-        path.write_text('work_root = 17\nagent_user = "retained-agent"\n', encoding="utf-8")
+    if contents is not None:
+        path.write_text(contents, encoding="utf-8")
     result = layout.load_layout(path)
     now = datetime.now(UTC)
     ran = []
@@ -76,18 +93,17 @@ async def test_partial_layout_marks_dependent_checks_unknown(tmp_path, unreadabl
 
     def depends(check_id, field):
         return SimpleNamespace(
-            id=check_id, area="layout", modes=frozenset({"quick_start"}),
+            id=check_id, area="layout", modes=frozenset({"quick_start", "dedicated"}),
             depends_on_fields=frozenset({field}) if field else frozenset(),
             severity=lambda ctx: "required", run=check,
         )
 
     rows = await _run_checks(CheckContext(result, settings, now, None, False),
-                             [depends("bad", "work_root"),
-                              depends("good", None if unreadable else "agent_user")])
+                             [depends("bad", field), depends("good", valid_field)])
 
-    assert ran == ["current-user" if unreadable else "retained-agent"]
+    assert ran == [agent_user]
     assert [(row.id, row.state) for row in rows] == [("bad", "unknown"), ("good", "pass")]
-    assert ("unreadable" if unreadable else "work_root") in rows[0].evidence["layout"]
+    assert error in rows[0].evidence["layout"]
 
 
 @pytest.mark.parametrize("failure", ["missing", "unreadable", "invalid-toml"])
