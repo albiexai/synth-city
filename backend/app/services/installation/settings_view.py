@@ -125,17 +125,6 @@ def read_dotenv(path: Path) -> tuple[dict[str, str | None], DotenvState]:
         return {}, "missing"
     try:
         return {key.lower(): value for key, value in dotenv_values(path).items()}, "ok"
-    except OSError as error:
-        logger.warning("Settings file could not be read (%s)", type(error).__name__)
-        return {}, "unreadable"
-
-
-def read_dotenv(path: Path) -> tuple[dict[str, str | None], DotenvState]:
-    """The .env entries by lower-case name. An unreadable file is reported, never guessed."""
-    if not path.exists():
-        return {}, "missing"
-    try:
-        return {key.lower(): value for key, value in dotenv_values(path).items()}, "ok"
     except Exception as error:  # noqa: BLE001 - a decode error can quote the file
         logger.warning("Settings file could not be read (%s)", type(error).__name__)
         return {}, "unreadable"
@@ -158,13 +147,17 @@ def _after_restart(
 ) -> tuple[Settings | None, list[str]]:
     """What the next start would load from the .env entries already read, through the real startup validation.
 
-    Types and constraints are the model's own. A name in the environment is left out: the environment wins over
-    .env. The second value lists the fields the controller would refuse, by name only: the messages echo the
-    values. A refused file means the controller would not start.
+    Types, constraints and undeclared entries are treated as the model does at startup. A declared name that
+    is in the environment is left out: the environment wins over .env. The second value lists the fields the
+    controller would refuse, by name only, because the messages echo the values. A refused file means the
+    controller would not start.
     """
+    # The environment overrides a declared setting. An undeclared entry is never overridden, so it stays and
+    # startup refuses it, whatever the environment holds under that name.
     values = {
         name: _decode(settings_cls, name, raw)
-        for name, raw in dotenv.items() if raw is not None and name not in env_names
+        for name, raw in dotenv.items()
+        if raw is not None and (name not in env_names or name not in settings_cls.model_fields)
     }
 
     class _FromDotenvOnly(settings_cls):  # type: ignore[valid-type, misc]
@@ -173,7 +166,7 @@ def _after_restart(
             return (lambda: values,)
 
     try:
-        return _FromDotenvOnly(), []
+        return _FromDotenvOnly(_env_file=None), []  # the .env entries were read once, above: no second read
     except ValidationError as error:
         return None, sorted({str(item["loc"][0]) for item in error.errors() if item["loc"]})
     except Exception as error:  # noqa: BLE001

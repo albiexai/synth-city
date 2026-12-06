@@ -1,8 +1,13 @@
 """Settings in force: fail-closed classification and secrets shown only as set or not set."""
+import builtins
+import io
 import json
 import logging
+import os
 
 import pytest
+from pydantic import ValidationError
+from pydantic_settings import BaseSettings, SettingsError
 
 from app.config import Settings
 from app.services.installation import settings_view
@@ -106,3 +111,56 @@ def test_value_the_controller_would_refuse_is_not_restart_advice(tmp_path):
     overridden = settings_view.settings_report(
         Settings(_env_file=None, installation_check_interval_seconds=30), {"INSTALLATION_CHECK_INTERVAL_SECONDS": "30"}, dotenv)
     assert overridden.invalid_fields == ["port"]
+
+
+@pytest.fixture
+def real_startup(monkeypatch):
+    """The suite builds every Settings without a .env file. These tests compare with the model's own startup."""
+    monkeypatch.setattr(Settings, "__init__", BaseSettings.__init__)
+
+
+@pytest.mark.parametrize("text", [
+    "port=9100\nwake_followup_delay_seconds=300\n",
+    'cors_origins=["http://a.test"]\nport=9100\n',
+    "no_such_setting=1\nport=9100\n",
+    "PATH=/opt/other\nport=9100\n",  # an undeclared entry that the environment also holds
+    "installation_check_interval_seconds=0\n",
+    "cors_origins=not-json\n",
+], ids=["valid", "json-list", "undeclared", "undeclared-in-environment", "constraint", "bad-json"])
+def test_prediction_matches_the_real_startup(tmp_path, real_startup, text):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(text)
+    assert "PATH" in os.environ
+    current = Settings(_env_file=None)
+    try:
+        started = Settings(_env_file=dotenv)
+    except (ValidationError, SettingsError):  # a list that is not JSON is a settings error, not a validation error
+        started = None
+    report = settings_view.settings_report(current, dict(os.environ), dotenv)
+    # The page advises a restart only when the controller would start with the file.
+    assert (report.dotenv == "ok") == (started is not None)
+    if started is None:
+        assert report.dotenv == "invalid" and not any(row.restart_needed for row in report.rows)
+        return
+    for row in report.rows:
+        if not row.secret:
+            assert (row.pending_value if row.restart_needed else row.value) == settings_view._render(getattr(started, row.name)), row.name
+
+
+def test_valid_file_is_opened_once(tmp_path, monkeypatch, real_startup):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("port=9100\n")
+    monkeypatch.chdir(tmp_path)  # the model's own default file is .env in the working directory
+    opened = []
+    real_open = io.open
+
+    def counting(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.path.abspath(file) == str(dotenv):
+            opened.append(file)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting)
+    monkeypatch.setattr(io, "open", counting)
+    report = settings_view.settings_report(Settings(_env_file=None), {}, dotenv)
+    assert report.dotenv == "ok" and {row.name: row.pending_value for row in report.rows}["port"] == "9100"
+    assert len(opened) == 1
