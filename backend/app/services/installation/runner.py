@@ -1,0 +1,81 @@
+"""Populate the process installation cache from periodic and on-demand checks."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
+
+from app.config import settings
+from app.database import AsyncSessionLocal
+from app.services.installation import engine
+from app.services.installation.engine import CheckContext, CheckResult, run_checks
+from app.services.installation.layout import LayoutResult, load_layout
+
+logger = logging.getLogger(__name__)
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class InstallationRunner:
+    def __init__(self) -> None:
+        self.layout: LayoutResult | None = None
+        self._checked_layout: LayoutResult | None = None
+        self._lock = asyncio.Lock()
+
+    def contributes_health(self) -> bool:
+        return not settings.test_instance and self.layout is not None and self.layout.source == "file"
+
+    def health_is_unknown(self) -> bool:
+        if not self.contributes_health():
+            return False
+        now = utc_now()
+        state = engine.check_cache.state(now)
+        if state == "warming_up":
+            return False
+        if state == "never_stored" or self.layout != self._checked_layout:
+            return True
+        return any(row.severity == "required" and row.state == "unknown" for row in engine.check_cache.results(now))
+
+    async def refresh(self) -> list[CheckResult] | None:
+        from app.services.operations_health_service import operations_health_service
+
+        async with self._lock:
+            try:
+                layout, dotenv_readable = await asyncio.wait_for(
+                    asyncio.gather(asyncio.to_thread(load_layout), asyncio.to_thread(os.access, ".env", os.R_OK)),
+                    timeout=10,
+                )
+                self.layout = layout
+                results = await run_checks(CheckContext(layout, settings, utc_now(), AsyncSessionLocal, dotenv_readable))
+                engine.check_cache.store(results, utc_now())
+                self._checked_layout = layout
+                if not settings.test_instance:
+                    await operations_health_service.record_installation_checks(results, enabled=layout.source == "file")
+            except Exception as error:
+                # A failed run leaves the previous observation to expire.
+                logger.warning("Installation checks could not complete (%s)", type(error).__name__)
+                return None
+            return results
+
+    async def run(self) -> None:
+        while True:
+            await self.refresh()
+            await asyncio.sleep(settings.installation_check_interval_seconds)
+
+
+installation_runner = InstallationRunner()
+
+
+@asynccontextmanager
+async def installation_runner_lifespan():
+    task = asyncio.create_task(installation_runner.run(), name="installation-checks")
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task

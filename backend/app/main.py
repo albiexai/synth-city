@@ -19,6 +19,7 @@ from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.heavy_read_admission import heavy_read_admission
+from app.services.installation.runner import installation_runner_lifespan
 from app.services.memory_diagnostics import memory_diagnostics
 from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
@@ -72,6 +73,7 @@ async def lifespan(app: FastAPI):
             # Clean up any orphaned relay processes from previous runs
             from app.services.cc_bridge.pty_relay import cleanup_orphaned_relays
             cleanup_orphaned_relays()
+            await cleanup.enter_async_context(installation_runner_lifespan())
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 

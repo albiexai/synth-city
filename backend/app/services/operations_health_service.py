@@ -14,6 +14,7 @@ import logging
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
@@ -33,6 +34,9 @@ from app.models.database import (
 from app.services.agent_status_service import agent_status_service
 from app.services.github_rate_limit_service import github_rate_limit_service
 
+if TYPE_CHECKING:
+    from app.services.installation.engine import CheckResult
+
 logger = logging.getLogger(__name__)
 
 VERIFYING_AFTER_MERGE = "verifying_after_merge"
@@ -42,8 +46,10 @@ POLL_ROLLED_BACK = "poll_rolled_back"
 TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
 CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
 ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
-KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK,
-         TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
+INSTALLATION_CHECK_FAILED = "installation_check_failed"
+INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
+KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
+         ITEM_SKIPPED, POLL_ROLLED_BACK, TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -62,6 +68,12 @@ _SUMMARY_ENDPOINTS = {
     "work_item": "work-item summary",
 }
 _SUMMARY_FAILURE_PHASES = {"native", "dispatch", "pauses", "human_actions", "progress"}
+
+
+def _visible_finding():
+    from app.services.installation.runner import installation_runner
+
+    return True if installation_runner.contributes_health() else OperationsFinding.kind != INSTALLATION_CHECK_FAILED
 
 
 class _SummaryFailureWindow:
@@ -492,6 +504,27 @@ class OperationsHealthService:
             except Exception:
                 self._failed("team summary overload sweep")
 
+    async def record_installation_checks(self, results: list[CheckResult], *, enabled: bool) -> None:
+        """Reconcile known installation outcomes without a scope or notice."""
+        try:
+            async with self._session() as db:
+                findings = await self._open_findings(db, INSTALLATION_CHECK_FAILED)
+                if not enabled:
+                    await self._resolve(db, findings)
+                    return
+                known = {
+                    f"{row.id}@{row.subject}" if row.subject is not None else row.id: row
+                    for row in results if row.state != "unknown"
+                }
+                failed = {subject for subject, row in known.items() if row.severity == "required" and row.state == "fail"}
+                for subject in sorted(failed):
+                    await self._open(db, kind=INSTALLATION_CHECK_FAILED, subject=subject,
+                                     detail=f"Required installation check {known[subject].id} failed.")
+                await self._resolve(db, [finding for finding in findings
+                                         if finding.subject in known and finding.subject not in failed])
+        except Exception as error:
+            logger.warning("Installation findings could not be recorded (%s)", type(error).__name__)
+
     # ---- reading ---------------------------------------------------------------------------------------
 
     async def team_summary_overloaded(self) -> bool | None:
@@ -508,8 +541,13 @@ class OperationsHealthService:
 
     async def health(self) -> dict:
         """health, reasons and open_findings for /health. Unreadable findings are themselves degraded."""
+        from app.services.installation.runner import installation_runner
+
         await self._sweep_team_summary_failures()
         result = await self._findings_health()
+        if installation_runner.health_is_unknown():
+            result["health"] = "degraded"
+            result["reasons"] = sorted({*result["reasons"], INSTALLATION_CHECKS_UNKNOWN})
         quota = github_rate_limit_service.polling_status()
         if quota is not None:
             result["github_rate_limit"] = quota
@@ -523,7 +561,8 @@ class OperationsHealthService:
             async with self._session() as db:
                 rows = (await db.execute(
                     select(OperationsFinding.kind, func.count(OperationsFinding.id))
-                    .where(OperationsFinding.status == "open").group_by(OperationsFinding.kind))).all()
+                    .where(OperationsFinding.status == "open", _visible_finding())
+                    .group_by(OperationsFinding.kind))).all()
         except OperationalError as error:
             if "no such table" in str(error.orig).lower() and await self._database_is_uninitialized():
                 # A database init_db has not touched at all: there are no findings to report, and nothing to
@@ -556,10 +595,11 @@ class OperationsHealthService:
 
     async def findings(self, db: AsyncSession, *, limit: int = 50) -> list[OperationsFinding]:
         """Open findings first, then the most recently resolved."""
-        open_rows = list((await db.scalars(select(OperationsFinding).where(OperationsFinding.status == "open")
+        visible = select(OperationsFinding).where(_visible_finding())
+        open_rows = list((await db.scalars(visible.where(OperationsFinding.status == "open")
             .order_by(OperationsFinding.first_seen_at.desc(), OperationsFinding.id.desc()).limit(limit))).all())
         room = max(0, limit - len(open_rows))
-        resolved = list((await db.scalars(select(OperationsFinding).where(OperationsFinding.status == "resolved")
+        resolved = list((await db.scalars(visible.where(OperationsFinding.status == "resolved")
             .order_by(OperationsFinding.resolved_at.desc(), OperationsFinding.id.desc()).limit(room))).all()) if room else []
         return open_rows + resolved
 

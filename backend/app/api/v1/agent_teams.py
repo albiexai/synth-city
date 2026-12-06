@@ -3751,6 +3751,7 @@ async def read_activation_readiness(
     incomplete observation blocks readiness and omits nothing silently.
     """
     from app.services.github_coordination_service import MCP_HEARTBEAT_TTL_SECONDS
+    from app.services.installation.readiness import cached_readiness
 
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
@@ -3784,6 +3785,7 @@ async def read_activation_readiness(
             "status": "blocked",
             "observed_at": observed_at,
             "blockers": blockers,
+            **cached_readiness(scope_id),
         }
     heartbeat_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
         seconds=MCP_HEARTBEAT_TTL_SECONDS)
@@ -4174,6 +4176,7 @@ async def read_activation_readiness(
         "status": "blocked" if blockers else "ready",
         "observed_at": observed_at,
         "blockers": blockers,
+        **cached_readiness(scope_id),
     }
 
 
