@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+case "${1:-}" in
+  doctor)
+    shift
+    cd "$ROOT/backend"
+    exec "$ROOT/backend/venv/bin/python" -m app.cli.doctor "$@"
+    ;;
+  -h|--help)
+    printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]'
+    ;;
+  *)
+    printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' >&2
+    exit 3
+    ;;
+esac

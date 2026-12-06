@@ -1,0 +1,149 @@
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+
+from app.config import settings
+from app.cli import doctor
+from app.services.installation import checks, layout
+from app.services.installation.engine import CheckResult
+
+
+@pytest.fixture(autouse=True)
+def isolate_default_layout(tmp_path, monkeypatch):
+    monkeypatch.setattr(layout, "DEDICATED_LAYOUT_PATH", tmp_path / "absent.toml")
+
+
+def fixture_check(state, *, severity="required", subject=None, run=None):
+    async def report(ctx):
+        return [CheckResult(
+            id="fixture", subject=subject, area="layout", state=state, severity=severity,
+            summary="fixture result", evidence={"kind": "synthetic"}, fix=None, checked_at=ctx.now,
+        )]
+
+    return SimpleNamespace(
+        id="fixture", area="layout", modes=frozenset({"quick_start", "dedicated"}),
+        depends_on_fields=frozenset(), severity=lambda ctx: severity, run=run or report,
+    )
+
+
+def test_exit_1_on_required_fail():
+    assert doctor.main([], registry=[fixture_check("fail")]) == 1
+
+
+def test_exit_0_on_recommended_warn_only():
+    assert doctor.main([], registry=[fixture_check("warn", severity="recommended")]) == 0
+
+
+def test_exit_2_on_required_unknown():
+    assert doctor.main([], registry=[fixture_check("unknown")]) == 2
+
+
+def test_exit_2_when_expected_id_missing(monkeypatch, capsys):
+    monkeypatch.setattr(checks, "EXPECTED_CHECK_IDS", frozenset({"absent", "fixture"}))
+
+    assert doctor.main(["--json"], registry=[fixture_check("pass")]) == 2
+    data = json.loads(capsys.readouterr().out)
+    assert data["missing_check_ids"] == ["absent"]
+
+
+def test_unreadable_declared_layout_exits_unknown(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(settings, "installation_layout_path", str(tmp_path / "missing.toml"))
+
+    assert doctor.main(["--json"], registry=[]) == 2
+    data = json.loads(capsys.readouterr().out)
+    assert data["layout"]["errors"] == ["layout: unreadable"]
+
+
+def test_usage_error_exit_3(capsys):
+    assert doctor.main(["--scope", "s3cr3t-like"], registry=[]) == 3
+
+    error = capsys.readouterr().err
+    assert "usage:" in error
+    assert "s3cr3t-like" not in error
+
+
+def test_json_output_shape(capsys):
+    assert doctor.main(["--json", "--scope", "11"],
+                       registry=[fixture_check("pass", subject="scope:11")]) == 0
+
+    data = json.loads(capsys.readouterr().out)
+    assert data["mode"] == "quick_start"
+    assert data["layout"] == {"source": "derived", "path": None, "errors": []}
+    [result] = data["results"]
+    assert result == {
+        "id": "fixture", "subject": "scope:11", "area": "layout", "state": "pass",
+        "severity": "required", "summary": "fixture result", "evidence": {"kind": "synthetic"},
+        "fix": None, "checked_at": result["checked_at"],
+    }
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_doctor_opens_its_database_read_only(tmp_path, monkeypatch, existing):
+    database = tmp_path / "temporary state.sqlite3"
+    if existing:
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute("CREATE TABLE fixture (value INTEGER)")
+            connection.execute("INSERT INTO fixture VALUES (5)")
+            connection.commit()
+        finally:
+            connection.close()
+    monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{database}")
+
+    async def check(ctx):
+        async with ctx.session_factory() as session:
+            if existing:
+                assert await session.scalar(text("SELECT value FROM fixture")) == 5
+                with pytest.raises(OperationalError):
+                    await session.execute(text("CREATE TEMP TABLE unwanted (value INTEGER)"))
+            else:
+                with pytest.raises(OperationalError):
+                    await session.scalar(text("SELECT 1"))
+        return []
+
+    assert doctor.main([], registry=[fixture_check("pass", run=check)]) == 0
+    assert database.exists() is existing
+
+
+def test_doctor_launcher_loads_backend_dotenv_from_tmp(tmp_path):
+    repository = Path(__file__).resolve().parents[3]
+    sandbox = tmp_path / "install"
+    scripts = sandbox / "scripts"
+    backend = sandbox / "backend"
+    scripts.mkdir(parents=True)
+    backend.mkdir()
+    (backend / "venv").symlink_to(sys.prefix, target_is_directory=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    shutil.copyfile(repository / "scripts" / "synth-city", scripts / "synth-city")
+    (backend / ".env").write_text(
+        "INSTALLATION_LAYOUT_PATH=./fixture-layout.toml\n"
+        "DATABASE_URL=sqlite+aiosqlite:///./fixture.sqlite3\n"
+        "TEST_INSTANCE=true\n",
+        encoding="utf-8",
+    )
+    (backend / "fixture-layout.toml").write_text('mode = "dedicated"\n', encoding="utf-8")
+
+    process = subprocess.run(
+        ["bash", str(scripts / "synth-city"), "doctor", "--json"],
+        cwd=tempfile.gettempdir(),
+        env={"PATH": os.defpath, "HOME": str(home), "PYTHONPATH": str(repository / "backend"),
+             "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True, text=True, timeout=10,
+    )
+
+    assert process.returncode == 0, process.stderr
+    data = json.loads(process.stdout)
+    assert data["layout"] == {"source": "file", "path": "fixture-layout.toml", "errors": []}
+    assert data["mode"] == "dedicated"
+    assert not (backend / "fixture.sqlite3").exists()
