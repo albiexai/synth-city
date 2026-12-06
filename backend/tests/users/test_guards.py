@@ -39,6 +39,7 @@ MAIL = {"x-synth-city-session-token": "fixture-mail"}
 MEMBER = {"x-fixture-user": "member"}
 ADMIN = {"x-fixture-user": "admin"}
 SCOPE = (("scope", "scope_id"),)
+USER_IDS = {"member": 7, "admin": 8}
 
 
 @pytest_asyncio.fixture
@@ -58,14 +59,14 @@ async def client(db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", OPERATOR["x-synth-city-operator-token"])
     db.add_all([
         AgentTeamPreset(id=1, name="A"), AgentTeamPreset(id=2, name="B"),
-        FactoryUser(id=1, display_name="Member", role="member"),
-        FactoryUser(id=2, display_name="Admin", role="admin"),
+        FactoryUser(id=USER_IDS["member"], display_name="Member", role="member"),
+        FactoryUser(id=USER_IDS["admin"], display_name="Admin", role="admin"),
         MailTeamMember(id=1, identity_key="fixture", display_name="Fixture",
                        repo_id="fixture", repo_path="/fixture", repo_name="fixture"),
     ])
     await db.flush()
     db.add_all([
-        TeamDirector(preset_id=1, user_id=1),
+        TeamDirector(preset_id=1, user_id=USER_IDS["member"]),
         TeamGithubScope(id=11, preset_id=1, repo_owner="test", repo_name="a", repo_path="/a"),
         TeamGithubScope(id=12, preset_id=2, repo_owner="test", repo_name="b", repo_path="/b"),
         MailAgentSession(id=1, member_id=1, source="mcp", session_key="fixture", mailbox_status="connected",
@@ -80,8 +81,8 @@ async def client(db, monkeypatch):
 
     async def injected_source(request, _db):
         role = request.headers.get("x-fixture-user")
-        if role in {"member", "admin"}:
-            return principal.Principal(1 if role == "member" else 2, role, "emergency_key", "api")
+        if role in USER_IDS:
+            return principal.Principal(USER_IDS[role], role, "emergency_key", "api")
         return None
 
     monkeypatch.setattr(principal, "PRINCIPAL_SOURCES", [*principal.PRINCIPAL_SOURCES, injected_source])
