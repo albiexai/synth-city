@@ -125,8 +125,15 @@ async def test_ci_on_base_per_scope(database, tmp_path):
     ({"pull_request": {"branches": ["v[0-9]+", "rc1?"]}}, "v10", True),
     ({"pull_request": {"branches": ["v[0-9]+", "rc1?"]}}, "rc", True),
     ({"pull_request": {"branches": ["release/[x"]}}, "release/x", None),
+    ({"pull_request": {"types": ["closed"]}}, "main", False),
+    ({"pull_request_target": {"types": "labeled"}}, "main", False),
+    ({"pull_request": {"types": ["labeled", "opened"]}}, "main", True),
+    ({"pull_request": {"paths": ["docs/**"]}}, "main", None),
+    ({"pull_request": {"paths-ignore": ["docs/**"]}}, "main", None),
+    ({"pull_request": {"branches": ["develop"], "paths": ["docs/**"]}}, "main", False),
 ], ids=["any", "glob", "glob-one-segment", "negated", "ignored", "list", "push-only", "class-ignored", "plus",
-        "optional", "undecidable"])
+        "optional", "undecidable", "closed-only", "labeled-only", "opened", "paths", "paths-ignore",
+        "paths-on-excluded-branch"])
 def test_workflow_trigger_filters(triggers, branch, runs):
     assert git_github.workflow_runs_on_pull_requests_into({True: triggers}, branch) is runs
 

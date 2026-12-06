@@ -10,7 +10,9 @@ case "${1:-}" in
     ;;
   agent-mail)
     shift
-    cd "$ROOT/backend"
+    # The agent user runs this; outside backend/ it never reads the controller's protected .env (--url is required).
+    cd /
+    export PYTHONPATH="$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
     exec "$ROOT/backend/venv/bin/python" -m app.cli.agent_mail "$@"
     ;;
   -h|--help)

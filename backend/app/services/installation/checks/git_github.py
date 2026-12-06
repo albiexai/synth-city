@@ -319,10 +319,10 @@ def _matches(pattern: object, branch: str) -> bool | None:
     return None if compiled is None else compiled.match(branch) is not None
 
 
-def _filter_allows(branch: str, settings: object) -> bool | None:
-    """Whether a pull_request trigger's branch filter admits ``branch``; ``None`` when it cannot be decided."""
-    if not isinstance(settings, dict):
-        return True
+PULL_REQUEST_UPDATES = frozenset({"opened", "synchronize", "reopened"})  # GitHub's default activity types
+
+
+def _branch_allows(branch: str, settings: dict) -> bool | None:
     if "branches-ignore" in settings:
         ignored = [_matches(pattern, branch) for pattern in settings["branches-ignore"] or []]
         return None if None in ignored else not any(ignored)
@@ -335,6 +335,24 @@ def _filter_allows(branch: str, settings: object) -> bool | None:
         if matched:
             allowed = not pattern.startswith("!")
     return bool(allowed)
+
+
+def _filter_allows(branch: str, settings: object) -> bool | None:
+    """Whether a pull_request trigger runs when a pull request into ``branch`` is opened or updated; ``None`` when
+    it cannot be decided (a path filter depends on each pull request's files)."""
+    if not isinstance(settings, dict):
+        return True
+    types = settings.get("types")
+    if types is not None:
+        types = [types] if isinstance(types, str) else types
+        if not isinstance(types, list):
+            return None
+        if not PULL_REQUEST_UPDATES.intersection(str(kind) for kind in types):
+            return False
+    allowed = _branch_allows(branch, settings)
+    if allowed is not False and ("paths" in settings or "paths-ignore" in settings):
+        return None
+    return allowed
 
 
 def workflow_runs_on_pull_requests_into(document: object, branch: str) -> bool | None:
