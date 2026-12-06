@@ -86,7 +86,7 @@ def git(path, *args):
     subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
 
 
-def checkout_with_workflow(path: Path, branches: list[str] | None) -> str:
+def checkout_with_workflow(path: Path, branches: list[str] | str | None) -> str:
     (path / ".github/workflows").mkdir(parents=True)
     (path / ("README" if branches is None else ".github/workflows/ci.yml")).write_text(
         "on:\n  pull_request:\n    branches: " + json.dumps(branches) + "\njobs: {}\n", encoding="utf-8")
@@ -105,11 +105,12 @@ async def test_ci_on_base_per_scope(database, tmp_path):
                          repo_path=checkout_with_workflow(tmp_path / "b", ["develop"]))
     no_workflows = await team(database, base_ref="origin/main", repo_path=checkout_with_workflow(tmp_path / "c", None))
     no_checkout = await team(database, base_ref="origin/main")
+    scalar = await team(database, base_ref="origin/main", repo_path=checkout_with_workflow(tmp_path / "d", "main"))
 
     rows = by_subject(await git_github._ci_on_base(context(database, tmp_path)))
 
-    assert [rows[f"scope:{scope}"].state for scope in (passing, failing, no_workflows, no_checkout)] == [
-        "pass", "fail", "fail", "unknown"]
+    assert [rows[f"scope:{scope}"].state for scope in (passing, failing, no_workflows, no_checkout, scalar)] == [
+        "pass", "fail", "fail", "unknown", "pass"]
     assert rows[f"scope:{failing}"].evidence["branch"] == "main"
 
 
@@ -132,9 +133,12 @@ async def test_ci_on_base_per_scope(database, tmp_path):
     ({"pull_request": {"paths": ["docs/**"]}}, "main", None),
     ({"pull_request": {"paths-ignore": ["docs/**"]}}, "main", None),
     ({"pull_request": {"branches": ["develop"], "paths": ["docs/**"]}}, "main", False),
+    ({"pull_request": {"branches-ignore": "main"}}, "main", False),
+    ({"pull_request": {"branches": "main"}}, "main", True),
+    ({"pull_request": {"branches": {"main": None}}}, "main", None),
 ], ids=["any", "glob", "glob-one-segment", "negated", "ignored", "list", "push-only", "class-ignored", "plus",
         "optional", "undecidable", "closed-only", "labeled-only", "opened", "types-mapping", "paths", "paths-ignore",
-        "paths-on-excluded-branch"])
+        "paths-on-excluded-branch", "scalar-ignore", "scalar-branch", "branches-mapping"])
 def test_workflow_trigger_filters(triggers, branch, runs):
     assert git_github.workflow_runs_on_pull_requests_into({True: triggers}, branch) is runs
 
@@ -271,13 +275,36 @@ async def test_agent_token_rights_need_an_explicit_answer_for_the_agents(databas
                          ids=["wildcard", "wildcard-then-reset", "unreadable"])
 async def test_safe_directory_honours_resets_and_unreadable_config(database, tmp_path, monkeypatch, system, state):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(git_github, "_git_config_values", lambda *scope: system if scope == ("--system",) else [])
+    monkeypatch.setattr(git_github, "_git_config_values",
+                        lambda *scope, home=None: system if scope == ("--system",) else [])
     monkeypatch.setattr(git_github, "_owner", lambda path: -1)  # owned by another user
     await team(database, repo_path=str(tmp_path))
 
     [row] = await git_github._safe_directory(context(database, tmp_path))
 
     assert (row.subject, row.state) == (str(tmp_path), state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("included", "state"), [
+    ('[include]\n\tpath = ~/extra\n', "fail"),             # the included file resets the wildcard
+    ('[includeIf "gitdir:/elsewhere/"]\n\tpath = extra\n', "unknown"),  # depends on the workspace opened
+], ids=["included-reset", "conditional-include"])
+async def test_safe_directory_reads_included_config(database, tmp_path, monkeypatch, included, state):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[safe]\n\tdirectory = *\n" + included, encoding="utf-8")
+    (home / "extra").write_text("[safe]\n\tdirectory =\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    real = git_github._git_config_values
+    monkeypatch.setattr(git_github, "_git_config_values",  # the host's system config stays out of the fixture
+                        lambda *scope, home=None: [] if scope == ("--system",) else real(*scope, home=home))
+    monkeypatch.setattr(git_github, "_owner", lambda path: -1)
+    await team(database, repo_path=str(tmp_path))
+
+    [row] = await git_github._safe_directory(context(database, tmp_path))
+
+    assert row.state == state
 
 
 @pytest.mark.asyncio

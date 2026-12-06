@@ -134,16 +134,27 @@ async def _base_branch_name(ctx: CheckContext, item: Scope) -> tuple[str | None,
 
 # -- git.safe_directory ---------------------------------------------------------------------------------------
 
-def _git_config_values(*scope: str) -> list[str] | None:
-    """Every safe.directory value of one configuration source, in order, empty values included.
-
-    Git exits 1 when the key is absent; any other failure is unavailable evidence (``None``).
-    """
+def _git_config(args: tuple[str, ...], home: Path | None) -> subprocess.CompletedProcess | None:
     environment = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
+    if home is not None:
+        environment["HOME"] = str(home)  # '~' in an include path is that user's home
     try:
-        completed = subprocess.run(("git", "config", *scope, "--get-all", "safe.directory"),
-                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=3, env=environment)
+        return subprocess.run(("git", "config", *args), stdin=subprocess.DEVNULL, capture_output=True, timeout=3,
+                              env=environment)
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_config_values(*scope: str, home: Path | None = None) -> list[str] | None:
+    """Every safe.directory value of one configuration source and the files it includes, in order, empty values
+    included. Git exits 1 when the key is absent; any other failure is unavailable evidence (``None``). A conditional
+    include (``includeIf``) depends on the workspace being opened, so its presence is unavailable evidence too.
+    """
+    conditional = _git_config((*scope, "--includes", "--get-regexp", r"^includeif\."), home)
+    if conditional is None or conditional.returncode != 1:
+        return None
+    completed = _git_config((*scope, "--includes", "--get-all", "safe.directory"), home)
+    if completed is None:
         return None
     if completed.returncode == 1:
         return []
@@ -157,12 +168,13 @@ def _git_config_values(*scope: str) -> list[str] | None:
 
 def _protected_values(home: Path) -> list[str] | None:
     """The user's protected safe.directory values: system, then XDG global, then ~/.gitconfig."""
-    values = _git_config_values("--system")
+    values = _git_config_values("--system", home=home)
     for gitconfig in (home / ".config" / "git" / "config", home / ".gitconfig"):
         if values is None:
             return None
         if gitconfig.exists():
-            more = _git_config_values("--file", str(gitconfig)) if os.access(gitconfig, os.R_OK) else None
+            more = (_git_config_values("--file", str(gitconfig), home=home)
+                    if os.access(gitconfig, os.R_OK) else None)
             values = None if more is None else values + more
     return values
 
@@ -322,13 +334,27 @@ def _matches(pattern: object, branch: str) -> bool | None:
 PULL_REQUEST_UPDATES = frozenset({"opened", "synchronize", "reopened"})  # GitHub's default activity types
 
 
+def _patterns(value: object) -> list[str] | None:
+    """A branch filter as GitHub accepts it: one pattern or a list of them; ``None`` for any other shape."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return [str(pattern) for pattern in value] if isinstance(value, list) else None
+
+
 def _branch_allows(branch: str, settings: dict) -> bool | None:
     if "branches-ignore" in settings:
-        ignored = [_matches(pattern, branch) for pattern in settings["branches-ignore"] or []]
+        patterns = _patterns(settings["branches-ignore"])
+        if patterns is None:
+            return None
+        ignored = [_matches(pattern, branch) for pattern in patterns]
         return None if None in ignored else not any(ignored)
+    patterns = _patterns(settings.get("branches"))
+    if patterns is None:
+        return None
     allowed = None
-    for pattern in settings.get("branches") or ["**"]:
-        pattern = str(pattern)
+    for pattern in patterns or ["**"]:
         matched = _matches(pattern.removeprefix("!"), branch)
         if matched is None:
             return None
