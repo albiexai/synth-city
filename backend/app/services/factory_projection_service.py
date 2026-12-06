@@ -495,6 +495,7 @@ async def work_projections(db, rows, now, owner_positions=None):
         owner_members = members_by_slot.get(slot.id, []) if slot is not None else []
         member = owner_members[0] if len(owner_members) == 1 else None
         leader_slot = leaders.get(team.id)
+        team_leader_slot = leader_slot  # the current enabled Leader slot, before the approver override below
         leader_members = members_by_slot.get(leader_slot.id, []) if leader_slot else []
         leader_member = leader_members[0] if len(leader_members) == 1 else None
         designated_id = auth.pending_approval.leader_member_id if auth.pending_approval else item.ack_approver_member_id
@@ -541,7 +542,7 @@ async def work_projections(db, rows, now, owner_positions=None):
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
             waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state,
                             verifying=replace(verifying[item.id], owner_name=slot.display_name if slot else None,
-                                             leader_name=leader_slot.display_name if leader_slot else None)
+                                             leader_name=team_leader_slot.display_name if team_leader_slot else None)
                             if item.id in verifying else None, now=routing_time),
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,

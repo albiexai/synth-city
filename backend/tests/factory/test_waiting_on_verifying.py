@@ -14,11 +14,12 @@ from sqlalchemy import select
 
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubAttemptScopeRevision, GithubHeadReview, GithubRequiredCheckWatch,
-    GithubRevisionReview, GithubWorkItem, MailTeamMember, TeamGithubScope,
+    GithubRevisionReview, GithubWorkItem, GithubWorkspace, MailTeamMember, TeamGithubScope,
 )
 from app.services import factory_projection_service as projection
 from app.services.factory_delivery_policy import effective_policy
 from app.services.factory_verifying_wait import VerifyingFacts, explain_verifying, load_verifying_facts
+from app.services.github_approval_service import github_approval_service
 from app.services.github_ci_watch_service import _digest
 
 pytestmark = pytest.mark.invariant
@@ -34,8 +35,8 @@ def facts(**changes) -> VerifyingFacts:
     """Green checks and a current reviewer named on the watch who has not answered: the verifier is missing."""
     base = VerifyingFacts(head=HEAD, checks=tuple(GREEN), required=REQUIRED, observed_at=NOW - timedelta(seconds=30),
                           unreadable=False, bound_member_id=7, bound_current=True, bound_name="V1", changes_requested=False,
-                          head_accepted=(), head_declined=False, settled=(), open_accepted=(), draft=False,
-                          owner_name="B4", leader_name="L1")
+                          head_accepted=(), head_declined=False, settled=(), open_accepted=(), blocking_negative_review=False,
+                          draft=False, owner_name="B4", leader_name="L1")
     return replace(base, **changes)
 
 
@@ -73,7 +74,20 @@ BRANCHES = [
      {**ACCEPTED, "bound_member_id": 8, "bound_name": "V2"}, ("verifier", "verifier_acceptance_missing", "V2")),
     ("the head has no reviewer bound", NO_REVIEWER, ("verifier", "verifier_acceptance_missing", None)),
     ("the bound reviewer's acceptance waits for the Leader", {"open_accepted": ((7, True),)}, LEADER_SETTLES),
-    ("an open acceptance and no reviewer bound", {**NO_REVIEWER, "open_accepted": ((9, True),)}, LEADER_SETTLES),
+    ("an open acceptance and the binding was cleared", {**NO_REVIEWER, "open_accepted": ((9, True),)}, GONE),
+    ("a settlement outstanding comes before a head acceptance of the same reviewer", {**ACCEPTED, "open_accepted": ((7, True),)},
+     LEADER_SETTLES),
+    ("a settlement outstanding comes before a settled acceptance of the same reviewer",
+     {"settled": ((7, True),), "open_accepted": ((7, True),)}, LEADER_SETTLES),
+    ("an open negative review blocks the settlement", {"open_accepted": ((7, True),), "blocking_negative_review": True},
+     ("leader", "revision_negative_review_open", "L1")),
+    ("an open negative review blocks it after a head acceptance too",
+     {**ACCEPTED, "open_accepted": ((7, True),), "blocking_negative_review": True}, ("leader", "revision_negative_review_open", "L1")),
+    ("an open negative review changes nothing without a settlement outstanding", {"blocking_negative_review": True},
+     ("verifier", "verifier_acceptance_missing", "V1")),
+    ("an open negative review changes nothing after a head acceptance", {**ACCEPTED, "blocking_negative_review": True}, ACCEPTED_ROW),
+    ("a matched negative review still goes to the owner first",
+     {"open_accepted": ((7, True),), "blocking_negative_review": True, "changes_requested": True}, ("owner", "changes_requested", "B4")),
     ("another reviewer accepted at the head and the bound reviewer's acceptance waits",
      {"head_accepted": ((9, True),), "open_accepted": ((7, True),)}, LEADER_SETTLES),
     ("another reviewer accepted at the head and the bound reviewer's acceptance was settled",
@@ -140,6 +154,14 @@ MISSING = [
     ("the same two rows in the other order", {"checks": [GREEN[0], {**GREEN[1], "result": "pending"}, GREEN[1]]}, "checks_incomplete"),
     ("a check has a success row and a failure row", {"checks": [GREEN[0], GREEN[1], {**GREEN[1], "result": "failure"}]}, "checks_incomplete"),
     ("a row is not a required check", {"checks": [GREEN[0], {**GREEN[1], "name": "other"}]}, "checks_incomplete"),
+    ("a duplicated check, one row malformed and one pending", {"checks": [GREEN[0], {**GREEN[1], "result": ["x"]}, {**GREEN[1], "result": "pending"}]},
+     "checks_incomplete"),
+    ("the same rows in the other order", {"checks": [GREEN[0], {**GREEN[1], "result": "pending"}, {**GREEN[1], "result": ["x"]}]},
+     "checks_incomplete"),
+    ("a duplicated check, one row malformed and one failed", {"checks": [GREEN[0], {**GREEN[1], "result": {"a": 1}}, {**GREEN[1], "result": "failure"}]},
+     "checks_incomplete"),
+    ("the same rows with the failure first", {"checks": [GREEN[0], {**GREEN[1], "result": "failure"}, {**GREEN[1], "result": None}]},
+     "checks_incomplete"),
 ]
 
 
@@ -149,7 +171,7 @@ def test_a_fact_that_was_not_observed_is_not_a_known_result(case, changes, code)
 
 
 def test_a_distinct_check_decides_even_when_another_check_is_ambiguous():
-    ambiguous = [GREEN[1], {**GREEN[1], "result": "failure"}]
+    ambiguous = [{**GREEN[1], "result": ["x"]}, {**GREEN[1], "result": "failure"}]
     assert waits(checks=[{**GREEN[0], "result": "pending"}, *ambiguous]) == ("ci", "checks_running", None)
     assert waits(checks=[{**GREEN[0], "result": "failure"}, *ambiguous]) == ("owner", "checks_failing", "B4")
 
@@ -181,8 +203,10 @@ async def _world(store, db):
         head_sha=HEAD, owner_slot_id=item.owner_slot_id, policy_digest=_digest(effective_policy(item, scope)),
         reviewer_member_id=verifiers[0].member.id, checks=GREEN, observed_at=NOW, changed_at=NOW)
     db.add(watch)
+    workspace = GithubWorkspace(scope_id=scope.id, path=f"/private/world-{item.id}", leased_item_id=item.id, lease_token="lease-1", leased_at=NOW)
+    db.add(workspace)
     await db.flush()
-    return SimpleNamespace(item=item, scope=scope, team=team, watch=watch, v1=verifiers[0], v2=verifiers[1],
+    return SimpleNamespace(item=item, scope=scope, team=team, watch=watch, workspace=workspace, v1=verifiers[0], v2=verifiers[1],
                            owner_member=store.ids.members[2 * position + 1],
                            other_member=store.ids.members[2 * (1 - position) + 1])
 
@@ -192,25 +216,51 @@ def _review(w, verdict="accepted", *, member=None, pr=41, head=HEAD, nonce="nonc
         reviewer_member_id=member or w.v1.member.id, verdict=verdict, summary="s", evidence_url="https://github.com/x", status=status)
 
 
-def _revise(db, store, w, *, verdict="accepted", status="consumed", settled=True, submitted=HEAD, watch_pr=None, lease="h",
-            number=1, rev_item=None, reviewer=None):
-    """A scope revision 1 that is complete and submitted at the head, and a revision review of the bound reviewer."""
+LEASE = github_approval_service.lease_token_hash("lease-1")
+
+
+def _revise(db, store, w, *, verdict="accepted", status="consumed", settled=True, submitted=HEAD, watch_pr=None, lease=LEASE,
+            number=1, rev_item=None, reviewer=None, rev_status=None, phase="implementation", rev_slot=None, workspace=None,
+            negative=None, negative_status="active", review_lease=None):
+    """A scope revision 1 submitted at the head and a revision review.
+
+    A consumed review is settled and its revision completed; an active review belongs to a submitted revision.
+    `negative` adds a second review of the same revision that requires changes: "head" (another head) or "digest".
+    """
     async def make():
         w.item.active_scope_revision = 1
         w.watch.scope_revision = 1
         if watch_pr is not None:
             w.watch.pr_number = watch_pr
+        open_review = status == "active"
+        if workspace == "other":  # a real workspace that this item does not lease
+            other_workspace = GithubWorkspace(scope_id=w.scope.id, path=f"/private/other-{w.item.id}", leased_item_id=None, lease_token="lease-2")
+            db.add(other_workspace)
+            await db.flush()
+        else:
+            other_workspace = None
         revision = GithubAttemptScopeRevision(work_item_id=rev_item or w.item.id, dispatch_nonce="nonce-1", revision=number,
-            owner_slot_id=w.item.owner_slot_id, owner_member_id=w.owner_member, phase="implementation", execution_target="workspace",
+            owner_slot_id=rev_slot or w.item.owner_slot_id, owner_member_id=w.owner_member, phase=phase, execution_target="workspace",
             summary="s", allowed_paths=[], allowed_actions=[], allowed_commands=[], prohibited_actions=[], tool_fallbacks={},
             baseline_head_sha="b" * 40, baseline_tree_sha="c" * 40, originating_escalation_reason="x",
-            expected_workspace_id=store.ids.workspace, expected_lease_token_hash=lease, max_failed_heads=1, status="completed",
-            completed_at=NOW, submitted_head_sha=submitted)
+            expected_workspace_id=other_workspace.id if other_workspace else w.workspace.id, expected_lease_token_hash=lease, max_failed_heads=1,
+            status=rev_status or ("submitted" if open_review else "completed"),
+            completed_at=None if open_review or rev_status else NOW, submitted_head_sha=submitted)
         db.add(revision)
         await db.flush()
         db.add(GithubRevisionReview(work_item_id=w.item.id, revision_id=revision.id, watch_id=w.watch.id, dispatch_nonce="nonce-1",
-            head_sha=HEAD, reviewer_member_id=reviewer or w.v1.member.id, expected_lease_token_hash="h", verdict=verdict, summary="s",
+            head_sha=HEAD, reviewer_member_id=reviewer or w.v1.member.id, expected_lease_token_hash=review_lease or lease, verdict=verdict, summary="s",
             evidence_url="https://github.com/x", status=status, settled_by_member_id=7 if settled else None))
+        if negative:
+            other = "b" * 40
+            extra = GithubRequiredCheckWatch(work_item_id=w.item.id, dispatch_nonce="nonce-1", scope_revision=1, pr_number=41, head_sha=other,
+                owner_slot_id=w.item.owner_slot_id, policy_digest="other" if negative == "digest" else w.watch.policy_digest,
+                reviewer_member_id=w.v1.member.id, checks=GREEN, observed_at=NOW, changed_at=NOW)
+            db.add(extra)
+            await db.flush()
+            db.add(GithubRevisionReview(work_item_id=w.item.id, revision_id=revision.id, watch_id=extra.id, dispatch_nonce="nonce-1",
+                head_sha=other, reviewer_member_id=w.v1.member.id, expected_lease_token_hash=lease, verdict="changes_required",
+                summary="s", evidence_url="https://github.com/x", status=negative_status))
     return make()
 
 
@@ -277,17 +327,47 @@ STORED = [
     ("a settled acceptance from a verifier that is now disabled", _settled_then_disable, GONE_ROW),
     ("a revision review that nobody settled", lambda db, store, w: _revise(db, store, w, settled=False), VERIFIER_1),
     ("a settled acceptance for another submitted head", lambda db, store, w: _revise(db, store, w, submitted="b" * 40), VERIFIER_1),
-    ("a settled acceptance whose lease differs", lambda db, store, w: _revise(db, store, w, lease="other"), VERIFIER_1),
+    ("a settled acceptance whose lease differs", lambda db, store, w: _revise(db, store, w, lease="other", review_lease=LEASE), VERIFIER_1),
     ("a settled acceptance linked to another work item's revision",
      lambda db, store, w: _revise(db, store, w, rev_item=store.ids.by_status["dispatched"]), VERIFIER_1),
     ("an open acceptance of the bound verifier waits for the Leader", lambda db, store, w: _revise(db, store, w, **OPEN), UNSETTLED),
+    ("an open acceptance comes before a head acceptance of the same verifier",
+     lambda db, store, w: (db.add(_review(w)), _revise(db, store, w, **OPEN)), UNSETTLED),
     ("an open acceptance of the other verifier does not answer for the bound one",
      lambda db, store, w: _revise(db, store, w, reviewer=w.v2.member.id, **OPEN), VERIFIER_1),
     ("an open acceptance of a disabled bound verifier", lambda db, store, w: (_revise(db, store, w, **OPEN), _disable(w)), GONE_ROW),
+    ("an open acceptance and the binding was cleared", lambda db, store, w: (_revise(db, store, w, **OPEN), _set(w.watch, reviewer_member_id=None)),
+     GONE_ROW),
+    ("an open acceptance and the watch binds another verifier",
+     lambda db, store, w: (_revise(db, store, w, **OPEN), _set(w.watch, reviewer_member_id=w.v2.member.id)),
+     ("verifier", "verifier_acceptance_missing", "Verifier 2")),
+    ("an open acceptance of a superseded revision", lambda db, store, w: _revise(db, store, w, rev_status="superseded", **OPEN), VERIFIER_1),
+    ("an open acceptance of a completed revision", lambda db, store, w: _revise(db, store, w, rev_status="completed", **OPEN), VERIFIER_1),
+    ("an open acceptance of a diagnostic revision", lambda db, store, w: _revise(db, store, w, phase="diagnostic", **OPEN), VERIFIER_1),
+    ("an open acceptance of another owner slot's revision",
+     lambda db, store, w: _revise(db, store, w, rev_slot=w.v2.slot.id, **OPEN), VERIFIER_1),
+    ("an open acceptance submitted at another head", lambda db, store, w: _revise(db, store, w, submitted="b" * 40, **OPEN), VERIFIER_1),
+    ("an open acceptance for another workspace", lambda db, store, w: _revise(db, store, w, workspace="other", **OPEN), VERIFIER_1),
+    ("an open acceptance whose lease is not the workspace's", lambda db, store, w: _revise(db, store, w, lease="other", **OPEN), VERIFIER_1),
+    ("an open acceptance of another work item's revision",
+     lambda db, store, w: _revise(db, store, w, rev_item=store.ids.by_status["dispatched"], **OPEN), VERIFIER_1),
+    ("an open acceptance of another revision", lambda db, store, w: _revise(db, store, w, number=2, **OPEN), VERIFIER_1),
     ("a head accepted by the other verifier and the bound one settled", _head_by_other_and_settled_bound, ACCEPTED_ROW),
     ("a head accepted by the other verifier and the bound one still open", _head_by_other_and_open_bound, UNSETTLED),
+    ("an open acceptance and an incompatible negative review of another head",
+     lambda db, store, w: _revise(db, store, w, negative="head", **OPEN), ("leader", "revision_negative_review_open", None)),
+    ("an open acceptance and an incompatible negative review of another policy digest",
+     lambda db, store, w: _revise(db, store, w, negative="digest", **OPEN), ("leader", "revision_negative_review_open", None)),
+    ("an incompatible negative review that was withdrawn does not block",
+     lambda db, store, w: _revise(db, store, w, negative="head", negative_status="withdrawn", **OPEN), UNSETTLED),
+    ("an incompatible negative review that was consumed does not block",
+     lambda db, store, w: _revise(db, store, w, negative="head", negative_status="consumed", **OPEN), UNSETTLED),
+    ("an incompatible negative review of a completed revision is not an owner action", lambda db, store, w: _revise(db, store, w, negative="head",
+     verdict="accepted", status="consumed", settled=False), VERIFIER_1),
     ("an open revision review that requires changes", lambda db, store, w: _revise(db, store, w, verdict="changes_required", **OPEN),
      OWNER_CHANGES),
+    ("an open negative review of a superseded revision", lambda db, store, w: _revise(db, store, w, verdict="changes_required",
+     rev_status="superseded", **OPEN), VERIFIER_1),
     ("an open negative review of another submitted head", lambda db, store, w: _revise(db, store, w, verdict="changes_required",
      submitted="b" * 40, **OPEN), VERIFIER_1),
     ("an open negative review of another revision", lambda db, store, w: _revise(db, store, w, verdict="changes_required",
@@ -312,6 +392,12 @@ STORED = [
     ("a result that is an array", lambda db, store, w: _set(w.watch, checks=[GREEN[0], {**GREEN[1], "result": ["success"]}]), INCOMPLETE),
     ("a pending and a success row for one check", lambda db, store, w: _set(w.watch, checks=[*GREEN, PENDING_E2E]), INCOMPLETE),
     ("the same two rows in the other order", lambda db, store, w: _set(w.watch, checks=[GREEN[0], PENDING_E2E, GREEN[1]]), INCOMPLETE),
+    ("a duplicated check with a malformed row and a pending row", lambda db, store, w: _set(w.watch,
+     checks=[GREEN[0], {**GREEN[1], "result": ["x"]}, PENDING_E2E]), INCOMPLETE),
+    ("a duplicated check with a malformed row and a failed row", lambda db, store, w: _set(w.watch,
+     checks=[GREEN[0], {**GREEN[1], "result": "failure"}, {**GREEN[1], "result": {"a": 1}}]), INCOMPLETE),
+    ("a distinct failed check next to an ambiguous one", lambda db, store, w: _set(w.watch,
+     checks=[{**GREEN[0], "result": "failure"}, GREEN[1], PENDING_E2E]), ("owner", "checks_failing", None)),
     # Known owner actions and drafts.
     ("changes requested while the observation is out of date",
      lambda db, store, w: (db.add(_review(w, "changes_required")), _set(w.watch, observed_at=NOW - timedelta(hours=1))), OWNER_CHANGES),
@@ -388,6 +474,30 @@ async def test_malformed_stored_checks_never_make_the_work_item_unavailable(fact
 
 
 @pytest.mark.asyncio
+async def test_a_changed_team_leader_is_the_name_of_a_leader_action(factory_client, factory_store):
+    async with factory_store.maker() as db:
+        world = await _world(factory_store, db)
+        world.item.updated_at = NOW
+        world.watch.observed_at = projection.utc_now().replace(tzinfo=None)
+        former = AgentTeamSlot(preset_id=world.team.id, position=20, display_name="Former Leader", role="Leader", provider="codex-cli",
+                               repo_id="fixture", repo_name="shared", repo_path="/x", launch_options={})
+        db.add(former)
+        await db.flush()
+        member = MailTeamMember(identity_key=f"former-{former.id}", repo_id="fixture", repo_name="shared", repo_path="/x",
+            display_name="Former Leader", participant_kind="team_slot", team_preset_id=world.team.id, team_slot_id=former.id)
+        db.add(member)
+        await db.flush()
+        world.item.ack_approver_member_id = member.id  # the Leader who approved the plan is no longer the team's Leader
+        _disable(world)  # the assigned verifier can no longer act, so the Leader must assign another
+        await db.commit()
+        item_id, former_slot = world.item.id, former.id
+        leader_slot = world.team.leader_slot_id
+    body = (await factory_client.get(f"/api/v1/factory/work-items/{item_id}")).json()["work_item"]
+    assert (body["waiting"]["actor"], body["waiting"]["reason_code"]) == ("leader", "reviewer_unavailable")
+    assert body["waiting"]["name"] == "Leader" and body["approver"]["slot_id"] == former_slot != leader_slot
+
+
+@pytest.mark.asyncio
 async def test_the_loader_reads_a_constant_number_of_batches_for_any_number_of_items(factory_store):
     async with factory_store.maker() as db:
         world = await _world(factory_store, db)
@@ -405,4 +515,4 @@ async def test_the_loader_reads_a_constant_number_of_batches_for_any_number_of_i
             factory_store.statements.clear()
             assert world.item.id in await load_verifying_facts(db, rows, NOW)
             counts.append(len(factory_store.statements))
-        assert counts[0] == counts[1] <= 6
+        assert counts[0] == counts[1] <= 8
