@@ -5,10 +5,13 @@ from datetime import datetime
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import Request
 
+from app.config import settings
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser
+from app.services import factory_audit_service as audit
 from app.services.campaign_finish_service import _require_director
-from app.services.factory_audit_service import derive_actor
+from app.services.principal import current_principal, operator_key_source
 from tests.users.test_single_user_unchanged import migrated_legacy_fixture
 from tests.users.test_team_directors_api import PRESETS, seed_directed_team
 from tests.users.test_users_api import OPERATOR, acting_as, policy_events, seed_user
@@ -33,7 +36,38 @@ async def test_operator_key_write_records_the_bootstrap_user(user_client, user_s
             "operator", "shared-operator-credential", "api",
         )
         _require_director({"actor_kind": record.actor_kind, "actor_user_id": record.actor_user_id})
-    assert derive_actor(actor_kind="operator").get("actor_user_id") is None
+    assert audit.derive_actor(actor_kind="operator").get("actor_user_id") is None
+
+
+async def test_bootstrap_audit_attribution_survives_request_rollback(user_store, monkeypatch):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR["X-Synth-City-Operator-Token"])
+    request = Request({"type": "http", "headers": [(key.lower().encode(), value.encode())
+                                                   for key, value in OPERATOR.items()]})
+    async with user_store() as db:
+        principal = await operator_key_source(request, db)
+        assert principal is not None
+        token = current_principal.set(principal)
+        try:
+            actor = audit.derive_actor(actor_kind="operator", via="api")
+            assert actor["actor_user_id"] == principal.user_id
+            await db.rollback()
+            replacement = await seed_user(db, "unrelated-user")
+            assert replacement.id == principal.user_id
+            await audit.record_observation(
+                db, event_kind="policy_change", source="rollback-fixture", occurred_at=datetime(2026, 12, 6),
+                actor=actor, action_outcome="rejected",
+            )
+        finally:
+            current_principal.reset(token)
+
+    async with user_store() as db:
+        [record] = (await db.scalars(select(FactoryAuditEvent))).all()
+        bootstrap_id = await db.scalar(select(FactoryUser.id).where(FactoryUser.is_bootstrap.is_(True)))
+        assert bootstrap_id is not None and bootstrap_id != principal.user_id
+        assert record.actor_user_id == bootstrap_id
+        assert (record.action_outcome, record.actor_kind, record.actor_reference, record.via) == (
+            "rejected", "operator", "shared-operator-credential", "api",
+        )
 
 
 async def test_director_change_records_acting_and_subject_users(user_client, user_store):

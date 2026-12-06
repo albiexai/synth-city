@@ -147,7 +147,7 @@ async def test_probe_skips_unprobed_holders(tmp_path):
     run = await _run(tmp_path, _CONFIGURED_KEY)
     authority = probe.load_route_authority()
 
-    never = {probe.concrete(path, frozenset(p for kind, p in entry.targets if kind == "pane"))
+    never = {probe.concrete(path, frozenset(p for kind, p in entry.targets if kind in {"pane", "pane_session"}))
              for (method, path), entry in authority.items()
              if entry.inline or entry.holder not in probe.PROBED_HOLDERS or probe.excluded(path)}
     requested = {path for _method, path, *_rest in run["sent"]}
@@ -165,7 +165,7 @@ async def test_probe_uses_the_safe_pane_target(tmp_path):
 
     checked = set()
     for (method, path), entry in probe.load_route_authority().items():
-        panes = {parameter for kind, parameter in entry.targets if kind == "pane"}
+        panes = {parameter for kind, parameter in entry.targets if kind in {"pane", "pane_session"}}
         if not panes or entry.inline or entry.holder not in probe.PROBED_HOLDERS or probe.excluded(path):
             continue
         safe = re.sub(r"\{([^}:]+)(?::[^}]*)?\}",

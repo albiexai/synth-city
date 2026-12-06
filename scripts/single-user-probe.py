@@ -193,7 +193,7 @@ async def run_probe(client: httpx.AsyncClient, route_authority=None) -> dict:
         elif reason := excluded(path):
             skip(method, path, f"skipped: excluded: {reason}")
         else:
-            panes = frozenset(parameter for kind, parameter in authority.targets if kind == "pane")
+            panes = frozenset(parameter for kind, parameter in authority.targets if kind in {"pane", "pane_session"})
             await record(method, path, concrete(path, panes), (None, WRONG_KEY))
 
     return {

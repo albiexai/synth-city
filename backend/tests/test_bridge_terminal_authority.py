@@ -14,8 +14,10 @@ from app.main import app
 from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.cc_bridge import router as cc_bridge
 from app.models.database import AgentPaneBinding, MailAgentSession, MailTeamMember
+from app.services.agent_bridge import spawn
 from app.services.agent_mail_service import agent_mail_service
 from app.services.cc_bridge.pty_relay import PtyRelay
+from app.services.team_targets import BoundPaneSession
 from app.utils import peer_process
 from tests.users.test_team_directors_api import seed_directed_team
 from tests.users.test_users_api import OPERATOR, acting_as, refusal, seed_user
@@ -127,7 +129,7 @@ async def test_team_director_needs_admin_for_interactive_ticket(namespace, user_
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["same-team", "other-team", "unbound", "stale", "unreadable", "changed"])
+@pytest.mark.parametrize("case", ["same-team", "other-team", "unbound", "stale", "dead", "unreadable", "changed"])
 async def test_director_kill_requires_all_panes_in_their_team(case, user_client, user_store, monkeypatch):
     async with user_store.begin() as db:
         director = await seed_user(db, "kill-director")
@@ -139,7 +141,8 @@ async def test_director_kill_requires_all_panes_in_their_team(case, user_client,
             db.add(AgentPaneBinding(preset_id=other.id if case == "other-team" else team.id,
                                     pane_pid=120, pane_proc_start="20"))
 
-    panes = "$4\tdeck\t0.0\t%10\t110\t0\n$4\tdeck\t1.0\t%20\t120\t0\n"
+    second_pane_dead = 1 if case == "dead" else 0
+    panes = f"$4\tdeck\t0.0\t%10\t110\t0\n$4\tdeck\t1.0\t%20\t120\t{second_pane_dead}\n"
     observations = 0
 
     def fake_inventory(*args):
@@ -177,6 +180,28 @@ async def test_director_kill_requires_all_panes_in_their_team(case, user_client,
         if case != "changed":
             assert (await user_client.delete(path, headers=acting_as(admin.id))).json() == {"killed": True}
             assert killed == ["deck"]
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("matching_metadata", [True, False], ids=["matching", "stale"])
+def test_authorized_session_kill_cleans_only_the_matching_worktree(monkeypatch, matching_metadata):
+    session = BoundPaneSession("$4", "deck", 1, frozenset({("%10", 110, "10")}))
+    pane_id, pane_pid = ("%10", 110) if matching_metadata else ("%20", 120)
+    metadata = {"pane_id": pane_id, "pane_pid": pane_pid, "provider": "claude-code", "mode": "worktree",
+                "directory": "/fixture/repo", "worktree_name": "fixture-worktree"}
+    monkeypatch.setattr(spawn, "_spawned_sessions", {"deck": metadata})
+    commands = []
+
+    def fake_run(argv, **kwargs):
+        commands.append(argv)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    assert spawn.kill_session("deck", cleanup_worktree=True, authorized_session=session) == {"killed": True}
+    expected = [["tmux", "kill-session", "-t", "$4"]]
+    if matching_metadata:
+        expected.append(["git", "-C", "/fixture/repo", "worktree", "remove", "fixture-worktree", "--force"])
+    assert commands == expected
 
 
 @pytest.mark.invariant
