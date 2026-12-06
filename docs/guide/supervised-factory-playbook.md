@@ -1,6 +1,6 @@
 # Supervised factory playbook
 
-Use this playbook when an operator delegates a GitHub backlog to a supervising agent and a Albiex Synth City team. It covers preparation, autonomous delivery, independent review, maintenance, recovery and completion.
+Use this playbook when an operator delegates a GitHub backlog to a supervising agent and an Albiex Synth City team. It covers preparation, autonomous delivery, independent review, maintenance, recovery and completion.
 
 This process comes from the product reposition work. Check the installed version before using a command, because routes and fields change between releases. Team names, issue numbers, model choices and machine paths are campaign settings.
 
@@ -190,7 +190,7 @@ These names are examples. Save the real paths. Check read and write access under
 
 When the controller and the native sessions run as different OS users, git refuses a repository that another user owns. Add each checkout to that user's `safe.directory` list: the controller's list for the primary checkout and slot workspaces, and the native user's list for the dispatch workspaces. Then confirm that every slot reports the same repository identity as the scope. If the identities differ, dispatch cannot match the slots to the scope. After you correct the ownership, save each slot's repository path again so that Synth City recomputes the identity.
 
-Register one dispatch workspace for each concurrent item with `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces`. Use a path that is a direct sibling of the primary checkout of the repository scope. The controller provisions the worktree. A scope without dispatchable workspaces dispatches nothing, and its items stay `pending` without an error. Separate directories alone do not isolate credentials or the operator token from same-user processes.
+Enabling a repository scope (or raising `max_concurrent_dispatched`) automatically provisions up to `max_concurrent_dispatched` sibling dispatch workspaces (`dispatch-1`, `dispatch-2`, …) beside the primary checkout. To pre-create or adopt a specific sibling worktree by hand, register it with `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces` using a path that is a direct sibling of the primary checkout. A scope without dispatchable workspaces dispatches nothing, and its items stay `pending` (`queued_no_workspace`) without an error. Separate directories alone do not isolate credentials or the operator token from same-user processes.
 
 Schedule shared-file edits. Set host limits for heavy suites, builds and browser workloads. Agent count is not build concurrency. Use an enforceable shared lock where required; lightweight checks can remain parallel.
 
@@ -224,8 +224,7 @@ Before enabling intake:
 - Check the launch result. Synth City prepares Claude and Codex workspace trust before team spawn. It preserves other configuration entries.
   Claude trust uses the primary checkout. Inaccessible native configuration stops launch.
 - Check native activity before admitting work. Synth City assigns new Claude sessions a UUID and saves it for later resume.
-  Synth City captures a new Codex rollout ID from its bound process. Until that process resumes the ID, activity reports `restart_needed_for_observation`.
-  Restart that Codex session through Synth City after the ID is saved. If capture is unavailable, use the documented progress-report policy.
+  For a plain-launched Codex session, Synth City captures the new rollout ID from the bound process, saves it to the slot in `resume` mode, and observes native activity on that session directly. Non-plain Codex starts without a pinned rollout ID (as well as Muse Code and Antigravity CLI sessions captured on first launch) report `restart_needed_for_observation` until restarted through Synth City. If capture is unavailable, use the documented progress-report policy.
   Do not admit work with `session_mismatch`. Unknown activity does not renew owner contact or prove that work stopped.
 - Check the conversation, native process lifetime, tmux pane, working directory and workspace ownership.
 - Configure supervision for the actual preset, slots and supported native event formats. Confirm that it survives the supervisor's interactive turn.
@@ -550,7 +549,7 @@ For Synth City releases, follow [Documentation publishing](https://github.com/al
 After the outcome is verified:
 
 1. Record final sources, checks, evidence limits and rollback in the parent issue.
-2. Confirm completed issues are closed. A PR body with `Closes #N` closes its issue only when the PR merges to the default branch. Synth City does not close issues. Reconcile the Leader's assessments and operator actions.
+2. Confirm completed issues are closed. Under Auto merge policy, Synth City queues a comment with the PR and merge commit SHA and closes merged code issues automatically; under Human merge policy, Synth City does not close issues (GitHub closes them via `Closes #N` only when a PR merges into the default branch). Close any remaining completed issues and reconcile the Leader's assessments and operator actions.
 3. Confirm no active implementations, pending authority or leased work remains.
 4. Disable completed team dispatch and repository intake. Disarm its dedicated watcher as appropriate. Leave unrelated teams unchanged.
 5. State which services, previews and native sessions remain running. Stop sessions through supported controls when requested or planned.
@@ -636,7 +635,7 @@ Private evidence references: [protected paths; no secret values].
 
 ## Use the companion skill
 
-The repository contains `skills/synth-city-supervisor/SKILL.md`. It was `skills/deck-factory-supervisor/` before; a short pointer stays at that old path for one release. For the daily work (the check-in, the merge audit, splitting an issue and recovery), use the [Supervisor guide](/guide/supervisor-guide). Give that directory to the supervising harness through its supported skill loader. Keep the Synth City source checkout available: the skill reads this playbook from that checkout rather than keeping another copy.
+The repository contains `skills/synth-city-supervisor/SKILL.md`. A short compatibility pointer also remains at the legacy path `skills/deck-factory-supervisor/`. For the daily work (the check-in, the merge audit, splitting an issue and recovery), use the [Supervisor guide](/guide/supervisor-guide). Give that directory to the supervising harness through its supported skill loader. Keep the Synth City source checkout available: the skill reads this playbook from that checkout rather than keeping another copy.
 
 For Claude Code, the current Synth City skill documentation lists `.claude/skills/` and `~/.claude/skills/`. For Codex, the skill authoring convention uses `~/.codex/skills/`. Other harnesses can use their own loader or an explicit instruction to read the skill file. Installation and invocation differ; confirm the installed harness's behavior. Synth City’s native Skills page is not a universal installer for every harness.
 
