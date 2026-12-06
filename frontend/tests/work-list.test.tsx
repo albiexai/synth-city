@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkPage } from "../src/features/factory/pages/WorkPage";
 import { resetFactoryReads } from "../src/features/factory/reads";
+import { waitingPhrase } from "../src/features/factory/waitingActor";
 import { clearOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import work from "./fixtures/factory/v1-p04/work-items.json";
 import workItem from "./fixtures/factory/v1-p04/work-item.json";
@@ -74,7 +75,7 @@ describe("compact Work list", () => { // invariant
     renderRoute(<WorkPage />, "/work");
     await settle();
     const active = first.items[0];
-    expect(screen.getByText(`Waiting for ${active.waiting!.actor === "leader" ? "Leader" : active.waiting!.actor}: ${active.waiting!.summary}`)).toBeInTheDocument();
+    expect(screen.getByText(waitingPhrase(active.waiting!))).toBeInTheDocument();
     const noWaiter = structuredClone(first);
     noWaiter.items[0].waiting = null;
     cleanup();

@@ -219,9 +219,10 @@ export type SessionAssociation = {
 };
 
 export type WaitingActor = {
-  actor: "owner" | "leader" | "operator" | "human" | "unknown";
+  actor: "owner" | "leader" | "operator" | "human" | "ci" | "verifier" | "unknown";
   reason_code: string;
   summary: string;
+  name?: string;
 };
 
 export type WorkPolicy = {

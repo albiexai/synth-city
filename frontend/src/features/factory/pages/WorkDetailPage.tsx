@@ -13,7 +13,7 @@ import { SplitParts, StateText } from "../components/WorkTable";
 import { factoryQuery, isCampaignId } from "../filterHelpers";
 import { useObservation } from "../reads";
 import { ownerSessionEvidence, useNow } from "../sessionEvidence";
-import { waitingActorLabel } from "../waitingActor";
+import { waitingPhrase } from "../waitingActor";
 
 export function WorkDetailPage() {
   const { workItemId } = useParams();
@@ -57,10 +57,7 @@ export function WorkDetailPage() {
             <PlanRefusalNotice refusal={w.item.plan_refusal} />
             <SplitParts work={w} />
             {w.waiting && !w.display_state && (
-              <p>
-                Waiting for {waitingActorLabel(w.waiting.actor)}
-                : {w.waiting.summary}
-              </p>
+              <p>{waitingPhrase(w.waiting)}</p>
             )}
             {w.item.dispatch_status === "completed" && (
               <p>
