@@ -5,6 +5,16 @@ import 'package:flutter/material.dart';
 import 'read_scaffold.dart' show localStamp;
 import 'visible_refresh.dart' show VisibleRefresh;
 
+String compactLocalTime(BuildContext context, DateTime instant) {
+  final local = MaterialLocalizations.of(context);
+  final time = instant.toLocal();
+  final clock = local.formatTimeOfDay(
+    TimeOfDay.fromDateTime(time),
+    alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+  );
+  return '${local.formatCompactDate(time)}, $clock';
+}
+
 /// The Overview's first observation-age bucket is less than one minute old.
 /// A controller timestamp ahead of the device cannot establish freshness.
 bool isRecentObservation(Duration age) => !age.isNegative && age.inMinutes == 0;

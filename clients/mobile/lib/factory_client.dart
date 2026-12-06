@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 
 part 'attention_models.dart';
 part 'campaign_models.dart';
+part 'retrospective_models.dart';
 part 'team_models.dart';
 part 'terminal_watch.dart';
 part 'work_items.dart';
@@ -291,6 +292,29 @@ final class FactoryClient {
       },
     );
     return CampaignPage._decode(envelope.data, status);
+  }
+
+  Future<CampaignHealth> campaignHealth(Uri origin, Campaign campaign) async {
+    // The health route can start a live snapshot build for unfinished campaigns.
+    if (campaign.status != CampaignStatus.finished) {
+      throw const FactoryReadException();
+    }
+    return CampaignHealth._decode(
+      await _getJson(origin, '/api/v1/factory/campaigns/${campaign.id}/health'),
+      campaign.id,
+    );
+  }
+
+  Future<CampaignPace?> campaignPace(Uri origin, Campaign campaign) async {
+    if (campaign.status != CampaignStatus.finished) {
+      throw const FactoryReadException();
+    }
+    return CampaignPace._decode(
+      await _getJson(
+        origin,
+        '/api/v1/agent-teams/campaigns/${campaign.id}/pace-summary',
+      ),
+    );
   }
 
   static const _workPath = '/api/v1/factory/work-items';

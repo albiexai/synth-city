@@ -10,6 +10,7 @@ import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 
 import 'overflow_actions.dart';
+import 'retrospective_fixture.dart';
 
 const _path = '/api/v1/factory/campaigns';
 const _overview = '/api/v1/factory/overview';
@@ -141,7 +142,131 @@ Future<void> _overviewApp(WidgetTester t, _Wire wire) async {
   await t.pump();
 }
 
+_Wire _finishedWire({bool shell = false}) => _Wire()..replies.addAll([
+  if (shell) ...[_counts(), _page([])],
+  _page([], live: 0, finished: 1),
+  _page([_row(id: 9, status: 'finished', source: 'frozen')], live: 0, finished: 1, finishedPage: true),
+]);
+
+Future<void> _openRetro(WidgetTester t) async {
+  final action = find.byKey(const ValueKey('open-retrospective-9'));
+  await t.ensureVisible(action);
+  await t.tap(action);
+  await t.pumpAndSettle();
+}
+
 void main() {
+  const healthPath = '/api/v1/factory/campaigns/9/health';
+  const pacePath = '/api/v1/agent-teams/campaigns/9/pace-summary';
+
+  testWidgets('active, finishing and unknown cards have no retrospective action or reads', (t) async {
+    final wire = _Wire()..replies.add(_page([
+      _row(), _row(id: 2, status: 'finishing'), _row(id: 3, status: 'future'),
+    ]));
+    await _screen(t, wire);
+    await t.scrollUntilVisible(find.text('Unknown'), 200);
+    expect(find.text('View retrospective', skipOffstage: false), findsNothing);
+    expect(wire.visits.map((u) => u.path), [_path]);
+  });
+
+  testWidgets('finished records are read on demand; missing pace does not erase frozen timing', (t) async {
+    final wire = _finishedWire()..replies.addAll([
+      _ok(finalHealth(_asOf)), _ok(storedPace(_asOf)),
+      _ok({...finalHealth(_asOf), 'item_time': {'timed': 0, 'items': 0}}), _ok(storedPace(_asOf, recorded: false)),
+      _ok(finalHealth(_asOf, recorded: false)), _ok(storedPace(_asOf, recorded: false)),
+    ]);
+    await _screen(t, wire);
+    expect(wire.visits.map((u) => u.path), [_path, _path]);
+    final target = find.bySemanticsLabel('View retrospective for release');
+    expect(t.getSize(target).height, greaterThanOrEqualTo(48));
+    await _openRetro(t);
+    expect(find.text('4 of 6 items timed'), findsOneWidget);
+    final order = t.semantics.simulatedAccessibilityTraversal()
+        .map((node) => node.getSemanticsData().label).join('\n');
+    expect(order, matches(RegExp(
+      'Final snapshot.*4 of 6 items timed.*Pace summary.*Release coordinator.*Most of the wait came before dispatch.*The median queue wait',
+      dotAll: true,
+    )));
+    expect(t.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value, 4/6);
+    expect(find.text('Recorded cost: \$4.82 (partial coverage)'), findsOneWidget);
+    expect(find.text('Snapshot v1 · a newer snapshot exists'), findsOneWidget);
+    final quote = find.text('Median queue wait: 9.0 minutes · partial coverage · n=5');
+    await t.ensureVisible(quote);
+    expect(quote, findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('0 of 0 items timed'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(find.text('Not recorded'), findsOneWidget);
+    expect(quote, findsNothing);
+    await refreshVisible(t);
+    expect(find.text('No final snapshot or pace summary was stored for this campaign.'), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(find.text('Campaigns'), findsOneWidget);
+    expect(wire.visits.skip(2).map((u) => u.path), [healthPath, pacePath, healthPath, pacePath, healthPath, pacePath]);
+  });
+
+  testWidgets('Back while health is pending never starts the pace read', (t) async {
+    final pending = Completer<FactoryResponse>();
+    final wire = _finishedWire()..replies.add(pending.future);
+    await _screen(t, wire);
+    final open = find.byKey(const ValueKey('open-retrospective-9'));
+    await t.ensureVisible(open);
+    await t.tap(open);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    expect(wire.visits.last.path, healthPath);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    pending.complete(_ok(finalHealth(_asOf)));
+    await t.pump();
+    expect(wire.visits.map((u) => u.path), [_path, _path, healthPath]);
+  });
+
+  testWidgets('429 pauses both reads and never presents an unavailable read as Not recorded', (t) async {
+    final wire = _finishedWire()..replies.addAll([
+      _ok(finalHealth(_asOf)), const FactoryResponse(429, [], retryAfter: '60'),
+      _ok(finalHealth(_asOf)), _ok(storedPace(_asOf)),
+      const FactoryResponse(503, []),
+    ]);
+    await _screen(t, wire);
+    await _openRetro(t);
+    expect(find.text('Retrospective unavailable'), findsOneWidget);
+    expect(find.text('Not recorded'), findsNothing);
+    await expectRefreshDisabled(t);
+    await t.pump(const Duration(seconds: 30));
+    expect(wire.visits.length, 4);
+    await t.pump(const Duration(seconds: 30));
+    await t.pumpAndSettle();
+    expect(find.text('4 of 6 items timed'), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('Stale · refresh failed'), findsOneWidget);
+    expect(find.text('4 of 6 items timed'), findsOneWidget);
+    expect(wire.visits.skip(2).map((u) => u.path), [healthPath, pacePath, healthPath, pacePath, healthPath]);
+  });
+
+  for (final deniedOn in [healthPath, pacePath]) {
+    testWidgets('401 at $deniedOn clears every route and stops polling', (t) async {
+      final wire = _finishedWire(shell: true)..replies.addAll([
+        _ok(finalHealth(_asOf)), _ok(storedPace(_asOf)),
+        if (deniedOn == pacePath) _ok(finalHealth(_asOf)),
+        const FactoryResponse(401, []),
+      ]);
+      await _overviewApp(t, wire);
+      await _openRetro(t);
+      expect(find.text('4 of 6 items timed'), findsOneWidget);
+      await refreshVisible(t);
+      expect(find.text('Sign-in required'), findsOneWidget);
+      expect(find.textContaining('Release crew', skipOffstage: false), findsNothing);
+      expect(find.text('4 of 6 items timed', skipOffstage: false), findsNothing);
+      final count = wire.visits.length;
+      expect(wire.visits.last.path, deniedOn);
+      await t.tap(find.byKey(const ValueKey('nav-campaigns')));
+      await t.pump(const Duration(minutes: 2));
+      expect(wire.visits.length, count);
+    });
+  }
+
   for (final (raw, title, kind) in [
     ('milestone:Sample release', 'Sample release', 'Milestone'),
     ('label:platform:android', 'platform:android', 'Label'),
