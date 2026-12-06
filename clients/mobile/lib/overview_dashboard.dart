@@ -6,7 +6,7 @@ import 'campaign_headline.dart';
 import 'overview_status_strip.dart';
 import 'overview_controller.dart';
 import 'read_components.dart';
-import 'read_scaffold.dart' show ReadRefreshIndicator, localStamp;
+import 'read_scaffold.dart' show ReadRefreshIndicator;
 import 'relative_time.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart' show workCategoryLabels;
@@ -39,7 +39,7 @@ class OverviewDashboard extends StatelessWidget {
       final canRefresh = controller.canRefresh && !limited;
       Future<void> refresh() => VisibleRefresh.manual(context);
       final rateMessage = limited
-          ? 'Rate limited · retry after ${localStamp(controller.now().add(wait))} (local)'
+          ? 'Rate limited · retry after ${compactLocalTime(context, controller.now().add(wait))} (local)'
           : null;
       final cachedMessage = controller.status == OverviewStatus.stale
           ? 'Refresh failed. Showing the last overview.'

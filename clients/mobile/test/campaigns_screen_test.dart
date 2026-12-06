@@ -8,6 +8,7 @@ import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/campaigns_screen.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'overflow_actions.dart';
 import 'retrospective_fixture.dart';
@@ -101,13 +102,8 @@ _Json _row({
   'repositories_unknown_reason': null,
 };
 
-String _cardDate(WidgetTester t, String iso) {
-  final time = DateTime.parse(iso).toLocal();
-  final local = MaterialLocalizations.of(
-    t.element(find.byType(CampaignsScreen)),
-  );
-  return '${local.formatCompactDate(time)}, ${local.formatTimeOfDay(TimeOfDay.fromDateTime(time))}';
-}
+String _cardDate(WidgetTester t, String iso) =>
+    compactLocalTime(t.element(find.byType(CampaignsScreen)), DateTime.parse(iso));
 
 Future<void> _screen(
   WidgetTester t,

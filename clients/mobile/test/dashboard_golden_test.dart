@@ -350,6 +350,14 @@ void main() {
               await t.ensureVisible(open);
               await tap(open);
               expect(find.text(screen == 'not_recorded' ? 'Not recorded' : '4 of 6 items timed'), findsOneWidget);
+              if (screen == 'retrospective') {
+                // Check the text as well as the pixels: accepting a new golden
+                // must never reintroduce an ambiguous date in either record.
+                for (final prefix in ['As of ', 'Release coordinator · ']) {
+                  expect(find.textContaining('${prefix}Fri, Dec 4, 2026'), findsOneWidget);
+                }
+                expect(find.textContaining(RegExp(r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b')), findsNothing);
+              }
             } else {
               expect(open, findsOneWidget);
             }

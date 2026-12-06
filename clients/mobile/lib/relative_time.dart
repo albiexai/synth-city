@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import 'read_scaffold.dart' show localStamp;
 import 'visible_refresh.dart' show VisibleRefresh;
 
 String compactLocalTime(BuildContext context, DateTime instant) {
@@ -12,7 +11,8 @@ String compactLocalTime(BuildContext context, DateTime instant) {
     TimeOfDay.fromDateTime(time),
     alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
   );
-  return '${local.formatCompactDate(time)}, $clock';
+  // Material's medium date spells out the month but omits the year.
+  return '${local.formatMediumDate(time)}, ${local.formatYear(time)}, $clock';
 }
 
 /// The Overview's first observation-age bucket is less than one minute old.
@@ -153,7 +153,7 @@ class RelativeEventTime extends StatelessWidget {
   Widget build(BuildContext context) {
     final offset = time.toLocal().timeZoneOffset;
     String pad(int n) => n.abs().toString().padLeft(2, '0');
-    final absolute = '${localStamp(time)} UTC${offset.isNegative ? '-' : '+'}'
+    final absolute = '${compactLocalTime(context, time)} UTC${offset.isNegative ? '-' : '+'}'
         '${pad(offset.inHours)}:${pad(offset.inMinutes.abs() % 60)}';
     return ReadAgeClock(
       time: time,
@@ -210,7 +210,7 @@ class RelativeTimeLabel extends StatelessWidget {
     final relative = age.isNegative
         ? (_observation ? 'Controller time is ahead' : 'Read time is ahead')
         : '$verb ${_relativeAge(age)}';
-    final absolute = '$description: ${localStamp(time)} (local)';
+    final absolute = '$description: ${compactLocalTime(context, time)} (local)';
     final theme = Theme.of(context);
     return Semantics(
       container: true,
