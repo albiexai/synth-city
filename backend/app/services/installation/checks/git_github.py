@@ -335,12 +335,14 @@ PULL_REQUEST_UPDATES = frozenset({"opened", "synchronize", "reopened"})  # GitHu
 
 
 def _patterns(value: object) -> list[str] | None:
-    """A branch filter as GitHub accepts it: one pattern or a list of them; ``None`` for any other shape."""
+    """A branch filter as GitHub accepts it: one non-empty pattern or a list of them; ``None`` for any other shape,
+    including a list with one malformed entry, so a partly valid filter never gives a positive reading."""
     if value is None:
         return []
-    if isinstance(value, str):
-        return [value]
-    return [str(pattern) for pattern in value] if isinstance(value, list) else None
+    patterns = [value] if isinstance(value, str) else value
+    if not isinstance(patterns, list) or not all(isinstance(pattern, str) and pattern for pattern in patterns):
+        return None
+    return patterns
 
 
 def _branch_allows(branch: str, settings: dict) -> bool | None:
