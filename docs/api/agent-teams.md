@@ -1,6 +1,6 @@
 # Agent Teams API
 
-Albiex Synth City saved rosters launch or reuse local Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, and Pi sessions.
+Albiex Synth City saved rosters launch or reuse local Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, Pi, Muse Code, and isolated `oh-my-pi` sessions (`Antigravity CLI` is blocked for factory team slots; `oh-my-pi` is restricted to isolated loopback-stub trials).
 
 Response timestamps identify UTC with `Z` or `+00:00`. The JSON serializer leaves stored datetimes unchanged.
 Send the returned timestamp unchanged in `expected_updated_at` or `expected_leased_at`.
@@ -24,11 +24,13 @@ Naive confirmation values keep their existing UTC meaning. Stale instants still 
 | PATCH `/api/v1/agent-teams/presets/{preset_id}` | Director action for campaign metadata and enabling autonomy. Operator token for other writes. |
 | DELETE `/api/v1/agent-teams/presets/{preset_id}`, PUT `/api/v1/agent-teams/presets/{preset_id}/leader`, PUT `/api/v1/agent-teams/presets/{preset_id}/supervisor` | Director action |
 | POST `/api/v1/agent-teams/presets/{preset_id}/slots`, PATCH and DELETE `/api/v1/agent-teams/slots/{slot_id}`, POST `/api/v1/agent-teams/presets/{preset_id}/slots/reorder` | Director action |
-| POST `/api/v1/agent-teams/presets/{preset_id}/github-scopes`, PATCH `/api/v1/agent-teams/github-scopes/{scope_id}` and its `/continuation-policy` and `/delivery-policy` routes | Director action |
-| PATCH `/api/v1/agent-teams/github-work-items/{item_id}/delivery-policy` | Director action |
-| POST `/api/v1/agent-teams/presets/{preset_id}/plan-launch` | Operator token, or a qualifying Mail session |
+| POST `/api/v1/agent-teams/presets/{preset_id}/github-scopes`, PATCH `/api/v1/agent-teams/github-scopes/{scope_id}` and its `/continuation-policy` and `/delivery-policy` routes, PUT `/api/v1/agent-teams/presets/{preset_id}/dispatch-pause` | Director action |
+| PATCH `/api/v1/agent-teams/github-work-items/{item_id}/delivery-policy`, PUT `/api/v1/agent-teams/github-work-items/{work_item_id}/difficulty` | Director action |
+| GET `/api/v1/agent-teams/presets/{preset_id}/supervisor`, `/presets/{preset_id}/work-settings`, `/github-scopes/{scope_id}/settings`, `/github-scopes/{scope_id}/workspaces*`, `/github-scopes/{scope_id}/activation-readiness`, `/github-recovery-gate`, `/configuration-observation`, DELETE `/github-scopes/{scope_id}` | Operator token |
+| POST `/api/v1/agent-teams/presets/{preset_id}/plan-launch`, `/presets/{preset_id}/launch/plan` | Operator token, or a qualifying Mail session |
 | POST `/api/v1/agent-teams/presets/{preset_id}/launch` | Director action |
 | POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Operator token, or the qualifying Mail session of the team's current enabled Leader slot |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-amendments`, `/revision-reviews`, `/revision-reviews/{review_id}/withdraw`, `/head-reviews`, `/submitted-revision/end`, `/submitted-revision/settle-accepted`, `/leader-recovery/{cancel-revision|finalize-merged/preview|finalize-merged|release-workspace|end-stopped}`, `GET .../review-binding`, `GET .../leader-recovery/release-workspace/context`, `GET .../remaining-work-context` | Qualifying Mail session (`X-Synth-City-Session-Token`) with slot/role checks |
 
 A Mail session can prepare a launch plan without overrides. Requests with prompt or path overrides, disabled slots, forced respawn, adoption of unbound sessions, or skipped confirmation return 403 `operator_launch_override_required`. For planning, a session that does not qualify returns 403 `authenticated_mcp_session_required`. For retry, a session that does not qualify or is not the current Leader returns 403 `current_leader_required`.
 
@@ -275,7 +277,7 @@ and no endpoint accepts it as a capability. Limit: the dispatch branch name stil
 GitHub; that exposure is tracked separately from this field.
 
 The current Leader uses `synth_city_prepare_work_remaining_summary` to prepare a report.
-The tool reads `/github-work-items/{item_id}/remaining-work-context` with its Agent Mail capability.
+The tool reads `/api/v1/agent-teams/github-work-items/{item_id}/remaining-work-context` with its Agent Mail capability.
 That route requires the current Leader for this item's repository scope. It checks the Leader again after asynchronous observations.
 An unavailable published source returns `progress_context_unavailable`. It does not create a report for an unconfirmed checkpoint.
 A merged, completed or closed item has no workspace to observe; its context rests on the recorded verified head, is read
@@ -460,18 +462,113 @@ remain under their existing repository workflows.
 
 Responses from the maintenance routes use `Cache-Control: no-store`. An item outside the named team returns 404.
 
-### Amendment safety settings
+### Amendment and safety-bound settings
 
-The Director can update these fields on `PATCH /api/v1/agent-teams/github-scopes/{scope_id}`.
+The Director can update these six `safety_bounds` fields on `PATCH /api/v1/agent-teams/github-scopes/{scope_id}`:
 
-| Field | Default | Range |
-| --- | ---: | ---: |
+| Field | Default | Range / Values |
+| --- | ---: | --- |
 | `max_scope_amendments` | 3 | 0–32 |
 | `max_scope_amendment_requests` | 8 | 0–128 |
 | `max_amendment_added_paths` | 16 | 0–256 |
 | `max_companion_paths` | 32 | 0–128 |
+| `continuation_allowed_reasons` | `null` (all default continuable escalations) | Nullable list of allowed continuation escalation reason codes |
+| `verifier_roles` | `null` (default head verifier roles) | Nullable list of eligible verifier slot roles |
 
-An increase requires `"confirm": "safety_bounds"`. The API returns `director_confirmation_required` with the proposed increases when the phrase is missing or incorrect. Decreases save with Director authentication. `GET /api/v1/agent-teams/github-scopes/{scope_id}/settings` returns the ranges and attributed history.
+Widening any of these six bounds (increasing a numeric limit, adding a continuation reason or verifier role, or resetting a restricted list back to `null`) requires `"confirm": "safety_bounds"`. The API returns `400` with `director_confirmation_required` and the proposed `increases` when the confirmation phrase is missing or incorrect. Narrowing or decreasing a bound saves with Director authentication alone. `GET /api/v1/agent-teams/github-scopes/{scope_id}/settings` returns the ranges and attributed history.
+
+## Healthy work item scope amendments and submitted review settlement
+
+All routes below live under `/api/v1/agent-teams` and authenticate with the caller's Agent Mail session token (`X-Synth-City-Session-Token`).
+
+| Method and path | Caller | Purpose |
+| --- | --- | --- |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-amendments` | Current owner | Request a bounded healthy scope amendment (`origin_kind: scope_amendment`) |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/revision-reviews` | Assigned independent reviewer | Record a `changes_required` or `accepted` review for a submitted revision |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/revision-reviews/{review_id}/withdraw` | Recording reviewer | Withdraw a previously recorded revision review |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/submitted-revision/end` | Current Leader | Settle an active negative revision review and supersede the submitted revision |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/submitted-revision/settle-accepted` | Current Leader (non-owner) | Settle an independent `accepted` revision review after rereading required checks |
+| `GET /api/v1/agent-teams/github-work-items/{item_id}/review-binding` | Current verifier or named watch reviewer | Read `work_item_id`, `pr_number`, `dispatch_nonce`, `active_scope_revision`, and optional `initial_path_comparison` |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/head-reviews` | Current verifier (non-owner, non-Leader) | Record an exact-head `accepted` or `changes_required` verdict for the auto-merge gate |
+| `GET /api/v1/agent-teams/github-work-items/{item_id}/remaining-work-context` | Current Leader | Read bounded remaining-work report context without exposing `dispatch_nonce` |
+
+The owner requests `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-amendments` with the same normalized proposal fields as a continuation, with `phase: implementation`. The server assigns immutable `origin_kind: scope_amendment`; ordinary continuations retain their escalation and PR requirements. The corresponding MCP tool is `synth_city_request_scope_amendment`.
+
+`allowed_paths` is the amendment's whole effective path set: name every approved path you keep as well as the new ones, because completion checks changed files against exactly this list. List each approved path you deliberately drop in the optional `withdrawn_paths`. If approved paths are missing and `withdrawn_paths` does not list exactly those, the request is refused before anything is stored: `409 amendment_base_paths_omitted` when nothing is withdrawn, `409 amendment_withdrawn_paths_invalid` otherwise. Companion paths count as named. Existing revisions keep the allowed paths they were approved with.
+
+A healthy amendment works before a PR exists. It reads the assigned branch's committed head and tree without discarding held edits. Its path baseline must come from structured approved initial-plan metadata or the preceding approved implementation revision. Legacy plans without verifiable structured paths are refused; prose does not establish authority. By default, each attempt allows three approved amendments (`max_scope_amendments`), eight amendment requests of any outcome (`max_scope_amendment_requests`), and sixteen cumulative normalized unique added file paths (`max_amendment_added_paths`). Only an amendment the Leader approved counts toward the three, so a rejected proposal does not spend the owner's correction budget; it does count toward the eight requests, and its added paths and removed paths do not refund the path limit. Existing stricter path, command, revision and failed-head limits still apply. The repository's Director can change those defaults and the companion-path bound in the scope settings. Exact current-round replays consume no additional unit.
+
+Amendments reuse `synth_city_decide_continuation` and `synth_city_ack_continuation` for the current Leader decision and separate delivered owner activation. Requesting an amendment stops existing source authority until that round is approved and acknowledged. The attempt, lease, held edits and budget history remain bound; no retry, merge or lease release is granted.
+
+After acknowledging an implementation amendment that has no PR, open the first PR and report `pr_opened` or use `pr_ready` to create the tracked PR. The attempt stays dispatched until the owner reports `continuation_completed` at the current PR head. That report submits the amendment for independent review and verification.
+
+If the owner hands off a submitted revision after a current changes-required review, the accepted handoff supersedes the former owner's authority. With an amendment slot available, the new owner can request a fresh bounded amendment using the superseded revision's approved paths as the baseline. The new owner needs a new Leader approval and must acknowledge it before editing. The previous revision and approval retain their original owner in history.
+
+For a submitted implementation revision, the current Leader first assigns an independent reviewer for the exact attempt/revision/head through `synth_city_watch_required_checks`. That assignment identifies the reviewer; CI success alone is never review authority. The assigned reviewer calls `synth_city_record_revision_review`, or `POST /api/v1/agent-teams/github-work-items/{item_id}/revision-reviews`, with `dispatch_nonce`, `revision`, a full `head_sha`, `summary`, and a GitHub `evidence_url` linking the source review. The optional `verdict` is `changes_required` (the default) or `accepted`. Reviewer identity comes from the authenticated session. A superseding disposition retains history; the reviewer may explicitly withdraw through `synth_city_withdraw_revision_review` (`POST /api/v1/agent-teams/github-work-items/{item_id}/revision-reviews/{review_id}/withdraw`).
+
+The current Leader settles an active negative fact through `synth_city_end_submitted_revision` or `POST /api/v1/agent-teams/github-work-items/{item_id}/submitted-revision/end`, supplying `review_id`, `dispatch_nonce` and `reason`. The server rechecks reviewer assignment, source head, current sessions, owner, Leader, policy, lease and pause/HOLD fences after external reads. It supersedes the submitted revision and clears owner acknowledgement. In the usual case, resuming source work requires a fresh bounded amendment, Leader approval and owner activation.
+
+If the submitted revision is an approved work item scope amendment, settlement escalates the item with `amendment_budget_exhausted` when the current attempt reaches `max_scope_amendments` approved amendments or `max_scope_amendment_requests` amendment requests of any outcome. The item, PR and workspace lease stay bound to the attempt. The owner can use `synth_city_request_continuation` within the existing continuation budgets. The Leader must approve the proposal, and the owner must acknowledge the delivered revision before editing. Settlement alone grants no source, independent acceptance, CI, human review or merge authority.
+
+If a completed implementation revision's exact PR head conflicts with its base at an amendment limit, the controller can move the same attempt to `integration_update_conflict` when the scope permits that continuation reason. The owner can request a bounded implementation continuation within the completed revision's approved paths. It uses the existing continuation budgets and requires fresh Leader approval, owner acknowledgement, and independent review of the new head.
+
+An independent `accepted` fact for the exact submitted head is settled by the current Leader, who must differ from the owner, through `synth_city_settle_accepted_revision` or `POST /api/v1/agent-teams/github-work-items/{item_id}/submitted-revision/settle-accepted`, supplying `review_id`, `dispatch_nonce` and `reason`. The server rereads every required job of the delivery policy for that head and refuses unless each is successful with GitHub Actions provenance. It also rechecks the open PR head, reviewer assignment, owner, Leader, lease, nonce and pause/HOLD fences after that read, and refuses while a negative fact or a pending approval exists. It consumes the fact and marks the revision completed. The item status, counters, budgets, approval rounds and lease do not change. This action does not mark the PR ready, merge, lift a pause or HOLD, waive a prohibition, change policy or budgets, release a lease or approve source.
+
+Operator cancellation also accepts submitted revisions, and exhausted diagnostics after exact baseline-tree restoration. A restoration commit may have a different SHA. An already charged failed head still requires restoration; cancelling preserves budget history and the lease. Closed, unmerged submitted PRs on escalated attempts are superseded by bounded verification; that observation grants neither retry nor lease release. Cancelled or timed-out check runs remain visible and inconclusive, consume no product-failure unit, and cannot satisfy required CI. A real failed check in the same observation still charges the head once.
+
+### Leader-run standard recoveries
+
+The current Leader (who must differ from the owner, with no active pause or HOLD and a Supervisor bound) can execute six standard recovery routes under `/api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/`:
+
+| Method and path | MCP tool | Purpose |
+| --- | --- | --- |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/cancel-revision` | `synth_city_leader_cancel_revision` | Cancel one active or submitted revision (requires `revision_number`, `dispatch_nonce`, `operation_id`, `reason`) |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/finalize-merged/preview` | `synth_city_leader_finalize_merged` (`dry_run=true`) | Read fresh merge evidence and return `expected_context_sha256` without mutating |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/finalize-merged` | `synth_city_leader_finalize_merged` (`dry_run=false`) | Record a verified merge using `operation_id`, `expected_context_sha256`, and `reason` (performs no merge and releases nothing) |
+| `GET /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace/context` | `synth_city_get_work_item_context(..., leader_release=True)` | Read `work_item_id`, `workspace_id`, and UTC lease start (`Cache-Control: no-store`) without releasing the lease |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace` | `synth_city_leader_release_workspace` | Release a clean, readable leased workspace on a terminal item using `workspace_id`, `expected_leased_at`, `operation_id`, and `reason` |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/end-stopped` | `synth_city_leader_end_stopped` | End an escalated/failed item as `deferred` (with `target_milestone`) or `superseded` (with delivering merged PR) and release any verified clean lease |
+
+Each route calls the underlying operator service, keeping every operator guard plus the Leader, non-owner, no-pause/HOLD, and bound-Supervisor checks.
+
+Every mutating request carries an `operation_id`. Replaying the same request never repeats the action; a different request under the same ID is refused as `operation_conflict`. One notice per action goes to the bound Supervisor, from the Leader's own member identity, with a stable key. If the action committed but the notice failed, the response is `recovery_notice_failed` (502), the failure is recorded, and repeating the same request sends only the notice. Policy changes, limit raises, approval, merge, and dirty or unknown-state releases remain operator-only.
+
+A refused cancel or finalize that committed nothing frees its `operation_id` for a corrected request. A workspace release commits an execution marker (`claimed:r2` → `executing:<attempt>` → `done:<attempt>`) before any external credential revocation starts; once the revoker may have run, the ID stays bound to the exact request (a different request returns `operation_conflict` and a retry returns `already_released` once `done`).
+
+### Continuation phases
+
+A continuation or amendment request names one phase:
+
+> Temporary diagnostic changes (instrumentation, hosted log collection, probe edits) use phase `diagnostic` and must be reverted with `revert_diagnostic_changes`. Any change that stays in the PR, including re-adding tests or code, uses phase `implementation` and includes `push_pr_head` plus `request_verification`.
+
+- **Example (`diagnostic`):** add a temporary log line to a probe script and read the hosted run's output. The PR returns to its approved baseline with `revert_diagnostic_changes` before the attempt can continue.
+- **Example (`implementation`):** re-add a test that an earlier revision removed. The test is a permanent change, so the revision allows `push_pr_head` and `request_verification`, and the test stays in the PR.
+
+### Reviewer binding
+
+`synth_city_get_review_binding` (`GET /api/v1/agent-teams/github-work-items/{item_id}/review-binding`) gives an assigned reviewer `work_item_id`, `pr_number`, `dispatch_nonce`, and `active_scope_revision` (plus `initial_path_comparison` when a complete first-plan PR comparison exists). The nonce is private and only belongs in the review tools.
+
+The caller comes from `X-Synth-City-Session-Token` (no session: `401 session_token_required`; a session without a team slot: `403 session_not_slot_bound`). Exactly two callers are allowed:
+
+- **The team's current verifier** (enabled slot matching `verifier_roles`, neither owner nor Leader): reads fresh attempt state without a GitHub call (`409` only if there is no PR or no attempt nonce).
+- **The reviewer named on the item's required-check watch:** requires the current nonce, current scope revision, exact current open PR head read from GitHub, and current delivery policy (`409 review_binding_unavailable` if unavailable or changed during read).
+
+Everyone else gets `403 current_independent_reviewer_required`.
+
+### Reviewer verdict for the exact head and the auto-merge gate
+
+`synth_city_record_head_review` (`POST /api/v1/agent-teams/github-work-items/{item_id}/head-reviews`) records an explicit `accepted` or `changes_required` verdict for the pull request's exact current head, with the attempt nonce, 40-character head SHA, verdict, summary, and GitHub review link. The caller must be an authenticated current verifier slot (not the owner or Leader). Newer facts for the same head supersede older ones; an identical replay returns the existing fact.
+
+With `merge_policy` set to `auto`, a code item merges automatically only when the latest active fact for the PR's current head is `accepted` and its reviewer still qualifies at the merge gate (subject to required checks, review-hold labels, and daily cap).
+
+### Remaining-work report context
+
+`synth_city_prepare_work_remaining_summary` reads the current Leader's context from `GET /api/v1/agent-teams/github-work-items/{item_id}/remaining-work-context` and turns it into the three short lines (Remaining, Estimate, Next) that the owner publishes. Only the current Leader may read it.
+
+- **In-flight item:** exists only while a leased workspace's local head equals the published head.
+- **Terminal item:** binds to the recorded verified head (`last_verified_sha`) with no leased workspace; returns `409 progress_context_unavailable` if unavailable or changed during the final fence check.
+- **No authority value:** the context and published marker carry public references (`work_item_id`, `owner_slot_id`, `scope_revision`, `source_sha`, `phase`, and SHA-256 `generation`) and never expose `dispatch_nonce` (`null` in the response).
+- **No GitHub write:** the route writes nothing to GitHub.
 
 ### Activation, workspace, coordination and recovery routes
 

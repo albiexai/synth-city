@@ -1,6 +1,18 @@
 # Agent Bridge API
 
-Provider-aware live terminal monitoring for Claude Code, Codex CLI, GitHub Copilot CLI, and OpenCode CLI tmux sessions in Albiex Synth City.
+Provider-aware live terminal monitoring for Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, Pi, Muse Code, Antigravity CLI, and isolated `oh-my-pi` tmux sessions in Albiex Synth City.
+
+## Authentication
+
+| Route | Access |
+| --- | --- |
+| `GET /sessions`, `GET /sessions/{target}/preview`, `GET /token?purpose=readonly`, `GET /token?purpose=attachment` | None |
+| `GET /token?purpose=interactive` | Strict Operator token (`X-Synth-City-Operator-Token`, `require_operator`); agent session tokens are never accepted |
+| `WS /sessions/{target}/terminal` | Single-use 30-second token via `Sec-WebSocket-Protocol: deck-terminal.{token}` (plus same-origin check when `Origin` is present) |
+| `POST`/`GET /sessions/{target}/attachments`, `DELETE /sessions/{target}/attachments/{attachment_id}` | Fresh `purpose=attachment` token in `X-Synth-City-Terminal-Token` (plus same-origin check when `Origin` is present) |
+| `POST /sessions/{target}/attachments/{attachment_id}/paste` | Fresh `purpose=attachment` token in `X-Synth-City-Terminal-Token` **and** `require_mail_session_or_operator` (`X-Synth-City-Operator-Token`, or a qualifying connected MCP Mail session bound to that exact live pane) |
+| `POST /sessions` | `require_mail_session_or_operator` — `X-Synth-City-Operator-Token`, or a qualifying connected MCP Mail session (`mail_capability_tokens_required=true`) for a `plain` session using its own provider and repository with no launch overrides (`403 operator_spawn_override_required` otherwise) |
+| `DELETE /sessions/{target}` | Strict Operator token (`X-Synth-City-Operator-Token`, `require_operator`) |
 
 ## Endpoints
 
@@ -10,7 +22,7 @@ Provider-aware live terminal monitoring for Claude Code, Codex CLI, GitHub Copil
 GET /api/v1/agent-bridge/sessions?provider={provider_id}
 ```
 
-`provider` is optional. Supported values are `claude-code`, `codex-cli`, `copilot-cli`, and `opencode-cli`.
+`provider` is optional. Supported values are `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, and `omp-cli` *(isolated loopback-stub test instance only)*.
 
 ```json
 {
@@ -90,8 +102,9 @@ X-Synth-City-Terminal-Token: {token}
 Multipart fields:
 
 - `file`: PNG, JPEG, WebP, or GIF image
+- `template`: optional built-in prompt template name
 - `prompt`: optional prompt template containing `{path}`
-- `created_by`: optional source label
+- `created_by`: optional source label (default `"deck-ui"`)
 
 ```json
 {
@@ -148,7 +161,10 @@ MCP tools intentionally omit `require_interactive_relay`; MCP callers are truste
 
 ```http
 POST /api/v1/agent-bridge/sessions
+X-Synth-City-Operator-Token: {operator_token}
 ```
+
+Requires `X-Synth-City-Operator-Token`, or a qualifying connected MCP Agent Mail session (`X-Synth-City-Session-Token` when `mail_capability_tokens_required=true`) launching a `plain` session for its own provider and repository without launch overrides (other providers, modes, repositories, or overrides return `403 operator_spawn_override_required`).
 
 Claude Code example:
 
@@ -225,10 +241,11 @@ OpenCode launches with `--standalone`. A plain launch chooses an exact `ses_…`
 ### Delete Session
 
 ```http
-DELETE /api/v1/agent-bridge/sessions/{target}
+DELETE /api/v1/agent-bridge/sessions/{target}?cleanup_worktree={bool}
+X-Synth-City-Operator-Token: {operator_token}
 ```
 
-Kills the tmux session or pane target.
+Requires `X-Synth-City-Operator-Token` (`require_operator`). Kills the tmux session or pane target (pass `cleanup_worktree=true` to also remove an associated worktree).
 
 ## Legacy Route
 

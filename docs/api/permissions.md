@@ -1,6 +1,11 @@
 # Permissions API
 
-Manage allow/ask/deny permission rules.
+Manage Claude Code allow/ask/deny permission rules and permission settings.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED_SETTINGS`):** All write methods (`POST`, `PUT`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Harness scope (`X-Harness-Scope-User`):** User-scope rules and settings follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Endpoints
 
@@ -30,6 +35,8 @@ GET /api/v1/permissions?project_path={path}
 ```http
 GET /api/v1/permissions/scope/{scope}?project_path={path}
 ```
+
+`scope`: `user` or `project`.
 
 ### Add Rule
 
@@ -65,8 +72,10 @@ PUT /api/v1/permissions/settings?scope={scope}&project_path={path}
 
 ```json
 {
-  "defaultMode": "conservative",
+  "defaultMode": "plan",
   "additionalDirectories": ["/tmp/workspace"],
   "disableBypassPermissionsMode": true
 }
 ```
+
+Valid `defaultMode` values for this route are `default`, `acceptEdits`, `dontAsk`, and `plan` (other values return `400`). To set `auto`, `bypassPermissions`, or `delegate`, update `permissions.defaultMode` via `PUT /api/v1/config/settings`.

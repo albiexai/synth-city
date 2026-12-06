@@ -1,6 +1,12 @@
 # Memory API
 
-Manage memory hierarchy, rules, auto-memory, and imports.
+Manage Claude Code memory hierarchy (`CLAUDE.md` files), rules, auto-memory, and `@path` imports.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED_SETTINGS`):** All write methods (`PUT`, `POST`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; `X-Harness-Scope-User` applies to user-scope files and auto-memory (defaulting to `HARNESS_AGENT_USER` when set).
+- **File-content reads (`require_operator_for_file_access`):** `GET /api/v1/memory/file` and `GET /api/v1/memory/imports` require `X-Synth-City-Operator-Token` on **GET** whenever `OPERATOR_TOKEN` is configured, and enforce the memory path allowlist (`.md` files under `~/.claude/`, registered project roots, or `/etc/claude-code/CLAUDE.md`; disallowed paths return `403 path_not_allowed`).
+- **Registered projects (`registered_project`):** `GET /api/v1/memory/hierarchy`, `GET /api/v1/memory/rules`, `POST /api/v1/memory/rules`, and `GET /api/v1/memory/auto-memory` require any supplied `project_path` to match a project registered in Synth City (`403 project_not_registered` otherwise).
 
 ## Memory Files
 
@@ -10,13 +16,15 @@ Manage memory hierarchy, rules, auto-memory, and imports.
 GET /api/v1/memory/hierarchy?project_path={path}
 ```
 
-Returns all memory files organized by scope.
+Returns all memory files organized by scope (`managed`, `user`, `project`, `local`, plus rule files).
 
 ### Get File
 
 ```http
 GET /api/v1/memory/file?file_path={path}&include_imports={bool}
 ```
+
+Requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured.
 
 **Response:**
 
@@ -26,9 +34,11 @@ GET /api/v1/memory/file?file_path={path}&include_imports={bool}
   "exists": true,
   "content": "# My Instructions\n...",
   "imports": ["./coding-standards.md"],
-  "frontmatter": null
+  "frontmatter": {}
 }
 ```
+
+`frontmatter` is always a JSON object (`{}` when the file has no YAML frontmatter).
 
 ### Save File
 
@@ -77,6 +87,8 @@ POST /api/v1/memory/rules?project_path={path}
 GET /api/v1/memory/auto-memory?project_path={path}
 ```
 
+`project_path` is **required** (omitting it returns `422`) and must name a registered project (`403 project_not_registered` otherwise).
+
 ## Imports
 
 ### Resolve Import Tree
@@ -85,4 +97,4 @@ GET /api/v1/memory/auto-memory?project_path={path}
 GET /api/v1/memory/imports?file_path={path}
 ```
 
-Returns the full import dependency tree with cycle detection.
+Requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured. Returns the full import dependency tree with cycle detection.

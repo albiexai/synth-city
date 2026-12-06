@@ -1,6 +1,11 @@
 # Usage API
 
-Query token usage, costs, and billing blocks.
+Query Claude Code token usage, estimated costs, and 5-hour billing blocks.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED_SETTINGS`):** All read methods (`GET`) stay open; `POST /api/v1/usage/cache/invalidate` requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`.
+- **Harness scope (`X-Harness-Scope-User`):** All routes follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Endpoints
 
@@ -26,7 +31,7 @@ Returns daily breakdown of token usage and costs.
 GET /api/v1/usage/sessions?project_path={path}&limit={n}
 ```
 
-Returns per-session usage data.
+Returns per-session usage data (`limit`: 1–500, default 50).
 
 ### Get Monthly Usage
 
@@ -50,4 +55,4 @@ Returns 5-hour billing block data.
 POST /api/v1/usage/cache/invalidate?cache_type={type}&project_path={path}
 ```
 
-Forces re-computation of cached usage data.
+Forces re-computation of the backend SQLite usage cache (5-minute TTL). Requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured.

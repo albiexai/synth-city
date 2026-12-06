@@ -1,6 +1,11 @@
 # Output Styles API
 
-Manage custom output formatting styles.
+Manage custom Claude Code output formatting styles.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED_SETTINGS`):** All write methods (`POST`, `PUT`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Harness scope (`X-Harness-Scope-User`):** User-scope styles follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Endpoints
 

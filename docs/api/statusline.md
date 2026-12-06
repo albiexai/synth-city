@@ -1,6 +1,11 @@
 # Status Line API
 
-Configure the terminal status bar.
+Configure the Claude Code terminal status bar.
+
+## Authentication and Scope
+
+- **Router guard (`SETTINGS_WRITES`):** All write methods (`PUT`, `POST` — including `POST /api/v1/statusline/preview`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Controller home only:** Reads and writes the controller user's `~/.claude/settings.json` and `~/.claude/statusline.sh`; this router does not use `X-Harness-Scope-User`.
 
 ## Endpoints
 
@@ -15,7 +20,7 @@ GET /api/v1/statusline
 ```json
 {
   "type": "command",
-  "command": "~/.claude/statusline.sh",
+  "command": "/home/user/.claude/statusline.sh",
   "padding": 0,
   "enabled": true,
   "script_content": "#!/usr/bin/env bash\n..."
@@ -32,6 +37,8 @@ PUT /api/v1/statusline
 { "enabled": true, "padding": 0 }
 ```
 
+Setting `"enabled": false` removes the `statusLine` key from `~/.claude/settings.json`.
+
 ### Get Presets
 
 ```http
@@ -47,10 +54,10 @@ POST /api/v1/statusline/apply-preset/{preset_id}
 ### Save Custom Script
 
 ```http
-POST /api/v1/statusline/script
+POST /api/v1/statusline/script?script_content={url_encoded_script}
 ```
 
-Body: raw script content as string.
+`script_content` is a required **query parameter** (a raw request body without the `script_content` query parameter returns `422`). Saves the script to `~/.claude/statusline.sh`, marks it executable, and enables `statusLine` in `~/.claude/settings.json`.
 
 ### Preview Script
 
@@ -68,7 +75,7 @@ POST /api/v1/statusline/preview
 GET /api/v1/statusline/check-nodejs
 ```
 
-Returns `{ "available": true, "version": "v20.10.0" }`
+Returns `{ "available": true, "version": "v20.10.0" }`.
 
 ### Get Powerline Presets
 

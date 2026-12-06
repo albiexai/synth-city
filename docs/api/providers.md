@@ -2,6 +2,11 @@
 
 Provider endpoints expose installed agent CLI metadata, capabilities, diagnostics, and safe provider-specific command surfaces.
 
+## Authentication and Scope
+
+- **Router guard (`SETTINGS_WRITES`):** All write methods (`POST`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Harness scope (`X-Harness-Scope-User`):** `GET /api/v1/providers` and `GET /api/v1/providers/{provider_id}/status` apply `X-Harness-Scope-User` (`apply_harness_scope`, defaulting to `HARNESS_AGENT_USER` when set). Other `/providers/*` routes run in the controller user's environment.
+
 ## Endpoints
 
 ### List Providers
@@ -10,7 +15,7 @@ Provider endpoints expose installed agent CLI metadata, capabilities, diagnostic
 GET /api/v1/providers
 ```
 
-Returns registered providers such as `claude-code`, `codex-cli`, and `copilot-cli`, including install status, version, capabilities, and config paths.
+Returns all eight registered providers (`claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, and `omp-cli` for isolated loopback-stub trials only), including install status, version, capabilities, and config paths.
 
 Capability flags are stable booleans. Unsupported provider surfaces are returned as `false`; detailed provider-specific state belongs in metadata fields such as backup policy, diagnostics, inventory, or command status.
 
@@ -80,7 +85,7 @@ Feature inventory is parsed from `codex features list` and returns the feature n
 
 ```http
 POST /api/v1/providers/codex-cli/mcp
-DELETE /api/v1/providers/codex-cli/mcp/{name}
+DELETE /api/v1/providers/codex-cli/mcp/{server_name}
 ```
 
 Adds or removes Codex MCP servers through the Codex CLI with strict validation.
@@ -89,19 +94,18 @@ Adds or removes Codex MCP servers through the Codex CLI with strict validation.
 
 ```http
 POST /api/v1/providers/codex-cli/plugins
-DELETE /api/v1/providers/codex-cli/plugins/{name}
+DELETE /api/v1/providers/codex-cli/plugins/{plugin_name}
 ```
 
 Installs or removes Codex plugins through the Codex CLI when the installed CLI exposes safe commands. Codex plugin enable/disable remains unsupported until Codex exposes a stable safe contract.
 
-### Codex Config/Profile Diagnostics
+### Codex Config & Profile Resolution
 
 ```http
 GET /api/v1/codex-config
-GET /api/v1/codex-config/profile-diagnostics
 ```
 
-Returns redacted Codex config summaries, profile-file diagnostics, and active/default profile resolution. Auth, history, cache, and raw secret values are omitted or redacted.
+Returns redacted Codex config summaries, `profile_resolution` (profile-file diagnostics and active/default profile resolution), and parse errors. Auth, history, cache, and raw secret values are omitted or redacted. See [Config API](/api/config#codex-config-endpoints).
 
 ### Codex Usage/Context Diagnostics
 
@@ -113,17 +117,17 @@ Returns diagnostics-only metadata for Codex history and model cache shape. This 
 
 ## Normalized Provider Errors
 
-Provider endpoints should surface user-actionable error states:
+Provider endpoints surface user-actionable error states:
 
 | Error code/state | Meaning |
 |------------------|---------|
 | `unknown_provider` | The requested provider id is not registered. |
 | `unsupported_operation` | The provider does not support the requested capability. |
 | `unsupported_provider_operation` | The endpoint exists, but only for another provider. |
-| `command_not_allowed` | The requested CLI command is outside the provider whitelist. |
+| `command_not_allowed` | The requested CLI command is outside the provider allowlist. |
 | `provider_binary_missing` | The provider CLI is not installed or not on `PATH`. |
 | CLI failure | The CLI returned a non-zero exit code; stdout/stderr are redacted. |
 | Parse failure | CLI output could not be parsed; raw sensitive payloads are omitted or redacted. |
 | Validation failure | User input failed strict validation before any CLI command ran. |
 
-The frontend should use provider status and these error states to disable unsupported controls instead of routing Codex users to Claude-only pages.
+The frontend uses provider status and these error states to disable unsupported controls instead of routing Codex users to Claude-only pages.

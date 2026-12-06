@@ -228,5 +228,5 @@ The reviewer gets the attempt binding it needs for those reviews from `synth_cit
 
 Cancelled and timed-out CI runs remain blocked and visible without consuming a failed-head unit.
 Closing an unmerged submitted PR on an escalated attempt supersedes that revision without
-implicitly authorizing a retry or releasing the workspace. See the [API workflow](../api/agent-mail.md#healthy-work-item-scope-amendments-and-submitted-review-settlement)
+implicitly authorizing a retry or releasing the workspace. See the [API workflow](../api/agent-teams.md#healthy-work-item-scope-amendments-and-submitted-review-settlement)
 for tools, authentication, compatibility limits and separate review/merge gates.
