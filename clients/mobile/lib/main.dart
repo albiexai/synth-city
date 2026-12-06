@@ -33,6 +33,7 @@ class _SynthMobileState extends State<SynthMobile> {
   late final FactoryClient client;
   final navigator = GlobalKey<NavigatorState>();
   late Uri origin;
+  bool restored = false;
   bool denied = false;
   final recents = RecentControllers();
   Uri? pendingShortcut;
@@ -42,9 +43,20 @@ class _SynthMobileState extends State<SynthMobile> {
   void initState() {
     super.initState();
     client = widget.client ?? FactoryClient();
-    origin = Uri.parse('http://127.0.0.1:18765');
+    unawaited(_restoreController());
+  }
+
+  Future<void> _restoreController() async {
+    // VisibleRefresh starts on the shell's first frame. Resolve the saved
+    // origin before mounting it so loopback never gets a speculative read.
+    await recents.load();
+    if (!mounted) return;
+    origin =
+        recents.entries.firstOrNull?.origin ??
+        Uri.parse('http://127.0.0.1:18765');
     controller = OverviewController(client, origin, clock: client.now)
       ..addListener(_sessionChanged);
+    setState(() => restored = true);
   }
 
   Future<void> changeController(BuildContext context) async {
@@ -106,7 +118,11 @@ class _SynthMobileState extends State<SynthMobile> {
 
   @override
   void dispose() {
-    controller.dispose();
+    if (restored) {
+      controller.dispose(); // Owns the client once initialized.
+    } else {
+      client.close();
+    }
     recents.dispose();
     super.dispose();
   }
@@ -130,11 +146,13 @@ class _SynthMobileState extends State<SynthMobile> {
             child: child!,
           )
         : child!,
-    home: _Shell(
-      key: ValueKey((origin, denied)),
-      controller: controller,
-      client: client,
-      changeController: changeController,
-    ),
+    home: restored
+        ? _Shell(
+            key: ValueKey((origin, denied)),
+            controller: controller,
+            client: client,
+            changeController: changeController,
+          )
+        : const Scaffold(body: Center(child: SquareMark(size: 96))),
   );
 }
