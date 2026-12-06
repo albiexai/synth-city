@@ -141,6 +141,8 @@ class GithubDispatchScheduler:
         classify=None,
     ) -> None:
         client = client or github_client
+        if isinstance(client, GithubClient):
+            client.require_poll_available()
         scopes = (
             await db.execute(
                 select(TeamGithubScope)
@@ -154,27 +156,13 @@ class GithubDispatchScheduler:
                 .order_by(TeamGithubScope.id)
             )
         ).scalars().all()
-        scope_ids = [scope.id for scope in scopes]
         await db.commit()
-        if scope_ids and self.recovery_only_attempt is None:
-            # Discovery scans all panes, so one refresh covers every eligible scope.
-            # Run before GitHub's rate-limit gate so quiet teams stay observed during backoff.
-            try:
-                await agent_mail_service.sync_observed_sessions(db, strict=True)
-            except Exception as error:
-                await db.rollback()
-                logger.warning(
-                    "mail_observation_refresh_failed repo=%s/%s error_type=%s",
-                    owner, repo, type(error).__name__,
-                )
-        if isinstance(client, GithubClient):
-            client.require_poll_available()
         if self.recovery_only_attempt is not None:
             await self._run_recovery_only(db, scopes, client=client)
             return
         teams_to_observe: set[int] = set()
         # Rollback in an isolated stage expires every ORM object in the session.
-        for scope_id in scope_ids:
+        for scope_id in [scope.id for scope in scopes]:
             if not await self._scope_remains_autonomous(db, scope_id):
                 continue
             scope, _slots = await self._reload_scope_context(db, scope_id)

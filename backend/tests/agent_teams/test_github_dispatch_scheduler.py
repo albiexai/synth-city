@@ -1,8 +1,7 @@
 """Hosted autonomous GitHub dispatch scheduler tests."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from datetime import datetime
 
 import httpx
 import pytest
@@ -16,15 +15,11 @@ from app.models.database import (
     GithubWorkspace,
     TeamGithubScope,
 )
-from app.models.schemas import MailAgentRegisterRequest
-from app.services.agent_mail_service import OBSERVED_TTL_SECONDS, agent_mail_service
-from app.services.agent_status_service import agent_status_service
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_dispatch_scheduler import GithubDispatchScheduler
 from app.services.github_client import GithubClient
 from app.services.github_watcher_service import github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
-from app.utils import peer_process
 from tests.agent_teams.test_github_verification_service import _database
 
 
@@ -32,11 +27,6 @@ from tests.agent_teams.test_github_verification_service import _database
 async def db():
     async with _database() as session:
         yield session
-
-
-@pytest.fixture(autouse=True)
-def fake_mail_discovery(monkeypatch):
-    monkeypatch.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: [])
 
 
 async def _scope(db, *, repo_owner="o", repo_name="r", autonomy=True, enabled=True):
@@ -245,92 +235,6 @@ async def test_run_repo_once_only_processes_enabled_autonomy_scopes(db):
     assert dispatch.recovery_calls == [active.id]
     assert dispatch.remind_calls == [active.id]
     assert verification.calls == [active.id]
-
-
-@pytest.mark.asyncio
-async def test_quiet_team_stays_wakeable_past_the_observation_ttl(db, monkeypatch):
-    scope = await _scope(db)
-    slot = await db.scalar(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == scope.preset_id))
-    assert slot is not None
-    now = datetime(2026, 1, 1)
-
-    class Clock:
-        @staticmethod
-        def utcnow() -> datetime:
-            return now
-
-    pane = peer_process.PeerPane(1234, "fake-start", "quiet:0.0", 1234)
-    discovered = {
-        "provider": slot.provider,
-        "pane_id": "%1234",
-        "pid": pane.pane_pid,
-        "tmux_target": pane.tmux_target,
-        "cwd": slot.repo_path,
-        "team_preset_id": slot.preset_id,
-        "team_slot_id": slot.id,
-    }
-    repo_id = slot.repo_id
-    monkeypatch.setattr("app.services.agent_mail_service.datetime", Clock)
-    monkeypatch.setattr("app.services.agent_status_service.utc_now", lambda: now.replace(tzinfo=timezone.utc))
-    monkeypatch.setattr("app.services.agent_mail_service.derive_repo_identity", lambda _cwd: {"repo_id": repo_id})
-    monkeypatch.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: [discovered])
-    monkeypatch.setattr("app.services.agent_mail_service.secrets.token_urlsafe", lambda _size: "fake-capability")
-    monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
-    member, session = await agent_mail_service.register_session(db, MailAgentRegisterRequest(
-        source="mcp",
-        provider=slot.provider,
-        cwd=slot.repo_path,
-        session_key="mcp:quiet-team",
-        pid=pane.peer_pid,
-        team_preset_id=slot.preset_id,
-        team_slot_id=slot.id,
-    ), pane=pane)
-    await agent_mail_service.ensure_capability_token(db, session)
-    scheduler = GithubDispatchScheduler(
-        watcher=_FakeWatcher(), dispatch=_FakeDispatch(), verification=_FakeVerification(),
-    )
-    monkeypatch.setattr(scheduler, "_record_team_observation", AsyncMock())
-
-    await agent_mail_service.sync_observed_sessions(db, strict=True)
-    status = (await agent_status_service.for_members(db, [member], activities={}))[member.id]
-    assert status.wake_state == "can_wake"
-
-    for _ in range(2):
-        now += timedelta(seconds=OBSERVED_TTL_SECONDS // 2 + 1)
-        await scheduler.run_repo_once(db, "o", "r", client=_FakeClient())
-        status = (await agent_status_service.for_members(db, [member], activities={}))[member.id]
-        assert status.wake_state == "can_wake"
-
-
-@pytest.mark.asyncio
-async def test_failed_mail_refresh_does_not_block_dispatch_or_the_next_poll(db, monkeypatch):
-    scope = await _scope(db)
-    scope_id, preset_id = scope.id, scope.preset_id
-    await db.commit()
-    sync_observed_sessions = agent_mail_service.sync_observed_sessions
-    completed = []
-
-    async def fail_first_refresh(refresh_db, *, strict):
-        if not completed:
-            completed.append(False)
-            refresh_db.add(AgentTeamPreset(id=preset_id, name="duplicate"))
-            await refresh_db.flush()  # A failed write leaves the session unusable until rollback.
-        await sync_observed_sessions(refresh_db, strict=strict)
-        completed.append(True)
-
-    monkeypatch.setattr(agent_mail_service, "sync_observed_sessions", fail_first_refresh)
-    watcher, dispatch = _FakeWatcher(), _FakeDispatch()
-    scheduler = GithubDispatchScheduler(
-        watcher=watcher, dispatch=dispatch, verification=_FakeVerification(),
-    )
-    monkeypatch.setattr(scheduler, "_record_team_observation", AsyncMock())
-
-    for _ in range(2):
-        await scheduler.run_repo_once(db, "o", "r", client=_FakeClient())
-
-    assert watcher.calls == [scope_id, scope_id]
-    assert [call[0] for call in dispatch.dispatch_calls] == [scope_id, scope_id]
-    assert completed == [False, True]
 
 
 @pytest.mark.asyncio
