@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -23,6 +24,7 @@ API = f"{DECK_API}/agent-mail"
 DECK_HTTP_TIMEOUT = httpx.Timeout(connect=0.5, read=15.0, write=5.0, pool=0.5)
 OFFLINE_BACKOFF_SECONDS = 2.0
 HEARTBEAT_INTERVAL_SECONDS = 60.0
+HEARTBEAT_REQUEST_BUDGET_SECONDS = 15.0
 HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS = 300.0
 
 _UPGRADE_PROBE = "--synth-city-upgrade-tools-list-probe" in sys.argv[1:]
@@ -38,6 +40,8 @@ class _UpgradeSafeFastMCP(FastMCP):
             return {"ok": False, "error": {"code": "supervisor_reporting_only"}}
         return await super().call_tool(name, arguments)
 
+
+logger = logging.getLogger(__name__)
 
 mcp = _UpgradeSafeFastMCP("albiex-synth-city-mail")
 _register_lock = threading.Lock()
@@ -333,9 +337,15 @@ def _ensure_registered() -> dict:
 
 
 def _heartbeat_once() -> float:
-    result = _ensure_registered()
-    if result["ok"]:
-        return HEARTBEAT_INTERVAL_SECONDS
+    _request_budget.deadline = time.monotonic() + HEARTBEAT_REQUEST_BUDGET_SECONDS
+    try:
+        if _ensure_registered()["ok"]:
+            return HEARTBEAT_INTERVAL_SECONDS
+    except Exception as error:
+        # Keep the background worker alive through unexpected registration failures.
+        logger.warning("Agent Mail heartbeat failed (%s); retrying", type(error).__name__)
+    finally:
+        del _request_budget.deadline
     return HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS
 
 

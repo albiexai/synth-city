@@ -15,12 +15,22 @@ from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal, Base
-from app.models.database import AgentTeamPreset, GithubWorkItem, MailMessage, OperationsFinding, TeamGithubScope
+from app.models.database import (
+    AgentTeamPreset,
+    AgentTeamSlot,
+    GithubRequiredCheckWatch,
+    GithubWorkItem,
+    MailMessage,
+    MailTeamMember,
+    OperationsFinding,
+    TeamGithubScope,
+)
+from app.services.agent_status_service import agent_status_service
 from app.services.github_rate_limit_service import github_rate_limit_service
 
 logger = logging.getLogger(__name__)
@@ -31,7 +41,8 @@ ADMISSION_MISSING = "admission_missing"
 POLL_ROLLED_BACK = "poll_rolled_back"
 TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
 CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
-KINDS = (ADMISSION_MISSING, CAMPAIGN_FINISH_POLL_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK,
+ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
+KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK,
          TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
@@ -104,6 +115,8 @@ class OperationsHealthService:
         # finding, never invent one.
         self._skips: dict[tuple[int, int], int] = {}      # (scope id, work item id) -> polls in a row
         self._missing: dict[tuple[int, int], int] = {}    # (scope id, issue number) -> polls in a row
+        self._assigned_unwakeable_since: dict[int, dict[int, float]] = {}
+        self._wake_clock = monotonic
         self._summary_windows: dict[int, _SummaryFailureWindow] = {}
         self._summary_clock = monotonic
         self._summary_sweep_after = 0.0
@@ -310,6 +323,73 @@ class OperationsHealthService:
                         await self._resolve(db, [finding])
         except Exception:
             self._failed("admission record")
+
+    async def record_assigned_mail_wakes(self, scope_id: int, interval_seconds: int) -> None:
+        """Observe assigned owners and current reviewers without sending a wake."""
+        try:
+            async with self._session() as db:
+                preset_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
+                if preset_id is None:
+                    self._assigned_unwakeable_since.pop(scope_id, None)
+                    return
+
+                active_items = (
+                    GithubWorkItem.scope_id == scope_id,
+                    GithubWorkItem.milestone_replaced_at.is_(None),
+                    GithubWorkItem.dispatch_status.in_(
+                        ("dispatched", "verifying", "ready_for_review", "awaiting_human_review")),
+                )
+                owners = select(GithubWorkItem.owner_slot_id).where(*active_items)
+                reviewers = select(GithubRequiredCheckWatch.reviewer_member_id).join(
+                    GithubWorkItem, and_(
+                        GithubWorkItem.id == GithubRequiredCheckWatch.work_item_id,
+                        GithubWorkItem.dispatch_nonce == GithubRequiredCheckWatch.dispatch_nonce,
+                        GithubWorkItem.active_scope_revision == GithubRequiredCheckWatch.scope_revision,
+                        GithubWorkItem.pr_number == GithubRequiredCheckWatch.pr_number,
+                        GithubWorkItem.owner_slot_id == GithubRequiredCheckWatch.owner_slot_id,
+                        GithubWorkItem.verification_head_sha == GithubRequiredCheckWatch.head_sha,
+                    ),
+                ).where(*active_items)
+                members = (await db.scalars(
+                    select(MailTeamMember).join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
+                    .where(MailTeamMember.participant_kind == "team_slot", MailTeamMember.team_preset_id == preset_id,
+                           AgentTeamSlot.preset_id == preset_id, AgentTeamSlot.enabled.is_(True),
+                           or_(MailTeamMember.team_slot_id.in_(owners), MailTeamMember.id.in_(reviewers)))
+                )).all()
+                # Wakeability uses the Mail projection; native activity is unnecessary for this finding.
+                statuses = await agent_status_service.for_members(db, members, activities={})
+                now = self._wake_clock()
+                previous = self._assigned_unwakeable_since.get(scope_id, {})
+                current: dict[int, float] = {}
+                assigned = {f"scope:{scope_id}:member:{member.id}" for member in members}
+                healthy: set[str] = set()
+                for member in members:
+                    status = statuses.get(member.id)
+                    if status is None:
+                        continue
+                    subject = f"scope:{scope_id}:member:{member.id}"
+                    if status.wake_state == "can_wake":
+                        healthy.add(subject)
+                    if status.wake_state != "cannot_wake" or status.wake_reason == "observation_unavailable":
+                        continue
+                    since = previous.get(member.id, now)
+                    current[member.id] = since
+                    if now - since > interval_seconds:
+                        await self._open(
+                            db, kind=ASSIGNED_MEMBER_CANNOT_WAKE, scope_id=scope_id, subject=subject,
+                            detail=(f"Agent Mail cannot wake assigned team member {member.id} "
+                                    f"({status.wake_reason}) after more than one dispatch poll interval."),
+                        )
+                if current:
+                    self._assigned_unwakeable_since[scope_id] = current
+                else:
+                    self._assigned_unwakeable_since.pop(scope_id, None)
+                findings = await self._open_findings(db, ASSIGNED_MEMBER_CANNOT_WAKE, scope_id=scope_id)
+                await self._resolve(db, [finding for finding in findings
+                                         if finding.subject not in assigned or finding.subject in healthy])
+        except Exception:
+            self._assigned_unwakeable_since.pop(scope_id, None)
+            self._failed("assigned Mail wake observation")
 
     # ---- detector 4: a poll whose writes were rolled back -----------------------------------------------
 

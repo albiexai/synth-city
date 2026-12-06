@@ -164,6 +164,48 @@ def test_heartbeat_intervals_and_daemon_heartbeat_thread(monkeypatch):
         assert thread.daemon is True
 
 
+@pytest.mark.invariant
+def test_heartbeat_retries_registration_after_an_invalid_success_response(monkeypatch, caplog):
+    import httpx
+
+    from mcp_shim import agent_mail_server as shim
+
+    recorded = []
+    intervals = []
+
+    def respond(method, url, budget, _timeout, options):
+        recorded.append((budget, options))
+        request = httpx.Request(method, url)
+        if len(recorded) == 1:
+            return httpx.Response(200, text="private response is not JSON", request=request)
+        return httpx.Response(200, json={"member": {"id": 8}}, request=request)
+
+    def wait(interval):
+        intervals.append(interval)
+        return len(intervals) == 2
+
+    monkeypatch.setattr(shim, "PROVIDER", "codex-cli")
+    monkeypatch.setattr(shim, "_heartbeat_stop", SimpleNamespace(is_set=lambda: False, wait=wait))
+    monkeypatch.setattr(shim, "_run_bounded_http_request", respond)
+    monkeypatch.setattr(httpx, "request",
+                        lambda method, url, **options: respond(method, url, None, None, options))
+    monkeypatch.setattr(shim, "_state", dict(
+        shim._state, member_id=8, session_key="mcp:fixture",
+        capability_token="fixture-token", offline_until=0, closing=False,
+    ))
+
+    shim._heartbeat_loop()
+
+    assert intervals == [shim.HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS, shim.HEARTBEAT_INTERVAL_SECONDS]
+    assert len(recorded) == 2
+    for budget, options in recorded:
+        assert 0 < budget <= 15
+        assert options["json"]["session_key"] == "mcp:fixture"
+        assert options["headers"]["X-Synth-City-Session-Token"] == "fixture-token"
+    assert not hasattr(shim._request_budget, "deadline")
+    assert "private response" not in caplog.text
+
+
 def test_synth_city_reply_only_uses_answer_for_context_requests(monkeypatch):
     import mcp_shim.agent_mail_server as shim
 

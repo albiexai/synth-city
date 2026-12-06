@@ -24,7 +24,8 @@ from app.config import settings
 from app.database import Base
 from app.main import health as root_health
 from app.models.database import (
-    AgentTeamPreset, GithubWorkItem, MailMessage, MailReceipt, OperationsFinding, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, GithubRequiredCheckWatch, GithubWorkItem, MailAgentSession, MailMessage,
+    MailReceipt, MailTeamMember, OperationsFinding, TeamGithubScope,
 )
 from app.services import github_dispatch_scheduler as scheduler_module
 from app.services import operations_health_service as ops_module
@@ -36,7 +37,7 @@ from app.services.github_work_item_projection import _work_item_response
 from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import GithubWatcherService
 from app.services.operations_health_service import (
-    ADMISSION_MISSING, ITEM_SKIPPED, MISSING_ADMISSION_POLLS, POLL_ROLLED_BACK, SKIPPED_POLLS, VERIFYING_AFTER_MERGE,
+    ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, ITEM_SKIPPED, MISSING_ADMISSION_POLLS, POLL_ROLLED_BACK, SKIPPED_POLLS, VERIFYING_AFTER_MERGE,
     VERIFYING_AFTER_MERGE_MINUTES, OperationsHealthService,
 )
 
@@ -53,6 +54,7 @@ async def ops(tmp_path, monkeypatch):
     monkeypatch.setattr(ops_module.operations_health_service, "_session", maker)
     monkeypatch.setattr(ops_module.operations_health_service, "_skips", {})
     monkeypatch.setattr(ops_module.operations_health_service, "_missing", {})
+    monkeypatch.setattr(ops_module.operations_health_service, "_assigned_unwakeable_since", {})
     yield SimpleNamespace(maker=maker, service=service, engine=engine)
     await engine.dispose()
 
@@ -429,6 +431,112 @@ async def test_the_watcher_reports_what_it_listed_after_its_admissions_commit(op
 
 async def _async_noop(*args, **kwargs):
     return None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_an_expired_mail_heartbeat_alerts_for_sustained_assigned_work_and_then_resolves(ops, monkeypatch):
+    from app.services import agent_status_service as status_module
+    from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS, agent_mail_service
+    from app.utils import peer_process
+
+    seeded = await _seed(ops)
+    start = datetime(2026, 12, 6, tzinfo=timezone.utc)
+    elapsed = 0
+    projection = status_module.agent_status_service
+    monkeypatch.setattr(status_module, "utc_now", lambda: start + timedelta(seconds=elapsed))
+    monkeypatch.setattr(ops.service, "_wake_clock", lambda: elapsed)
+    monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_: True)
+    monkeypatch.setattr(agent_mail_service, "_pid_is_running", lambda _: True)
+    first_head, next_head = "a" * 40, "b" * 40
+    async with ops.maker() as db:
+        members = []
+        for position, name in enumerate(("Owner", "Reviewer", "Unassigned")):
+            slot = AgentTeamSlot(
+                preset_id=seeded.preset_id, position=position, display_name=name, provider="codex-cli",
+                repo_id="o/r", repo_path="/tmp/r", repo_name="r",
+            )
+            db.add(slot)
+            await db.flush()
+            member = MailTeamMember(
+                identity_key=f"fixture:{position}", repo_id=slot.repo_id, repo_path=slot.repo_path, repo_name="r",
+                display_name=name, participant_kind="team_slot", team_preset_id=seeded.preset_id,
+                team_slot_id=slot.id,
+            )
+            db.add(member)
+            await db.flush()
+            members.append(member)
+            common = dict(
+                member_id=member.id, provider=slot.provider, pid=1000 + position,
+                team_preset_id=seeded.preset_id, team_slot_id=slot.id, last_seen_at=start.replace(tzinfo=None),
+            )
+            db.add_all([
+                MailAgentSession(source="observed", session_key=f"tmux:%{position}", pane_id=f"%{position}",
+                                 tmux_target=f"%{position}", mailbox_status="observed", **common),
+                MailAgentSession(source="mcp", session_key=f"mcp:{position}", mailbox_status="connected",
+                                 wake_enabled=True, capability_token_hash="fixture-hash",
+                                 bound_pane_pid=common["pid"], bound_pane_proc_start="123", **common),
+            ])
+        owner, reviewer, unassigned = members
+        item = await db.get(GithubWorkItem, seeded.item_id)
+        item.owner_slot_id = owner.team_slot_id
+        item.dispatch_nonce = "fixture-attempt"
+        item.verification_head_sha = first_head
+        db.add_all([
+            GithubRequiredCheckWatch(
+                work_item_id=item.id, dispatch_nonce=item.dispatch_nonce, scope_revision=0, pr_number=item.pr_number,
+                head_sha=head, owner_slot_id=owner.team_slot_id, policy_digest="fixture-policy",
+                reviewer_member_id=member.id, observed_at=start.replace(tzinfo=None),
+                changed_at=start.replace(tzinfo=None),
+            )
+            for head, member in ((first_head, reviewer), (next_head, unassigned))
+        ])
+        await db.commit()
+        assert {s.wake_state for s in (await projection.for_members(db, members, activities={})).values()} == {"can_wake"}
+
+    async def poll(seconds):
+        nonlocal elapsed
+        elapsed = seconds
+        async with ops.maker() as db:
+            await db.execute(update(MailAgentSession).where(MailAgentSession.source == "observed").values(
+                last_seen_at=(start + timedelta(seconds=elapsed)).replace(tzinfo=None)))
+            await db.commit()
+        await ops.service.record_assigned_mail_wakes(seeded.scope_id, interval_seconds=60)
+
+    expired = MCP_HEARTBEAT_TTL_SECONDS + 1
+    await poll(expired)
+    async with ops.maker() as db:
+        statuses = await projection.for_members(db, members, activities={})
+    assert {(status.wake_state, status.wake_reason) for status in statuses.values()} == {
+        ("cannot_wake", "wake_target_unbound")}
+    await poll(expired + 60)
+    assert await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE) == []
+    await poll(expired + 61)
+    await poll(expired + 120)
+    findings = await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "open")
+    assert {finding.subject for finding in findings} == {
+        f"scope:{seeded.scope_id}:member:{member.id}" for member in (owner, reviewer)}
+    assert all(finding.occurrences == 2 and "wake_target_unbound" in finding.detail for finding in findings)
+    assert await ops.service.health() == {
+        "health": "degraded", "reasons": [ASSIGNED_MEMBER_CANNOT_WAKE], "open_findings": 2}
+    assert [notice.payload["supervisor_actor_id"] for notice in await _notices(ops)] == [6, 6]
+
+    async with ops.maker() as db:
+        await db.execute(update(MailAgentSession).where(
+            MailAgentSession.member_id == owner.id, MailAgentSession.source == "mcp",
+        ).values(last_seen_at=(start + timedelta(seconds=elapsed)).replace(tzinfo=None)))
+        await db.commit()
+    await poll(expired + 121)
+    assert [finding.subject for finding in await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "open")] == [
+        f"scope:{seeded.scope_id}:member:{reviewer.id}"]
+
+    async with ops.maker() as db:
+        item = await db.get(GithubWorkItem, seeded.item_id)
+        item.dispatch_status = "merged"
+        await db.commit()
+    await poll(expired + 122)
+    assert len(await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "resolved")) == 2
+    assert len(await _notices(ops)) == 2
 
 
 # ---- detector 4: a poll whose writes were rolled back ----
