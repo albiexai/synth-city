@@ -1,6 +1,7 @@
 """Settings in force: fail-closed classification and secrets shown only as set or not set."""
 import builtins
 import io
+import itertools
 import json
 import logging
 import os
@@ -164,3 +165,43 @@ def test_valid_file_is_opened_once(tmp_path, monkeypatch, real_startup):
     report = settings_view.settings_report(Settings(_env_file=None), {}, dotenv)
     assert report.dotenv == "ok" and {row.name: row.pending_value for row in report.rows}["port"] == "9100"
     assert len(opened) == 1
+
+
+def test_prediction_matches_the_real_startup_for_every_combination(tmp_path, monkeypatch, real_startup):
+    """List values (decoded before the environment wins), scalars and constraints, with and without overrides."""
+    cors_file = [None, "null", "[]", '["http://a.test"]', "not-json"]
+    cors_env = [None, '["http://e.test"]', "not-json"]
+    interval_file, interval_env = [None, "0", "60"], [None, "30"]
+    port_file = [None, "9100", "x"]
+    baseline = Settings(_env_file=None)
+    dotenv = tmp_path / ".env"
+    mismatches = []
+    for cors_f, cors_e, int_f, int_e, port_f in itertools.product(cors_file, cors_env, interval_file, interval_env, port_file):
+        combo = {"cors_file": cors_f, "cors_env": cors_e, "interval_file": int_f, "interval_env": int_e, "port_file": port_f}
+        lines = [f"{name}={value}" for name, value in
+                 (("cors_origins", cors_f), ("installation_check_interval_seconds", int_f), ("port", port_f)) if value is not None]
+        dotenv.write_text("\n".join(lines) + "\n")
+        with monkeypatch.context() as scoped:
+            for name, value in (("CORS_ORIGINS", cors_e), ("INSTALLATION_CHECK_INTERVAL_SECONDS", int_e)):
+                if value is not None:
+                    scoped.setenv(name, value)
+            try:
+                current = Settings(_env_file=None)  # what runs now, with this environment
+            except (ValidationError, SettingsError):
+                current = baseline
+            try:
+                started = Settings(_env_file=dotenv)
+            except (ValidationError, SettingsError):
+                started = None
+            report = settings_view.settings_report(current, dict(os.environ), dotenv)
+        if (report.dotenv == "ok") != (started is not None):
+            mismatches.append((combo, "startup would " + ("fail" if started is None else "succeed"), report.dotenv))
+        elif started is not None:
+            for row in report.rows:
+                if not row.secret and row.source != "environment":
+                    after = row.pending_value if row.restart_needed else row.value
+                    if after != settings_view._render(getattr(started, row.name)):
+                        mismatches.append((combo, row.name))
+        else:
+            assert not any(row.restart_needed for row in report.rows), combo
+    assert mismatches == []

@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, get_args, get_origin
+from typing import Any, Literal
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ValidationError
+from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource, SettingsError
+from pydantic_settings.sources.utils import parse_env_vars
 
 from app.config import Settings
 
@@ -130,45 +133,41 @@ def read_dotenv(path: Path) -> tuple[dict[str, str | None], DotenvState]:
         return {}, "unreadable"
 
 
-def _decode(settings_cls: type[Settings], name: str, raw: str) -> Any:
-    """A list or mapping value is JSON in .env, like at startup. Anything else stays a string for validation."""
-    annotation = settings_cls.model_fields[name].annotation if name in settings_cls.model_fields else None
-    kinds = {get_origin(annotation), *(get_origin(arg) for arg in get_args(annotation))}
-    if kinds & {list, dict, tuple, set, frozenset}:
-        try:
-            return json.loads(raw)
-        except ValueError:
-            return raw  # validation then refuses it
-    return raw
+def _refused_fields(error: Exception) -> list[str]:
+    """The names of the refused fields, and nothing else: the messages can echo the values."""
+    if isinstance(error, ValidationError):
+        return sorted({str(item["loc"][0]) for item in error.errors() if item["loc"]})
+    match = re.search(r'field "([^"]+)"', str(error))  # SettingsError: "error parsing value for field "x" ..."
+    return [match.group(1)] if match else []
 
 
 def _after_restart(
-    settings_cls: type[Settings], dotenv: Mapping[str, str | None], env_names: set[str],
+    settings_cls: type[Settings], dotenv: Mapping[str, str | None], env: Mapping[str, str],
 ) -> tuple[Settings | None, list[str]]:
-    """What the next start would load from the .env entries already read, through the real startup validation.
+    """What the next start would load, built by the model's own sources on the data already captured.
 
-    Types, constraints and undeclared entries are treated as the model does at startup. A declared name that
-    is in the environment is left out: the environment wins over .env. The second value lists the fields the
-    controller would refuse, by name only, because the messages echo the values. A refused file means the
-    controller would not start.
+    The real environment source and the real .env source run on the one read of .env and on the process
+    environment, in startup's order. Decoding of list values, environment precedence, undeclared entries and
+    constraints are then startup's own, not a copy. The second value lists the fields the controller would
+    refuse, by name only. A refused file means the controller would not start.
     """
-    # The environment overrides a declared setting. An undeclared entry is never overridden, so it stays and
-    # startup refuses it, whatever the environment holds under that name.
-    values = {
-        name: _decode(settings_cls, name, raw)
-        for name, raw in dotenv.items()
-        if raw is not None and (name not in env_names or name not in settings_cls.model_fields)
-    }
+    class _CapturedEnv(EnvSettingsSource):
+        def _load_env_vars(self):
+            return parse_env_vars(env, self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str)
 
-    class _FromDotenvOnly(settings_cls):  # type: ignore[valid-type, misc]
+    class _CapturedDotenv(DotEnvSettingsSource):
+        def _read_env_files(self):
+            return parse_env_vars(dotenv, self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str)
+
+    class _AtNextStart(settings_cls):  # type: ignore[valid-type, misc]
         @classmethod
         def settings_customise_sources(cls, settings_cls_, init_settings, env_settings, dotenv_settings, file_secret_settings):
-            return (lambda: values,)
+            return (_CapturedEnv(settings_cls_), _CapturedDotenv(settings_cls_, env_file=None))
 
     try:
-        return _FromDotenvOnly(_env_file=None), []  # the .env entries were read once, above: no second read
-    except ValidationError as error:
-        return None, sorted({str(item["loc"][0]) for item in error.errors() if item["loc"]})
+        return _AtNextStart(_env_file=None), []  # no file is opened: the captured read stands in for it
+    except (ValidationError, SettingsError) as error:
+        return None, _refused_fields(error)
     except Exception as error:  # noqa: BLE001
         logger.warning("Settings file could not be validated (%s)", type(error).__name__)
         return None, []
@@ -192,11 +191,11 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
     env_names = {key.lower() for key in env}
     after, invalid = (None, [])
     if state == "ok":
-        after, invalid = _after_restart(settings_cls, dotenv, env_names)
+        after, invalid = _after_restart(settings_cls, dotenv, env)
         if after is None:
             state = "invalid"
     elif state == "missing":  # no file: the next start uses the defaults and the environment
-        after, invalid = _after_restart(settings_cls, {}, env_names)
+        after, invalid = _after_restart(settings_cls, {}, env)
     rows: list[SettingRow] = []
     for name in settings_cls.model_fields:
         secret = name in SECRET_SETTINGS
