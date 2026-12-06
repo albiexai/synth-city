@@ -58,7 +58,7 @@ A process counts as the kit's only when every recorded field matches and its par
 
 **`down`** first computes a read-only plan. It refuses before any signal if a recorded role fails its proof or the kit network contains a process whose PID namespace membership cannot be proved. For a current root its only signal target is the verified PID 1. The kernel stops the descendants of that init, including daemons in separate sessions. The kit proves cleanup before removing the root.
 
-**Older roots.** Instances recorded before the PID namespace change use the group-based teardown from #1010. For those roots, `down` stops an unrecorded process only when all of these hold:
+**Older roots.** Instances recorded before the PID namespace change use the earlier group-based teardown. For those roots, `down` stops an unrecorded process only when all of these hold:
 - its process group id is the pid of a proved service role (the CLI, the stub, the backend or the tmux server) that leads its own group;
 - it is one of the caller's processes;
 - it is in the kit's network namespace.
@@ -159,7 +159,7 @@ The end-to-end test `backend/tests/test_isolated_runtime_kit.py` runs a fake pro
 
 - **Linux only.** The kit needs unprivileged user, network and PID namespaces with a private procfs, plus `tmux`, `unshare`, `nsenter`, `ip`, `timeout` and `setsid`. The model and refusal tests run without namespace privileges.
 - **Not on the hosted `ubuntu-latest` runner as configured.** The runner denies the namespace setup (`unshare: write failed /proc/self/uid_map: Operation not permitted`). The log shows the denial, not its cause. There, each namespace-dependent test skips with `capability unavailable: uid_map`, and the namespace path is proved by one local run in the owner's leased workspace, with evidence on the PR for review.
-- **OpenCode evidence.** The #1018 fake-provider regression and the real 2.2.7 teardown above cover the separate session leaders observed in #963. The complete Q4 event order, Q6 crash and relaunch capture, and Mail round trip remain in [#1195](https://github.com/albiexai/synth-city/issues/1195).
+- **OpenCode evidence.** The fake-provider regression and the real 2.2.7 teardown above cover separate session leaders. The complete Q4 event order, Q6 crash and relaunch capture, and Mail round trip remain tracked in [Issue #1195](https://github.com/albiexai/synth-city/issues/1195).
 - **One OS user.** Factory members share one OS user, so ownership is proved by the instance id and namespace, never by the user id alone.
 - **Local checks only.** The stub model doesn't model a real provider; a real-provider check is a separate decision with its own approval.
 - **One kit per root.** The ports (18780 for the backend, 18781 for the stub) belong to the kit's own network namespace, so separate kits don't collide.

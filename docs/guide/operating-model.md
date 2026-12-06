@@ -1,6 +1,6 @@
 # Factory operating model
 
-This page shows who does what when a Albiex Synth City team works on a GitHub backlog. Use it with the [Supervised factory playbook](./supervised-factory-playbook.md): this page explains the model, and the playbook gives the procedures.
+This page shows who does what when an Albiex Synth City team works on a GitHub backlog. Use it with the [Supervised factory playbook](./supervised-factory-playbook.md): this page explains the model, and the playbook gives the procedures.
 
 Select a figure to open it at full size. Parts marked **Not implemented** describe planned behavior from proposal [#506](https://github.com/albiexai/synth-city/issues/506).
 

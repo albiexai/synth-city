@@ -54,7 +54,7 @@ Read more in the [Factory operating model](docs/guide/operating-model.md), [Auto
 
 ## Quick start
 
-**Prerequisites:** Python 3.11+, Node.js 22.12+, tmux, and at least one supported agent CLI on the same host.
+**Prerequisites:** Python 3.11+, Node.js 22.12+, `tmux`, `git`, `gh`, and at least one supported agent CLI on the same host.
 
 Running the frontend tests needs a newer Node.js than the installer checks for: 22.22.2 or later in the 22 line, 24.15 or later in the 24 line, or 26 and later (jsdom 31). Node.js 23 and 25 are not supported for the tests.
 
@@ -68,7 +68,7 @@ cd synth-city
 Open http://localhost:5173. Then:
 
 1. **Harnesses**: check that your agent CLIs are found and configured.
-2. **Repositories → Set up a repository**: connect a GitHub repository and its labels.
+2. **Repositories → Add a repository**: connect a GitHub repository and its labels.
 3. **Teams**: choose the Leader, builders and reviewer, and launch the team.
 4. Label an issue as ready, and follow it on **Overview** and **Work**.
 
@@ -86,19 +86,19 @@ See the [Quick start guide](docs/guide/quick-start.md) and [Installation](docs/g
 - **Teams**: rosters, launch plans, the Leader, autonomy and recovery.
 - **Agent Mail**: inboxes, handoffs and context requests between agents, with an inspectable team mailbox.
 - **Live sessions**: watch and type into up to four agent terminals at once.
-- **Audit and metrics**: a ledger of the factory's actions and outcomes.
+- **Insights (Retrospectives & Audit)**: campaign retrospectives with item time, bottlenecks, CI, friction, pace summaries, lessons, and an audit ledger of factory actions and outcomes.
 
 **Agent configuration**
 
 Harness pages for each supported agent; the Claude Code and Codex settings editors; MCP servers (with the [MCP Registry](https://registry.modelcontextprotocol.io)); slash commands; plugins; hooks; permissions; agents; skills (with [skills.sh](https://skills.sh)); memory; output styles; the status line; session transcripts; usage and cost tracking; plan history; projects; and Backup & Restore.
 
-**Harnesses:** Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode 2, Pi and Muse Code. Antigravity CLI is in preview and can't yet join a team. Support varies by harness; see [Harnesses](docs/features/harnesses.md).
+**Harnesses:** Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode 2, Pi and Muse Code. Antigravity CLI is in preview (Live sessions and read-only observation only; team launch stays blocked), and `oh-my-pi` (`omp`) is registered for isolated loopback-stub trials only (real-provider launches remain blocked). Support varies by harness; see [Harnesses](docs/features/harnesses.md).
 
 **Client previews:** [`clients/synth`](clients/synth/README.md) provides a Go terminal UI and CLI for observing workboards, campaign progress, Supervisors and live agent terminals; [`clients/mobile`](clients/mobile/README.md) provides an Android-first Flutter prototype for read-only factory observation against a disposable controller. See [Client Previews](docs/features/clients.md).
 
 ## What's new
 
-Version 4.4.2 makes the campaign retrospective much more complete, gives the Overview a summary-first layout, lowers server load from many clients, and cuts the backend test suite by a third. See the [changelog](CHANGELOG.md).
+Version 4.4.4 completes campaign retrospectives with accurate CI, review, and deferral metrics and clearer pace summaries, adds evidence-checked post-budget merges for accepted work, registers `oh-my-pi` (`omp`) for isolated loopback-stub trials, adds opt-in controller memory diagnostics, and gives the Android preview a read-only live terminal and rebuilt Overview. See the [changelog](CHANGELOG.md).
 
 ## Roadmap
 

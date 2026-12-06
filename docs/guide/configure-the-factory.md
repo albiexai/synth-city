@@ -35,22 +35,22 @@ chmod 600 backend/.env
 # Then add GITHUB_TOKEN=... in an editor so your GitHub token stays out of shell history
 ```
 
-| Setting | Default | Example | What it decides |
-|---|---|---|---|
-| `OPERATOR_TOKEN` | empty | the output of `openssl rand -hex 32` | Protects every operator change (shown in the UI as the **Director key**, sent in API calls as `X-Synth-City-Operator-Token`). **Set it.** |
-| `GITHUB_TOKEN` | empty | a token with access to the repository | Polls issues, PRs and checks, and merges. Autonomy needs it. |
-| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_APP_BOT_LOGIN` | empty | — | Optional. Set all three to let the factory act as a GitHub App. A partial set is an error. |
-| `HOST`, `PORT` | the local loopback address, `8000` | the local loopback address, `8011` | `PORT` is the port that agents use to call back (the Mail shim and the git credential helper). The address that the backend listens on comes from the command that starts it (`--host`, `--port`). Keep it on localhost. |
-| `DATABASE_URL` | `sqlite+aiosqlite:///./synth_city.db` | a path in your state folder | The path is relative to the working folder. Use an absolute path on a factory. |
-| `HARNESS_AGENT_USER` | none | `agentuser` | The user whose `~/.claude` folder the Harnesses pages show as "global". Use it when the agents run as another user. |
-| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `true` | `true` | Agents must prove their session for Agent Mail writes. This ties a session to its terminal pane, and it works on Linux only. |
-| `GITHUB_DISPATCH_INTERVAL_SECONDS` | `60` | `60` | How often the watcher polls GitHub. |
-| `GITHUB_MIN_AVAILABLE_MEMORY_MB` | `3000` | `3000` | Dispatch waits while the available memory (`MemAvailable`) is below this value. |
-| `GITHUB_LEADER_ACK_TIMEOUT_SECONDS`, `GITHUB_LEADER_ACK_MAX_WAIT_SECONDS` | `300`, `1800` | — | How long the Leader has to answer a plan. Each team can override them. See [The team](#the-team). |
-| `GITHUB_OWNER_IDLE_TIMEOUT_SECONDS` | `900` | — | When an idle builder gets a nudge. Each team can override this in **Edit team → Work settings**. |
-| `MAIL_REQUEST_UNANSWERED_SECONDS` | `1200` | — | When an unanswered Mail request counts as stalled (60 to 86400). Each team can override this in **Edit team → Work settings**. |
-| `GITHUB_COORDINATION_HOLD_PATHS` | empty list | `["/path/to/HOLD.json"]` | An emergency stop. While any listed file exists, new dispatch, automatic merge, reminders and Leader coordination hold. Agents that already run keep running. Use absolute paths. |
-| `GITHUB_PUBLISH_SUMMARIES_ENABLED` | `false` | `true` | Synth City keeps one comment on each PR that shows the head, the checks, the review verdict and the remaining work. It edits that comment in place. Each team can override this in **Edit team → Work settings**. |
+| Setting | Default & example | What it decides |
+|---|---|---|
+| `OPERATOR_TOKEN` | Default: empty<br>Example: output of `openssl rand -hex 32` | Protects every operator change (shown in the UI as the **Director key**, sent in API calls as `X-Synth-City-Operator-Token`). **Set it.** |
+| `GITHUB_TOKEN` | Default: empty<br>Example: a token with access to the repository | Polls issues, PRs and checks, and merges. Autonomy needs it. |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_APP_BOT_LOGIN` | Default: empty | Optional. Set all three to let the factory act as a GitHub App. A partial set is an error. |
+| `HOST`, `PORT` | Default: loopback, `8000`<br>Example: loopback, `8011` | `PORT` is the port that agents use to call back (the Mail shim and the git credential helper). The address that the backend listens on comes from the command that starts it (`--host`, `--port`). Keep it on localhost. |
+| `DATABASE_URL` | Default: `sqlite+aiosqlite:///./synth_city.db`<br>Example: a path in your state folder | The path is relative to the working folder. Use an absolute path on a factory. |
+| `HARNESS_AGENT_USER` | Default: none<br>Example: `agentuser` | The user whose `~/.claude` folder the Harnesses pages show as "global". Use it when the agents run as another user. |
+| `MAIL_CAPABILITY_TOKENS_REQUIRED` | Default: `true` | Agents must prove their session for Agent Mail writes. This ties a session to its terminal pane, and it works on Linux only. |
+| `GITHUB_DISPATCH_INTERVAL_SECONDS` | Default: `60` | How often the watcher polls GitHub. |
+| `GITHUB_MIN_AVAILABLE_MEMORY_MB` | Default: `3000` | Dispatch waits while the available memory (`MemAvailable`) is below this value. |
+| `GITHUB_LEADER_ACK_TIMEOUT_SECONDS`, `GITHUB_LEADER_ACK_MAX_WAIT_SECONDS` | Default: `300`, `1800` | How long the Leader has to answer a plan. Each team can override them. See [The team](#the-team). |
+| `GITHUB_OWNER_IDLE_TIMEOUT_SECONDS` | Default: `900` | When an idle builder gets a nudge. Each team can override this in **Edit team → Work settings**. |
+| `MAIL_REQUEST_UNANSWERED_SECONDS` | Default: `1200` | When an unanswered Mail request counts as stalled (60 to 86400). Each team can override this in **Edit team → Work settings**. |
+| `GITHUB_COORDINATION_HOLD_PATHS` | Default: empty list<br>Example: `["/path/to/HOLD.json"]` | An emergency stop. While any listed file exists, new dispatch, automatic merge, reminders and Leader coordination hold. Agents that already run keep running. Use absolute paths. |
+| `GITHUB_PUBLISH_SUMMARIES_ENABLED` | Default: `false`<br>Example: `true` | Synth City keeps one comment on each PR that shows the head, the checks, the review verdict and the remaining work. It edits that comment in place. Each team can override this in **Edit team → Work settings**. |
 
 ::: tip Why so many timers?
 An agent cannot tell you that it is stuck. It stops talking. Synth City watches for silence, not for errors. Each timer means: after this long without news, do something. It nudges the builder, reminds the Leader, tells the Supervisor or escalates. Change a timer only after you have seen a real problem.
@@ -132,16 +132,16 @@ In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge 
 
 A team is a preset: a roster of slots with one Leader, and the campaign settings. One team for each campaign is a good habit.
 
-| Field | Default | Example | What it decides |
-|---|---|---|---|
-| `name` | none | `my-project-v1` | Unique. |
-| `description` | none | "the first release" | Shown on the Teams page and to agents. |
-| `backlog_milestone` | none | `v1.0` | The team admits only issues in this GitHub milestone. An issue in another milestone is deferred. Overview shows the progress of the milestone. Two teams on one repository must not claim the same milestone: neither would dispatch. |
-| `parent_issue_url` | none | the URL of a tracking issue | A fallback for progress: the backlog reader uses the milestone of that issue. It must be an HTTPS GitHub issue URL. |
-| `planned_decisions` | none | up to 12 entries, each with a text and a state (`later`, `now` or `done`) | Your own list of decisions for the campaign. Overview shows it. |
-| `leader_ack_timeout_seconds`, `leader_ack_max_wait_seconds` | the server default (300, 1800) | `300`, `1800` | How long the Leader has to answer a plan request (30 to 86400). The maximum must not be below the timeout. |
-| **Leader** (`PUT …/presets/{id}/leader`) | none | the Leader slot | The Leader approves plans. It never owns an issue. You can change it only while autonomy is off and the team is quiet (no dispatched item, pending approval or leased workspace). |
-| `autonomy_enabled` | `false` | `false` until launch | The master switch for dispatch. Turning it on needs an enabled Leader slot. |
+| Field | Default & example | What it decides |
+|---|---|---|
+| `name` | Default: none<br>Example: `my-project-v1` | Unique. |
+| `description` | Default: none<br>Example: "the first release" | Shown on the Teams page and to agents. |
+| `backlog_milestone` | Default: none<br>Example: `v1.0` | The team admits only issues in this GitHub milestone. An issue in another milestone is deferred. Overview shows the progress of the milestone. Two teams on one repository must not claim the same milestone: neither would dispatch. |
+| `parent_issue_url` | Default: none<br>Example: URL of a tracking issue | A fallback for progress: the backlog reader uses the milestone of that issue. It must be an HTTPS GitHub issue URL. |
+| `planned_decisions` | Default: none<br>Up to 12 entries (`later`, `now`, `done`) | Your own list of decisions for the campaign. Overview shows it. |
+| `leader_ack_timeout_seconds`, `leader_ack_max_wait_seconds` | Default: server default (`300`, `1800`) | How long the Leader has to answer a plan request (30 to 86400). The maximum must not be below the timeout. |
+| **Leader** (`PUT …/presets/{id}/leader`) | Default: none<br>Example: the Leader slot | The Leader approves plans. It never owns an issue. You can change it only while autonomy is off and the team is quiet (no dispatched item, pending approval or leased workspace). |
+| `autonomy_enabled` | Default: `false`<br>Example: `false` until launch | The master switch for dispatch. Turning it on needs an enabled Leader slot. |
 
 On the **Teams** page, **Edit team → Work settings** edits per-team overrides for `mail_request_unanswered_seconds`, `github_team_idle_timeout_seconds`, `github_owner_idle_timeout_seconds`, `github_nudge_grace_seconds`, `wake_followup_enabled`, `wake_followup_delay_seconds` and `github_publish_summaries_enabled`. The UI shows the milestone, planned decisions and Leader timers, but does not edit them; change those with `PATCH /api/v1/agent-teams/presets/{preset_id}` and the Director key (`X-Synth-City-Operator-Token`). See the [Agent Teams API](/api/agent-teams).
 
@@ -159,22 +159,22 @@ Duplicate the last team for a new campaign. `POST /api/v1/agent-teams/presets/{p
 
 A slot is one seat in the team. The agent in it is the member. Add the slots on the Teams page or in the guided setup. See [Teams](/features/agent-teams).
 
-| Field | Default | Example | What it decides |
-|---|---|---|---|
-| `display_name` | required | `Builder 1 (core)` | Shown everywhere. Name the role and the model. |
-| `provider` | `codex-cli` | `claude-code` | The harness: `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli` or `antigravity-cli` (team launch stays blocked for `antigravity-cli`). `omp-cli` (`oh-my-pi`) is registered for isolated loopback-stub trials only; real-provider launches remain blocked pending a separate decision. |
-| `role` | none | `coordinator`, `implementer`, `verifier` | Free text. Two values have a meaning in the code. A `coordinator` slot never gets routed work. A `verifier` slot can accept a head for automatic merge. The Leader is chosen with the Leader field, not with the role. |
-| `repo_path` | required | `/home/agentuser/work/build-1` | The member's own folder. It must be an absolute path under the home folder. Keep it in the same repository as the scope. |
-| `area_labels` | none | `["area-core"]` | Routing: which issues this builder takes. |
-| `capability_tier` | unset (counts as high) | `medium` | `low`, `medium` or `high`. With difficulty labels, only slots whose tier allows the difficulty get the issue. Otherwise the issue stays pending with `difficulty_above_tier`. |
-| `charter` | none | the member's rules, in plain sentences | **The most important field.** See [Recommended charter practices](#recommended-charter-practices). |
-| `bootstrap_prompt` | none | "Read your charter, then the open issues." | When set, it replaces the default first message. The Leader instructions and the delivery defaults are still added. |
-| `launch_mode` | `plain` | `plain`, then `resume` | `plain` starts a new conversation. `resume` continues a saved one. See below. |
-| `launch_options` | `{}` | see the next table | Flags for the harness. |
-| `controlled_language_enabled` | `true` | `true` | Asks the agent to write short ASD-STE100 sentences. |
-| `expertise` | none | — | Stored. It does **not** route work. Use area labels. |
-| `enabled` | `true` | `true` | A disabled slot gets no work and cannot accept a review. You cannot disable the Leader slot. |
-| `ui_color`, `position` | none | `blue` | Display only. The color is one of blue, purple, green, amber, red, cyan or slate. |
+| Field | Default & example | What it decides |
+|---|---|---|
+| `display_name` | Required<br>Example: `Builder 1 (core)` | Shown everywhere. Name the role and the model. |
+| `provider` | Default: `codex-cli`<br>Example: `claude-code` | The harness: `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli` or `antigravity-cli` (team launch stays blocked for `antigravity-cli`). `omp-cli` (`oh-my-pi`) is registered for isolated loopback-stub trials only; real-provider launches remain blocked pending a separate decision. |
+| `role` | Default: none<br>Example: `coordinator`, `implementer`, `verifier` | Free text. Two values have a meaning in the code. A `coordinator` slot never gets routed work. A `verifier` slot can accept a head for automatic merge. The Leader is chosen with the Leader field, not with the role. |
+| `repo_path` | Required<br>Example: `/home/agentuser/work/build-1` | The member's own folder. It must be an absolute path under the home folder. Keep it in the same repository as the scope. |
+| `area_labels` | Default: none<br>Example: `["area-core"]` | Routing: which issues this builder takes. |
+| `capability_tier` | Default: unset (counts as high)<br>Example: `medium` | `low`, `medium` or `high`. With difficulty labels, only slots whose tier allows the difficulty get the issue. Otherwise the issue stays pending with `difficulty_above_tier`. |
+| `charter` | Default: none<br>Example: member rules in plain sentences | **The most important field.** See [Recommended charter practices](#recommended-charter-practices). |
+| `bootstrap_prompt` | Default: none<br>Example: "Read your charter, then the open issues." | When set, it replaces the default first message. The Leader instructions and the delivery defaults are still added. |
+| `launch_mode` | Default: `plain`<br>Example: `plain`, then `resume` | `plain` starts a new conversation. `resume` continues a saved one. See below. |
+| `launch_options` | Default: `{}`<br>See the next table | Flags for the harness. |
+| `controlled_language_enabled` | Default: `true` | Asks the agent to write short ASD-STE100 sentences. |
+| `expertise` | Default: none | Stored. It does **not** route work. Use area labels. |
+| `enabled` | Default: `true` | A disabled slot gets no work and cannot accept a review. You cannot disable the Leader slot. |
+| `ui_color`, `position` | Default: none<br>Example: `blue` | Display only. The color is one of blue, purple, green, amber, red, cyan or slate. |
 
 ::: tip Why must a different agent verify the work?
 An agent that reviews its own work sees what it meant to write, not what it wrote. So the owner of an item and the Leader can never accept a PR. Only an enabled slot with the role `verifier`, in the same team, can. The acceptance is tied to one exact commit (the head), because a push after the review could add code that nobody reviewed. After a push, the item shows "Head changed since acceptance", and automatic merge waits until a verifier accepts the new head.
@@ -194,18 +194,18 @@ An agent that reviews its own work sees what it meant to write, not what it wrot
 
 A key that belongs to the other harness is refused with `Unsupported launch_options for <provider>`. A `model` must be a concrete model id.
 
-| Option | Claude Code | Codex CLI | Example |
-|---|---|---|---|
-| `model` | `--model` | `--model` | a concrete model id |
-| `reasoning_effort` | `--effort`: `low`, `medium`, `high`, `xhigh`, `max` | `model_reasoning_effort`: `low`, `medium`, `high`, `xhigh` | `high` |
-| `skip_permissions` | `--dangerously-skip-permissions` | not accepted | `true` for unattended members |
-| `dangerously_bypass_approvals_and_sandbox` | not accepted | bypass approvals and sandbox | `true` for unattended members |
-| `sandbox`, `approval_policy` | not accepted | `--sandbox`, `--ask-for-approval` | limits instead of the bypass |
-| `no_alt_screen` | — | `--no-alt-screen` | `true` (keeps the pane readable) |
-| `session_id` | `--resume <id>` in `resume` mode | resumes that session (`fork <id>` in `fork` mode) | set after the first launch |
-| `use_last` | — | `resume --last` | `false` for team members |
-| `profile` | — | `--profile` | a Codex profile name |
-| `prompt` | the last argument | the last argument | optional |
+| Option | Claude Code | Codex CLI |
+|---|---|---|
+| `model` | `--model` (a concrete model id) | `--model` (a concrete model id) |
+| `reasoning_effort` | `--effort`: `low`, `medium`, `high`, `xhigh`, `max` (for example `high`) | `model_reasoning_effort`: `low`, `medium`, `high`, `xhigh` (for example `high`) |
+| `skip_permissions` | `--dangerously-skip-permissions` (`true` for unattended members) | not accepted |
+| `dangerously_bypass_approvals_and_sandbox` | not accepted | bypass approvals and sandbox (`true` for unattended members) |
+| `sandbox`, `approval_policy` | not accepted | `--sandbox`, `--ask-for-approval` (limits instead of the bypass) |
+| `no_alt_screen` | — | `--no-alt-screen` (`true` keeps the pane readable) |
+| `session_id` | `--resume <id>` in `resume` mode (set after first launch) | resumes that session (`fork <id>` in `fork` mode; set after first launch) |
+| `use_last` | — | `resume --last` (`false` for team members) |
+| `profile` | — | `--profile` (a Codex profile name) |
+| `prompt` | the last argument (optional) | the last argument (optional) |
 
 ::: warning Unattended members
 An unattended member must never wait for a person to answer a permission prompt. A member that stops at a prompt waits for no one.
@@ -235,28 +235,28 @@ Synth City ships charter templates for the Leader, the builders and the reviewer
 
 A repository scope is one team's watch on one GitHub repository. Add it on the [Repositories](/features/repositories) page (guided setup), or with `POST /api/v1/agent-teams/presets/{preset_id}/github-scopes`. A team has one scope for each exact owner and name of a repository. See [Repositories](/features/repositories) for the definition.
 
-| Field | Default | Example | What it decides |
-|---|---|---|---|
-| `repo_owner`, `repo_name` | required | `example-org`, `example-repo` | The GitHub repository. Use the same spelling every time. |
-| `repo_path` | required | `/home/agentuser/work/main-clone` | An existing main clone (the primary checkout). The dispatch workspaces are created beside it. |
-| `base_ref` | `origin/HEAD` | `origin/release/v1.0` | What each item branches from, and where its PR goes. |
-| `dispatch_label` | `albiex-synth-city-ready` | `my-project-ready` | The ready label. |
-| `design_label` | `albiex-synth-city-design` | `my-project-design` | The design label. |
-| `review_hold_label` | none | `my-project-review-hold` | Blocks automatic merge while it is on the PR or the issue. |
-| `merge_policy` | `human` | `auto` | `human`: PRs wait for a person. `auto`: the backend merges when the required checks are green, a verifier accepted the exact head and no hold label is on. |
-| `max_auto_merges_per_day` | `5` | `10` | A cap on automatic merges in 24 hours. |
-| `merge_check_wait_minutes` | `60` | `30` | Minutes a pending check may delay automatic merge before human fallback (1 to 1440). |
-| `max_concurrent_dispatched` | `3` | `2` | Items that run at the same time. Each one needs its own workspace. |
-| `max_item_effort_minutes` | `120` | `120` | The effort ceiling of an item (15 to 1440). See below. |
-| `effort_extension_cap_minutes` | `30` | `15` | Minutes one extension may add (0 to 1440). |
-| `effort_extension_cap_percent` | `25` | `20` | Percentage of the original effort limit one extension may add (0 to 100). |
-| `max_plan_estimate_minutes` | `60` (never above the ceiling) | `60` | The largest estimate that a first plan may state (15 to 1440). Set it by API. |
-| `initial_paths_required` | `false` | `false` | When `true`, a first plan must list its files. |
-| `max_approval_rounds` | `3` | `3` | Plan rounds before the item escalates. |
-| `max_verification_retries` | `2` | `2` | Review or CI retries before the item escalates. |
-| `github_auth_mode` | `unknown` | `ambient` | `ambient` uses the host's login. `app` uses the GitHub App. See [Which GitHub account the factory uses](#which-github-account-the-factory-uses). |
-| `builds_out_of_tree`, `build_dir_template`, `build_command_hint`, `max_build_parallelism` | `false`, `build`, none, `4` | defaults | For compiled projects that build outside the source folder. |
-| `enabled` | `true` by API | `false` until launch | Whether the watcher polls this scope. Guided setup saves a new scope disabled, with lower limits (one concurrent item, one verification retry, and no automatic merges under Human policy). |
+| Field | Default & example | What it decides |
+|---|---|---|
+| `repo_owner`, `repo_name` | Required<br>Example: `example-org`, `example-repo` | The GitHub repository. Use the same spelling every time. |
+| `repo_path` | Required<br>Example: `/home/agentuser/work/main-clone` | An existing main clone (the primary checkout). The dispatch workspaces are created beside it. |
+| `base_ref` | Default: `origin/HEAD`<br>Example: `origin/release/v1.0` | What each item branches from, and where its PR goes. |
+| `dispatch_label` | Default: `albiex-synth-city-ready`<br>Example: `my-project-ready` | The ready label. |
+| `design_label` | Default: `albiex-synth-city-design`<br>Example: `my-project-design` | The design label. |
+| `review_hold_label` | Default: none<br>Example: `my-project-review-hold` | Blocks automatic merge while it is on the PR or the issue. |
+| `merge_policy` | Default: `human`<br>Example: `auto` | `human`: PRs wait for a person. `auto`: the backend merges when the required checks are green, a verifier accepted the exact head and no hold label is on. |
+| `max_auto_merges_per_day` | Default: `5`<br>Example: `10` | A cap on automatic merges in 24 hours. |
+| `merge_check_wait_minutes` | Default: `60`<br>Example: `30` | Minutes a pending check may delay automatic merge before human fallback (1 to 1440). |
+| `max_concurrent_dispatched` | Default: `3`<br>Example: `2` | Items that run at the same time. Each one needs its own workspace. |
+| `max_item_effort_minutes` | Default: `120` | The effort ceiling of an item (15 to 1440). See below. |
+| `effort_extension_cap_minutes` | Default: `30`<br>Example: `15` | Minutes one extension may add (0 to 1440). |
+| `effort_extension_cap_percent` | Default: `25`<br>Example: `20` | Percentage of the original effort limit one extension may add (0 to 100). |
+| `max_plan_estimate_minutes` | Default: `60` (never above ceiling) | The largest estimate that a first plan may state (15 to 1440). Set it by API. |
+| `initial_paths_required` | Default: `false` | When `true`, a first plan must list its files. |
+| `max_approval_rounds` | Default: `3` | Plan rounds before the item escalates. |
+| `max_verification_retries` | Default: `2` | Review or CI retries before the item escalates. |
+| `github_auth_mode` | Default: `unknown`<br>Example: `ambient` | `ambient` uses the host's login. `app` uses the GitHub App. See [Which GitHub account the factory uses](#which-github-account-the-factory-uses). |
+| `builds_out_of_tree`, `build_dir_template`, `build_command_hint`, `max_build_parallelism` | Defaults: `false`, `build`, none, `4` | For compiled projects that build outside the source folder. |
+| `enabled` | Default: `true` by API<br>Example: `false` until launch | Whether the watcher polls this scope. Guided setup saves a new scope disabled, with lower limits (one concurrent item, one verification retry, and no automatic merges under Human policy). |
 
 On the **Repositories** page (`/repositories/<scope_id>`), six settings sections provide UI edit dialogs: **Labels and routing** (including design review settings), **Merging and limits** (merge policy, concurrency, review rounds, verification retries, auto-merges a day, build settings, test suites), **Review hold and effort limit**, **Required checks**, **Delivery policy** and **Recovery** (continuation policy). The remaining scope fields (`max_plan_estimate_minutes`, `effort_extension_cap_*`, `merge_check_wait_minutes` and `github_auth_mode`) change via `PATCH /api/v1/agent-teams/github-scopes/{scope_id}` with the Director key. See [Repositories](/features/repositories) and the [Agent Teams API](/api/agent-teams).
 
@@ -282,18 +282,18 @@ Each limit stops a different kind of runaway.
 
 The delivery policy holds the rules of your project for "delivered". It makes Synth City work with any repository and any CI. It belongs to the repository scope. It has a revision number and a history. The **Required checks** dialog on the [Repositories](/features/repositories#required-checks) page edits the list of required checks. The **Delivery policy** dialog on the same page edits the other fields. The API does the same work.
 
-| Field | Default | Example | What it decides |
-|---|---|---|---|
-| `required_checks` | `[]` (up to 32 entries) | five job names, each with `app_slug` `github-actions` | The CI jobs that must succeed on the exact head. **A head with no check runs is not green.** |
-| `broad_checks` | `local` | `hosted` | `hosted`: the full suites run on CI, and builders run focused tests. It needs `required_checks`. |
-| `accepted_base_update` | `disabled` | `merge` | Allows an operator integration update (`fast_forward` or `merge`). See below. |
-| `owner_contact` | `reports` | `native` | `native`: Synth City reads the builder's own session activity. `reports`: it waits for progress reports. |
-| `owner_idle_seconds` | unset (server: 900) | `1800` | Idle time before an owner nudge (60 to 86400). |
-| `owner_nudge_grace_seconds` | unset (server: 180) | `120` | Grace after a nudge (30 to 3600). |
-| `owner_observation_wait_seconds` | unset | `60` | A short wait when native evidence is unknown (30 to 1800). It needs `native`. |
-| `owner_observation_resume_seconds` | `900` | `900` | Native observation timing (60 to 3600). |
-| `checkpoint_delay_report_seconds` | `1800` | `600` | When a slow checkpoint is reported (60 to 86400). |
-| `caller_inventory_required`, `regression_proof_required` | `false` | `false` | Ask builders for extra evidence. |
+| Field | Default & example | What it decides |
+|---|---|---|
+| `required_checks` | Default: `[]` (up to 32 entries)<br>Example: job names with `app_slug` `github-actions` | The CI jobs that must succeed on the exact head. **A head with no check runs is not green.** |
+| `broad_checks` | Default: `local`<br>Example: `hosted` | `hosted`: the full suites run on CI, and builders run focused tests. It needs `required_checks`. |
+| `accepted_base_update` | Default: `disabled`<br>Example: `merge` | Allows an operator integration update (`fast_forward` or `merge`). See below. |
+| `owner_contact` | Default: `reports`<br>Example: `native` | `native`: Synth City reads the builder's own session activity. `reports`: it waits for progress reports. |
+| `owner_idle_seconds` | Default: unset (server: `900`)<br>Example: `1800` | Idle time before an owner nudge (60 to 86400). |
+| `owner_nudge_grace_seconds` | Default: unset (server: `180`)<br>Example: `120` | Grace after a nudge (30 to 3600). |
+| `owner_observation_wait_seconds` | Default: unset<br>Example: `60` | A short wait when native evidence is unknown (30 to 1800). It needs `native`. |
+| `owner_observation_resume_seconds` | Default: `900` | Native observation timing (60 to 3600). |
+| `checkpoint_delay_report_seconds` | Default: `1800`<br>Example: `600` | When a slow checkpoint is reported (60 to 86400). |
+| `caller_inventory_required`, `regression_proof_required` | Default: `false` | Ask builders for extra evidence. |
 
 Change the policy with `PATCH /api/v1/agent-teams/github-scopes/{scope_id}/delivery-policy`. The body has `expected_revision`, `policy` and a `reason`. A stale revision returns 409. `GET …/delivery-policy/history` lists the latest 100 changes. A change reaches a running attempt only after `PATCH /api/v1/agent-teams/github-work-items/{item_id}/delivery-policy`. See the [Agent Teams API](/api/agent-teams#delivery-policy-fields-and-attempt-snapshots).
 
@@ -328,14 +328,14 @@ The revision has a phase:
 
 Without limits, an item could loop for ever. Each limit stops one kind of loop. Set them with `PATCH /api/v1/agent-teams/github-scopes/{scope_id}/continuation-policy`, which needs all six fields, or with the **Recovery** section of the repository settings. The limits count for each attempt.
 
-| Setting | Default | Counts | Stops this loop |
-|---|---|---|---|
-| `continuation_enabled` | `false` | — | When off, an escalated item can only be retried (without a PR) or ended. |
-| `max_continuation_revisions` | `6` | Continuation revisions | "One more try" without end. |
-| `max_continuation_failed_heads` | `8` | Pushes whose checks failed, across all revisions | Pushing guesses until something passes. |
-| `max_failed_heads_per_revision` | `2` | Failed pushes inside one revision (not above the total) | A revision that keeps failing. Ask for a better one. |
-| `max_scope_paths` | `32` | Files and folders that one revision lists | A "small" continuation that becomes a rewrite. |
-| `max_scope_commands` | `16` | Commands that one revision lists | The same, for commands. |
+| Setting (default) | Counts | Stops this loop |
+|---|---|---|
+| `continuation_enabled` (`false`) | — | When off, an escalated item can only be retried (without a PR) or ended. |
+| `max_continuation_revisions` (`6`) | Continuation revisions | "One more try" without end. |
+| `max_continuation_failed_heads` (`8`) | Pushes whose checks failed, across all revisions | Pushing guesses until something passes. |
+| `max_failed_heads_per_revision` (`2`) | Failed pushes inside one revision (not above the total) | A revision that keeps failing. Ask for a better one. |
+| `max_scope_paths` (`32`) | Files and folders that one revision lists | A "small" continuation that becomes a rewrite. |
+| `max_scope_commands` (`16`) | Commands that one revision lists | The same, for commands. |
 
 When a limit runs out, the item stays escalated. The Leader or the operator then ends it, or files a follow-up issue.
 
