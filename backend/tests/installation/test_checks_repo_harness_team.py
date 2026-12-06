@@ -19,6 +19,7 @@ from app.models.database import AgentTeamPreset, AgentTeamSlot, TeamGithubScope
 from app.services.github_client import GithubClient
 from app.services.installation import engine
 from app.services.installation.checks import git_github, harnesses, multi_user, scopes
+from app.services.provider_readiness_service import ANTIGRAVITY_UNPROVEN_GATES
 from app.services.installation.layout import InstallationLayout, LayoutResult
 from app.utils.path_utils import _scope_home, get_user_home
 
@@ -182,30 +183,270 @@ def dedicated_agent(monkeypatch, home: Path):
 @pytest.mark.asyncio
 async def test_dedicated_harness_uses_agent_home_contextvar(database, tmp_path, monkeypatch):
     agent_home = tmp_path / "agent"
-    (agent_home / ".claude").mkdir(parents=True)
-    (agent_home / ".claude/.credentials.json").write_text("{}", encoding="utf-8")
+    for login in (".claude/.credentials.json", ".codex/auth.json"):
+        (agent_home / login).parent.mkdir(parents=True, exist_ok=True)
+        (agent_home / login).write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "controller-codex"))  # the controller's own setting is not read
     dedicated_agent(monkeypatch, agent_home)
     homes = []
     real_login_file = harnesses._login_file
     monkeypatch.setattr(harnesses, "_login_file", lambda provider: homes.append(get_user_home())
                         or real_login_file(provider))
-    await team(database, ("claude-code", "builder", None), ("codex-cli", "builder", None))
+    await team(database, ("claude-code", "builder", None), ("codex-cli", "builder", None), ("pi-cli", "builder", None))
 
     rows = by_subject(await harnesses._login(context(database, tmp_path, "dedicated")))
 
-    assert homes == [agent_home] and _scope_home.get() is None
-    assert rows["provider:claude-code"].state == "pass"
-    codex = rows["provider:codex-cli"]
-    assert (codex.state, codex.evidence) == ("unknown", {"reason": "agent home not readable through the scope context"})
-    assert "issues/2101" in codex.fix.text
+    assert homes == [agent_home] * 4 and _scope_home.get() is None  # readability precheck and verdict, per provider
+    assert (rows["provider:claude-code"].state, rows["provider:codex-cli"].state) == ("pass", "pass")
+    pi = rows["provider:pi-cli"]  # a provider whose paths do not follow the scope stays unknown
+    assert (pi.state, pi.evidence) == ("unknown", {"reason": "agent home not readable through the scope context"})
 
 
 @pytest.mark.asyncio
-async def test_dedicated_harness_binary_subresult_unknown(database, tmp_path, monkeypatch):
-    dedicated_agent(monkeypatch, tmp_path)
-    await team(database, ("claude-code", "builder", None))
+@pytest.mark.parametrize("case", ["codex-expiry", "antigravity-onboarding", "muse-agent-mail"])
+async def test_dedicated_reads_the_agent_home_not_the_controllers(database, tmp_path, monkeypatch, case):
+    """Only the controller's home holds a passing state, so reading it instead of the agent's would pass."""
+    from app.services import agent_mail_install_service as mail
+    controller, agent = tmp_path / "controller", tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(controller))
+    for variable in ("CODEX_HOME", "MUSE_CONFIG_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+    dedicated_agent(monkeypatch, agent)
+    if case == "codex-expiry":
+        codex_login(agent / ".codex", NOW - timedelta(days=1))
+        codex_login(controller / ".codex", NOW + timedelta(days=30))
+        provider, check = "codex-cli", harnesses._codex_login_expiry
+    elif case == "antigravity-onboarding":
+        signal = controller / ".gemini/antigravity-cli/cache/onboarding.json"
+        signal.parent.mkdir(parents=True)
+        signal.write_text(json.dumps({"onboardingComplete": True}), encoding="utf-8")
+        provider, check = "antigravity-cli", harnesses._login
+    else:
+        settings_file = controller / ".config/muse/settings.json"
+        settings_file.parent.mkdir(parents=True)
+        settings_file.write_text(json.dumps({
+            "mcpServers": {mail.MCP_SERVER_NAME: mail._muse_mcp_entry()},
+            "hooks": {event: [mail._muse_hook_entry(slug)] for event, slug in mail.MUSE_MAIL_HOOK_EVENTS.items()},
+        }), encoding="utf-8")
+        provider, check = "muse-cli", harnesses._agent_mail
+    await team(database, (provider, "builder", None))
 
-    [row] = await harnesses._binary(context(database, tmp_path, "dedicated"))
+    [row] = await check(context(database, tmp_path, "dedicated"))
+
+    assert (row.subject, row.state) == (f"provider:{provider}", "fail")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads every mode")
+@pytest.mark.parametrize(("provider", "check", "relative", "content", "missing", "readable"), [
+    ("claude-code", "_login", ".claude/.credentials.json", {}, "unknown", "pass"),
+    ("codex-cli", "_login", ".codex/auth.json", {}, "unknown", "pass"),
+    ("antigravity-cli", "_login", ".gemini/antigravity-cli/cache/onboarding.json", {"onboardingComplete": True},
+     "fail", "pass"),
+    ("claude-code", "_agent_mail", ".claude/settings.json", {}, "fail", "fail"),
+    ("muse-cli", "_agent_mail", ".config/muse/settings.json", {}, "fail", "fail"),
+    ("antigravity-cli", "_agent_mail", ".gemini/config/mcp_config.json", {}, "fail", "fail"),
+])
+async def test_dedicated_unreadable_evidence_is_unknown(database, tmp_path, monkeypatch, provider, check, relative,
+                                                        content, missing, readable):
+    """V1 on #2110: denied access proves neither a login nor a missing installation; a missing file still does."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    for variable in ("CODEX_HOME", "MUSE_CONFIG_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+    dedicated_agent(monkeypatch, agent)
+    await team(database, (provider, "builder", None))
+    evidence = agent / relative
+
+    async def outcome():
+        [row] = await getattr(harnesses, check)(context(database, tmp_path, "dedicated"))
+        assert row.subject == f"provider:{provider}"
+        return row.state, row.evidence.get("reason")
+
+    state, reason = await outcome()
+    assert state == missing and reason != "permission denied"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(json.dumps(content), encoding="utf-8")
+    assert (await outcome())[0] == readable
+    try:
+        evidence.chmod(0)
+        assert await outcome() == ("unknown", "permission denied")
+        evidence.chmod(0o600)
+        evidence.parent.chmod(0)  # the file is there, but its folder cannot be searched
+        assert await outcome() == ("unknown", "permission denied")
+    finally:
+        evidence.parent.chmod(0o700)
+        evidence.chmod(0o600)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "relative", "installed"), [
+    ("claude-code", ".claude/settings.json", ("pass", None)),
+    ("muse-cli", ".config/muse/settings.json", ("pass", None)),
+    ("antigravity-cli", ".gemini/config/mcp_config.json", ("fail", ANTIGRAVITY_UNPROVEN_GATES[0])),  # by design
+])
+async def test_dedicated_agent_mail_judges_the_settings_it_read(database, tmp_path, monkeypatch, provider, relative,
+                                                                installed):
+    """V1 on #2110: a settings read that fails is unknown, not "not installed"; a missing or readable file still judges."""
+    from app.services import agent_mail_install_service as mail
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    monkeypatch.delenv("MUSE_CONFIG_DIR", raising=False)
+    dedicated_agent(monkeypatch, agent)
+    await team(database, (provider, "builder", None))
+    evidence = agent / relative
+
+    async def outcome():
+        [row] = await harnesses._agent_mail(context(database, tmp_path, "dedicated"))
+        assert row.subject == f"provider:{provider}"
+        return row.state, row.evidence.get("reason")
+
+    async def install():
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        if provider == "claude-code":  # the real installer, writing into the agent home
+            token = _scope_home.set(agent)
+            try:
+                await mail.apply_claude_code_install(None)
+            finally:
+                _scope_home.reset(token)
+            return
+        if provider == "muse-cli":
+            evidence.write_text(json.dumps({
+                "mcpServers": {mail.MCP_SERVER_NAME: mail._muse_mcp_entry()},
+                "hooks": {event: [mail._muse_hook_entry(slug)] for event, slug in mail.MUSE_MAIL_HOOK_EVENTS.items()},
+            }), encoding="utf-8")
+            return
+        hooks = {}
+        mail._set_antigravity_hooks(hooks, True)
+        evidence.write_text(json.dumps({"mcpServers": {mail.ANTIGRAVITY_MCP_SERVER_KEY: mail._antigravity_mcp_entry()}}),
+                            encoding="utf-8")
+        (evidence.parent / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
+
+    missing = await outcome()
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text("{}", encoding="utf-8")
+    readable = await outcome()  # readable, without Agent Mail
+    await install()
+    assert await outcome() == installed
+    assert missing == readable and readable[0] == "fail" and readable != installed
+    real_read_text = Path.read_text
+
+    def failing_read(path, *args, **kwargs):
+        if path == evidence:
+            raise OSError(5, "Input/output error")
+        return real_read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", failing_read)
+        assert await outcome() == ("unknown", "settings could not be read")
+    evidence.unlink()
+    evidence.mkdir()  # a folder where the settings file belongs
+    assert await outcome() == ("unknown", "settings could not be read")
+
+
+@pytest.mark.asyncio
+async def test_dedicated_claude_mcp_entry_must_be_valid(database, tmp_path, monkeypatch):
+    """V1 on #2110: an entry the shared MCP reader rejects is unknown, never installed, and its value is not echoed."""
+    from app.services import agent_mail_install_service as mail
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    dedicated_agent(monkeypatch, agent)
+    await team(database, ("claude-code", "builder", None))
+    token = _scope_home.set(agent)
+    try:
+        await mail.apply_claude_code_install(None)
+    finally:
+        _scope_home.reset(token)
+    config_file = agent / ".claude.json"
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+
+    async def outcome(entry):
+        servers = dict(config["mcpServers"])
+        if entry is None:
+            servers.pop(mail.MCP_SERVER_NAME)
+        elif entry != "valid":
+            servers[mail.MCP_SERVER_NAME] = entry
+        config_file.write_text(json.dumps({**config, "mcpServers": servers}), encoding="utf-8")
+        [row] = await harnesses._agent_mail(context(database, tmp_path, "dedicated"))
+        assert row.subject == "provider:claude-code"
+        return row
+
+    assert (await outcome("valid")).state == "pass"
+    for malformed in (True, {"command": "private-command-value", "args": 5}):
+        row = await outcome(malformed)
+        assert (row.state, row.evidence) == ("unknown", {"reason": "MCP entry is malformed"})
+        assert "private-command-value" not in f"{row.summary} {row.evidence} {row.fix}"
+    assert (await outcome(None)).state == "fail"
+
+
+@pytest.mark.asyncio
+async def test_dedicated_onboarding_signal_must_be_readable(database, tmp_path, monkeypatch):
+    """V2 on #2110: a signal that exists but cannot be read as a regular file is unknown; the launch gate stays False."""
+    from app.services.providers import antigravity_cli
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    dedicated_agent(monkeypatch, agent)
+    await team(database, ("antigravity-cli", "builder", None))
+    signal = agent / ".gemini/antigravity-cli/cache/onboarding.json"
+
+    async def outcome():
+        [row] = await harnesses._login(context(database, tmp_path, "dedicated"))
+        assert row.subject == "provider:antigravity-cli"
+        launch_gate = harnesses._in_home(agent, antigravity_cli.antigravity_onboarding_complete)
+        return row.state, row.evidence.get("reason"), launch_gate
+
+    assert await outcome() == ("fail", None, False)  # missing
+    signal.parent.mkdir(parents=True)
+    signal.write_text(json.dumps({"onboardingComplete": False}), encoding="utf-8")
+    assert await outcome() == ("fail", None, False)
+    signal.write_text(json.dumps({"onboardingComplete": True}), encoding="utf-8")
+    assert await outcome() == ("pass", None, True)
+    unreadable = ("unknown", "onboarding signal could not be read", False)
+    with monkeypatch.context() as patch:
+        patch.setattr(antigravity_cli.os, "read", lambda fd, size: (_ for _ in ()).throw(OSError(5, "I/O error")))
+        assert await outcome() == unreadable
+    target = signal.with_name("elsewhere.json")
+    signal.rename(target)
+    signal.symlink_to(target)  # refused, never followed
+    assert await outcome() == unreadable
+    signal.unlink()
+    signal.mkdir()  # a folder where the signal belongs
+    assert await outcome() == unreadable
+
+
+@pytest.mark.asyncio
+async def test_one_providers_malformed_evidence_keeps_its_siblings(database, tmp_path, monkeypatch):
+    """V1 on #2110: a malformed Muse MCP entry is an unknown for Muse alone; Codex keeps its own reading."""
+    from app.services import agent_mail_install_service as mail
+    agent = tmp_path / "agent"
+    settings_file = agent / ".config/muse/settings.json"
+    settings_file.parent.mkdir(parents=True)
+    settings_file.write_text(json.dumps({"mcpServers": {mail.MCP_SERVER_NAME: {"args": None}}}), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    monkeypatch.delenv("MUSE_CONFIG_DIR", raising=False)
+    dedicated_agent(monkeypatch, agent)
+    await team(database, ("codex-cli", "builder", None), ("muse-cli", "reviewer", None))
+
+    rows = await harnesses._agent_mail(context(database, tmp_path, "dedicated"))
+
+    assert sorted((row.subject, row.state, row.evidence.get("reason")) for row in rows) == [
+        ("provider:codex-cli", "unknown", "requires running as the agent user"),
+        ("provider:muse-cli", "unknown", "TypeError"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("check", "provider"), [("_binary", "claude-code"), ("_agent_mail", "codex-cli")])
+async def test_dedicated_harness_binary_subresult_unknown(database, tmp_path, monkeypatch, check, provider):
+    dedicated_agent(monkeypatch, tmp_path)
+    await team(database, (provider, "builder", None))
+
+    [row] = await getattr(harnesses, check)(context(database, tmp_path, "dedicated"))
 
     assert (row.state, row.evidence) == ("unknown", {"reason": "requires running as the agent user"})
 

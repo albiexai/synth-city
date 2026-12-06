@@ -13,13 +13,17 @@ from app.services.providers.base import (
 )
 from app.services.providers.launch_contract import CODEX_REASONING_EFFORTS
 from app.services.providers.platform_env import PLATFORM_BEDROCK
+from app.utils.path_utils import scoped_user_home
 
 
 CODEX_BEDROCK_MODEL_PROVIDER = 'model_provider="amazon-bedrock"'
 
 
 def get_codex_home() -> Path:
-    """Return CODEX_HOME, defaulting to ~/.codex."""
+    """Return CODEX_HOME, defaulting to ~/.codex. A scoped user's home wins over the controller's own CODEX_HOME."""
+    scoped = scoped_user_home()
+    if scoped is not None:
+        return scoped / ".codex"
     return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
 
 

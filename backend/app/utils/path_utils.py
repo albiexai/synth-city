@@ -153,6 +153,16 @@ def set_scope_home(home: Optional[Path]):
     return _scope_home.set(home)
 
 
+def scoped_user_home() -> Optional[Path]:
+    """The home of another user this request is scoped to; ``None`` without a scope or for the controller's own.
+
+    Provider homes follow it over the controller's own environment overrides (CODEX_HOME and the like), which describe
+    the controller, never the scoped user.
+    """
+    home = _scope_home.get()
+    return None if home is None or home == Path.home() else home
+
+
 def get_user_home() -> Path:
     """The home of the global (user) scope for this request; the controller's own home by default."""
     return _scope_home.get() or Path.home()
