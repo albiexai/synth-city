@@ -94,6 +94,8 @@ Harness pages for each supported agent; the Claude Code and Codex settings edito
 
 **Harnesses:** Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode 2, Pi and Muse Code. Antigravity CLI is in preview and can't yet join a team. Support varies by harness; see [Harnesses](docs/features/harnesses.md).
 
+**Client previews:** [`clients/synth`](clients/synth/README.md) provides a Go terminal UI and CLI for observing workboards, campaign progress, Supervisors and live agent terminals; [`clients/mobile`](clients/mobile/README.md) provides an Android-first Flutter prototype for read-only factory observation against a disposable controller. See [Client Previews](docs/features/clients.md).
+
 ## What's new
 
 Version 4.4.2 makes the campaign retrospective much more complete, gives the Overview a summary-first layout, lowers server load from many clients, and cuts the backend test suite by a third. See the [changelog](CHANGELOG.md).

@@ -96,6 +96,7 @@ export default defineConfig({
             { text: 'External Agent Orchestration', link: '/features/external-agent-orchestration' },
             { text: 'Usage Tracking', link: '/features/usage' },
             { text: 'Backup & Restore', link: '/features/backup' },
+            { text: 'Client Previews (TUI & Android)', link: '/features/clients' },
           ],
         },
       ],
