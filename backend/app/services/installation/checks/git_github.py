@@ -6,6 +6,7 @@ import os
 import pwd
 import re
 import shlex
+import subprocess
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,7 +63,15 @@ async def per_scope(ctx: CheckContext, judge: Callable[[Scope], Awaitable[Readin
     scopes = await read_database(ctx, _load_scopes)
     if scopes is None:
         return [Reading("unknown", DATABASE_UNAVAILABLE)]
-    return list(await asyncio.gather(*(judge(scope) for scope in scopes)))
+
+    async def isolated(item: Scope) -> Reading:
+        # One scope's failure is that scope's unknown; it never replaces its siblings' results.
+        try:
+            return await judge(item)
+        except Exception as exc:
+            return Reading("unknown", "This scope could not be checked", {"error": type(exc).__name__},
+                           subject=item.subject)
+    return list(await asyncio.gather(*(isolated(scope) for scope in scopes)))
 
 
 def github_client(token: str | None) -> GithubClient:
@@ -84,6 +93,11 @@ async def github_read(ctx: CheckContext, item: Scope,
     try:
         async with asyncio.timeout(GITHUB_TIMEOUT_SECONDS):
             token = await _scope_token(item.scope, ctx)
+    except Exception as exc:
+        return None, Reading("unknown", "The scope's GitHub credential is not available",
+                             {"error": type(exc).__name__}, subject=item.subject)
+    try:
+        async with asyncio.timeout(GITHUB_TIMEOUT_SECONDS):
             return await read(github_client(token), token), None
     except httpx.HTTPStatusError as exc:
         rate_limited = exc.response.status_code == 429 or exc.response.headers.get("x-ratelimit-remaining") == "0"
@@ -120,15 +134,48 @@ async def _base_branch_name(ctx: CheckContext, item: Scope) -> tuple[str | None,
 
 # -- git.safe_directory ---------------------------------------------------------------------------------------
 
-async def _safe_directories(gitconfig: Path) -> list[str] | None:
-    """The safe.directory entries of one gitconfig file; ``None`` when it exists but cannot be read."""
-    exists = await asyncio.to_thread(gitconfig.exists)
-    if not exists:
-        return []
-    if not await asyncio.to_thread(os.access, gitconfig, os.R_OK):
+def _git_config_values(*scope: str) -> list[str] | None:
+    """Every safe.directory value of one configuration source, in order, empty values included.
+
+    Git exits 1 when the key is absent; any other failure is unavailable evidence (``None``).
+    """
+    environment = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
+    try:
+        completed = subprocess.run(("git", "config", *scope, "--get-all", "safe.directory"),
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=3, env=environment)
+    except (OSError, subprocess.SubprocessError):
         return None
-    output = await read_command("git", "config", "--file", str(gitconfig), "--get-all", "safe.directory")
-    return [] if output is None else [line for line in output.splitlines() if line]
+    if completed.returncode == 1:
+        return []
+    if completed.returncode != 0:
+        return None
+    try:
+        return completed.stdout.decode("utf-8").split("\n")[:-1]
+    except UnicodeError:
+        return None
+
+
+def _protected_values(home: Path) -> list[str] | None:
+    """The user's protected safe.directory values: system, then XDG global, then ~/.gitconfig."""
+    values = _git_config_values("--system")
+    for gitconfig in (home / ".config" / "git" / "config", home / ".gitconfig"):
+        if values is None:
+            return None
+        if gitconfig.exists():
+            more = _git_config_values("--file", str(gitconfig)) if os.access(gitconfig, os.R_OK) else None
+            values = None if more is None else values + more
+    return values
+
+
+def _owner(path: str) -> int:
+    return os.stat(path).st_uid
+
+
+def _trusts(values: list[str], path: str) -> bool:
+    trusted: list[str] = []
+    for value in values:
+        trusted = [] if value == "" else [*trusted, value]  # an empty value resets the earlier entries
+    return any(entry in ("*", path) or (entry.endswith("/*") and path.startswith(entry[:-1])) for entry in trusted)
 
 
 async def _safe_directory(ctx: CheckContext) -> list[Reading]:
@@ -144,28 +191,28 @@ async def _safe_directory(ctx: CheckContext) -> list[Reading]:
         except KeyError:
             return [Reading("unknown", "The agent user does not exist", {"agent_user": agent})]
         users.append((entry.pw_uid, Path(entry.pw_dir), f"sudo -u {shlex.quote(agent)} -H "))
-    configured = [await _safe_directories(home / ".gitconfig") for _uid, home, _prefix in users]
+    configured = [await asyncio.to_thread(_protected_values, home) for _uid, home, _prefix in users]
 
     readings = []
     for path in paths:
         try:
-            owner = (await asyncio.to_thread(os.stat, path)).st_uid
+            owner = await asyncio.to_thread(_owner, path)
         except OSError:
             readings.append(Reading("unknown", "The workspace could not be read", subject=path))
             continue
         missing, unreadable = [], False
-        for (uid, _home, prefix), entries in zip(users, configured, strict=True):
+        for (uid, _home, prefix), values in zip(users, configured, strict=True):
             if uid == owner:
                 continue
-            if entries is None:
+            if values is None:
                 unreadable = True
-            elif "*" not in entries and path not in entries:
+            elif not _trusts(values, path):
                 missing.append(f"{prefix}git config --global --add safe.directory {shlex.quote(path)}")
-        if missing:
+        if unreadable:
+            readings.append(Reading("unknown", "A user's git configuration could not be read", subject=path))
+        elif missing:
             readings.append(Reading("fail", "Git will refuse this workspace as dubious ownership", {},
                                     Fix(kind="command", text="\n".join(missing)), path))
-        elif unreadable:
-            readings.append(Reading("unknown", "A user's git configuration could not be read", subject=path))
         else:
             readings.append(Reading("pass", "Git trusts this workspace for every user", subject=path))
     return readings
@@ -177,7 +224,7 @@ def _auth_configured(scope: TeamGithubScope, ctx: CheckContext) -> bool:
     settings = ctx.settings
     app = bool(settings.github_app_id and settings.github_app_private_key_path and settings.github_app_bot_login)
     if scope.github_auth_mode == "app":
-        return app
+        return app and scope.github_app_installation_id is not None
     if scope.github_auth_mode == "ambient":
         return bool(settings.github_token)
     partial = bool(settings.github_app_id or settings.github_app_private_key_path) and not app
@@ -220,28 +267,77 @@ async def _base_branch(ctx: CheckContext) -> list[Reading]:
     return await per_scope(ctx, judge)
 
 
-def _glob(pattern: str) -> re.Pattern:
-    """GitHub's branch filter globs: ``*`` stays within one path segment, ``**`` crosses segments."""
-    parts = re.split(r"(\*\*|\*|\?)", pattern)
-    regex = "".join({"**": ".*", "*": "[^/]*", "?": "[^/]"}.get(part, re.escape(part)) for part in parts)
-    return re.compile(f"{regex}\\Z")
+_CLASS = re.compile(r"\[([A-Za-z0-9._/-]+)\]")
 
 
-def _filter_allows(branch: str, settings: object) -> bool:
+def _glob(pattern: str) -> re.Pattern | None:
+    """GitHub's filter pattern syntax; ``None`` for a pattern this reader cannot decide.
+
+    ``*`` stays within one path segment and ``**`` crosses segments; ``?`` and ``+`` make the preceding character
+    optional or repeated; ``[...]`` is a character class; ``\\`` escapes the next character.
+    """
+    regex, index, atom = [], 0, False
+    while index < len(pattern):
+        char = pattern[index]
+        if pattern.startswith("**", index):
+            regex.append(".*")
+            index, atom = index + 2, False
+            continue
+        if char == "*":
+            regex.append("[^/]*")
+            atom = False
+        elif char in "?+":
+            if not atom:
+                return None
+            regex.append(char)
+            atom = False
+        elif char == "[":
+            match = _CLASS.match(pattern, index)
+            if match is None:
+                return None
+            regex.append(f"[{match.group(1)}]")
+            index, atom = match.end(), True
+            continue
+        elif char == "\\":
+            if index + 1 >= len(pattern):
+                return None
+            regex.append(re.escape(pattern[index + 1]))
+            index, atom = index + 2, True
+            continue
+        else:
+            regex.append(re.escape(char))
+            atom = True
+        index += 1
+    try:
+        return re.compile("".join(regex) + "\\Z")
+    except re.error:
+        return None
+
+
+def _matches(pattern: object, branch: str) -> bool | None:
+    compiled = _glob(str(pattern))
+    return None if compiled is None else compiled.match(branch) is not None
+
+
+def _filter_allows(branch: str, settings: object) -> bool | None:
+    """Whether a pull_request trigger's branch filter admits ``branch``; ``None`` when it cannot be decided."""
     if not isinstance(settings, dict):
         return True
     if "branches-ignore" in settings:
-        return not any(_glob(str(pattern)).match(branch) for pattern in settings["branches-ignore"] or [])
+        ignored = [_matches(pattern, branch) for pattern in settings["branches-ignore"] or []]
+        return None if None in ignored else not any(ignored)
     allowed = None
     for pattern in settings.get("branches") or ["**"]:
         pattern = str(pattern)
-        negated = pattern.startswith("!")
-        if _glob(pattern.removeprefix("!")).match(branch):
-            allowed = not negated
+        matched = _matches(pattern.removeprefix("!"), branch)
+        if matched is None:
+            return None
+        if matched:
+            allowed = not pattern.startswith("!")
     return bool(allowed)
 
 
-def workflow_runs_on_pull_requests_into(document: object, branch: str) -> bool:
+def workflow_runs_on_pull_requests_into(document: object, branch: str) -> bool | None:
     if not isinstance(document, dict):
         return False
     # YAML 1.1 reads a bare ``on`` key as True.
@@ -251,23 +347,27 @@ def workflow_runs_on_pull_requests_into(document: object, branch: str) -> bool:
     if isinstance(triggers, list):
         return any(event in ("pull_request", "pull_request_target") for event in triggers)
     if isinstance(triggers, dict):
-        return any(_filter_allows(branch, triggers[event])
-                   for event in ("pull_request", "pull_request_target") if event in triggers)
+        decisions = [_filter_allows(branch, triggers[event])
+                     for event in ("pull_request", "pull_request_target") if event in triggers]
+        return True if True in decisions else None if None in decisions else False
     return False
 
 
 async def _workflows_at(repo_path: str, ref: str) -> dict[str, str] | None:
+    """The workflow files at ``ref``: ``{}`` for a readable ref without workflows, ``None`` when it is unreadable."""
     git = ("git", "-C", repo_path, "-c", f"safe.directory={repo_path}")
-    listing = await read_command(*git, "ls-tree", "--name-only", f"{ref}:.github/workflows")
+    if await read_command(*git, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") is None:
+        return None
+    listing = await read_command(*git, "ls-tree", "--name-only", ref, "--", ".github/workflows/")
     if listing is None:
         return None
     workflows = {}
-    for name in listing.splitlines():
-        if name.endswith((".yml", ".yaml")):
-            text = await read_command(*git, "show", f"{ref}:.github/workflows/{name}")
+    for path in listing.splitlines():
+        if path.endswith((".yml", ".yaml")):
+            text = await read_command(*git, "show", f"{ref}:{path}")
             if text is None:
                 return None
-            workflows[name] = text
+            workflows[path.rsplit("/", 1)[-1]] = text
     return workflows
 
 
@@ -280,14 +380,18 @@ async def _ci_on_base(ctx: CheckContext) -> list[Reading]:
         if workflows is None:
             return Reading("unknown", "The base branch's workflows could not be read from the checkout",
                            {"branch": branch}, subject=item.subject)
-        triggering = []
+        triggering, undecided = [], []
         for name, text in sorted(workflows.items()):
             try:
                 document = yaml.safe_load(text)
             except yaml.YAMLError:
+                undecided.append(name)
                 continue
-            if workflow_runs_on_pull_requests_into(document, branch):
-                triggering.append(name)
+            runs = workflow_runs_on_pull_requests_into(document, branch)
+            (triggering if runs else undecided if runs is None else []).append(name)
+        if not triggering and undecided:
+            return Reading("unknown", "A workflow's pull request filter could not be evaluated",
+                           {"branch": branch, "workflows": ", ".join(undecided)}, subject=item.subject)
         if not triggering:
             return Reading("fail", "No CI workflow runs on pull requests into the base branch",
                            {"branch": branch, "workflows": str(len(workflows))},
@@ -300,13 +404,19 @@ async def _ci_on_base(ctx: CheckContext) -> list[Reading]:
 
 async def _agent_token_rights(ctx: CheckContext) -> list[Reading]:
     async def judge(item: Scope) -> Reading:
+        # The controller's credential stands for the agents only in Quick start with a token: Dedicated agents and
+        # App installations use credentials the controller does not hold.
+        if ctx.layout.layout.mode == "dedicated" or item.scope.github_auth_mode == "app":
+            return Reading("unknown", "The agents' GitHub credential cannot be measured from the controller",
+                           {"mode": ctx.layout.layout.mode, "auth": item.scope.github_auth_mode}, subject=item.subject)
         repository, problem = await _repository(ctx, item)
         if problem is not None:
             return problem
         permissions = repository.get("permissions")
-        if not isinstance(permissions, dict):
-            return Reading("unknown", "GitHub did not report the credential's repository rights", subject=item.subject)
-        if permissions.get("admin") is True:
+        admin = permissions.get("admin") if isinstance(permissions, dict) else None
+        if not isinstance(admin, bool):
+            return Reading("unknown", "GitHub did not report the credential's admin right", subject=item.subject)
+        if admin:
             return Reading("warn", "The agents' GitHub credential has admin rights on the repository",
                            {"repository": item.repository},
                            Fix(kind="info", text="Use a credential limited to write access for the agents."),

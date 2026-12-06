@@ -3,9 +3,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
+
+
+# A controller address only: scheme, host and an optional port. It is written into hook commands and MCP settings.
+_CONTROLLER_URL = re.compile(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?")
+
+
+def _controller_url(value: str) -> str:
+    if not _CONTROLLER_URL.fullmatch(value):
+        raise argparse.ArgumentTypeError("expected http(s)://host[:port]")
+    return value
 
 
 class _Parser(argparse.ArgumentParser):
@@ -51,7 +62,8 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     apply = commands.add_parser("apply", help="Install or repair Agent Mail for one harness.")
     apply.add_argument("harness", choices=sorted(harnesses))
-    apply.add_argument("--url", required=True, help="The controller URL the hooks and MCP server call.")
+    apply.add_argument("--url", required=True, type=_controller_url,
+                       help="The controller URL the hooks and MCP server call: http(s)://host[:port].")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:

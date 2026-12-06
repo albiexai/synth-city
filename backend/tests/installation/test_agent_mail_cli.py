@@ -32,7 +32,15 @@ def test_agent_mail_cli_writes_only_callers_home_and_no_db(tmp_path):
     assert server["env"]["SYNTH_CITY_URL"] == url
     assert list(work.iterdir()) == []  # no database, settings or backup in the working directory
 
-    usage = subprocess.run([sys.executable, "-m", "app.cli.agent_mail", "apply", "unknown-harness", "--url", url],
-                           cwd=work, env={"PATH": os.defpath, "HOME": str(home), "PYTHONPATH": str(BACKEND)},
-                           capture_output=True, text=True, timeout=60)
-    assert usage.returncode == 3
+    def apply(*argv):
+        return subprocess.run([sys.executable, "-m", "app.cli.agent_mail", "apply", *argv], cwd=work, timeout=60,
+                              env={"PATH": os.defpath, "HOME": str(home), "PYTHONPATH": str(BACKEND)},
+                              capture_output=True, text=True)
+
+    moved = "http://127.0.0.1:9124"
+    assert apply("claude-code", "--url", moved).returncode == 0  # a second apply moves hooks and MCP together
+    assert url not in (home / ".claude/settings.json").read_text(encoding="utf-8")
+    assert json.loads((home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"][
+        "albiex-synth-city-mail"]["env"]["SYNTH_CITY_URL"] == moved
+    for argv in (("unknown-harness", "--url", url), ("claude-code", "--url", "http://x/';id;'")):
+        assert apply(*argv).returncode == 3

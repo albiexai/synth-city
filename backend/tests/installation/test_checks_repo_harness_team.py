@@ -57,7 +57,7 @@ async def team(database, *slots, autonomy=True, **scope_fields):
         session.add(preset)
         await session.flush()
         for position, (provider, role, labels) in enumerate(slots):
-            session.add(AgentTeamSlot(preset_id=preset.id, position=position, display_name=f"S{position}",
+            session.add(AgentTeamSlot(preset_id=preset.id, position=position, display_name="Member",
                                       provider=provider, role=role, area_labels=labels, repo_id="repo",
                                       repo_path=str(Path.cwd()), repo_name="repo"))
         scope = TeamGithubScope(preset_id=preset.id, repo_owner="owner", repo_name="repo",
@@ -67,10 +67,12 @@ async def team(database, *slots, autonomy=True, **scope_fields):
         return scope.id
 
 
-def fake_github(monkeypatch, labels=()):
+def fake_github(monkeypatch, labels=(), repository=None):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/labels"):
             return httpx.Response(200, json=[{"name": label} for label in labels])
+        if request.url.path == "/repos/owner/repo" and repository is not None:
+            return httpx.Response(200, json=repository)
         return httpx.Response(404, json={})
     http = httpx.AsyncClient(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
     monkeypatch.setattr(git_github, "github_client", lambda token: GithubClient(http=http, token="fake-token"))
@@ -84,9 +86,9 @@ def git(path, *args):
     subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
 
 
-def checkout_with_workflow(path: Path, branches: list[str]) -> str:
+def checkout_with_workflow(path: Path, branches: list[str] | None) -> str:
     (path / ".github/workflows").mkdir(parents=True)
-    (path / ".github/workflows/ci.yml").write_text(
+    (path / ("README" if branches is None else ".github/workflows/ci.yml")).write_text(
         "on:\n  pull_request:\n    branches: " + json.dumps(branches) + "\njobs: {}\n", encoding="utf-8")
     git(path, "init", "-q", "-b", "main")
     git(path, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "add", ".")
@@ -101,10 +103,13 @@ async def test_ci_on_base_per_scope(database, tmp_path):
                          repo_path=checkout_with_workflow(tmp_path / "a", ["main", "release/**"]))
     failing = await team(database, base_ref="origin/main",
                          repo_path=checkout_with_workflow(tmp_path / "b", ["develop"]))
+    no_workflows = await team(database, base_ref="origin/main", repo_path=checkout_with_workflow(tmp_path / "c", None))
+    no_checkout = await team(database, base_ref="origin/main")
 
     rows = by_subject(await git_github._ci_on_base(context(database, tmp_path)))
 
-    assert (rows[f"scope:{passing}"].state, rows[f"scope:{failing}"].state) == ("pass", "fail")
+    assert [rows[f"scope:{scope}"].state for scope in (passing, failing, no_workflows, no_checkout)] == [
+        "pass", "fail", "fail", "unknown"]
     assert rows[f"scope:{failing}"].evidence["branch"] == "main"
 
 
@@ -116,7 +121,12 @@ async def test_ci_on_base_per_scope(database, tmp_path):
     ({"pull_request_target": {"branches-ignore": ["main"]}}, "main", False),
     (["push", "pull_request"], "main", True),
     ({"push": {"branches": ["main"]}}, "main", False),
-], ids=["any", "glob", "glob-one-segment", "negated", "ignored", "list", "push-only"])
+    ({"pull_request": {"branches-ignore": ["release/[0-9]"]}}, "release/1", False),
+    ({"pull_request": {"branches": ["v[0-9]+", "rc1?"]}}, "v10", True),
+    ({"pull_request": {"branches": ["v[0-9]+", "rc1?"]}}, "rc", True),
+    ({"pull_request": {"branches": ["release/[x"]}}, "release/x", None),
+], ids=["any", "glob", "glob-one-segment", "negated", "ignored", "list", "push-only", "class-ignored", "plus",
+        "optional", "undecidable"])
 def test_workflow_trigger_filters(triggers, branch, runs):
     assert git_github.workflow_runs_on_pull_requests_into({True: triggers}, branch) is runs
 
@@ -124,21 +134,23 @@ def test_workflow_trigger_filters(triggers, branch, runs):
 @pytest.mark.asyncio
 async def test_scope_lane_labels_unmatched_fails(database, tmp_path, monkeypatch):
     fake_github(monkeypatch, labels=["frontend", "albiex-synth-city-ready"])
-    scope_id = await team(database, ("codex-cli", "builder", ["backend"]), ("codex-cli", "builder", None))
+    scope_id = await team(database, ("codex-cli", "builder", ["backend"]), ("codex-cli", "builder", ["frontend"]),
+                          ("codex-cli", "coordinator", ["absent"]))  # same display names; a coordinator never builds
 
     [row] = await scopes._lane_labels(context(database, tmp_path))
 
-    assert (row.subject, row.state, row.evidence) == (f"scope:{scope_id}", "fail", {"unmatched": "S0: backend"})
+    assert (row.subject, row.state, row.evidence) == (f"scope:{scope_id}", "fail", {"unmatched": "slot 1: backend"})
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("role", "required_checks", "state"), [
-    ("builder", [{"name": "tests"}], "fail"),
-    ("verifier", [], "fail"),
-    ("verifier", [{"name": "tests"}], "pass"),
-], ids=["no-verifier", "no-required-checks", "complete"])
-async def test_auto_merge_requirements(database, tmp_path, role, required_checks, state):
-    await team(database, ("codex-cli", role, None), merge_policy="auto",
+@pytest.mark.parametrize(("role", "roles", "required_checks", "state"), [
+    ("builder", None, [{"name": "tests"}], "fail"),
+    ("verifier", None, [], "fail"),
+    ("verifier", None, [{"name": "tests"}], "pass"),
+    ("verifier", ["qa"], [{"name": "tests"}], "fail"),
+], ids=["no-verifier", "no-required-checks", "complete", "configured-roles-replace-default"])
+async def test_auto_merge_requirements(database, tmp_path, role, roles, required_checks, state):
+    await team(database, ("codex-cli", role, None), merge_policy="auto", verifier_roles=roles,
                delivery_policy={"required_checks": required_checks})
 
     [row] = await scopes._auto_merge_requirements(context(database, tmp_path))
@@ -213,6 +225,72 @@ async def test_codex_login_expiry_without_token_value(database, tmp_path, monkey
     assert row.state == state
     assert row.evidence == {"expires_at": (NOW + timedelta(days=days)).date().isoformat()}
     assert token.split(".")[1] not in repr(row) + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("document", "state"), [({}, "unknown"), ({"OPENAI_API_KEY": "fake-key"}, "pass")])
+async def test_codex_login_needs_affirmative_evidence(database, tmp_path, monkeypatch, document, state):
+    (tmp_path / "codex").mkdir()
+    (tmp_path / "codex/auth.json").write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    await team(database, ("codex-cli", "builder", None))
+
+    [row] = await harnesses._codex_login_expiry(context(database, tmp_path))
+
+    assert row.state == state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("repository", "mode", "auth", "state"), [
+    ({"permissions": {"admin": False}}, "quick_start", "ambient", "pass"),
+    ({"permissions": {"admin": True}}, "quick_start", "ambient", "warn"),
+    ({"permissions": {}}, "quick_start", "ambient", "unknown"),
+    ({"permissions": {"admin": False}}, "dedicated", "ambient", "unknown"),
+    ({"permissions": {"admin": False}}, "quick_start", "app", "unknown"),
+], ids=["no-admin", "admin", "unreported", "dedicated", "app"])
+async def test_agent_token_rights_need_an_explicit_answer_for_the_agents(database, tmp_path, monkeypatch,
+                                                                       repository, mode, auth, state):
+    fake_github(monkeypatch, repository=repository)
+    await team(database, github_auth_mode=auth)
+
+    [row] = await git_github._agent_token_rights(context(database, tmp_path, mode))
+
+    assert row.state == state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("system", "state"), [(["*"], "pass"), (["*", ""], "fail"), (None, "unknown")],
+                         ids=["wildcard", "wildcard-then-reset", "unreadable"])
+async def test_safe_directory_honours_resets_and_unreadable_config(database, tmp_path, monkeypatch, system, state):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(git_github, "_git_config_values", lambda *scope: system if scope == ("--system",) else [])
+    monkeypatch.setattr(git_github, "_owner", lambda path: -1)  # owned by another user
+    await team(database, repo_path=str(tmp_path))
+
+    [row] = await git_github._safe_directory(context(database, tmp_path))
+
+    assert (row.subject, row.state) == (str(tmp_path), state)
+
+
+@pytest.mark.asyncio
+async def test_one_scope_credential_failure_keeps_its_siblings(database, tmp_path, monkeypatch):
+    fake_github(monkeypatch, repository={"default_branch": "main"})
+    app = await team(database, github_auth_mode="app")  # no installation id
+    token = await team(database, github_auth_mode="ambient")
+    monkeypatch.setattr(settings, "github_token", "fake-token")
+
+    rows = by_subject(await git_github._repo_fetchable(context(database, tmp_path)))
+    auth = await git_github._auth(context(database, tmp_path))
+
+    assert (rows[f"scope:{app}"].state, rows[f"scope:{token}"].state) == ("unknown", "pass")
+    assert rows[f"scope:{app}"].summary == "The scope's GitHub credential is not available"
+    assert (auth.state, auth.evidence) == ("fail", {"scopes": f"scope:{app}"})
+
+    async def broken(ctx, item):
+        raise RuntimeError("read failed")
+    monkeypatch.setattr(git_github, "_repository", broken)
+    rows = await git_github._repo_fetchable(context(database, tmp_path))
+    assert {(row.subject, row.state) for row in rows} == {(f"scope:{app}", "unknown"), (f"scope:{token}", "unknown")}
 
 
 @pytest.mark.asyncio

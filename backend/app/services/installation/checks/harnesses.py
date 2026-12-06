@@ -189,10 +189,15 @@ def _codex_expiry() -> datetime | None:
     from app.services.providers.codex_cli import get_codex_home
 
     document = json.loads((get_codex_home() / "auth.json").read_text(encoding="utf-8"))
-    tokens = document.get("tokens") if isinstance(document, dict) else None
+    if not isinstance(document, dict):
+        raise ValueError("auth.json is not an object")
+    tokens = document.get("tokens")
     token = tokens.get("id_token") if isinstance(tokens, dict) else None
-    if not isinstance(token, str):
-        return None
+    if not (isinstance(token, str) and token):
+        api_key = document.get("OPENAI_API_KEY")
+        if isinstance(api_key, str) and api_key:
+            return None
+        raise ValueError("no recognised Codex login")  # affirmative evidence only: unknown, never pass
     payload = token.split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
     return datetime.fromtimestamp(int(claims["exp"]), UTC)

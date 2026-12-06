@@ -105,7 +105,7 @@ def hook_command(slug: str, base_url: str | None = None) -> str:
         )
     return (
         f"curl -s -f --connect-timeout 0.25 -m 1 "
-        f"-X POST {_url(base_url)}/api/v1/agent-mail/hooks/{slug} "
+        f"-X POST {shlex.quote(f'{_url(base_url)}/api/v1/agent-mail/hooks/{slug}')} "
         "-H 'Content-Type: application/json' --data-binary @- 2>/dev/null || true"
     )
 
@@ -1273,7 +1273,12 @@ async def apply_claude_code_install(db: AsyncSession | None, base_url: str | Non
                 scope="user",
             )
         )
-    if await mcp_service.get_server(MCP_SERVER_NAME, "user") is None:
+    installed = await mcp_service.get_server(MCP_SERVER_NAME, "user") is not None
+    if installed and base_url is not None:
+        # An explicit controller URL replaces our own entry, whatever URL it held; other servers are untouched.
+        await mcp_service.remove_server(MCP_SERVER_NAME, "user", config_origin="global")
+        installed = False
+    if not installed:
         await mcp_service.add_server(
             MCPServerCreate(
                 name=MCP_SERVER_NAME,
@@ -1306,7 +1311,14 @@ async def apply_codex_install(db: AsyncSession | None, base_url: str | None = No
     if executor is None:
         raise ValueError("Codex CLI is not available on this machine")
     await _backup_before_mutation(db, "codex")
-    if not codex_mcp_installed():
+    installed = codex_mcp_installed()
+    if installed and base_url is not None:
+        # An explicit controller URL replaces our own entry, whatever URL it held.
+        result = executor.execute("mcp", ["remove", MCP_SERVER_NAME], timeout=30)
+        if result.exit_code != 0:
+            raise ValueError(f"codex mcp remove failed: {(result.stderr or '')[:300]}")
+        installed = False
+    if not installed:
         args = [
             "add",
             "--env",
@@ -1353,7 +1365,14 @@ async def apply_copilot_install(db: AsyncSession | None, base_url: str | None = 
     if executor is None:
         raise ValueError("GitHub Copilot CLI is not available on this machine")
     await _backup_before_mutation(db, "copilot")
-    if not copilot_mcp_installed():
+    installed = copilot_mcp_installed()
+    if installed and base_url is not None:
+        # An explicit controller URL replaces our own entry, whatever URL it held.
+        result = executor.execute("mcp", ["remove", MCP_SERVER_NAME], timeout=30)
+        if result.exit_code != 0:
+            raise ValueError(f"copilot mcp remove failed: {(result.stderr or '')[:300]}")
+        installed = False
+    if not installed:
         args = [
             "add",
             "--env",

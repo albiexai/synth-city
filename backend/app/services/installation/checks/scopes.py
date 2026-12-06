@@ -7,7 +7,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import GithubWorkItem, TeamGithubScope
-from app.services.campaign_ask_service import DEFAULT_VERIFIER_ROLES
+from app.models.schemas import DEFAULT_HEAD_VERIFIER_ROLES, ROLE_TRIM
+from app.services.github_dispatch_service import _ineligible_owner
 from app.services.installation.engine import CheckContext, Fix
 
 from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, read_database
@@ -38,13 +39,15 @@ async def _ready_label(ctx: CheckContext) -> list[Reading]:
 
 async def _lane_labels(ctx: CheckContext) -> list[Reading]:
     async def judge(item: Scope) -> Reading:
-        lanes = {slot.display_name: [str(label) for label in slot.area_labels or []] for slot in item.slots}
+        # The builders dispatch may route to (#1064), keyed by slot so equal display names stay distinct.
+        lanes = {slot.id: [str(label) for label in slot.area_labels or []] for slot in item.slots
+                 if not _ineligible_owner(slot, item.preset.leader_slot_id)}
         if not any(lanes.values()):
-            return Reading("pass", "No member has lane labels", subject=item.subject)
+            return Reading("pass", "No builder has lane labels", subject=item.subject)
         labels, problem = await _labels(ctx, item)
         if problem is not None:
             return problem
-        unmatched = [f"{name}: {', '.join(wanted)}" for name, wanted in lanes.items()
+        unmatched = [f"slot {slot_id}: {', '.join(wanted)}" for slot_id, wanted in sorted(lanes.items())
                      if wanted and not labels.intersection(wanted)]
         if unmatched:
             return Reading("fail", "A member's lane labels match no label in the repository",
@@ -61,9 +64,12 @@ async def _auto_merge_requirements(ctx: CheckContext) -> list[Reading]:
     async def judge(item: Scope) -> Reading:
         if item.scope.merge_policy != "auto":
             return Reading("pass", "Auto merge is off", subject=item.subject)
-        roles = set(DEFAULT_VERIFIER_ROLES) | {role.strip().lower() for role in item.scope.verifier_roles or []}
+        # Head acceptance's selection: the configured roles replace the default, and the Leader never verifies.
+        configured = item.scope.verifier_roles
+        roles = set(DEFAULT_HEAD_VERIFIER_ROLES if configured is None else configured)
         missing = []
-        if not any((slot.role or "").strip().lower() in roles for slot in item.slots):
+        if not any((slot.role or "").strip(ROLE_TRIM).lower() in roles and slot.id != item.preset.leader_slot_id
+                   for slot in item.slots):
             missing.append("an enabled verifier")
         if not scope_policy(item.scope).required_checks:
             missing.append("required checks")
