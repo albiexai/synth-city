@@ -191,31 +191,50 @@ async def test_operator_route_audit_event_has_the_request_access_path(tmp_path_f
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_force_release_records_the_validated_mail_path_on_success(client, db, preset, tmp_path):
+async def test_force_release_refuses_the_validated_mail_path(client, db, preset, tmp_path):
     session = await _session(db, tmp_path)
     scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="audit", repo_path=str(tmp_path))
     db.add(scope)
-    await db.flush()
-    leased_at = datetime(2026, 1, 1)
-    item = GithubWorkItem(scope_id=scope.id, issue_number=1, issue_title="Audit", issue_url="https://example.invalid/1",
-                          github_updated_at=leased_at, dispatch_status="merged")
-    db.add(item)
-    await db.flush()
-    workspace = GithubWorkspace(scope_id=scope.id, path=str(tmp_path), kind="primary",
-                                leased_item_id=item.id, leased_at=leased_at, lease_token="synthetic-lease")
-    db.add(workspace)
     await db.commit()
     response = await client.post(
-        f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces/{workspace.id}/force-release",
+        f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces/1/force-release",
         json={"force": True, "expected_leased_at": "2026-01-01T00:00:00Z", "reason": "test"},
         headers={"Origin": UI_ORIGIN, "X-Synth-City-Session-Token": SESSION_TOKEN},
     )
-    assert response.status_code == 200, response.text
-    (event,) = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "workspace_release"))).all()
+    assert (response.status_code, response.json()["detail"]["code"]) == (403, MAIL_REFUSAL)
+    (event,) = (await db.scalars(select(FactoryAuditEvent))).all()
     assert (event.action_outcome, event.actor_kind, event.via, event.actor_session_id) == (
-        "applied", "operator", "mail_tool", session.id,
+        "rejected", "operator", "mail_tool", session.id,
     )
+    assert event.sanitized_reason == MAIL_REFUSAL
 
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["scope-delete", "maintenance", "settings"])
+async def test_table_guards_refuse_current_mail_before_reaching_the_handler(client, db, preset, tmp_path, monkeypatch, route):
+    session = await _session(db, tmp_path)
+    scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="audit", repo_path=str(tmp_path))
+    db.add(scope)
+    await db.commit()
+    scope_id = scope.id
+    maintenance = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(factory_maintenance, "context", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(factory_maintenance, "resume_observation_pause", maintenance)
+    method, path, payload = {
+        "scope-delete": ("DELETE", f"/agent-teams/github-scopes/{scope_id}", None),
+        "maintenance": ("POST", f"/agent-teams/presets/{preset.id}/work-items/1/resume-observation", {"pause_id": 1}),
+        "settings": ("POST", "/config/validate-settings", {"settings": {}}),
+    }[route]
+    response = await client.request(method, f"/api/v1{path}", json=payload,
+                                    headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    assert (response.status_code, response.json()["detail"]["code"]) == (403, MAIL_REFUSAL)
+    (event,) = (await db.scalars(select(FactoryAuditEvent))).all()
+    assert (event.actor_kind, event.actor_session_id, event.via, event.action_outcome) == (
+        "operator", session.id, "mail_tool", "rejected",
+    )
+    assert await db.get(TeamGithubScope, scope_id) is not None
+    maintenance.assert_not_awaited()
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
@@ -474,16 +493,22 @@ async def test_a_campaign_change_records_one_event_only_when_a_field_changes(cli
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_turning_off_autonomy_and_updating_parent_link_stay_available(client, db, preset, tmp_path):
+async def test_turning_off_autonomy_and_updating_parent_link_requires_a_direct_path(client, db, preset, tmp_path):
     await _session(db, tmp_path)
     link = "https://github.com/fixture/repo/issues/42"
-    response = await client.patch(f"{PATH}/{preset.id}", json={"autonomy_enabled": False, "parent_issue_url": link},
-                                  headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    payload = {"autonomy_enabled": False, "parent_issue_url": link}
+    refused = await client.patch(f"{PATH}/{preset.id}", json=payload,
+                                 headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (403, MAIL_REFUSAL)
+    await db.refresh(preset)
+    assert preset.parent_issue_url is None
+
+    response = await client.patch(f"{PATH}/{preset.id}", json=payload)
     assert response.status_code == 200
     assert response.json()["parent_issue_url"] == link
-    (event,) = await _events(db, preset)
-    assert event.after_values == {"autonomy_enabled": False} and event.via == "mail_tool"
-
+    refusal, applied = await _events(db, preset)
+    assert (refusal.action_outcome, refusal.via) == ("rejected", "mail_tool")
+    assert applied.after_values == {"autonomy_enabled": False} and applied.via == "api"
 
 @pytest.mark.invariant
 @pytest.mark.asyncio

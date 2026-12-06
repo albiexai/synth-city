@@ -5,7 +5,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.api.v1.deps import require_operator_for_file_access, require_operator_for_writes
+from app.api.v1.deps import require_operator_for_file_access
 from app.config import Settings, settings
 from app.services.installation import runner, settings_view
 from app.services.installation.layout import load_layout
@@ -66,7 +66,7 @@ async def read_installation_settings():
     }
 
 
-@router.post("/checks/refresh", dependencies=[Depends(require_operator_for_writes)])
+@router.post("/checks/refresh")
 async def refresh_installation_checks():
     results = await runner.installation_runner.refresh()
     if results is None:

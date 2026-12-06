@@ -1,5 +1,6 @@
 """Agent Bridge image attachment API tests."""
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,9 +13,10 @@ import app.models.database  # noqa: F401
 from app.config import settings
 from app.database import Base, get_db
 from app.main import app
-from app.api.v1.deps import require_mail_session_or_operator
-from app.models.database import BridgeSessionAttachment
+from app.api.v1 import deps
+from app.models.database import BridgeSessionAttachment, MailAgentSession
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
+from app.services import principal
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 
@@ -146,6 +148,25 @@ async def test_attachment_token_is_bound_to_target_and_cannot_paste_anonymously(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_pane_writes_require_an_admin_when_the_team_is_unresolved(client, monkeypatch):
+    async def member_source(request, db):
+        return principal.Principal(user_id=1, role="member", credential="emergency_key", via="api")
+
+    monkeypatch.setattr(principal, "PRINCIPAL_SOURCES", [member_source])
+    def forbid_kill(**kwargs):
+        pytest.fail("A refused write must not call the pane handler")
+
+    monkeypatch.setattr("app.api.v1.agent_bridge.router.kill_session", forbid_kill)
+    base = "/api/v1/agent-bridge/sessions/snazzyemail:0.0"
+    token = {"X-Synth-City-Terminal-Token": await _token(client)}
+    paste = await client.post(f"{base}/attachments/1/paste", json={"submit": False}, headers=token)
+    kill = await client.delete(base)
+    for response in (paste, kill):
+        assert (response.status_code, response.json()["detail"]["code"]) == (403, "not_team_director")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_mcp_attachment_paste_requires_its_live_bound_pane(client, monkeypatch):
     upload = await client.post(
         "/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments",
@@ -153,7 +174,7 @@ async def test_mcp_attachment_paste_requires_its_live_bound_pane(client, monkeyp
         files={"file": ("screen.png", PNG_BYTES, "image/png")},
     )
     assert upload.status_code == 200
-    principal = SimpleNamespace(
+    mail_session = MailAgentSession(
         source="mcp",
         tmux_target="other:0.0",
         pane_id="%7",
@@ -161,7 +182,8 @@ async def test_mcp_attachment_paste_requires_its_live_bound_pane(client, monkeyp
         bound_pane_pid=31337,
         bound_pane_proc_start="123",
     )
-    app.dependency_overrides[require_mail_session_or_operator] = lambda: principal
+    mailbox = AsyncMock(return_value=mail_session)
+    monkeypatch.setattr(deps, "mail_session", mailbox)
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
     monkeypatch.setattr(
         "app.api.v1.agent_bridge.router.peer_process.pane_is_alive",
@@ -179,39 +201,44 @@ async def test_mcp_attachment_paste_requires_its_live_bound_pane(client, monkeyp
     url = f"/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments/{upload.json()['id']}/paste"
     refused = await client.post(
         url,
-        headers={"X-Synth-City-Terminal-Token": await _token(client)},
+        headers={"X-Synth-City-Terminal-Token": await _token(client),
+                 "X-Synth-City-Session-Token": "fake-attachment-mail-session"},
         json={"submit": False},
     )
     assert refused.status_code == 403
     assert calls == []
 
-    principal.tmux_target = "snazzyemail:0.0"
-    principal.pane_id = "%8"
+    mail_session.tmux_target = "snazzyemail:0.0"
+    mail_session.pane_id = "%8"
     wrong_pane = await client.post(
         url,
-        headers={"X-Synth-City-Terminal-Token": await _token(client)},
+        headers={"X-Synth-City-Terminal-Token": await _token(client),
+                 "X-Synth-City-Session-Token": "fake-attachment-mail-session"},
         json={"submit": False},
     )
     assert wrong_pane.status_code == 403
     assert calls == []
 
-    principal.pane_id = "%7"
-    principal.bound_pane_pid = 40404
+    mail_session.pane_id = "%7"
+    mail_session.bound_pane_pid = 40404
     wrong_pid = await client.post(
         url,
-        headers={"X-Synth-City-Terminal-Token": await _token(client)},
+        headers={"X-Synth-City-Terminal-Token": await _token(client),
+                 "X-Synth-City-Session-Token": "fake-attachment-mail-session"},
         json={"submit": False},
     )
     assert wrong_pid.status_code == 403
     assert calls == []
 
-    principal.bound_pane_pid = 31337
+    mail_session.bound_pane_pid = 31337
     allowed = await client.post(
         url,
-        headers={"X-Synth-City-Terminal-Token": await _token(client)},
+        headers={"X-Synth-City-Terminal-Token": await _token(client),
+                 "X-Synth-City-Session-Token": "fake-attachment-mail-session"},
         json={"submit": False},
     )
     assert allowed.status_code == 200
+    assert mailbox.await_count == 4
     assert calls[0][:5] == ["tmux", "send-keys", "-t", "%7", "-l"]
 
 

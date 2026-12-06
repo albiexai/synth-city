@@ -21,7 +21,7 @@ from app.models.schemas import (
     BridgeAttachmentResponse,
 )
 from app.config import settings
-from app.api.v1.deps import require_mail_session_or_operator, require_operator
+from app.api.v1.deps import require_operator, route_mail_session
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
@@ -422,7 +422,7 @@ async def paste_session_attachment(
     paste_request: BridgeAttachmentPasteRequest,
     request: Request,
     token: str = Header(default="", alias="X-Synth-City-Terminal-Token"),
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
 ):
     _require_attachment_access(request, token, target)
@@ -485,7 +485,7 @@ async def delete_session_attachment(
 @router.post("/sessions")
 def spawn_session_endpoint(
     request: SpawnRequest,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: MailAgentSession | None = Depends(route_mail_session),
 ):
     if principal is not None:
         if (
@@ -556,6 +556,5 @@ def spawn_session_endpoint(
 def kill_session_endpoint(
     target: str,
     cleanup_worktree: bool = False,
-    _operator: None = Depends(require_operator),
 ):
     return kill_session(session_name=target, cleanup_worktree=cleanup_worktree)

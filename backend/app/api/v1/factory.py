@@ -135,7 +135,6 @@ def _test_suite_suggestions(
 @router.post("/setup-preflight", response_model=SetupPreflightResponse)
 async def setup_preflight(
     request: SetupPreflightRequest,
-    _operator: None = Depends(require_operator),
 ):
     """Observe setup prerequisites. This route never creates or changes records."""
     checked_at = datetime.now(timezone.utc)
@@ -789,7 +788,6 @@ async def list_factory_context_keys(
 @router.post("/review-acceptances", status_code=201)
 async def declare_review_acceptance(
     declaration: FactoryReviewAcceptanceDeclaration,
-    _operator: None = Depends(require_operator),
     db=Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
