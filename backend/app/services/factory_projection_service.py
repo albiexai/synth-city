@@ -540,7 +540,8 @@ async def work_projections(db, rows, now, owner_positions=None):
             approver=wire.ApproverReference(slot_id=leader_slot.id, member_id=leader_member.id if leader_member else None,
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
             waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state,
-                            verifying=replace(verifying[item.id], owner_name=slot.display_name if slot else None)
+                            verifying=replace(verifying[item.id], owner_name=slot.display_name if slot else None,
+                                             leader_name=leader_slot.display_name if leader_slot else None)
                             if item.id in verifying else None, now=routing_time),
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,

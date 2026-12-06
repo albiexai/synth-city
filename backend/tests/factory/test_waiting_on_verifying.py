@@ -31,11 +31,11 @@ GREEN = [{"name": name, "app_slug": slug, "result": "success"} for name, slug in
 
 
 def facts(**changes) -> VerifyingFacts:
-    """Green checks and a reviewer named on the watch who has not reviewed: the verifier is missing."""
-    base = VerifyingFacts(head=HEAD, owner_name="B4", checks=tuple(GREEN), required=REQUIRED,
-                          observed_at=NOW - timedelta(seconds=30), unreadable=False, bound_member_id=7, bound_name="V1",
-                          verdict=None, verdict_member_id=None, verdict_current=False, settled_member_id=None,
-                          settled_current=False, draft=False)
+    """Green checks and a current reviewer named on the watch who has not answered: the verifier is missing."""
+    base = VerifyingFacts(head=HEAD, checks=tuple(GREEN), required=REQUIRED, observed_at=NOW - timedelta(seconds=30),
+                          unreadable=False, bound_member_id=7, bound_current=True, bound_name="V1", changes_requested=False,
+                          head_accepted=(), head_declined=False, settled=(), open_accepted=(), draft=False,
+                          owner_name="B4", leader_name="L1")
     return replace(base, **changes)
 
 
@@ -48,29 +48,44 @@ def waits(**changes):
     return result.actor, result.reason_code, result.name
 
 
-ACCEPTED = {"verdict": "accepted", "verdict_member_id": 7, "verdict_current": True}
+ACCEPTED = {"head_accepted": ((7, True),)}
+UNAVAILABLE = {"bound_current": False, "bound_name": None}
+NO_REVIEWER = {"bound_member_id": None, "bound_current": False, "bound_name": None}
+ACCEPTED_ROW = ("unknown", "accepted_awaiting_merge", None)
+LEADER_SETTLES = ("leader", "revision_acceptance_unsettled", "L1")
+GONE = ("leader", "reviewer_unavailable", "L1")
 
 # Each case differs from the base facts in one deciding fact.
 BRANCHES = [
     ("a required check is running", {"checks": with_check("pending")}, ("ci", "checks_running", None)),
-    ("changes are requested at this head", {"verdict": "changes_required", "verdict_member_id": 7},
-     ("owner", "changes_requested", "B4")),
+    ("changes are requested at this head", {"changes_requested": True}, ("owner", "changes_requested", "B4")),
     ("a required check failed", {"checks": with_check("failure")}, ("owner", "checks_failing", "B4")),
-    ("the PR is a draft and no reviewer is asked", {"draft": True, "bound_member_id": None, "bound_name": None},
-     ("owner", "pr_draft", "B4")),
+    ("the PR is a draft and no reviewer is asked", {"draft": True, **NO_REVIEWER}, ("owner", "pr_draft", "B4")),
     ("checks are green and no one accepted", {}, ("verifier", "verifier_acceptance_missing", "V1")),
-    ("the bound reviewer accepted", ACCEPTED, ("unknown", "accepted_awaiting_merge", None)),
-    ("a settled revision acceptance counts", {"settled_member_id": 7, "settled_current": True},
-     ("unknown", "accepted_awaiting_merge", None)),
-    ("an acceptance from a former verifier does not count", {**ACCEPTED, "verdict_current": False},
+    ("the bound reviewer accepted", ACCEPTED, ACCEPTED_ROW),
+    ("a settled revision acceptance counts", {"settled": ((7, True),)}, ACCEPTED_ROW),
+    ("an acceptance from a reviewer that is not current does not count", {"head_accepted": ((9, False),)},
      ("verifier", "verifier_acceptance_not_current", "V1")),
-    ("a settled acceptance from a former verifier does not count", {"settled_member_id": 7, "settled_current": False},
+    ("a settled acceptance from a reviewer that is not current does not count", {"settled": ((9, False),)},
      ("verifier", "verifier_acceptance_not_current", "V1")),
+    ("the bound reviewer can no longer act", {"head_accepted": ((7, False),), **UNAVAILABLE}, GONE),
     ("the first verifier accepted and the watch now binds the second",
      {**ACCEPTED, "bound_member_id": 8, "bound_name": "V2"}, ("verifier", "verifier_acceptance_missing", "V2")),
-    ("the current head binds no reviewer", {"bound_member_id": None, "bound_name": None},
-     ("verifier", "verifier_acceptance_missing", None)),
-    ("the bound member is not on the item's team", {"bound_name": None}, ("verifier", "verifier_acceptance_missing", None)),
+    ("the head has no reviewer bound", NO_REVIEWER, ("verifier", "verifier_acceptance_missing", None)),
+    ("the bound reviewer's acceptance waits for the Leader", {"open_accepted": ((7, True),)}, LEADER_SETTLES),
+    ("an open acceptance and no reviewer bound", {**NO_REVIEWER, "open_accepted": ((9, True),)}, LEADER_SETTLES),
+    ("another reviewer accepted at the head and the bound reviewer's acceptance waits",
+     {"head_accepted": ((9, True),), "open_accepted": ((7, True),)}, LEADER_SETTLES),
+    ("another reviewer accepted at the head and the bound reviewer's acceptance was settled",
+     {"head_accepted": ((9, True),), "settled": ((7, True),)}, ACCEPTED_ROW),
+    ("another reviewer accepted and the bound reviewer has not answered", {"head_accepted": ((9, True),)},
+     ("verifier", "verifier_acceptance_missing", "V1")),
+    ("an open acceptance of another reviewer does not answer for the bound one", {"open_accepted": ((9, True),)},
+     ("verifier", "verifier_acceptance_missing", "V1")),
+    ("an open acceptance from a reviewer that is not current", {"open_accepted": ((9, False),)},
+     ("verifier", "verifier_acceptance_not_current", "V1")),
+    ("the head review did not accept and a settled acceptance exists", {"head_declined": True, "settled": ((7, True),)},
+     ("verifier", "verifier_acceptance_missing", "V1")),
 ]
 
 
@@ -79,25 +94,25 @@ def test_each_branch_names_its_actor(case, changes, expected):
     assert waits(**changes) == expected
 
 
-# A known owner action or a running check is never hidden by check data that is missing (blocker 4).
+# A known owner action or a running check is never hidden by check data that is missing (blocker 4 of review 236).
 PRECEDENCE = [
-    ("changes requested, observation out of date", {"verdict": "changes_required", "verdict_member_id": 7,
-     "observed_at": NOW - timedelta(hours=1)}, ("owner", "changes_requested", "B4")),
-    ("changes requested, checks unreadable", {"verdict": "changes_required", "unreadable": True},
+    ("changes requested, observation out of date", {"changes_requested": True, "observed_at": NOW - timedelta(hours=1)},
      ("owner", "changes_requested", "B4")),
-    ("changes requested, no watch matches", {"verdict": "changes_required", "checks": None},
-     ("owner", "changes_requested", "B4")),
-    ("draft, no review asked, one check has no result", {"draft": True, "bound_member_id": None, "bound_name": None,
-     "checks": with_check("unknown")}, ("owner", "pr_draft", "B4")),
-    ("draft, no review asked, the matrix is incomplete", {"draft": True, "bound_member_id": None, "bound_name": None,
-     "checks": GREEN[:1]}, ("owner", "pr_draft", "B4")),
-    ("a running check in an incomplete matrix", {"checks": [GREEN[0], {**GREEN[1], "result": "pending"}][1:]},
-     ("ci", "checks_running", None)),
-    ("a failed check in an incomplete matrix", {"checks": [{**GREEN[1], "result": "failure"}]},
-     ("owner", "checks_failing", "B4")),
+    ("changes requested, checks unreadable", {"changes_requested": True, "unreadable": True}, ("owner", "changes_requested", "B4")),
+    ("changes requested, no watch matches", {"changes_requested": True, "checks": None}, ("owner", "changes_requested", "B4")),
+    ("draft, no review asked, one check has no result", {"draft": True, **NO_REVIEWER, "checks": with_check("unknown")},
+     ("owner", "pr_draft", "B4")),
+    ("draft, no review asked, the matrix is incomplete", {"draft": True, **NO_REVIEWER, "checks": GREEN[:1]},
+     ("owner", "pr_draft", "B4")),
+    ("a running check in an incomplete matrix", {"checks": [{**GREEN[1], "result": "pending"}]}, ("ci", "checks_running", None)),
+    ("a failed check in an incomplete matrix", {"checks": [{**GREEN[1], "result": "failure"}]}, ("owner", "checks_failing", "B4")),
     ("a reviewer is still asked, so a draft is not the owner's step", {"draft": True},
      ("verifier", "verifier_acceptance_missing", "V1")),
     ("a draft whose reviewer already answered", {"draft": True, **ACCEPTED}, ("owner", "pr_draft", "B4")),
+    ("a draft whose reviewer's acceptance waits for the Leader", {"draft": True, "open_accepted": ((7, True),)},
+     ("owner", "pr_draft", "B4")),
+    ("a draft whose bound reviewer can no longer act", {"draft": True, **UNAVAILABLE}, GONE),
+    ("a draft whose bound reviewer answered and can no longer act", {"draft": True, **ACCEPTED, **UNAVAILABLE}, GONE),
 ]
 
 
@@ -117,7 +132,13 @@ MISSING = [
     ("a required check has no row", {"checks": GREEN[:1]}, "checks_incomplete"),
     ("a row is malformed next to a success", {"checks": [GREEN[0], {"name": "e2e"}]}, "checks_incomplete"),
     ("a row has an unknown result word", {"checks": [GREEN[0], {**GREEN[1], "result": "great"}]}, "checks_incomplete"),
-    ("a check appears twice", {"checks": [*GREEN, GREEN[0]]}, "checks_incomplete"),
+    ("a result is an array", {"checks": [GREEN[0], {**GREEN[1], "result": ["success"]}]}, "checks_incomplete"),
+    ("a result is an object", {"checks": [GREEN[0], {**GREEN[1], "result": {"a": 1}}]}, "checks_incomplete"),
+    ("a row is not an object", {"checks": [GREEN[0], "success"]}, "checks_incomplete"),
+    ("a check appears twice with the same result", {"checks": [*GREEN, GREEN[0]]}, "checks_incomplete"),
+    ("a check has a success row and a pending row", {"checks": [GREEN[0], GREEN[1], {**GREEN[1], "result": "pending"}]}, "checks_incomplete"),
+    ("the same two rows in the other order", {"checks": [GREEN[0], {**GREEN[1], "result": "pending"}, GREEN[1]]}, "checks_incomplete"),
+    ("a check has a success row and a failure row", {"checks": [GREEN[0], GREEN[1], {**GREEN[1], "result": "failure"}]}, "checks_incomplete"),
     ("a row is not a required check", {"checks": [GREEN[0], {**GREEN[1], "name": "other"}]}, "checks_incomplete"),
 ]
 
@@ -125,6 +146,12 @@ MISSING = [
 @pytest.mark.parametrize(("case", "changes", "code"), MISSING, ids=[case for case, _, _ in MISSING])
 def test_a_fact_that_was_not_observed_is_not_a_known_result(case, changes, code):
     assert waits(**changes) == ("unknown", code, None)
+
+
+def test_a_distinct_check_decides_even_when_another_check_is_ambiguous():
+    ambiguous = [GREEN[1], {**GREEN[1], "result": "failure"}]
+    assert waits(checks=[{**GREEN[0], "result": "pending"}, *ambiguous]) == ("ci", "checks_running", None)
+    assert waits(checks=[{**GREEN[0], "result": "failure"}, *ambiguous]) == ("owner", "checks_failing", "B4")
 
 
 async def _world(store, db):
@@ -165,14 +192,15 @@ def _review(w, verdict="accepted", *, member=None, pr=41, head=HEAD, nonce="nonc
         reviewer_member_id=member or w.v1.member.id, verdict=verdict, summary="s", evidence_url="https://github.com/x", status=status)
 
 
-def _revise(db, store, w, *, verdict="accepted", status="consumed", settled=True, submitted=HEAD, watch_pr=None, lease="h"):
+def _revise(db, store, w, *, verdict="accepted", status="consumed", settled=True, submitted=HEAD, watch_pr=None, lease="h",
+            number=1, rev_item=None, reviewer=None):
     """A scope revision 1 that is complete and submitted at the head, and a revision review of the bound reviewer."""
     async def make():
         w.item.active_scope_revision = 1
         w.watch.scope_revision = 1
         if watch_pr is not None:
             w.watch.pr_number = watch_pr
-        revision = GithubAttemptScopeRevision(work_item_id=w.item.id, dispatch_nonce="nonce-1", revision=1,
+        revision = GithubAttemptScopeRevision(work_item_id=rev_item or w.item.id, dispatch_nonce="nonce-1", revision=number,
             owner_slot_id=w.item.owner_slot_id, owner_member_id=w.owner_member, phase="implementation", execution_target="workspace",
             summary="s", allowed_paths=[], allowed_actions=[], allowed_commands=[], prohibited_actions=[], tool_fallbacks={},
             baseline_head_sha="b" * 40, baseline_tree_sha="c" * 40, originating_escalation_reason="x",
@@ -181,7 +209,7 @@ def _revise(db, store, w, *, verdict="accepted", status="consumed", settled=True
         db.add(revision)
         await db.flush()
         db.add(GithubRevisionReview(work_item_id=w.item.id, revision_id=revision.id, watch_id=w.watch.id, dispatch_nonce="nonce-1",
-            head_sha=HEAD, reviewer_member_id=w.v1.member.id, expected_lease_token_hash="h", verdict=verdict, summary="s",
+            head_sha=HEAD, reviewer_member_id=reviewer or w.v1.member.id, expected_lease_token_hash="h", verdict=verdict, summary="s",
             evidence_url="https://github.com/x", status=status, settled_by_member_id=7 if settled else None))
     return make()
 
@@ -201,70 +229,113 @@ def _set(obj, **values):
         setattr(obj, key, value)
 
 
-async def _revise_then_disable(db, store, w):
+VERIFIER_1 = ("verifier", "verifier_acceptance_missing", "Verifier 1")
+NOT_CURRENT = ("verifier", "verifier_acceptance_not_current", "Verifier 1")
+NOT_OBSERVED = ("unknown", "checks_not_observed", None)
+INCOMPLETE = ("unknown", "checks_incomplete", None)
+UNSETTLED = ("leader", "revision_acceptance_unsettled", None)  # the loader does not know the Leader's name
+GONE_ROW = ("leader", "reviewer_unavailable", None)
+OWNER_CHANGES = ("owner", "changes_requested", None)
+DRAFT = {"status_note": "PR #41 is draft. The owner must mark it ready."}
+OLD_DRAFT = {**DRAFT, "updated_at": NOW - timedelta(hours=1)}
+PENDING_E2E = {**GREEN[1], "result": "pending"}
+OPEN = {"status": "active", "settled": False}
+
+
+async def _head_by_other_and_settled_bound(db, store, w):
+    db.add(_review(w, member=w.v2.member.id))
+    await _revise(db, store, w)
+
+
+async def _head_by_other_and_open_bound(db, store, w):
+    db.add(_review(w, member=w.v2.member.id))
+    await _revise(db, store, w, **OPEN)
+
+
+async def _settled_then_disable(db, store, w):
     await _revise(db, store, w)
     _disable(w)
 
 
-VERIFIER_1 = ("verifier", "verifier_acceptance_missing", "Verifier 1")
-NOT_CURRENT = ("verifier", "verifier_acceptance_not_current", "Verifier 1")
-ACCEPTED_ROW = ("unknown", "accepted_awaiting_merge", None)
-NOT_OBSERVED = ("unknown", "checks_not_observed", None)
-DRAFT = {"status_note": "PR #41 is draft. The owner must mark it ready."}
-OLD_DRAFT = {**DRAFT, "updated_at": NOW - timedelta(hours=1)}
-
-# Each case changes one stored fact and states what the Work page must say. Blockers 1 to 4 of review 236 are cases.
+# Each case changes one stored fact and states what the Work page must say. Review 236 and review 237 are cases.
 STORED = [
     ("nothing else is stored: the bound verifier is missing", lambda db, store, w: None, VERIFIER_1),
     ("an active acceptance from the eligible verifier", lambda db, store, w: db.add(_review(w)), ACCEPTED_ROW),
-    ("an acceptance from a verifier that is now disabled", lambda db, store, w: (db.add(_review(w)), _disable(w)), NOT_CURRENT),
+    ("an acceptance from a verifier that is now disabled", lambda db, store, w: (db.add(_review(w)), _disable(w)), GONE_ROW),
     ("an acceptance from a member that a newer member replaced", lambda db, store, w: (db.add(_review(w)), db.add(_newer_member(w))),
-     NOT_CURRENT),
+     GONE_ROW),
     ("an acceptance from the owner's own member", lambda db, store, w: db.add(_review(w, member=w.owner_member)), NOT_CURRENT),
     ("an acceptance from the second verifier while the watch binds the first", lambda db, store, w: db.add(_review(w, member=w.v2.member.id)),
      VERIFIER_1),
     ("a superseded review is ignored", lambda db, store, w: db.add(_review(w, "changes_required", status="superseded")), VERIFIER_1),
     ("a review of an older head is ignored", lambda db, store, w: db.add(_review(w, "changes_required", head="b" * 40)), VERIFIER_1),
-    ("changes requested at this head", lambda db, store, w: db.add(_review(w, "changes_required")), ("owner", "changes_requested", None)),
+    ("changes requested at this head", lambda db, store, w: db.add(_review(w, "changes_required")), OWNER_CHANGES),
     ("changes requested for another PR are ignored", lambda db, store, w: db.add(_review(w, "changes_required", pr=99)), VERIFIER_1),
     ("changes requested in another attempt are ignored", lambda db, store, w: db.add(_review(w, "changes_required", nonce="old")), VERIFIER_1),
+    # Revision reviews: settled, open, and the identity of each.
     ("a settled revision acceptance from the eligible verifier", lambda db, store, w: _revise(db, store, w), ACCEPTED_ROW),
-    ("a settled acceptance from a verifier that is now disabled", _revise_then_disable, NOT_CURRENT),
+    ("a settled acceptance from a verifier that is now disabled", _settled_then_disable, GONE_ROW),
     ("a revision review that nobody settled", lambda db, store, w: _revise(db, store, w, settled=False), VERIFIER_1),
     ("a settled acceptance for another submitted head", lambda db, store, w: _revise(db, store, w, submitted="b" * 40), VERIFIER_1),
     ("a settled acceptance whose lease differs", lambda db, store, w: _revise(db, store, w, lease="other"), VERIFIER_1),
-    ("an open revision review that requires changes",
-     lambda db, store, w: _revise(db, store, w, verdict="changes_required", status="active", settled=False),
-     ("owner", "changes_requested", None)),
+    ("a settled acceptance linked to another work item's revision",
+     lambda db, store, w: _revise(db, store, w, rev_item=store.ids.by_status["dispatched"]), VERIFIER_1),
+    ("an open acceptance of the bound verifier waits for the Leader", lambda db, store, w: _revise(db, store, w, **OPEN), UNSETTLED),
+    ("an open acceptance of the other verifier does not answer for the bound one",
+     lambda db, store, w: _revise(db, store, w, reviewer=w.v2.member.id, **OPEN), VERIFIER_1),
+    ("an open acceptance of a disabled bound verifier", lambda db, store, w: (_revise(db, store, w, **OPEN), _disable(w)), GONE_ROW),
+    ("a head accepted by the other verifier and the bound one settled", _head_by_other_and_settled_bound, ACCEPTED_ROW),
+    ("a head accepted by the other verifier and the bound one still open", _head_by_other_and_open_bound, UNSETTLED),
+    ("an open revision review that requires changes", lambda db, store, w: _revise(db, store, w, verdict="changes_required", **OPEN),
+     OWNER_CHANGES),
+    ("an open negative review of another submitted head", lambda db, store, w: _revise(db, store, w, verdict="changes_required",
+     submitted="b" * 40, **OPEN), VERIFIER_1),
+    ("an open negative review of another revision", lambda db, store, w: _revise(db, store, w, verdict="changes_required",
+     number=2, **OPEN), VERIFIER_1),
+    ("an open negative review linked to another work item's revision", lambda db, store, w: _revise(db, store, w,
+     verdict="changes_required", rev_item=store.ids.by_status["dispatched"], **OPEN), VERIFIER_1),
+    ("an open negative review whose watch is for another policy", lambda db, store, w: (_revise(db, store, w, verdict="changes_required", **OPEN),
+     _set(w.watch, policy_digest="other")), NOT_OBSERVED),
+    # The watch and the check matrix.
     ("a watch for another PR", lambda db, store, w: _set(w.watch, pr_number=99), NOT_OBSERVED),
     ("a watch for another owner slot", lambda db, store, w: _set(w.watch, owner_slot_id=w.item.owner_slot_id + 99), NOT_OBSERVED),
     ("a watch built for another policy", lambda db, store, w: _set(w.watch, policy_digest="other"), NOT_OBSERVED),
     ("a watch for an older head is ignored", lambda db, store, w: _set(w.watch, head_sha="b" * 40), NOT_OBSERVED),
+    ("a watch whose checks are not a list", lambda db, store, w: _set(w.watch, checks={"backend": "success"}), NOT_OBSERVED),
     ("a green observation, then an unreadable read of this head",
      lambda db, store, w: _set(w.item, checks_unavailable_since=NOW, checks_unavailable_reason="api_error", checks_unavailable_head_sha=HEAD),
      ("unknown", "checks_unreadable", None)),
     ("an unreadable marker of an older head is ignored",
      lambda db, store, w: _set(w.item, checks_unavailable_since=NOW, checks_unavailable_reason="api_error", checks_unavailable_head_sha="b" * 40),
      VERIFIER_1),
-    ("a success next to a malformed row", lambda db, store, w: _set(w.watch, checks=[GREEN[0], {"name": "e2e"}]),
-     ("unknown", "checks_incomplete", None)),
+    ("a success next to a malformed row", lambda db, store, w: _set(w.watch, checks=[GREEN[0], {"name": "e2e"}]), INCOMPLETE),
+    ("a result that is an array", lambda db, store, w: _set(w.watch, checks=[GREEN[0], {**GREEN[1], "result": ["success"]}]), INCOMPLETE),
+    ("a pending and a success row for one check", lambda db, store, w: _set(w.watch, checks=[*GREEN, PENDING_E2E]), INCOMPLETE),
+    ("the same two rows in the other order", lambda db, store, w: _set(w.watch, checks=[GREEN[0], PENDING_E2E, GREEN[1]]), INCOMPLETE),
+    # Known owner actions and drafts.
     ("changes requested while the observation is out of date",
-     lambda db, store, w: (db.add(_review(w, "changes_required")), _set(w.watch, observed_at=NOW - timedelta(hours=1))),
-     ("owner", "changes_requested", None)),
+     lambda db, store, w: (db.add(_review(w, "changes_required")), _set(w.watch, observed_at=NOW - timedelta(hours=1))), OWNER_CHANGES),
     ("a draft, no reviewer asked, one check without a result",
      lambda db, store, w: (_set(w.item, **DRAFT), _set(w.watch, reviewer_member_id=None, checks=[GREEN[0], {**GREEN[1], "result": "unknown"}])),
      ("owner", "pr_draft", None)),
     ("a draft while the bound reviewer is still asked", lambda db, store, w: _set(w.item, **DRAFT), VERIFIER_1),
     ("a draft after the bound reviewer answered", lambda db, store, w: (_set(w.item, **DRAFT), db.add(_review(w))), ("owner", "pr_draft", None)),
+    ("a draft after the bound reviewer's acceptance was recorded", lambda db, store, w: (_set(w.item, **DRAFT), _revise(db, store, w, **OPEN)),
+     ("owner", "pr_draft", None)),
+    ("a draft whose accepting reviewer was disabled", lambda db, store, w: (_set(w.item, **DRAFT), db.add(_review(w)), _disable(w)), GONE_ROW),
+    ("a draft whose bound reviewer was disabled before any answer", lambda db, store, w: (_set(w.item, **DRAFT), _disable(w)), GONE_ROW),
     ("a draft note that is an hour old is not a draft",
      lambda db, store, w: (_set(w.item, **OLD_DRAFT), _set(w.watch, reviewer_member_id=None)), ("verifier", "verifier_acceptance_missing", None)),
     ("a draft note for another PR is not a draft",
-     lambda db, store, w: (_set(w.item, status_note="PR #99 is draft. The owner must mark it ready."),
-                           _set(w.watch, reviewer_member_id=None)),
+     lambda db, store, w: (_set(w.item, status_note="PR #99 is draft. The owner must mark it ready."), _set(w.watch, reviewer_member_id=None)),
      ("verifier", "verifier_acceptance_missing", None)),
-    ("a bound member of the other team has no name", lambda db, store, w: _set(w.watch, reviewer_member_id=w.other_member),
-     ("verifier", "verifier_acceptance_missing", None)),
+    ("a bound member of the other team cannot act", lambda db, store, w: _set(w.watch, reviewer_member_id=w.other_member), GONE_ROW),
 ]
+
+
+def _steps(outcome):
+    """A case returns one step or a tuple of steps; a step is a value or an awaitable that still has to run."""
+    return outcome if isinstance(outcome, tuple) else (outcome,)
 
 
 @pytest.mark.asyncio
@@ -272,9 +343,9 @@ STORED = [
 async def test_the_loader_applies_the_gates_to_the_stored_facts(factory_store, case, change, expected):
     async with factory_store.maker() as db:
         world = await _world(factory_store, db)
-        outcome = change(db, factory_store, world)
-        if hasattr(outcome, "__await__"):
-            await outcome
+        for outcome in _steps(change(db, factory_store, world)):
+            if hasattr(outcome, "__await__"):
+                await outcome
         await db.flush()
         found = (await load_verifying_facts(db, [(world.item, world.scope, world.team)], NOW))[world.item.id]
         result = explain_verifying(found, NOW)
@@ -295,6 +366,25 @@ async def test_the_work_page_names_the_owner_for_the_2125_shape(factory_client, 
     waiting = response.json()["work_item"]["waiting"]
     assert (waiting["actor"], waiting["reason_code"]) == ("owner", "changes_requested")
     assert "unknown" not in waiting["actor"] and waiting["name"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checks", [
+    [GREEN[0], {**GREEN[1], "result": ["success"]}], {"backend": "success"}, "success", [GREEN[0], {"name": ["e2e"], "app_slug": 1, "result": None}],
+], ids=["a result that is an array", "checks that are an object", "checks that are a string", "a row with values of the wrong types"])
+async def test_malformed_stored_checks_never_make_the_work_item_unavailable(factory_client, factory_store, checks):
+    async with factory_store.maker() as db:
+        world = await _world(factory_store, db)
+        world.item.updated_at = NOW
+        world.watch.observed_at = projection.utc_now().replace(tzinfo=None)
+        world.watch.checks = checks
+        await db.commit()
+        item_id = world.item.id
+    for path in (f"/api/v1/factory/work-items/{item_id}", "/api/v1/factory/work-items?category=active"):
+        response = await factory_client.get(path)
+        assert response.status_code == 200, (path, response.text)
+    waiting = (await factory_client.get(f"/api/v1/factory/work-items/{item_id}")).json()["work_item"]["waiting"]
+    assert waiting["actor"] == "unknown" and waiting["reason_code"] in {"checks_incomplete", "checks_not_observed"}
 
 
 @pytest.mark.asyncio

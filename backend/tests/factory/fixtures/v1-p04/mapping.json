@@ -123,6 +123,8 @@
     "pr_preserved": "Resolve the preserved PR before retrying.",
     "recovery_only_gate": "Normal intake is blocked while recovery mode is active.",
     "retry_eligible": "The existing retry state checks permit retry.",
+    "reviewer_unavailable": "The assigned verifier can no longer act. The Leader must assign another.",
+    "revision_acceptance_unsettled": "The verifier accepted. The Leader must settle the revision.",
     "runtime_not_observed": "Runtime availability has not been observed.",
     "scheduler_stopped": "The scheduler is stopped.",
     "scope_paused": "Repository intake is paused.",

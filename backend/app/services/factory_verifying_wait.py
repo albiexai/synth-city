@@ -6,7 +6,8 @@ matched to the item's own attempt, PR, scope revision and head before it counts:
 - checks: the watch rules of github_ci_watch_service (identity, owner slot and current policy digest), the complete
   required matrix, and the current-head unreadable marker;
 - acceptance: the rules of github_head_acceptance_service.gate_note (the latest active head review, a current eligible
-  verifier, and a settled revision acceptance).
+  verifier, and a settled revision acceptance), plus the answer of the reviewer that the watch binds, from every source:
+  an active head review, an open revision review (the Leader settles it next) and a settled revision review.
 
 A fact that was not observed is never read as a known result. Facts that cannot name an actor give a specific code.
 """
@@ -36,6 +37,8 @@ SUMMARIES = {
     "pr_draft": "The owner must mark the PR ready.",
     "verifier_acceptance_missing": "No verifier acceptance is recorded at the current head.",
     "verifier_acceptance_not_current": "The acceptance at the current head is not from a current verifier.",
+    "revision_acceptance_unsettled": "The verifier accepted. The Leader must settle the revision.",
+    "reviewer_unavailable": "The assigned verifier can no longer act. The Leader must assign another.",
     "no_head_recorded": "No verification head is recorded yet.",
     "checks_not_observed": "Required checks have not been observed at the current head.",
     "no_required_checks_recorded": "No required checks are recorded for the current head.",
@@ -56,19 +59,21 @@ _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 class VerifyingFacts:
     """What the factory stored about one verifying item, already matched to its attempt, PR, revision and head."""
     head: str | None
-    owner_name: str | None
-    checks: tuple | None  # the matrix of the compatible watch; None when no watch matches
+    checks: tuple | None  # the matrix of the compatible watch; None when no usable watch matches
     required: tuple  # (name, app_slug) of each required check in the current policy
     observed_at: datetime | None
     unreadable: bool  # the current head has the unreadable-CI marker
     bound_member_id: int | None  # the reviewer that the compatible watch binds to this head
-    bound_name: str | None  # only when that member is on the item's team
-    verdict: str | None  # the latest active head review at this PR and head: accepted or changes_required
-    verdict_member_id: int | None
-    verdict_current: bool  # that reviewer is a current eligible verifier
-    settled_member_id: int | None  # the reviewer of a consumed accepted revision review under the gate's conditions
-    settled_current: bool
+    bound_current: bool  # that member is a current eligible verifier
+    bound_name: str | None  # only when bound_current
+    changes_requested: bool  # the latest head review or a matched open revision review requires changes
+    head_accepted: tuple  # (member_id, current) of the latest active head review, when it accepted
+    head_declined: bool  # the latest active head review exists and did not accept
+    settled: tuple  # (member_id, current) of every matched consumed accepted revision review
+    open_accepted: tuple  # (member_id, current) of every matched active accepted revision review
     draft: bool  # a fresh stored note says that this PR is a draft
+    owner_name: str | None = None
+    leader_name: str | None = None
 
 
 def _check_state(facts: VerifyingFacts, now: datetime) -> str:
@@ -82,42 +87,56 @@ def _check_state(facts: VerifyingFacts, now: datetime) -> str:
     limit = timedelta(seconds=max(300, 5 * settings.github_dispatch_interval_seconds))
     if facts.observed_at is None or now - facts.observed_at > limit:
         return "checks_observation_stale"
-    results, malformed = {}, False
+    rows, malformed = defaultdict(list), False
     for row in facts.checks:
-        valid = (isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("app_slug"), str)
-                 and row.get("result") in _RESULTS)
-        key = (row["name"], row["app_slug"]) if valid else None
-        if not valid or key in results or key not in facts.required:
+        result = row.get("result") if isinstance(row, dict) else None
+        name, slug = (row.get("name"), row.get("app_slug")) if isinstance(row, dict) else (None, None)
+        if not (isinstance(name, str) and isinstance(slug, str) and isinstance(result, str) and result in _RESULTS
+                and (name, slug) in facts.required):
             malformed = True
             continue
-        results[key] = row["result"]
-    # A row that was read is positive evidence even when the matrix is incomplete.
+        rows[(name, slug)].append(result)
+    # A check with two rows is ambiguous: neither row is evidence. A distinct, unambiguous row still is.
+    results = {key: values[0] for key, values in rows.items() if len(values) == 1}
     if "pending" in results.values():
         return "running"
     if any(state in _FAILING for state in results.values()):
         return "failing"
-    if malformed or set(results) != set(facts.required):
+    if malformed or len(results) != len(rows) or set(results) != set(facts.required):
         return "checks_incomplete"
     if any(state != "success" for state in results.values()):
         return "checks_not_reported"
     return "green"
 
 
-def _acceptance(facts: VerifyingFacts) -> tuple[str, str | None]:
-    """The code and the named verifier, from the existing acceptance rules. Needs complete green checks."""
+def _acceptance(facts: VerifyingFacts) -> tuple[str, str | None, str]:
+    """(actor, code, name) from the acceptance gate's rules and the answer of the bound reviewer. Needs green checks."""
     bound = facts.bound_member_id
+    if bound is not None and not facts.bound_current:
+        return "leader", "reviewer_unavailable", facts.leader_name
     name = facts.bound_name if bound is not None else None
-    if facts.verdict == "accepted":
-        member, current = facts.verdict_member_id, facts.verdict_current
-    elif facts.verdict is None and facts.settled_member_id is not None:
-        member, current = facts.settled_member_id, facts.settled_current
+    # The gate: the latest active head review decides; without one, a settled revision acceptance does.
+    if facts.head_accepted or facts.head_declined:
+        gate_ok = bool(facts.head_accepted) and facts.head_accepted[0][1]
+        gate_stale = bool(facts.head_accepted) and not facts.head_accepted[0][1]
     else:
-        return "verifier_acceptance_missing", name
-    if not current:
-        return "verifier_acceptance_not_current", name
-    if bound is not None and member != bound:
-        return "verifier_acceptance_missing", name  # the reviewer that the watch binds has not accepted yet
-    return "accepted_awaiting_merge", None
+        gate_ok = any(current for _, current in facts.settled)
+        gate_stale = bool(facts.settled) and not gate_ok
+    answered = {member for member, current in (*facts.head_accepted, *facts.settled) if current}
+    pending = {member for member, current in facts.open_accepted if current}
+    if bound is None:
+        if gate_ok:
+            return "unknown", "accepted_awaiting_merge", None
+        if pending:
+            return "leader", "revision_acceptance_unsettled", facts.leader_name
+    else:
+        if bound in pending and bound not in answered:
+            return "leader", "revision_acceptance_unsettled", facts.leader_name
+        if gate_ok and bound in answered:
+            return "unknown", "accepted_awaiting_merge", None
+    if gate_stale or any(not current for _, current in facts.open_accepted) and not gate_ok:
+        return "verifier", "verifier_acceptance_not_current", name
+    return "verifier", "verifier_acceptance_missing", name
 
 
 def explain_verifying(facts: VerifyingFacts | None, now: datetime) -> wire.WaitingActor:
@@ -130,18 +149,20 @@ def explain_verifying(facts: VerifyingFacts | None, now: datetime) -> wire.Waiti
     state = _check_state(facts, now)
     if state == "running":
         return result("ci", "checks_running")
-    if facts.verdict == "changes_required":
+    if facts.changes_requested:
         return result("owner", "changes_requested", facts.owner_name)
     if state == "failing":
         return result("owner", "checks_failing", facts.owner_name)
     bound = facts.bound_member_id
-    reviewed = bound is not None and bound in (facts.verdict_member_id, facts.settled_member_id)
-    if facts.draft and (bound is None or reviewed):  # no review is still asked for: only the owner can move it
+    answered = bound is not None and any(member == bound and current
+                                         for member, current in (*facts.head_accepted, *facts.settled, *facts.open_accepted))
+    # A draft is the owner's step only when no reviewer is still asked for: none is bound, or the current one answered.
+    if facts.draft and (bound is None or (facts.bound_current and answered)):
         return result("owner", "pr_draft", facts.owner_name)
     if state != "green":
         return result("unknown", state)
-    code, name = _acceptance(facts)
-    return result("verifier" if code != "accepted_awaiting_merge" else "unknown", code, name)
+    actor, code, name = _acceptance(facts)
+    return result(actor, code, name)
 
 
 def _role(value) -> str:
@@ -169,13 +190,15 @@ async def load_verifying_facts(db, rows, now: datetime) -> dict[int, VerifyingFa
             GithubHeadReview.status == "active").order_by(GithubHeadReview.id))).all():
         reviews[row.work_item_id].append(row)
     revised = [item.id for item, _, _ in verifying if item.active_scope_revision > 0]
-    settled = defaultdict(list)
+    revision_rows = defaultdict(list)
     if revised:
         for row in (await db.execute(
                 select(GithubRevisionReview.work_item_id, GithubRevisionReview.dispatch_nonce, GithubRevisionReview.head_sha,
-                       GithubRevisionReview.reviewer_member_id, GithubRevisionReview.expected_lease_token_hash.label("review_lease"),
+                       GithubRevisionReview.reviewer_member_id, GithubRevisionReview.watch_id,
+                       GithubRevisionReview.expected_lease_token_hash.label("review_lease"),
                        GithubRevisionReview.status.label("review_status"), GithubRevisionReview.verdict.label("review_verdict"),
                        GithubRevisionReview.settled_by_member_id.label("settled_by"),
+                       GithubAttemptScopeRevision.work_item_id.label("rev_item"),
                        GithubAttemptScopeRevision.dispatch_nonce.label("rev_nonce"), GithubAttemptScopeRevision.revision,
                        GithubAttemptScopeRevision.owner_slot_id.label("rev_owner"), GithubAttemptScopeRevision.phase,
                        GithubAttemptScopeRevision.status.label("rev_status"), GithubAttemptScopeRevision.completed_at,
@@ -188,7 +211,7 @@ async def load_verifying_facts(db, rows, now: datetime) -> dict[int, VerifyingFa
                 .join(GithubRequiredCheckWatch, GithubRequiredCheckWatch.id == GithubRevisionReview.watch_id)
                 .where(GithubRevisionReview.work_item_id.in_(revised),
                        GithubRevisionReview.status.in_(("active", "consumed"))))).all():
-            settled[row.work_item_id].append(row)
+            revision_rows[row.work_item_id].append(row)
 
     def watch_for(item, scope, head):
         try:
@@ -207,34 +230,37 @@ async def load_verifying_facts(db, rows, now: datetime) -> dict[int, VerifyingFa
                  and r.pr_number == item.pr_number and r.head_sha == head]
         return match[-1] if match else None
 
-    def revision_reviews(item, head):
-        """The revision reviews that belong to this attempt, revision and head: (settled acceptance, open verdict)."""
-        settled_row, open_row = None, None
-        for r in settled.get(item.id, ()):
-            if not (r.dispatch_nonce == item.dispatch_nonce and r.head_sha == head and r.rev_nonce == item.dispatch_nonce
-                    and r.revision == item.active_scope_revision and r.rev_owner == item.owner_slot_id
-                    and r.review_lease == r.rev_lease and r.watch_item == item.id and r.watch_nonce == item.dispatch_nonce
-                    and r.watch_revision == item.active_scope_revision and r.watch_pr == item.pr_number
-                    and r.watch_owner == item.owner_slot_id and r.watch_head == head):
+    def revision_reviews(item, head, watch):
+        """The revision reviews of this item, attempt, revision and head: (settled acceptances, open reviews)."""
+        settled, opened = [], []
+        for r in revision_rows.get(item.id, ()):
+            common = (r.rev_item == item.id and r.dispatch_nonce == item.dispatch_nonce and r.head_sha == head
+                      and r.rev_nonce == item.dispatch_nonce and r.revision == item.active_scope_revision
+                      and r.rev_owner == item.owner_slot_id and r.review_lease == r.rev_lease and r.watch_item == item.id
+                      and r.watch_nonce == item.dispatch_nonce and r.watch_revision == item.active_scope_revision
+                      and r.watch_pr == item.pr_number and r.watch_owner == item.owner_slot_id and r.watch_head == head)
+            if not common:
                 continue
             if r.review_status == "active":
-                open_row = r
+                # An open review counts only through the watch that also decides the checks of this head.
+                if watch is not None and r.watch_id == watch.id and r.submitted_head_sha == head:
+                    opened.append(r)
             elif (r.review_status == "consumed" and r.review_verdict == "accepted" and r.settled_by is not None
                     and r.phase == "implementation" and r.rev_status == "completed" and r.completed_at is not None
                     and r.submitted_head_sha == head):
-                settled_row = r
-        return settled_row, open_row
+                settled.append(r)
+        return settled, opened
 
     chosen = {}
     for item, scope, _ in verifying:
         head = heads[item.id]
         required, watch = watch_for(item, scope, head) if head else ((), None)
         review = latest_review(item, head) if head else None
-        rev, opened = revision_reviews(item, head) if head and item.active_scope_revision > 0 else (None, None)
-        chosen[item.id] = (head, required, watch, review, rev, opened)
-    member_ids = {value for _, _, watch, review, rev, opened in chosen.values()
+        settled, opened = revision_reviews(item, head, watch) if head and item.active_scope_revision > 0 else ([], [])
+        chosen[item.id] = (head, required, watch, review, settled, opened)
+    member_ids = {value for _, _, watch, review, settled, opened in chosen.values()
                   for value in (watch.reviewer_member_id if watch else None, review.reviewer_member_id if review else None,
-                                rev.reviewer_member_id if rev else None, opened.reviewer_member_id if opened else None)
+                                *(r.reviewer_member_id for r in settled), *(r.reviewer_member_id for r in opened))
                   if value is not None}
     members, latest = {}, {}
     if member_ids:
@@ -260,21 +286,23 @@ async def load_verifying_facts(db, rows, now: datetime) -> dict[int, VerifyingFa
     fresh = timedelta(seconds=max(120, 2 * settings.github_dispatch_interval_seconds))
     result = {}
     for item, scope, team in verifying:
-        head, required, watch, review, rev, opened = chosen[item.id]
+        head, required, watch, review, settled, opened = chosen[item.id]
         bound = watch.reviewer_member_id if watch else None
-        named = members.get(bound)
+        bound_current = bound is not None and eligible(bound, item, scope, team)
+        usable = watch is not None and isinstance(watch.checks, list)
+        answer = lambda r: (r.reviewer_member_id, eligible(r.reviewer_member_id, item, scope, team))  # noqa: E731
         result[item.id] = VerifyingFacts(
-            head=head, owner_name=None, checks=tuple(watch.checks) if watch else None, required=required,
-            observed_at=watch.observed_at if watch else None,
+            head=head, checks=tuple(watch.checks) if usable else None, required=required,
+            observed_at=watch.observed_at if usable else None,
             unreadable=bool(head and item.checks_unavailable_since is not None and item.checks_unavailable_head_sha == head),
-            bound_member_id=bound,
-            bound_name=named.display_name if named is not None and named.team_preset_id == team.id and named.preset_id == team.id else None,
-            verdict=("changes_required" if opened is not None and opened.review_verdict == "changes_required"
-                     else review.verdict if review else None),
-            verdict_member_id=review.reviewer_member_id if review else None,
-            verdict_current=bool(review and eligible(review.reviewer_member_id, item, scope, team)),
-            settled_member_id=rev.reviewer_member_id if rev else None,
-            settled_current=bool(rev and eligible(rev.reviewer_member_id, item, scope, team)),
+            bound_member_id=bound, bound_current=bound_current,
+            bound_name=members[bound].display_name if bound_current else None,
+            changes_requested=bool((review is not None and review.verdict == "changes_required")
+                                   or any(r.review_verdict == "changes_required" for r in opened)),
+            head_accepted=(answer(review),) if review is not None and review.verdict == "accepted" else (),
+            head_declined=bool(review is not None and review.verdict != "accepted"),
+            settled=tuple(answer(r) for r in settled),
+            open_accepted=tuple(answer(r) for r in opened if r.review_verdict == "accepted"),
             draft=bool(item.pr_number is not None and item.status_note == _DRAFT_NOTE.format(number=item.pr_number)
                        and item.updated_at is not None and now - item.updated_at <= fresh),
         )
