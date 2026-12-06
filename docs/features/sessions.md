@@ -1,46 +1,46 @@
 # Sessions
 
-Browse Claude Code conversation transcripts with full message details and tool use.
+Browse Claude Code conversation transcripts with full message details and tool use at **Harnesses → Claude Code → Sessions** (`/harnesses/claude-code/sessions`, page heading **Session Transcripts**). This native page is Claude Code only.
 
 ## Overview
 
-The Sessions page displays conversation history from Claude Code sessions stored as JSONL files. You can filter by project and browse through conversations with paginated message views.
+The Session Transcripts page displays conversation history from Claude Code sessions stored as JSONL files. You can filter by project and browse conversations with paginated message views.
 
 ## How to Use
 
 ### Browsing Sessions
 
-The session list shows all recorded conversations with:
+The session list shows recorded conversations with:
 
-- Session date and time
+- Relative last-modified time (for example, `"2 hours ago"`)
 - Message count
 - Project name
 
-Use the **project filter** dropdown to show sessions from a specific project or all projects.
+Use the **Filter by Project** dropdown to show sessions from a specific project or **All Projects**.
 
 ### Viewing a Session
 
-Click a session to open the conversation viewer. Messages are displayed in order with:
+Click a session to open the conversation viewer (`/harnesses/claude-code/sessions/<projectFolder>/<sessionId>`). Messages are displayed in order with:
 
-- **User messages** — your prompts
+- **User messages** — prompts
 - **Assistant messages** — Claude's responses with full text
-- **Tool calls** — tool name, arguments, and results
-- **Content blocks** — code, text, and structured output
+- **Content blocks** — text (Markdown with syntax-highlighted fenced code), thinking, tool use, tool results, and images
 
 Conversations are paginated (5 prompts per page) for performance.
 
-## Configuration
+## Configuration and Scope
 
 Sessions are read-only. Claude Code stores transcripts as JSONL files in:
 
-```
+```text
 ~/.claude/projects/{project-folder}/*.jsonl
 ```
 
-Albiex Synth City caches parsed sessions in its database with a 5-minute TTL and file hash validation for fast page loads.
+- **Caching:** Albiex Synth City caches parsed session summaries in SQLite with a **60-minute TTL** (`CACHE_TTL_MINUTES = 60`) and file-stat hash validation (`size:mtime_ns:ino`) so modified transcripts refresh automatically.
+- **Harness scope:** This page does not render the **Global scope of** UI selector bar. It reads the server's default harness scope user (`HARNESS_AGENT_USER` when set, otherwise the controller) and honors `X-Harness-Scope-User` via the API or `?scope_user=` in the URL. A scope banner always indicates which directory is being read (or shows an error alert if unreadable).
 
 ## Tips
 
 - Sessions are **read-only** — you can browse but not modify transcripts.
-- The cache refreshes automatically when session files change on disk.
+- The cache refreshes automatically when transcript files change on disk.
 - Filter by project to quickly find conversations for a specific codebase.
