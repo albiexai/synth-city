@@ -13,7 +13,7 @@ Synth City includes the Overview, Work, Repositories and Harnesses pages (added 
   - Running the frontend tests needs a newer Node.js than the installer checks for: 22.22.2 or later in the 22 line, 24.15 or later in the 24 line, or 26 and later (jsdom 31). Node.js 23 and 25 are not supported for the tests.
 - **`tmux`** — required for Teams and Live sessions (Agent Bridge)
 - **`git`** — required for cloning repositories and dispatch workspaces
-- **`gh` (GitHub CLI)** — required for autonomous GitHub workflows and supervisor scripts (sign in with `gh auth login` on the agent host when using ambient pushes)
+- **`gh` (GitHub CLI)** — required for autonomous GitHub workflows and supervisor scripts (run `gh auth login` as the agent user when using ambient pushes; see [Which GitHub account the factory uses](/guide/configure-the-factory#which-github-account-the-factory-uses))
 - At least one supported local agent CLI installed on the same host:
   - Claude Code
   - Codex CLI
@@ -21,7 +21,7 @@ Synth City includes the Overview, Work, Repositories and Harnesses pages (added 
   - OpenCode CLI 2 or later
   - Pi
   - Muse Code
-  - Antigravity CLI *(preview — inspection and Live sessions only; cannot launch in a team yet)*
+  - Antigravity CLI *(Live sessions and read-only observation only; team launch stays blocked; see [Harnesses](/features/harnesses#antigravity-cli))*
   - oh-my-pi (`omp`) *(isolated loopback-stub trials only; see [oh-my-pi isolated test setup](#oh-my-pi-isolated-test-setup))*
 
 Synth City requires OpenCode 2 or later. It reads the version from `opencode --version` (for example `opencode v2.0.29` or `2.0.29`). With OpenCode 1, or a version it cannot read, the OpenCode harness shows a blocked configuration with the reason "OpenCode 2 or later is required", and OpenCode team members cannot launch.
@@ -78,7 +78,7 @@ Synth City starts the backend at `http://localhost:8000` and the frontend dev se
 4. Verify the installation:
 
 ```bash
-# While ./scripts/dev.sh is running, check the backend health endpoint
+# In a second terminal, while ./scripts/dev.sh is running:
 curl -fsS http://localhost:8000/api/v1/health
 ```
 

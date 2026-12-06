@@ -38,8 +38,8 @@ Use [Harnesses](/features/harnesses) for guarded native pages. Local projects sc
 Before connecting a repository:
 
 1. Set `OPERATOR_TOKEN` (shown in the UI as the **Director key**) and `GITHUB_TOKEN` in `backend/.env` (`chmod 600 backend/.env`), then restart the backend. See [Configure the factory](/guide/configure-the-factory#server-settings).
-2. Clone your target repository under `$HOME` and run `gh auth login` (when using ambient GitHub pushes).
-3. Connect Agent Mail for each harness you plan to launch under **Harnesses → `<harness>` → Set up**.
+2. Clone your target repository under `$HOME` and run `gh auth login` as the agent user (ambient mode; see [Which GitHub account the factory uses](/guide/configure-the-factory#which-github-account-the-factory-uses)).
+3. Connect Agent Mail for each harness you plan to launch under **Harnesses → `<harness>` → Set up** (Pi and oh-my-pi have no **Set up** button: Synth City adds Agent Mail at launch, and their harness page checks readiness).
 
 Open **Repositories** and select **Add a repository** for [guided configuration](/features/repositories#guided-configuration). It checks access and labels without changes, then saves an inactive team or uses an existing team, with a disabled scope. Launch and activation are separate, reviewed steps. You can also start guided setup for a specific team using **Add a repository** on **Teams > Autonomy**. [Configure the factory](/guide/configure-the-factory) lists every setting, in the order to set it.
 

@@ -20,7 +20,7 @@ Agents propose plans for designated Leader decisions. Operators configure polici
 
 ## What this release covers
 
-- [Harnesses](/features/harnesses) provides the versioned operations and readiness catalog for all registered harnesses (Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Pi, Muse Code, Antigravity CLI in preview, and oh-my-pi for isolated loopback-stub trials only), along with bounded local configuration observations and guarded native pages. See the [Providers API](/api/providers) for the catalog contract. Native editors remain provider-specific (Claude Code and Codex CLI), and configuration checks do not verify model access or credentials.
+- [Harnesses](/features/harnesses) provides the versioned operations and readiness catalog for all registered harnesses (Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Pi, Muse Code, Antigravity CLI — not yet launchable in a team — and oh-my-pi for isolated loopback-stub trials only), along with bounded local configuration observations and guarded native pages. See the [Providers API](/api/providers) for the catalog contract. Native editors remain provider-specific (Claude Code and Codex CLI), and configuration checks do not verify model access or credentials. Catalog support does not grant authority or bind a team-slot session; conditional support still requires current identity, workspace and approval authority.
 - [Guided configuration](/features/repositories#guided-configuration) checks repository access and labels without changing anything, then keeps saving configuration, reviewing a team launch, and enabling autonomy as separate steps.
 - Leader authority uses the team's explicit `leader_slot_id`; slot order and descriptive Role text do not select it.
 

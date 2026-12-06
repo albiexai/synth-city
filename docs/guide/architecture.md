@@ -44,7 +44,8 @@ All routes live under `/api/v1/`. The frontend's Vite dev server proxies `/api` 
 
 `router.py` defines `/health` and includes these route modules:
 
-- Native and configuration modules: `harness_scope` (`/harness-scope`), `config`, `codex_config`, `providers`, `projects`, `cli`, `mcp` (`/mcp`), `commands`, `plugins`, `hooks`, `permissions`, `agents`, `backup`, `output_styles`, `statusline`, `sessions`, `usage`, `memory`, `context`, `plans`, `status`, `operations` (`/health/findings`, `/health/memory-diagnostics`)
+- Health and operations: `/health` (in `router.py`) and `operations` (`/health/findings`, `/health/memory-diagnostics`)
+- Native and configuration modules: `harness_scope` (`/harness-scope`), `config`, `codex_config`, `providers`, `projects`, `cli`, `mcp` (`/mcp`), `commands`, `plugins`, `hooks`, `permissions`, `agents`, `backup`, `output_styles`, `statusline`, `sessions`, `usage`, `memory`, `context`, `plans`, `status`
 - Coordination modules: `agent_mail` (`/agent-mail`), `external_agent_mail` (`/external/agent-mail`), `agent_bridge` (`/agent-bridge`), `cc_bridge` (`/cc-bridge`)
 - Team and factory modules: `agent_teams` (`/agent-teams`, which also includes the `factory_delivery` routes), `campaigns`, `campaign_asks`, `github_coordination`, `github_work_progress` and `factory_maintenance` (all under `/agent-teams`), and `factory` (`/factory`)
 
