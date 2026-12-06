@@ -1,5 +1,6 @@
 """The live read-only probe (v4.5 S1-a2, #2077), run against the ASGI app with fake keys only."""
 
+import asyncio
 import importlib.util
 import json
 import re
@@ -65,7 +66,7 @@ async def _run(tmp_path, configured_key: str) -> dict:
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'probe.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    sent, calls, timeouts = [], [], []
+    sent, calls, timeouts, credentials = [], [], [], []
 
     async def isolated_db():
         async with sessions() as session:
@@ -74,6 +75,7 @@ async def _run(tmp_path, configured_key: str) -> dict:
     async def remember(request: httpx.Request):
         sent.append((request.method, request.url.path, request.headers.get(probe.OPERATOR_HEADER), request.content))
         timeouts.append((request.url.path, request.extensions.get("timeout")))
+        credentials.extend(request.headers.get(name) for name in ("authorization", "cookie", "proxy-authorization"))
 
     try:
         async with engine.begin() as conn:
@@ -97,6 +99,7 @@ async def _run(tmp_path, configured_key: str) -> dict:
     finally:
         await engine.dispose()
     return {"output": output, "refusal": refusal, "sent": sent, "calls": calls, "timeouts": timeouts,
+            "credentials": credentials,
             "before": before, "after": after}
 
 
@@ -117,6 +120,7 @@ async def test_probe_never_sends_a_valid_key(tmp_path):
     run = await _run(tmp_path, _CONFIGURED_KEY)
 
     assert {key for _method, _path, key, _body in run["sent"]} == {None, probe.WRONG_KEY}
+    assert set(run["credentials"]) == {None}  # no Authorization or Cookie on any request (V1 on #2120)
     assert all(body == b"" for *_rest, body in run["sent"])  # no request body, ever
 
 
@@ -201,11 +205,83 @@ def test_read_allowlist_entries_are_real_gets():
 def test_probe_refuses_remote_url():
     for url in ("http://example.com", "http://10.0.0.1:8000", "ftp://127.0.0.1"):
         with pytest.raises(probe.ProbeRefused):
-            probe.require_loopback(url, allow_remote=False)
+            probe.check_base_url(url, allow_remote=False)
     for url in ("http://127.0.0.1:8000", "http://localhost:8000", "http://[::1]:8000"):
-        probe.require_loopback(url, allow_remote=False)
-    probe.require_loopback("http://example.com", allow_remote=True)
+        probe.check_base_url(url, allow_remote=False)
+    probe.check_base_url("http://example.com", allow_remote=True)
     assert probe.main(["--base-url", "http://example.com"]) == 2  # refused before any connection
+
+
+def _fake_server(seen: list, *, preflight_detail="operator_token_required", route_detail="operator_token_required"):
+    """A stand-in server: it answers the preflight with a cookie and every other call with a refusal."""
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == probe.PREFLIGHT[1]:
+            return httpx.Response(401, json={"detail": preflight_detail},
+                                  headers={"set-cookie": "session=fake-session-cookie; Path=/"})
+        if request.url.path == "/openapi.json":
+            return httpx.Response(200, json={"paths": {"/api/v1/factory/overview": {"get": {}}}})
+        return httpx.Response(401, json={"detail": route_detail})
+    return httpx.MockTransport(handle)
+
+
+_FAKE_TABLE_ROUTE = ("POST", "/api/v1/probe-fixture/{preset_id}")
+
+
+def _fake_table():
+    from app.api.v1.route_authority import Authority
+
+    return {_FAKE_TABLE_ROUTE: Authority("admin", (("preset", "preset_id"),))}
+
+
+@pytest.mark.asyncio
+async def test_probe_sends_no_implicit_credentials():
+    """V1 on #2120: no URL credentials, client auth or response cookie ever reaches a request."""
+    for url in ("http://user:secret@127.0.0.1:8000", "http://user@localhost:8000"):
+        for allow_remote in (False, True):
+            with pytest.raises(probe.ProbeRefused):
+                probe.check_base_url(url, allow_remote=allow_remote)
+    for client_options in ({"base_url": "http://user:secret@localhost"},
+                           {"base_url": "http://localhost", "auth": ("user", "secret")},
+                           {"base_url": "http://localhost", "headers": {"Cookie": "session=fake"}}):
+        seen = []
+        async with httpx.AsyncClient(transport=_fake_server(seen), **client_options) as client:
+            with pytest.raises(probe.ProbeRefused):
+                await probe.run_probe(client, _fake_table())
+        assert seen == []  # refused before the preflight
+
+    seen = []
+    async with httpx.AsyncClient(transport=_fake_server(seen), base_url="http://localhost") as client:
+        await probe.run_probe(client, _fake_table())
+    assert len(seen) == 5  # preflight, schema, one read, the write twice
+    assert all("cookie" not in request.headers and "authorization" not in request.headers for request in seen)
+
+
+def test_probe_output_keeps_codes_only(capsys):
+    """V1 on #2120: a server-written sentence never reaches the JSON results or the CLI refusal."""
+    marker = "PRIVATE-PROBE-MARKER-7f3a"
+
+    async def run():
+        async with httpx.AsyncClient(transport=_fake_server([], route_detail=f"{marker} leaked a sentence"),
+                                     base_url="http://localhost") as client:
+            return await probe.run_probe(client, _fake_table())
+
+    output = asyncio.run(run())
+    assert marker not in json.dumps(output)
+    assert {row["detail_code"] for row in output["results"]} == {None}
+    assert output["preflight"]["detail_code"] == "operator_token_required"
+
+    made, real_client = [], httpx.AsyncClient
+
+    def client_factory(**options):
+        made.append(options)
+        return real_client(transport=_fake_server([], preflight_detail=f"{marker} refused"), **options)
+
+    with patch.object(probe.httpx, "AsyncClient", client_factory):
+        assert probe.main(["--base-url", "http://127.0.0.1:8000"]) == 2
+    printed = capsys.readouterr()
+    assert marker not in printed.out + printed.err and "401 None" in printed.err
+    assert made and made[0]["trust_env"] is False  # no .netrc or proxy credentials from the environment
 
 
 def test_probe_loads_the_table_without_settings(tmp_path):

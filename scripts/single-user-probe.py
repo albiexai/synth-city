@@ -67,6 +67,11 @@ READ_ALLOWLIST = frozenset({
 })
 
 _PARAMETER = re.compile(r"\{([^}:]+)(?::[^}]*)?\}")
+# A recognised machine code (operator_token_required, invalid_filter, ...). Any other detail is free text and is dropped:
+# the output keeps codes only, never server-written sentences.
+_DETAIL_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# Headers that would carry a credential the probe must never send, explicitly or by default.
+_CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
 
 
 class ProbeRefused(Exception):
@@ -98,10 +103,12 @@ def concrete(path: str, pane_parameters: frozenset[str] = frozenset()) -> str:
     return _PARAMETER.sub(lambda match: PANE_TARGET if match.group(1) in pane_parameters else "0", path)
 
 
-def require_loopback(base_url: str, allow_remote: bool) -> None:
+def check_base_url(base_url: str, allow_remote: bool) -> None:
     parts = urlsplit(base_url)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ProbeRefused("the base URL must be http(s)://host[:port]")
+    if parts.username is not None or parts.password is not None:
+        raise ProbeRefused("the base URL must not carry credentials")
     if allow_remote:
         return
     host = parts.hostname
@@ -113,20 +120,37 @@ def require_loopback(base_url: str, allow_remote: bool) -> None:
         raise ProbeRefused(f"{host} is not a loopback address; pass --allow-remote to probe it")
 
 
+def require_clean_client(client: httpx.AsyncClient) -> None:
+    """Refuse a client that would add a credential to the probe's requests on its own."""
+    if client.auth is not None or client.base_url.userinfo:
+        raise ProbeRefused("the HTTP client must carry no authentication")
+    if any(name.lower() in _CREDENTIAL_HEADERS or name.lower().startswith("x-synth-city-") for name in client.headers):
+        raise ProbeRefused("the HTTP client must carry no credential headers")
+
+
+def detail_code(detail) -> str | None:
+    if isinstance(detail, dict):
+        detail = detail.get("code")
+    return detail if isinstance(detail, str) and _DETAIL_CODE.fullmatch(detail) else None
+
+
+async def _get(client: httpx.AsyncClient, method: str, url: str, headers: dict) -> httpx.Response:
+    client.cookies.clear()  # a cookie set by an earlier response never rides on the next request
+    return await client.request(method, url, headers=headers, timeout=TIMEOUT_SECONDS)
+
+
 async def _call(client: httpx.AsyncClient, method: str, url: str, key: str | None) -> tuple[int, str | None]:
-    headers = {OPERATOR_HEADER: key} if key is not None else {}
-    response = await client.request(method, url, headers=headers, timeout=TIMEOUT_SECONDS)
+    response = await _get(client, method, url, {OPERATOR_HEADER: key} if key is not None else {})
     try:
         detail = response.json().get("detail")
     except (ValueError, AttributeError):
         detail = None
-    if isinstance(detail, dict):
-        detail = detail.get("code")
-    return response.status_code, detail if isinstance(detail, str) else None
+    return response.status_code, detail_code(detail)
 
 
 async def run_probe(client: httpx.AsyncClient, route_authority=None) -> dict:
     """Probe the server behind ``client``; raise ProbeRefused when the preflight does not prove a configured key."""
+    require_clean_client(client)
     preflight = await _call(client, *PREFLIGHT, None)
     if preflight != PREFLIGHT_EXPECTED:
         raise ProbeRefused(f"preflight {PREFLIGHT[1]} answered {preflight[0]} {preflight[1]}; "
@@ -143,7 +167,7 @@ async def run_probe(client: httpx.AsyncClient, route_authority=None) -> dict:
             results.append({"method": method, "path": path, "credential": "none" if key is None else "wrong",
                             "status": status, "detail_code": detail_code})
 
-    schema = (await client.get("/openapi.json", timeout=TIMEOUT_SECONDS)).json()
+    schema = (await _get(client, "GET", "/openapi.json", {})).json()
     gets = sorted(path for path, operations in schema.get("paths", {}).items()
                   if "get" in operations and ("GET", path) not in route_authority
                   and (path.startswith(f"{API_PREFIX}/") or path == "/health"))
@@ -184,11 +208,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     async def probe() -> dict:
-        async with httpx.AsyncClient(base_url=args.base_url, follow_redirects=False) as client:
+        # trust_env=False: no .netrc credentials or proxy settings from the environment.
+        async with httpx.AsyncClient(base_url=args.base_url, follow_redirects=False, trust_env=False) as client:
             return await run_probe(client)
 
     try:
-        require_loopback(args.base_url, args.allow_remote)
+        check_base_url(args.base_url, args.allow_remote)
         output = asyncio.run(probe())
     except ProbeRefused as refusal:
         print(f"single-user-probe: refused: {refusal}", file=sys.stderr)
