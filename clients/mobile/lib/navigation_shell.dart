@@ -1,10 +1,16 @@
 part of 'main.dart';
 
 class _Shell extends StatefulWidget {
-  const _Shell({super.key, required this.controller, required this.client});
+  const _Shell({
+    super.key,
+    required this.controller,
+    required this.client,
+    required this.changeController,
+  });
 
   final OverviewController controller;
   final FactoryClient client;
+  final Future<void> Function(BuildContext) changeController;
 
   @override
   State<_Shell> createState() => _ShellState();
@@ -58,16 +64,7 @@ class _ShellState extends State<_Shell> {
     if (mounted && owner == tab) overview();
   }
 
-  Future<void> changeController() async {
-    final next = await showDialog<Uri>(
-      context: context,
-      animationStyle: MediaQuery.disableAnimationsOf(context)
-          ? AnimationStyle.noAnimation
-          : null,
-      builder: (_) => _OriginDialog(current: origin),
-    );
-    if (mounted && next != null) widget.controller.selectOrigin(next);
-  }
+  Future<void> changeController() => widget.changeController(context);
 
   void about() {
     final controller = widget.controller;

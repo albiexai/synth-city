@@ -354,8 +354,10 @@ final class FactoryClient {
     return item;
   }
 
-  static bool _allowsRead(Uri base) =>
-      base.scheme == 'https' || (kDebugMode && base.host == '127.0.0.1');
+  /// Transport policy for a controller address validated by [parseOrigin].
+  static bool allowsRead(Uri base) =>
+      base.scheme == 'https' ||
+      (kDebugMode && base.scheme == 'http' && base.host == '127.0.0.1');
 
   Stream<TerminalWatchEvent> watchTerminal(
     Uri origin, {
@@ -419,7 +421,7 @@ final class FactoryClient {
       // Match the emulator's debug network policy even on platforms where
       // dart:io can open cleartext sockets independently of that policy.
       if (_closed ||
-          !_allowsRead(base) ||
+          !allowsRead(base) ||
           (authorization != null &&
               (authorization.isEmpty ||
                   _invalidHeader.hasMatch(authorization)))) {

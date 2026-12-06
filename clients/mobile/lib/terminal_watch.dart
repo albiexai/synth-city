@@ -174,7 +174,7 @@ final class _TerminalWatch {
     try {
       _requireActive();
       final base = FactoryClient.parseOrigin(origin.toString());
-      if (!FactoryClient._allowsRead(base) || team <= 0 || slot <= 0) {
+      if (!FactoryClient.allowsRead(base) || team <= 0 || slot <= 0) {
         throw const TerminalWatchUnavailable();
       }
       client._watches.add(this);

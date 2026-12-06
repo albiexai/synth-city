@@ -1,12 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
 import 'brand.dart';
 import 'campaigns_screen.dart';
+import 'controller_picker.dart';
 import 'factory_client.dart';
 import 'navigation_controls.dart';
 import 'overview_controller.dart';
 import 'overview_dashboard.dart';
+import 'recent_controllers.dart';
 import 'teams_screen.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart';
@@ -30,6 +34,9 @@ class _SynthMobileState extends State<SynthMobile> {
   final navigator = GlobalKey<NavigatorState>();
   late Uri origin;
   bool denied = false;
+  final recents = RecentControllers();
+  Uri? pendingShortcut;
+  bool savedWithoutName = false;
 
   @override
   void initState() {
@@ -40,8 +47,54 @@ class _SynthMobileState extends State<SynthMobile> {
       ..addListener(_sessionChanged);
   }
 
+  Future<void> changeController(BuildContext context) async {
+    final next = await showDialog<Uri>(
+      context: context,
+      animationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
+      builder: (_) => ControllerPicker(
+        current: origin,
+        recents: recents,
+        onForget: (forgotten) {
+          if (pendingShortcut == forgotten) pendingShortcut = null;
+        },
+      ),
+    );
+    if (!mounted || next == null) return;
+    pendingShortcut = next;
+    savedWithoutName = false;
+    if (next != controller.origin) {
+      controller.selectOrigin(next);
+    } else {
+      _rememberSuccessfulSelection();
+    }
+  }
+
+  // Identity and Overview arrive independently. A public name alone is not a
+  // successful connection; a late name may only label this explicit selection.
+  void _rememberSuccessfulSelection() {
+    if (pendingShortcut != controller.origin ||
+        controller.status != OverviewStatus.current)
+      return;
+    final name = controller.factoryName;
+    if (name == null && savedWithoutName) return;
+    if (name == null) {
+      savedWithoutName = true;
+    } else {
+      pendingShortcut = null;
+    }
+    unawaited(recents.remember(controller.origin, name));
+  }
+
   void _sessionChanged() {
     final nextDenied = controller.status == OverviewStatus.signInRequired;
+    if (nextDenied && !denied) {
+      pendingShortcut = null;
+      unawaited(recents.forget(controller.origin));
+    } else {
+      _rememberSuccessfulSelection();
+    }
     if (origin == controller.origin && denied == nextDenied) return;
     // Close global overlays as well as discarding every tab's saved routes.
     navigator.currentState?.popUntil((route) => route.isFirst);
@@ -54,6 +107,7 @@ class _SynthMobileState extends State<SynthMobile> {
   @override
   void dispose() {
     controller.dispose();
+    recents.dispose();
     super.dispose();
   }
 
@@ -80,70 +134,7 @@ class _SynthMobileState extends State<SynthMobile> {
       key: ValueKey((origin, denied)),
       controller: controller,
       client: client,
+      changeController: changeController,
     ),
-  );
-}
-
-class _OriginDialog extends StatefulWidget {
-  const _OriginDialog({required this.current});
-  final Uri current;
-  @override
-  State<_OriginDialog> createState() => _OriginDialogState();
-}
-
-class _OriginDialogState extends State<_OriginDialog> {
-  late final input = TextEditingController(text: widget.current.toString());
-  String? error;
-
-  @override
-  void dispose() {
-    input.dispose();
-    super.dispose();
-  }
-
-  void submit() {
-    try {
-      final origin = FactoryClient.parseOrigin(input.text.trim());
-      Navigator.pop(context, origin);
-    } on FormatException {
-      setState(
-        () => error =
-            'Enter a controller origin only, without credentials, path, query or fragment.',
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    scrollable: true,
-    title: const Text('Change controller'),
-    content: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        const Text(
-          'Use a disposable controller. HTTP is for the debug emulator loopback only.',
-        ),
-        const SizedBox(height: 16),
-        TextField(
-          controller: input,
-          keyboardType: TextInputType.url,
-          autocorrect: false,
-          enableSuggestions: false,
-          onSubmitted: (_) => submit(),
-          decoration: InputDecoration(
-            labelText: 'Controller origin',
-            errorText: error,
-            errorMaxLines: 5,
-          ),
-        ),
-      ],
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Cancel'),
-      ),
-      FilledButton(onPressed: submit, child: const Text('Connect')),
-    ],
   );
 }
