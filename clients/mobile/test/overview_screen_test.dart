@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
+import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/read_scaffold.dart' show localStamp;
 
 import 'overflow_actions.dart';
@@ -193,6 +194,9 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Stale'), findsOneWidget);
     expect(find.textContaining('Rate limited'), findsOneWidget);
+    final retry = find.descendant(of: find.byType(ReadStaleBanner), matching: find.text('Retry'));
+    expect(t.getSemantics(retry).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+    await t.tap(retry);
     _expectAttention(5);
     await t.drag(find.byType(RefreshIndicator), const Offset(0, 360));
     await t.pumpAndSettle();
@@ -265,9 +269,12 @@ void main() {
         _expectAttention(12);
         expect(find.text('Stale'), findsOneWidget);
         expect(find.byTooltip(stamp), findsOneWidget);
-        await refreshVisible(t);
+        final retry = find.descendant(of: find.byType(ReadStaleBanner), matching: find.text('Retry'));
+        await t.tap(retry);
+        await t.pumpAndSettle();
         _expectAttention(9);
         expect(find.text('Live'), findsOneWidget);
+        expect(find.byType(ReadStaleBanner), findsNothing);
       },
     );
   }

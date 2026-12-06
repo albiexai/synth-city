@@ -22,6 +22,8 @@ FactoryResponse _ok(Map<String, Object?> data) =>
 FactoryResponse _members(int id, List<Map<String, Object?>> slots) =>
     _ok({'id': id, 'description': _private, 'slots': slots});
 
+const _rosterNames = {1: 'First team', 2: 'Second team'};
+
 final class _Wire implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse>>();
   final paths = <String>[];
@@ -32,8 +34,8 @@ final class _Wire implements FactoryTransport {
     if (uri.path == _path) {
       return _ok({
         'presets': [
-          {'id': 1, 'name': 'First team'},
-          {'id': 2, 'name': 'Second team'},
+          for (final entry in _rosterNames.entries)
+            {'id': entry.key, 'name': entry.value},
         ],
       });
     }
@@ -73,11 +75,17 @@ Future<void> _open(
 }
 
 Future<void> _select(WidgetTester t, int id) async {
-  await t.tap(find.byKey(ValueKey('team-$id')));
+  final team = find.byKey(ValueKey('team-$id'));
+  // At double text size a roster card can be taller than the viewport.
+  // Aim at its visible name instead of the offscreen centre of the card.
+  final title = find.descendant(of: team, matching: find.text(_rosterNames[id]!));
+  await t.scrollUntilVisible(title.hitTestable(), 100);
+  await t.tap(title);
   await t.pumpAndSettle();
 }
 
 Future<void> _showMembers(WidgetTester t) async {
+  await t.scrollUntilVisible(find.text('Team members'), 160);
   await t.tap(find.text('Team members'));
   await t.pump();
   await t.pump(const Duration(milliseconds: 400));
@@ -149,7 +157,7 @@ void main() {
     final scroll = find.descendant(of: list, matching: find.byType(Scrollable));
     for (final (name, role, harness, model, effort) in [
       (_name, _role, 'Codex CLI', 'test-model', 'high'),
-      ('Unknown', 'Unknown', 'Unknown', 'Unknown', 'Unknown'),
+      ('Unknown', 'Unknown', 'Unknown', 'Not reported', 'Not reported'),
     ]) {
       await t.scrollUntilVisible(find.text(name), 100, scrollable: scroll);
       await t.pumpAndSettle();

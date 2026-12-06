@@ -33,7 +33,7 @@ ButtonStyle _readActionStyle(BuildContext context) {
   );
 }
 
-/// The footer, when present, is outside the card's action and owns its padding.
+/// The header, when present, is outside the card's action and owns its padding.
 class ReadCard extends StatelessWidget {
   const ReadCard({
     super.key,
@@ -42,7 +42,7 @@ class ReadCard extends StatelessWidget {
     this.actionKey,
     this.selected = false,
     this.padding = const EdgeInsets.all(14),
-    this.footer,
+    this.header,
   });
 
   final Widget child;
@@ -50,7 +50,7 @@ class ReadCard extends StatelessWidget {
   final Key? actionKey;
   final bool selected;
   final EdgeInsetsGeometry padding;
-  final Widget? footer;
+  final Widget? header;
 
   @override
   Widget build(BuildContext context) {
@@ -75,12 +75,12 @@ class ReadCard extends StatelessWidget {
         ),
       ),
       animationDuration: Duration.zero,
-      child: footer == null
+      child: header == null
           ? content
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
-              children: [content, footer!],
+              children: [header!, content],
             ),
     );
   }
@@ -141,15 +141,30 @@ class StatusChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final roles = BlueHourRoles.of(context);
-    final (fill, ink) = switch (tone) {
-      ChipTone.quiet => (roles.accent, roles.onAccent),
-      ChipTone.success => (roles.success, roles.onSuccess),
-      ChipTone.warning => (roles.warning, roles.onWarning),
+    final colors = theme.colorScheme;
+    final light = theme.brightness == Brightness.light;
+    // The amber token is a fill, not a readable foreground on the light page.
+    // Shade the light inks with Blue Hour foreground; retain each status hue.
+    final (tint, ink) = switch (tone) {
+      ChipTone.quiet => (colors.secondary, colors.secondary),
+      ChipTone.success => (
+        roles.success,
+        light
+            ? Color.alphaBlend(colors.onSurface.withValues(alpha: .22), roles.success)
+            : roles.success,
+      ),
+      ChipTone.warning => (
+        roles.warning,
+        light
+            ? Color.alphaBlend(roles.onWarning.withValues(alpha: .54), roles.warning)
+            : roles.warning,
+      ),
     };
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: fill,
-        borderRadius: const BorderRadius.all(Radius.circular(6)),
+        color: tint.withValues(alpha: .09),
+        border: Border.all(color: ink),
+        borderRadius: const BorderRadius.all(Radius.circular(8)),
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -179,12 +194,14 @@ class ReadNotice extends StatelessWidget {
     required this.message,
     this.action,
     this.onAction,
+    this.primaryAction = false,
   }) : assert(onAction == null || action != null);
 
   final IconData icon;
   final String title, message;
   final String? action;
   final VoidCallback? onAction;
+  final bool primaryAction;
 
   @override
   Widget build(BuildContext context) {
@@ -211,11 +228,22 @@ class ReadNotice extends StatelessWidget {
           Text(message, style: theme.textTheme.bodyMedium),
           if (action != null) ...[
             const SizedBox(height: 12),
-            OutlinedButton(
-              onPressed: onAction,
-              style: _readActionStyle(context),
-              child: Text(action!),
-            ),
+            if (primaryAction)
+              FilledButton(
+                onPressed: onAction,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  animationDuration: Duration.zero,
+                  splashFactory: NoSplash.splashFactory,
+                ),
+                child: Text(action!),
+              )
+            else
+              OutlinedButton(
+                onPressed: onAction,
+                style: _readActionStyle(context),
+                child: Text(action!),
+              ),
           ],
         ],
       ),
@@ -223,42 +251,73 @@ class ReadNotice extends StatelessWidget {
   }
 }
 
-/// Static outlines; assistive technology announces only the loading label.
-class ReadSkeleton extends StatelessWidget {
-  const ReadSkeleton({super.key, required this.label}) : _tiles = false;
-  const ReadSkeleton.tiles({super.key, required this.label}) : _tiles = true;
+/// Keeps the last successful read visible, with its recovery action beside it.
+class ReadStaleBanner extends StatelessWidget {
+  const ReadStaleBanner({super.key, required this.message, this.onRetry});
 
-  final String label;
-  final bool _tiles;
+  final String message;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final outline = theme.colorScheme.outlineVariant;
-    final row = ReadCard(
+    return Material(
+      color: theme.colorScheme.surfaceContainerHighest,
+      borderRadius: _radius,
+      child: Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(12, 4, 4, 4),
+        child: Row(
+          children: [
+            Icon(Icons.history, size: 18, color: theme.colorScheme.onSurfaceVariant),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Semantics(
+                container: true,
+                liveRegion: true,
+                child: Text(message, style: theme.textTheme.bodyMedium),
+              ),
+            ),
+            const SizedBox(width: 4),
+            TextButton(
+              onPressed: onRetry,
+              style: _readActionStyle(context),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+enum ReadSkeletonShape { list, detail, tiles }
+
+/// Static placeholders; assistive technology announces only the loading label.
+class ReadSkeleton extends StatelessWidget {
+  const ReadSkeleton({
+    super.key,
+    required this.label,
+    this.shape = ReadSkeletonShape.list,
+  });
+  const ReadSkeleton.tiles({super.key, required this.label})
+    : shape = ReadSkeletonShape.tiles;
+
+  final String label;
+  final ReadSkeletonShape shape;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    const gap = SizedBox(height: 8);
+    const row = ReadCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (final fraction in const [0.6, 0.36])
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: FractionallySizedBox(
-                widthFactor: fraction,
-                child: Container(
-                  height: 10,
-                  decoration: BoxDecoration(
-                    border: Border.all(color: outline),
-                    borderRadius: const BorderRadius.all(Radius.circular(4)),
-                  ),
-                ),
-              ),
-            ),
+          _PlaceholderBar(.68, 16),
+          gap,
+          _PlaceholderBar(.38, 12),
         ],
       ),
-    );
-    final stacked = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [row, const SizedBox(height: 10), row],
     );
     return Semantics(
       container: true,
@@ -270,27 +329,85 @@ class ReadSkeleton extends StatelessWidget {
         children: [
           Text(label, style: theme.textTheme.bodyMedium),
           const SizedBox(height: 10),
-          if (!_tiles)
-            stacked
-          else
+          if (shape == ReadSkeletonShape.list)
+            ...const [row, gap, row, gap, row]
+          else if (shape == ReadSkeletonShape.detail)
+            ...const [
+              _PlaceholderBar(.74, 22),
+              gap,
+              _PlaceholderBar(.36, 12),
+              SizedBox(height: 20),
+              ReadCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _PlaceholderBar(.34, 10),
+                    gap,
+                    _PlaceholderBar(.86, 16),
+                    SizedBox(height: 16),
+                    _PlaceholderBar(.26, 10),
+                    gap,
+                    _PlaceholderBar(.62, 16),
+                  ],
+                ),
+              ),
+            ]
+          else ...[
+            const _PlaceholderBar(.55, 12),
+            const SizedBox(height: 16),
             LayoutBuilder(
               builder: (context, bounds) {
                 final half = (bounds.maxWidth - 10) / 2;
                 final em = MediaQuery.textScalerOf(
                   context,
                 ).scale(theme.textTheme.labelLarge!.fontSize!);
-                if (half < 28 + 9 * em) return stacked;
-                return Row(
+                const tile = ReadCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _PlaceholderBar(.32, 24),
+                      gap,
+                      _PlaceholderBar(.74, 12),
+                    ],
+                  ),
+                );
+                if (half < 28 + 9 * em) {
+                  return const Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [tile, gap, tile],
+                  );
+                }
+                return const Row(
                   children: [
-                    Expanded(child: row),
-                    const SizedBox(width: 10),
-                    Expanded(child: row),
+                    Expanded(child: tile),
+                    SizedBox(width: 10),
+                    Expanded(child: tile),
                   ],
                 );
               },
             ),
+          ],
         ],
       ),
     );
   }
+}
+
+class _PlaceholderBar extends StatelessWidget {
+  const _PlaceholderBar(this.fraction, this.height);
+
+  final double fraction, height;
+
+  @override
+  Widget build(BuildContext context) => FractionallySizedBox(
+    alignment: AlignmentDirectional.centerStart,
+    widthFactor: fraction,
+    child: Container(
+      height: height,
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.outlineVariant,
+        borderRadius: const BorderRadius.all(Radius.circular(4)),
+      ),
+    ),
+  );
 }
