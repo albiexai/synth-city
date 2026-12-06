@@ -30,6 +30,7 @@ class Authority:
     confirm: str | None = None
     reason: str | None = None
     inline: bool = False
+    allow_admin_without_directorship: bool = False
 
 
 _SETTINGS = Authority("settings")
@@ -40,6 +41,11 @@ _EXTERNAL_ACTOR = Authority("agent", reason=_EXTERNAL_ACTOR_REASON, inline=True)
 # The entries are relative to the configured v1 mount. Keys exported below
 # match FastAPI's path_format, which omits converters such as :path.
 _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
+    # users
+    ("POST", "/users"): Authority("admin", reason="Factory user management."),
+    ("PATCH", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
+    ("DELETE", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
+
     # config
     ("PUT", "/config/settings"): _SETTINGS,
     ("POST", "/config/validate-settings"): _SETTINGS,
@@ -224,6 +230,12 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "agent", (("work_item", "item_id"),), reason="Agent Mail session and the route's existing session authority checks.",
     ),
     ("POST", "/agent-teams/presets"): Authority("any_user"),
+    ("POST", "/agent-teams/presets/{preset_id}/directors"): Authority(
+        "team_director", (("preset", "preset_id"),), allow_admin_without_directorship=True,
+    ),
+    ("DELETE", "/agent-teams/presets/{preset_id}/directors/{user_id}"): Authority(
+        "team_director", (("preset", "preset_id"),),
+    ),
     ("POST", "/agent-teams/presets/from-agent-mail"): Authority("any_user"),
     ("POST", "/agent-teams/presets/from-agent-bridge"): Authority("any_user"),
     ("PATCH", "/agent-teams/presets/{preset_id}"): Authority("team_director", (("preset", "preset_id"),)),

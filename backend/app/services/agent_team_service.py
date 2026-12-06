@@ -10,7 +10,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import fields
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, delete, or_, select, text, update
 from sqlalchemy.exc import OperationalError
@@ -72,6 +72,10 @@ from app.services.providers.platform_env import PLATFORM_BEDROCK
 from app.utils.peer_process import read_proc_stat
 from app.utils.repo_utils import derive_repo_identity
 from app.services.team_communication_policy import team_communication_guidance
+from app.services.team_directors_service import assign_preset_creator
+
+if TYPE_CHECKING:
+    from app.services.principal import Principal
 
 
 class PlanConflictError(ValueError):
@@ -144,7 +148,7 @@ class AgentTeamService:
         return self._normalize_repo(repo_path)
 
     async def create_preset(
-        self, db: AsyncSession, request: AgentTeamPresetCreate
+        self, db: AsyncSession, request: AgentTeamPresetCreate, *, principal: Principal | None = None,
     ) -> AgentTeamPresetResponse:
         name = self._clean_required(request.name, "Team name")
         _validate_ack_windows(request.leader_ack_timeout_seconds, request.leader_ack_max_wait_seconds)
@@ -163,6 +167,8 @@ class AgentTeamService:
         )
         db.add(preset)
         await db.flush()
+        if principal is not None:
+            await assign_preset_creator(db, preset, principal)
         # #1298: the team lifetime has a name from its first moment, in the transaction that inserts the team.
         from app.services.factory_audit_service import context_key_for
 
@@ -596,6 +602,7 @@ class AgentTeamService:
         preset_id: int,
         *,
         name: str | None = None,
+        principal: Principal | None = None,
     ) -> AgentTeamPresetResponse:
         source = await self._require_preset(db, preset_id)
         slots = await self._slots_for_preset(db, preset_id)
@@ -620,6 +627,8 @@ class AgentTeamService:
         await self._ensure_preset_name_is_unique(db, clone.name)
         db.add(clone)
         await db.flush()
+        if principal is not None:
+            await assign_preset_creator(db, clone, principal)
         from app.services.factory_audit_service import context_key_for
 
         await context_key_for(db, "team", clone.id)
@@ -663,6 +672,8 @@ class AgentTeamService:
         self,
         db: AsyncSession,
         request: AgentTeamCreateFromMailRequest,
+        *,
+        principal: Principal | None = None,
     ) -> AgentTeamPresetResponse:
         await agent_mail_service.sync_observed_sessions(db)
         member_statement = select(MailTeamMember)
@@ -717,12 +728,15 @@ class AgentTeamService:
                 planned_decisions=request.planned_decisions,
                 slots=slot_requests,
             ),
+            principal=principal,
         )
 
     async def create_from_agent_bridge(
         self,
         db: AsyncSession,
         request: AgentTeamCreateFromBridgeRequest,
+        *,
+        principal: Principal | None = None,
     ) -> AgentTeamPresetResponse:
         sessions = sorted(
             self._discover_sessions(),
@@ -768,6 +782,7 @@ class AgentTeamService:
                 planned_decisions=request.planned_decisions,
                 slots=slot_requests,
             ),
+            principal=principal,
         )
 
     async def add_slot(
