@@ -433,6 +433,33 @@ async def _async_noop(*args, **kwargs):
     return None
 
 
+async def _seed_wake_member(db, preset_id, position, name, now, *, wake_enabled=True):
+    slot = AgentTeamSlot(
+        preset_id=preset_id, position=position, display_name=name, provider="codex-cli",
+        repo_id="o/r", repo_path="/tmp/r", repo_name="r",
+    )
+    db.add(slot)
+    await db.flush()
+    member = MailTeamMember(
+        identity_key=f"fixture:{position}", repo_id=slot.repo_id, repo_path=slot.repo_path, repo_name="r",
+        display_name=name, participant_kind="team_slot", team_preset_id=preset_id, team_slot_id=slot.id,
+    )
+    db.add(member)
+    await db.flush()
+    common = dict(
+        member_id=member.id, provider=slot.provider, pid=1000 + position,
+        team_preset_id=preset_id, team_slot_id=slot.id, last_seen_at=now.replace(tzinfo=None),
+    )
+    db.add_all([
+        MailAgentSession(source="observed", session_key=f"tmux:%{position}", pane_id=f"%{position}",
+                         tmux_target=f"%{position}", mailbox_status="observed", **common),
+        MailAgentSession(source="mcp", session_key=f"mcp:{position}", mailbox_status="connected",
+                         wake_enabled=wake_enabled, capability_token_hash="fixture-hash",
+                         bound_pane_pid=common["pid"], bound_pane_proc_start="123", **common),
+    ])
+    return member
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_expired_mail_heartbeat_alerts_for_sustained_assigned_work_and_then_resolves(ops, monkeypatch):
@@ -450,33 +477,10 @@ async def test_an_expired_mail_heartbeat_alerts_for_sustained_assigned_work_and_
     monkeypatch.setattr(agent_mail_service, "_pid_is_running", lambda _: True)
     first_head, next_head = "a" * 40, "b" * 40
     async with ops.maker() as db:
-        members = []
-        for position, name in enumerate(("Owner", "Reviewer", "Unassigned")):
-            slot = AgentTeamSlot(
-                preset_id=seeded.preset_id, position=position, display_name=name, provider="codex-cli",
-                repo_id="o/r", repo_path="/tmp/r", repo_name="r",
-            )
-            db.add(slot)
-            await db.flush()
-            member = MailTeamMember(
-                identity_key=f"fixture:{position}", repo_id=slot.repo_id, repo_path=slot.repo_path, repo_name="r",
-                display_name=name, participant_kind="team_slot", team_preset_id=seeded.preset_id,
-                team_slot_id=slot.id,
-            )
-            db.add(member)
-            await db.flush()
-            members.append(member)
-            common = dict(
-                member_id=member.id, provider=slot.provider, pid=1000 + position,
-                team_preset_id=seeded.preset_id, team_slot_id=slot.id, last_seen_at=start.replace(tzinfo=None),
-            )
-            db.add_all([
-                MailAgentSession(source="observed", session_key=f"tmux:%{position}", pane_id=f"%{position}",
-                                 tmux_target=f"%{position}", mailbox_status="observed", **common),
-                MailAgentSession(source="mcp", session_key=f"mcp:{position}", mailbox_status="connected",
-                                 wake_enabled=True, capability_token_hash="fixture-hash",
-                                 bound_pane_pid=common["pid"], bound_pane_proc_start="123", **common),
-            ])
+        members = [
+            await _seed_wake_member(db, seeded.preset_id, position, name, start)
+            for position, name in enumerate(("Owner", "Reviewer", "Unassigned"))
+        ]
         owner, reviewer, unassigned = members
         item = await db.get(GithubWorkItem, seeded.item_id)
         item.owner_slot_id = owner.team_slot_id
@@ -537,6 +541,49 @@ async def test_an_expired_mail_heartbeat_alerts_for_sustained_assigned_work_and_
     await poll(expired + 122)
     assert len(await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "resolved")) == 2
     assert len(await _notices(ops)) == 2
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "expected_findings"), [
+    pytest.param("observation_unavailable", 0, id="unknown"),
+    pytest.param("wake_opted_out", 1, id="opted-out"),
+])
+async def test_only_a_known_wake_refusal_alerts_for_an_assigned_member(ops, monkeypatch, reason, expected_findings):
+    from app.services import agent_status_service as status_module
+    from app.services.agent_mail_service import MailWakeError, agent_mail_service
+    from app.utils import peer_process
+
+    seeded = await _seed(ops, status="dispatched", pr_number=None)
+    start = datetime(2026, 12, 6, tzinfo=timezone.utc)
+    elapsed = 0
+    monkeypatch.setattr(status_module, "utc_now", lambda: start + timedelta(seconds=elapsed))
+    monkeypatch.setattr(ops.service, "_wake_clock", lambda: elapsed)
+    monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_: True)
+    monkeypatch.setattr(agent_mail_service, "_pid_is_running", lambda *_: True)
+    if reason == "observation_unavailable":
+        def refuse_unknown_observation(*_args):
+            raise MailWakeError("fixture_read_unavailable")
+
+        monkeypatch.setattr(agent_mail_service, "_nudge_from_sessions", refuse_unknown_observation)
+
+    async with ops.maker() as db:
+        member = await _seed_wake_member(db, seeded.preset_id, 0, "Owner", start,
+                                         wake_enabled=reason != "wake_opted_out")
+        item = await db.get(GithubWorkItem, seeded.item_id)
+        item.owner_slot_id = member.team_slot_id
+        await db.commit()
+        status = (await status_module.agent_status_service.for_members(db, [member], activities={}))[member.id]
+        assert (status.wake_state, status.wake_reason) == ("cannot_wake", reason)
+
+    await ops.service.record_assigned_mail_wakes(seeded.scope_id, interval_seconds=60)
+    assert await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE) == []
+    elapsed = 61
+    await ops.service.record_assigned_mail_wakes(seeded.scope_id, interval_seconds=60)
+    findings = await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE, "open")
+    assert len(findings) == len(await _notices(ops)) == expected_findings
+    assert all(finding.subject == f"scope:{seeded.scope_id}:member:{member.id}" and reason in finding.detail
+               for finding in findings)
 
 
 # ---- detector 4: a poll whose writes were rolled back ----
