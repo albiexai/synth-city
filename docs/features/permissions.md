@@ -1,10 +1,10 @@
 # Permissions
 
-Visual rule builder for controlling which operations Claude Code can perform.
+Visual rule builder for controlling which operations Claude Code can perform, located at **Harnesses → Claude Code → Permissions** (`/harnesses/claude-code/permissions`). This native page is Claude Code only.
 
 ## Overview
 
-The Permissions page lets you define allow, ask, and deny rules using pattern matching. Rules control tool access at both user and project levels.
+The Permissions page lets you define allow, ask, and deny rules using pattern matching, plus default permission settings. Rules control tool access at both user and project scopes.
 
 ## How to Use
 
@@ -12,22 +12,20 @@ The Permissions page lets you define allow, ask, and deny rules using pattern ma
 
 Rules are organized in three tabs:
 
-- **Allow** — operations Claude can perform automatically
-- **Ask** — operations that require user confirmation
+- **Allow** — operations Claude Code can perform automatically
+- **Ask** — operations that prompt for confirmation before executing
 - **Deny** — operations that are blocked entirely
 
-Each rule shows its pattern (e.g., `Bash(npm run *)`), scope badge, and type hints.
+Each rule shows its pattern (for example, `Bash(npm run *)`) and scope badge.
 
 ### Creating Rules
 
-Click **"Add Rule"** on any tab to open the rule builder:
+Click **Add Allow Rule**, **Add Ask Rule**, or **Add Deny Rule** on the matching tab to open the rule builder:
 
-1. **Type** — select Allow, Ask, or Deny
-2. **Tool** — choose the tool (Bash, Read, Write, WebFetch, MCP, Task, Skill, etc.)
-3. **Pattern** — enter an argument pattern with wildcards
-4. **Scope** — set user (global) or project (per-project)
-
-Quick pattern buttons provide common presets for each tool.
+1. **Rule Type** — select Allow, Ask, or Deny
+2. **Tool** — choose a tool (`Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch`, `Task`, `Skill`, `MCP`, `TodoWrite`, `NotebookEdit`)
+3. **Pattern (optional)** — enter an argument pattern with wildcards, or click a **Quick Patterns** preset
+4. **Scope** — set `user` (global) or `project` (per-project)
 
 ### Pattern Syntax
 
@@ -36,43 +34,51 @@ Rules use `Tool(pattern)` format with glob wildcards:
 | Pattern | Matches |
 |---------|---------|
 | `Bash` | All Bash commands |
-| `Bash(npm run *)` | Any npm run command |
-| `Read(*.env)` | Reading .env files |
-| `Write(/tmp/*)` | Writing to /tmp/ |
+| `Bash(npm run *)` | Any `npm run` command |
+| `Read(*.env)` | Reading `.env` files |
+| `Write(/tmp/*)` | Writing to `/tmp/` |
 | `WebFetch(domain:*.anthropic.com)` | Fetching from Anthropic domains |
-| `MCP(server:postgres:*)` | All tools from postgres MCP server |
-| `Task(explore)` | Explore subagent only |
-| `Skill(skill-name)` | Specific skill |
+| `MCP(postgres:*)` | All tools from the `postgres` MCP server (`MCP(server:tool)` or `MCP(server:*)`) |
+| `Task:explore` | Explore subagent task type (`Task(*)` for all subagent tasks) |
+| `Skill(code-review)` | Specific skill |
 
 ### Evaluation Order
 
 Rules are evaluated with deny taking highest priority:
 
-1. **Deny** rules checked first — if matched, operation is blocked
-2. **Ask** rules checked next — if matched, user is prompted
-3. **Allow** rules checked last — if matched, operation proceeds
-4. If no rules match, the **default mode** applies
+1. **Deny** rules are checked first — if matched, the operation is blocked
+2. **Ask** rules are checked next — if matched, the user is prompted
+3. **Allow** rules are checked last — if matched, the operation proceeds
+4. If no rules match, the **Default Permission Mode** applies
 
 ### Permission Settings
 
-The settings card provides:
+The **Permission Settings** card provides:
 
-- **Default Permission Mode** — `default` (ask by default), `dontAsk` (allow by default), or `conservative` (deny by default)
-- **Disable Bypass Mode** — prevents using `--dangerously-skip-permissions`
-- **Additional Allowed Directories** — paths outside the project that Claude can access
+- **Default Permission Mode** — `PUT /api/v1/permissions/settings` accepts four modes:
+  - `default` — ask for permission on unmatched operations
+  - `acceptEdits` — auto-approve file edits, ask for other operations
+  - `dontAsk` — auto-approve unmatched operations (use with caution)
+  - `plan` — propose changes without executing
+  *(The dropdown also displays Claude Code's `bypassPermissions` and `delegate` options, which the Permissions API rejects with HTTP 400; configure those in **Configuration → Settings Editor** if needed.)*
+- **Disable Bypass Permissions Mode** — prevents using `--dangerously-skip-permissions`
+- **Additional Allowed Directories** — paths outside the project that Claude Code can access
 
-## Configuration
+## Configuration and Access
 
 | File | Scope |
 |------|-------|
-| `~/.claude/settings.json` → `permissions` | User rules |
-| `.claude/settings.json` → `permissions` | Project rules |
+| `~/.claude/settings.json` → `permissions` | User rules and settings |
+| `<project>/.claude/settings.json` → `permissions` | Project rules and settings |
 
 Rules are stored as arrays under `allow`, `ask`, and `deny` keys.
+
+- **Director key:** Creating, editing, or deleting permission rules and updating permission settings require the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Global scope:** User-scope permissions follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 
 ## Tips
 
 - Start with **deny rules** for sensitive operations, then add specific allow rules.
-- Use **domain filtering** on WebFetch to restrict which sites Claude can access.
-- **Project-level rules** extend (don't replace) user-level rules.
-- The **conservative** default mode blocks everything not explicitly allowed — good for sensitive projects.
+- Use **domain filtering** on `WebFetch` to restrict which sites Claude Code can access.
+- **Project-level rules** extend (do not replace) user-level rules.
+- Use **`plan`** mode when you want Claude Code to propose changes without executing them, or **`default`** with explicit deny rules for sensitive projects.

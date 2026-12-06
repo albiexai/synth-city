@@ -1,77 +1,81 @@
 # Status Line
 
-Customize the bottom status bar in Claude Code with presets, powerline themes, or custom scripts.
+Customize the bottom status bar in Claude Code with presets, powerline themes, or custom scripts at **Harnesses → Claude Code → Status line** (`/harnesses/claude-code/statusline`). This native page is Claude Code only.
 
 ## Overview
 
-The Status Line page lets you configure what Claude Code shows at the bottom of the terminal. Choose from built-in presets, powerline themes, or write a custom bash script.
+The Status Line page lets you configure what Claude Code displays at the bottom of the terminal. Choose from built-in bash presets, powerline themes, or a custom bash script.
 
 ## How to Use
 
 ### Enable/Disable
 
-Toggle the status line on or off with the switch at the top of the page.
+Toggle the status line on or off with the switch at the top of the page. Enabling writes the `statusLine` object into `~/.claude/settings.json`; disabling removes the `statusLine` key from `~/.claude/settings.json`.
 
 ### Presets
 
-Four built-in presets are available:
+Four built-in bash presets are available:
 
 | Preset | Shows |
 |--------|-------|
-| **Simple** | Model name and directory |
-| **Git-Aware** | Model, directory, git branch |
+| **Simple** | Model name and current directory |
+| **Git Aware** | Model, directory, and current git branch |
 | **Minimal** | Model name only |
-| **Full Context** | Model, directory, git branch, context usage |
+| **Full Context** | Model, directory, git branch, and context window percentage |
 
-Click **Preview** to see rendered output with mock data before applying. Click **Apply** to activate.
+Click **Preview** to run the script against mock JSON data before applying. Click **Apply** to write `~/.claude/statusline.sh` and activate it.
 
 ### Powerline Themes
 
-Six powerline themes with styled separators and colors:
+Six powerline presets with styled separators and colors:
 
-- **Dark** / **Light** / **Nord** / **Tokyo Night** / **Rose Pine** / **Gruvbox**
+- **Dark Powerline** / **Light Powerline** / **Nord Minimal** / **Tokyo Night** / **Rose Pine Capsule** / **Gruvbox Minimal**
 
 ::: info
-Powerline themes require Node.js 18+ (uses `npx @owloops/claude-powerline`).
+Powerline themes require Node.js 18+ (they configure `npx -y @owloops/claude-powerline@latest`).
 :::
 
 ### Custom Script
 
-Expand the "Custom Script" section to write a bash script that receives JSON context via stdin:
+Expand the **Custom Script** section to write a bash script that reads JSON context from stdin:
 
 ```bash
 #!/usr/bin/env bash
-read -r context
-model=$(echo "$context" | jq -r '.model // "unknown"')
-dir=$(echo "$context" | jq -r '.cwd // "~"' | sed "s|$HOME|~|")
-echo "$model | $dir"
+input=$(cat)
+model=$(echo "$input" | jq -r '.model.display_name // "unknown"')
+dir=$(echo "$input" | jq -r '.workspace.current_dir // "~"' | sed "s|^$HOME|~|")
+used=$(echo "$input" | jq -r '.context_window.used // 0')
+max=$(echo "$input" | jq -r '.context_window.max // 0')
+echo "[$model] $dir (${used}/${max})"
 ```
 
-The JSON context includes fields like `model`, `cwd`, `gitBranch`, `contextPercent`, and more.
+The JSON context on stdin provides nested fields such as `.model.display_name`, `.workspace.current_dir`, and `.context_window` (`used` and `max`). Presets that display a git branch query `git branch --show-current` directly from the working directory.
 
 ### Padding
 
-Set the padding value (0 = flush to edge, empty = default spacing) in the Configuration section.
+Set the padding value (`0` = flush to edge, empty = default spacing) in the Configuration section.
 
-## Configuration
+## Configuration and Access
 
-Status line settings are stored in `~/.claude/settings.json` under the `statusLine` key:
+When enabled, status line settings are stored in the controller user's `~/.claude/settings.json` under the `statusLine` key (there is no `enabled` boolean inside `statusLine`; presence of the key enables it):
 
 ```json
 {
   "statusLine": {
-    "enabled": true,
     "type": "command",
-    "command": "~/.claude/statusline.sh",
+    "command": "/home/user/.claude/statusline.sh",
     "padding": 0
   }
 }
 ```
 
-The status line script is saved to `~/.claude/statusline.sh` and made executable automatically.
+Custom and built-in preset scripts are saved to `~/.claude/statusline.sh` and marked executable automatically.
+
+- **Director key:** Because status line commands execute on the host, all write operations (`PUT /api/v1/statusline`, applying presets/powerline themes, saving custom scripts, and running script previews) require the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Controller home only:** Status Line reads and writes the controller user's `~/.claude/settings.json` and `~/.claude/statusline.sh`; it does not follow `X-Harness-Scope-User`.
 
 ## Tips
 
-- **Preview before applying** — presets render with mock data so you can see the output.
-- Custom scripts receive JSON on stdin — use `jq` to parse fields.
-- Powerline themes look best in terminals that support Unicode box-drawing characters.
+- **Preview before applying** — presets run against mock JSON input (`model.display_name`, `workspace.current_dir`, `context_window`) so you can verify formatting before saving.
+- Custom scripts receive JSON on stdin — make sure `jq` is installed if your script parses JSON with it.
+- Powerline themes look best in terminals with Nerd Font or Unicode box-drawing support.

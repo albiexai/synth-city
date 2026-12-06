@@ -1,34 +1,34 @@
 # Memory
 
-View and edit Claude Code's memory hierarchy — CLAUDE.md files, rules, auto-memory, and imports.
+View and edit Claude Code's memory hierarchy — `CLAUDE.md` files, path-scoped rules, auto-memory, and `@path` imports — at **Harnesses → Claude Code → Memory (CLAUDE.md)** (`/harnesses/claude-code/memory`). This native page is Claude Code only.
 
 ## Overview
 
 Claude Code uses a layered memory system where instructions are loaded from multiple files at different scopes. The Memory page provides four tabs:
 
-- **Hierarchy** — CLAUDE.md files across all scopes
-- **Rules** — path-scoped rule files
-- **Auto-Memory** — session-generated memory files
-- **Imports** — dependency tree of @path references
+- **Hierarchy** — `CLAUDE.md` files across all scopes
+- **Rules** — path-scoped rule files in `.claude/rules/`
+- **Auto Memory** — session-generated memory files
+- **Imports** — dependency tree of `@path` references
 
 ## How to Use
 
 ### Memory Hierarchy
 
-The Hierarchy tab shows CLAUDE.md files organized by scope (highest to lowest priority):
+The **Hierarchy** tab shows `CLAUDE.md` files organized by scope:
 
 | Scope | File | Description |
 |-------|------|-------------|
-| **Managed** | Enterprise CLAUDE.md | Organization-wide policy (read-only) |
-| **User** | `~/.claude/CLAUDE.md` | User preferences and global instructions |
-| **Project** | `.claude/CLAUDE.md` or `CLAUDE.md` | Team project instructions |
-| **Local** | `.claude/CLAUDE.local.md` | Personal project overrides (not committed) |
+| **Managed** | `/etc/claude-code/CLAUDE.md` | Organization-wide policy (read-only) |
+| **User** | `~/.claude/CLAUDE.md` | Personal preferences and global instructions across all projects |
+| **Project** | `CLAUDE.md` or `.claude/CLAUDE.md` | Team-shared project instructions |
+| **Local** | `CLAUDE.local.md` | Personal project-specific overrides at the project root (not committed) |
 
-Click any memory file card to open the editor with markdown preview. Quick create buttons let you create missing files at any scope.
+Click any memory file card to open the editor with markdown preview. Quick-create buttons let you create missing `user`, `project`, or `local` files.
 
 ### Rules
 
-Rules are markdown files in `.claude/rules/` with optional path-scoped frontmatter:
+Rules are markdown files in `<project>/.claude/rules/` with optional path-scoped frontmatter:
 
 ```yaml
 ---
@@ -42,13 +42,13 @@ Use strict TypeScript. No `any` types.
 
 Rules only apply when working on files matching the specified paths.
 
-### Auto-Memory
+### Auto Memory
 
-Session-based memory files that Claude Code auto-generates, stored in `~/.claude/projects/{project}/memory/`. These persist learnings and preferences across sessions for each project.
+Session-based memory files that Claude Code auto-generates, stored in `~/.claude/projects/{project}/memory/`. These persist learnings and preferences across sessions for the active project.
 
 ### Imports
 
-The Imports tab shows the dependency tree of `@path` references across memory files:
+The **Imports** tab shows the dependency tree of `@path` references across memory files:
 
 ```markdown
 <!-- In CLAUDE.md -->
@@ -63,13 +63,17 @@ Import syntax:
 
 The import viewer detects circular references and shows them as warnings.
 
-## Configuration
+## Configuration and Access
 
-Memory files are standard markdown. No special Albiex Synth City configuration needed — the Memory page reads and writes directly to the filesystem.
+Memory files are standard markdown read from and written to the filesystem under allowlisted paths.
+
+- **Director key:** When `SYNTH_CITY_OPERATOR_TOKEN` is configured, all memory writes **and** file-content reads (`GET /api/v1/memory/file` and `GET /api/v1/memory/imports`) require the Director key (`X-Synth-City-Operator-Token`).
+- **Registered projects only:** Project-scoped memory, rules, and auto-memory routes only accept project folders registered in Synth City; unregistered paths return `403 project_not_registered`.
+- **Global scope:** User-scope `CLAUDE.md` and auto-memory follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 
 ## Tips
 
-- **Local files** (`.claude/CLAUDE.local.md`) are for personal overrides — they're not committed to version control.
-- **Managed files** are read-only (enterprise-enforced).
-- Use **rules** with path patterns to apply instructions only to specific file types.
-- **Auto-memory** files are auto-generated — edit them to correct or refine Claude's learned preferences.
+- **Local files** (`CLAUDE.local.md` at the project root) are for personal overrides — add them to `.gitignore` so they are not committed.
+- **Managed files** (`/etc/claude-code/CLAUDE.md`) are read-only.
+- Use **Rules** with `paths` globs to scope instructions to specific parts of a repository.
+- **Auto Memory** files are auto-generated — edit them to correct or refine Claude Code's learned preferences.

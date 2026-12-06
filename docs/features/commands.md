@@ -1,31 +1,31 @@
 # Commands
 
-Create, manage, and organize custom slash commands for Claude Code.
+Create, manage, and organize custom slash commands for Claude Code at **Harnesses → Claude Code → Slash commands** (`/harnesses/claude-code/commands`). This native page is Claude Code only.
 
 ## Overview
 
-Slash commands are markdown files that Claude Code executes when you type `/command-name`. Albiex Synth City lets you browse all available commands across user, project, and plugin scopes, create new ones with a guided wizard, and edit existing ones.
+Slash commands are markdown files that Claude Code executes when you type `/command-name`. Albiex Synth City lets you browse available commands across user, project, and plugin scopes, create new ones with a guided wizard, and edit existing ones.
 
 ## How to Use
 
 ### Browsing Commands
 
-The Commands page shows all available commands grouped by scope:
+The Slash Commands page shows all available commands grouped by scope:
 
 - **User** — global commands in `~/.claude/commands/`
-- **Project** — project-specific commands in `.claude/commands/`
+- **Project** — project-specific commands in `<project>/.claude/commands/`
 - **Plugin** — commands provided by installed plugins (read-only)
 
 Use the search bar to filter by name, description, or content. Stats at the top show counts per scope.
 
 ### Creating a Command
 
-Click **"Add Command"** to open the wizard:
+Click **Add Command** to open the 4-step wizard:
 
-1. **Name** — enter the command name and optional namespace (e.g., `tools:analyze` becomes `/tools:analyze`)
-2. **Scope** — choose user (global) or project (version-controlled)
-3. **Frontmatter** — add description and allowed tools
-4. **Content** — select a template or write custom markdown
+1. **Name and Namespace** — enter the command name and optional namespace (for example, `tools:analyze` becomes `/tools:analyze`)
+2. **Scope** — choose `user` (global) or `project` (version-controlled)
+3. **Frontmatter Options** — add a description and select allowed tools
+4. **Initial Content** — start from a built-in template (`blank`, `review`, `test`, `explain`, `refactor`, `debug`) or write custom markdown
 
 ### Editing Commands
 
@@ -43,19 +43,23 @@ allowed-tools: Bash, Read
 Run all tests and report results.
 ```
 
-Available tools: `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `WebFetch`, `Task`
+The wizard offers 15 built-in tools: `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `WebFetch`, `Task`, `LSP`, `Skill`, `AskUserQuestion`, `TodoWrite`, `NotebookEdit`, `EnterPlanMode`, and `ExitPlanMode`.
 
-## Configuration
+## Configuration and Access
 
 | Location | Scope | Description |
 |----------|-------|-------------|
 | `~/.claude/commands/` | User | Global commands |
-| `.claude/commands/` | Project | Project-specific commands |
+| `<project>/.claude/commands/` | Project | Project-specific commands |
 
 Commands are stored as `.md` files. Namespaces map to subdirectories: `tools:analyze` → `commands/tools/analyze.md`.
 
+- **Director key:** Creating, updating, or deleting commands requires the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Registered projects only:** Project-scoped command requests only accept project folders registered in Synth City; unregistered paths return `403 project_not_registered`.
+- **Global scope:** User-scope commands follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
+
 ## Tips
 
-- **Plugin commands** are read-only — you can view them but not edit or delete.
-- **Namespaces** help organize large command libraries (e.g., `git:hooks`, `tools:lint`).
-- Use **allowed-tools** to restrict what a command can do for security.
+- **Plugin commands** are read-only — you can view them but not edit or delete them.
+- **Namespaces** help organize large command libraries (for example, `git:hooks`, `tools:lint`).
+- Use `allowed-tools` to restrict what a command can do for security.

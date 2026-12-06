@@ -1,10 +1,10 @@
 # Agents & Skills
 
-Create custom agents and discover reusable skills for Claude Code.
+Create custom Claude Code subagents at **Harnesses → Claude Code → Agents** (`/harnesses/claude-code/agents`) and discover or inspect reusable skills at **Harnesses → Claude Code → Skills** (`/harnesses/claude-code/skills`). Both native pages are Claude Code only.
 
 ## Agents
 
-Agents are autonomous configurations with specialized system prompts, tool permissions, and memory scopes.
+Agents are custom subagent definitions with specialized system prompts, tool permissions, skill references, and optional persistent memory scopes, invoked through Claude Code's `Task` tool.
 
 ### Browsing Agents
 
@@ -12,17 +12,17 @@ The Agents page shows all agents grouped by scope (user, project, plugin) with s
 
 ### Creating an Agent
 
-Click **"New Agent"** to open the wizard:
+Click **New Agent** to open the 5-step wizard:
 
-1. **Name & Description** — agent identity
-2. **Scope** — user (global) or project (version-controlled)
-3. **Tools** — list of allowed tools and disallowed tools
-4. **Model** — Claude model to use
-5. **Content** — system prompt (markdown)
+1. **Name & Scope** — enter the agent name, optional description, and scope (`user` or `project`)
+2. **Tools** — select allowed tools (`Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `WebFetch`, `Task`, `TodoWrite`, `NotebookEdit`, `LSP`)
+3. **Model** — choose the Claude model alias (`sonnet`, `opus`, `fable`, or `haiku`)
+4. **Advanced** — optionally set disallowed tools, permission mode (`default`, `acceptEdits`, `dontAsk`, `bypassPermissions`, `plan`), attached skills, and memory scope (`none`, `local`, `project`, `user`)
+5. **System Prompt** — write the markdown system prompt
 
 ### Agent Configuration
 
-Agents support YAML frontmatter in markdown files:
+Agents are stored as markdown files with YAML frontmatter:
 
 ```yaml
 ---
@@ -30,7 +30,7 @@ description: Code review specialist
 tools: Read, Grep, Glob
 disallowed-tools: Write, Bash
 permission-mode: default
-model: claude-sonnet-5
+model: sonnet
 skills: code-review, testing
 memory: user
 ---
@@ -41,33 +41,33 @@ Review code for quality, security, and maintainability.
 |----------|-------------|
 | `tools` | Allowed tools list |
 | `disallowed-tools` | Blocked tools list |
-| `permission-mode` | Permission level for the agent |
-| `model` | Claude model |
+| `permission-mode` | Permission level (`default`, `acceptEdits`, `dontAsk`, `bypassPermissions`, `plan`) |
+| `model` | Claude model alias (`sonnet`, `opus`, `fable`, `haiku`) |
 | `skills` | Skills the agent can use |
-| `hooks` | Before/after hooks (command or prompt type) |
-| `memory` | Memory scope (none, user, session) |
+| `hooks` | Lifecycle hooks (`command` or `prompt` type) |
+| `memory` | Persistent memory scope (`none`, `local`, `project`, `user`) |
 
 ### Storage
 
 | Location | Scope |
 |----------|-------|
 | `~/.claude/agents/` | User agents |
-| `.claude/agents/` | Project agents |
+| `<project>/.claude/agents/` | Project agents |
 
 ---
 
 ## Skills
 
-Skills are reusable knowledge and workflow modules — markdown files with metadata that extend Claude's capabilities.
+Skills are reusable knowledge and workflow modules — markdown files (or `<skill-name>/SKILL.md` directories) with metadata that extend Claude Code's capabilities.
 
 ### Browsing Skills
 
-The Skills page has two tabs:
+The Skills page (`/harnesses/claude-code/skills`) has two tabs:
 
-- **Installed** — skills on your system with dependency status badges
+- **Installed** — skills on your system (grouped by user, project, and plugin) with dependency status badges and search
 - **Discover** — browse and install from the [skills.sh](https://skills.sh) registry
 
-Each skill card shows the name, description, scope badge, and tags (context, tools, fork, hidden, user-invocable).
+Each skill card shows the name, description, scope badge, dependency status, and metadata tags (`context`, `allowed-tools`, `user-invocable`, `disable-model-invocation`). Clicking a skill opens its detail view with supporting files and dependency installation.
 
 ### Skill Metadata
 
@@ -89,18 +89,23 @@ argument-hint: "path to review"
 | `allowed-tools` | Tools the skill can access |
 | `user-invocable` | Whether users can call it directly as `/skill-name` |
 | `argument-hint` | Hint text for skill arguments |
-| `context` | Fork context for the skill |
-| `disable-model-invocation` | Prevent Claude from auto-invoking |
+| `context` | Execution context (for example, `fork` to run in a subagent) |
+| `disable-model-invocation` | Prevent Claude Code from auto-invoking the skill |
 
 ### Storage
 
 | Location | Scope |
 |----------|-------|
 | `~/.claude/skills/` | User skills |
-| `.claude/skills/` | Project skills |
+| `<project>/.claude/skills/` | Project skills |
+
+## Access and Scope
+
+- **Director key:** Creating, updating, or deleting agents, installing skill dependencies, and installing skills from the registry require the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Global scope:** User-scope agents and skills follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 
 ## Tips
 
-- **Plugin agents and skills** are read-only — view but not edit.
-- Skills show dependency status (green = satisfied, amber = missing) to help troubleshoot.
-- Agents can reference skills in their frontmatter to compose capabilities.
+- **Plugin agents and skills** are read-only — you can inspect them but not edit or delete them.
+- Skills show dependency status (green = satisfied, amber = missing) to help troubleshoot missing binaries or packages.
+- Agents can reference installed skills in their frontmatter to compose capabilities.

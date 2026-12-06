@@ -1,80 +1,110 @@
 # Hooks
 
-Configure event-triggered actions that run during the Claude Code lifecycle.
+Configure event-triggered actions that run during the Claude Code lifecycle at **Harnesses → Claude Code → Hooks** (`/harnesses/claude-code/hooks`). This native page is Claude Code only.
 
 ## Overview
 
-Hooks execute commands, inject prompts, or spawn subagents in response to Claude Code events. They're stored in `settings.json` and organized by event type.
+Hooks execute shell commands, inject prompts, spawn subagents, or call HTTP webhooks in response to Claude Code lifecycle events. They are stored in `settings.json` under the `hooks` key and organized by event type.
 
 ## How to Use
 
 ### Browsing Hooks
 
-The Hooks page shows hooks organized in tabs by event type. Stats cards at the top show total, user, and project hook counts.
+The Hooks page shows hooks organized in tabs across all 26 supported event types. Stats cards at the top show **Total Hooks**, **User Hooks**, and **Project Hooks**.
 
 ### Creating a Hook
 
-Click **"Add Hook"** to open the wizard:
+Click **Add Hook** to open the 4-step wizard:
 
-1. **Event** — select when the hook triggers (see events table below)
-2. **Matcher** — optional pattern to filter which tools trigger the hook
-3. **Type & Content** — choose the hook type and configure it:
+1. **Select Event Type** — choose when the hook triggers (26 events below)
+2. **Configure Matcher (Optional)** — optional pattern to filter which tools or inputs trigger the hook
+3. **Choose Type and Configure** — choose **Command**, **Prompt**, or **Agent**, or load a starter template:
    - **Command** — shell command to execute
    - **Prompt** — text to inject into the conversation
-   - **Agent** — spawn a subagent with a prompt and model selection
-4. **Scope & Options** — set user/project scope and advanced options
+   - **Agent** — spawn a subagent with a prompt and model selection (`haiku`, `sonnet`, `fable`, `opus`)
+4. **Scope & Options** — set `user` or `project` scope and configure **Run Async**, **Run Once**, **Status Message**, and (for `command` hooks) **Timeout**
+
+::: info
+`http` webhook hooks (and optional `if` permission-rule filters or `shell` selection) are supported in `settings.json`, in **Configuration → Settings Editor**, and via the [Hooks API](/api/hooks) (`url`, optional `headers`, and `allowedEnvVars`). The **Add Hook** wizard creates `command`, `prompt`, and `agent` hooks.
+:::
 
 ### Hook Events
 
+Synth City supports all 26 Claude Code hook events:
+
 | Event | When It Fires |
-|-------|--------------|
-| `PreToolUse` | Before a tool is called |
-| `PostToolUse` | After a tool completes |
-| `BeforeCompletion` | Before Claude sends a response |
-| `Notification` | When a notification is displayed |
-| `Stop` | When Claude stops generating |
-| `SubagentStop` | When a subagent stops |
+|-------|---------------|
+| `PreToolUse` | Before Claude executes a tool |
+| `PostToolUse` | After Claude executes a tool |
+| `PostToolUseFailure` | When a tool execution fails |
+| `Stop` | After Claude responds |
+| `StopFailure` | On an API error during a turn |
+| `SessionStart` | When a session starts |
+| `SessionEnd` | When a session ends |
+| `UserPromptSubmit` | When the user submits a prompt |
+| `PermissionRequest` | When a permission dialog appears |
+| `PermissionDenied` | When auto mode denies a tool |
+| `Notification` | On notifications |
+| `SubagentStart` | When a subagent starts |
+| `SubagentStop` | When a subagent finishes |
+| `TeammateIdle` | When a team member becomes idle |
+| `TaskCreated` | When a task is created via `TaskCreate` |
+| `TaskCompleted` | When a task is marked complete |
 | `PreCompact` | Before context compaction |
 | `PostCompact` | After context compaction |
-| `UserPromptSubmit` | When the user submits a prompt |
+| `InstructionsLoaded` | When `CLAUDE.md` or rules are loaded |
+| `ConfigChange` | When a settings file changes |
+| `CwdChanged` | When the working directory changes |
+| `FileChanged` | When a watched file changes |
+| `WorktreeCreate` | When a git worktree is created |
+| `WorktreeRemove` | When a git worktree is removed |
+| `Elicitation` | On MCP elicitation input |
+| `ElicitationResult` | When an MCP elicitation result arrives |
 
 ### Hook Types
 
-| Type | Description | Example |
-|------|-------------|---------|
-| **Command** | Execute a shell command | `npm run lint` |
-| **Prompt** | Inject text into the conversation | "Remember to follow the style guide" |
-| **Agent** | Spawn a Claude subagent | Custom review agent with Haiku model |
+| Type | Description | Where to configure |
+|------|-------------|--------------------|
+| **Command** (`command`) | Execute a shell command (e.g., `npm run lint`) | **Add Hook** wizard, Settings Editor, API |
+| **Prompt** (`prompt`) | Inject text into the conversation | **Add Hook** wizard, Settings Editor, API |
+| **Agent** (`agent`) | Spawn a Claude subagent with a chosen model | **Add Hook** wizard, Settings Editor, API |
+| **HTTP** (`http`) | Send an HTTP request (`url`, optional `headers`, `allowedEnvVars`) | Settings Editor, `settings.json`, [Hooks API](/api/hooks) |
 
 ### Advanced Options
 
-- **Matcher** — regex/glob pattern to match specific tools (e.g., `Bash` to only trigger on Bash tool use)
+- **Matcher** — regex/glob pattern to filter specific tools (e.g., `Bash`, `Edit|Write`, `Write(*.py)`)
 - **Async** — run in the background without blocking Claude
 - **Once** — run only once per session
 - **Status Message** — custom spinner text while the hook executes
 - **Timeout** — maximum execution time in seconds
+- **If / Shell** — available in **Configuration → Settings Editor** (`if` permission-rule filter; `bash` or `powershell` shell)
 
 ### Environment Variables
 
-Command hooks have access to context variables:
+Command hooks in the wizard reference these context variables:
 
-- `$CLAUDE_TOOL_NAME` — name of the tool being used
-- `$CLAUDE_TOOL_ARGS` — tool arguments as JSON
-- `$CLAUDE_PROJECT_DIR` — current project directory
+- `$CLAUDE_FILE_PATHS` — file paths involved in the tool use
+- `$CLAUDE_TOOL_NAME` — name of the tool being executed
+- `$CLAUDE_TOOL_ARGS` — arguments passed to the tool (JSON)
+- `$CLAUDE_PROJECT_PATH` — current project directory path
+- `$CLAUDE_USER_HOME` — user's home directory
 
-## Configuration
+## Configuration and Access
 
 Hooks are stored in `settings.json` under the `hooks` key, organized by event:
 
 | File | Scope |
 |------|-------|
 | `~/.claude/settings.json` | User hooks |
-| `.claude/settings.json` | Project hooks |
+| `<project>/.claude/settings.json` | Project hooks |
+
+- **Director key:** Because hooks execute commands, creating, updating, or deleting hooks requires the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Global scope:** User-scope hooks follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 
 ## Tips
 
-- Use **PreToolUse** hooks for validation (e.g., lint before committing).
-- Use **PostToolUse** hooks for logging or notifications.
-- **Prompt hooks** on `BeforeCompletion` can enforce coding standards.
-- The **async** flag is useful for long-running operations that shouldn't block Claude.
-- **Templates** in the wizard provide quick starts for common hook patterns.
+- Use **`PreToolUse`** hooks for validation (e.g., linting before writing Python files).
+- Use **`PostToolUse`** hooks for logging, formatting, or notifications.
+- Use **`Stop`** or **`PreToolUse`** prompt hooks to remind Claude of coding standards or security checks.
+- The **Async** flag is useful for long-running checks that should not block Claude.
+- Starter templates in the wizard provide quick starting points for common hook patterns.

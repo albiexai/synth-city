@@ -1,93 +1,108 @@
 # MCP Servers
 
-Manage Model Context Protocol servers — the integrations that give Claude access to external tools, resources, and prompts.
+Manage Model Context Protocol (MCP) servers under **Harnesses → Claude Code → MCP servers** (`/harnesses/claude-code/mcp`) and **Harnesses → Codex → MCP servers** (`/harnesses/codex-cli/mcp`). The other six registered harnesses do not have native MCP UI pages.
 
 ## Overview
 
-The MCP Servers page has two tabs:
+For **Claude Code**, the MCP Servers page has two tabs:
 
-- **My Servers** — view and manage all configured MCP servers
+- **My Servers** — view, add, edit, test, toggle, and remove configured MCP servers
 - **Registry** — browse and install servers from the [MCP Registry](https://registry.modelcontextprotocol.io)
 
-## How to Use
+For **Codex CLI**, the page switches to **Codex MCP Servers** (see [Codex CLI](#codex-cli) below).
+
+## How to Use (Claude Code)
 
 ### Viewing Servers
 
-The My Servers tab shows all configured servers as cards displaying:
+The **My Servers** tab shows configured servers as cards displaying:
 
 - Server name and connection status (connected, failed, needs-auth, not-tested)
-- Transport type (stdio command or HTTP/SSE URL)
-- Scope badge (user, project, plugin, or managed)
+- Transport type (`stdio` command or `http`/`sse` URL)
+- Scope badge (`user`, `project`, `plugin`, or `managed`)
 - Tool, resource, and prompt counts (from cached test results)
 - Enable/disable toggle
 
 ### Adding a Server
 
-Click **"Add Server"** to open the wizard:
+Click **Add Server** to open the 5-step wizard:
 
-1. Enter a server name
-2. Choose the transport type:
-   - **stdio** — command-based servers (e.g., `node`, `npx`, `python`)
-   - **http** — HTTP POST JSON-RPC servers (supports OAuth tokens)
-   - **sse** — Server-Sent Events servers
-3. Configure connection details (command + args for stdio, URL for http/sse)
-4. Optionally set environment variables and headers
-5. Choose the scope (user or project)
+1. **Choose Server Type** — select **Standard I/O (stdio)**, **Server-Sent Events (SSE)**, or **HTTP**
+2. **Configure Server** — enter the server name and connection details (command and arguments for `stdio`, or URL for `http`/`sse`)
+3. **Environment Variables** — optionally add key/value environment variables
+4. **Choose Scope** — select `user` or `project`
+5. **Review & Save** — review the configuration and save
+
+To add or edit custom **HTTP Headers** on an `http` or `sse` server, edit the server after creation (or pass `headers` via the [MCP Servers API](/api/mcp)).
 
 ### Testing Servers
 
-Click the **test button** on a server card or use **"Test All"** to verify connectivity. Testing:
+Click the **test button** on a server card or **Test All** to verify connectivity. Testing:
 
 - Verifies the command or URL is reachable
 - Communicates via the MCP JSON-RPC protocol
-- Discovers available tools, resources, and prompts
+- Discovers available tools, resources, and prompts (up to 200 items cached per category)
 - Caches results for display on the card and detail view
 
 ::: info
-Tests have a 30-second timeout. npx-based servers may need extra startup time.
+Tests use a 30-second timeout for `stdio` and `http` servers (10 seconds for `sse`). `npx`-based servers may need extra startup time on first run.
 :::
 
 ### Server Detail View
 
-Click a server card to see full details:
+Click a server card to open full details:
 
-- Complete configuration (command, arguments, environment variables)
-- Cached connection test results
-- Lists of discovered tools, resources, and prompts (up to 200 items)
-- Server version and capabilities
-- Approval settings override
+- Complete configuration (command, arguments, environment variables, HTTP headers)
+- Cached connection test results, server version, and capabilities
+- Lists of discovered tools, resources, and prompts (up to 200 items each)
+- **Authentication** section for `http`/`sse` servers (**Authenticate** / **Re-authenticate** via OAuth popup)
+- Per-server **Approval Override**
 
 ### Server Approval Settings
 
-Expand the **Approval Settings** panel to configure how Claude handles tool approvals:
+Expand the **Server Approval Settings** panel to configure how Claude Code handles MCP tool approvals:
 
 | Mode | Behavior |
 |------|----------|
-| Ask every time | Prompt before each tool use (default) |
-| Always allow | Auto-approve all tool calls |
-| Always deny | Block all tool calls |
+| **Ask every time** (`ask-every-time`) | Prompt before each tool use (default) |
+| **Always allow** (`always-allow`) | Auto-approve tool calls |
+| **Always deny** (`always-deny`) | Block tool calls |
 
 Per-server overrides let you set different policies for individual servers.
 
 ### Browsing the Registry
 
-Switch to the **Registry** tab to discover pre-built MCP servers. You can browse by category, search by name, and install servers directly into your configuration.
+Switch to the **Registry** tab to discover pre-built MCP servers. Search by name, inspect versions, and install servers directly into user or project configuration.
 
-## Configuration
+## Codex CLI
 
-MCP servers are stored in two locations:
+At `/harnesses/codex-cli/mcp`, **Codex MCP Servers** manages MCP entries through the `codex mcp` CLI command surface:
+
+- Lists configured Codex MCP servers
+- Adds new MCP servers in either **Command** (`stdio`) or **URL** mode
+- Removes configured MCP servers
+
+Claude Code's **Server Approval Settings** and **Registry** tab are not part of the Codex CLI MCP surface.
+
+## Configuration and Access
+
+Claude Code MCP servers are stored in:
 
 | File | Scope | Description |
 |------|-------|-------------|
 | `~/.claude.json` | User | Global MCP servers |
-| `.mcp.json` | Project | Project-specific servers |
+| `<project>/.mcp.json` | Project | Project-specific servers |
+| `/etc/claude-code/managed-mcp.json` (Linux) | Managed | Enterprise-enforced read-only servers (macOS/Windows use the platform `ClaudeCode` directory) |
 
-Plugin-provided and managed (enterprise) servers are read-only and shown with distinct badges.
+Plugin-provided and managed servers are read-only and shown with distinct badges.
+
+- **Director key:** Because MCP server changes and connectivity tests (`POST .../test`, `POST .../test-all`) execute configured commands or network requests, all MCP write/test actions require the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Global scope:** Claude Code MCP follows the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs. Codex MCP operates on the controller user's `$CODEX_HOME`.
 
 ## Tips
 
-- Use **project-scoped** servers for tools specific to a codebase (e.g., database access).
-- Use **user-scoped** servers for tools you want everywhere (e.g., web search).
-- **Test servers** after adding them to verify connectivity and discover available tools.
-- **Managed servers** (enterprise) appear with an amber badge and cannot be modified.
-- Environment variables in server configs are masked in the UI for security.
+- Use **project-scoped** servers for tools specific to a codebase (for example, database access).
+- Use **user-scoped** servers for tools you want across repositories.
+- **Test servers** after adding them to verify connectivity and cache discovered tools.
+- **Managed servers** appear with an amber badge and cannot be modified.
+- Environment variable values are masked in the UI for security.
