@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/overview_status_strip.dart';
-import 'package:synth_mobile/read_scaffold.dart' show localStamp;
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'factory_fixture.dart';
 
@@ -51,15 +51,16 @@ void main() {
   for (final stale in [false, true]) {
     testWidgets('TalkBack reaches observation before status (stale: $stale)', (t) async {
       await _open(t, stale: stale);
+      final context = t.element(find.byType(OverviewStatusStrip));
       final observedLabel =
-          'Observed ${stale ? '2 h ago' : 'just now'}. Observation time: ${localStamp(_observed)} (local)';
+          'Observed ${stale ? '2 h ago' : 'just now'}. Observation time: ${compactLocalTime(context, _observed)} (local)';
       final labels = t.semantics.simulatedAccessibilityTraversal()
           .map((node) => node.getSemanticsData().label);
       expect(labels, containsAllInOrder([
         observedLabel,
         stale ? 'Stale' : 'Live',
         if (stale)
-          'Read just now. Last successful read: ${localStamp(_observed.add(const Duration(hours: 2)))} (local)',
+          'Read just now. Last successful read: ${compactLocalTime(context, _observed.add(const Duration(hours: 2)))} (local)',
         'Scheduler unknown · Mode unknown',
         'Repository intake: eligibility unknown · configured count unknown',
         'Needs you',
@@ -75,7 +76,8 @@ void main() {
     });
     expect(find.text('Scheduler running'), findsOneWidget);
     expect(find.text('Repository intake: 0 eligible · 3 configured'), findsOneWidget);
-    final stamp = 'Observation time: ${localStamp(_observed)} (local)';
+    final context = t.element(find.byType(OverviewStatusStrip));
+    final stamp = 'Observation time: ${compactLocalTime(context, _observed)} (local)';
     expect(find.semantics.byLabel('Observed just now. $stamp'), findsOne);
     expect(find.textContaining('Read just now'), findsNothing);
     await t.longPress(find.text('Observed just now'));
@@ -97,9 +99,10 @@ void main() {
     expect(find.text('Scheduler unknown · Mode unknown'), findsOneWidget);
     expect(find.text('Repository intake: eligibility unknown · configured count unknown'), findsOneWidget);
     final read = _observed.add(const Duration(hours: 2));
+    final context = t.element(find.byType(OverviewStatusStrip));
     for (final (label, stamp) in [
-      ('Observed 2 h ago', 'Observation time: ${localStamp(_observed)} (local)'),
-      ('Read just now', 'Last successful read: ${localStamp(read)} (local)'),
+      ('Observed 2 h ago', 'Observation time: ${compactLocalTime(context, _observed)} (local)'),
+      ('Read just now', 'Last successful read: ${compactLocalTime(context, read)} (local)'),
     ]) {
       expect(find.semantics.byLabel('$label. $stamp'), findsOne);
       expect(find.byTooltip(stamp), findsOneWidget);

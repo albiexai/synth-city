@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:synth_mobile/main.dart' as app;
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -193,14 +194,15 @@ void main() {
         ),
       };
       expect(find.text(expectedStatus), findsOneWidget);
+      final context = tester.element(find.text(expectedStatus));
       for (final field in ['checked_at', 'next_check_at']) {
-        final instant = DateTime.parse(supervisor[field] as String).toLocal();
-        final local = instant
-            .toIso8601String()
-            .split('.')
-            .first
-            .replaceFirst('T', ' ');
-        expect(find.byTooltip(RegExp('^${RegExp.escape(local)} UTC')), findsOneWidget);
+        final instant = DateTime.parse(supervisor[field] as String);
+        final local = compactLocalTime(context, instant);
+        final offset = instant.toLocal().timeZoneOffset;
+        final hours = offset.inHours.abs().toString().padLeft(2, '0');
+        final minutes = (offset.inMinutes.abs() % 60).toString().padLeft(2, '0');
+        final zone = "UTC${offset.isNegative ? '-' : '+'}$hours:$minutes";
+        expect(find.byTooltip('$local $zone'), findsOneWidget);
       }
       expect(
         find.text(supervisor['note'] as String? ?? 'No report provided'),

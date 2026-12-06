@@ -51,7 +51,11 @@ Rotate a live terminal to landscape for full-screen output. Tap the terminal to 
 
 Choose **Team members** on that team’s detail screen to see each member’s role, harness, model and reasoning effort. Missing values show **Unknown**. The app does not show or save charters, prompts, session identifiers or other launch settings.
 
-Open **Campaigns** to see live campaigns first. Overview and Campaigns show a milestone or label by name with its selector kind beside it; unfamiliar selectors remain plain text. **Load more** continues the list. The status chip describes the campaign; **Counts from a live snapshot** or **Counts from a frozen snapshot** describes its figures. The progress bar shows merged issues out of those in scope. The snapshot time is local and is separate from the time the phone refreshed. If a count is missing, the card explains why instead of drawing a zero-percent bar. The app reads only the campaign list; it does not fetch GitHub data or request a new snapshot.
+Open **Campaigns** to see live campaigns first. Overview and Campaigns show a milestone or label by name with its selector kind beside it; unfamiliar selectors remain plain text. **Load more** continues the list. The status chip describes the campaign; **Counts from a live snapshot** or **Counts from a frozen snapshot** describes its figures. The progress bar shows merged issues out of those in scope. The snapshot time is local and is separate from the time the phone refreshed. If a count is missing, the card explains why instead of drawing a zero-percent bar.
+
+Dates use English month names and local time with the phone’s 12/24-hour setting; localization is a later milestone.
+
+On a **finished** card, choose **View retrospective** to read the stored pace summary and final snapshot measurements. **Not recorded** means the factory has no stored record, not that a read failed. Active and finishing campaigns have no retrospective action. Opening or refreshing a retrospective never requests a snapshot build, a new summary or GitHub data.
 
 A `429` pauses reads across **all** screens for that factory, including manual refresh. The app waits for `Retry-After` (one minute if missing or invalid), up to one hour per refusal. Only the visible screen retries. Other factories have independent waits.
 

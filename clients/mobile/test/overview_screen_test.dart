@@ -9,7 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 import 'package:synth_mobile/read_components.dart';
-import 'package:synth_mobile/read_scaffold.dart' show localStamp;
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'overflow_actions.dart';
 import 'factory_fixture.dart' show quietAttention;
@@ -264,7 +264,8 @@ void main() {
             () => counts(9),
           ]);
         await open(t, transport);
-        final stamp = 'Last successful read: ${localStamp(DateTime.utc(2026, 1, 1, 10))} (local)';
+        final context = t.element(_tile('attention'));
+        final stamp = 'Last successful read: ${compactLocalTime(context, DateTime.utc(2026, 1, 1, 10))} (local)';
         expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
         await t.pump(const Duration(seconds: 5));
         await refreshVisible(t);

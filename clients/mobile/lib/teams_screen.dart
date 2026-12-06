@@ -251,7 +251,7 @@ class _TeamAttentionState extends State<_TeamAttention> {
               key: _anchor,
               icon: Icons.groups_outlined,
               title: '${widget.team.name} · Team #${widget.team.id}',
-              message: '${reason.label}\nSummary valid until ${localStamp(until)} (local).',
+              message: '${reason.label}\nSummary valid until ${compactLocalTime(context, until)} (local).',
               action: 'Hide detail',
               onAction: () => setState(() => _selected = null),
             ),

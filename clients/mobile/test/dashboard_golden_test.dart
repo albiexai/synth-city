@@ -11,6 +11,9 @@ import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
+import 'retrospective_fixture.dart';
+
+const _historyScreens = ['finished_campaign', 'retrospective', 'not_recorded'];
 
 // Use fixed local wall times so timezone differences cannot move card dates.
 final _now = DateTime(2026, 12, 4, 10, 15);
@@ -45,7 +48,26 @@ final class _Seed implements FactoryTransport {
       hasWork = true;
     }
     final stamp = _now.toUtc().toIso8601String();
+    if (_historyScreens.contains(screen) && uri.path == '/api/v1/factory/campaigns') {
+      final finished = uri.queryParameters['status'] == 'finished';
+      return ok({
+        'schema_version': 1, 'generated_at': stamp,
+        'counts': {'live': 0, 'finished': 1}, 'total': finished ? 1 : 0,
+        'has_more': false, 'next_cursor': null,
+        'campaigns': [if (finished) {
+          'id': 9, 'status': 'finished', 'selector': 'milestone:Winter release',
+          'team': {'id': 1, 'name': 'Release crew'},
+          'started_at': _now.subtract(const Duration(days: 6)).toUtc().toIso8601String(),
+          'finished_at': stamp,
+          'source': screen == 'not_recorded' ? null : {'kind': 'frozen', 'as_of': stamp},
+          'in_scope': {'value': screen == 'not_recorded' ? null : 6},
+          'merged': {'value': screen == 'not_recorded' ? null : 6},
+        }],
+      });
+    }
     final snapshot = switch (uri.path) {
+      '/api/v1/factory/campaigns/9/health' => finalHealth(stamp, recorded: screen != 'not_recorded'),
+      '/api/v1/agent-teams/campaigns/9/pace-summary' => storedPace(stamp, recorded: screen != 'not_recorded'),
       '/api/v1/status' => {
         'instance': {'name_configured': true, 'name': 'Atlas Factory'},
       },
@@ -218,6 +240,7 @@ void main() {
         'supervisor',
         'members',
         'campaigns',
+        ..._historyScreens,
         'about',
         'loading',
         'stale',
@@ -234,6 +257,7 @@ void main() {
         'supervisor',
         'members',
         'campaigns',
+        ..._historyScreens,
         'loading',
         'stale',
         'unavailable',
@@ -318,6 +342,24 @@ void main() {
                 expect(find.text('Release coordinator'), findsOneWidget);
                 expect(find.text('Watch terminal'), findsOneWidget);
               }
+            }
+          } else if (_historyScreens.contains(screen)) {
+            await tap(find.byKey(const ValueKey('nav-campaigns')));
+            final open = find.byKey(const ValueKey('open-retrospective-9'));
+            if (screen != 'finished_campaign') {
+              await t.ensureVisible(open);
+              await tap(open);
+              expect(find.text(screen == 'not_recorded' ? 'Not recorded' : '4 of 6 items timed'), findsOneWidget);
+              if (screen == 'retrospective') {
+                // Check the text as well as the pixels: accepting a new golden
+                // must never reintroduce an ambiguous date in either record.
+                for (final prefix in ['As of ', 'Release coordinator · ']) {
+                  expect(find.textContaining('${prefix}Fri, Dec 4, 2026'), findsOneWidget);
+                }
+                expect(find.textContaining(RegExp(r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b')), findsNothing);
+              }
+            } else {
+              expect(open, findsOneWidget);
             }
           } else if (screen == 'campaigns') {
             await tap(find.byKey(const ValueKey('nav-campaigns')));

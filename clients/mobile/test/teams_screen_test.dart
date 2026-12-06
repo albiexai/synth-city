@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/read_components.dart';
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 import 'package:synth_mobile/teams_screen.dart';
 
 import 'factory_fixture.dart' show fixture;
@@ -172,12 +173,11 @@ Future<void> _pull(WidgetTester t, String key) async {
   await t.pumpAndSettle();
 }
 
-String _expectedLocal(String instant) {
+String _expectedLocal(BuildContext context, String instant) {
   final local = DateTime.parse(instant).toLocal();
   String two(int v) => v.toString().padLeft(2, '0');
   final offset = local.timeZoneOffset;
-  return '${local.year}-${two(local.month)}-${two(local.day)} '
-      '${two(local.hour)}:${two(local.minute)}:${two(local.second)} '
+  return '${compactLocalTime(context, local)} '
       'UTC${offset.isNegative ? '-' : '+'}${two(offset.inHours.abs())}:'
       '${two(offset.inMinutes.abs() % 60)}';
 }
@@ -565,7 +565,7 @@ void main() {
         expect(t.widget<Text>(find.text(literal)).data, literal);
       }
       for (final (instant, relative) in [(checked, '6m ago'), (next, 'in 14m')]) {
-        final absolute = _expectedLocal(instant);
+        final absolute = _expectedLocal(t.element(_key('team-detail')), instant);
         expect(find.text(relative), findsOneWidget);
         await t.ensureVisible(find.text(relative));
         await t.pumpAndSettle();

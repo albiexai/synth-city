@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
 import 'campaign_list_controller.dart';
+import 'campaign_retrospective.dart';
 import 'campaign_title.dart';
 import 'factory_client.dart';
 import 'navigation_controls.dart';
@@ -156,6 +157,19 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
               return _CampaignCard(
                 key: ValueKey(campaign.id),
                 campaign: campaign,
+                openRetrospective: campaign.status != CampaignStatus.finished
+                    ? null
+                    : () => Navigator.of(context).push(
+                        mobileRoute<void>(
+                          context,
+                          (_) => CampaignRetrospective(
+                            campaign: campaign,
+                            client: widget.client,
+                            origin: widget.origin,
+                            onSignInRequired: widget.onSignInRequired,
+                          ),
+                        ),
+                      ),
               );
             },
           ),
@@ -202,8 +216,13 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
 }
 
 class _CampaignCard extends StatelessWidget {
-  const _CampaignCard({super.key, required this.campaign});
+  const _CampaignCard({
+    super.key,
+    required this.campaign,
+    required this.openRetrospective,
+  });
   final Campaign campaign;
+  final VoidCallback? openRetrospective;
 
   @override
   Widget build(BuildContext context) {
@@ -234,15 +253,7 @@ class _CampaignCard extends StatelessWidget {
     };
     final source = campaign.source;
     final finished = campaign.finishedAt;
-    final local = MaterialLocalizations.of(context);
-    String date(DateTime instant) {
-      final time = instant.toLocal();
-      final clock = local.formatTimeOfDay(
-        TimeOfDay.fromDateTime(time),
-        alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
-      );
-      return '${local.formatCompactDate(time)}, $clock';
-    }
+    String date(DateTime instant) => compactLocalTime(context, instant);
 
     return ReadCard(
       child: Column(
@@ -275,6 +286,23 @@ class _CampaignCard extends StatelessWidget {
             Text('Finished: ${date(finished)}', style: meta)
           else if (campaign.status == CampaignStatus.finished)
             Text('Finished: date not reported', style: meta),
+          if (openRetrospective != null) ...[
+            const Divider(height: 17),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                key: ValueKey('open-retrospective-${campaign.id}'),
+                onPressed: openRetrospective,
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                icon: const Icon(Icons.history, size: 20),
+                label: Text(
+                  'View retrospective',
+                  semanticsLabel:
+                      'View retrospective for ${CampaignTitle(campaign.selector).name}',
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

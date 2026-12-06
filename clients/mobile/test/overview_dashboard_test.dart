@@ -10,7 +10,7 @@ import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/overview_controller.dart';
 import 'package:synth_mobile/overview_dashboard.dart';
 import 'package:synth_mobile/read_components.dart';
-import 'package:synth_mobile/read_scaffold.dart' show localStamp;
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'factory_fixture.dart';
 import 'overview_campaign_fixture.dart';
@@ -595,9 +595,10 @@ void main() {
       expect(find.text('Observed 3 h ago'), findsOneWidget);
       await t.pump(const Duration(minutes: 2));
       expect(wire.reads, 1, reason: 'Age changes must not cause another read.');
-      final readStamp = 'Last successful read: ${localStamp(read)} (local)';
+      final context = t.element(find.text('Observed 3 h ago'));
+      final readStamp = 'Last successful read: ${compactLocalTime(context, read)} (local)';
       final observationStamp =
-          'Observation time: ${localStamp(wire.observed)} (local)';
+          'Observation time: ${compactLocalTime(context, wire.observed)} (local)';
       expect(find.semantics.byLabel('Read 2 min ago. $readStamp'), findsOne);
       expect(
         find.semantics.byLabel('Observed 3 h ago. $observationStamp'),
