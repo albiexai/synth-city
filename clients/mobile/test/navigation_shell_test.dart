@@ -128,6 +128,12 @@ void main() {
     };
     await _open(t, wire);
     final reason = find.text('Workspace release overdue · #48');
+    final traversal = t.semantics.simulatedAccessibilityTraversal()
+        .map((node) => node.getSemanticsData().label).join('\n');
+    expect(traversal, matches(RegExp(
+      'Observed just now.*Needs you.*Needs attention.*Why it needs you.*Workspace release overdue',
+      dotAll: true,
+    )));
     final tap = find.ancestor(of: reason, matching: find.byType(TextButton));
     await t.ensureVisible(reason);
     expect(t.getSize(tap).shortestSide, greaterThanOrEqualTo(48));
