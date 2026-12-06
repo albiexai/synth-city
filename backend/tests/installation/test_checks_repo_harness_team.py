@@ -195,7 +195,7 @@ async def test_dedicated_harness_uses_agent_home_contextvar(database, tmp_path, 
 
     rows = by_subject(await harnesses._login(context(database, tmp_path, "dedicated")))
 
-    assert homes == [agent_home, agent_home] and _scope_home.get() is None
+    assert homes == [agent_home] * 4 and _scope_home.get() is None  # readability precheck and verdict, per provider
     assert (rows["provider:claude-code"].state, rows["provider:codex-cli"].state) == ("pass", "pass")
     pi = rows["provider:pi-cli"]  # a provider whose paths do not follow the scope stays unknown
     assert (pi.state, pi.evidence) == ("unknown", {"reason": "agent home not readable through the scope context"})
@@ -234,6 +234,71 @@ async def test_dedicated_reads_the_agent_home_not_the_controllers(database, tmp_
     [row] = await check(context(database, tmp_path, "dedicated"))
 
     assert (row.subject, row.state) == (f"provider:{provider}", "fail")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads every mode")
+@pytest.mark.parametrize(("provider", "check", "relative", "content", "missing", "readable"), [
+    ("claude-code", "_login", ".claude/.credentials.json", {}, "unknown", "pass"),
+    ("codex-cli", "_login", ".codex/auth.json", {}, "unknown", "pass"),
+    ("antigravity-cli", "_login", ".gemini/antigravity-cli/cache/onboarding.json", {"onboardingComplete": True},
+     "fail", "pass"),
+    ("claude-code", "_agent_mail", ".claude/settings.json", {}, "fail", "fail"),
+    ("muse-cli", "_agent_mail", ".config/muse/settings.json", {}, "fail", "fail"),
+    ("antigravity-cli", "_agent_mail", ".gemini/config/mcp_config.json", {}, "fail", "fail"),
+])
+async def test_dedicated_unreadable_evidence_is_unknown(database, tmp_path, monkeypatch, provider, check, relative,
+                                                        content, missing, readable):
+    """V1 on #2110: denied access proves neither a login nor a missing installation; a missing file still does."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    for variable in ("CODEX_HOME", "MUSE_CONFIG_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+    dedicated_agent(monkeypatch, agent)
+    await team(database, (provider, "builder", None))
+    evidence = agent / relative
+
+    async def outcome():
+        [row] = await getattr(harnesses, check)(context(database, tmp_path, "dedicated"))
+        assert row.subject == f"provider:{provider}"
+        return row.state, row.evidence.get("reason")
+
+    state, reason = await outcome()
+    assert state == missing and reason != "permission denied"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(json.dumps(content), encoding="utf-8")
+    assert (await outcome())[0] == readable
+    try:
+        evidence.chmod(0)
+        assert await outcome() == ("unknown", "permission denied")
+        evidence.chmod(0o600)
+        evidence.parent.chmod(0)  # the file is there, but its folder cannot be searched
+        assert await outcome() == ("unknown", "permission denied")
+    finally:
+        evidence.parent.chmod(0o700)
+        evidence.chmod(0o600)
+
+
+@pytest.mark.asyncio
+async def test_one_providers_malformed_evidence_keeps_its_siblings(database, tmp_path, monkeypatch):
+    """V1 on #2110: a malformed Muse MCP entry is an unknown for Muse alone; Codex keeps its own reading."""
+    from app.services import agent_mail_install_service as mail
+    agent = tmp_path / "agent"
+    settings_file = agent / ".config/muse/settings.json"
+    settings_file.parent.mkdir(parents=True)
+    settings_file.write_text(json.dumps({"mcpServers": {mail.MCP_SERVER_NAME: {"args": None}}}), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    monkeypatch.delenv("MUSE_CONFIG_DIR", raising=False)
+    dedicated_agent(monkeypatch, agent)
+    await team(database, ("codex-cli", "builder", None), ("muse-cli", "reviewer", None))
+
+    rows = await harnesses._agent_mail(context(database, tmp_path, "dedicated"))
+
+    assert sorted((row.subject, row.state, row.evidence.get("reason")) for row in rows) == [
+        ("provider:codex-cli", "unknown", "requires running as the agent user"),
+        ("provider:muse-cli", "unknown", "TypeError"),
+    ]
 
 
 @pytest.mark.asyncio
