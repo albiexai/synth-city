@@ -121,9 +121,16 @@ class MailDeliveryIntegrityError(RuntimeError):
 
 
 class MailWakeError(ValueError):
-    def __init__(self, code: str, *, status_code: int = 409):
+    def __init__(
+        self, code: str, *, status_code: int = 409, wake_attempted: bool | None = None
+    ):
         self.code = code
         self.status_code = status_code
+        self.wake_attempted = (
+            code not in {"wake_target_unbound", "inbox_empty"}
+            if wake_attempted is None
+            else wake_attempted
+        )
         super().__init__(code)
 
 
@@ -2157,14 +2164,15 @@ class AgentMailService:
         return self._nudge_from_sessions(observed, registered, member, now)
 
     def _nudge_from_sessions(self, observed, registered, member, now):
-        """Apply the unchanged wake rules to an already loaded read snapshot."""
+        """Resolve a wake target from an already loaded read snapshot."""
         member_id = member.id
+        observation_cutoff = now - timedelta(seconds=OBSERVED_TTL_SECONDS)
+
         def matching_bindings(pane: MailAgentSession) -> list[MailAgentSession]:
             if (
                 pane.mailbox_status != "observed"
                 or pane.pid is None
                 or not pane.pane_id
-                or pane.last_seen_at < now - timedelta(seconds=OBSERVED_TTL_SECONDS)
             ):
                 return []
             matches = []
@@ -2202,17 +2210,34 @@ class AgentMailService:
                     matches.append(binding)
             return matches
 
-        matched = [(pane, matching_bindings(pane)) for pane in observed]
+        matched = [
+            (pane, matching_bindings(pane))
+            for pane in observed
+            if pane.last_seen_at >= observation_cutoff
+        ]
         if any(len(bindings) > 1 for _, bindings in matched):
             raise MailWakeError("wake_target_ambiguous")
         candidates = [pane for pane, bindings in matched if bindings and bindings[0].wake_enabled]
-        if len(candidates) != 1:
-            if not candidates and any(bindings for _, bindings in matched):
-                raise MailWakeError("wake_opted_out")
-            raise MailWakeError(
-                "wake_target_ambiguous" if candidates else "wake_target_unbound"
-            )
-        return candidates[0]
+        if len(candidates) > 1:
+            raise MailWakeError("wake_target_ambiguous")
+        if candidates:
+            return candidates[0]
+        if any(bindings for _, bindings in matched):
+            raise MailWakeError("wake_opted_out")
+
+        # Expired observations can explain a refusal after fresh targets have been considered.
+        expired_matches = [
+            bindings
+            for pane in observed
+            if pane.last_seen_at < observation_cutoff
+            if (bindings := matching_bindings(pane))
+        ]
+        if (
+            all(len(bindings) == 1 for bindings in expired_matches)
+            and sum(bindings[0].wake_enabled for bindings in expired_matches) == 1
+        ):
+            raise MailWakeError("wake_target_stale", wake_attempted=False)
+        raise MailWakeError("wake_target_unbound")
 
     async def set_wake_enabled(
         self,
@@ -2660,7 +2685,7 @@ class AgentMailService:
                 result = await self._wake_member(db, member_id, now, source="external_delivery")
             except MailWakeError as exc:
                 results[member_id] = {
-                    "wake_attempted": exc.code not in {"wake_target_unbound", "inbox_empty"},
+                    "wake_attempted": exc.wake_attempted,
                     "wake_succeeded": False,
                     "wake_error": exc.code,
                 }
