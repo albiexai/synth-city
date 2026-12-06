@@ -61,6 +61,11 @@ def _requests(preset_id: int, config_file: Path, new_team: str) -> tuple[Request
     return (
         RequestCase("GET", "/cc-bridge/token?target=__baseline_no_pane__&purpose=interactive", None,
                     (_OK, _MISSING, _WRONG, _UNCONFIGURED)),
+        RequestCase("PATCH", "/agent-mail/sessions/-1/wake-participation",
+                    {"wake_enabled": False, "reason": "baseline_probe"},
+                    (Outcome(404, "session_not_found"), _MISSING, _WRONG, _UNCONFIGURED)),
+        RequestCase("POST", "/agent-teams/github-work-items/-1/abandon", {"reason": "single-user baseline"},
+                    (Outcome(404, "GitHub work item not found"), _MISSING, _WRONG, _UNCONFIGURED)),
         RequestCase("PUT", f"/agent-teams/presets/{preset_id}/dispatch-pause",
                     {"paused": True, "reason": "single-user baseline"},
                     (Outcome(200, audit=(("operator", "api"),)), _MISSING, _WRONG, _UNCONFIGURED)),
@@ -195,7 +200,7 @@ def test_on_database_copy(tmp_path):
         database = baseline_home / "baseline.db"
         with closing(sqlite3.connect(source_uri, uri=True)) as original, closing(sqlite3.connect(database)) as copy:
             original.backup(copy)
-        subprocess.run(
+        result = subprocess.run(
             [sys.executable, "-m", "tests.users.test_single_user_unchanged"],
             cwd=baseline_home,
             env={
@@ -205,10 +210,16 @@ def test_on_database_copy(tmp_path):
                 "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
                 "PYTHONDONTWRITEBYTECODE": "1",
             },
-            check=True,
             capture_output=True,
+            text=True,
             timeout=90,
         )
+        if result.returncode:
+            # A real database backup can contain private values. Report the
+            # fixed credential-case label without exposing raw child output.
+            labels = {f"Baseline assertion failed for {mode}." for mode in _CREDENTIAL_CASES}
+            diagnostic = next((line for line in result.stderr.splitlines() if line in labels), None)
+            pytest.fail(diagnostic or f"SQLite-copy baseline exited with status {result.returncode}.", pytrace=False)
 
 
 async def _run_copied_baseline():
@@ -227,8 +238,12 @@ async def _run_copied_baseline():
 
         try:
             await init_db()
-            for credential_case in _CREDENTIAL_CASES.values():
-                await _check_operator_key(credential_case, engine, baseline_home)
+            for mode, credential_case in _CREDENTIAL_CASES.items():
+                try:
+                    await _check_operator_key(credential_case, engine, baseline_home)
+                except (AssertionError, pytest.fail.Exception):
+                    print(f"Baseline assertion failed for {mode}.", file=sys.stderr)
+                    raise
         finally:
             await engine.dispose()
 

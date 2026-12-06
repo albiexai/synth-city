@@ -110,10 +110,10 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
 
     # statusline
     ("PUT", "/statusline"): _SETTINGS,
-    ("POST", "/statusline/apply-preset/{preset_id}"): Authority("settings", (("preset", "preset_id"),)),
+    ("POST", "/statusline/apply-preset/{preset_id}"): _SETTINGS,
     ("POST", "/statusline/script"): _SETTINGS,
     ("POST", "/statusline/preview"): _SETTINGS,
-    ("POST", "/statusline/apply-powerline/{preset_id}"): Authority("settings", (("preset", "preset_id"),)),
+    ("POST", "/statusline/apply-powerline/{preset_id}"): _SETTINGS,
 
     # usage
     ("POST", "/usage/cache/invalidate"): _SETTINGS,
@@ -159,7 +159,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "open", reason="Native prompt hooks accept tokenless requests; protected Mail content keeps its existing checks.",
     ),
     ("POST", "/agent-mail/hooks/session-end"): Authority(
-        "open", reason="Native session-end hook uses the existing session identification path.",
+        "open", reason="Tokenless native session-end acts on the session key from the request.",
     ),
     ("POST", "/agent-mail/hooks/input-wait"): Authority(
         "open", reason="Native input-wait hook relies on the kernel-derived pane identity.",
@@ -168,7 +168,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "open", reason="Native pre-tool hook uses the local pane binding to identify the member.",
     ),
     ("POST", "/agent-mail/hooks/post-tool-use"): Authority(
-        "open", reason="Native post-tool hook reports activity through the existing session registration path.",
+        "open", reason="Tokenless native post-tool-use acts on the session key from the request.",
     ),
     ("POST", "/agent-mail/install/claude-code/apply"): _SETTINGS,
     ("POST", "/agent-mail/install/claude-code/uninstall"): _SETTINGS,
