@@ -4,7 +4,7 @@ import pytest
 from datetime import datetime, timedelta
 
 from app.models.database import MailAgentSession, MailTeamMember
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import OBSERVED_TTL_SECONDS, agent_mail_service
 from app.utils import peer_process
 
 from app.models.database import AgentTeamPreset, AgentTeamSlot
@@ -170,8 +170,9 @@ async def test_agent_bridge_mail_projection_matches_same_repo_panes_independentl
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale_observation", [False, True], ids=["mcp", "observation"])
 async def test_agent_bridge_mail_projection_marks_stale_binding_without_mutation(
-    db, monkeypatch
+    db, monkeypatch, stale_observation
 ):
     from app.api.v1.agent_bridge.router import _project_mail_wake_state
 
@@ -204,6 +205,7 @@ async def test_agent_bridge_mail_projection_marks_stale_binding_without_mutation
     )
     db.add(member)
     await db.flush()
+    now = datetime.utcnow()
     observed = MailAgentSession(
         member_id=member.id,
         provider="codex-cli",
@@ -215,7 +217,7 @@ async def test_agent_bridge_mail_projection_marks_stale_binding_without_mutation
         team_preset_id=preset.id,
         team_slot_id=slot.id,
         mailbox_status="observed",
-        last_seen_at=datetime.utcnow(),
+        last_seen_at=now - timedelta(seconds=OBSERVED_TTL_SECONDS + 1) if stale_observation else now,
     )
     observed.wake_enabled = True
     db.add(observed)
@@ -228,7 +230,7 @@ async def test_agent_bridge_mail_projection_marks_stale_binding_without_mutation
             team_preset_id=preset.id,
             team_slot_id=slot.id,
             mailbox_status="connected",
-            last_seen_at=datetime.utcnow() - timedelta(hours=2),
+            last_seen_at=now if stale_observation else now - timedelta(hours=2),
             capability_token_hash=agent_mail_service.hash_capability_token("stale-secret"),
             bound_pane_pid=8000,
             bound_pane_proc_start="old-start",
@@ -253,7 +255,7 @@ async def test_agent_bridge_mail_projection_marks_stale_binding_without_mutation
     assert projected[0]["mail_wake_reason"] == "wake_target_stale"
     assert projected[0]["agent_status"]["session_state"] == "online"
     assert projected[0]["agent_status"]["wake_state"] == "cannot_wake"
-    assert projected[0]["agent_status"]["wake_reason"] == "wake_target_unbound"
+    assert projected[0]["agent_status"]["wake_reason"] == "wake_target_stale"
     assert projected[0]["mail_mcp_session_id"] is None
     assert projected[0]["mail_wake_target"] is None
     assert observed.last_seen_at == before
