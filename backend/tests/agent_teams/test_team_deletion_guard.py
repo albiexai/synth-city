@@ -25,6 +25,7 @@ from app.models.database import (
     MailTeamMember, TeamGithubScope,
 )
 from app.services.agent_team_service import TeamDeletionConflictError, agent_team_service
+from app.services.user_bootstrap import ensure_bootstrap_admin
 
 
 pytestmark = pytest.mark.asyncio
@@ -571,6 +572,8 @@ async def test_acquisition_cannot_slip_between_guard_and_cascade(fresh_store, ca
 @pytest.mark.invariant
 async def test_busy_api_returns_safe409_without_sync(fixture_store):
     maker, ids = fixture_store
+    async with maker.begin() as db:
+        await ensure_bootstrap_admin(await db.connection())
     async with maker() as writer:
         await writer.execute(text("BEGIN IMMEDIATE"))
         async with api_client(maker) as client:

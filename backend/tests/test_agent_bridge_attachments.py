@@ -153,16 +153,44 @@ async def test_pane_writes_require_an_admin_when_the_team_is_unresolved(client, 
         return principal.Principal(user_id=1, role="member", credential="emergency_key", via="api")
 
     monkeypatch.setattr(principal, "PRINCIPAL_SOURCES", [member_source])
-    def forbid_kill(**kwargs):
-        pytest.fail("A refused write must not call the pane handler")
-
-    monkeypatch.setattr("app.api.v1.agent_bridge.router.kill_session", forbid_kill)
     base = "/api/v1/agent-bridge/sessions/snazzyemail:0.0"
     token = {"X-Synth-City-Terminal-Token": await _token(client)}
     paste = await client.post(f"{base}/attachments/1/paste", json={"submit": False}, headers=token)
-    kill = await client.delete(base)
-    for response in (paste, kill):
-        assert (response.status_code, response.json()["detail"]["code"]) == (403, "not_team_director")
+    assert (paste.status_code, paste.json()["detail"]["code"]) == (403, "not_team_director")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("bridge", "kill_handler", "member_refusal"), [
+    ("agent-bridge", "app.api.v1.agent_bridge.router.kill_session", "not_team_director"),
+    ("cc-bridge", "app.services.cc_bridge.spawn.kill_session", "admin_required"),
+])
+async def test_pane_deletion_checks_user_role(client, monkeypatch, bridge, kill_handler, member_refusal):
+    role = "member"
+
+    async def session_source(request, db):
+        # A synthetic credential source exercises the role without an operator key.
+        return principal.Principal(user_id=1, role=role, credential="test_session", via="api")  # type: ignore[arg-type]
+
+    calls = []
+
+    def kill_session(*, session_name, cleanup_worktree):
+        calls.append((session_name, cleanup_worktree))
+        return {"success": True}
+
+    monkeypatch.setattr(principal, "PRINCIPAL_SOURCES", [session_source])
+    monkeypatch.setattr(kill_handler, kill_session)
+    path = f"/api/v1/{bridge}/sessions/synthetic:0.0"
+
+    refused = await client.delete(path)
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (403, member_refusal)
+    assert calls == []
+
+    role = "admin"
+    accepted = await client.delete(path, params={"cleanup_worktree": "true"})
+    assert accepted.status_code == 200
+    assert accepted.json() == {"success": True}
+    assert calls == [("synthetic:0.0", True)]
 
 
 @pytest.mark.invariant

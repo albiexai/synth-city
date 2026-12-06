@@ -627,6 +627,7 @@ def _assert_recovery_exposure(routes, expected):
 def test_operator_only_actions_are_not_exposed_to_the_leader():
     import inspect
     from app.api.v1 import factory_delivery
+    from app.api.v1.route_authority import ROUTE_AUTHORITY
     from app.main import app
     from mcp_shim import agent_mail_server as shim
     names = {n for n in dir(shim) if n.startswith("synth_city_leader_")}
@@ -637,17 +638,22 @@ def test_operator_only_actions_are_not_exposed_to_the_leader():
         assert forbidden not in source  # no policy, limit or approval setter is reachable from the Leader service
     # The exact recovery routes and lease context read the app exposes, all behind the Leader session guard.
     _assert_recovery_exposure(app.routes, RECOVERY_ROUTES)
-    # The test must have looked at the operator-protected group: every delivery route is among the effective routes,
-    # under the agent-teams prefix, and depends on require_operator.
     effective = _effective_routes(app.routes)
     assert all(_depends_on(dependant, "mail_session") for path, _, dependant in effective if RECOVERY in path)
     delivery = [route for route in factory_delivery.router.routes if getattr(route, "methods", None)]
-    assert delivery
+    assert {route.path for route in delivery if route.methods == {"PATCH"}} == {
+        "/github-scopes/{scope_id}/delivery-policy",
+        "/github-work-items/{item_id}/delivery-policy",
+    }
     for route in delivery:
         full = f"{settings.api_v1_prefix}/agent-teams{route.path}"
         matches = [dependant for path, methods, dependant in effective if path == full and methods == frozenset(route.methods)]
         assert matches, full
-        assert all(_depends_on(dependant, "require_operator") for dependant in matches), full
+        if route.methods == {"PATCH"}:
+            assert ROUTE_AUTHORITY["PATCH", full].holder == "team_director"
+            assert all(_depends_on(dependant, "require_route_authority") for dependant in matches), full
+        else:
+            assert all(_depends_on(dependant, "require_operator") for dependant in matches), full
 
 
 # --- nested routes: the same assertion, run on small trees built with the real include_router --------------------

@@ -166,7 +166,10 @@ async def test_cancellation_requires_operator_and_explicit_confirmation(review_d
             operator = {"X-Synth-City-Operator-Token": "review-operator"}
             body = {"cancel": True, "dispatch_nonce": f.nonce, "reason": "safe recovery"}
             assert (await client.post(path, json=body)).status_code == 401
-            assert (await client.post(path, headers={"X-Synth-City-Session-Token": f.tokens[1]}, json=body)).status_code == 401
+            refused = await client.post(path, headers={"X-Synth-City-Session-Token": f.tokens[1]}, json=body)
+            assert (refused.status_code, refused.json()["detail"]["code"]) == (
+                403, "director_action_not_via_mail",
+            )
             assert (await client.post(path, headers=operator, json={**body, "cancel": False})).status_code == 422
             assert (await client.post(path, headers=operator, json={**body, "reason": "  "})).status_code == 400
             response = await client.post(path, headers=operator, json=body)
