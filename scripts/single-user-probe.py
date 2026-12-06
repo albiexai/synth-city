@@ -67,9 +67,13 @@ READ_ALLOWLIST = frozenset({
 })
 
 _PARAMETER = re.compile(r"\{([^}:]+)(?::[^}]*)?\}")
-# A recognised machine code (operator_token_required, invalid_filter, ...). Any other detail is free text and is dropped:
-# the output keeps codes only, never server-written sentences.
-_DETAIL_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# The public detail codes the probe may record: the plan's refusal codes (Global Constraints and step 1's guards) and
+# the factory read codes of the allowlisted routes. Any other detail, even one shaped like a code, is dropped.
+KNOWN_DETAIL_CODES = frozenset({
+    "operator_token_unconfigured", "operator_token_required", "operator_token_invalid",
+    "director_action_not_via_mail", "director_confirmation_required", "admin_required", "not_team_director",
+    "invalid_filter", "resource_not_found",
+})
 # Headers that would carry a credential the probe must never send, explicitly or by default.
 _CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
 
@@ -131,7 +135,7 @@ def require_clean_client(client: httpx.AsyncClient) -> None:
 def detail_code(detail) -> str | None:
     if isinstance(detail, dict):
         detail = detail.get("code")
-    return detail if isinstance(detail, str) and _DETAIL_CODE.fullmatch(detail) else None
+    return detail if isinstance(detail, str) and detail in KNOWN_DETAIL_CODES else None
 
 
 async def _get(client: httpx.AsyncClient, method: str, url: str, headers: dict) -> httpx.Response:

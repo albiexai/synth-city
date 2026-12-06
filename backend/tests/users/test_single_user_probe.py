@@ -260,28 +260,31 @@ async def test_probe_sends_no_implicit_credentials():
 def test_probe_output_keeps_codes_only(capsys):
     """V1 on #2120: a server-written sentence never reaches the JSON results or the CLI refusal."""
     marker = "PRIVATE-PROBE-MARKER-7f3a"
+    shaped = "private_probe_marker_7f3a"  # looks like a machine code but is not a public one (V1 on #2120)
 
-    async def run():
-        async with httpx.AsyncClient(transport=_fake_server([], route_detail=f"{marker} leaked a sentence"),
+    async def run(detail):
+        async with httpx.AsyncClient(transport=_fake_server([], route_detail=detail),
                                      base_url="http://localhost") as client:
             return await probe.run_probe(client, _fake_table())
 
-    output = asyncio.run(run())
-    assert marker not in json.dumps(output)
-    assert {row["detail_code"] for row in output["results"]} == {None}
-    assert output["preflight"]["detail_code"] == "operator_token_required"
+    for detail in (f"{marker} leaked a sentence", shaped):
+        output = asyncio.run(run(detail))
+        assert marker not in json.dumps(output) and shaped not in json.dumps(output)
+        assert {row["detail_code"] for row in output["results"]} == {None}
+        assert output["preflight"]["detail_code"] == "operator_token_required"  # a recognised code survives
 
     made, real_client = [], httpx.AsyncClient
+    for detail in (f"{marker} refused", shaped):
+        def client_factory(**options):
+            made.append(options)
+            return real_client(transport=_fake_server([], preflight_detail=detail), **options)
 
-    def client_factory(**options):
-        made.append(options)
-        return real_client(transport=_fake_server([], preflight_detail=f"{marker} refused"), **options)
-
-    with patch.object(probe.httpx, "AsyncClient", client_factory):
-        assert probe.main(["--base-url", "http://127.0.0.1:8000"]) == 2
-    printed = capsys.readouterr()
-    assert marker not in printed.out + printed.err and "401 None" in printed.err
-    assert made and made[0]["trust_env"] is False  # no .netrc or proxy credentials from the environment
+        with patch.object(probe.httpx, "AsyncClient", client_factory):
+            assert probe.main(["--base-url", "http://127.0.0.1:8000"]) == 2
+        printed = capsys.readouterr()
+        assert marker not in printed.out + printed.err and shaped not in printed.out + printed.err
+        assert "401 None" in printed.err
+    assert made and all(options["trust_env"] is False for options in made)  # no .netrc or proxy credentials
 
 
 def test_probe_loads_the_table_without_settings(tmp_path):
