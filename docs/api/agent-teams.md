@@ -2,6 +2,8 @@
 
 Albiex Synth City saved rosters launch or reuse local Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, Pi, Muse Code, and isolated `oh-my-pi` sessions (`Antigravity CLI` is blocked for factory team slots; `oh-my-pi` is restricted to isolated loopback-stub trials).
 
+*(Campaign lifecycle, finish, freeze, pace summary, Director ask, and campaign design review endpoints mounted under `/api/v1/agent-teams` are documented separately in the [Campaigns API](/api/campaigns).)*
+
 Response timestamps identify UTC with `Z` or `+00:00`. The JSON serializer leaves stored datetimes unchanged.
 Send the returned timestamp unchanged in `expected_updated_at` or `expected_leased_at`.
 Those two confirmation fields preserve the instant when they decode a UTC or non-UTC offset.
@@ -145,6 +147,15 @@ PUT /api/v1/agent-teams/presets/{preset_id}/leader
 
 Sets the team's explicit `leader_slot_id`. It needs the operator token. `expected_leader_slot_id` (nullable) and `expected_updated_at` must match the current team; `reason` has 1–500 characters. An absent team returns 404 `{"code": "team_not_found"}`. A stale expectation or a guard refusal returns 409 with its `code` and records a rejected audit event; the Leader stays unchanged. Slot order and Role text never select the Leader.
 
+### Supervisor Binding, Dispatch Pause, and Team Work Settings
+
+| Method and path | Access | Behavior |
+| --- | --- | --- |
+| `GET /api/v1/agent-teams/presets/{preset_id}/supervisor` | Operator token | Returns `SupervisorReportObservation` for the team's bound external Supervisor actor |
+| `PUT /api/v1/agent-teams/presets/{preset_id}/supervisor` | Director action | Binds or clears (`actor_id`: positive int or `null`) the team's Supervisor with optional `grace_seconds` (`>= 1`) and optional paired compare-and-set fields `expected_binding_version` + `expected_team_context_key` (`409` on mismatch; `extra="forbid"`) |
+| `PUT /api/v1/agent-teams/presets/{preset_id}/dispatch-pause` | Director action | Pauses or resumes team dispatch (`{"paused": bool, "reason": "..."}`, `reason` 1–500 chars, strict typing, `extra="forbid"`) |
+| `GET /api/v1/agent-teams/presets/{preset_id}/work-settings` | Operator token | Returns `overrides`, server `defaults`, attributed `history` (`limit` 1–100 default `25`, optional `before_id`), and `next_before_id` for the 7 team-level timing/summary settings |
+
 ## Slots
 
 ```http
@@ -237,7 +248,7 @@ The existing `description` supplies the outcome. Completion conditions stay in t
 `GET /api/v1/agent-teams/presets/{preset_id}/summary` returns one observation for the team card.
 It returns the outcome, parent link, existing attention signals, human actions, remaining effort, and next actors.
 The `description` field supplies the outcome text. No `outcome` or `done_when` field is added.
-`supervisor` stays `none` until #549 supplies the supervisor contract.
+`supervisor` stays `"none"` for legacy wire compatibility; bound Supervisor telemetry is returned in `supervisor_observation`.
 `hold_code` uses the existing HOLD and recovery-only check.
 Attention uses existing recovery actions, recorded owner escalations, and recorded observation pauses.
 This read creates no monitor, dispatch action, approval, resume authority, or owner contact.
@@ -369,7 +380,10 @@ Existing MCP server processes must reload to expose the new preparation tools. T
 
 ```http
 POST /api/v1/agent-teams/presets/{preset_id}/plan-launch
+POST /api/v1/agent-teams/presets/{preset_id}/launch/plan
 ```
+
+*(Note: `/launch/plan` is a compatibility alias hidden from the OpenAPI schema with identical behavior and authorization to `/plan-launch`.)*
 
 ```json
 {
@@ -454,6 +468,9 @@ remain under their existing repository workflows.
 
 | Route | Behavior |
 | --- | --- |
+| `GET /api/v1/agent-teams/presets/{preset_id}/terminal-revisions` | Lists bounded inconsistent non-terminal revisions on terminal work items (`revisions` with `context_sha256` and `proposed_status`, plus `truncated` and `updated_at`) without exposing nonces or leases. |
+| `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/terminal-revisions/{revision_id}/reconcile` | Reconciles one inspected terminal revision (`operation_id`, 64-char lowercase `expected_context_sha256`, `reason` 1–240 chars; `409 terminal_revision_replay_conflict` or `terminal_revision_context_changed`). |
+| `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/merge-accepted-delivery` | Merges an independently accepted delivery bound to `expected_head_sha` (40-char lowercase hex, `extra="forbid"`, 45s timeout; `409 accepted_delivery_evidence_unavailable` or `accepted_delivery_context_changed`). |
 | POST `/api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/accepted-source-imports` | Records one accepted-source import for the item. Inconclusive evidence returns 409 `source_import_evidence_inconclusive`; a changed context returns 409 `source_import_context_changed`; another refusal returns 409 with its reason. The original owner, work item scope, baseline and budgets remain. |
 | GET `/api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/accepted-source-imports` | Lists at most 64 recorded imports, with `truncated` when more exist. |
 | GET `/api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/observation-pauses` | Lists the latest 20 recorded owner observation pauses. |
@@ -576,8 +593,43 @@ These routes need the operator token, unless a row says otherwise.
 
 | Route | Behavior |
 | --- | --- |
+| `GET /api/v1/agent-teams/presets/{preset_id}/github-scopes` | Public read. Lists configured GitHub repository scopes for the team preset. |
+| `POST /api/v1/agent-teams/presets/{preset_id}/github-scopes` | Director action. Adds a GitHub repository scope to the team preset. |
+| `DELETE /api/v1/agent-teams/github-scopes/{scope_id}` | Operator token (`204 No Content`). Deletes a repository scope. |
+| `PATCH /api/v1/agent-teams/github-scopes/{scope_id}/continuation-policy` | Director action. Updates `continuation_enabled`, `max_continuation_revisions`, `max_continuation_failed_heads`, `max_failed_heads_per_revision` (`<= max_continuation_failed_heads`), `max_scope_paths`, and `max_scope_commands` (all integer limits `>= 1`). |
 | GET `/api/v1/agent-teams/github-scopes/{scope_id}/activation-readiness` | Read only. Returns `status` (`ready` or `blocked`), `observed_at` and `blockers`. The blockers cover the bound Leader, the owner of each slot and the Agent Mail session of each member. It does not check workspaces or GitHub access. |
+| `GET /api/v1/agent-teams/github-scopes/{scope_id}/workspaces` | Operator token. Lists registered primary and worktree dispatch workspaces for the repository scope. |
 | GET `/api/v1/agent-teams/github-scopes/{scope_id}/workspaces/readiness` | Read only. Returns the `workspaces` of the repository scope and the `waiting_items` that wait for one. |
+| `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces` | Operator token (`201 Created`). Registers a workspace (`path`, `kind`: `worktree` default or `primary`, optional `dispatchable`, `enabled` default `true`). Returns `409` on duplicate path or invalid worktree. |
+| `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/reprobe` | Operator token. Resets and re-enables an unleased worktree workspace (`409` if leased, `primary`, incomplete automatic provisioning, or reset failure). |
 | POST `/api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` | Frees a leased dispatch workspace. The body has `force` (`true`), `expected_leased_at`, a `reason` and an optional `requested_by`. A lease time that is not current returns 409 and names the current state. A workspace that is not leased returns 409 `workspace_not_leased`. The response has the workspace, `released_item_id`, `discarded_paths` and `unpushed_commits`. |
+| `GET /api/v1/agent-teams/github-recovery-gate/active` | Public read. Returns `{"active": bool}` indicating whether the scheduler is in recovery-only mode. |
+| `GET /api/v1/agent-teams/github-recovery-gate` | Operator token. Returns recovery-only mode status plus active target details (`scope_id`, `work_item_id`, `pr_number`, `dispatch_nonce`, `head_ref`, `identity_matches`, `scheduler_running`, `job_scheduled`). |
+| `GET /api/v1/agent-teams/configuration-observation` | Operator token. Read-only bounded bulk snapshot (`observed_at`, `complete`, `presets`, `incomplete_presets`, `scopes`) for cross-team overlap review. |
+| `POST /api/v1/agent-teams/git-credential` | Loopback-only (`403 loopback_required` otherwise). Mints a short-lived repository-scoped GitHub App credential (`{"username", "password"}`) for `https://github.com` after validating `workspace_token`, repository match, and kernel-derived tmux pane ownership (`501 app_auth_not_available` if not App-auth; `503 app_auth_unconfigured` if unconfigured). |
+| `GET /api/v1/agent-teams/github-scopes/{scope_id}/coordination` | Public read (`Cache-Control: no-store`). Returns current backlog coordination summary for the scope. |
 | PUT `/api/v1/agent-teams/github-scopes/{scope_id}/coordination-policy` | Sets the coordination policy of the repository scope. The body has `expected_version`, `enabled` (default `false`), `issue_numbers` (at most 32 positive numbers, no repeats), `fallback_seconds` (300 to 86400, default 1800) and `max_daily_requests` (1 to 48, default 12). A stale version returns 409 `coordination_policy_changed`. |
+| `GET /api/v1/agent-teams/github-scopes/{scope_id}/coordination-request` | Operator token or current Leader Mail session (`Cache-Control: no-store`). Returns the active coordination request and snapshot token for assessment. |
+| `POST /api/v1/agent-teams/github-scopes/{scope_id}/coordination-assessments` | Current Leader Mail session (`require_mail_session`). Submits a `CoordinationAssessment` (`generation`, `request_sequence`, optional `snapshot_token`, `entries` 1–32 with at most 16 unique human actions across at most 8 PRs; `409 backlog_unavailable` on upstream timeout/error). |
+| `POST /api/v1/agent-teams/github-scopes/{scope_id}/owner-followups` | Mail session (`require_mail_session`, `Cache-Control: no-store`, 9s timeout). Submits an `OwnerFollowupRequest` (`work_item_id`, `action`: `watch` or `assess`, `reason`: `unfinished_authorized_work` for `watch` or `next_action_arranged`/`blocked`/`complete` for `assess`, `expected_sequence`, `followup_token`). |
+| `PUT /api/v1/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition` | Operator token or current Leader Mail session. Records a `split` (`part_issue_numbers` 2–32, `reason`) or `waiting` (`dependency_issue_number`, `reason`) display disposition; returns `{"display_state", "audit_event_id"}`. |
+| `GET /api/v1/agent-teams/github-pull-summaries/{scope_id}/{pull_number}` | Current Leader Mail session (`require_mail_session`). Renders generated review and remaining-work blocks for a PR without writing to GitHub (`502 summary_unavailable` on upstream error). |
+| `POST /api/v1/agent-teams/github-pull-summaries/{scope_id}/{pull_number}/publish` | Current Leader Mail session (`require_mail_session`). Writes or refreshes the system-owned PR summary comment (never edits the PR body); returns `{"result", "pull_number"}`. |
 | POST `/api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/finalize-merged` | Settles an item whose PR merged but that the poll cannot settle. With `dry_run` set to `true`, it reads fresh merge evidence and returns the context digest, and it changes nothing. A real call needs `operation_id`, `expected_context_sha256` and a `reason`. A changed context returns 409 `finalize_merged_context_changed`. The current Leader has the same operation under `/api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/finalize-merged`, with a `/preview` route. |
+
+### Work-item dispatch, approvals, continuations, and recovery routes
+
+| Route | Access | Behavior |
+| --- | --- | --- |
+| `GET /api/v1/agent-teams/presets/{preset_id}/github-work-items` | Public read | Lists tracked work items for the preset (`limit` 1–200, default `50`), newest updated first. Omits `dispatch_nonce` and private branch refs containing the nonce. |
+| `POST /api/v1/agent-teams/dispatch-status` | Mail session (`409 tokens_not_enforced` if tokens off) | Reports agent progress/state transitions (`work_item_id`, `status`: `triaging`, `in_progress`, `ack_received`, `blocked`, `pr_opened`, `pr_ready`, `handoff_initiated`, `handoff_accepted`, `handoff_withdrawn`, `continuation_completed`, `diagnostic_completed`, or `workspace_released`, plus status-specific fields such as `pr_number`, `head_ref`, `reassign_to_slot_id`, `lease_token`, `revision`, `dispatch_nonce`, `current_head_sha`, `summary`, `evidence`). Returns `{"work_item_id", "dispatch_status", "escalation_reason", "handoff_state", "pr_number"}`. |
+| `GET /api/v1/agent-teams/github-work-items/{item_id}/approval-requests` | Operator token or same-team Mail session (`Cache-Control: no-store`) | Lists `initial_plan` approval requests for the work item (`limit` 1–200 default `50`, optional `before_id`). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/approval-requests/{request_id}/cancel` | Operator token | Cancels a stranded initial approval request (`{"cancel": true, "dispatch_nonce": "...", "reason": "..."}`, `reason` 1–2000 chars). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/continuation-requests` | Owner Mail session + bound slot | Proposes a bounded continuation (`GithubContinuationProposalCreate`: `dispatch_nonce`, `phase`, `execution_target`, `summary`, `allowed_paths`, `allowed_actions`, `allowed_commands`, `prohibited_actions`, `max_failed_heads`, `tool_fallbacks`, `lease_token`). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/continuation-requests/{request_id}/cancel` | Operator token or requesting Mail session | Cancels a pending continuation request (`404 approval_request_not_found` if absent or not a continuation request). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-revisions/{revision_number}/ack` | Owner Mail session + bound slot | Acknowledges and activates an approved continuation or amendment revision (`{"dispatch_nonce": "...", "lease_token": "..."}`). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-revisions/{revision_number}/checkpoint-release` | Operator token | Releases a recovery checkpoint hold (`{"release": true, "dispatch_nonce": "...", "approval_request_id": N, "stage": "decision" | "ack"}`). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-revisions/{revision_number}/cancel` | Operator token | Cancels an active or submitted scope revision (`{"cancel": true, "dispatch_nonce": "...", "reason": "..."}`, `reason` 1–2000 chars). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/claim-continuation` | Owner Mail session + bound slot (`409 tokens_not_enforced` if tokens off) | Claims continuation authority and binds a leased workspace to the owner's verified tmux pane (`403 bind_unverifiable` if pane binding is absent). |
+| `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/resume-attempt` | Operator token | Resumes a prepared attempt (`{"resume": true, "reassign_to_slot_id": null | N}`). |
+| `POST /api/v1/agent-teams/github-work-items/{work_item_id}/abandon` | Operator token | Escalates an in-flight item (`ready_for_review`, `awaiting_human_review`, `dispatched`, or `verifying`) with optional `{"reason": "..."}` (`409 work_item_not_abandonable` in any other status). |

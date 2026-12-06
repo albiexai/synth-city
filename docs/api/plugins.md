@@ -107,6 +107,26 @@ GET /api/v1/plugins/marketplace/{name}/browse
 GET /api/v1/plugins/marketplace/{marketplace_name}/plugin/{plugin_name}
 ```
 
+### Update Marketplace
+
+```http
+POST /api/v1/plugins/marketplace/{name}/update
+```
+
+Runs `claude plugin marketplace update` (as the controller user) to fetch the latest catalog from the marketplace repository. Returns `400` if the CLI command fails.
+
+### Set Marketplace Auto-Update
+
+```http
+PUT /api/v1/plugins/marketplace/{name}/auto-update
+```
+
+```json
+{ "enabled": true }
+```
+
+Saves the auto-update preference for the named marketplace (`enabled` defaults to `false`). Returns `{"success": true, "name": "...", "auto_update": bool}`.
+
 ### Get All Available
 
 ```http
