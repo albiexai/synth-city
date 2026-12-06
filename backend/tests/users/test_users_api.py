@@ -26,10 +26,11 @@ def acting_as(user_id):
 
 
 @pytest_asyncio.fixture
-async def user_store(tmp_path):
+async def user_store(tmp_path, request):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'users.db'}")
-    event.listen(engine.sync_engine, "connect",
-                 lambda connection, _: configure_sqlite_connection(connection))
+    if getattr(request, "param", True):
+        event.listen(engine.sync_engine, "connect",
+                     lambda connection, _: configure_sqlite_connection(connection))
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     try:

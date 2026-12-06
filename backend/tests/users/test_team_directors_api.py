@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.models.database import AgentTeamPreset, MailAgentSession, MailTeamMember, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
@@ -146,3 +146,23 @@ async def test_preset_creation_assigns_the_acting_user(user_client, user_store, 
     assert roster["created_by_user_id"] == creator.id
     assert [entry["user_id"] for entry in roster["directors"]] == [creator.id]
     assert roster["directors"][0]["added_by_user_id"] == creator.id
+
+
+@pytest.mark.parametrize("user_store", [False], indirect=True)
+async def test_recreated_preset_has_only_its_new_creator_as_director(user_client, user_store):
+    async with user_store.begin() as db:
+        assert await db.scalar(text("PRAGMA foreign_keys")) == 0
+        await seed_user(db, None, "admin", bootstrap=True)
+        previous_director = await seed_user(db, "previous-director")
+        new_creator = await seed_user(db, "new-creator")
+        team = await seed_directed_team(db, previous_director)
+
+    team_path = f"{PRESETS}/{team.id}"
+    assert (await user_client.delete(team_path, headers=OPERATOR)).status_code == 204
+    recreated = await user_client.post(PRESETS, headers=acting_as(new_creator.id), json={"name": "New lifetime"})
+    assert recreated.status_code == 200
+    assert recreated.json()["id"] == team.id
+
+    roster = (await user_client.get(f"{team_path}/directors")).json()
+    assert roster["created_by_user_id"] == new_creator.id
+    assert [entry["user_id"] for entry in roster["directors"]] == [new_creator.id]

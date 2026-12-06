@@ -28,6 +28,7 @@ from app.models.database import (
     GithubWorkspace,
     MailAgentSession,
     MailTeamMember,
+    TeamDirector,
     TeamGithubScope,
 )
 from app.models.schemas import (
@@ -593,6 +594,7 @@ class AgentTeamService:
             )
         await db.execute(delete(AgentTeamLaunch).where(AgentTeamLaunch.preset_id == preset_id))
         await db.execute(delete(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset_id))
+        await db.execute(delete(TeamDirector).where(TeamDirector.preset_id == preset_id))
         await db.delete(preset)
         await db.commit()
 
