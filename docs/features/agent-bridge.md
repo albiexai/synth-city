@@ -1,36 +1,50 @@
-# Agent Bridge
+# Live sessions (Agent Bridge)
 
-Agent Bridge discovers and manages local agent CLIs running inside tmux. It supports mixed Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, and Pi sessions in the same view.
+**Live sessions** (`/agent-bridge`, backed by the Agent Bridge API) discovers and manages local agent CLIs running inside `tmux`. It supports mixed Claude Code, Codex, GitHub Copilot CLI, OpenCode, Pi, Muse Code, Antigravity CLI, and isolated `oh-my-pi` sessions in the same view.
 
 ## Overview
 
-The bridge performs a provider-aware tmux discovery pass and classifies each matching pane as `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, or `omp-cli`. The UI can show all sessions together or filter to one provider.
+The bridge performs a provider-aware `tmux` discovery pass and classifies each matching pane as `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, or `omp-cli` (isolated test instance only). The UI can show all sessions together or filter to one provider.
 
 Session cards include:
 
 - Provider badge
-- tmux target
+- `tmux` target
 - Current working directory
 - Live preview
-- Attach, fullscreen, and kill controls
+- Watch/detach and kill controls (fullscreen, read-only/interactive toggle, and image drag-and-drop/paste live on the attached terminal pane)
 
 Agent Bridge also projects redacted Agent Mail state for each discovered pane: its matched member and repository, whether wake participation is enabled, and a wake state/reason. The state distinguishes wakeable, opted-out, stale, ambiguous, and unbound panes. A wake target is shown only after Agent Mail confirms that the pane has one fresh authenticated MCP binding and is actually wakeable. This projection is read-only; listing sessions does not synchronize observations or trigger a wake. Manual sessions are opted out by default, and only an operator can change participation through the Agent Mail API.
 
-The terminal grid is shared across providers. Read-only and interactive modes work the same way whether the pane is Claude Code, Codex, or Copilot.
+The terminal grid is shared across all supported harnesses. Read-only and interactive modes work the same way across every discovered pane.
 
-Provider filters are explicit:
+Provider filters match the UI filter bar:
 
-- **All agents** — mixed Claude Code, Codex, Copilot, OpenCode, and Pi sessions
+- **All agents** — mixed sessions across all registered harnesses
 - **Claude Code** — Claude Code panes only
 - **Codex** — Codex panes only
-- **Copilot** — GitHub Copilot CLI panes only
-- **OpenCode** — OpenCode CLI panes only
+- **GitHub Copilot CLI** — GitHub Copilot CLI panes only
+- **OpenCode** — OpenCode panes only
 - **Pi** — Pi panes only
-- **oh-my-pi** — oh-my-pi panes only
+- **Muse Code** — Muse Code panes only
+- **oh-my-pi** — `oh-my-pi` panes only *(isolated test instance)*
+- **Antigravity CLI** — Antigravity CLI panes only
 
-When Agent Team sessions are running, Agent Bridge also shows a team filter row. Team filters compose with provider filters, so selecting a team and a provider shows only matching session cards. Selecting a specific team also detaches any open terminal panes that do not belong to that team; it does not auto-attach that team's sessions or kill any tmux sessions. New sessions launched from Agent Bridge remain standalone and are not attached while a specific team filter is active.
+When Agent Team sessions are running, Live sessions also shows a team filter row. Team filters compose with provider filters, so selecting a team and a provider shows only matching session cards. Selecting a specific team also detaches any open terminal panes that do not belong to that team; it does not auto-attach that team's sessions or kill any `tmux` sessions. New sessions launched from Live sessions remain standalone and are not attached while a specific team filter is active.
 
-With a specific team selected, the **Team lanes** action opens a fullscreen vertical-lane layout for that team. Lane mode shows up to four live team sessions side by side, ordered by configured team slot position, without changing the normal grid attachments. Press `Esc` or the exit button to return to the previous grid; if more than four members are live, Agent Bridge shows how many are not displayed.
+The **Team lanes** action opens a fullscreen vertical-lane layout for a team (when **All teams** is active, clicking **Team lanes** opens a **Choose a team** menu first). Lane mode displays a sliding 4-lane window over all live team members ordered by slot position, without changing normal grid attachments. Use the member pill bar, the `‹` / `›` buttons, or `Alt+←` / `Alt+→` to shift the 4-lane window, and use the zoom control (`⤢`) to focus a single lane (press `Esc` once to restore the four lanes and a second time to return to the grid).
+
+## Security and Director key controls
+
+Live terminal streaming runs over a WebSocket PTY relay (`tmux attach-session`) authenticated with single-use 30-second tokens from `/api/v1/agent-bridge/token` (passed via `Sec-WebSocket-Protocol` with same-origin checks when `Origin` is present):
+
+- **Read-only attach and preview** require no Director key.
+- **Interactive terminal mode and killing a session** strictly require the Director key (`X-Synth-City-Operator-Token`); Agent Mail session tokens cannot enable interactive mode or kill sessions.
+- **Spawning a session and pasting image attachments** require the Director key in the UI. Via the API, a qualifying authenticated MCP Mail session may spawn a `plain` session for its own provider in its own repository without launch overrides (other providers, modes, repositories, or overrides return `403 operator_spawn_override_required`), or paste an image attachment into its own bound pane.
+
+## Image attachments
+
+Paste an image from the clipboard or drag and drop an image onto an attached terminal pane to upload it (up to `BRIDGE_ATTACHMENT_MAX_BYTES`, default 10 MiB; retained `BRIDGE_ATTACHMENT_RETENTION_DAYS`, default 7 days) and send a prompt pointing the agent at the saved file path (**Paste reference** or **Paste and submit**). Listing and deleting stored attachments are available through the [Agent Bridge API](/api/agent-bridge) (and listing via `synth_city_list_bridge_attachments`, while agents can attach/paste for their own bound pane via `synth_city_attach_image_to_bridge_session` and `synth_city_paste_bridge_attachment`).
 
 ## Live sessions in Work context
 
@@ -55,39 +69,16 @@ The displayed order is the grid attachment order, the team-lane slot order, or t
 
 ## New Sessions
 
-oh-my-pi supports **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup). Use the exact UUIDv7 or its absolute session-file path for the same workspace. Standalone sessions have their own per-workspace directory. A team session resumes from its own slot. A missing or mismatched file is refused. The stub uses a literal initial prompt and rejects a leading `@`.
+The **New session** dialog starts with a provider choice (requires the Director key when configured) and launches standalone sessions through `POST /api/v1/agent-bridge/sessions` across all registered harnesses:
 
-
-The new session dialog starts with a provider choice.
-
-Claude Code keeps the existing session modes:
-
-- Plain session
-- Worktree session
-- Resume session
-
-Codex CLI supports:
-
-- New session with `codex --cd <directory>`
-- Resume by session id or `--last`
-- Fork by session id or `--last`
-- Model and profile selectors with custom-value fallback
-- Optional sandbox, approval policy, web search, and prompt seed
-
-Dangerous Codex bypass mode is exposed as an explicit advanced option because it disables approval and sandbox protections.
-
-GitHub Copilot CLI supports:
-
-- New sessions with `copilot -C <directory>`
-- Resume by session id or `--continue`
-- Optional model, custom agent, context tier, reasoning effort, plan mode, remote control, prompt seed, and explicit permissive launch flags
-
-Claude Code and Codex support a launch-time platform choice:
-
-- Claude Code: Anthropic or Amazon Bedrock
-- Codex CLI: OpenAI or Amazon Bedrock
-
-For Codex Bedrock sessions, Albiex Synth City passes a per-session Codex config override for `model_provider = "amazon-bedrock"`. Optional AWS region and profile values are passed as process environment variables. Synth City does not collect AWS secret keys or Bedrock bearer tokens; Codex resolves credentials from the existing shell environment or AWS SDK credential chain.
+- **Claude Code:** plain session, worktree session, or resume session; Anthropic or Amazon Bedrock platform (with `bedrock_model`, AWS region, and AWS profile on Bedrock) and skip-permissions in the UI dialog. Non-Bedrock `model`, `reasoning_effort`, and initial `prompt` are supported via `POST /api/v1/agent-bridge/sessions` and Teams slot launches rather than the standalone UI dialog.
+- **Codex CLI:** new session (`codex --cd <directory>`), resume by session ID or `--last`, fork by session ID or `--last`; OpenAI or Amazon Bedrock platform (passing `model_provider = "amazon-bedrock"` and optional AWS region/profile without collecting AWS secrets); model and profile fields, reasoning effort, sandbox, approval policy, web search, prompt seed, and explicit dangerous bypass mode.
+- **GitHub Copilot CLI:** new session (`copilot -C <directory>`), resume by session ID or `--continue`; optional model, custom agent, context tier, reasoning effort, plan mode, remote control, prompt seed, and explicit permissive flags.
+- **OpenCode CLI 2+:** new session or exact `--session <ses_...>` resume (`--standalone`), optional `provider/model`, custom agent, prompt seed, and skip-permissions (`--auto`).
+- **Pi:** new session or resume (use last or exact project-local path/full ID) on OpenRouter with optional model, reasoning effort, and prompt seed.
+- **Muse Code:** standalone plain session in the UI dialog; `muse resume <session id>`, model, reasoning effort, initial prompt, and skip-permissions (`--yolo`) are supported through `POST /api/v1/agent-bridge/sessions` and Teams slot launches rather than the standalone UI dialog.
+- **Antigravity CLI:** standalone new session or exact `--conversation <id>` resume with optional model, reasoning effort, and prompt seed in the UI dialog (`--dangerously-skip-permissions` is supported via `POST /api/v1/agent-bridge/sessions` rather than a standalone UI checkbox).
+- **oh-my-pi (isolated test instance only):** **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), using the exact UUIDv7 or absolute session-file path for the same workspace, with the fixed stub model (`kitstub/stub`, read-only in the UI), optional reasoning effort, and a literal initial prompt (missing or mismatched files are refused, non-stub models fail with `omp_real_provider_unavailable`, and the stub rejects a leading `@`).
 
 ## Terminals when agents run as another user
 
@@ -103,43 +94,25 @@ Albiex Synth City can run its controller and the agents as different OS users. T
 
 The attach command must run without a second pty. In the `sudoers` file, turn `use_pty` off for the agent `tmux` command only, and leave it on for everything else:
 
-```
+```text
 Defaults!<the agent tmux command> !use_pty
 ```
 
 Use the full path of the command that the controller runs through `sudo`. Do not turn `use_pty` off for all commands. Albiex Synth City does not change `sudoers`. The operator does.
 
-Why. The relay terminal is the controlling terminal of the attach process. With `use_pty`, `sudo` then allocates its own pty and must hand it to the agent user, which needs the `CAP_CHOWN` capability. A service that runs with a limited capability set, as the product factory does (no `CAP_CHOWN` and no `CAP_KILL`), cannot do that. `sudo` stops with `unable to allocate pty: Operation not permitted`, and the lane shows the message that names `!use_pty`. Without `use_pty` there is no second pty. The command runs on the relay terminal directly, and the kernel resize reaches it without a signal that `sudo` would have to relay.
-
-### What is verified and what is not
-
-| Check | State |
-|---|---|
-| Real cross-user trial of the first version of this change under the production capability limits, with `use_pty` left on | **Failed.** The lane did not attach: `sudo: unable to allocate pty: Operation not permitted`. The original bug (no resize, and a `sudo: kill(...): Operation not permitted` error in the lane) reproduced on the version before the change. Without the limits, or with `CAP_CHOWN` added, the change resized correctly. |
-| The relay code of this change with `!use_pty` for the attach command, under the production capability limits | **Verified** by the Supervisor's production-capability trial 2 on the parent head `3e15ff09`, in an isolated run with the production capability limits (`setpriv`), a copied wrapper and a temporary command-scoped `!use_pty` rule. The lane resized 83x31, 157x45, 83x31 twice, with no `sudo` text in the lane. In the same run, with `use_pty` left on, the lane did not attach (`sudo` could not allocate its pty), and the version before the change with `!use_pty` failed (`SIGWINCH` not permitted, shown in the lane). So production needs the code change and the `!use_pty` rule. The trial ran on the parent head; the relay code of this change differs from it only by the message text above. |
-| Same user: a real child on a real pty gets every size change, including full screen and back | Verified by automated tests. |
-| A failed attach shows a fixed message (the one that names `!use_pty` when `sudo` could not allocate its pty, the generic one otherwise), with no raw `sudo` or exception text in the lane or the browser | Verified by automated tests with a stand-in attach program. |
-| An automated test with real `sudo`, a disposable agent user and the production capability limits, on a GitHub-hosted runner | **Added by follow-up #880 as the dedicated hosted job "Hosted real-sudo attach" (`ubuntu-24.04`).** Before the test runs, the job attests that the runner's `sudo` is exactly the upstream version of production (`1.9.15p5`, not `sudo-rs`) and prints its executable, package, image and kernel. The test then runs two phases with a disposable user and the production capability limits: with `use_pty` the attach must fail with the fixed message, and with a command-scoped `!use_pty` it must start and resize. It checks its own cleanup. Its result is the result of that job on a given commit, not a claim of this page. It is not production: production behavior rests on the trial above, and the test does not replace the real cross-user trial. The earlier failure on the `sudo-rs` runner (`ubuntu-latest`) is still unexplained, and this job does not explain it. |
-
-The production behavior rests on that trial. The operator deploys the `sudoers` rule.
+Why. The relay terminal is the controlling terminal of the attach process. With `use_pty`, `sudo` then allocates its own pty and must hand it to the agent user, which needs the `CAP_CHOWN` capability. A service that runs with a limited capability set (no `CAP_CHOWN` and no `CAP_KILL`) cannot do that. `sudo` stops with `unable to allocate pty: Operation not permitted`, and the lane shows the message that names `!use_pty`. Without `use_pty` there is no second pty. The command runs on the relay terminal directly, and the kernel resize reaches it without a signal that `sudo` would have to relay.
 
 ### Checking a setup
 
-Run this only in an isolated environment that you can throw away, never on a live installation. It starts a command with the same capability limits as the product factory service:
+To verify a cross-user `sudoers` rule in an isolated environment (never on a live installation), start the attach wrapper with the same capability limits as a hardened controller service:
 
-```
+```bash
 setpriv --bounding-set=-all,+dac_override,+dac_read_search,+setgid,+setuid,+sys_ptrace \
   --reuid=<controller uid> --regid=<controller gid> --init-groups <command>
 ```
 
-Attach through the wrapper with a private `tmux` socket, change the size of the terminal (full screen and back), and check two things: the size follows, and no `sudo:` text appears in the lane. A failed attach shows the fixed message, and the cause is in the backend log.
+Attach through the wrapper with a private `tmux` socket, resize the terminal (fullscreen and back), and confirm that the pane resizes cleanly with no `sudo:` text in the terminal. A failed attach shows the fixed error message, and details appear in the backend log.
 
 ## Compatibility
 
-The frontend route `/agent-bridge` is the primary route. `/cc-bridge` remains as a compatibility alias.
-
-The backend keeps `/api/v1/cc-bridge/*` for existing callers and adds `/api/v1/agent-bridge/*` for provider-aware clients.
-
-## Smoke Coverage
-
-Multi-provider smoke checks should cover mixed discovery, provider filters, attach/read-only/interactive terminal behavior, Codex spawn/resume/fork options, and the legacy `/cc-bridge` compatibility route. Native pages mount only for a checked-in adapter whose catalog access permits them; see [Harnesses](/features/harnesses). Codex has configuration, MCP, plugin and read-only Plans adapters; Claude-only transcript, usage, context, permission, hook, agent, skill, and memory pages stay unavailable for Codex. The saved native harness preference does not filter factory work.
+The frontend route `/agent-bridge` is the primary route; `/cc-bridge` remains as a compatibility alias. The backend keeps `/api/v1/cc-bridge/*` for existing callers alongside `/api/v1/agent-bridge/*` for provider-aware clients.

@@ -1,6 +1,8 @@
 # Agent Mail
 
-Agent Mail lets local Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, Pi, and isolated oh-my-pi sessions coordinate as a user-directed team. Albiex Synth City keeps durable mail participants, groups them by repository, tracks ephemeral sessions under those participants, and gives agents structured mailboxes for context requests, handoffs, broadcasts, and replies.
+Agent Mail lets local Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Pi, Muse Code, Antigravity CLI, and isolated `oh-my-pi` sessions coordinate as a user-directed team. Albiex Synth City keeps durable mail participants, groups them by repository, tracks ephemeral sessions under those participants, and gives agents structured mailboxes for context requests, handoffs, broadcasts, and replies.
+
+In the UI (`/agent-mail`), Agent Mail provides a **Team** filter, a **Waiting on someone** summary panel, **Team** and **Conversations** tabs, **Write a message**, **How it works**, and a link to **External actors** (`/agent-mail/external-actors`) to list, rotate, revoke, and restore external actor bearer tokens. Harness installation controls live on each harness page under **Harnesses → `<harness>`** (see [Setup Checklist](#setup-checklist)).
 
 Broadcasts require an explicit audience: an Agent Team preset, repository, or GitHub work item. Synth City stores that audience with the message and creates receipts only for members in it. Direct messages and replies retain their addressed recipients. An all-member maintenance broadcast requires the operator credential and explicit global intent; a missing audience never means “everyone.” Historical messages keep their original receipts.
 
@@ -27,7 +29,6 @@ It preserves legacy registration and session liveness behavior.
 It also disables pane and offline session checks for existing capability credentials.
 Closed sessions remain refused.
 Invalid supplied credentials still fail.
-Member writes require a Mail session.
 Member metadata changes and external actor creation require the configured Director key in every mode.
 Agent Mail shows a warning when the opt-out is active.
 Remove the explicit opt-out or set `MAIL_CAPABILITY_TOKENS_REQUIRED=true` to restore strict authentication.
@@ -43,10 +44,10 @@ This response contains no credential, Mail, path or launch data.
 The UI reads it before protected reads and after a 401 response.
 Agent tools still require Mail session credentials. Actor reads still require actor credentials.
 Content hooks require a member capability credential before they return Mail context.
-A hook without a valid credential returns only `Check your Synth City inbox.`
+A hook without a valid credential returns only `Check your Albiex Synth City inbox.`
 This fixed reminder contains no message, member or launch data.
 Native hooks can use this reminder with the authenticated MCP inbox tools.
-Activity and session-end hooks remain available because they return no Mail data.
+Session-end, input-wait and post-tool-use hooks remain available because they return no Mail data.
 The explicit opt-out also leaves install information readable without a Director key.
 
 ## What It Is For
@@ -68,7 +69,7 @@ See [Work](/features/work) and [Teams](/features/agent-teams). Existing install,
 
 Claude Code gets both MCP tools and command hooks:
 
-- The MCP server exposes `synth_city_whoami`, `synth_city_list_team`, `synth_city_check_inbox`, `synth_city_send_message`, `synth_city_reply`, `synth_city_ack_message`, `synth_city_request_context`, and `synth_city_create_handoff`.
+- The MCP server exposes 56 `synth_city_*` tools covering core messaging (`synth_city_whoami`, `synth_city_list_team`, `synth_city_check_inbox`, `synth_city_send_message`, `synth_city_reply`, `synth_city_ack_message`, `synth_city_request_context`, `synth_city_create_handoff`) as well as plan approvals, continuations, scope amendments, exact-head reviews, effort limits, issue difficulty, team launch planning, bridge image attachments, backlog coordination, and campaign design reviews. See the [Agent Mail API](/api/agent-mail).
 - Session and prompt hooks inject state-based mailbox context into the agent conversation.
 - Hook failures are soft, so a Synth City outage should not break an agent session.
 - In team sessions a `PreToolUse` hook also guards edits while unread stop or hold Mail waits (see below).
@@ -90,7 +91,7 @@ Codex CLI gets the MCP server through `codex mcp add` and lifecycle hooks for se
 
 GitHub Copilot CLI gets the MCP server through `copilot mcp add` and user-level hook JSON for session registration, activity updates, and idle inbox reminders.
 
-OpenCode CLI (OpenCode 2) gets three things from the Install tab:
+OpenCode CLI (OpenCode 2) gets three things when you select **Set up** on **Harnesses → OpenCode**:
 
 - **MCP server:** `mcp.servers.albiex-synth-city-mail`, with `codemode: false` so that the Mail tools are direct tool calls. An older flat `mcp.albiex-synth-city-mail` entry that Synth City wrote is moved there. An entry under that name that Synth City did not write is refused, not overwritten.
 - **Lifecycle plugin:** an OpenCode 2 plugin. An OpenCode 1 plugin never loads on OpenCode 2, so it shows as **Needs update**, and **Set up** replaces it in place.
@@ -100,7 +101,7 @@ Everything is read and checked first. A malformed config file is refused before 
 
 If a team member still opens a question or a permission prompt, the plugin reports it and Synth City sends the bound Supervisor (or the Leader) the usual "Waiting for input" notice. When the order of reports cannot be proven, the wait is kept rather than cleared. This is a notice only: the activity view does not show OpenCode waits yet.
 
-Pi uses the repository-local Agent Mail extension. Synth City passes it explicitly on Synth City launches and changes no global Pi configuration. The Install tab shows only its readiness; it has no Pi install action.
+Pi uses the repository-local Agent Mail extension. Synth City passes it explicitly on Synth City launches and changes no global Pi configuration. **Harnesses → Pi** shows its readiness; there is no separate Pi install button.
 
 ### oh-my-pi Agent Mail
 
@@ -112,7 +113,7 @@ See [isolated installation](../guide/installation.md#oh-my-pi-isolated-test-setu
 
 ## Delivery Nudges
 
-When a message is delivered to a reachable Claude Code, Codex, or Copilot member, Synth City tries to wake it with an inbox-check prompt. The automatic nudge is best-effort and throttled per recipient, so rapid message bursts do not keep injecting prompts into the same session. The **Queue inbox check** button remains available for a manual retry when the UI shows unread or pending mail.
+When a message is delivered to a reachable tmux-observed member (across all supported harnesses: Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Pi, Muse Code, Antigravity CLI, and isolated `oh-my-pi`), Synth City tries to wake it with an inbox-check prompt. The automatic nudge is best-effort and throttled per recipient, so rapid message bursts do not keep injecting prompts into the same session. The **Queue inbox check** button remains available for a manual retry when the UI shows unread or pending mail.
 
 Synth City uses one visible wake path:
 
@@ -120,23 +121,23 @@ Synth City uses one visible wake path:
 
 Wake participation is controlled per session. Manually registered sessions start opted out, so they are not woken unless an operator explicitly enables participation. The operator-only Agent Mail API requires a reason for each change and accepts only the wake-enabled flag and reason; it cannot change member, team, or slot assignment. Enabling is accepted only when a fresh authenticated MCP session is bound to exactly one matching observed pane. Participation changes appear in the operator-only wake audit, which records the reason and result without storing credentials or message content.
 
-Non-tmux Claude Code, Codex, and Copilot sessions can still receive and send Agent Mail through MCP, but Synth City cannot wake their visible terminal session yet. Messages for those sessions remain delivered and unread until the agent calls `synth_city_check_inbox` or reaches a provider hook boundary. Agents should call `synth_city_check_inbox` before major work and after finishing a task.
+Non-tmux sessions can still receive and send Agent Mail through MCP, but Synth City cannot wake their visible terminal session. Messages for those sessions remain delivered and unread until the agent calls `synth_city_check_inbox` or reaches a provider hook boundary. Agents should call `synth_city_check_inbox` before major work and after finishing a task.
 
 ## External Local Callers
 
-Local tools such as OpenClaw can use the external Agent Mail API to authenticate as a named local actor, discover participants, send direct messages, request context, create handoffs, and poll request status.
+Local tools such as OpenClaw can use the external Agent Mail API to authenticate as a named local actor, discover participants, send direct messages, request context, create handoffs, and poll request status. Manage existing external actor tokens in the UI at **Agent Mail → External actors** (`/agent-mail/external-actors`, Director key required) to list, rotate, revoke, or restore actors.
 
 See [External Agent Orchestration](./external-agent-orchestration.md) for token setup, endpoint examples, delivery result semantics, and Agent Teams launch integration.
 
 ## Setup Checklist
 
-1. Open **Agent Mail** in Synth City.
-2. Use the **Install** tab to install the integration for Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, or any combination of them. For Pi, check that the **Pi Agent Mail** card shows **Extension ready**, then launch Pi from Synth City.
+1. Open **Harnesses** (`/harnesses`) in Synth City and select each harness you plan to use.
+2. Select **Set up** to install Agent Mail for Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Muse Code, or Antigravity CLI (note: Antigravity team launch remains blocked after setup). For Pi and isolated `oh-my-pi`, check that the harness page reports extension readiness — Synth City loads their extension automatically at launch.
 3. Restart or resume the affected agent sessions so their MCP configuration is loaded.
 4. Have each agent call `synth_city_whoami` once from its repository.
 5. Ask agents to call `synth_city_check_inbox` before starting major work and after finishing a task.
 
-Without this setup, the page can still show install status, but agents cannot exchange Agent Mail messages.
+Without this setup, the **Harnesses** page still shows install status, but agents cannot exchange Agent Mail messages.
 
 ## Current Limits
 
@@ -151,8 +152,7 @@ Without this setup, the page can still show install status, but agents cannot ex
 An agent loads its Mail tool list when its session starts. After a factory deploy that adds or changes a Mail tool,
 a member that was already running keeps the list it started with, so the new tool is not there for it.
 
-The Mail server now tells the backend which list each session started with, as a short digest of the tool names. The
-team view compares it with the deployed list and shows one of three states for each member:
+The Mail server tells the backend which list each session started with, as a short digest of the tool names and their input schemas. The team view compares it with the deployed list and shows one of three states for each member:
 
 - **current**: every connected Mail session of the member started with the deployed list;
 - **stale**: at least one connected session started with another list. The reason reads "tool catalog stale: restart
@@ -173,19 +173,19 @@ beside its other status badges. The text hides when the member is current, when 
 status has expired. The Agent Mail roster and the Live sessions cards do not show it: a session card is one session, and
 the state is judged over all of a member's sessions.
 
-A member keeps its old list until it is restarted. Telling a running client with a `tools/list_changed` notification is a
-separate issue (#1321, planned for v4.5), because no part of the Mail server changes its tool list while it runs.
+A member keeps its old list until it is restarted. Dynamic `tools/list_changed` notifications are not yet sent while the Mail server runs (see the [roadmap](https://albiex.org/roadmap/) for upcoming releases).
 
 ## Install Details
 
-Open **Agent Mail** in Synth City and use the **Install** tab.
+Open **Harnesses → `<harness>`** in Synth City (Director key required when configured) and expand **Technical details** for manual fallback snippets:
 
-- Claude Code install adds user-scope command hooks and a user-scope MCP server.
-- Codex install runs the Codex CLI MCP installer and writes Agent Mail lifecycle hooks.
-- Copilot install runs the Copilot CLI MCP installer and writes a managed user-level hook file.
-- Install and uninstall actions require confirmation and attempt a backup before mutating config.
-
-The Install tab also shows manual Codex snippets and Copilot fallback commands/hook JSON.
+- **Claude Code:** adds user-scope command hooks (including the unread stop/hold edit guard) and a user-scope MCP server.
+- **Codex CLI:** runs the Codex CLI MCP installer and writes Agent Mail lifecycle hooks.
+- **GitHub Copilot CLI:** runs the Copilot CLI MCP installer and writes a managed user-level hook file.
+- **OpenCode CLI 2+:** adds `mcp.servers.albiex-synth-city-mail`, the OpenCode 2 lifecycle plugin, and the question-deny permission rule.
+- **Muse Code:** writes `~/.config/muse/settings.json` (or `$MUSE_CONFIG_DIR/settings.json`) with the MCP server and `SessionStart`/`UserPromptSubmit` hooks.
+- **Antigravity CLI:** writes `synth-city-mail` in `~/.gemini/config/mcp_config.json` and hooks in `~/.gemini/config/hooks.json` (readiness stays blocked until proven).
+- Install and uninstall actions require confirmation (`{"confirmed": true}` via API) and attempt a backup before mutating config. Manual Codex snippets and Copilot fallback commands/hook JSON appear under **Technical details** on those harness pages.
 
 ## Check a request before you submit it
 
@@ -195,7 +195,7 @@ It also compares an optional estimate (`estimate_active_minutes`, in minutes) wi
 
 ## Effort limits and extensions
 
-An approved plan's `estimate_active_minutes` becomes the item's effort limit, rounded up from its upper bound. A plan without an estimate has no limit. An upper bound above the repository scope's `max_item_effort_minutes` is refused at approval with `effort_estimate_exceeds_ceiling`, before anything is written.
+An approved plan's `estimate_active_minutes` becomes the item's effort limit, rounded up from its upper bound. When the Leader approves an initial plan without an estimate, the item's base effort limit inherits the repository scope's `max_item_effort_minutes` ceiling in effect at that decision (only older pre-existing items without a recorded limit have no limit). An upper bound above `max_item_effort_minutes` is refused at approval with `effort_estimate_exceeds_ceiling`, before anything is written.
 
 The limit is an advisory ledger, not a stop. It counts the item's working time while it is dispatched and acknowledged, and stops counting while an owner observation is waiting or paused. When the counted time reaches the limit, the Leader and the owner each receive one message, and each receives another after every extension. Nothing is stopped or expired. The owner's own report of active effort is separate from the ledger.
 
