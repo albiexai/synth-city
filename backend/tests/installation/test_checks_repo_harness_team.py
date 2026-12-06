@@ -348,6 +348,42 @@ async def test_dedicated_agent_mail_judges_the_settings_it_read(database, tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_dedicated_claude_mcp_entry_must_be_valid(database, tmp_path, monkeypatch):
+    """V1 on #2110: an entry the shared MCP reader rejects is unknown, never installed, and its value is not echoed."""
+    from app.services import agent_mail_install_service as mail
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    dedicated_agent(monkeypatch, agent)
+    await team(database, ("claude-code", "builder", None))
+    token = _scope_home.set(agent)
+    try:
+        await mail.apply_claude_code_install(None)
+    finally:
+        _scope_home.reset(token)
+    config_file = agent / ".claude.json"
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+
+    async def outcome(entry):
+        servers = dict(config["mcpServers"])
+        if entry is None:
+            servers.pop(mail.MCP_SERVER_NAME)
+        elif entry != "valid":
+            servers[mail.MCP_SERVER_NAME] = entry
+        config_file.write_text(json.dumps({**config, "mcpServers": servers}), encoding="utf-8")
+        [row] = await harnesses._agent_mail(context(database, tmp_path, "dedicated"))
+        assert row.subject == "provider:claude-code"
+        return row
+
+    assert (await outcome("valid")).state == "pass"
+    for malformed in (True, {"command": "private-command-value", "args": 5}):
+        row = await outcome(malformed)
+        assert (row.state, row.evidence) == ("unknown", {"reason": "MCP entry is malformed"})
+        assert "private-command-value" not in f"{row.summary} {row.evidence} {row.fix}"
+    assert (await outcome(None)).state == "fail"
+
+
+@pytest.mark.asyncio
 async def test_dedicated_onboarding_signal_must_be_readable(database, tmp_path, monkeypatch):
     """V2 on #2110: a signal that exists but cannot be read as a regular file is unknown; the launch gate stays False."""
     from app.services.providers import antigravity_cli

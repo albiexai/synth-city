@@ -207,6 +207,10 @@ def _claude_agent_mail() -> SimpleNamespace:
                            claude_code_hooks_missing=[event for event in mail.MAIL_HOOK_EVENTS if event not in current])
 
 
+class MalformedSettings(ValueError):
+    """A setting was read but does not have the shape its reader requires."""
+
+
 def _read_settings(path: Path) -> dict:
     """One read of a JSON settings file: a missing file is an empty document; a failed read or parse raises
     ``ValueError``."""
@@ -234,7 +238,13 @@ def _claude_file_agent_mail() -> SimpleNamespace:
     current = {event for event, slug in mail.MAIL_HOOK_EVENTS.items()
                if any(mail._hook_is_current(hook, event, slug) for hook in hooks)}
     servers, _scoped = mail.mcp_service._user_mcp_locations(config, None)
-    return SimpleNamespace(claude_code_mcp_installed=servers.get(mail.MCP_SERVER_NAME) is not None,
+    entry = servers.get(mail.MCP_SERVER_NAME)
+    if entry is not None:
+        try:  # the validation get_server applies to the same entry
+            mail.mcp_service._create_mcp_server(mail.MCP_SERVER_NAME, entry, "user")
+        except (AttributeError, TypeError, ValueError):
+            raise MalformedSettings("the Agent Mail MCP entry is malformed") from None
+    return SimpleNamespace(claude_code_mcp_installed=entry is not None,
                            claude_code_hooks_missing=[event for event in mail.MAIL_HOOK_EVENTS if event not in current])
 
 
@@ -294,6 +304,9 @@ async def _agent_mail(ctx: CheckContext) -> list[Reading]:
             read = _claude_file_agent_mail if provider == "claude-code" else lambda: _file_agent_mail(provider)
             try:
                 status = await asyncio.to_thread(_in_home, home, read)
+            except MalformedSettings:  # the reason never repeats the entry, which may hold secrets
+                return Reading("unknown", "The harness's Agent Mail MCP entry is malformed",
+                               {"reason": "MCP entry is malformed"})
             except ValueError:  # the settings exist but could not be read or understood: no verdict either way
                 return Reading("unknown", "The harness's Agent Mail settings could not be read",
                                {"reason": "settings could not be read"})
