@@ -1,0 +1,125 @@
+# Client Previews (TUI and Android)
+
+Alongside the primary React web UI, Albiex Synth City **v4.4.4** ships two preview clients in `clients/`:
+
+- **`clients/synth`** — a Go terminal UI (TUI) and CLI for watching workboards, checking campaign progress and Supervisor reports, reading GitHub issues, and attaching to live agent terminals.
+- **`clients/mobile`** — an Android-first Flutter prototype for read-only factory monitoring and read-only live terminal viewing against a disposable controller.
+
+::: info Preview status
+Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. Full multi-user sign-in (including GitHub device flow in the TUI) is planned for v4.5 — see the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
+:::
+
+## Go TUI and CLI (`clients/synth`)
+
+`synth` is a standalone Go binary (Bubble Tea TUI plus scriptable CLI subcommands) built from `clients/synth/`.
+
+### Prerequisites and build
+
+- **Go 1.24+** (`clients/synth/go.mod` targets `go 1.24.0`)
+- A running Synth City controller (default `http://127.0.0.1:8000`)
+
+```bash
+cd clients/synth
+make build      # outputs static binary at clients/synth/dist/synth
+make test       # runs go test ./...
+```
+
+`make release` builds `dist/synth-linux-amd64`, `dist/synth-linux-arm64`, and `dist/SHA256SUMS` locally.
+
+### Commands
+
+```bash
+# Live workboard (interactive terminal required)
+./dist/synth [watch] [--team ID] [--category STATE] [--interval 5s]
+
+# Follow a single Factory work item ID (not a GitHub issue number)
+./dist/synth watch work ID [--interval 5s]
+
+# Scriptable single-page list or work-item detail (optional raw JSON)
+./dist/synth work list [--team ID] [--category STATE | --attention] [--cursor TOKEN] [--json]
+./dist/synth work show ID [--json]
+```
+
+Key flags:
+
+- `--server URL` — controller HTTP(S) origin only (default `http://127.0.0.1:8000`; rejects URLs containing credentials, paths, queries, or fragments). Note that `synth` uses `--server`, not `SYNTH_CITY_URL`.
+- `--server-name NAME` — label shown in the watch header (handy when connecting over an SSH loopback tunnel).
+- `--category` — `all`, `open`, `attention`, `review`, `active`, `queued`, `waiting`, `split`, `finished`, or `unknown`.
+- `--interval` — polling interval in watch mode (default `5s`, minimum `1s`).
+
+### TUI views and shortcuts
+
+Press `?` inside `synth` for the live keyboard legend:
+
+- **Workboard & detail:** `↑`/`↓` (`j`/`k`) to move/scroll, `Enter` to open detail, `d` to hide/recall detail, `t` to filter by team, `c` to cycle category, `s` to cycle sort (`updated` → `status` → `priority`), `/` to search across pages by GitHub issue number, `[` / `]` to paginate, `a` to jump to latest attention, `v` to toggle **Observed Changes**, `Space` to freeze/resume polling, and `r` to refresh.
+- **Needs you (`n`):** Team-scoped action list; `Enter` jumps directly to the referenced work item, agent pane picker, or Supervisor panel.
+- **Campaign progress (`p`):** Active campaign progress by team (`r` refreshes).
+- **Supervisor (`S` / `Shift+s`):** Read-only view of a team's Supervisor check-ins and last report (`GET /api/v1/agent-teams/presets/{id}/supervisor`). Requires `SYNTH_CITY_OPERATOR_TOKEN` and an HTTPS or loopback controller.
+- **GitHub issue reader (`i`, `o`, `y`):** Reads the linked GitHub issue directly from `api.github.com` (`c` toggles comments, `[`/`]` pages comments, `o` opens in browser, `y` copies URL). Private issues use your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com` — never the controller's Director key.
+- **Live agent terminals (`m`):** Lists live agent panes for the current scope. Press `v` for a non-attaching preview (`Esc` returns), `Enter` to attach **read-only**, or `w` to attach **interactively** (requires `SYNTH_CITY_OPERATOR_TOKEN` + HTTPS or loopback). Press `Ctrl-]` to detach back to the agent list.
+
+### Security boundary (`clients/synth`)
+
+- `SYNTH_CITY_OPERATOR_TOKEN` is read client-side and sent as `X-Synth-City-Operator-Token` only on protected calls (Supervisor `S` and interactive terminal token issuance `w`). The backend itself reads `OPERATOR_TOKEN` from `backend/.env`.
+- **HTTPS or loopback enforcement:** `synth` refuses to transmit `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to non-loopback hosts. Use HTTPS or an SSH loopback forward.
+- For interactive terminal attachment, the Director key is sent only to `/api/v1/agent-bridge/token`; the WebSocket uses the short-lived `Sec-WebSocket-Protocol: deck-terminal.{token}` grant.
+- Redirects are disabled (`http.ErrUseLastResponse`), Factory controller responses are capped at 8 MiB (GitHub API responses at 1 MiB), and untrusted control and bidi sequences are neutralized before rendering TUI views, GitHub issues, and pane previews (live attached terminals pass raw PTY output and reset terminal modes on detach).
+
+See [`clients/synth/README.md`](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md) for the complete reference.
+
+## Android Preview (`clients/mobile`)
+
+`clients/mobile` is an Android-first Flutter prototype (**iOS is not configured**) for read-only factory observation.
+
+::: warning Use a disposable controller with the Android preview
+The Android preview has **no Director key input, no sign-in flow, no credential storage, and no write actions**. Point it at a disposable local test controller over `adb reverse` — never expose a live controller on your LAN or weaken Android's cleartext network policy.
+:::
+
+### Prerequisites and quick run
+
+- **Flutter 3.38.5+**, **JDK 17**, **Android SDK**, and an Android emulator
+- Repository backend and frontend prerequisites installed (for the disposable test instance)
+
+1. Start a disposable seeded test controller bound to loopback:
+
+   ```bash
+   E2E_NO_TMUX=1 E2E_PORT=18765 bash scripts/e2e-instance.sh
+   ```
+
+2. Forward the loopback port to the emulator and launch the app from `clients/mobile/`:
+
+   ```bash
+   cd clients/mobile
+   flutter pub get
+   adb -s "$EMULATOR" reverse tcp:18765 tcp:18765
+   flutter run -d "$EMULATOR"
+   ```
+
+The default controller address is `http://127.0.0.1:18765`.
+
+### Screens and capabilities
+
+The bottom navigation bar switches between four read-only tabs while preserving per-tab scroll and navigation state:
+
+1. **Overview:** Observation age (distinguishing controller observation time from phone refresh time), scheduler/intake state, **Needs you** and **Why it needs you** previews, active campaign progress cards (`N of M done`, excluding issues closed without delivery), and category tiles.
+2. **Work:** Defaults to **This campaign** when an unambiguous active campaign exists (or **All time**), with work cards showing repository, issue/PR chips (opening `https://github.com/...` externally without passing controller credentials), status, waiting reason, and owner.
+3. **Teams:** Team roster descriptions, autonomy/pause status, cached Supervisor health observations, and **Team members** (role, harness, model, reasoning effort — missing names, roles, and harnesses show **Unknown**; missing models and reasoning efforts show **Not reported**).
+4. **Campaigns:** Live and finished campaigns (with snapshot live/frozen provenance) and read-only stored retrospectives (**View retrospective** on finished cards, reading stored pace summaries and final snapshots without triggering recomputation or GitHub reads).
+
+**Read-only live terminal viewer:** From **Teams → Team members** or an assigned work item's details, tap **Watch terminal** to open a read-only `80×24` terminal stream (landscape full-screen supported, toolbar text-size zoom with horizontal/vertical panning and **Fit terminal to width**, never resizes the agent's terminal or sends input). Leaving the screen or backgrounding the app disconnects the stream.
+
+### Security and transport behavior (`clients/mobile`)
+
+- **Cleartext policy:** Release builds forbid all cleartext HTTP (`cleartextTrafficPermitted="false"`). Debug builds allow cleartext HTTP **only** for `127.0.0.1` (`android/app/src/debug/res/xml/network_security_config.xml`); any other host requires HTTPS with a trusted certificate.
+- **Screen protection:** From the first live terminal watch until the Android activity is destroyed, the app sets Android `FLAG_SECURE` to block screenshots and Recents previews.
+- **Recent controllers:** Up to 8 recently connected origins (and factory names) are saved locally in Android's `noBackupFilesDir` (excluded from Android backups). No credentials or observations are stored.
+- **Auth and rate limits:** A `401` clears displayed observations, removes the affected saved shortcut, and shows **Sign-in required** without retrying. A `429` pauses reads across all screens for that factory for `Retry-After` (defaulting to 1 minute if missing/invalid, capped at 1 hour).
+
+See [`clients/mobile/README.md`](https://github.com/albiexai/synth-city/blob/master/clients/mobile/README.md) for emulator verification and brand/token regeneration scripts.
+
+## See also
+
+- [Live sessions (Agent Bridge)](/features/agent-bridge)
+- [Security model](/guide/security)
+- [Environment variables and configuration](/reference/environment-variables)
+- [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md)
