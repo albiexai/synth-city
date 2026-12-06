@@ -1,9 +1,9 @@
 """Installation advisories shared by the activation route and the doctor."""
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 
-from app.services.installation import engine
+from app.services.installation import runner
 from app.services.installation.engine import CheckResult
 
 _BLOCKERS = (
@@ -61,6 +61,5 @@ def readiness_section(scope_id: int, results: list[CheckResult], cache_state: st
 
 
 def cached_readiness(scope_id: int, *, now: datetime | None = None) -> dict:
-    now = now or datetime.now(UTC)
-    cache = engine.check_cache
-    return readiness_section(scope_id, cache.results(now), cache.state(now))
+    state, results = runner.installation_runner.cached_checks(now)
+    return readiness_section(scope_id, results, state)

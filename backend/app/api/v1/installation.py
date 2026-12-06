@@ -1,17 +1,16 @@
 """Guarded installation check reads and refresh."""
-from datetime import UTC, datetime
-
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.v1.deps import require_operator_for_file_access, require_operator_for_writes
-from app.services.installation import engine, runner
+from app.services.installation import runner
 
 router = APIRouter(prefix="/installation", tags=["Installation"])
 
 
 @router.get("/checks", dependencies=[Depends(require_operator_for_file_access)])
 async def read_installation_checks():
-    return {"results": engine.check_cache.results(datetime.now(UTC))}
+    _, results = runner.installation_runner.cached_checks()
+    return {"results": results}
 
 
 @router.post("/checks/refresh", dependencies=[Depends(require_operator_for_writes)])

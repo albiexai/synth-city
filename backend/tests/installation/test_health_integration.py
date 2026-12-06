@@ -8,13 +8,15 @@ import pytest_asyncio
 from sqlalchemy import func, select
 
 from app import main
+from app.api.v1.installation import read_installation_checks
 from app.api.v1.operations import list_operations_findings
 from app.api.v1.router import health_check
 from app.config import settings
 from app.models.database import MailMessage
-from app.services.installation import engine, layout as layout_module
+from app.services.installation import engine, layout as layout_module, readiness
 from app.services.installation import runner as runner_module
 from app.services.installation.layout import InstallationLayout, LayoutResult
+from app.services.operations_health_service import operations_health_service
 from tests.test_operations_health import ops  # noqa: F401
 from tests.test_test_instance import startup_calls  # noqa: F401
 
@@ -26,7 +28,7 @@ async def installation_health(ops, monkeypatch, tmp_path):
     installation = runner_module.InstallationRunner()
     scenario = SimpleNamespace(
         now=start, source="file", state="fail", subject="scope:7", error=None, layout_error=None,
-        default_layout=tmp_path / "layout.toml",
+        default_layout=tmp_path / "layout.toml", work_root=tmp_path / "work",
     )
     layout = InstallationLayout(
         mode="quick_start", controller_user="controller", agent_user="agent",
@@ -37,7 +39,8 @@ async def installation_health(ops, monkeypatch, tmp_path):
     def load():
         if scenario.layout_error is not None:
             raise scenario.layout_error
-        return LayoutResult(layout, scenario.source, scenario.default_layout, [])
+        return LayoutResult(layout.model_copy(update={"work_root": scenario.work_root}),
+                            scenario.source, scenario.default_layout, [])
 
     async def checks(ctx):
         if scenario.error is not None:
@@ -59,7 +62,6 @@ async def installation_health(ops, monkeypatch, tmp_path):
     monkeypatch.setattr(runner_module, "load_layout", load)
     monkeypatch.setattr(runner_module, "run_checks", checks)
     monkeypatch.setattr(runner_module, "utc_now", lambda: scenario.now)
-    monkeypatch.setattr(ops.service, "_session", ops.maker)
     return scenario, installation
 
 
@@ -91,6 +93,33 @@ async def test_failed_required_check_degrades_health_and_opens_unscoped_finding(
 
 
 @pytest.mark.asyncio
+async def test_health_keeps_failed_check_when_finding_cannot_be_written(ops, installation_health, monkeypatch):
+    scenario, runner = installation_health
+    scenario.state = "pass"
+    await runner.refresh()
+    assert (await _public_health(ops)).health == "ok"
+
+    async def unavailable(*_args, **_kwargs):
+        raise OSError("fixture finding store is read-only")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations_health_service, "_open", unavailable)
+        scenario.state = "fail"
+        await runner.refresh()
+        result = await _public_health(ops)
+        assert result.health == "degraded"
+        assert result.reasons == ["installation_check_failed"]
+        assert result.open_findings == 0
+        assert result.findings == []
+
+    await runner.refresh()
+    result = await _public_health(ops)
+    assert result.reasons == ["installation_check_failed"]
+    assert result.open_findings == 1
+    assert [row.status for row in result.findings] == ["open"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["pass", None], ids=["pass", "subject-gone"])
 async def test_passing_again_resolves_finding(ops, installation_health, state):
     scenario, runner = installation_health
@@ -102,6 +131,23 @@ async def test_passing_again_resolves_finding(ops, installation_health, state):
     assert result.reasons == []
     [finding] = result.findings
     assert finding.status == "resolved"
+
+
+@pytest.mark.asyncio
+async def test_warning_keeps_finding_open_until_a_pass(ops, installation_health):
+    scenario, runner = installation_health
+    await runner.refresh()
+    scenario.state = "warn"
+    await runner.refresh()
+    result = await _public_health(ops)
+    assert result.reasons == ["installation_check_failed"]
+    assert [row.status for row in result.findings] == ["open"]
+
+    scenario.state = "pass"
+    await runner.refresh()
+    result = await _public_health(ops)
+    assert result.reasons == []
+    assert [row.status for row in result.findings] == ["resolved"]
 
 
 @pytest.mark.asyncio
@@ -132,6 +178,40 @@ async def test_stale_cache_degrades_health_as_unknown(ops, installation_health, 
     assert result.health == "degraded"
     assert result.reasons == ["installation_checks_unknown"]
     assert result.findings == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [True, False], ids=["changed-layout", "same-layout"])
+async def test_failed_refresh_only_invalidates_evidence_for_a_changed_layout(ops, installation_health, changed):
+    scenario, runner = installation_health
+    scenario.now = datetime.now(UTC)
+    scenario.state = "pass"
+    await runner.refresh()
+    if changed:
+        scenario.work_root = scenario.work_root / "next"
+    scenario.error = RuntimeError("fixture check failure")
+    assert await runner.refresh() is None
+
+    [result] = (await read_installation_checks())["results"]
+    advisory = readiness.cached_readiness(7, now=scenario.now)
+    ready_label = [row["state"] for row in advisory["would_block"] if row["code"] == "scope.ready_label"]
+    if changed:
+        assert result.state == "unknown"
+        assert result.evidence == {} and result.fix is None
+        assert advisory["cache_state"] == "stale"
+        assert ready_label == ["unknown"]
+        assert (await _public_health(ops)).reasons == ["installation_checks_unknown"]
+    else:
+        assert result.state == "pass"
+        assert advisory["cache_state"] == "fresh"
+        assert ready_label == []
+        assert (await _public_health(ops)).reasons == []
+
+    scenario.error = None
+    await runner.refresh()
+    [result] = (await read_installation_checks())["results"]
+    assert result.state == "pass"
+    assert readiness.cached_readiness(7, now=scenario.now)["cache_state"] == "fresh"
 
 
 @pytest.mark.asyncio

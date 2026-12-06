@@ -531,7 +531,7 @@ class OperationsHealthService:
                     if row is None:
                         if subject.partition("@")[0] not in unknown_checks:
                             resolved.append(finding)
-                    elif row.state != "unknown" and subject not in failed:
+                    elif row.state == "pass":
                         resolved.append(finding)
                 await self._resolve(db, resolved)
         except Exception as error:
@@ -557,9 +557,17 @@ class OperationsHealthService:
 
         await self._sweep_team_summary_failures()
         result = await self._findings_health()
-        if installation_runner.health_is_unknown():
-            result["health"] = "degraded"
-            result["reasons"] = sorted({*result["reasons"], INSTALLATION_CHECKS_UNKNOWN})
+        if installation_runner.contributes_health():
+            state, checks = installation_runner.cached_checks()
+            required_states = {check.state for check in checks if check.severity == "required"}
+            reasons = set(result["reasons"])
+            if "fail" in required_states:
+                reasons.add(INSTALLATION_CHECK_FAILED)
+            if state in {"stale", "never_stored"} or "unknown" in required_states:
+                reasons.add(INSTALLATION_CHECKS_UNKNOWN)
+            if reasons:
+                result["health"] = "degraded"
+                result["reasons"] = sorted(reasons)
         quota = github_rate_limit_service.polling_status()
         if quota is not None:
             result["github_rate_limit"] = quota
