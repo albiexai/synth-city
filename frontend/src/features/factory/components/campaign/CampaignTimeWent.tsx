@@ -60,9 +60,11 @@ function perItem(seconds: number | null, coverage: HealthCoverage, items: number
   return coverage === "partial" ? `${average} (partial)` : average;
 }
 
-function share(seconds: number | null, total: number | null) {
+// The share is against the recorded total, so a partial snapshot still fills it; a partial share is marked as such.
+function share(seconds: number | null, total: number | null, partial = false) {
   if (seconds === null || total === null || total <= 0) return "—";
-  return formatPercent(100 * seconds / total);
+  const percent = formatPercent(100 * seconds / total);
+  return partial ? `${percent} (partial)` : percent;
 }
 
 function Swatch({ color }: { color: string }) {
@@ -149,7 +151,7 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
                     )}
                   </td>
                   <td className="py-1.5 pr-2 text-right tabular-nums">{timeLabel(row.seconds, row.coverage)}</td>
-                  <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{share(row.seconds, row.coverage === "full" ? exactTotal : null)}</td>
+                  <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{share(row.seconds, total, time.coverage === "partial" || row.coverage === "partial")}</td>
                   <td className="py-1.5 text-right tabular-nums">{row.attempts}</td>
                 </tr>
                 <tr className="border-b sm:hidden">
@@ -165,7 +167,7 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
             <td className="hidden sm:table-cell" />
             <td />
             <td className="py-1.5 pr-2 text-right tabular-nums">{timeLabel(remainder.seconds, remainder.coverage)}</td>
-            <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{share(remainder.seconds, exactTotal)}</td>
+            <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{share(remainder.seconds, total, time.coverage === "partial")}</td>
             <td className="py-1.5 text-right">—</td>
           </tr>
           {reasons.map(([reason, seconds]) => (
