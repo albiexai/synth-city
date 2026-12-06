@@ -239,7 +239,12 @@ final class _TerminalWatch {
     try {
       await WebSocket.connect(
             uri
-                .replace(scheme: base.scheme == 'https' ? 'wss' : 'ws')
+                // Dart's Uri has no default port for ws/wss. Carry the HTTP
+                // port so the SDK reconstructs the exact authorized URL.
+                .replace(
+                  scheme: uri.scheme == 'https' ? 'wss' : 'ws',
+                  port: uri.port,
+                )
                 .toString(),
             protocols: [protocol],
             headers: {'Origin': base.origin},
