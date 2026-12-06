@@ -85,14 +85,15 @@ export function InstallationPage() {
           <h2 className="text-2xl font-semibold">Installation</h2>
           {tab === 'checks' && data && (
             <p className="break-words text-muted-foreground">
-              {data.mode ? `${MODES[data.mode]} mode · ` : ''}{where} · checked {ageText(minutesSince(data.checked_at))}
+              {data.mode ? `${MODES[data.mode]} mode · ` : ''}<span className="hidden md:inline">{where} · </span>checked {ageText(minutesSince(data.checked_at))}
             </p>
           )}
         </div>
         {tab === 'checks' && (
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" onClick={copyDoctor}>Copy doctor command</Button>
-            <Button onClick={checkNow} disabled={busy}>{busy ? 'Checking…' : 'Check now'}</Button>
+            {/* On a phone, Check now sits below the first two counts instead, but only while the counts are shown. */}
+            <Button className={data ? 'max-md:hidden' : undefined} onClick={checkNow} disabled={busy}>{busy ? 'Checking…' : 'Check now'}</Button>
           </div>
         )}
       </div>
@@ -126,6 +127,7 @@ export function InstallationPage() {
                   <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                     <Count label="Required failing" value={data.counts.required_failing} tone={data.counts.required_failing > 0 ? 'text-destructive' : undefined} />
                     <Count label="Unknown" value={data.counts.unknown} />
+                    <Button className="col-span-2 min-h-11 w-full md:hidden" onClick={checkNow} disabled={busy}>{busy ? 'Checking…' : 'Check now'}</Button>
                     <Count label="Warnings" value={data.counts.warn} />
                     <Count label="Passing" value={data.counts.pass} tone={data.counts.pass > 0 ? 'text-success' : undefined} />
                   </div>

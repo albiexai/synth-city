@@ -148,6 +148,18 @@ def test_prediction_matches_the_real_startup(tmp_path, real_startup, text):
             assert (row.pending_value if row.restart_needed else row.value) == settings_view._render(getattr(started, row.name)), row.name
 
 
+def test_settings_error_reports_the_field_name_only(tmp_path):
+    """#2135: a list that is not JSON is a SettingsError; the report names the field and never shows the message."""
+    path = tmp_path / ".env"
+    path.write_text("cors_origins=not-json\n", encoding="utf-8")
+
+    report = settings_view.settings_report(Settings(_env_file=None), {}, path)
+
+    assert report.dotenv == "invalid" and report.invalid_fields == ["cors_origins"]
+    dumped = report.model_dump_json()
+    assert "not-json" not in dumped and "error parsing value" not in dumped
+
+
 def test_valid_file_is_opened_once(tmp_path, monkeypatch, real_startup):
     dotenv = tmp_path / ".env"
     dotenv.write_text("port=9100\n")
