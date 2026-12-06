@@ -64,7 +64,7 @@ def test_dedicated_file_parsed(tmp_path, monkeypatch, selection):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("contents", "field", "valid_field", "agent_user", "error"),
+    ("contents", "field", "valid_field", "expected_value", "error"),
     [
         ('work_root = 17\nagent_user = "retained-agent"\n',
          "work_root", "agent_user", "retained-agent", "work_root"),
@@ -73,11 +73,14 @@ def test_dedicated_file_parsed(tmp_path, monkeypatch, selection):
          "agent_user", "controller_user", "current-user", "agent_user: missing"),
         ('controller_user = "retained-controller"\nagent_user = "retained-agent"\n',
          "mode", "agent_user", "retained-agent", "mode: missing"),
+        ('mode = "quick_start"\ncontroller_user = "current-user"\nagent_user = "current-user"\n'
+         'install_root = "/example/install"\nstate_dir = "/example/state"\nwork_root = "/example/work"\n',
+         None, "controller_unit", None, None),
     ],
-    ids=["invalid-value", "unreadable", "missing-agent-user", "missing-mode"],
+    ids=["invalid-value", "unreadable", "missing-agent-user", "missing-mode", "omitted-nullable-fields"],
 )
 async def test_partial_layout_marks_dependent_checks_unknown(
-    tmp_path, contents, field, valid_field, agent_user, error,
+    tmp_path, contents, field, valid_field, expected_value, error,
 ):
     path = tmp_path / "partial.toml"
     if contents is not None:
@@ -85,9 +88,10 @@ async def test_partial_layout_marks_dependent_checks_unknown(
     result = layout.load_layout(path)
     now = datetime.now(UTC)
     ran = []
+    observed_field = "controller_unit" if field is None else "agent_user"
 
     async def check(context):
-        ran.append(context.layout.layout.agent_user)
+        ran.append(getattr(context.layout.layout, observed_field))
         return [CheckResult(id="good", subject=None, area="layout", severity="required", state="pass",
                             summary="checked", evidence={}, fix=None, checked_at=now)]
 
@@ -98,10 +102,17 @@ async def test_partial_layout_marks_dependent_checks_unknown(
             severity=lambda ctx: "required", run=check,
         )
 
-    rows = await _run_checks(CheckContext(result, settings, now, None, False),
-                             [depends("bad", field), depends("good", valid_field)])
+    probes = [depends("good", valid_field)]
+    if field is not None:
+        probes.insert(0, depends("bad", field))
+    rows = await _run_checks(CheckContext(result, settings, now, None, False), probes)
 
-    assert ran == [agent_user]
+    assert ran == [expected_value]
+    if error is None:
+        assert result.errors == []
+        assert result.layout.shared_group is None and result.layout.tmux_unit is None
+        assert [(row.id, row.state) for row in rows] == [("good", "pass")]
+        return
     assert [(row.id, row.state) for row in rows] == [("bad", "unknown"), ("good", "pass")]
     assert error in rows[0].evidence["layout"]
 

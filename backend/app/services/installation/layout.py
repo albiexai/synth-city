@@ -6,7 +6,8 @@ import os
 import stat
 import tomllib
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple
+from types import NoneType
+from typing import Annotated, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -117,7 +118,12 @@ def load_layout(path: Path | None = None) -> LayoutResult:
     errors = {
         f"{field}: missing"
         for field, definition in InstallationLayout.model_fields.items()
-        if field != "wsl" and definition.is_required() and field not in payload
+        if (
+            field != "wsl"
+            and definition.is_required()
+            and NoneType not in get_args(definition.annotation)
+            and field not in payload
+        )
     }
     if "wsl" in payload:
         payload.pop("wsl")
