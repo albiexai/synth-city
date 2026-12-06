@@ -6,8 +6,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Re
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.agent_mail import require_mail_director
-from app.api.v1.deps import enforce_director_access_path, operator_audit_actor, operator_write_context, require_director_action, require_operator
+from app.api.v1.deps import enforce_director_access_path, operator_audit_actor, operator_write_context, require_operator
 from app.database import get_db
 from app.models.database import MailExternalActor
 from app.models.schemas import (
@@ -106,8 +105,7 @@ async def _change_actor_credential(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/actors", response_model=MailExternalActorCreateResponse,
-             dependencies=[Depends(require_mail_director)])
+@router.post("/actors", response_model=MailExternalActorCreateResponse)
 async def create_external_actor(
     request: Request,
     actor_request: MailExternalActorCreate,
@@ -136,16 +134,14 @@ async def create_external_actor(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/actors/{actor_id}/revoke", response_model=MailExternalActorResponse,
-             dependencies=[Depends(require_director_action())])
+@router.post("/actors/{actor_id}/revoke", response_model=MailExternalActorResponse)
 async def revoke_external_actor(
     actor_id: ActorId, db: AsyncSession = Depends(get_db), write_context: dict = Depends(operator_write_context),
 ):
     return await _change_actor_credential(db, actor_id, "revoke", write_context)
 
 
-@router.post("/actors/{actor_id}/rotate", response_model=MailExternalActorCreateResponse,
-             dependencies=[Depends(require_director_action())])
+@router.post("/actors/{actor_id}/rotate", response_model=MailExternalActorCreateResponse)
 async def rotate_external_actor(
     actor_id: ActorId, response: Response, db: AsyncSession = Depends(get_db),
     write_context: dict = Depends(operator_write_context),
@@ -154,8 +150,7 @@ async def rotate_external_actor(
     return await _change_actor_credential(db, actor_id, "rotate", write_context)
 
 
-@router.post("/actors/{actor_id}/restore", response_model=MailExternalActorCreateResponse,
-             dependencies=[Depends(require_director_action())])
+@router.post("/actors/{actor_id}/restore", response_model=MailExternalActorCreateResponse)
 async def restore_external_actor(
     actor_id: ActorId, response: Response, db: AsyncSession = Depends(get_db),
     write_context: dict = Depends(operator_write_context),

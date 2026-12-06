@@ -88,7 +88,7 @@ async def test_supervisor_inbox_exposes_ack_notice_only_to_current_bound_actor(d
 async def test_ack_settings_patch_api_preserves_omission_and_accepts_null(db):
     from app.api.v1.agent_teams import create_preset, update_preset
     created = await create_preset(AgentTeamPresetCreate(name='API wait',
-        leader_ack_timeout_seconds=700, leader_ack_max_wait_seconds=2700), None, db)
+        leader_ack_timeout_seconds=700, leader_ack_max_wait_seconds=2700), db=db)
     patched = await update_preset(created.id, AgentTeamPresetUpdate(name='API renamed'), None, db)
     assert (patched.leader_ack_timeout_seconds, patched.leader_ack_max_wait_seconds) == (700, 2700)
     patched = await update_preset(created.id, AgentTeamPresetUpdate(leader_ack_timeout_seconds=800), None, db)

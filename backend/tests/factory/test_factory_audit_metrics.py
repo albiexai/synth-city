@@ -19,6 +19,7 @@ from app.database import Base
 from app.models.database import FactoryAuditEvent, FactoryContextKey
 from app.services import factory_audit_service as audit
 from app.services import factory_metrics_service as metrics
+from app.services.user_bootstrap import ensure_bootstrap_admin
 
 pytestmark = pytest.mark.asyncio
 
@@ -2094,6 +2095,8 @@ async def test_c09_scope_writer_reservation_contention_is_refused_and_recorded(s
     import asyncio
 
     await _seed_team(store)
+    async with store.begin() as db:
+        await ensure_bootstrap_admin(await db.connection())
     holder = store()
     # Begin a competing write transaction and keep its lock.
     await holder.execute(text("UPDATE agent_team_presets SET name = name WHERE id = 7"))

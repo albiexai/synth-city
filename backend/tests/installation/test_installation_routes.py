@@ -6,8 +6,10 @@ import httpx
 import pytest
 
 from app.config import Settings, settings
+from app.database import get_db
 from app.main import app
 from app.services.installation import engine, runner as runner_module
+from tests.agent_teams.test_github_verification_service import db  # noqa: F401
 
 
 PATH = "/api/v1/installation/checks"
@@ -35,13 +37,17 @@ async def test_installation_checks_read_needs_key_when_configured(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_refresh_open_without_key(monkeypatch):
+async def test_refresh_open_without_key(monkeypatch, db):
     called = []
+
+    async def fixture_db():
+        yield db
 
     async def refresh():
         called.append(True)
         return []
 
+    monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
     monkeypatch.setattr(runner_module.installation_runner, "refresh", refresh)
     monkeypatch.setattr(settings, "operator_token", "")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

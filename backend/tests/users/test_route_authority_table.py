@@ -1,7 +1,5 @@
 """Keep the Step 1 authority inventory aligned with the mounted API."""
 
-from inspect import getclosurevars
-
 import pytest
 
 from app.api.v1.agent_mail import require_mail_director
@@ -23,37 +21,7 @@ from app.config import settings
 
 pytestmark = pytest.mark.invariant
 
-# Remove a module when all of its applicable routes switch to the table guard.
-# The two bridge DELETE routes with pane targets require the deferred resolver.
-PENDING_SWITCH = {
-    "app.api.v1.agent_bridge.router",
-    "app.api.v1.agent_mail",
-    "app.api.v1.agent_teams",
-    "app.api.v1.agents",
-    "app.api.v1.backup",
-    "app.api.v1.campaign_asks",
-    "app.api.v1.campaigns",
-    "app.api.v1.cc_bridge.router",
-    "app.api.v1.codex_config",
-    "app.api.v1.commands",
-    "app.api.v1.config",
-    "app.api.v1.external_agent_mail",
-    "app.api.v1.factory",
-    "app.api.v1.factory_delivery",
-    "app.api.v1.factory_maintenance",
-    "app.api.v1.github_coordination",
-    "app.api.v1.hooks",
-    "app.api.v1.installation",
-    "app.api.v1.mcp",
-    "app.api.v1.memory",
-    "app.api.v1.output_styles",
-    "app.api.v1.permissions",
-    "app.api.v1.plugins",
-    "app.api.v1.projects",
-    "app.api.v1.providers",
-    "app.api.v1.statusline",
-    "app.api.v1.usage",
-}
+PENDING_SWITCH: set[str] = set()
 
 LEGACY_USER_GUARDS = {
     require_mail_director,
@@ -107,10 +75,11 @@ def test_reasons_present():
 
 
 def test_confirm_matches_today():
-    for key, dependant in _registered_route_entries():
-        guards = _director_action_dependencies(dependant)
-        confirmations = {getclosurevars(guard).nonlocals["confirm"] for guard in guards}
-        assert (confirmations or {None}) == {ROUTE_AUTHORITY[key].confirm}, key
+    prefix = settings.api_v1_prefix
+    assert {key: entry.confirm for key, entry in ROUTE_AUTHORITY.items() if entry.confirm is not None} == {
+        ("POST", f"{prefix}/agent-teams/{{preset_id}}/campaign"): "START",
+        ("POST", f"{prefix}/agent-teams/campaigns/{{campaign_id}}/finish"): "FINISH",
+    }
 
 
 def test_route_guard_matches_table():

@@ -7,7 +7,9 @@ import pytest
 import pytest_asyncio
 
 from app.config import settings
+from app.database import get_db
 from app.main import app
+from tests.agent_teams.test_github_verification_service import db  # noqa: F401
 
 
 OPERATOR = "synthetic-setup-preflight-operator"
@@ -33,7 +35,11 @@ def _init_checkout(path, remote="https://github.com/example/synthetic-repo.git")
 
 
 @pytest_asyncio.fixture
-async def client(monkeypatch):
+async def client(monkeypatch, db):
+    async def fixture_db():
+        yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
     monkeypatch.setattr(settings, "operator_token", OPERATOR)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(

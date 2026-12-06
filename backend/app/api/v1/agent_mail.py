@@ -20,6 +20,7 @@ from app.api.v1.deps import (
     require_current_mail_session,
     require_mail_session,
     require_operator,
+    route_authority_identity,
     resolve_request_pane,
     resolve_request_pane_detailed,
 )
@@ -113,8 +114,6 @@ async def require_mail_director(
         await require_operator(x_synth_city_operator_token)
 
 
-# Mail install writes use the configured Director key in every authentication mode.
-INSTALL_WRITES = [Depends(require_mail_director)]
 _INITIAL_APPROVAL_MAX_ATTEMPTS = 2
 
 
@@ -240,8 +239,7 @@ async def get_team(
     )
 
 
-@router.patch("/members/{member_id}", response_model=MailMemberResponse,
-              dependencies=[Depends(require_mail_director)])
+@router.patch("/members/{member_id}", response_model=MailMemberResponse)
 async def update_member(
     member_id: int,
     update: MailMemberUpdate,
@@ -315,7 +313,6 @@ async def send_message(
 @router.post("/broadcasts", response_model=MailMessageResponse)
 async def send_operator_global_broadcast(
     request: MailMessageCreate,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
 ):
     if (
@@ -1061,7 +1058,6 @@ class MailWakeParticipationRequest(BaseModel):
 async def set_session_wake_participation(
     session_id: int,
     body: MailWakeParticipationRequest,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
 ):
     session = await db.get(MailAgentSession, session_id)
@@ -1297,7 +1293,7 @@ class DeadPaneRetirement(BaseModel):
 @router.post("/sessions/retire-dead-pane")
 async def retire_dead_pane(
     request: DeadPaneRetirement,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(route_authority_identity),
     db: AsyncSession = Depends(get_db),
 ):
     if peer_process.pane_is_alive_strict(request.pane_pid, request.pane_proc_start) is not False:
@@ -1633,7 +1629,6 @@ async def install_status():
 @router.post(
     "/install/claude-code/apply",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def install_claude_code(
     body: dict[str, Any] | None = Body(default=None),
@@ -1646,7 +1641,6 @@ async def install_claude_code(
 @router.post(
     "/install/claude-code/uninstall",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def uninstall_claude_code(
     body: dict[str, Any] | None = Body(default=None),
@@ -1659,7 +1653,6 @@ async def uninstall_claude_code(
 @router.post(
     "/install/codex/apply",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def install_codex(
     body: dict[str, Any] | None = Body(default=None),
@@ -1675,7 +1668,6 @@ async def install_codex(
 @router.post(
     "/install/codex/uninstall",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def uninstall_codex(
     body: dict[str, Any] | None = Body(default=None),
@@ -1688,7 +1680,6 @@ async def uninstall_codex(
 @router.post(
     "/install/muse/apply",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def install_muse(
     body: dict[str, Any] | None = Body(default=None),
@@ -1704,7 +1695,6 @@ async def install_muse(
 @router.post(
     "/install/muse/uninstall",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def uninstall_muse(
     body: dict[str, Any] | None = Body(default=None),
@@ -1720,7 +1710,6 @@ async def uninstall_muse(
 @router.post(
     "/install/antigravity/apply",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def install_antigravity(
     body: dict[str, Any] | None = Body(default=None),
@@ -1736,7 +1725,6 @@ async def install_antigravity(
 @router.post(
     "/install/antigravity/uninstall",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def uninstall_antigravity(
     body: dict[str, Any] | None = Body(default=None),
@@ -1752,7 +1740,6 @@ async def uninstall_antigravity(
 @router.post(
     "/install/copilot/apply",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def install_copilot(
     body: dict[str, Any] | None = Body(default=None),
@@ -1768,7 +1755,6 @@ async def install_copilot(
 @router.post(
     "/install/copilot/uninstall",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def uninstall_copilot(
     body: dict[str, Any] | None = Body(default=None),
@@ -1781,7 +1767,6 @@ async def uninstall_copilot(
 @router.post(
     "/install/opencode/apply",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def install_opencode(
     body: dict[str, Any] | None = Body(default=None),
@@ -1797,7 +1782,6 @@ async def install_opencode(
 @router.post(
     "/install/opencode/uninstall",
     response_model=AgentMailInstallStatus,
-    dependencies=INSTALL_WRITES,
 )
 async def uninstall_opencode(
     body: dict[str, Any] | None = Body(default=None),

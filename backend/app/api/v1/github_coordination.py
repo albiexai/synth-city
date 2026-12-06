@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import (
     factory_read_visibility, operator_audit_actor, operator_write_context,
-    require_mail_session, require_mail_session_or_operator, require_operator,
+    require_mail_session, require_mail_session_or_operator, route_mail_session,
 )
 from app.database import get_db
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy, OperatorActionContextPreparation, OwnerFollowupRequest
@@ -44,7 +44,7 @@ async def owner_followup(
             response_model=WorkItemDispositionResult)
 async def work_item_disposition(
     scope_id: int, work_item_id: int, request: WorkItemDispositionRequest,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: MailAgentSession | None = Depends(route_mail_session),
     write_context: dict = Depends(operator_write_context),
     db: AsyncSession = Depends(get_db),
 ):
@@ -115,7 +115,7 @@ async def coordination_summary(scope_id: int, response: Response, db: AsyncSessi
         raise conflict(error) from error
 
 
-@router.put("/github-scopes/{scope_id}/coordination-policy", dependencies=[Depends(require_operator)])
+@router.put("/github-scopes/{scope_id}/coordination-policy")
 async def coordination_policy(scope_id: int, request: CoordinationPolicy, db: AsyncSession = Depends(get_db)):
     try:
         await service.configure(db, scope_id, request)

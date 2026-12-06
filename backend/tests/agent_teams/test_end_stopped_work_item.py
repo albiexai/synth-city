@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from mcp_shim.work_remaining_protocol import public_generation
 from sqlalchemy import select, update
 
-from app.api.v1 import factory_maintenance
+from app.api.v1.router import router
 from app.config import settings
 from app.database import get_db
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, TeamGithubScope
@@ -46,13 +46,16 @@ async def _stopped(db, tmp_path):
 def _api(db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "test-director")
     app = FastAPI()
-    app.include_router(factory_maintenance.router)
+    app.include_router(router, prefix=settings.api_v1_prefix)
 
     async def database():
         yield db
 
     app.dependency_overrides[get_db] = database
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=f"http://test{settings.api_v1_prefix}/agent-teams/",
+    )
 
 
 def _body(item_id, outcome):
