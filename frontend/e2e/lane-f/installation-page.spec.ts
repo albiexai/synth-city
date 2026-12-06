@@ -71,3 +71,55 @@ test('@active the Installation entry is in the main navigation', async ({ page }
   await expect(page).toHaveURL(/\/installation$/)
   await expect(page.getByRole('heading', { name: 'Installation', exact: true })).toBeVisible()
 })
+
+// #2137: on a phone the page matches the approved mockup. Required failing and Unknown come first, a full-width
+// Check now is below them, then Warnings and Passing. From md up the header keeps its layout, with Check now at
+// the top right. In both, only one Check now button is visible, so only one is in the accessibility tree.
+async function boxes(page: Page) {
+  const box = async (locator: ReturnType<Page['locator']>) => (await locator.boundingBox())!
+  // The count labels are paragraphs. A state badge such as Unknown is a span, so it does not match.
+  const tile = (label: string) => page.locator('p').filter({ hasText: new RegExp(`^${label}$`) }).locator('xpath=..')
+  return {
+    failing: await box(tile('Required failing')), unknown: await box(tile('Unknown')),
+    warnings: await box(tile('Warnings')), passing: await box(tile('Passing')),
+    check: await box(page.getByRole('button', { name: 'Check now' })),
+  }
+}
+
+for (const theme of ['light', 'dark'] as Theme[]) {
+  test(`@active the phone layout puts Check now full width between the counts in the ${theme} theme`, async ({ page }) => {
+    await useTheme(page, theme)
+    await serve(page)
+    await page.goto('/installation')
+    await expect(page.getByRole('region', { name: 'Secrets' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Check now' }), 'one visible Check now button').toHaveCount(1)
+    const b = await boxes(page)
+    expect(b.failing.y).toBeLessThan(b.check.y)
+    expect(Math.abs(b.failing.y - b.unknown.y), 'Required failing and Unknown share a row').toBeLessThan(2)
+    expect(b.unknown.x).toBeGreaterThan(b.failing.x)
+    expect(b.check.y).toBeGreaterThan(b.failing.y + b.failing.height - 1)
+    expect(b.warnings.y).toBeGreaterThan(b.check.y + b.check.height - 1)
+    expect(Math.abs(b.warnings.y - b.passing.y), 'Warnings and Passing share a row').toBeLessThan(2)
+    // The button is as wide as the two counts above it.
+    expect(Math.abs(b.check.x - b.failing.x)).toBeLessThan(2)
+    expect(Math.abs(b.check.x + b.check.width - (b.unknown.x + b.unknown.width))).toBeLessThan(2)
+    expect(b.check.height).toBeGreaterThanOrEqual(44)
+    await expectNoSidewaysScroll(page)
+  })
+}
+
+test.describe('from md up', () => {
+  test.use({ viewport: { width: 1280, height: 900 } })
+  test('@active the desktop layout keeps Check now at the top right and the four counts in one row', async ({ page }) => {
+    await serve(page)
+    await page.goto('/installation')
+    await expect(page.getByRole('region', { name: 'Secrets' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Check now' }), 'one visible Check now button').toHaveCount(1)
+    const b = await boxes(page)
+    const heading = await page.getByRole('heading', { name: 'Installation', exact: true }).boundingBox()
+    expect(b.check.x).toBeGreaterThan(900)
+    expect(b.check.y).toBeLessThan(b.failing.y)
+    expect(Math.abs(heading!.y - b.check.y)).toBeLessThan(40)
+    for (const other of [b.unknown, b.warnings, b.passing]) expect(Math.abs(other.y - b.failing.y)).toBeLessThan(2)
+  })
+})
