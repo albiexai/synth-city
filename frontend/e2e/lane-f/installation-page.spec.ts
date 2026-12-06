@@ -123,3 +123,38 @@ test.describe('from md up', () => {
     for (const other of [b.unknown, b.warnings, b.passing]) expect(Math.abs(other.y - b.failing.y)).toBeLessThan(2)
   })
 })
+
+// #2137 (V1): the primary action stays on a phone while the counts are not shown: the first read is still
+// running, and after the first read failed. It can be reached and used from the keyboard.
+for (const theme of ['light', 'dark'] as Theme[]) {
+  test(`@active the phone keeps one keyboard-usable Check now during the first read and after an initial 503 in the ${theme} theme`, async ({ page, guard }) => {
+    guard.expectStatus('GET', /\/api\/v1\/installation\/checks$/, 503) // the journey makes the first reads fail
+    await useTheme(page, theme)
+    let release: () => void = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    await page.route('**/api/v1/installation/checks', async route => {
+      await held
+      await route.fulfill({ status: 503, json: { detail: 'installation_checks_unknown' } })
+    })
+    let refreshes = 0
+    await page.route('**/api/v1/installation/checks/refresh', route => { refreshes += 1; return route.fulfill({ json: { results: [] } }) })
+    await page.goto('/installation')
+    const check = page.getByRole('button', { name: 'Check now' })
+    await expect(page.getByRole('heading', { name: 'Installation', exact: true })).toBeVisible()
+    await expect(page.getByText('Loading the installation checks…')).toBeVisible()
+    for (const state of ['while the first read runs', 'after the first read failed']) {
+      if (state === 'after the first read failed') {
+        release()
+        await expect(page.getByRole('alert')).toContainText('The checks could not finish')
+      }
+      await expect(check, `one visible Check now ${state}`).toHaveCount(1)
+      await expect(check).toBeVisible()
+      const before = refreshes
+      await check.focus()
+      await expect(check).toBeFocused()
+      await page.keyboard.press('Enter')
+      await expect.poll(() => refreshes, `Enter runs the checks ${state}`).toBe(before + 1)
+    }
+    await expectNoSidewaysScroll(page)
+  })
+}

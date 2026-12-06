@@ -223,4 +223,27 @@ describe("Check now on a phone", () => {
     fireEvent.click(buttons[1]);
     await waitFor(() => expect(requests.some(request => request.path === "installation/checks/refresh" && request.method === "POST")).toBe(true));
   });
+
+  it.each([
+    ["the first read is still running", () => new Promise<Response>(() => {})],
+    ["the first read failed", () => Promise.resolve(jsonResponse({ detail: "installation_checks_unknown" }, 503))],
+    ["the first read was refused", () => Promise.resolve(jsonResponse({ detail: "operator_token_required" }, 401))],
+  ])("keeps the header Check now visible on a phone when %s", async (_state, answer) => {
+    fixtureFetch(route => (route === "installation/checks" ? answer() as unknown as Response : jsonResponse({})));
+    renderRoute(<InstallationPage />, "/installation", "/installation");
+    await settle();
+    // With no counts on the page there is no second button, so this one is the only action. It is not hidden under md.
+    const [only, ...others] = screen.getAllByRole("button", { name: "Check now" });
+    expect(others).toHaveLength(0);
+    expect(only.className).not.toMatch(/max-md:hidden/);
+  });
+
+  it("hides the header Check now on a phone only while the counts show their own", async () => {
+    open({});
+    await screen.findByText("Passing");
+    const [header, grid] = screen.getAllByRole("button", { name: "Check now" });
+    expect(header.className).toMatch(/max-md:hidden/);
+    expect(grid.className).toMatch(/md:hidden/);
+    expect(grid.className).not.toMatch(/max-md:hidden/);
+  });
 });

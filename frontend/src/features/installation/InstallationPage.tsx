@@ -92,8 +92,8 @@ export function InstallationPage() {
         {tab === 'checks' && (
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" onClick={copyDoctor}>Copy doctor command</Button>
-            {/* On a phone, Check now sits below the first two counts instead (see the counts grid). */}
-            <Button className="max-md:hidden" onClick={checkNow} disabled={busy}>{busy ? 'Checking…' : 'Check now'}</Button>
+            {/* On a phone, Check now sits below the first two counts instead, but only while the counts are shown. */}
+            <Button className={data ? 'max-md:hidden' : undefined} onClick={checkNow} disabled={busy}>{busy ? 'Checking…' : 'Check now'}</Button>
           </div>
         )}
       </div>
