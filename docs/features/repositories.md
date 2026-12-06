@@ -14,19 +14,19 @@ Fresh, stale and never-polled observations describe eligible polling. Paused or 
 
 A same-repository/same-label overlap warning includes other enabled local scope IDs, even outside your current team filter. It warns about independent dispatch authorities; it does not deduplicate issues, merge attempts or prevent concurrent dispatch.
 
-Open the scope's work with `scope_id` to browse its queue separately. Use existing Teams surfaces for configuration and existing authority checks. Navigation does not enable a scope or release a workspace. Team deletion remains server-guarded against enabled automation and in-use work, approvals, revisions and leases; it is not a way to silently stop or clear work.
+Open a repository from **Repositories** (`/repositories/<scope_id>`) to inspect and edit its settings, workspaces, required checks, delivery policy, and recovery limits (the **Teams → Autonomy** tab also links here via **Manage ›**). Open the scope's work with `scope_id` to browse its queue separately. Navigation does not enable a scope or release a workspace. Team deletion remains server-guarded against enabled automation and in-use work, approvals, revisions and leases; it is not a way to silently stop or clear work.
 
-Use [Teams](/features/agent-teams) for current repository settings and [Work](/features/work) for paused pagination/detail behavior. [Factory API](/api/factory) documents the safe observations and the protected setup check.
+See [Teams](/features/agent-teams) for team rosters and autonomy controls, [Work](/features/work) for paused pagination and item details, and the [Factory API](/api/factory) for safe observations and the protected setup preflight check.
 
 ## Guided configuration
 
-Select **Set up a repository** (`/repositories/new`) for a guided configuration. Each step is separate:
+Select **Add a repository** (`/repositories/new`; titled **Set up a repository** once open) for a guided configuration. Each step is separate:
 
-1. **Repository** — enter the owner, name, primary checkout, base branch, dispatch and design labels, and dispatch authentication. **Check access and labels** reads the checkout identity, repository access, labels, base branch and the presence of the selected authentication. It makes no changes. It needs the operator credential.
+1. **Repository** — enter the owner, name, primary checkout, base branch, dispatch and design labels, and dispatch authentication. **Check access and labels** reads the checkout identity, repository access, labels, base branch and the presence of the selected authentication. It makes no changes. It needs the Director key (`X-Synth-City-Operator-Token`).
 2. **Team and roles** — create an inactive team with an explicit Leader slot and worker slots, or use an existing team. An existing team keeps its roster, Leader, policy and activation.
 3. **Routing** — set area labels and expertise for each new worker slot. Each new member can also start a charter from a [template](/features/charter-templates). A charter with a placeholder left blocks the save. Overlap advice uses the loaded data.
 4. **Policy** — a new scope uses human merge, concurrency 1, one verification retry and no automatic merges. It is saved disabled, even when checks have gaps.
-5. **Review** — confirm **Save configuration only**. Saving does not launch workers or activate the scope. Credentials are not stored in the draft.
+5. **Review** — check **Save configuration only** and select **Save configuration**. Saving does not launch workers or activate the scope. Credentials are not stored in the draft.
 6. **Saved setup** — review a current launch plan and launch the selected slots as a separate action. Activation is also separate: it needs a fresh ready check, no shared readiness blockers and acknowledgement of each listed overlap. Enabling the team also resumes its other enabled scopes.
 
 An uncertain create or launch result is reconciled from fresh reads; the page does not repeat the request. Overlap detection is advisory; it is not an atomic ownership guarantee across scopes. Host credential and label procedures remain in [Autonomous GitHub dispatch](/autonomy).
@@ -77,18 +77,34 @@ The campaign retrospective shows how each suite grew, its CI time and the tests 
 
 Read more about [GitHub Actions artifacts](https://docs.github.com/en/rest/actions/artifacts), [CTest JUnit output](https://cmake.org/cmake/help/latest/manual/ctest.1.html#cmdoption-ctest-output-junit), and [Google Test XML output](https://google.github.io/googletest/advanced.html#generating-an-xml-report).
 
+## Repository settings and workspaces
+
+Each repository page (`/repositories/<scope_id>`) displays two areas:
+
+- **Workspaces:** lists registered dispatch workspaces for the scope, their readiness and lease state, and controls to add, re-probe, or force-release a stale workspace.
+- **Settings sections:** six editable sections plus collapsible **Technical details** (primary checkout, authentication mode, team autonomy status, out-of-tree build hints, link back to the team's Autonomy tab, and **Remove repository**):
+  - **Labels and routing:** dispatch label, design label, base branch, design review settings (reference heading, reference label, preview command, seed-data command, viewports), and test suites.
+  - **Merging and limits:** merge policy (`human` or `auto`), max concurrent dispatched items, approval rounds, verification retries, automatic merges a day (`max_auto_merges_per_day`), and out-of-tree build settings.
+  - **Review hold and effort limit**, **Required checks**, **Delivery policy**, and **Recovery** (continuation policy: enable/disable, revision cap, failed-head caps, scope path and command limits), detailed below.
+
 ## Review hold label and effort ceiling
 
-Open a repository in [Teams](/features/agent-teams) and select **Edit** in **Review hold and effort limit**. The dialog edits two settings:
+Open a repository under **Repositories** (`/repositories/<scope_id>`) and select **Edit** in **Review hold and effort limit**. The dialog edits nine settings:
 
 - **Review hold label.** The label that holds a pull request until a verifier accepts it. **No hold label (clear it)** removes it. An empty label is not valid.
 - **Effort ceiling (minutes).** The most active minutes one item can use. The dialog shows the server's range and default, and refuses a value outside the range or a number that is not whole.
+- **Require paths in the first plan (`initial_paths_required`).** Requires an initial implementation plan to list its files explicitly.
+- **Amendment safety bounds:** **Approved amendments** (`max_scope_amendments`), **Amendment requests** (`max_scope_amendment_requests`), **Named paths added by amendments** (`max_amendment_added_paths`), and **Companion paths** (`max_companion_paths`).
+- **Continuation reasons (`continuation_allowed_reasons`).** Narrows or widens which escalation reasons permit a bounded continuation.
+- **Verifier roles (`verifier_roles`).** Controls which slot roles qualify to accept a PR head for automatic merge (default `verifier`).
+
+Widening any safety bound (the four amendment limits, allowed continuation reasons, or verifier roles) displays what the increase permits and asks the Director to type `safety_bounds` to confirm. Decreases and narrowing save with the Director key alone.
 
 The dialog reads the history from the server and shows each change with its time, actor, reason and old and new value. A value that the server hides shows as "changed, value hidden". It needs the Director key to read and to save. A save sends only the fields that changed, with an optional reason, and the history reloads.
 
 ## Required checks
 
-Open a repository in [Teams](/features/agent-teams) and select **Edit** in **Required checks**. The dialog edits the list of CI checks that must succeed on the exact head before a pull request can merge. The list is one field of the delivery policy. The other fields have their own dialog: see [Delivery policy](#delivery-policy).
+Open a repository under **Repositories** (`/repositories/<scope_id>`) and select **Edit** in **Required checks**. The dialog edits the list of CI checks that must succeed on the exact head before a pull request can merge. The list is one field of the delivery policy. The other fields have their own dialog: see [Delivery policy](#delivery-policy).
 
 - **A check** has a name and an app (the default is `github-actions`). The name and the app together are its identity. Add a check, remove it, or move it up or down.
 - **Rules of the server, shown before a save.** A name is required and has at most 200 characters. An app uses lowercase letters, digits and hyphens, and has at most 100 characters. The same name and app cannot appear twice. The list has at most 32 checks. The list cannot be empty while the broad checks run on hosted CI.

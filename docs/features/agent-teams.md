@@ -1,22 +1,20 @@
-# Agent Teams
+# Teams (Agent Teams)
 
-Agent Teams are saved rosters of local Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, and Pi sessions. Use them when the same group of repositories should be launched or reused together, such as a project team, DevOps team, or release validation team.
+**Teams** (`/teams`, compatibility alias `/agent-teams`) holds saved rosters of local agent sessions across Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Pi, Muse Code, Antigravity CLI (team launch blocked), and `oh-my-pi` (isolated loopback-stub trials only). Use Teams when a group of agents should be launched or reused together on one or more repositories.
 
 For the complete operator and supervisor workflow, use the [Supervised factory playbook](../guide/supervised-factory-playbook.md). It covers roster preparation, goals, external review, maintenance and recovery.
 
-## oh-my-pi team slots
-
-In an [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), select **oh-my-pi (isolated stub)** and start in **New session** mode. Synth City saves the minted session ID for the slot. The next launch resumes that same session after verifying the file and its workspace. If the file is absent, ambiguous or belongs to a different workspace, the plan reports `omp_session_invalid`.
-
-A bound pane reports Working, Idle or Waiting for input from its terminal title. Unknown or unbound evidence gives an Unknown state. Standalone stub activity is available before Agent Mail integration and grants no dispatch or lease authority.
-
 ## Teams inside the work flow
 
-Teams retains saved rosters and manual launch planning alongside factory work. Overview/Work span teams; here configure a roster and its repositories. The preset's `leader_slot_id` supplies Leader authority. Slot order and descriptive Role text do not select the Leader.
+Teams retains saved rosters (**Members** tab) and autonomy controls (**Autonomy** tab) alongside factory work. Overview and Work span teams; here configure a roster, launch slots, and manage watched repositories. The preset's `leader_slot_id` supplies Leader authority. Slot order and descriptive Role text do not select the Leader.
 
 ## Current autonomy and repository setup
 
-Autonomy configures watched repositories, existing primary checkout, labels, merge policy and finite dispatch/recovery limits. GitHub polling uses host access separately from operator authorization; GitHub App dispatch settings alone do not authenticate polling. Repository setup checks access and labels without creating records or labels. New teams start with automation off; new repository scopes start disabled. Explicit Leader changes require operator authority, a disabled team, and a quiescent team.
+The **Autonomy** tab links to each watched repository's settings page (`/repositories/<scope_id>` via **Manage ›**) and provides team-level operational controls:
+
+- **Autonomy toggle & dispatch pause:** turning team autonomy on or off controls polling across all enabled scopes. **Pause new dispatch** / **Resume new dispatch** pauses new work-item assignments (requiring a recorded reason) while active reviews, checks, and automatic merges continue.
+- **Backlog coordination & queued handoffs:** per watched repository, displays Leader coordination policy/assessments when enabled and any queued Agent Mail handoffs waiting on team members.
+- **Repository setup & limits:** GitHub polling uses host access separately from operator authorization; GitHub App dispatch settings alone do not authenticate polling. Repository setup checks access and labels without creating records or labels. New teams start with automation off; new repository scopes start disabled. Explicit Leader changes require operator authority, a disabled team, and a quiescent team.
 
 Team and repository scope enablement control intake. Pausing retains configuration; inspect current attempts/processes separately. Code follows configured merge policy with the rolling automatic-merge cap; design-labelled work always requires human PR review. Leader plan approval, operator intervention and human PR review are separate.
 
@@ -39,8 +37,6 @@ external GitHub selection. Factory work detail shows the authenticated source an
 A direct GitHub selection uses the label for routing and displays GitHub as the source with no
 recorded author. Provenance reflects the last confirmed Factory choice while its difficulty labels
 still match the latest observation. The audit trail retains the original event.
-
-Plan-time rerouting is tracked in [#1405](https://github.com/albiexai/synth-city/issues/1405).
 
 ### Work item scope of a continuation
 
@@ -148,7 +144,7 @@ Refresh the block after changes or review corrections. A team report does not cl
 
 ## Reported Human Decisions
 
-The **Human actions and decision gates** section appears above the Roster and Autonomy tabs.
+The **Human actions and decision gates** section appears above the **Members** and **Autonomy** tabs.
 It shows the human requests from the Leader's current assessment and dispatch state.
 
 The Leader must assign human decisions to the operator. This includes milestone acceptance and pilot decisions.
@@ -234,6 +230,7 @@ This is separate from the issue's delivery status:
 | Label | Meaning | Appearance |
 | --- | --- | --- |
 | Working | A native turn started and has recent native progress. | Gentle halo pulse; text stays readable. |
+| Waiting for input | The harness shows an unanswered question, trust prompt, or sign-in prompt (notified to Supervisor or Leader). | Attention indicator. |
 | Idle | The native turn finished or was interrupted. The harness can still be running. | Steady. |
 | Stopped | The bound process ended or was suspended. | Steady. |
 | Activity unknown | The binding, provider, log access or fresh observation cannot confirm activity. | Steady. |
@@ -255,20 +252,19 @@ owner and the Leader cannot supply that acceptance. Passing checks do not prove 
 review acceptance. Check the current PR head and review evidence before merging.
 
 When you move an issue to another milestone, end its work item as deferred and
-name the target milestone. The team learns about the move from this action until
-milestone routing is available. [#1223](https://github.com/albiexai/synth-city/issues/1223)
+name the target milestone so the team records the move.
 
 ### Observation limits
 
-The initial adapter supports Codex CLI sessions with an explicit resume UUID and
-an authenticated current process binding. Other providers and fresh sessions
-without a pinned native identity show Activity unknown. The controller must be
-able to read the process's open file descriptors and the corresponding native
-rollout log. An exact-ID lookup in the Codex state database is used as a fallback
-when the process has no open rollout descriptor and the database is readable.
-Each Codex slot must have a distinct UUID across Synth City presets. Reused UUIDs show
-Activity unknown, including reuse in disabled slots, because the shared log cannot
-distinguish which harness supplied an event.
+Native activity observation supports **six** registered harnesses (with distinct session/process binding and readable native logs):
+
+- **Claude Code (`claude-code`)**: reads bound session transcripts and screen wait detection.
+- **Codex CLI (`codex-cli`)**: reads bound rollout logs via open file descriptors (with exact-ID SQLite state fallback); plain-launched sessions capture their rollout ID automatically, and each Codex slot must use a distinct UUID across presets (reused UUIDs, even on disabled slots, show Activity unknown).
+- **Pi (`pi-cli`)**: reads bound session files for exact-resumed sessions.
+- **Muse Code (`muse-cli`)**: reads bound session logs from the member's sessions root (see below).
+- **Antigravity CLI (`antigravity-cli`)**: read-only activity observer for `agy` 1.5.9 (team launch stays blocked).
+- **oh-my-pi (`omp-cli`, isolated trials only)**: observes Working, Idle and Waiting for input from the bound pane title.
+- **GitHub Copilot CLI (`copilot-cli`) and OpenCode CLI (`opencode-cli`)**: report Activity unknown (OpenCode reports process running/stopped and input-wait hook notices).
 
 The read-only `GET /api/v1/agent-teams/presets/{preset_id}/activity` endpoint
 returns only slot, state, reason and timestamps. It does not expose transcript
@@ -302,7 +298,7 @@ database and SQLite WAL/SHM files. SQLite can require writable scratch files for
 that fallback even with a read-only connection; the process descriptor lookup
 avoids that requirement. New rollout files must inherit the same read access.
 Grant read access only for that dedicated runtime; do not make home directories
-or histories world-readable. This PR does not change live filesystem permissions.
+or histories world-readable. Synth City never alters live filesystem permissions.
 
 For custom `CODEX_HOME` or `HOME`, the process environment must be readable by the
 controller. When it is not readable, the adapter uses the process owner's default
@@ -330,18 +326,16 @@ the controller read access:
 
 When the controller still cannot read a member's session log, its activity shows
 "The controller cannot read this member's native activity log" (reason
-`native_log_unreadable`) instead of a missing log. This change does not alter live
+`native_log_unreadable`) instead of a missing log. Synth City does not alter live
 filesystem permissions.
 
 A first plain Muse launch learns its session id from the process's open
 descriptors: the pane process itself holds its session's `.session.lock`, which
 must be the only one it holds, under that process owner's root, with a session log
 for the pane's working directory. Reading another user's descriptors needs the
-controller service's ptrace read capability (`cap_sys_ptrace`); the production unit
-is reported to grant it, but that has not been verified independently. If the
+controller service's ptrace read capability (`cap_sys_ptrace`). If the
 controller cannot read the descriptors, set the member's first session id by hand
-and restart the slot in resume mode. The evidence and the route are recorded on
-issue #746.
+and restart the slot in resume mode.
 
 #### Verify first-session discovery in production (read-only)
 
@@ -357,7 +351,7 @@ decision. A member started for the check, as the agent user, needs the Superviso
 Run it as the same user and with the same capabilities as the controller service, from the repository root, with the
 backend virtualenv's Python:
 
-```
+```bash
 setpriv <the service's capability set> backend/venv/bin/python scripts/muse-discovery-probe.py \
     --pid <the Muse pane process> --cwd <that pane's working directory> [--expect-session-id <the session id>]
 ```
@@ -379,26 +373,15 @@ not by itself prove the production unit's capabilities, which are only as report
 
 ### Antigravity CLI members
 
-Antigravity CLI (`agy`) members cannot be launched yet. Readiness stays blocked
-until Agent Mail for `agy` is installed (#736) and until onboarding can be
-confirmed. On first run, `agy` shows its own onboarding, which includes Google's
-Terms of Service and a data-use choice. **Synth City never accepts these terms and
-never presets onboarding settings**: each user completes onboarding once, in their
-own `agy`, as the agent user. Completing onboarding makes `agy` write
-`~/.gemini/antigravity-cli/cache/onboarding.json` with `"onboardingComplete": true`
-(recorded in a human trial, #995). Readiness only reads that file: a missing, unreadable
-or other value counts as not completed, and Synth City never writes it or reads the
-sign-in files. Until Agent Mail through `agy` is proven (#994), readiness stays blocked
-by the Agent Mail gate before onboarding is checked.
+Antigravity CLI (`agy`) members cannot be launched in a team yet. Readiness stays blocked
+until Agent Mail tool execution through `agy` is proven and onboarding is confirmed. On first run, `agy` shows its own onboarding, which includes Google's Terms of Service and a data-use choice. **Synth City never accepts these terms and never presets onboarding settings**: each user completes onboarding once, in their own `agy`, as the agent user. Completing onboarding makes `agy` write `~/.gemini/antigravity-cli/cache/onboarding.json` with `"onboardingComplete": true`. Readiness only reads that file: a missing, unreadable or other value counts as not completed, and Synth City never writes it or reads the sign-in files. Until Agent Mail through `agy` is proven, readiness stays blocked by the Agent Mail gate before onboarding is checked.
 
 When a member launches, Synth City adds the workspace to `trustedWorkspaces` in the
 agent user's `~/.gemini/antigravity-cli/settings.json` and reports
-`workspace_trust_changed`. Issue #952 observed that this registers the workspace
-with `agy` 1.5.9; it did not observe whether it also suppresses a trust prompt.
-Other settings in that file are kept unchanged. A resumed member is launched with
+`workspace_trust_changed`. Other settings in that file are kept unchanged. A resumed member is launched with
 `agy --conversation <id>` and, if the slot has a prompt, `-i <prompt>`.
 
-#### Antigravity activity (#737)
+#### Antigravity activity
 
 Synth City reads an `agy` member's activity read-only from the agent user's
 `<passwd home>/.gemini/antigravity-cli` (never from `$HOME`). Every directory from the
@@ -440,25 +423,21 @@ world-writable.
 
   Only `run_command` with `--dangerously-skip-permissions` was observed running, so a
   running step counts as working only when the bound process's command line has that
-  flag. Other tools, other modes and permission reviews were not observed and stay
-  unknown. Every record of the current turn must be well formed and dated between the
-  input and now.
-- **Screen evidence.** One passive `agy` 1.5.9 launch with the isolated #993/#994
-  runner reached the first-run colour-scheme screen. The scratch backend applied
-  Agent Mail configuration. The run stopped at onboarding with no input. It produced
-  no transcript or requests to the local model stub, and the trial processes exited.
-  Agent Mail delivery through `agy` and the screens needed for working, waiting and
-  idle recognition remain unverified. The classifier keeps unproven activity `unknown`.
-  See [#1215](https://github.com/albiexai/synth-city/issues/1215).
+  flag. Other tools, other modes and permission reviews stay `unknown`, and unproven activity remains `unknown`.
 - **Separate controller and agent users.** The controller must be able to read the
   agent user's `antigravity-cli` files. Otherwise the status is `native_log_unreadable`.
-  The passive launch used one host user. Access across two users remains unverified.
+
+## oh-my-pi team slots
+
+In an [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup) (loopback stub only — real-provider launches remain blocked pending a separate decision), select **oh-my-pi (isolated stub)** and start in **New session** mode. Synth City saves the minted session ID for the slot. The next launch resumes that same session after verifying the file and its workspace. If the file is absent, ambiguous or belongs to a different workspace, the plan reports `omp_session_invalid`.
+
+A bound pane reports Working, Idle or Waiting for input from its terminal title. Unknown or unbound evidence gives an Unknown state. Standalone stub activity is available before Agent Mail integration and grants no dispatch or lease authority.
 
 ## Supervisor Binding
 
 The Supervisor line of a team page has an **Edit** button. It opens the supervisor binding editor. The editor needs the Director key.
 
-- **Bind:** Enter the id of an external actor. Select **Save**. The server checks the id. An unknown id gives "No external actor has this id." The actor list is not in the UI yet (#1291), so you type the id.
+- **Bind:** Enter the numeric external actor ID (returned when creating or listing external actors through the External Agent Mail API; the **Agent Mail → External actors** UI manages tokens by actor key, while this dialog takes the numeric ID). Select **Save**. The server checks the ID; an unknown ID returns "No external actor has this id."
 - **Change the grace:** Enter whole seconds, 1 or more. Select **Use the default grace** to remove the override. The default grace is at least 30 minutes.
 - **Remove:** Select **Remove the supervisor** and confirm. This also clears the grace setting.
 - **History:** Each change is recorded in the audit history. The editor lists these changes, newest first, with the actor and the reason.
@@ -477,7 +456,7 @@ A deferral shows only while it is the newest item of its issue in the repository
 
 A row keeps the repository it was recorded for. A deferral takes it from the GitHub issue URL that its work item stored, and a deferral whose URL does not name its issue is not shown. A wait stores no repository, so changing the repository of a scope deletes the waits of that scope. The next poll records the waits of the new repository. A poll that began before such a change writes nothing for that scope.
 
-A wait stores no repository, and the GitHub update time of a wait does not say where the watcher saw the issue. So the waits of a scope that has any applied repository change have no provable repository. This includes waits that an earlier version left in the database. Every wait stays in the list. A waiting row whose repository cannot be proven shows the issue number as plain text with the words "repository not recorded". It has no link and names no repository. The same holds when the identity of the scope is not valid. The scope-change audit event tells which scopes changed repository: its receipt names `repo_owner` or `repo_name`, or the stored values differ. A change of case only is not a change of repository, but only two complete names can show it. The audit ledger redacts credential-like parts of a value. When the stored values cannot show a change of case, the repository counts as changed. Rows without a proven repository stay separate rows and are never merged with another scope's row. Rows of a scope with no repository change keep their link. The repository stamp (#1372) will let the waits of a changed scope show a link again.
+A wait stores no repository, and the GitHub update time of a wait does not say where the watcher saw the issue. So the waits of a scope that has any applied repository change have no provable repository. This includes waits that an earlier version left in the database. Every wait stays in the list. A waiting row whose repository cannot be proven shows the issue number as plain text with the words "repository not recorded". It has no link and names no repository. The same holds when the identity of the scope is not valid. The scope-change audit event tells which scopes changed repository: its receipt names `repo_owner` or `repo_name`, or the stored values differ. A change of case only is not a change of repository, but only two complete names can show it. The audit ledger redacts credential-like parts of a value. When the stored values cannot show a change of case, the repository counts as changed. Rows without a proven repository stay separate rows and are never merged with another scope's row. Rows of a scope with no repository change keep their link.
 
 The Teams page shows the rows of the selected team. The Work page follows the team and repository filters of its URL. The view is read-only. It shows at most 100 rows of each kind and says when a list is cut. It shows nothing when both lists are empty.
 
@@ -492,6 +471,6 @@ Local external agents can use the JSON API:
 3. inspect `items` and `plan_hash`
 4. `POST /api/v1/agent-teams/presets/{preset_id}/launch`
 
-Launch requires an operator credential or eligible authenticated Mail-session principal and a reviewed current `confirm_plan_hash`. A stale plan returns `409` with the updated plan. Explicit skip-plan-confirmation, adoption and launch overrides are operator-only; authenticated agent sessions cannot bypass confirmation.
+Planning (`plan-launch`) accepts the Director key (`X-Synth-City-Operator-Token`) or a qualifying authenticated Mail-session token (`X-Synth-City-Session-Token`). Executing `launch` is a Director action: it requires `X-Synth-City-Operator-Token` plus a reviewed current `confirm_plan_hash` and refuses Mail sessions (`403 director_action_not_via_mail`). A stale plan returns `409` with the updated plan. Skip-plan-confirmation, adoption and launch overrides are also Director-only.
 
 After a launch, use the [External Agent Orchestration](./external-agent-orchestration.md) Agent Mail API to discover registered participants, send context requests, create handoffs, and poll for answers.

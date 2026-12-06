@@ -2,7 +2,7 @@
 
 ::: v-pre
 
-A charter is the text that tells one team member how to work. Albiex Synth City ships a charter template for each of three roles: Leader, builder and reviewer. The templates are Markdown files in `frontend/src/features/factory/charter-templates/`. A Director can edit any charter that a template produces.
+A charter is the text that tells one team member how to work. Albiex Synth City ships a built-in charter template for each of three roles: Leader, builder and reviewer. A Director can edit any charter that a template produces.
 
 Each template holds the same eight rules. Each rule has a one-line reason, so a reader knows why the rule exists. [Guided setup](/features/repositories#guided-configuration) offers the templates for a new team.
 
@@ -18,7 +18,7 @@ Why: a plan that is too big hides its real size and cannot be reviewed in one pa
 
 ### Light review tier
 
-A PR that changes only docs, UI or tests gets a focused review without mutation probes. A PR with the `security` label always gets a full review, whatever files it changes. The repository has no other definition of this tier. The wording comes from the verifier charter (Director, 2026-11-16).
+A PR that changes only docs, UI or tests gets a focused review without mutation probes. A PR with the `security` label always gets a full review, whatever files it changes. This tier is a charter convention rather than a backend-enforced policy.
 
 Why: a cheap review for low-risk changes keeps the reviewers free for risky ones, and a security change is never low-risk.
 
@@ -71,7 +71,7 @@ A template has six placeholders. A value is filled in only when its source state
 | `{{plan_size_limit}}` | The plan limit in active minutes | The scope's own plan limit (`max_plan_estimate_minutes`) when the scope is saved. Otherwise the documented default of 60 minutes, clamped to the scope's `max_item_effort_minutes` when that is lower. |
 | `{{supervisor_address}}` | Who to escalate to | The bound supervisor, as its display name and key. It has no value when no supervisor is bound. |
 
-Repository operators can set `max_plan_estimate_minutes` from 15 minutes up to `max_item_effort_minutes`. A scope settings PATCH with `null` restores the inherited limit. The scope's settings history records changes. Existing charter text stays editable, and the charter template presentation has its own follow-up (#1363).
+Repository operators can set `max_plan_estimate_minutes` from 15 minutes up to `max_item_effort_minutes` via the scope settings API (`PATCH /api/v1/agent-teams/github-scopes/{scope_id}`; this field is not currently exposed in the **Review hold and effort limit** UI dialog). Sending `null` restores the inherited limit, and the scope's settings history records changes. Existing charter text stays editable.
 
 ## Edit and append
 

@@ -1,17 +1,19 @@
 # Overview
 
-Overview is the default home page for work across this backend. Team, repository scope and harness filters are independent of the saved native harness and local project.
+Overview (`/`) is the default home page for work across this backend. Team, repository scope and harness filters are independent of the saved native harness and local project.
 
-## Read the observations
+## What Overview shows
 
-Counts describe the complete filtered dataset: queued, active, review, attention, finished and unknown tracking. Follow [Work](/features/work) to inspect records. Finished is not independently reviewed delivery, reliability or time saved. Read failures remain visible rather than becoming zero counts.
-
-Automation separates configured repository scopes and enablement from effective intake. Runtime normal/recovery-only/unknown mode, scheduler state and runtime time are independent observations. Recovery-only blocks normal intake; missing evidence stays unknown. Stale/never-polled counts cover eligible polling, not paused or blocked scopes. See [Repositories](/features/repositories).
+- **Status line:** runtime mode (`normal`, `recovery_only` or `unknown`), scheduler state, effective intake versus configured enablement, and runtime observation timestamp. Recovery-only mode blocks normal intake; missing evidence stays unknown. Stale and never-polled counts cover eligible polling, not paused or blocked scopes. See [Repositories](/features/repositories).
+- **Needs a look: operations:** opens automatically when Synth City detects a self-health finding (reading `GET /api/v1/health/findings`), such as `verifying_after_merge`, `item_skipped`, `admission_missing`, `poll_rolled_back`, `team_summary_overload` or `campaign_finish_poll_failed`. See [Autonomous GitHub dispatch](/autonomy#stuck-work-and-silent-background-failures).
+- **Needs you:** aggregates items that need human review, merge, or operator decisions across matching teams.
+- **Teams at a glance:** shows each matching team's active campaign progress (linking directly to its retrospective under **Insights** at `/insights/retrospectives/<campaign_id>`) alongside recently finished campaigns. When a single team with a live campaign is selected, the status tiles below scope to that campaign.
+- **Work status tiles:** complete filtered counts across **Needs attention**, **In progress**, **Needs review**, **Queued**, and **Finished**, plus conditional tiles shown whenever non-zero for **Unknown**, **Split**, **Waiting**, and **Deferred**. Selecting a tile opens [Work](/features/work) with the matching filter. Finished is tracking state, not independently reviewed delivery, reliability or time saved. Read failures remain visible rather than becoming zero counts.
 
 ## Refresh and next steps
 
-Visible observations refresh periodically. Response/runtime timestamps differ from the last repository poll; loading a page does not trigger GitHub polling or enable automation. Empty configuration retains manual Teams, Live sessions and Harnesses entry points.
+Visible observations refresh periodically. Response and runtime timestamps differ from the last repository poll; loading Overview does not trigger GitHub polling or enable automation. Empty installations keep direct entry points to **Add a repository**, [Teams](/features/agent-teams), [Live sessions](/features/agent-bridge) and [Harnesses](/features/harnesses).
 
-## Native summaries moved to Harnesses
+## Native harness settings
 
-The former provider/project dashboard is available as Configuration summary under [Harnesses](/features/harnesses) for implemented providers. Claude Code retains its native configuration/context summary; Codex uses supported configuration, inventory, live sessions and Plans. Codex usage/context/transcript parity is unavailable. Native summaries and project settings do not filter factory work.
+The former provider/project dashboard lives under [Harnesses](/features/harnesses): each harness page (`/harnesses/<provider_id>`, with `/harnesses/<provider_id>/summary` redirecting there) shows its grouped native setting tiles and counts. Claude Code has native settings, extensions, history/usage and safety pages; Codex CLI has configuration, MCP, plugins and read-only Plans pages (Codex usage, context and transcript UI pages are unavailable). Native harness views and local project settings do not filter factory work.
