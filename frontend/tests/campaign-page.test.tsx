@@ -784,6 +784,25 @@ describe("CI and friction", () => {
     queue_seconds: seconds("median_queue_seconds", 60), runner_seconds: seconds("runner_seconds", 600), ...over,
   });
 
+  it("explains which CI-share items were left out of the measured cohort", async () => {
+    open(page({ snapshot: snapshot({ ci: {
+      observed_checks: metric("observed_checks", 8, { counting_unit: "check_run" }),
+      required_checks: [], non_required_checks: [], slowest_required_check: null, check_outcomes: [],
+      item_time_share: metric("ci_item_time_share", 0.25, {
+        counting_unit: "fraction", sample_count: 7, coverage: "partial", excluded_count: 1,
+        unknown_reasons: ["required_checks_not_reconciled_with_attempt_intervals"],
+      }),
+      queue_under_load: null,
+    } }) }));
+    mount();
+
+    const ciSummary = within(await screen.findByRole("region", { name: "CI" }));
+    expect(ciSummary.getByText("25%")).toBeInTheDocument();
+    expect(ciSummary.getByText(
+      "7 of 8 items · partial coverage · 1 left out: required checks not reconciled with attempt intervals",
+    )).toBeInTheDocument();
+  });
+
   it.each(["live", "frozen"])("renders source-qualified CI and friction on %s reads", async (source) => { // invariant
     const required = check();
     const nonRequired = check({ repository: "team/site", app_id: 23, app_slug: "cloudflare-pages",
