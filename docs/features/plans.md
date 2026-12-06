@@ -21,7 +21,7 @@ Albiex Synth City reads Markdown plan files from `~/.claude/plans/` by default, 
 For `codex-cli`, Synth City extracts structured `update_plan` tool payloads from local Codex session history (`CODEX_HOME` or `~/.codex` for the controller user, and `<scoped_home>/.codex` when scoped to another user) without exposing prompt text or raw tool outputs.
 
 - **Summary cards:** **Plan Snapshots** (latest snapshot per Codex thread), **Date Range**, and **Source Size** (source JSONL data).
-- **Search & detail view:** Client-side UI filtering matches the snapshot's title, excerpt (repository basename and current `in_progress` step summary), and thread slug; full-content search across all steps is available via `GET /api/v1/plans/search`. Opening a snapshot renders the latest plan steps with step and update counts plus a **Source Session** card showing the Codex thread ID, project path, and git branch.
+- **Search & detail view:** Client-side UI filtering matches the snapshot's title (repository basename and current `in_progress` step, or `"Codex plan snapshot"`), excerpt (current `in_progress` step or step-count summary), and thread slug; full-content search across all steps is available via `GET /api/v1/plans/search`. Opening a snapshot renders the latest plan steps with step and update counts plus a **Source Session** card showing the Codex thread ID, project path, and git branch.
 
 ## Scope and Permissions
 
