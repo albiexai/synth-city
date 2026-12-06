@@ -7,10 +7,11 @@ import stat
 from contextlib import closing
 from datetime import UTC, timedelta
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 from sqlalchemy import select
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.util import asbool
 
 from app.models.database import Backup
 from app.services.installation.engine import CheckContext, Fix
@@ -49,30 +50,58 @@ async def _units(ctx: CheckContext) -> Reading:
     return Reading("pass", "The configured services are active", evidence)
 
 
-def _database_path(url) -> Path | None:
-    if (url.get_backend_name() != "sqlite" or not url.database or
-            url.database == ":memory:" or url.query.get("mode") == "memory"):
+def _database_path(url: URL, use_uri: bool) -> Path | None:
+    if url.get_backend_name() != "sqlite" or not url.database or url.database == ":memory:":
         return None
-    if url.query.get("uri") == "true" and url.database.startswith("file:"):
+    if use_uri:
         parsed = urlsplit(url.database)
-        if parsed.netloc not in {"", "localhost"} or not parsed.path or parsed.path == ":memory:":
+        if (parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}
+                or not parsed.path or unquote(parsed.path) == ":memory:" or parsed.query):
             return None
         return Path(unquote(parsed.path))
     return Path(url.database)
 
 
+def _sqlite_flag(values: tuple[str, ...]) -> bool | None:
+    """Return unknown for an unrecognized or contradictory boolean option."""
+    boolean_values = set()
+    for value in values:
+        if value.lower() in {"yes", "on", "true"}:
+            boolean_values.add(True)
+        elif value.lower() in {"no", "off", "false"}:
+            boolean_values.add(False)
+        elif value.isascii() and value.isdecimal():
+            boolean_values.add(any(digit != "0" for digit in value))
+        else:
+            return None
+    if len(boolean_values) > 1:
+        return None
+    return True in boolean_values
+
+
 def _check_database(database_url: str) -> Reading:
     url = make_url(database_url)
-    if url.get_backend_name() == "sqlite" and (url.query.get("mode") == "ro" or url.query.get("immutable") == "1"):
+    use_uri = url.get_backend_name() == "sqlite" and asbool(url.query.get("uri", False))
+    options = dict(url.normalized_query) if use_uri else {}
+    modes = options.pop("mode", ())
+    immutable = _sqlite_flag(options.get("immutable", ()))
+    locking_disabled = _sqlite_flag(options.get("nolock", ()))
+    if "ro" in modes or immutable is True:
         return Reading("fail", "The configured SQLite database is read-only")
-    path = _database_path(url)
-    if path is None:
+    if immutable is None or locking_disabled is not False or options.get("vfs") or len(set(modes)) > 1:
+        return Reading("unknown", "SQLite connection restrictions prevent a safe write-lock probe")
+    path = _database_path(url, use_uri)
+    if path is None or any(mode not in {"rw", "rwc"} for mode in modes):
         return Reading("unknown", "The write-lock probe needs a configured SQLite file")
+    options.pop("uri", None)
+    query = "mode=rw"
+    if options:
+        query += "&" + urlencode(options, doseq=True)
     try:
         if not stat.S_ISREG(path.stat().st_mode):
             return Reading("unknown", "The configured SQLite database is not a regular file")
         # mode=rw refuses to create a database if the configured file disappears.
-        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True,
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?" + query, uri=True,
                                      timeout=SQLITE_PROBE_TIMEOUT_SECONDS)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.rollback()

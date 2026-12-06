@@ -14,7 +14,7 @@ from dotenv.parser import parse_stream
 
 from app.services.installation.engine import CheckContext, Fix
 
-from . import DEDICATED, MachineCheck, Reading, read_tmux
+from . import DEDICATED, MachineCheck, Reading, read_command, resolve_tmux_socket
 
 SECRET_VALUE_SETTINGS = ("operator_token", "github_token")
 KNOWN_SECRET_NAMES = ("OPERATOR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
@@ -60,74 +60,76 @@ def _decode_tmux_environment(raw: str | None) -> tuple[dict[str, str], bool]:
     return variables, True
 
 
-async def _tmux_environments(ctx: CheckContext) -> tuple[dict[str, dict[str, str]], dict[str, str], bool]:
-    global_env, sessions = await asyncio.gather(
-        read_tmux(ctx, "show-environment", "-gs"),
-        read_tmux(ctx, "list-sessions", "-F", "#{session_id}\t#{session_name}"),
+async def _tmux_environments(
+    command: tuple[str, ...],
+) -> tuple[list[tuple[str, dict[str, str], bool]], dict[str, str], bool]:
+    global_env, hidden_global, sessions = await asyncio.gather(
+        read_command(*command, "show-environment", "-gs"),
+        read_command(*command, "show-environment", "-ghs"),
+        read_command(*command, "list-sessions", "-F", "#{session_id}\t#{session_name}"),
     )
-    variables, complete = _decode_tmux_environment(global_env)
-    environments = {"tmux:global": variables}
+    environments = [("tmux:global", *_decode_tmux_environment(raw)) for raw in (global_env, hidden_global)]
     names = {}
     if sessions is None:
         return environments, names, False
+    complete = True
     for row in sessions.splitlines():
         session_id, separator, name = row.partition("\t")
         if not separator or not _SESSION_ID.fullmatch(session_id) or session_id in names:
             complete = False
             continue
         names[session_id] = name
-    # Keep concurrency bounded even on factories with many agent sessions.
-    for session_id in names:
-        values, readable = _decode_tmux_environment(
-            await read_tmux(ctx, "show-environment", "-s", "-t", session_id)
-        )
-        environments[session_id] = values
-        complete = complete and readable
+    # Leave room to report exposures found before a slow or unavailable session.
+    try:
+        async with asyncio.timeout(20):
+            for session_id in names:
+                reads = await asyncio.gather(
+                    read_command(*command, "show-environment", "-s", "-t", session_id),
+                    read_command(*command, "show-environment", "-hs", "-t", session_id),
+                )
+                environments.extend((session_id, *_decode_tmux_environment(raw)) for raw in reads)
+    except TimeoutError:
+        complete = False
     return environments, names, complete
 
 
 def _contains_secret(value: str, secrets: Sequence[str]) -> bool:
-    return any(secret and (secret == value or (len(secret) >= 16 and secret in value)) for secret in secrets)
-
-
-def _safe_tmux_prefix(command: list[str], configured: Sequence[str]) -> bool:
-    if (not command or Path(command[0]).name not in {"tmux", "agent-tmux"}
-            or any(not part or any(character in part for character in "\r\n;") for part in command)
-            or any(_contains_secret(part, configured) for part in command)):
-        return False
-    options = command[1:]
-    return len(options) % 2 == 0 and all(flag in {"-S", "-L"} for flag in options[::2])
+    return any(secret and secret in value for secret in secrets)
 
 
 def _credential_reading(
-    ctx: CheckContext, environment: str, name: str | None, variables: list[str], configured: Sequence[str],
+    environment: str, name: str | None, variables: list[str], sensitive: Sequence[str],
+    command: tuple[str, ...] | None,
 ) -> Reading:
     safe = [variable for variable in variables
-            if re.fullmatch(_VARIABLE, variable) and not _contains_secret(variable, configured)]
-    evidence = {"variables": ", ".join(safe) or "withheld"}
+            if re.fullmatch(_VARIABLE, variable) and not _contains_secret(variable, sensitive)]
+    joined = ", ".join(safe)
+    evidence = {"variables": joined if joined and not _contains_secret(joined, sensitive) else "withheld"}
     if len(safe) < len(variables):
         evidence["additional_variables"] = "withheld"
     if environment == "controller":
         return Reading(
             "fail", "Credential detected in the controller environment", evidence,
             Fix(kind="info", text="Remove the listed variables from the controller environment, then rotate the affected credentials."),
-            subject="controller",
+            subject=None if _contains_secret("controller", sensitive) else "controller",
         )
 
-    visible_name = name if name and _SESSION_NAME.fullmatch(name) and not _contains_secret(name, configured) else None
+    visible_name = name if name and _SESSION_NAME.fullmatch(name) and not _contains_secret(name, sensitive) else None
     subject = ("tmux:global" if name is None else f"tmux:{visible_name or environment}")
     if subject == "tmux:global" and name is not None:
         subject = f"tmux:{environment}"
-    target = ["-g"] if name is None else ["-t", f"={visible_name}" if visible_name else environment]
-    command = ctx.layout.layout.tmux_command
-    if safe and _safe_tmux_prefix(command, configured):
+    if _contains_secret(subject, sensitive):
+        subject = None
+    target = ["-g"] if name is None else ["-t", environment]
+    fix = Fix(kind="info", text="Unset the exposed tmux variables, then rotate the affected credentials.")
+    if safe and command is not None:
         lines = [shlex.join([*command, "set-environment", "-u", *target, variable]) for variable in safe]
         if len(safe) < len(variables):
             lines.append("Remove the additional variable names withheld from this report.")
         lines.append("Then rotate the affected credentials.")
-        fix = Fix(kind="command", text="\n".join(lines))
-    else:
-        fix = Fix(kind="info", text="Unset the exposed tmux variables, then rotate the affected credentials.")
+        rendered = "\n".join(lines)
+        if not _contains_secret(rendered, sensitive):
+            fix = Fix(kind="command", text=rendered)
     return Reading("fail", "Credential detected in a tmux environment", evidence, fix, subject)
 
 
@@ -137,14 +139,22 @@ async def _credentials(ctx: CheckContext) -> Reading | list[Reading]:
     if any(error.partition(":")[0] in _ENV_LAYOUT_FIELDS for error in ctx.layout.errors):
         return Reading("unknown", "Credential matching needs valid layout information")
     configured = tuple(getattr(ctx.settings, name) for name in SECRET_VALUE_SETTINGS)
-    environments, names, complete = await _tmux_environments(ctx)
-    environments["controller"] = _controller_environment()
-    matches = env_credential_hits(environments, configured if ctx.dotenv_readable else ())
-    hits: dict[str, list[str]] = {}
-    for environment, variable in matches:
-        hits.setdefault(environment, []).append(variable)
+    command = await resolve_tmux_socket(ctx)
+    environments, names, complete = await _tmux_environments(command) if command else ([], {}, False)
+    environments.append(("controller", _controller_environment(), True))
+    hits: dict[str, set[str]] = {}
+    sensitive_values = set(configured)
+    for environment, variables, readable in environments:
+        complete = complete and readable
+        matches = env_credential_hits({environment: variables}, configured if ctx.dotenv_readable else ())
+        for _, name in matches:
+            hits.setdefault(environment, set()).add(name)
+            sensitive_values.add(variables[name])
     if hits:
-        return [_credential_reading(ctx, environment, names.get(environment), variables, configured)
+        sensitive = tuple(sensitive_values)
+        if command and any(_contains_secret(part, sensitive) for part in (*ctx.layout.layout.tmux_command, *command)):
+            command = None
+        return [_credential_reading(environment, names.get(environment), sorted(variables), sensitive, command)
                 for environment, variables in hits.items()]
     if not complete or not ctx.dotenv_readable:
         return Reading("unknown", "Credential matching did not cover every required source")
