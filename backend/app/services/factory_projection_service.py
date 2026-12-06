@@ -11,18 +11,19 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
-from sqlalchemy import Integer, and_, case, cast, exists, func, literal, or_, select, tuple_, union_all
+from sqlalchemy import Integer, and_, case, cast, exists, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, Campaign, GithubHeadReview, GithubPlanRefusal,
-    GithubRequiredCheckWatch, GithubRevisionReview, GithubWorkItem, GithubWorkspace, MailAgentSession, MailPaneLifecycle, MailTeamMember, TeamGithubScope,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, Campaign, GithubPlanRefusal, GithubWorkItem, GithubWorkspace,
+    MailAgentSession, MailPaneLifecycle, MailTeamMember, TeamGithubScope,
 )
 from app.models import factory_schemas as wire
 from app.services import campaign_progress_service as campaign_progress
 from app.services import campaign_record_service as campaigns
 from app.services.factory_audit_service import current_context_key
+from app.services.factory_verifying_wait import SUMMARIES as VERIFYING_SUMMARIES, explain_verifying, load_verifying_facts
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.github_client import github_client
@@ -58,17 +59,7 @@ REASON_SUMMARIES = {
     "runtime_not_observed": "Runtime availability has not been observed.",
     "job_not_scheduled": "Repository intake is not scheduled.",
     "intake_eligible": "Configured intake is available; work eligibility still applies.",
-    "work_queued": "Waiting for dispatch.", "checks_running": "Required checks are running.",
-    "changes_requested": "Changes are requested at the current head.",
-    "checks_failing": "A required check failed at the current head.",
-    "pr_draft": "The owner must mark the PR ready.",
-    "verifier_acceptance_missing": "No verifier acceptance is recorded at the current head.",
-    "no_head_recorded": "No verification head is recorded yet.",
-    "checks_not_observed": "Required checks have not been observed at the current head.",
-    "no_required_checks_recorded": "No required checks are recorded for the current head.",
-    "checks_observation_stale": "The last check observation is out of date.",
-    "checks_not_reported": "A required check has not reported at the current head.",
-    "accepted_awaiting_merge": "Accepted at the current head; waiting for the merge gates.",
+    "work_queued": "Waiting for dispatch.", **VERIFYING_SUMMARIES,
     "owner_ack_required": "Waiting for the assigned owner to acknowledge the plan.",
     "work_assigned": "Work is assigned to the owner.", "human_review": "Ready for human review.",
     "abandoned_by_operator": "Operator requested stop. Retry may remain available.",
@@ -372,109 +363,6 @@ def association(slot, member, sessions, bindings, retired, now):
                                        member_id=member.id, session_id=current.id))
 
 
-_DRAFT_NOTE = "PR #{number} is draft. The owner must mark it ready."
-_FAILING_CHECKS = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale", "skipped", "neutral"}
-_SHA = re.compile(r"[0-9a-f]{40}")
-
-
-@dataclass(frozen=True)
-class VerifyingFacts:
-    """What the factory stored about one verifying item at its current head. None or empty means not observed."""
-    head: str | None
-    checks: list | None  # the watch's matrix for this head; None when no watch row matches
-    checks_observed_at: datetime | None
-    reviewer_member_id: int | None  # the reviewer that the watch binds to this head
-    reviewer_name: str | None  # only when that member is on the item's team
-    verdicts: tuple  # (verdict, reviewer_member_id) of every active review at this head
-    draft: bool  # a fresh stored note says that this PR is a draft
-    owner_name: str | None
-
-
-def explain_verifying(facts: VerifyingFacts | None, now: datetime) -> wire.WaitingActor:
-    """Who a verifying item waits on. A fact that was not observed is never read as a known result (#2140)."""
-    def result(actor, code, name=None):
-        return wire.WaitingActor(actor=actor, reason_code=code, summary=REASON_SUMMARIES[code], name=name)
-
-    if facts is None or not facts.head:
-        return result("unknown", "no_head_recorded")
-    if facts.checks is None:
-        return result("unknown", "checks_not_observed")
-    if not facts.checks:
-        return result("unknown", "no_required_checks_recorded")
-    limit = timedelta(seconds=max(300, 5 * settings.github_dispatch_interval_seconds))
-    if facts.checks_observed_at is None or now - facts.checks_observed_at > limit:
-        return result("unknown", "checks_observation_stale")
-    states = [row.get("result") for row in facts.checks if isinstance(row, dict)]
-    if any(state == "pending" for state in states):
-        return result("ci", "checks_running")
-    if any(verdict == "changes_required" for verdict, _ in facts.verdicts):
-        return result("owner", "changes_requested", facts.owner_name)
-    if any(state in _FAILING_CHECKS for state in states):
-        return result("owner", "checks_failing", facts.owner_name)
-    if any(state != "success" for state in states):
-        return result("unknown", "checks_not_reported")
-    bound = facts.reviewer_member_id
-    reviewed = any(member == bound for _, member in facts.verdicts) if bound is not None else bool(facts.verdicts)
-    # A draft with no review still asked for from the bound reviewer: only the owner can move it.
-    if facts.draft and (bound is None or reviewed):
-        return result("owner", "pr_draft", facts.owner_name)
-    accepted = any(verdict == "accepted" and (bound is None or member == bound) for verdict, member in facts.verdicts)
-    if not accepted:
-        return result("verifier", "verifier_acceptance_missing", facts.reviewer_name if bound is not None else None)
-    return result("unknown", "accepted_awaiting_merge")
-
-
-async def verifying_facts(db, rows, now: datetime) -> dict:
-    """Batched reads for the verifying items of one page: three queries and one name read, none per item."""
-    verifying = [(item, team) for item, _, team in rows if item.dispatch_status == "verifying"]
-    if not verifying:
-        return {}
-    ids = [item.id for item, _ in verifying]
-    heads = {item.id: next((sha for sha in (item.verification_head_sha, item.last_verified_sha)
-                            if isinstance(sha, str) and _SHA.fullmatch(sha)), None) for item, _ in verifying}
-    watches = {}
-    for watch in (await db.scalars(select(GithubRequiredCheckWatch)
-                                   .where(GithubRequiredCheckWatch.work_item_id.in_(ids))
-                                   .order_by(GithubRequiredCheckWatch.id))).all():
-        watches[(watch.work_item_id, watch.head_sha, watch.dispatch_nonce, watch.scope_revision)] = watch
-    # One statement for both kinds of review. A revision review has no scope revision column: its key uses -1.
-    head_reviews = select(
-        literal("head").label("kind"), GithubHeadReview.work_item_id.label("item_id"), GithubHeadReview.head_sha.label("head"),
-        GithubHeadReview.dispatch_nonce.label("nonce"), GithubHeadReview.scope_revision.label("revision"),
-        GithubHeadReview.verdict.label("verdict"), GithubHeadReview.reviewer_member_id.label("member"),
-    ).where(GithubHeadReview.work_item_id.in_(ids), GithubHeadReview.status == "active")
-    revision_reviews = select(
-        literal("revision"), GithubRevisionReview.work_item_id, GithubRevisionReview.head_sha,
-        GithubRevisionReview.dispatch_nonce, literal(-1), GithubRevisionReview.verdict, GithubRevisionReview.reviewer_member_id,
-    ).where(GithubRevisionReview.work_item_id.in_(ids), GithubRevisionReview.status == "active")
-    verdicts = defaultdict(list)
-    for row in (await db.execute(union_all(head_reviews, revision_reviews))).all():
-        verdicts[(row.item_id, row.head, row.nonce)].append((row.kind, row.revision, row.verdict, row.member))
-    bound = {watches[key].reviewer_member_id for key in watches if watches[key].reviewer_member_id is not None}
-    names = {}
-    if bound:
-        for row in (await db.execute(select(MailTeamMember.id, MailTeamMember.team_preset_id, AgentTeamSlot.display_name)
-                .join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
-                .where(MailTeamMember.id.in_(bound), AgentTeamSlot.preset_id == MailTeamMember.team_preset_id))).all():
-            names[row.id] = (row.team_preset_id, row.display_name)
-    fresh = timedelta(seconds=max(120, 2 * settings.github_dispatch_interval_seconds))
-    result = {}
-    for item, team in verifying:
-        head = heads[item.id]
-        watch = watches.get((item.id, head, item.dispatch_nonce, item.active_scope_revision)) if head else None
-        reviewer = watch.reviewer_member_id if watch else None
-        named = names.get(reviewer)
-        draft = bool(item.pr_number is not None and item.status_note == _DRAFT_NOTE.format(number=item.pr_number)
-                     and item.updated_at is not None and now - item.updated_at <= fresh)
-        result[item.id] = VerifyingFacts(
-            head=head, checks=watch.checks if watch else None, checks_observed_at=watch.observed_at if watch else None,
-            reviewer_member_id=reviewer, reviewer_name=named[1] if named and named[0] == team.id else None,
-            verdicts=tuple((verdict, member) for kind, revision, verdict, member in verdicts.get((item.id, head, item.dispatch_nonce), ())
-                           if kind == "revision" or revision == item.active_scope_revision) if head else (),
-            draft=draft, owner_name=None)
-    return result
-
-
 def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, verifying=None, now=None):
     status = item.dispatch_status
     if display_state is not None:
@@ -589,7 +477,7 @@ async def work_projections(db, rows, now, owner_positions=None):
     result = []
     hold, recovery_attempt = stopped_attempt_policy(hold_code())
     routing_time = naive_utc(utc_now())
-    verifying = await verifying_facts(db, rows, routing_time)
+    verifying = await load_verifying_facts(db, rows, routing_time)
     for item, scope, team in rows:
         auth = authority[item.id]
         workspace, refusal = bindings_by_item.get(item.id, (None, None))
