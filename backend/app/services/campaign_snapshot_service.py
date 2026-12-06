@@ -2673,14 +2673,14 @@ async def _scope_repositories(db) -> dict[str, str]:
 @dataclass
 class _RequiredCheckObservations:
     runs_by_member: dict[tuple[str, int], Counter[RequiredRunKey]] = field(default_factory=lambda: defaultdict(Counter))
-    ambiguous_member: bool = False
+    shared_pr_runs: list[tuple[RequiredRunKey, set[tuple[str, int]]]] = field(default_factory=list)
     after_cutoff: bool = False
 
     def record(self, candidates: set[tuple[str, int]], key: RequiredRunKey) -> None:
         if len(candidates) == 1:
             self.runs_by_member[next(iter(candidates))][key] += 1
         else:
-            self.ambiguous_member = True
+            self.shared_pr_runs.append((key, candidates))
 
 
 async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
@@ -2941,8 +2941,6 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
     timed = [(row.median_seconds.value, row) for row in required if row.median_seconds.value is not None]
     slowest = max(timed, key=lambda pair: pair[0])[1] if timed else None
     check_share_gaps = set(check_gaps) | set(status_gaps)
-    if required_observations.ambiguous_member:
-        check_share_gaps.add("check_attribution_missing")
     if not required:
         check_share_gaps.add("no_required_check_observations")
     if required_observations.after_cutoff:
@@ -2950,6 +2948,18 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
         check_share_gaps.add("required_check_evidence_after_cutoff")
     observed = required_observations.runs_by_member
     placed = placement.runs_by_member
+    if required_observations.shared_pr_runs:
+        # A shared PR can still have a run placed in only one member's exact-head attempt.
+        placed_members: dict[RequiredRunKey, set[tuple[str, int]]] = defaultdict(set)
+        for member, checks in placed.items():
+            for key in checks:
+                placed_members[key].add(member)
+        for key, candidates in required_observations.shared_pr_runs:
+            matching = candidates & placed_members.get(key, set())
+            if len(matching) == 1:
+                required_observations.record(matching, key)
+            else:
+                check_share_gaps.add("check_attribution_missing")
     gapped_members = placement.gapped_members | {
         member for member in observed.keys() | placed.keys() if observed.get(member) != placed.get(member)
     }
