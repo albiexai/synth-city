@@ -1,0 +1,232 @@
+"""Harness checks for the providers of enabled members: binary, login, Agent Mail and the Codex login expiry.
+
+In Dedicated mode the harnesses run as the agent user, so the checks read that user's home. Only Claude Code's paths
+follow the scope-home context (``set_scope_home``); the other providers' homes do not yet (#2101), so their reads
+are unknown rather than reading the controller's own home.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import pwd
+import shlex
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.database import AgentTeamPreset, AgentTeamSlot
+from app.services.installation.engine import CheckContext, Fix
+
+from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, effective_agent_user, read_database
+
+AGENT_HOME_PROVIDERS = frozenset({"claude-code"})
+NOT_IN_SCOPE_CONTEXT = "agent home not readable through the scope context"
+SCOPE_CONTEXT_FIX = Fix(kind="info", text="Reading this harness in the agent user's home is tracked in "
+                                          "https://github.com/albiexai/synth-city/issues/2101")
+CODEX_EXPIRY_WARNING = timedelta(days=7)
+
+
+class AgentHomeUnavailable(Exception):
+    """The agent user's home cannot be read; the evidence says why."""
+
+
+async def _providers(session: AsyncSession) -> list[str]:
+    return sorted(set((await session.scalars(
+        select(AgentTeamSlot.provider).join(AgentTeamPreset, AgentTeamPreset.id == AgentTeamSlot.preset_id).where(
+            AgentTeamPreset.autonomy_enabled.is_(True), AgentTeamSlot.enabled.is_(True)),
+    )).all()))
+
+
+def _agent_home(ctx: CheckContext) -> Path:
+    agent = effective_agent_user(ctx)
+    try:
+        home = Path(pwd.getpwnam(agent).pw_dir)
+    except KeyError:
+        raise AgentHomeUnavailable("agent user not found") from None
+    if not os.access(home, os.R_OK | os.X_OK):
+        raise AgentHomeUnavailable("agent home not readable")
+    return home
+
+
+def _in_home(home: Path | None, read):
+    """Run one synchronous read with the scope-home context set to ``home`` (Dedicated), then restore it."""
+    from app.utils.path_utils import _scope_home, set_scope_home
+
+    if home is None:
+        return read()
+    token = set_scope_home(home)
+    try:
+        return read()
+    finally:
+        _scope_home.reset(token)
+
+
+async def _per_provider(ctx: CheckContext, judge, *, providers: frozenset[str] | None = None) -> list[Reading]:
+    """One reading per provider in use. In Dedicated mode ``judge`` runs with the agent's home and only for
+    providers whose paths follow the scope-home context."""
+    in_use = await read_database(ctx, _providers)
+    if in_use is None:
+        return [Reading("unknown", DATABASE_UNAVAILABLE)]
+    dedicated = ctx.layout.layout.mode == "dedicated"
+    home = None
+    if dedicated:
+        try:
+            home = await asyncio.to_thread(_agent_home, ctx)
+        except AgentHomeUnavailable as exc:
+            return [Reading("unknown", "The agent user's home could not be read", {"reason": str(exc)},
+                            subject=f"provider:{provider}") for provider in in_use
+                    if providers is None or provider in providers]
+    readings = []
+    for provider in in_use:
+        if providers is not None and provider not in providers:
+            continue
+        subject = f"provider:{provider}"
+        if dedicated and provider not in AGENT_HOME_PROVIDERS:
+            readings.append(Reading("unknown", "This harness cannot be read in the agent user's home yet",
+                                    {"reason": NOT_IN_SCOPE_CONTEXT}, SCOPE_CONTEXT_FIX, subject))
+            continue
+        reading = await judge(provider, home)
+        readings.append(Reading(reading.state, reading.summary, reading.evidence, reading.fix, subject))
+    return readings
+
+
+async def _binary(ctx: CheckContext) -> list[Reading]:
+    from app.services.providers import get_provider
+
+    async def judge(provider: str, home: Path | None) -> Reading:
+        if home is not None:
+            return Reading("unknown", "The harness version cannot be read from the controller",
+                           {"reason": "requires running as the agent user"})
+        status = await asyncio.to_thread(get_provider(provider).get_status)
+        if not status.get("installed"):
+            return Reading("fail", "The harness is not installed", {"binary": str(status.get("binary_name"))},
+                           Fix(kind="info", text=f"Install {status.get('display_name') or provider}."))
+        return Reading("pass", "The harness is installed", {"version": str(status.get("version") or "unknown")})
+    return await _per_provider(ctx, judge)
+
+
+def _login_file(provider: str) -> Path | None:
+    from app.services.providers.codex_cli import get_codex_home
+    from app.utils.path_utils import get_user_home
+
+    if provider == "claude-code":
+        return get_user_home() / ".claude" / ".credentials.json"
+    if provider == "codex-cli":
+        return get_codex_home() / "auth.json"
+    return None
+
+
+async def _login(ctx: CheckContext) -> list[Reading]:
+    from app.services.providers.antigravity_cli import antigravity_onboarding_complete
+
+    async def judge(provider: str, home: Path | None) -> Reading:
+        if provider == "antigravity-cli":
+            if await asyncio.to_thread(antigravity_onboarding_complete):
+                return Reading("pass", "Antigravity onboarding is complete")
+            return Reading("fail", "Antigravity onboarding is not complete",
+                           fix=Fix(kind="info", text="Run agy once as the agent user and finish onboarding."))
+        path = await asyncio.to_thread(_in_home, home, lambda: _login_file(provider))
+        if path is None:
+            return Reading("unknown", "Login detection is not available for this harness")
+        if await asyncio.to_thread(path.is_file):
+            return Reading("pass", "A harness login is present", {"file": path.name})
+        return Reading("unknown", "No harness login file was found; the login may use another method",
+                       {"file": path.name}, Fix(kind="info", text="Log in to the harness as the agent user."))
+    return await _per_provider(ctx, judge)
+
+
+def _claude_agent_mail() -> SimpleNamespace:
+    from app.services import agent_mail_install_service as mail
+
+    installed = mail._installed_mail_hooks()
+    current = {event for event, slug in mail.MAIL_HOOK_EVENTS.items()
+               if any(mail._hook_is_current(hook, event, slug) for hook in installed)}
+    server = asyncio.run(mail.mcp_service.get_server(mail.MCP_SERVER_NAME, "user"))
+    return SimpleNamespace(claude_code_mcp_installed=server is not None,
+                           claude_code_hooks_missing=[event for event in mail.MAIL_HOOK_EVENTS if event not in current])
+
+
+def _agent_mail_fix(ctx: CheckContext, provider: str) -> Fix:
+    from app.services.agent_mail_install_service import synth_city_base_url
+
+    layout = ctx.layout.layout
+    if layout.mode == "dedicated":
+        script = layout.install_root / "scripts" / "synth-city"
+        return Fix(kind="command", text=(
+            f"sudo -u {shlex.quote(effective_agent_user(ctx))} -H {shlex.quote(str(script))} agent-mail apply "
+            f"{shlex.quote(provider)} --url {shlex.quote(synth_city_base_url())}"))
+    return Fix(kind="info", text=f"Agent Mail → Set up {provider}")
+
+
+async def _agent_mail(ctx: CheckContext) -> list[Reading]:
+    from app.services.agent_mail_install_service import get_install_status
+    from app.services.provider_readiness_service import agent_mail_ready_reason
+
+    shared = []  # every other provider shares one install status read
+
+    async def judge(provider: str, home: Path | None) -> Reading:
+        if provider == "claude-code":
+            status = await asyncio.to_thread(_in_home, home, _claude_agent_mail)
+        else:
+            if not shared:
+                shared.append(await asyncio.to_thread(asyncio.run, get_install_status()))
+            status = shared[0]
+        reason = agent_mail_ready_reason(provider, status)
+        if reason is not None:
+            return Reading("fail", "Agent Mail is not ready for this harness", {"reason": reason},
+                           _agent_mail_fix(ctx, provider))
+        return Reading("pass", "Agent Mail is installed and its hooks are current")
+    return await _per_provider(ctx, judge)
+
+
+def _codex_expiry() -> datetime | None:
+    """The expiry of the Codex login token, decoded in memory; ``None`` for an API key login."""
+    from app.services.providers.codex_cli import get_codex_home
+
+    document = json.loads((get_codex_home() / "auth.json").read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("auth.json is not an object")
+    tokens = document.get("tokens")
+    token = tokens.get("id_token") if isinstance(tokens, dict) else None
+    if not (isinstance(token, str) and token):
+        api_key = document.get("OPENAI_API_KEY")
+        if isinstance(api_key, str) and api_key:
+            return None
+        raise ValueError("no recognised Codex login")  # affirmative evidence only: unknown, never pass
+    payload = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    return datetime.fromtimestamp(int(claims["exp"]), UTC)
+
+
+async def _codex_login_expiry(ctx: CheckContext) -> list[Reading]:
+    async def judge(provider: str, home: Path | None) -> Reading:
+        try:
+            expires = await asyncio.to_thread(_codex_expiry)
+        except FileNotFoundError:
+            return Reading("unknown", "No Codex login was found")
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return Reading("unknown", "The Codex login could not be read")
+        if expires is None:
+            return Reading("pass", "Codex uses an API key login, which does not expire")
+        evidence = {"expires_at": expires.date().isoformat()}
+        fix = Fix(kind="info", text="Log in to Codex again as the agent user: codex login")
+        if expires <= ctx.now:
+            return Reading("fail", "The Codex login has expired", evidence, fix)
+        if expires - ctx.now < CODEX_EXPIRY_WARNING:
+            return Reading("warn", "The Codex login expires within 7 days", evidence, fix)
+        return Reading("pass", "The Codex login is valid", evidence)
+    return await _per_provider(ctx, judge, providers=frozenset({"codex-cli"}))
+
+
+AGENT = frozenset({"mode", "agent_user"})
+CHECKS = (
+    MachineCheck("harness.binary", _binary, AGENT),
+    MachineCheck("harness.login", _login, AGENT),
+    MachineCheck("harness.agent_mail", _agent_mail, AGENT | {"install_root"}),
+    MachineCheck("harness.codex_login_expiry", _codex_login_expiry, AGENT, required_modes=RECOMMENDED),
+)

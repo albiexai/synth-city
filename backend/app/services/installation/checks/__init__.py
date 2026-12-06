@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from app.services.installation.engine import Check, CheckContext, CheckResult, Fix, Severity, State
     from app.services.installation.layout import Mode
 
@@ -24,6 +26,13 @@ EXPECTED_CHECK_IDS: frozenset[str] = frozenset({
     "secrets.operator_key_file", "secrets.env_credentials",
     "resources.memory", "resources.disk", "network.loopback_only", "platform.wsl_systemd",
     "users.operator_key_present",
+    "git.safe_directory", "github.auth", "github.repo_fetchable", "github.base_branch", "github.ci_on_base",
+    "github.agent_token_rights",
+    "harness.binary", "harness.login", "harness.agent_mail", "harness.codex_login_expiry",
+    "scope.ready_label", "scope.lane_labels", "scope.auto_merge_requirements", "scope.supervisor_bound",
+    "scope.first_campaign_caution", "scope.usable_workspace",
+    "teams.workspaces", "teams.members_registered", "teams.supervisor_checkin",
+    "users.first_admin", "users.every_team_has_director", "signin.configured", "signin.allowlist",
 })
 ALL_MODES: frozenset[Mode] = frozenset({"quick_start", "dedicated"})
 DEDICATED: frozenset[Mode] = frozenset({"dedicated"})
@@ -39,11 +48,15 @@ def register(check: Check) -> Check:
 
 
 def registered_checks() -> tuple[Check, ...]:
-    from . import layout_checks, permissions, platform_checks, resources, secrets_env, services
+    from . import (
+        git_github, harnesses, layout_checks, multi_user, permissions, platform_checks, resources, scopes,
+        secrets_env, services, teams,
+    )
 
     return (
         *layout_checks.CHECKS, *permissions.CHECKS, *services.CHECKS, *secrets_env.CHECKS,
-        *resources.CHECKS, *platform_checks.CHECKS, *_registry.values(),
+        *resources.CHECKS, *platform_checks.CHECKS, *git_github.CHECKS, *harnesses.CHECKS, *scopes.CHECKS,
+        *teams.CHECKS, *multi_user.CHECKS, *_registry.values(),
     )
 
 
@@ -147,3 +160,14 @@ async def resolve_tmux_socket(ctx: CheckContext) -> tuple[str, ...] | None:
 
 def effective_agent_user(ctx: CheckContext) -> str:
     return ctx.settings.harness_agent_user or ctx.layout.layout.agent_user
+
+
+DATABASE_UNAVAILABLE = "The Synth City database is not available to this check"
+
+
+async def read_database(ctx: CheckContext, read: Callable[[AsyncSession], Awaitable[object]]) -> object | None:
+    """Run one read with the context's read-only session; ``None`` when the context has no database."""
+    if ctx.session_factory is None:
+        return None
+    async with ctx.session_factory() as session:
+        return await read(session)
