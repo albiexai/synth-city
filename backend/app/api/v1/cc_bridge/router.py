@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.deps import authorize_admin
 from app.database import get_db
 from app.services.agent_bridge.discovery import discovered_pane_id
-from app.services.agent_bridge.terminal_access import authorize_terminal_ticket, discovered_pane, pane_slot_binding
+from app.services.agent_bridge.terminal_access import attach_binding_ok, authorize_terminal_ticket, discovered_pane
 from app.services.user_sessions import signin_enabled
 from app.services.cc_bridge.discovery import discover_cc_sessions, capture_pane_preview
 from app.services.cc_bridge.pty_relay import PtyRelay
@@ -106,7 +106,6 @@ async def session_terminal(
     websocket: WebSocket,
     target: str,
     mode: str = "readonly",
-    db: AsyncSession = Depends(get_db),
 ):
     """Attach to a CC tmux session via WebSocket terminal relay."""
     origin = websocket.headers.get("origin", "")
@@ -129,7 +128,7 @@ async def session_terminal(
         if pane is None:
             await websocket.close(code=4404, reason="Session not found")
             return
-        if grant.binding_required and await pane_slot_binding(db, pane) is None:
+        if grant.binding_required and not await attach_binding_ok(pane):
             await websocket.close(code=4403, reason="Admin required")
             return
         attach_target = pane.pane_id

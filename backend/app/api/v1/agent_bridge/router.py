@@ -24,7 +24,7 @@ from app.config import settings
 from app.api.v1.deps import authorize_admin, route_mail_session
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions, discovered_pane_id
-from app.services.agent_bridge.terminal_access import authorize_terminal_ticket, discovered_pane, pane_slot_binding
+from app.services.agent_bridge.terminal_access import attach_binding_ok, authorize_terminal_ticket, discovered_pane
 from app.services.user_sessions import signin_enabled
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
 from app.services.agent_bridge.spawn import kill_session, spawn_session
@@ -368,7 +368,6 @@ async def session_terminal(
     websocket: WebSocket,
     target: str,
     mode: str = "readonly",
-    db: AsyncSession = Depends(get_db),
 ):
     origin = websocket.headers.get("origin", "")
     if origin and not _is_same_origin(origin, websocket):
@@ -389,7 +388,7 @@ async def session_terminal(
         if pane is None:
             await websocket.close(code=4404, reason="Session not found")
             return
-        if grant.binding_required and await pane_slot_binding(db, pane) is None:
+        if grant.binding_required and not await attach_binding_ok(pane):
             await websocket.close(code=4403, reason="Admin required")
             return
         attach_target = pane.pane_id

@@ -1,5 +1,6 @@
 """Terminal grants never turn read-only access into pane input."""
 
+import inspect
 from dataclasses import replace
 from urllib.parse import quote
 from types import SimpleNamespace
@@ -714,3 +715,46 @@ async def test_member_attach_rechecks_slot_binding(namespace, case, watch, user_
             pass
     assert refused.value.code == (4404 if case == "left_discovery" else 4403)
     assert relays == []
+
+
+class RecordingSessions:
+    """Wraps the app session factory and keeps every session it opens."""
+
+    def __init__(self, maker):
+        self.maker, self.opened = maker, []
+
+    def __call__(self, *args, **kwargs):
+        session = self.maker(*args, **kwargs)
+        self.opened.append(session)
+        return session
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("caller", ["member", "admin_session", "operator_key"])
+async def test_attach_holds_no_database_session_during_relay(namespace, caller, watch, user_store, monkeypatch):
+    # V2 finding 978: the attach check must not keep a session, transaction or connection for the terminal's life.
+    from app import database
+
+    headers = OPERATOR if caller == "operator_key" else await _member(
+        user_store, role="admin" if caller == "admin_session" else "member")
+    token = (await _issue(namespace, headers=headers)).json()["token"]  # the ticket request has completed
+    recorder = RecordingSessions(user_store)
+    monkeypatch.setattr(database, "AsyncSessionLocal", recorder)
+    pool = user_store.kw["bind"].sync_engine.pool
+    seen = []
+
+    async def fake_run(self, websocket, *, subprotocol=None):
+        seen.append((len(recorder.opened), [session.in_transaction() for session in recorder.opened], pool.checkedout()))
+        await websocket.accept(subprotocol=subprotocol)
+        await websocket.close()
+
+    monkeypatch.setattr(PtyRelay, "run", fake_run)
+    with _connect(namespace, "deck:0.0", token, "readonly"):
+        pass
+    route = agent_bridge.session_terminal if namespace == "agent-bridge" else cc_bridge.session_terminal
+    assert "db" not in inspect.signature(route).parameters
+    # A member's attach opened one short-lived session for the binding check; it had ended before the relay began.
+    opened = 1 if caller == "member" else 0
+    assert seen == [(opened, [False] * opened, 0)]

@@ -74,6 +74,17 @@ async def _bound_slots(db: AsyncSession, pid: int, start: str) -> list[int]:
     )).scalars().all())
 
 
+async def attach_binding_ok(pane: DiscoveredPane) -> bool:
+    """Re-check a member's binding at attach on its own short-lived session, closed before the relay starts.
+
+    The attach route must not hold a request session: it would stay open, with its transaction, for the whole
+    terminal session (V2 finding 978)."""
+    from app import database
+
+    async with database.AsyncSessionLocal() as db:
+        return await pane_slot_binding(db, pane) is not None
+
+
 async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: str) -> bool:
     """Refuse a sign-in-on terminal ticket the caller may not have. Return whether attach must re-check the binding."""
     # The read gate skips this inline-authority route, so authenticate the caller with the gate's own rules.
