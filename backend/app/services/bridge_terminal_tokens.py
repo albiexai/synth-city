@@ -22,6 +22,8 @@ class TerminalGrant:
     issued_at: float
     target: str
     purpose: TerminalPurpose
+    # #2191: issued under the member rule, so the attach re-checks the pane's team-slot binding.
+    binding_required: bool = False
 
 
 class TerminalTokenStore:
@@ -29,7 +31,7 @@ class TerminalTokenStore:
         self._ttl_seconds = ttl_seconds
         self._tokens: dict[str, TerminalGrant] = {}
 
-    def issue(self, target: str, purpose: TerminalPurpose) -> str:
+    def issue(self, target: str, purpose: TerminalPurpose, *, binding_required: bool = False) -> str:
         now = time.monotonic()
         self._tokens = {
             token: grant
@@ -37,14 +39,19 @@ class TerminalTokenStore:
             if now - grant.issued_at <= self._ttl_seconds
         }
         token = secrets.token_urlsafe(32)
-        self._tokens[token] = TerminalGrant(now, target, purpose)
+        self._tokens[token] = TerminalGrant(now, target, purpose, binding_required)
         return token
 
-    def consume(self, token: str, target: str, purpose: TerminalPurpose) -> bool:
+    def consume_grant(self, token: str, target: str, purpose: TerminalPurpose) -> TerminalGrant | None:
         grant = self._tokens.pop(token, None)
-        return (
+        if (
             grant is not None
             and time.monotonic() - grant.issued_at <= self._ttl_seconds
             and grant.target == target
             and grant.purpose == purpose
-        )
+        ):
+            return grant
+        return None
+
+    def consume(self, token: str, target: str, purpose: TerminalPurpose) -> bool:
+        return self.consume_grant(token, target, purpose) is not None

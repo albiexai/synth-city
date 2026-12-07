@@ -91,9 +91,15 @@ For Codex Bedrock sessions, Albiex Synth City passes a per-session Codex config 
 
 ## Which sessions a terminal can open, and what it shows
 
-With sign-in on, a terminal ticket, read-only or interactive, is issued only for a session that Agent Bridge discovered: an agent pane in the session list. Any other target is refused with `404 session_not_found`. Every attach checks discovery again. If the session has ended since the ticket was issued, the connection closes with code `4404` and no terminal opens. The terminal then attaches by the discovered pane's stable pane ID, so a renumbered window or a new session under the same name cannot take its place. With sign-in off, tickets and attach work as before. The preview follows the same rule in both modes (#2186).
+With sign-in on, a terminal ticket is issued only to a signed-in user or the operator key, and only for a session that Agent Bridge discovered: an agent pane in the session list. Discovery lists every pane running a recognized agent program, including sessions started by hand. So who may watch what depends on the caller:
 
-The boundary is the tmux session, not the single pane. A terminal attaches to the whole tmux session that contains the discovered pane and makes that pane's window current. A viewer sees that window, including any other pane in it, and sees another window if another client switches the session's current window. Discovered sessions are factory-created agent sessions, so this stays within "members watch factory sessions". Pane-level isolation is planned for v4.6 (#2160).
+- **Admins and the operator key** may open a read-only or interactive terminal on any discovered session.
+- **Members and team Directors** may open a read-only terminal only on a discovered session that is bound to a current team slot. A session started by hand, or one whose slot was removed, is admin-only: the request is refused with `403 admin_required`.
+- **A request with no sign-in**, or with only an Agent Mail session, gets no ticket (`401 signin_required`).
+
+A target that is not discovered is refused with `404 session_not_found`. Every attach checks again. If the session has ended since the ticket was issued, the connection closes with code `4404`; if a member's session is no longer bound to a team slot, it closes with code `4403`. No terminal opens in either case. At attach, the target is looked up again and the terminal attaches by that pane's stable pane ID, so renumbering between that lookup and the attach cannot redirect it. With sign-in off, tickets and attach work as before. The preview's discovery rule applies in both modes (#2186).
+
+The boundary is the tmux session, not the single pane. A terminal attaches to the whole tmux session that contains the pane and makes that pane's window current. A viewer sees that window, including any other pane in it, and sees another window if another client switches the session's current window. For members and Directors this is accepted for team-bound sessions. Pane-level isolation is planned for v4.6 (#2160).
 
 ## Terminals when agents run as another user
 
