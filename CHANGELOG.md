@@ -449,7 +449,7 @@ Albiex Synth City 4.1.0 makes the delivery factory steadier: owners can amend an
 
 ## [4.0.0] - 2026-11-12
 
-### Albiex Synth City v4.0.0 — formerly Claude Deck
+# Albiex Synth City v4.0.0 — formerly Claude Deck
 
 **Albiex Synth City** is the new name of Claude Deck. Same project, same data, new name — now developed as `albiexai/synth-city` and documented at `albiex.org`. Old links redirect.
 
