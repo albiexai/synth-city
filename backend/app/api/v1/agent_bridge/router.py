@@ -24,6 +24,7 @@ from app.config import settings
 from app.api.v1.deps import authorize_admin, route_mail_session
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions, discovered_pane_id
+from app.services.user_sessions import signin_enabled
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
 from app.services.agent_bridge.spawn import kill_session, spawn_session
 from app.services.bridge_terminal_tokens import (
@@ -324,6 +325,9 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
+    # #2191: with sign-in on, terminal tickets are issued only for a discovered agent session.
+    if purpose in ("readonly", "interactive") and signin_enabled() and discovered_pane_id(target) is None:
+        raise HTTPException(status_code=404, detail="session_not_found")
     response.headers["Cache-Control"] = "no-store"
     return {"token": _terminal_tokens.issue(target, purpose)}
 
@@ -373,7 +377,14 @@ async def session_terminal(
         await websocket.close(code=4401, reason="Invalid or expired token")
         return
 
-    relay = PtyRelay(target=target, read_only=mode != "interactive")
+    attach_target = None
+    if signin_enabled():
+        # #2191: with sign-in on, every attach re-checks discovery and attaches by the discovered pane id.
+        attach_target = discovered_pane_id(target)
+        if attach_target is None:
+            await websocket.close(code=4404, reason="Session not found")
+            return
+    relay = PtyRelay(target=target, read_only=mode != "interactive", attach_target=attach_target)
     await relay.run(websocket, subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
 
 

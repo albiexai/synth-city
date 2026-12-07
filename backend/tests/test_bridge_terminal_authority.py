@@ -17,12 +17,14 @@ from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.cc_bridge import router as cc_bridge
 from app.models.database import AgentPaneBinding, MailAgentSession, MailTeamMember
 from app.services.agent_bridge import discovery, spawn
+from app.services.user_sessions import signin_enabled
 from app.services.agent_mail_service import agent_mail_service
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.utils import peer_process
 from tests.users.test_team_directors_api import seed_directed_team
 from tests.users.test_users_api import OPERATOR, acting_as, refusal, seed_user
 from tests.users.test_users_api import user_client as user_client, user_store as user_store
+from tests.users.test_user_sessions import signin_config as signin_config
 
 
 @pytest.fixture(autouse=True)
@@ -429,3 +431,91 @@ async def test_preview_target_suffix_refused(namespace, target, fake_panes):
     response = await _preview(namespace, target)
     assert (response.status_code, response.json()["detail"]) == (404, "session_not_found")
     assert fake_panes == []
+
+
+# #2191: with sign-in on, terminal tickets and every attach are limited to discovered agent sessions.
+@pytest.fixture
+def discovered(monkeypatch):
+    sessions = [{"tmux_target": "deck:0.0", "pane_id": "%3"}]
+    monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: list(sessions))
+    return sessions
+
+
+def _record_relays(monkeypatch):
+    relays = []
+
+    async def fake_run(self, websocket, *, subprotocol=None):
+        relays.append((self.target, self.read_only, self.attach_target))
+        await websocket.accept(subprotocol=subprotocol)
+        await websocket.close()
+
+    monkeypatch.setattr(PtyRelay, "run", fake_run)
+    return relays
+
+
+BRIDGE_STORES = [("agent-bridge", agent_bridge._terminal_tokens), ("cc-bridge", cc_bridge._terminal_tokens)]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
+async def test_readonly_ticket_refuses_undiscovered_target(namespace, store, signin_config, discovered):
+    assert signin_enabled()
+    response = await _issue(namespace, target="private:1.0", headers=OPERATOR)
+    assert refusal(response) == (404, "session_not_found")
+    assert store._tokens == {}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
+async def test_interactive_ticket_refuses_undiscovered_target(namespace, store, signin_config, discovered):
+    response = await _issue(namespace, target="private:1.0", purpose="interactive", headers=OPERATOR)
+    assert refusal(response) == (404, "session_not_found")
+    assert store._tokens == {}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+async def test_readonly_ticket_for_discovered_session_works(namespace, signin_config, discovered, monkeypatch):
+    relays = _record_relays(monkeypatch)
+    token = (await _issue(namespace, headers=OPERATOR)).json()["token"]
+    with _connect(namespace, "deck:0.0", token, "readonly") as websocket:
+        assert websocket.accepted_subprotocol == f"deck-terminal.{token}"
+    # Registered under the requested target, attached by the discovered pane id.
+    assert relays == [("deck:0.0", True, "%3")]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("mode", ["readonly", "interactive"])
+async def test_relay_refuses_target_no_longer_discovered(namespace, mode, signin_config, discovered, monkeypatch):
+    relays = _record_relays(monkeypatch)
+    token = (await _issue(namespace, purpose=mode, headers=OPERATOR)).json()["token"]
+    discovered.clear()  # the session ended between the ticket and the attach
+    with pytest.raises(WebSocketDisconnect) as refused:
+        with _connect(namespace, "deck:0.0", token, mode):
+            pass
+    assert refused.value.code == 4404
+    assert relays == []
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+async def test_signin_off_ticket_baseline_unchanged(namespace, monkeypatch):
+    def forbidden(*_):
+        raise AssertionError("discovery must not run with sign-in off")
+
+    assert not signin_enabled()
+    monkeypatch.setattr(discovery, "discover_agent_sessions", forbidden)
+    relays = _record_relays(monkeypatch)
+    target = "__baseline_no_pane__"
+    for mode, headers in (("readonly", None), ("interactive", {"X-Synth-City-Operator-Token": "test-operator-secret"})):
+        issued = await _issue(namespace, target=target, purpose=mode, headers=headers)
+        assert issued.status_code == 200
+        with _connect(namespace, target, issued.json()["token"], mode):
+            pass
+    assert relays == [(target, True, None), (target, False, None)]

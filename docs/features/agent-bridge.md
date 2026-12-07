@@ -89,6 +89,12 @@ Claude Code and Codex support a launch-time platform choice:
 
 For Codex Bedrock sessions, Albiex Synth City passes a per-session Codex config override for `model_provider = "amazon-bedrock"`. Optional AWS region and profile values are passed as process environment variables. Synth City does not collect AWS secret keys or Bedrock bearer tokens; Codex resolves credentials from the existing shell environment or AWS SDK credential chain.
 
+## Which sessions a terminal can open, and what it shows
+
+With sign-in on, a terminal ticket, read-only or interactive, is issued only for a session that Agent Bridge discovered: an agent pane in the session list. Any other target is refused with `404 session_not_found`. Every attach checks discovery again. If the session has ended since the ticket was issued, the connection closes with code `4404` and no terminal opens. The terminal then attaches by the discovered pane's stable pane ID, so a renumbered window or a new session under the same name cannot take its place. With sign-in off, tickets and attach work as before. The preview follows the same rule in both modes (#2186).
+
+The boundary is the tmux session, not the single pane. A terminal attaches to the whole tmux session that contains the discovered pane and makes that pane's window current. A viewer sees that window, including any other pane in it, and sees another window if another client switches the session's current window. Discovered sessions are factory-created agent sessions, so this stays within "members watch factory sessions". Pane-level isolation is planned for v4.6 (#2160).
+
 ## Terminals when agents run as another user
 
 Albiex Synth City can run its controller and the agents as different OS users. Then `tmux` is a wrapper that starts tmux as the agent user, for example with `sudo`. Terminal lanes in Team lanes and Live sessions attach through that wrapper.

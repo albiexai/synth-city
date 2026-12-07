@@ -235,7 +235,11 @@ async def test_cannot_issue_session_for_removed_user(user_store):
         assert await db.scalar(select(UserSession.id)) is None
 
 
-async def test_removed_user_session_refused_everywhere(client, user_store, previewed_user):
+async def test_removed_user_session_refused_everywhere(client, user_store, previewed_user, monkeypatch):
+    from app.services.agent_bridge import discovery
+
+    # #2191: with sign-in on, an interactive ticket needs a discovered session; this one is synthetic, no tmux runs.
+    monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [{"tmux_target": "fixture-pane", "pane_id": "%9"}])
     user_id, session_id, headers = await issue_session(user_store, "admin", role="admin")
     write = "/api/v1/users"
     ticket = "/api/v1/agent-bridge/token"

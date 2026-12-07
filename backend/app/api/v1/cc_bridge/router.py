@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.deps import authorize_admin
 from app.database import get_db
 from app.services.agent_bridge.discovery import discovered_pane_id
+from app.services.user_sessions import signin_enabled
 from app.services.cc_bridge.discovery import discover_cc_sessions, capture_pane_preview
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import (
@@ -63,6 +64,9 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
+    # #2191: with sign-in on, terminal tickets are issued only for a discovered agent session.
+    if purpose in ("readonly", "interactive") and signin_enabled() and discovered_pane_id(target) is None:
+        raise HTTPException(status_code=404, detail="session_not_found")
     response.headers["Cache-Control"] = "no-store"
     return {"token": _terminal_tokens.issue(target, purpose)}
 
@@ -113,7 +117,14 @@ async def session_terminal(
         return
 
     read_only = mode != "interactive"
-    relay = PtyRelay(target=target, read_only=read_only)
+    attach_target = None
+    if signin_enabled():
+        # #2191: with sign-in on, every attach re-checks discovery and attaches by the discovered pane id.
+        attach_target = discovered_pane_id(target)
+        if attach_target is None:
+            await websocket.close(code=4404, reason="Session not found")
+            return
+    relay = PtyRelay(target=target, read_only=read_only, attach_target=attach_target)
     await relay.run(websocket, subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
 
 
