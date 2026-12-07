@@ -1201,8 +1201,11 @@ async def test_the_pin_records_the_whole_campaign_at_send_time(client, db, team,
     await db.commit()
     campaign_id = team.campaign.id
     snapshot_url = f"/api/v1/factory/campaigns/{campaign_id}/snapshot"
+    # #2180: the route waits LIVE_RESPONSE_SECONDS (1 s) for a cold campaign's first build, then answers "building" with
+    # no snapshot. A slow runner can exceed that, so the read gets a bounded route budget, as the health tests do.
+    monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 10.0)
     live = await client.get(snapshot_url)
-    assert live.status_code == 200
+    assert live.status_code == 200 and live.json()["source"] == "live"
     before = live.json()["snapshot"]["bottlenecks"]["whole_campaign"]
     [selected] = before["stages"]
     assert (selected["stage"], selected["items"], selected["credited_seconds"]) == ("required_check", 5, 18_000)
