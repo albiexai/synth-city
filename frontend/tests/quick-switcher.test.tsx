@@ -148,7 +148,17 @@ describe('quick switcher', () => {
   })
 
   it('multi-word and issue-number matching', async () => {
-    const { requests } = serve()
+    let title = 'Audit user and ticket authority'
+    let failing = true
+    const { requests } = serve((path, query) => {
+      if (path !== 'factory/work-items') return undefined
+      const number = query.get('issue_number')
+      if (number === '2082') return jsonResponse({ items: [work(77, 2082, title)] })
+      if (number === '3000') return failing ? jsonResponse({ detail: 'internal' }, 500) : jsonResponse({ items: [work(78, 3000, 'Recovered item')] })
+      return undefined
+    })
+    const pause = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)) }); await settle() }
+    const reads = (number: string) => requests.filter((request) => request.path === 'factory/work-items' && request.query.get('issue_number') === number).length
     show()
     await open()
     // Supervisor decision on #2171: registered surfaces only (Codex CLI has no Skills page).
@@ -162,7 +172,29 @@ describe('quick switcher', () => {
       await settle()
       expect(optionsIn('Work items')[0]).toContain('#2082 Audit user and ticket authority')
     }
-    expect(requests.filter((request) => request.path === 'factory/work-items' && request.query.get('issue_number') === '2082')).toHaveLength(1)
+    expect(reads('2082')).toBe(1)
+    // Reused for a minute, then read again; a failed lookup is read again too.
+    const start = Date.now()
+    const clock = vi.spyOn(Date, 'now')
+    title = 'Audit user authority, renamed'
+    clock.mockReturnValue(start + 30_000)
+    await type('#2082'); await pause()
+    expect(reads('2082')).toBe(1)
+    expect(optionsIn('Work items')[0]).toContain('#2082 Audit user and ticket authority')
+    clock.mockReturnValue(start + 61_000)
+    await type('2082'); await pause()
+    expect(reads('2082')).toBe(2)
+    expect(optionsIn('Work items')[0]).toContain('#2082 Audit user authority, renamed')
+    await type('3000'); await pause()
+    expect(optionsIn('Work items')).toEqual([])
+    failing = false
+    clock.mockReturnValue(start + 125_000)
+    await type('#3000'); await pause()
+    expect(optionsIn('Work items')[0]).toContain('#3000 Recovered item')
+    clock.mockRestore()
+    // Zero is no issue number: it matches digits locally and sends no lookup.
+    await type('0'); await pause()
+    expect(reads('0')).toBe(0)
     await type('release crew')
     expect(optionsIn('Teams')).toEqual(['Release crew'])
     await type('rew') // a word must start with what is typed: "crew" does not match "rew"
@@ -180,6 +212,9 @@ describe('quick switcher', () => {
       await type('secret')
       expect(screen.queryAllByRole('option')).toEqual([])
       expect(screen.getByRole('status')).toHaveTextContent('No results')
+      // An excluded route (the /insights redirect) is never offered; the pages it leads to are.
+      await type('insights')
+      expect(optionsIn('Pages')).toEqual(['Insights › All retrospectives', 'Insights › Audit log'])
     } finally { navTable.splice(navTable.indexOf(hidden), 1) }
   })
 

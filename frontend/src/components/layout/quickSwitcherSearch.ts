@@ -5,7 +5,7 @@ import { surfaceRegistry, type NativeSurface } from '@/features/native-settings/
 import type { AgentTeamPreset } from '@/types/agentTeams'
 import type { CampaignRow, WorkProjection } from '@/types/factory'
 import type { AgentProviderId } from '@/types/providers'
-import { flattenNav, type NavViewer } from './navTable'
+import { SWITCHER_EXCLUDED_ROUTES, flattenNav, type NavViewer } from './navTable'
 import { recentLabel } from './recentPages'
 
 export type SwitcherGroup = 'Recent' | 'Pages' | 'Teams' | 'Members' | 'Campaigns' | 'Work items'
@@ -29,7 +29,9 @@ const visibleHrefs = (viewer: NavViewer) => new Set(flattenNav(viewer).map((item
 /** The pages: the nav's fixed pages and children (with switcher-only ones), and each harness's pages, from the surface
  * registry alone (no catalog read). A harness page that turns out unavailable shows its own message. */
 export function pageEntries(viewer: NavViewer, providers: AgentProviderId[]): SwitcherEntry[] {
-  const pages: SwitcherEntry[] = flattenNav(viewer).map((item) => ({
+  // A route the switcher leaves out (a redirect alias such as /insights) is never offered; its targets are.
+  const excluded = new Set(SWITCHER_EXCLUDED_ROUTES.map(({ route }) => route))
+  const pages: SwitcherEntry[] = flattenNav(viewer).filter((item) => !excluded.has(item.href.split('?')[0])).map((item) => ({
     id: `page:${item.href}`, group: 'Pages', label: item.path.join(' › '), href: item.href, top: item.path.length === 1,
   }))
   if (!visibleHrefs(viewer).has('/harnesses')) return pages
@@ -97,10 +99,10 @@ export function matches(entry: SwitcherEntry, query: string): boolean {
   return typed.every((word) => /^\d+$/.test(word) ? flat.includes(word) : words.some((candidate) => candidate.startsWith(word)))
 }
 
-/** The digits of a query that names an issue number, such as "#2082" or "2082". */
+/** The issue number a query names, such as "#2082" or "2082": a positive number only (issue numbers start at 1). */
 export function issueNumberOf(query: string): number | null {
   const match = /^#?(\d{1,9})$/.exec(query.trim())
-  return match ? Number(match[1]) : null
+  return match && Number(match[1]) > 0 ? Number(match[1]) : null
 }
 
 /** The groups in order, at most six entries each, empty groups left out. With no query: Recent, then top-level pages. */

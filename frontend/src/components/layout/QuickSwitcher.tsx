@@ -43,12 +43,15 @@ function useSwitcherData(open: boolean) {
   return { teams, campaigns, work }
 }
 
-/** Work items by issue number, for a query such as "#2082": one read per number, after a short pause in typing. */
+/** Work items by issue number, for a query such as "#2082", after a short pause in typing. Like the other reads, a
+ * result (or a failure) is reused for a minute and read again after that. */
 function useIssueNumberRead(query: string, open: boolean) {
   const [byNumber, setByNumber] = useState<Record<number, Loaded<WorkProjection[]>>>({})
   const number = open ? issueNumberOf(query) : null
   useEffect(() => {
-    if (number === null || byNumber[number]) return
+    if (number === null) return
+    const cached = byNumber[number]
+    if (cached && (cached.state === 'loading' || Date.now() - cached.at < REUSE_MS)) return
     const timer = setTimeout(() => {
       setByNumber((current) => ({ ...current, [number]: { state: 'loading', data: null, at: Date.now() } }))
       apiClient<WorkListResponse>(`factory/work-items?issue_number=${number}&limit=6`).then(
@@ -57,7 +60,8 @@ function useIssueNumberRead(query: string, open: boolean) {
       )
     }, ISSUE_DEBOUNCE_MS)
     return () => clearTimeout(timer)
-  }, [number, byNumber])
+    // Each query (and each open) checks again whether the number's result is older than a minute.
+  }, [number, byNumber, query])
   return number === null ? null : byNumber[number] ?? { state: 'loading' as const, data: null, at: 0 }
 }
 
