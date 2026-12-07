@@ -41,6 +41,13 @@ _EXTERNAL_ACTOR = Authority("agent", reason=_EXTERNAL_ACTOR_REASON, inline=True)
 # The entries are relative to the configured v1 mount. Keys exported below
 # match FastAPI's path_format, which omits converters such as :path.
 _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
+    # user sessions
+    ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
+    ("GET", "/auth/me"): Authority("any_user"),
+    ("POST", "/auth/sign-out"): Authority("any_user"),
+    ("GET", "/auth/sessions"): Authority("any_user"),
+    ("DELETE", "/auth/sessions/{id}"): Authority("any_user"),
+
     # users
     ("POST", "/users"): Authority("admin", reason="Factory user management."),
     ("PATCH", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
@@ -472,6 +479,9 @@ ROUTE_AUTHORITY: dict[tuple[str, str], Authority] = {
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _AUTHORITY_GET_PATHS = frozenset({
+    "/auth/status",
+    "/auth/me",
+    "/auth/sessions",
     "/agent-bridge/token",
     "/cc-bridge/token",
     "/agent-teams/{preset_id}/campaign/start",

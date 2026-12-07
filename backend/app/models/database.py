@@ -1011,6 +1011,8 @@ class FactoryUser(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     github_login: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
+    github_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    github_avatar_url: Mapped[str | None] = mapped_column(String, nullable=True)
     display_name: Mapped[str] = mapped_column(String, nullable=False)
     role: Mapped[str] = mapped_column(String, nullable=False)
     is_bootstrap: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
@@ -1022,6 +1024,27 @@ FACTORY_BOOTSTRAP_INDEX = Index(
     "uix_factory_users_bootstrap", FactoryUser.is_bootstrap, unique=True,
     sqlite_where=FactoryUser.is_bootstrap.is_(True), postgresql_where=FactoryUser.is_bootstrap.is_(True),
 )
+
+Index("uix_factory_users_github_user_id", FactoryUser.github_user_id, unique=True)
+
+
+class UserSession(Base):
+    """A revocable user credential stored by token digest."""
+
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        CheckConstraint("client IN ('browser', 'device')", name="ck_user_sessions_client"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id", ondelete="CASCADE"), index=True)
+    token_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    client: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    last_used_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    user_agent: Mapped[str | None] = mapped_column(String(200))
 
 
 class TeamDirector(Base):
@@ -1653,6 +1676,7 @@ class FactoryAuditEvent(Base):
     actor_reference: Mapped[str | None] = mapped_column(String, nullable=True)
     actor_user_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True)
+    actor_credential: Mapped[str | None] = mapped_column(String, nullable=True)
     # #945: how an operator-key write reached the server (ui, mail_tool or api); empty for older events.
     via: Mapped[str | None] = mapped_column(String, nullable=True)
 

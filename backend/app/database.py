@@ -1475,10 +1475,21 @@ async def _run_sqlite_compat_migrations(conn) -> None:
             "ALTER TABLE factory_audit_events ADD COLUMN actor_user_id INTEGER "
             "REFERENCES factory_users (id) ON DELETE SET NULL"
         ))
+    if audit_columns and "actor_credential" not in audit_columns:
+        await conn.execute(text("ALTER TABLE factory_audit_events ADD COLUMN actor_credential VARCHAR"))
     if audit_columns:
         from app.services.factory_audit_service import install_forward_coverage
 
         await install_forward_coverage(conn)
+    user_columns = await _sqlite_columns(conn, "factory_users")
+    if user_columns:
+        if "github_user_id" not in user_columns:
+            await conn.execute(text("ALTER TABLE factory_users ADD COLUMN github_user_id BIGINT"))
+        if "github_avatar_url" not in user_columns:
+            await conn.execute(text("ALTER TABLE factory_users ADD COLUMN github_avatar_url VARCHAR"))
+        await conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
+        ))
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
     check_columns = await _sqlite_columns(conn, "github_check_run_history")
@@ -1519,6 +1530,16 @@ async def init_db() -> None:
                 await conn.execute(text(
                     "ALTER TABLE factory_audit_events ADD COLUMN IF NOT EXISTS actor_user_id INTEGER "
                     "REFERENCES factory_users (id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE factory_audit_events ADD COLUMN IF NOT EXISTS actor_credential VARCHAR"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE factory_users ADD COLUMN IF NOT EXISTS github_user_id BIGINT, "
+                    "ADD COLUMN IF NOT EXISTS github_avatar_url VARCHAR"
+                ))
+                await conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
                 ))
                 await ensure_bootstrap_admin(conn)
             await install_check_history_coverage(conn)

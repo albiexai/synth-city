@@ -16,6 +16,10 @@ A current Agent Mail session cannot supply human authority. Sending an operator 
 
 Authorized operator writes record the acting user's ID in new audit events, along with the existing actor kind, reference and access path. Director changes also identify the affected user and team.
 
+## Sign-in session idle limit
+
+Once human sign-in is enabled, `USER_SESSION_IDLE_MINUTES` sets the idle limit. It defaults to 720 minutes and accepts values of 15 minutes or more. The server records session activity at most once every five minutes. The idle rule keeps a session active when its actual inactivity is at most the limit minus five minutes and expires it when its actual inactivity exceeds the limit. Between those bounds, the session may expire up to five minutes early.
+
 ## API refusals
 
 | Code | Meaning |
