@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     event,
+    false,
     func,
     literal,
     text,
@@ -866,7 +867,7 @@ class AgentPaneBinding(Base):
     # after a clear, and whether the current wait's report order could not be proven.
     opencode_wait_generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     opencode_wait_uncertain: Mapped[bool | None] = mapped_column(
-        Boolean, default=False, server_default=text("0"), nullable=True
+        Boolean, default=False, server_default=false(), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
