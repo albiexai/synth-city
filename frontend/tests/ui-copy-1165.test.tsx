@@ -39,5 +39,14 @@ describe('issue 1165 copy', () => { // invariant
   it('drops CLAUDE.md from the Codex memory name and keeps it for Claude', () => {
     expect(surfaceName('codex-cli', 'memory')).toBe('Memory')
     expect(surfaceName('claude-code', 'memory')).toBe('Memory (CLAUDE.md)')
+    expect(surfaceName('claude-code', 'config')).toBe('Configuration')
+  })
+
+  it('names no surface from a property that an object inherits', () => {
+    for (const provider of ['claude-code', 'codex-cli']) {
+      for (const surface of ['constructor', 'toString', '__proto__']) expect(surfaceName(provider, surface), `${provider}/${surface}`).toBeUndefined()
+    }
+    for (const provider of ['constructor', 'toString', '__proto__']) expect(surfaceName(provider, 'name'), provider).toBeUndefined() // an inherited provider key
+    expect(surfaceName('constructor', 'config')).toBe('Configuration') // an unknown provider still gets the catalog name
   })
 })
