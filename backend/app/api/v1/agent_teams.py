@@ -31,7 +31,7 @@ from app.api.v1.deps import (
     require_session_slot,
     resolve_request_pane_detailed,
 )
-from app.api.v1.read_authority import read_identity, require_user_or_legacy_operator
+from app.api.v1.read_authority import ReadIdentity, read_identity, require_user_or_legacy_operator
 from app.config import settings
 from app.database import get_db
 from app.models.factory_schemas import AgentTeamSummaryResponse
@@ -1881,34 +1881,39 @@ async def list_github_work_item_initial_approvals(
     return [_approval_authority_response(approval) for approval in approvals]
 
 
+async def _scope_revision_read_identity(
+    request: Request,
+    x_synth_city_session_token: str | None = Header(default=None),
+    x_synth_city_operator_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> ReadIdentity | None:
+    if signin_enabled():
+        return read_identity(request)
+    return await require_mail_session_or_operator(
+        x_synth_city_session_token, x_synth_city_operator_token, db,
+    )
+
+
 @router.get(
     "/github-work-items/{item_id}/scope-revisions",
     response_model=list[GithubScopeRevisionResponse],
 )
 async def list_github_work_item_scope_revisions(
     item_id: int,
-    request: Request,
-    x_synth_city_session_token: str | None = Header(default=None),
-    x_synth_city_operator_token: str | None = Header(default=None),
+    principal: ReadIdentity | None = Depends(_scope_revision_read_identity),
     db: AsyncSession = Depends(get_db),
 ):
-    if signin_enabled():
-        identity = read_identity(request)
-        if identity is None:
-            raise HTTPException(401, detail="signin_required")
-    else:
-        identity = await require_mail_session_or_operator(
-            x_synth_city_session_token, x_synth_city_operator_token, db,
-        )
-    principal = identity if isinstance(identity, MailAgentSession) else None
-    member_read = isinstance(identity, Principal) and identity.role == "member"
+    if principal is None and signin_enabled():
+        raise HTTPException(401, detail="signin_required")
+    mail_principal = principal if isinstance(principal, MailAgentSession) else None
+    member_read = isinstance(principal, Principal) and principal.role == "member"
     item = await db.get(GithubWorkItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="work_item_not_found")
     scope = await db.get(TeamGithubScope, item.scope_id)
     if scope is None:
         raise HTTPException(status_code=404, detail="scope_not_found")
-    if principal is not None and principal.team_preset_id != scope.preset_id:
+    if mail_principal is not None and mail_principal.team_preset_id != scope.preset_id:
         raise HTTPException(status_code=403, detail="not_team_member")
     revisions = (
         await db.execute(
@@ -1943,10 +1948,10 @@ async def list_github_work_item_scope_revisions(
         _scope_revision_response(
             revision,
             include_commands=not member_read and (
-                principal is None
+                mail_principal is None
                 or (
-                    principal.member_id == revision.owner_member_id
-                    and principal.team_slot_id == revision.owner_slot_id
+                    mail_principal.member_id == revision.owner_member_id
+                    and mail_principal.team_slot_id == revision.owner_slot_id
                     and item.owner_slot_id == revision.owner_slot_id
                 )
             ),

@@ -181,6 +181,44 @@ async def test_user_session_never_treated_as_operator_on_reads(read_client, user
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/users", "/factory/context-keys"], ids=["user", "admin"])
+async def test_wrong_operator_key_alone_is_rejected_on_protected_reads(read_client, path):
+    assert refusal(await read_client.get(f"{API}{path}", headers=WRONG_KEY)) == (
+        401, "operator_token_invalid",
+    )
+
+
+@pytest.mark.asyncio
+async def test_unclassified_mounted_read_fails_closed(read_client, user_store, monkeypatch):
+    _, _, member = await issue_session(user_store, "member")
+    url = f"{API}/users"
+    assert (await read_client.get(url, headers=member)).status_code == 200
+
+    monkeypatch.delitem(READ_AUTHORITY, ("GET", url))
+
+    assert refusal(await read_client.get(url, headers=member)) == (
+        500, "Read authority is not configured",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "reason"),
+    [({}, "operator_token_required"), (WRONG_KEY, "operator_token_invalid")],
+    ids=["missing-key", "wrong-key"],
+)
+async def test_scope_settings_requires_operator_key_with_signin_off(
+    read_client, user_store, signin_config, headers, reason,
+):
+    await add_team(user_store, 1, "Settings team", scope=(7, "fixture", "fixture"))
+    signin_config.github_oauth_client_id = ""
+    url = f"{API}/agent-teams/github-scopes/7/settings"
+
+    assert refusal(await read_client.get(url, headers=headers)) == (401, reason)
+    assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_admin_session_passes_file_read_guard(read_client, user_store, monkeypatch):
     _, _, member = await issue_session(user_store, "member")
     _, _, admin = await issue_session(user_store, "admin", role="admin")
