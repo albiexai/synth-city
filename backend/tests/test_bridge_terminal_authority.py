@@ -405,8 +405,19 @@ async def test_preview_refuses_undiscovered_target(namespace, fake_panes):
 async def test_preview_allows_discovered_session(namespace, fake_panes):
     response = await _preview(namespace, "deck:0.0")
     assert response.status_code == 200
-    assert response.json() == {"target": "deck:0.0", "content": "screen of deck:0.0"}
-    assert fake_panes == ["deck:0.0"]
+    assert response.json() == {"target": "deck:0.0", "content": "screen of %3"}
+    assert fake_panes == ["%3"]  # the discovered pane's stable id, never the index coordinates
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("record", [{"tmux_target": "deck:0.0"}, {"tmux_target": "deck:0.0", "pane_id": ""}])
+async def test_preview_refuses_discovered_target_without_pane_id(namespace, record, fake_panes, monkeypatch):
+    monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [record])
+    response = await _preview(namespace, "deck:0.0")
+    assert (response.status_code, response.json()["detail"]) == (404, "session_not_found")
+    assert fake_panes == []
 
 
 @pytest.mark.invariant
