@@ -5,12 +5,14 @@ from zipfile import ZipFile
 
 import pytest
 import pytest_asyncio
+from fastapi import Response, routing
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient
 from starlette.routing import Route
 
 from app import database
 from app.api.v1.config import config_service
+from app.api.v1.mcp import oauth_service
 from app.api.v1.read_authority import API_DOCUMENTATION_PATHS, READ_AUTHORITY
 from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
@@ -20,6 +22,8 @@ from app.services import agent_mail_install_service
 from app.services.agent_mail_service import agent_mail_service
 from app.services.backup_service import BackupService
 from app.services.codex_config_service import CodexConfigService
+from app.services.github_client import GithubUserProfile, github_client
+from app.services.providers import launch_options
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.factory.test_factory_context_keys import add_team, record
 from tests.users.test_user_sessions import issue_session
@@ -32,6 +36,152 @@ pytestmark = pytest.mark.invariant
 API = settings.api_v1_prefix
 WRONG_KEY = {"X-Synth-City-Operator-Token": "synthetic-wrong-key"}
 SYNTHETIC_SETTINGS = {"fixture": "synthetic-setting-value"}
+HARNESS_MODULES = {
+    "agents", "backup", "cli", "codex_config", "commands", "config", "context",
+    "harness_scope", "hooks", "mcp", "memory", "output_styles", "permissions",
+    "plans", "plugins", "projects", "providers", "sessions", "statusline", "usage",
+}
+PROVIDER_MEMBER_READS = {f"{API}/providers", f"{API}/providers/{{provider_id}}/operations"}
+MCP_CALLBACK = f"{API}/mcp/auth/callback"
+LEGACY_FILE_READS = {
+    f"{API}/codex-config/file", f"{API}/codex-config/raw", f"{API}/config/raw",
+    f"{API}/memory/file", f"{API}/memory/imports",
+}
+
+
+def _mounted_harness_reads():
+    for route in iter_route_contexts(app.routes):
+        original = getattr(route, "original_route", route)
+        if isinstance(original, APIRoute) and "GET" in route.methods:
+            module = original.endpoint.__module__.removeprefix("app.api.v1.")
+            if module in HARNESS_MODULES:
+                yield module, route.path_format, original
+
+
+def _stub_harness_endpoint(monkeypatch, route):
+    # Keep FastAPI routing, request validation, and all dependencies active.
+    # Replace the handler body to avoid reading installations or making network calls.
+    async def respond(*, dependant, values, is_coroutine):
+        assert dependant.call is route.endpoint
+        return Response(status_code=204)
+
+    monkeypatch.setattr(routing, "run_endpoint_function", respond)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "route"),
+    [
+        pytest.param(path, route, id=f"{module}:{path.removeprefix(API)}")
+        for module, path, route in _mounted_harness_reads()
+        if path not in PROVIDER_MEMBER_READS and path != MCP_CALLBACK
+    ],
+)
+async def test_harness_reads_require_admin_with_signin_on(
+    path, route, read_client, user_store, signin_config, monkeypatch,
+):
+    _stub_harness_endpoint(monkeypatch, route)
+    url = path.format_map({
+        field.name: "1" if field.field_info.annotation is int else "fixture"
+        for field in route.dependant.path_params
+    })
+    params = {
+        field.alias: "fixture"
+        for field in route.dependant.query_params
+        if field.field_info.is_required()
+    }
+    _, _, member = await issue_session(user_store, "fixture-member")
+    _, _, admin = await issue_session(user_store, "fixture-admin", role="admin")
+
+    assert refusal(await read_client.get(url, params=params, headers=member)) == (403, "admin_required")
+    for headers in (admin, OPERATOR):
+        assert (await read_client.get(url, params=params, headers=headers)).status_code == 204
+
+    signin_config.github_oauth_client_id = ""
+    response = await read_client.get(url, params=params)
+    if path in LEGACY_FILE_READS:
+        assert refusal(response) == (401, "operator_token_required")
+    else:
+        assert response.status_code == 204
+    assert (await read_client.get(url, params=params, headers=OPERATOR)).status_code == 204
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", sorted(PROVIDER_MEMBER_READS))
+async def test_provider_descriptors_remain_member_reads(
+    path, read_client, user_store, signin_config, monkeypatch,
+):
+    route, = [route for _, mounted_path, route in _mounted_harness_reads() if mounted_path == path]
+    _stub_harness_endpoint(monkeypatch, route)
+    _, _, member = await issue_session(user_store, "fixture-member")
+    url = path.format(provider_id="codex-cli")
+
+    assert refusal(await read_client.get(url)) == (401, "signin_required")
+    assert (await read_client.get(url, headers=member)).status_code == 204
+    signin_config.github_oauth_client_id = ""
+    assert (await read_client.get(url)).status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_codex_launch_options_include_settings_values(
+    read_client, user_store, signin_config, monkeypatch, tmp_path,
+):
+    (tmp_path / "config.toml").write_text('model = "fixture-model"\n', encoding="utf-8")
+    monkeypatch.setattr(launch_options, "CodexConfigService", lambda: CodexConfigService(tmp_path))
+    _, _, member = await issue_session(user_store, "fixture-member")
+    _, _, admin = await issue_session(user_store, "fixture-admin", role="admin")
+    url = f"{API}/providers/codex-cli/launch-options"
+
+    assert refusal(await read_client.get(url, headers=member)) == (403, "admin_required")
+    signin_on = await read_client.get(url, headers=admin)
+    assert signin_on.status_code == 200
+    assert signin_on.json()["default_model"] == "fixture-model"
+    signin_config.github_oauth_client_id = ""
+    signin_off = await read_client.get(url)
+    assert signin_off.status_code == 200
+    assert signin_off.json() == signin_on.json()
+
+
+@pytest.mark.asyncio
+async def test_mcp_callback_reaches_oauth_service_without_app_session(
+    read_client, signin_config, monkeypatch,
+):
+    async def handle_callback(code, state):
+        assert (code, state) == ("fixture-code", "fixture-state")
+        return {"server_name": "fixture-server"}
+
+    monkeypatch.setattr(oauth_service, "handle_callback", handle_callback)
+    params = {"code": "fixture-code", "state": "fixture-state"}
+    signin_on = await read_client.get(MCP_CALLBACK, params=params)
+    assert signin_on.status_code == 200
+    assert "fixture-server" in signin_on.text
+    signin_config.github_oauth_client_id = ""
+    signin_off = await read_client.get(MCP_CALLBACK, params=params)
+    assert signin_off.status_code == 200
+    assert signin_off.text == signin_on.text
+
+
+@pytest.mark.asyncio
+async def test_github_user_preview_is_an_admin_read(
+    read_client, user_store, signin_config, monkeypatch,
+):
+    async def lookup(*, login):
+        assert login == "fixture-preview"
+        return GithubUserProfile(91, login, "Fixture Preview", None, None)
+
+    monkeypatch.setattr(github_client, "get_user_profile", lookup)
+    _, _, member = await issue_session(user_store, "fixture-member")
+    _, _, admin = await issue_session(user_store, "fixture-admin", role="admin")
+    url = f"{API}/users/github/fixture-preview"
+
+    assert refusal(await read_client.get(url, headers=member)) == (403, "admin_required")
+    assert (await read_client.get(f"{API}/users", headers=member)).status_code == 200
+    for headers in (admin, OPERATOR):
+        response = await read_client.get(url, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["github_user_id"] == 91
+    signin_config.github_oauth_client_id = ""
+    assert refusal(await read_client.get(url, headers=OPERATOR)) == (404, "signin_not_configured")
 
 
 def test_every_read_route_classified():
