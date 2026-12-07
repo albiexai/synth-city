@@ -85,8 +85,8 @@ export function activeHref(links: NavChild[], pathname: string, search: URLSearc
 }
 
 const NAV_OPEN_KEY = PRODUCT_STORAGE_KEYS.navOpen
-// N2 adds its recent-pages key here, so that sign-out clears both.
-const NAV_STORAGE_KEYS: string[] = [NAV_OPEN_KEY]
+// The open sections and the recent pages: sign-out clears both.
+const NAV_STORAGE_KEYS: string[] = [NAV_OPEN_KEY, PRODUCT_STORAGE_KEYS.navRecent]
 
 /** The sections the user opened by hand. A value that is not a list of names is discarded. */
 export function readNavOpen(): string[] {
