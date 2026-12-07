@@ -61,6 +61,7 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "github_app_bot_login",
     "github_oauth_client_id",
     "github_oauth_base_url",
+    "github_device_flow_enabled",
     "synth_city_public_url",
     "github_dispatch_interval_seconds",
     "github_check_signal_grace_seconds",

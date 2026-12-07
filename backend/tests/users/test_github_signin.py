@@ -1,8 +1,10 @@
-"""Exercise the web sign-in API with synthetic accounts and transports."""
+"""Exercise the GitHub sign-in APIs with synthetic accounts and transports."""
 
+import asyncio
 import logging
 import sqlite3
 from base64 import urlsafe_b64encode
+from datetime import timedelta
 from hashlib import sha256
 from urllib.parse import parse_qs, urlsplit
 
@@ -10,13 +12,15 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from app.api.v1.router import router
 from app.config import settings
 from app.database import get_db
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, TeamDirector, UserSession
-from app.services import github_signin
+from app.models.database import (
+    AgentTeamPreset, FactoryAuditEvent, FactoryUser, SigninAttempt, TeamDirector, UserSession,
+)
+from app.services import github_device_signin, github_signin
 from app.services.github_client import github_client
 from app.services.user_sessions import create_session, signin_enabled
 from tests.users.test_users_api import OPERATOR, refusal, seed_user, user_store as user_store
@@ -26,6 +30,8 @@ VERIFIER = "v" * 43
 CHALLENGE = urlsafe_b64encode(sha256(VERIFIER.encode()).digest()).decode().rstrip("=")
 START = "/api/v1/auth/github/web/start"
 COMPLETE = "/api/v1/auth/github/web/complete"
+DEVICE_START = "/api/v1/auth/github/device/start"
+DEVICE_POLL = "/api/v1/auth/github/device/poll"
 USERS = "/api/v1/users"
 CLAIM = f"{USERS}/bootstrap/claim"
 AUTH_ME = "/api/v1/auth/me"
@@ -34,6 +40,7 @@ START_BODY = {"nonce": "synthetic-browser-nonce", "code_challenge": CHALLENGE}
 FAKE_ACCESS = "synthetic-provider-access"
 FAKE_CODE = "synthetic-provider-code"
 FAKE_SECRET = "synthetic-oauth-secret"
+FAKE_DEVICE_CODE = "synthetic-provider-device-code"
 
 
 def profile(user_id=51, login="fixture-member", name="Fixture Member"):
@@ -49,16 +56,42 @@ class FakeGithub:
         self.logins = {"fixture-member": profile()}
         self.exchange_status = 200
         self.exchange_body = {"access_token": FAKE_ACCESS}
+        self.device_start_status = 200
+        self.device_start_body = {
+            "device_code": FAKE_DEVICE_CODE, "user_code": "TEST-CODE",
+            "verification_uri": "https://oauth.test/login/device", "interval": 5, "expires_in": 900,
+        }
+        self.pause_start = False
+        self.pause_poll = False
+        self.entered = asyncio.Event()
+        self.resume = asyncio.Event()
         self.calls = []
         self.forms = []
         self.used_codes = set()
 
-    def handle(self, request):
+    async def handle(self, request):
         path = request.url.path
         self.calls.append((request.method, path))
+        if path == "/login/device/code":
+            self.forms.append(parse_qs(request.content.decode(), keep_blank_values=True))
+            if self.pause_start:
+                self.pause_start = False
+                self.entered.set()
+                await self.resume.wait()
+            return httpx.Response(self.device_start_status, json=self.device_start_body)
         if path == "/login/oauth/access_token":
             form = parse_qs(request.content.decode())
             self.forms.append(form)
+            if "device_code" in form:
+                if self.pause_poll:
+                    self.pause_poll = False
+                    self.entered.set()
+                    await self.resume.wait()
+                if self.exchange_status is None:
+                    raise httpx.ConnectError("synthetic provider failure", request=request)
+                if self.exchange_body is None:
+                    return httpx.Response(self.exchange_status, content=b"synthetic provider page")
+                return httpx.Response(self.exchange_status, json=self.exchange_body)
             code = form["code"][0]
             if code in self.used_codes:
                 return httpx.Response(200, json={"error": "bad_verification_code"})
@@ -93,10 +126,11 @@ async def web(user_store, monkeypatch):
 
     provider = FakeGithub()
     transport = httpx.MockTransport(provider.handle)
-    monkeypatch.setattr(
-        github_signin, "github_http_client",
-        lambda base_url, _: httpx.AsyncClient(transport=transport, base_url=base_url),
-    )
+    for oauth in (github_signin, github_device_signin):
+        monkeypatch.setattr(
+            oauth, "github_http_client",
+            lambda base_url, _: httpx.AsyncClient(transport=transport, base_url=base_url),
+        )
     app = FastAPI()
     app.dependency_overrides[get_db] = isolated_db
     app.include_router(router, prefix="/api/v1")
@@ -128,6 +162,385 @@ async def complete(client, state, *, code=FAKE_CODE, verifier=VERIFIER):
 
 async def sign_in(client, **options):
     return await complete(client, (await start(client))["state"], **options)
+
+
+@pytest_asyncio.fixture
+async def device(web, monkeypatch):
+    monkeypatch.setattr(settings, "github_device_flow_enabled", True)
+    monkeypatch.setattr(github_device_signin, "_start_limiter", github_device_signin._StartLimiter())
+    return web
+
+
+async def device_start(client):
+    response = await client.post(DEVICE_START)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    return response.json()
+
+
+async def device_poll(client, handle):
+    return await client.post(DEVICE_POLL, json={"handle": handle})
+
+
+async def advance_device_poll(user_store, seconds=5):
+    async with user_store.begin() as db:
+        await db.execute(update(SigninAttempt).values(
+            last_polled_at=github_device_signin._utc_now() - timedelta(seconds=seconds),
+        ))
+
+
+@pytest.mark.asyncio
+async def test_device_flow_pending_then_success(device, user_store, tmp_path, caplog, monkeypatch):
+    client, provider = device
+    monkeypatch.setattr(settings, "user_session_max_hours", 168)
+    user_id = await seed_pinned(user_store)
+    result = await device_start(client)
+    assert set(result) == {"user_code", "verification_uri", "handle", "interval", "expires_in"}
+    assert result["interval"] == 5
+    assert FAKE_DEVICE_CODE not in str(result)
+    handle = result["handle"]
+    async with user_store() as db:
+        attempt = await db.scalar(select(SigninAttempt))
+        assert attempt.handle_sha256 == sha256(handle.encode()).hexdigest()
+        assert attempt.device_code == FAKE_DEVICE_CODE
+        assert attempt.last_polled_at is None
+
+    provider.exchange_status = 400
+    provider.exchange_body = {"error": "authorization_pending"}
+    pending = await device_poll(client, handle)
+    assert pending.status_code == 202
+    assert pending.json() == {"status": "pending"}
+    assert pending.headers["cache-control"] == "no-store"
+    assert provider.forms == [
+        {"client_id": ["fixture-client"], "scope": [""]},
+        {
+            "client_id": ["fixture-client"], "device_code": [FAKE_DEVICE_CODE],
+            "grant_type": ["urn:ietf:params:oauth:grant-type:device_code"],
+        },
+    ]
+
+    provider.exchange_status, provider.exchange_body = 200, {"access_token": FAKE_ACCESS}
+    await advance_device_poll(user_store)
+    with caplog.at_level(logging.INFO):
+        response = await device_poll(client, handle)
+    assert response.status_code == 200
+    session = response.json()
+    assert session["user"]["user_id"] == user_id
+    assert response.headers["cache-control"] == "no-store"
+    assert refusal(await device_poll(client, handle)) == (400, "github_state_invalid")
+    with sqlite3.connect(tmp_path / "users.db") as db:
+        dump = "\n".join(db.iterdump())
+    for value in (FAKE_ACCESS, FAKE_DEVICE_CODE, FAKE_SECRET, handle, session["session_token"]):
+        assert value not in dump and value not in caplog.text
+    assert FAKE_ACCESS not in response.text and FAKE_DEVICE_CODE not in response.text
+    async with user_store() as db:
+        attempt = await db.scalar(select(SigninAttempt))
+        assert attempt.consumed_at is not None and attempt.device_code is None
+        stored = await db.scalar(select(UserSession))
+        assert stored.client == "device"
+        assert stored.token_sha256 == sha256(session["session_token"].encode()).hexdigest()
+        assert stored.expires_at - stored.created_at == timedelta(hours=24)
+        event = await db.scalar(select(FactoryAuditEvent))
+        assert (event.actor_kind, event.actor_user_id, event.sanitized_reason) == ("user", user_id, "client=device")
+        assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == 1
+    sessions = await client.get("/api/v1/auth/sessions", headers={USER_SESSION: session["session_token"]})
+    assert sessions.status_code == 200
+    assert [entry["client"] for entry in sessions.json()] == ["device"]
+
+
+@pytest.mark.asyncio
+async def test_device_poll_too_fast_is_slow_down(device, user_store):
+    client, provider = device
+    handle = (await device_start(client))["handle"]
+    provider.exchange_body = {"error": "authorization_pending"}
+    assert (await device_poll(client, handle)).status_code == 202
+    assert refusal(await device_poll(client, handle)) == (429, "slow_down")
+    assert [path for _, path in provider.calls] == ["/login/device/code", "/login/oauth/access_token"]
+    async with user_store() as db:
+        assert await db.scalar(select(FactoryAuditEvent.id)) is None
+
+
+@pytest.mark.asyncio
+async def test_device_handle_cannot_complete_web_flow(device):
+    client, provider = device
+    handle = (await device_start(client))["handle"]
+    state = (await start(client))["state"]
+    assert refusal(await complete(client, handle)) == (400, "github_state_invalid")
+    assert refusal(await device_poll(client, state)) == (400, "github_state_invalid")
+    assert provider.calls == [("POST", "/login/device/code")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interval,raised", [(15, 15), (None, 10), (5, 10), (3, 10)])
+async def test_github_device_slow_down_raises_the_interval(device, user_store, interval, raised):
+    client, provider = device
+    handle = (await device_start(client))["handle"]
+    provider.exchange_status = 400
+    provider.exchange_body = {"error": "slow_down"}
+    if interval is not None:
+        provider.exchange_body["interval"] = interval
+    response = await device_poll(client, handle)
+    assert response.status_code == 202
+    assert response.json() == {"status": "slow_down", "interval_seconds": raised}
+    await advance_device_poll(user_store, raised - 1)
+    assert refusal(await device_poll(client, handle)) == (429, "slow_down")
+    assert len(provider.calls) == 2
+    await advance_device_poll(user_store, raised)
+    provider.exchange_body = {"error": "authorization_pending"}
+    assert (await device_poll(client, handle)).json() == {"status": "pending"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "status", "code"), [
+    ("expired_token", 410, "expired_token"),
+    ("access_denied", 403, "access_denied"),
+    ("device_flow_disabled", 503, "signin_misconfigured"),
+    ("incorrect_client_credentials", 503, "signin_misconfigured"),
+    ("unsupported_grant_type", 503, "signin_misconfigured"),
+    ("bad_verification_code", 400, "github_code_invalid"),
+])
+@pytest.mark.parametrize("github_status", [200, 400])
+async def test_github_device_terminal_reply_consumes_attempt(device, user_store, error, status, code, github_status):
+    client, provider = device
+    handle = (await device_start(client))["handle"]
+    provider.exchange_status = github_status
+    provider.exchange_body = {"error": error, "error_description": FAKE_DEVICE_CODE}
+    response = await device_poll(client, handle)
+    assert refusal(response) == (status, code)
+    assert FAKE_DEVICE_CODE not in response.text
+    if error != code:
+        assert error not in response.text
+    assert refusal(await device_poll(client, handle)) == (400, "github_state_invalid")
+    assert len(provider.calls) == 2
+    async with user_store() as db:
+        event = await db.scalar(select(FactoryAuditEvent))
+        assert event.sanitized_reason == (f"client=device {code}" if code == error else f"client=device {code}: {error}")
+        assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == 1
+        assert await db.scalar(select(UserSession.id)) is None
+        attempt = await db.scalar(select(SigninAttempt))
+        assert attempt.consumed_at is not None and attempt.device_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "body"), [
+    (None, None), (200, None), (400, {"error": FAKE_ACCESS}), (503, {"error": FAKE_ACCESS}),
+])
+async def test_github_device_unavailable_is_sanitized_and_can_retry(device, user_store, status, body, caplog):
+    client, provider = device
+    handle = (await device_start(client))["handle"]
+    provider.exchange_status, provider.exchange_body = status, body
+    with caplog.at_level(logging.INFO):
+        response = await device_poll(client, handle)
+    assert refusal(response) == (502, "github_unavailable")
+    assert FAKE_ACCESS not in response.text and FAKE_ACCESS not in caplog.text
+    async with user_store() as db:
+        event = await db.scalar(select(FactoryAuditEvent))
+        assert event.sanitized_reason == "client=device github_unavailable"
+        attempt = await db.scalar(select(SigninAttempt))
+        assert attempt.consumed_at is None and attempt.device_code == FAKE_DEVICE_CODE
+    await advance_device_poll(user_store)
+    provider.exchange_status, provider.exchange_body = 200, {"error": "authorization_pending"}
+    assert (await device_poll(client, handle)).json() == {"status": "pending"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("github_status", [200, 400])
+async def test_github_device_start_disabled_is_audited_without_retaining_reservation(device, user_store, github_status):
+    client, provider = device
+    provider.device_start_status = github_status
+    provider.device_start_body = {"error": "device_flow_disabled", "error_description": FAKE_DEVICE_CODE}
+    response = await client.post(DEVICE_START)
+    assert refusal(response) == (503, "signin_misconfigured")
+    assert "device_flow_disabled" not in response.text
+    assert FAKE_DEVICE_CODE not in response.text
+    async with user_store() as db:
+        event = await db.scalar(select(FactoryAuditEvent))
+        assert event.sanitized_reason == "client=device signin_misconfigured: device_flow_disabled"
+        assert await db.scalar(select(SigninAttempt.id)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri", [
+    "http://oauth.test/login/device",
+    "https://synthetic-user@oauth.test/login/device",
+    "https:///login/device",
+    "https://[::1/login/device",
+])
+async def test_device_start_refuses_unsafe_verification_uri(device, user_store, uri):
+    client, provider = device
+    provider.device_start_body["verification_uri"] = uri
+    response = await client.post(DEVICE_START)
+    assert refusal(response) == (502, "github_unavailable")
+    assert uri not in response.text and FAKE_DEVICE_CODE not in response.text
+    async with user_store() as db:
+        assert await db.scalar(select(SigninAttempt.id)) is None
+        event = await db.scalar(select(FactoryAuditEvent))
+        assert event.sanitized_reason == "client=device github_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_device_invalid_local_handles_are_not_exchanged_or_audited(device, user_store):
+    client, provider = device
+    handle = (await device_start(client))["handle"]
+    now = github_device_signin._utc_now()
+    async with user_store.begin() as db:
+        await db.execute(update(SigninAttempt).values(expires_at=now - timedelta(seconds=1)))
+        db.add(SigninAttempt(
+            handle_sha256=sha256(("w" * 43).encode()).hexdigest(), flow="web",
+            interval_seconds=5, device_code=FAKE_DEVICE_CODE, created_at=now,
+            expires_at=now + timedelta(minutes=15),
+        ))
+    for invalid in (handle, "x" * 43, "w" * 43, {"secret": FAKE_DEVICE_CODE}):
+        result = await device_poll(client, invalid)
+        assert refusal(result) == (400, "github_state_invalid")
+        assert FAKE_DEVICE_CODE not in result.text
+    assert provider.calls == [("POST", "/login/device/code")]
+    async with user_store() as db:
+        assert await db.scalar(select(FactoryAuditEvent.id)) is None
+
+
+@pytest.mark.asyncio
+async def test_device_rejects_malformed_handles_before_lookup(device, monkeypatch):
+    client, provider = device
+
+    async def unexpected_lookup(*_args):
+        pytest.fail("Malformed device handle reached storage")
+
+    monkeypatch.setattr(github_device_signin, "_claim_poll", unexpected_lookup)
+    response = await client.post(DEVICE_POLL, content=b'{"handle": "not-closed')
+    assert refusal(response) == (400, "github_state_invalid")
+    for malformed in ("abc..xyz", "é" * 43, {"secret": FAKE_DEVICE_CODE}):
+        response = await device_poll(client, malformed)
+        assert refusal(response) == (400, "github_state_invalid")
+        assert FAKE_DEVICE_CODE not in response.text
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_device_requires_opt_in_and_signin_settings(web, user_store, monkeypatch):
+    client, provider = web
+    status_path = "/api/v1/auth/status"
+    assert (await client.get(status_path)).json() == {"signin_enabled": True, "device_flow_enabled": False}
+    assert refusal(await client.post(DEVICE_START)) == (404, "signin_not_configured")
+    assert refusal(await device_poll(client, "x" * 43)) == (404, "signin_not_configured")
+    monkeypatch.setattr(settings, "github_device_flow_enabled", True)
+    assert (await client.get(status_path)).json() == {"signin_enabled": True, "device_flow_enabled": True}
+    monkeypatch.setattr(settings, "operator_token", "")
+    assert (await client.get(status_path)).json() == {"signin_enabled": False, "device_flow_enabled": False}
+    assert refusal(await client.post(DEVICE_START)) == (404, "signin_not_configured")
+    assert refusal(await device_poll(client, "x" * 43)) == (404, "signin_not_configured")
+    assert provider.calls == []
+    async with user_store() as db:
+        assert await db.scalar(select(FactoryAuditEvent.id)) is None
+
+
+@pytest.mark.asyncio
+async def test_device_start_limits_minute_and_hour_per_address(device, user_store, monkeypatch):
+    client, provider = device
+    tick = 60.0
+    monkeypatch.setattr(github_device_signin, "monotonic", lambda: tick)
+    for _ in range(6):
+        for _ in range(5):
+            await device_start(client)
+        assert refusal(await client.post(DEVICE_START)) == (429, "too_many_signin_attempts")
+        tick += 60
+    for _ in range(3):
+        await device_start(client)
+    assert refusal(await client.post(DEVICE_START)) == (429, "too_many_signin_attempts")
+    assert len(provider.calls) == 33
+    second_transport = httpx.ASGITransport(app=client._transport.app, client=("192.0.2.1", 1))
+    async with httpx.AsyncClient(transport=second_transport, base_url="http://test") as second:
+        await device_start(second)
+    assert len(provider.calls) == 34
+    async with user_store() as db:
+        assert await db.scalar(select(FactoryAuditEvent.id)) is None
+
+
+@pytest.mark.asyncio
+async def test_device_factory_limit_counts_reservations_and_sweeps_expiry(device, user_store):
+    client, provider = device
+    now = github_device_signin._utc_now()
+    async with user_store.begin() as db:
+        for index in range(201):
+            db.add(SigninAttempt(
+                handle_sha256=sha256(str(index).encode()).hexdigest(), flow="device",
+                created_at=now - timedelta(minutes=10),
+                expires_at=now + timedelta(minutes=-1 if index == 199 else 15),
+                consumed_at=now if index == 200 else None,
+            ))
+    provider.pause_start = True
+    start_in_flight = asyncio.create_task(device_start(client))
+    try:
+        await asyncio.wait_for(provider.entered.wait(), 5)
+        second = await asyncio.wait_for(client.post(DEVICE_START), 5)
+        assert refusal(second) == (429, "too_many_signin_attempts")
+        assert provider.calls == [("POST", "/login/device/code")]
+    finally:
+        provider.resume.set()
+        await start_in_flight
+    async with user_store() as db:
+        assert await db.scalar(select(FactoryAuditEvent.id)) is None
+        assert await db.scalar(select(SigninAttempt.id).where(SigninAttempt.expires_at <= now)) is None
+
+
+@pytest.mark.asyncio
+async def test_only_one_device_poll_can_exchange_the_code(device, user_store):
+    client, provider = device
+    await seed_pinned(user_store)
+    handle = (await device_start(client))["handle"]
+    provider.pause_poll = True
+    first = asyncio.create_task(device_poll(client, handle))
+    try:
+        await asyncio.wait_for(provider.entered.wait(), 5)
+        await advance_device_poll(user_store)
+        second = await asyncio.wait_for(device_poll(client, handle), 5)
+        assert refusal(second) == (429, "slow_down")
+        assert len(provider.calls) == 2
+    finally:
+        provider.resume.set()
+        response = await first
+    assert response.status_code == 200
+    assert provider.calls.count(("GET", "/user")) == 1
+    async with user_store() as db:
+        assert await db.scalar(select(func.count()).select_from(UserSession)) == 1
+
+
+@pytest.mark.asyncio
+async def test_device_expiry_during_provider_poll_cannot_issue_session(device, user_store):
+    client, provider = device
+    await seed_pinned(user_store)
+    handle = (await device_start(client))["handle"]
+    provider.pause_poll = True
+    poll = asyncio.create_task(device_poll(client, handle))
+    try:
+        await asyncio.wait_for(provider.entered.wait(), 5)
+        async with user_store.begin() as db:
+            await db.execute(update(SigninAttempt).values(expires_at=github_device_signin._utc_now()))
+    finally:
+        provider.resume.set()
+        response = await poll
+    assert refusal(response) == (400, "github_state_invalid")
+    async with user_store() as db:
+        assert await db.scalar(select(UserSession.id)) is None
+        event = await db.scalar(select(FactoryAuditEvent))
+        assert event.action_outcome == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_device_admission_requires_pinned_identity_and_consumes_attempt(device, user_store):
+    client, provider = device
+    await seed_pinned(user_store, user_id=52)
+    handle = (await device_start(client))["handle"]
+    result = await device_poll(client, handle)
+    assert refusal(result) == (403, "not_admitted")
+    assert refusal(await device_poll(client, handle)) == (400, "github_state_invalid")
+    assert provider.calls.count(("GET", "/user")) == 1
+    async with user_store() as db:
+        assert await db.scalar(select(UserSession.id)) is None
+        user = await db.scalar(select(FactoryUser))
+        assert user.github_user_id == 52 and user.last_signed_in_at is None
+        attempt = await db.scalar(select(SigninAttempt))
+        assert attempt.consumed_at is not None and attempt.device_code is None
 
 
 def test_signin_settings_without_operator_key_stay_off(monkeypatch):

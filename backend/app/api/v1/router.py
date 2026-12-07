@@ -34,6 +34,7 @@ from .codex_config import router as codex_config_router
 from .status import router as status_router
 from .factory_maintenance import router as factory_maintenance_router
 from .auth_github import router as auth_github_router
+from .auth_github_device import router as auth_github_device_router
 from .auth_sessions import router as auth_sessions_router
 from .users import router as users_router
 from .deps import apply_harness_scope, require_route_authority
@@ -86,6 +87,7 @@ router.include_router(agent_teams_router, prefix="/agent-teams", tags=["Agent Te
 router.include_router(users_router, tags=["Users"], dependencies=ROUTE_GUARD)
 router.include_router(auth_sessions_router, tags=["Authentication"])
 router.include_router(auth_github_router, tags=["Authentication"])
+router.include_router(auth_github_device_router, tags=["Authentication"])
 router.include_router(campaigns_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(campaign_asks_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(operations_router)
