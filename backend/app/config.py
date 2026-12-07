@@ -98,7 +98,15 @@ class Settings(BaseSettings):
     operator_token: str = Field(default="", repr=False)
 
     # User session lifetimes
-    user_session_idle_minutes: int = Field(default=720, ge=1)
+    user_session_idle_minutes: int = Field(
+        default=720,
+        ge=15,
+        description=(
+            "Idle expiry in minutes since recorded activity. Activity is recorded at most once every five minutes. "
+            "Actual inactivity at or below the limit minus five minutes never triggers idle expiry. "
+            "Actual inactivity above the limit always triggers it. In between, expiry may be up to five minutes early."
+        ),
+    )
     user_session_max_hours: int = Field(default=168, ge=1)
 
     # Server settings

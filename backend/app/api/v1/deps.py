@@ -314,15 +314,18 @@ async def _is_team_director(
 async def _authorize_user_route(
     request: Request, db: AsyncSession, authority: Authority, context: dict | None = None,
 ) -> "Principal | MailAgentSession | None":
-    from app.services.principal import resolve_principal
+    from app.services.principal import resolve_principal, validate_supplied_operator_key
 
     holder = authority.holder
     if holder == "settings" and not settings.operator_token:
         return None
     session_token = request.headers.get("x-synth-city-session-token")
     if holder == "agent_or_team_director" and session_token:
+        session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
+        if session_supplied:
+            await validate_supplied_operator_key(request.headers.get("x-synth-city-operator-token"))
         mail_identity = await mail_session(session_token, db)
-        if not (USER_SESSION_HEADER in request.headers and signin_enabled()):
+        if not session_supplied:
             return mail_identity
 
     if context is None:

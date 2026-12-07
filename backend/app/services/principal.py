@@ -56,6 +56,15 @@ async def user_session_source(request: Request, db: AsyncSession) -> Principal |
 PRINCIPAL_SOURCES: list[PrincipalSource] = [operator_key_source, user_session_source]
 
 
+async def validate_supplied_operator_key(operator_token: str | None) -> None:
+    """Validate a key sent alongside an enabled user-session credential."""
+    if operator_token is None:
+        return
+    if not operator_token:
+        raise HTTPException(401, detail="operator_token_invalid")
+    await require_operator(operator_token)
+
+
 async def resolve_principal(
     request: Request, db: AsyncSession, context: dict, *, source: str, preset_id: int | None = None,
 ) -> Principal:
@@ -63,14 +72,12 @@ async def resolve_principal(
     via = context["via"]
     operator_token = request.headers.get(_OPERATOR_HEADER)
     session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
-    if session_supplied and operator_token is not None:
-        if not operator_token:
-            raise HTTPException(401, detail="operator_token_invalid")
-        await require_operator(operator_token)
+    if session_supplied:
+        await validate_supplied_operator_key(operator_token)
 
     if via == "mail_tool":
         session_user = None
-        if session_supplied and operator_token is None:
+        if session_supplied:
             try:
                 session_user = await user_session_source(request, db)
             except HTTPException:

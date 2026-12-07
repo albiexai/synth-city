@@ -8,12 +8,13 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.api.v1.router import router
-from app.config import settings
+from app.config import Settings, settings
 from app.database import Base, _run_sqlite_compat_migrations, get_db
 from app.models.database import FactoryAuditEvent, FactoryUser, MailAgentSession, MailTeamMember, UserSession
 from app.services import user_sessions
@@ -131,6 +132,51 @@ async def test_session_touch_is_throttled(user_store):
             assert row.last_used_at == expected
 
 
+@pytest_asyncio.fixture
+async def short_idle_session(user_store, signin_config, monkeypatch):
+    signin_config.user_session_idle_minutes = 15
+    start = datetime(2026, 1, 1)
+    monkeypatch.setattr(user_sessions, "_utc_now", lambda: start)
+    _, session_id, headers = await issue_session(user_store, "member")
+    return start, session_id, headers[USER_SESSION]
+
+
+@pytest.mark.parametrize("second_request,valid", [
+    (timedelta(minutes=14, seconds=59), True),
+    (timedelta(minutes=15, seconds=1), False),
+], ids=["before", "after"])
+async def test_idle_boundary_uses_recorded_activity(user_store, short_idle_session, second_request, valid):
+    start, session_id, token = short_idle_session
+    async with user_store.begin() as db:
+        assert await user_sessions.resolve_session(db, token, start + timedelta(minutes=4, seconds=59)) is not None
+        row = await db.get(UserSession, session_id)
+        assert row.last_used_at == start
+
+    async with user_store.begin() as db:
+        result = await user_sessions.resolve_session(db, token, start + second_request)
+        assert (result is not None) == valid
+
+
+async def test_regular_use_stays_active_at_minimum_idle_limit(user_store, short_idle_session):
+    start, _, token = short_idle_session
+    for minutes in range(4, 61, 4):
+        async with user_store.begin() as db:
+            assert await user_sessions.resolve_session(db, token, start + timedelta(minutes=minutes)) is not None
+
+
+async def test_inactivity_expires_session_at_minimum_idle_limit(user_store, short_idle_session):
+    start, _, token = short_idle_session
+    async with user_store.begin() as db:
+        assert await user_sessions.resolve_session(db, token, start + timedelta(minutes=16)) is None
+
+
+async def test_settings_reject_idle_limit_below_fifteen_minutes():
+    with pytest.raises(ValidationError, match="greater than or equal to 15") as error:
+        Settings(_env_file=None, user_session_idle_minutes=14)
+    assert error.value.errors()[0]["loc"] == ("user_session_idle_minutes",)
+    assert Settings(_env_file=None, user_session_idle_minutes=15).user_session_idle_minutes == 15
+
+
 @pytest.mark.parametrize("token", ["synthetic-missing-session", ""])
 async def test_invalid_session_header_is_401_not_anonymous(client, user_store, token):
     await issue_session(user_store, "other")
@@ -199,7 +245,8 @@ async def test_removed_user_session_refused_everywhere(client, user_store):
 
 
 @pytest.mark.parametrize("mixed_authority", [False, True], ids=["user-only", "mixed"])
-async def test_session_with_mail_session_refused_on_user_route(client, user_store, mixed_authority):
+@pytest.mark.parametrize("with_operator_key", [False, True], ids=["session", "session-and-key"])
+async def test_session_with_mail_session_refused_on_user_route(client, user_store, mixed_authority, with_operator_key):
     user_id, _, headers = await issue_session(user_store, "admin", role="admin")
     mail_token = "synthetic-user-sessions-mail-capability"
     async with user_store.begin() as db:
@@ -212,6 +259,8 @@ async def test_session_with_mail_session_refused_on_user_route(client, user_stor
                                 capability_token_hash=agent_mail_service.hash_capability_token(mail_token))
         db.add(mail)
     headers["X-Synth-City-Session-Token"] = mail_token
+    if with_operator_key:
+        headers.update(OPERATOR)
     if mixed_authority:
         result = await client.post("/api/v1/agent-teams/github-work-items/1/retry", headers=headers, json={})
     else:
@@ -246,6 +295,20 @@ async def test_wrong_key_does_not_fall_through_to_session(client, user_store, ke
     _, _, headers = await issue_session(user_store, "admin", role="admin")
     result = await client.get(f"{AUTH}/me", headers=headers | {"X-Synth-City-Operator-Token": key})
     assert refusal(result) == (401, "operator_token_invalid")
+
+
+@pytest.mark.parametrize("key", ["synthetic-wrong-director-key", ""])
+async def test_key_is_checked_before_mail_on_a_mixed_authority_route(client, user_store, key):
+    _, _, headers = await issue_session(user_store, "admin", role="admin")
+    url = "/api/v1/agent-teams/github-work-items/1/retry"
+    mail_headers = {"X-Synth-City-Session-Token": "synthetic-unknown-mail-capability"}
+    wrong_key = {"X-Synth-City-Operator-Token": key}
+    result = await client.post(url, headers=headers | mail_headers | wrong_key, json={})
+    assert refusal(result) == (401, "operator_token_invalid")
+    result = await client.post(url, headers=headers | mail_headers | OPERATOR, json={})
+    assert refusal(result) == (401, "session_token_invalid")
+    result = await client.post(url, headers=mail_headers | wrong_key, json={})
+    assert refusal(result) == (401, "session_token_invalid")
 
 
 async def test_member_cannot_revoke_others_sessions(client, user_store):
