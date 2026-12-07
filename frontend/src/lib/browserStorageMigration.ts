@@ -4,6 +4,7 @@ export const PRODUCT_STORAGE_KEYS = {
   operator: 'albiex-synth-city.agent-teams.operator-token',
   actorKey: 'albiex-synth-city-agent-mail-actor-key',
   actorToken: 'albiex-synth-city-agent-mail-actor-token',
+  navOpen: 'albiex-synth-city:nav-open',
 } as const
 
 const LEGACY_STORAGE_KEYS = {
@@ -13,7 +14,7 @@ const LEGACY_STORAGE_KEYS = {
   actorToken: 'deck-agent-mail-actor-token',
 } as const
 
-type StorageKey = keyof typeof PRODUCT_STORAGE_KEYS
+type StorageKey = keyof typeof LEGACY_STORAGE_KEYS
 type MigrationResult = Record<StorageKey, 'complete' | 'pending'>
 
 const completed = new WeakMap<Storage, Set<string>>()

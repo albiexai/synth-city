@@ -120,7 +120,7 @@ for (const theme of THEMES) {
     expect(cardFailures, describeFailures(cardFailures)).toEqual([])
 
     // The active navigation entry uses the same quiet raised surface.
-    const activeNav = page.getByRole('navigation', { name: 'Main navigation' }).locator('[aria-current="page"]')
+    const activeNav = page.getByRole('navigation', { name: 'Main navigation' }).locator('a[aria-label][aria-current="page"]')
     await expect(activeNav).toHaveCount(1)
     const navBackground = await backgroundOf(activeNav)
     expect(isQuietSurface(navBackground, accentHues), `active navigation background ${navBackground}`).toBe(true)
