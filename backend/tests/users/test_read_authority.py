@@ -1,5 +1,8 @@
 """Check the mounted read policy with synthetic credentials and isolated data."""
 
+from types import SimpleNamespace
+from zipfile import ZipFile
+
 import pytest
 import pytest_asyncio
 from fastapi.routing import APIRoute
@@ -7,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from starlette.routing import Route
 
 from app import database
+from app.api.v1.config import config_service
 from app.api.v1.read_authority import API_DOCUMENTATION_PATHS, READ_AUTHORITY
 from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
@@ -14,6 +18,7 @@ from app.main import app
 from app.models.database import GithubApprovalRequest, MailAgentSession, MailTeamMember
 from app.services import agent_mail_install_service
 from app.services.agent_mail_service import agent_mail_service
+from app.services.backup_service import BackupService
 from app.services.codex_config_service import CodexConfigService
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.factory.test_factory_context_keys import add_team, record
@@ -26,6 +31,7 @@ pytestmark = pytest.mark.invariant
 
 API = settings.api_v1_prefix
 WRONG_KEY = {"X-Synth-City-Operator-Token": "synthetic-wrong-key"}
+SYNTHETIC_SETTINGS = {"fixture": "synthetic-setting-value"}
 
 
 def test_every_read_route_classified():
@@ -231,6 +237,53 @@ async def test_admin_session_passes_file_read_guard(read_client, user_store, mon
         response = await read_client.get(url, params=params, headers=headers)
         assert response.status_code == 200
         assert response.json() == fixture
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "settings_method", "expected_payload"),
+    [
+        ("/backup/1/download", None, None),
+        ("/config/resolved", "get_resolved_config", SYNTHETIC_SETTINGS),
+        ("/config/scopes", "get_all_scoped_settings", {"scopes": SYNTHETIC_SETTINGS}),
+        (
+            "/config/settings/user", "get_settings_by_scope",
+            {"settings": SYNTHETIC_SETTINGS, "scope": "user"},
+        ),
+    ],
+    ids=["backup-download", "resolved-config", "scoped-config", "settings-by-scope"],
+)
+async def test_raw_reads_require_admin_with_signin_on(
+    path, settings_method, expected_payload, read_client, user_store, signin_config, monkeypatch,
+    tmp_path,
+):
+    if settings_method is None:
+        archive_path = tmp_path / "synthetic.zip"
+        with ZipFile(archive_path, "w") as archive:
+            archive.writestr("fixture.txt", "Synthetic backup")
+        expected_payload = archive_path.read_bytes()
+
+        async def get_backup(self, backup_id):
+            return SimpleNamespace(file_path=str(archive_path))
+
+        monkeypatch.setattr(BackupService, "get_backup", get_backup)
+    else:
+        monkeypatch.setattr(config_service, settings_method, lambda *args: SYNTHETIC_SETTINGS)
+
+    _, _, member = await issue_session(user_store, "member")
+    _, _, admin = await issue_session(user_store, "admin", role="admin")
+    url = f"{API}{path}"
+    assert refusal(await read_client.get(url, headers=member)) == (403, "admin_required")
+
+    allowed = [await read_client.get(url, headers=headers) for headers in (admin, OPERATOR)]
+    signin_config.github_oauth_client_id = ""
+    allowed.append(await read_client.get(url))
+    for response in allowed:
+        assert response.status_code == 200
+        if isinstance(expected_payload, bytes):
+            assert response.content == expected_payload
+        else:
+            assert response.json() == expected_payload
 
 
 @pytest.mark.asyncio
