@@ -10,8 +10,9 @@ from typing import NamedTuple
 
 import httpx
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from app.models.api_model import format_utc_time
 from sqlalchemy import String, and_, cast, delete, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -30,11 +31,14 @@ from app.api.v1.deps import (
     require_session_slot,
     resolve_request_pane_detailed,
 )
+from app.api.v1.read_authority import read_identity, require_user_or_legacy_operator
 from app.config import settings
 from app.database import get_db
 from app.models.factory_schemas import AgentTeamSummaryResponse
 from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
+from app.services.principal import Principal
+from app.services.user_sessions import signin_enabled
 from app.models.database import (
     AgentTeamSlot,
     AgentTeamPreset,
@@ -1883,9 +1887,21 @@ async def list_github_work_item_initial_approvals(
 )
 async def list_github_work_item_scope_revisions(
     item_id: int,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    request: Request,
+    x_synth_city_session_token: str | None = Header(default=None),
+    x_synth_city_operator_token: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
+    if signin_enabled():
+        identity = read_identity(request)
+        if identity is None:
+            raise HTTPException(401, detail="signin_required")
+    else:
+        identity = await require_mail_session_or_operator(
+            x_synth_city_session_token, x_synth_city_operator_token, db,
+        )
+    principal = identity if isinstance(identity, MailAgentSession) else None
+    member_read = isinstance(identity, Principal) and identity.role == "member"
     item = await db.get(GithubWorkItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="work_item_not_found")
@@ -1923,10 +1939,10 @@ async def list_github_work_item_scope_revisions(
         for approval in approvals
         if approval.scope_revision_id is not None
     }
-    return [
+    response = [
         _scope_revision_response(
             revision,
-            include_commands=(
+            include_commands=not member_read and (
                 principal is None
                 or (
                     principal.member_id == revision.owner_member_id
@@ -1939,6 +1955,26 @@ async def list_github_work_item_scope_revisions(
         )
         for revision in revisions
     ]
+    if member_read:
+        # The writable approval context and free-form evidence can contain
+        # private commands. Keep the existing full schema for privileged reads.
+        return JSONResponse([
+            {
+                **revision.model_dump(mode="json", exclude={
+                    "allowed_commands": True,
+                    "tool_fallbacks": True,
+                    "dispatch_nonce": True,
+                    "summary": True,
+                    "result_summary": True,
+                    "cancellation_reason": True,
+                    "evidence": True,
+                    "approval_request": {"dispatch_nonce", "reason"},
+                }),
+                "details_redacted": True,
+            }
+            for revision in response
+        ])
+    return response
 
 
 @router.post(
@@ -2813,7 +2849,7 @@ async def read_github_scope_settings(
     scope_id: int,
     limit: int = Query(25, ge=1, le=100),
     before_id: int | None = Query(None, ge=1, le=2**63 - 1),
-    _operator: None = Depends(require_operator),
+    _identity=Depends(require_user_or_legacy_operator),
     db: AsyncSession = Depends(get_db),
 ):
     from app.services import factory_audit_service as audit

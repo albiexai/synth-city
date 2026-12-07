@@ -128,6 +128,7 @@ def require_session_slot(session: MailAgentSession) -> int:
 
 async def require_operator(
     x_synth_city_operator_token: str | None = Header(default=None),
+    request: Request = None,
 ) -> None:
     """Authenticate the operator by a secret no agent is given.
 
@@ -163,6 +164,13 @@ async def require_operator(
     from knowing a URL to deliberately reading a 600 file. Do not describe it
     as authenticating a human.
     """
+    # Only an authenticated HTTP read can use an admin session here. Calls
+    # that verify the emergency key itself continue to pass no request.
+    if x_synth_city_operator_token is None and request is not None and request.method in _READ_METHODS:
+        from app.api.v1.read_authority import is_admin_read_session
+
+        if is_admin_read_session(request):
+            return
     expected = settings.operator_token
     if not expected:
         raise HTTPException(status_code=503, detail="operator_token_unconfigured")
@@ -492,6 +500,7 @@ async def require_operator_for_writes(
 
 async def require_operator_for_file_access(
     x_synth_city_operator_token: str | None = Header(default=None),
+    request: Request = None,
 ) -> None:
     """Guard the routes that return or change the content of a file the caller names (config viewer, memory editor).
 
@@ -502,7 +511,7 @@ async def require_operator_for_file_access(
     """
     if not settings.operator_token:
         return
-    await require_operator(x_synth_city_operator_token)
+    await require_operator(x_synth_city_operator_token, request=request)
 
 
 async def registered_project_paths(db: AsyncSession) -> list[str]:

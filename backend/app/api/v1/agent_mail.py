@@ -135,11 +135,12 @@ async def mail_read_session(
 
 
 async def require_mail_install_operator(
+    request: Request,
     x_synth_city_operator_token: Optional[str] = Header(default=None),
 ) -> None:
     """Protect install information in strict mode and validate supplied keys."""
     if settings.operator_token and (settings.mail_capability_tokens_required or x_synth_city_operator_token is not None):
-        await require_operator(x_synth_city_operator_token)
+        await require_operator(x_synth_city_operator_token, request=request)
 
 
 def _approval_response(request) -> GithubApprovalRequestResponse:

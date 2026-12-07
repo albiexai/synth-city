@@ -4,13 +4,17 @@ import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from sqlalchemy.exc import OperationalError
+from starlette.routing import Route
 from mcp_shim.environment_warning import warn_legacy_environment
 
+from app.api.v1.read_authority import (
+    API_DOCUMENTATION_PATHS, protect_api_documentation, require_read_authority,
+)
 from app.api.v1.router import router as api_v1_router
 from app.config import settings
 from app.database import AsyncSessionLocal, engine, init_db
@@ -84,6 +88,11 @@ app = FastAPI(
     version=settings.app_version,
     lifespan=lifespan,
 )
+app.router.routes[:] = [
+    protect_api_documentation(route)
+    if isinstance(route, Route) and route.path in API_DOCUMENTATION_PATHS else route
+    for route in app.router.routes
+]
 
 # Configure CORS
 app.add_middleware(
@@ -95,10 +104,10 @@ app.add_middleware(
 )
 
 # Include API routers
-app.include_router(api_v1_router, prefix=settings.api_v1_prefix)
+app.include_router(api_v1_router, prefix=settings.api_v1_prefix, dependencies=[Depends(require_read_authority)])
 
 
-@app.get("/health")
+@app.get("/health", dependencies=[Depends(require_read_authority)])
 async def health():
     """Health check endpoint."""
     body = {
