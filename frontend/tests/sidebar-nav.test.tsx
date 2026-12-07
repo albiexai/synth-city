@@ -7,7 +7,8 @@ import { LayoutDashboard, ClipboardList, FolderGit2, UsersRound, MonitorPlay, Se
 import { Sidebar } from '../src/components/layout/Sidebar'
 import { flattenNav, navTable } from '../src/components/layout/navTable'
 import { SidebarContext } from '../src/contexts/SidebarContext'
-import { ProviderProvider } from '../src/contexts/ProviderContext'
+import { ProviderProvider, useProviderContext } from '../src/contexts/ProviderContext'
+import { ThemeProvider } from '../src/contexts/ThemeContext'
 import { AgentMailPage } from '../src/features/agent-mail/AgentMailPage'
 import { setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { resetFactoryReads } from '../src/features/factory/reads'
@@ -49,6 +50,14 @@ function serve(handler: (path: string, query: URLSearchParams) => Response | und
       : path === 'factory/campaigns' ? { campaigns: [] } : {}))
 }
 
+function RefreshRegistry() {
+  const { refreshProviders, setSelectedProviderId } = useProviderContext()
+  return <>
+    <button type="button" onClick={() => refreshProviders()}>Refresh registry</button>
+    <button type="button" onClick={() => setSelectedProviderId('codex-cli')}>Choose Codex CLI</button>
+  </>
+}
+
 function show(path = '/', collapsed = false) {
   return render(<MemoryRouter initialEntries={[path]}>
     <ProviderProvider>
@@ -80,7 +89,7 @@ describe('the sidebar navigation table', () => {
     ])
   })
 
-  it('flattenNav filters by visible', () => {
+  it('flattenNav filters by visible', async () => {
     const hidden = { label: 'Hidden', href: '/hidden', icon: Settings, visible: () => false }
     const shown = { label: 'Shown', href: '/shown', icon: Settings, children: [{ label: 'Secret', href: '/shown/secret', visible: () => false }, { label: 'Open', href: '/shown/open' }] }
     navTable.push(hidden, shown)
@@ -90,6 +99,15 @@ describe('the sidebar navigation table', () => {
       expect(flat.map((item) => item.href)).not.toContain('/shown/secret')
       expect(flat).toContainEqual({ label: 'Open', href: '/shown/open', path: ['Shown', 'Open'] })
       expect(flat).toContainEqual({ label: 'All teams', href: '/teams', path: ['Teams', 'All teams'] })
+      // The sidebar applies the same predicate, expanded and in the collapsed menu.
+      serve()
+      show('/shown/open'); await settle()
+      expect(within(nav()).queryByRole('link', { name: 'Hidden' })).toBeNull()
+      expect(childLinks('Shown')).toEqual(['Open'])
+      cleanup()
+      show('/shown/open', true); await settle()
+      fireEvent.click(within(nav()).getByRole('button', { name: 'Shown menu' })); await settle()
+      expect(within(screen.getByRole('dialog', { name: 'Shown menu' })).getAllByRole('link').map((link) => link.textContent)).toEqual(['Shown', 'Open'])
     } finally { navTable.splice(navTable.indexOf(hidden), 2) }
   })
 })
@@ -136,14 +154,23 @@ describe('sidebar sections', () => {
       cleanup()
     }
 
-    // The sidebar alone: the provider list reads its own stored choice.
-    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied') })
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied') })
-    render(<MemoryRouter><SidebarContext.Provider value={{ collapsed: false, setCollapsed: () => {} }}><Sidebar /></SidebarContext.Provider></MemoryRouter>)
-    fireEvent.click(chevron('Agent Mail'))
-    expect(chevron('Agent Mail')).toHaveAttribute('aria-expanded', 'true')
-    fireEvent.click(chevron('Agent Mail'))
-    expect(chevron('Agent Mail')).toHaveAttribute('aria-expanded', 'false')
+    // The app shell (theme, harness registry and sidebar) with storage refusing reads and writes, then writes only.
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied') })
+    for (const reads of [true, false]) {
+      const read = reads ? vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied') }) : null
+      render(<MemoryRouter><ThemeProvider><ProviderProvider><RefreshRegistry /><SidebarContext.Provider value={{ collapsed: false, setCollapsed: () => {} }}><Sidebar /></SidebarContext.Provider></ProviderProvider></ThemeProvider></MemoryRouter>)
+      await settle()
+      expect(within(nav()).getAllByRole('link').filter((link) => link.hasAttribute('aria-label'))).toHaveLength(9)
+      expect(() => fireEvent.click(screen.getByRole('button', { name: 'Choose Codex CLI' }))).not.toThrow()
+      fireEvent.click(chevron('Agent Mail'))
+      expect(chevron('Agent Mail')).toHaveAttribute('aria-expanded', 'true')
+      fireEvent.click(chevron('Agent Mail'))
+      expect(chevron('Agent Mail')).toHaveAttribute('aria-expanded', 'false')
+      read?.mockRestore()
+      cleanup()
+    }
+    expect(write).toHaveBeenCalled()
   })
 
   it('dynamic children fetch once per mount and fall back', async () => {
@@ -163,6 +190,18 @@ describe('sidebar sections', () => {
     fireEvent.click(chevron('Insights')); fireEvent.click(chevron('Insights'))
     act(() => go('/insights/retrospectives/1')); await settle()
     expect(reads()).toBe(2) // one live read and one finished read for this mount
+    cleanup(); localStorage.clear()
+
+    // A registry read that succeeds, then fails: the harnesses go, Folders stays.
+    let registryDown = false
+    serve((path) => path === 'providers' && registryDown ? jsonResponse({ detail: 'operator_token_required' }, 401) : undefined)
+    render(<MemoryRouter initialEntries={['/harnesses']}><ProviderProvider><RefreshRegistry />
+      <SidebarContext.Provider value={{ collapsed: false, setCollapsed: () => {} }}><Sidebar /></SidebarContext.Provider></ProviderProvider></MemoryRouter>)
+    await settle()
+    expect(childLinks('Harnesses')).toContain('Codex CLI')
+    registryDown = true
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh registry' })); await settle()
+    expect(childLinks('Harnesses')).toEqual(['Folders'])
     cleanup(); localStorage.clear()
 
     serve((path, query) => path === 'agent-teams/presets' ? jsonResponse({ detail: 'operator_token_required' }, 401)
@@ -246,6 +285,16 @@ describe('sidebar sections', () => {
     const menu = screen.getByRole('dialog', { name: 'Teams menu' })
     expect(within(menu).getAllByRole('link').map((link) => link.textContent)).toEqual([expect.stringContaining('Teams'), expect.stringContaining('Alpha'), expect.stringContaining('Beta'), 'All teams'])
     expect(nav()).not.toContainElement(menu) // portalled out of the scrolling nav
+    await user.keyboard('{Escape}'); await settle()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(trigger).toHaveFocus()
+
+    // Opened by hover: focus stays where it was, and Escape still returns it to the chevron.
+    const overview = within(nav()).getByRole('link', { name: 'Overview' })
+    act(() => overview.focus())
+    await user.hover(trigger); await settle()
+    expect(screen.getByRole('dialog', { name: 'Teams menu' })).toBeInTheDocument()
+    expect(overview).toHaveFocus()
     await user.keyboard('{Escape}'); await settle()
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(trigger).toHaveFocus()

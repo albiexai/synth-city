@@ -13,7 +13,7 @@ import { harnesses } from '@/features/factory/filterHelpers'
 import { availablePages } from '@/features/harnesses/harnessPages'
 import { surfaceName } from '@/features/harnesses/surfaceCatalog'
 import type { AgentProviderId } from '@/types/providers'
-import { activeHref, linkClass, sourceLinks, teamRows, type NavChild, type NavEntry, type NavRow as Row, type NavSource } from './navTable'
+import { activeHref, fixedChildren, linkClass, teamRows, type NavChild, type NavEntry, type NavRow as Row, type NavSource, type NavViewer } from './navTable'
 
 const focus = 'focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-inset'
 const childClass = (active: boolean) => cn('flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded px-2 py-1 text-sm transition-colors', focus, active ? 'bg-accent font-semibold text-foreground' : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground')
@@ -55,8 +55,10 @@ const campaignRow = (row: CampaignRow, live: boolean): Row => ({
   label: `${nameOf(row.selector).name}${row.team ? ` · ${row.team.name}` : ''}`, href: `/insights/retrospectives/${row.id}`, live,
 })
 
+/** The harnesses of the registry. While the registry read fails, none: an older list can name a harness that is gone. */
 function useHarnessRows(): Row[] {
-  const providers = useOptionalProviderContext()?.providers ?? []
+  const context = useOptionalProviderContext()
+  const providers = context?.error ? [] : context?.providers ?? []
   return providers.map((provider) => ({ label: harnesses[provider.id] ?? provider.display_name, href: `/harnesses/${provider.id}`, harness: provider.id }))
 }
 
@@ -73,7 +75,7 @@ function useSourceRows(source: NavSource | null, wanted: boolean): Row[] {
 export type OpenState = { isOpen: (key: string) => boolean; toggle: (key: string) => void }
 
 /** A section of the nav: today's link, a chevron, and its children inline, or in a menu when the sidebar shows icons only. */
-export function SidebarSection({ entry, collapsed, iconOnly, nav }: { entry: NavEntry; collapsed: boolean; iconOnly: boolean; nav: OpenState }) {
+export function SidebarSection({ entry, collapsed, iconOnly, nav, viewer }: { entry: NavEntry; collapsed: boolean; iconOnly: boolean; nav: OpenState; viewer: NavViewer }) {
   const { pathname, search } = useLocation()
   const params = new URLSearchParams(search)
   const open = nav.isOpen(entry.href)
@@ -83,7 +85,7 @@ export function SidebarSection({ entry, collapsed, iconOnly, nav }: { entry: Nav
   if ((open || menuOpen) && !wanted) setWanted(true)
   const source = typeof entry.children === 'string' ? entry.children : null
   const rows = useSourceRows(source, wanted)
-  const links: Row[] = [...rows, ...(source ? sourceLinks[source] : (entry.children as NavChild[]))]
+  const links: Row[] = [...rows, ...fixedChildren(entry).filter((child) => child.visible?.(viewer) ?? true)]
   const current = activeHref(links, pathname, params)
   const id = `nav-section-${entry.href.slice(1)}`
   const Icon = entry.icon
@@ -148,6 +150,7 @@ const HOVER_CLOSE_MS = 150
 function SectionMenu({ entry, links, current, open, setOpen, children }: { entry: NavEntry; links: Row[]; current: string | null; open: boolean; setOpen: (open: boolean) => void; children: ReactNode }) {
   const { pathname, search } = useLocation()
   const byHover = useRef(false)
+  const escaped = useRef(false)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cancel = () => { if (timer.current) clearTimeout(timer.current); timer.current = null }
   const hoverOpen = (event: PointerEvent) => {
@@ -177,7 +180,13 @@ function SectionMenu({ entry, links, current, open, setOpen, children }: { entry
       </PopoverTrigger>
       <PopoverContent side="right" align="start" aria-label={`${entry.label} menu`} onPointerEnter={hoverOpen} onPointerLeave={hoverLeave}
         onOpenAutoFocus={(event) => { if (byHover.current) event.preventDefault() }}
-        onCloseAutoFocus={(event) => { if (byHover.current) event.preventDefault() }}>
+        onEscapeKeyDown={() => { escaped.current = true }}
+        onCloseAutoFocus={(event) => {
+          // Escape returns focus to the chevron however the menu opened. A pointer leaving a menu that hover opened
+          // moves no focus.
+          if (byHover.current && !escaped.current) event.preventDefault()
+          escaped.current = false
+        }}>
         <ul className="space-y-0.5">
           <li><ChildLink row={{ label: entry.label, href: entry.href }} active={false} onSelect={() => setOpen(false)} /></li>
           {links.map((link) => <li key={link.href}><ChildLink row={link} active={current === link.href} onSelect={() => setOpen(false)} /></li>)}

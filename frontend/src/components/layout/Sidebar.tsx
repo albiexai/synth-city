@@ -49,7 +49,7 @@ export function Sidebar() {
   const nav = useOpenState()
   return <aside className={cn('flex shrink-0 flex-col border-r bg-background w-14 md:relative', collapsed ? 'md:w-14' : 'md:w-60')}>
     <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto p-2">{navTable.filter((entry) => entry.visible?.(viewer) ?? true).map((entry) => entry.children
-      ? <SidebarSection key={entry.href} entry={entry} collapsed={collapsed} iconOnly={collapsed || !wide} nav={nav} />
+      ? <SidebarSection key={entry.href} entry={entry} collapsed={collapsed} iconOnly={collapsed || !wide} nav={nav} viewer={viewer} />
       : <NavLink key={entry.href} title={entry.label} aria-label={entry.label} to={entry.href} end={entry.end} className={linkClass}><entry.icon className="h-4 w-4 shrink-0" />{!collapsed && <span className="hidden md:inline">{entry.label}</span>}</NavLink>)}</nav>
     <button className="hidden min-h-11 md:flex justify-center border-t p-3 transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-inset" aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={() => setCollapsed(!collapsed)}>{collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}</button>
   </aside>
