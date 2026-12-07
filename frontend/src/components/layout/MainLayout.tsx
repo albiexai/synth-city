@@ -5,6 +5,7 @@ import { Sidebar } from './Sidebar'
 import { Footer } from './Footer'
 import { SidebarContext } from '@/contexts/SidebarContext'
 import { recordPath } from './recentPages'
+import { QuickSwitcher } from './QuickSwitcher'
 
 export function MainLayout() {
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 768)
@@ -20,6 +21,7 @@ export function MainLayout() {
         <Header />
         <div className="flex flex-1 overflow-hidden">
           <Sidebar />
+          <QuickSwitcher />
           <main id="main-content" tabIndex={-1} className="relative min-w-0 flex-1 overflow-y-auto p-3 md:p-6">
             <Outlet />
           </main>

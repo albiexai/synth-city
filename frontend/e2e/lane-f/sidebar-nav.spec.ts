@@ -22,6 +22,8 @@ test('@active Harnesses › a harness › a page, by keyboard only', async ({ pa
   await tabTo(page, 'nav[aria-label="Main navigation"] button[aria-label="Expand Harnesses"]')
   await page.keyboard.press('Enter')
   await expect(nav.getByRole('button', { name: 'Collapse Harnesses' })).toHaveAttribute('aria-expanded', 'true')
+  // The harness rows come from the provider registry: wait for them before tabbing to one.
+  await expect(nav.locator('button[aria-controls^="nav-harness-"]').first()).toBeVisible()
 
   await tabTo(page, 'nav[aria-label="Main navigation"] button[aria-label^="Expand "]')
   const harness = (await page.evaluate(() => document.activeElement?.getAttribute('aria-controls') ?? '')).replace('nav-harness-', '')

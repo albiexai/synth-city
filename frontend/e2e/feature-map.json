@@ -1,7 +1,7 @@
 {
   "features": [
     {"key":"agent-mail","specs":["lane-d/conversations.spec.ts","lane-d/external-actors.spec.ts","lane-g/mail-auth-flow.spec.ts","workflows/mail.spec.ts"]},
-    {"key":"agent-teams","specs":["lane-b/team-page.spec.ts","lane-b/team-sources.spec.ts","lane-b/team-url.spec.ts"]},
+    {"key":"agent-teams","specs":["lane-b/team-page.spec.ts","lane-b/team-sources.spec.ts","lane-b/team-url.spec.ts","lane-f/quick-switcher.spec.ts"]},
     {"key":"agents","specs":["settings/agents.spec.ts"]},
     {"key":"backup","specs":["settings/backup.spec.ts"]},
     {"key":"cc-bridge","specs":["lane-e/new-session.spec.ts","lane-e/session-list.spec.ts","lane-e/team-lanes.spec.ts","workflows/bridge.spec.ts"]},
@@ -69,7 +69,7 @@
     {"key":"/skills","specs":["settings/skills.spec.ts"]},
     {"key":"/statusline","specs":["settings/statusline.spec.ts"]},
     {"key":"/teams","specs":["lane-b/team-sources.spec.ts","g0/routes.spec.ts","lane-a/main-screen-states.spec.ts"]},
-    {"key":"/teams/:teamId","specs":["lane-b/team-page.spec.ts","lane-b/team-url.spec.ts","lane-a/main-screen-states.spec.ts"]},
+    {"key":"/teams/:teamId","specs":["lane-f/quick-switcher.spec.ts","lane-b/team-page.spec.ts","lane-b/team-url.spec.ts","lane-a/main-screen-states.spec.ts"]},
     {"key":"/usage","specs":["settings/usage.spec.ts"]},
     {"key":"/work","specs":["lane-a/work-list.spec.ts","g1/filters.spec.ts","g1/work-mobile-390.spec.ts","lane-a/main-screen-states.spec.ts"]},
     {"key":"/work/:workItemId","specs":["lane-a/item-page.spec.ts","g0/invalid-id.spec.ts","lane-g/ci-unreadable.spec.ts","lane-a/main-screen-states.spec.ts"]},

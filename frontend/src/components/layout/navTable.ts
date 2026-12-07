@@ -20,6 +20,8 @@ export type NavEntry = {
   end?: boolean
   children?: NavChild[] | NavSource
   visible?: NavVisible
+  /** A page reached only from the quick switcher (N3), never shown in the sidebar. */
+  switcherOnly?: boolean
 }
 
 const mailTab = (search: URLSearchParams) => search.get('tab') === 'conversations' ? 'conversations' : 'team'
@@ -38,6 +40,7 @@ export const navTable: NavEntry[] = [
   ] },
   { label: 'Insights', href: '/insights', icon: ScrollText, children: 'insights' },
   { label: 'Installation', href: '/installation', icon: ShieldCheck },
+  { label: 'Add repository', href: '/repositories/new', icon: FolderGit2, switcherOnly: true },
 ]
 
 /** The fixed links of a dynamic section. They show after its loaded children, and alone while loading or on an error. */
@@ -47,8 +50,19 @@ export const sourceLinks: Record<NavSource, NavChild[]> = {
   harnesses: [{ label: 'Folders', href: '/harnesses/folders' }],
 }
 
-/** Routes that the page switcher (N3) leaves out. */
-export const SWITCHER_EXCLUDED_ROUTES: string[] = []
+/** Routes the quick switcher (N3) does not offer, each with its reason. Every other route is a switcher entry or one of
+ * its dynamic groups (harness pages, teams, campaigns, work items). */
+export const SWITCHER_EXCLUDED_ROUTES: { route: string; reason: string }[] = [
+  ...['/audit', '/agent-teams', '/projects', '/insights', '/harnesses/:providerId/summary']
+    .map((route) => ({ route, reason: 'A redirect alias: the switcher offers its target.' })),
+  { route: '/cc-bridge', reason: 'The old path of Live sessions (/agent-bridge), which the switcher offers.' },
+  ...['/agents', '/backup', '/commands', '/config', '/context', '/hooks', '/mcp', '/memory', '/output-styles', '/permissions',
+    '/plans', '/plugins', '/sessions', '/skills', '/statusline', '/usage', '/plans/:filename', '/sessions/:projectFolder/:sessionId']
+    .map((route) => ({ route, reason: 'A legacy settings path that redirects to its harness page.' })),
+  { route: '/*', reason: 'The not-found page.' },
+  ...['/insights/retrospectives/:campaignId/ci', '/harnesses/:providerId/plans/:filename', '/harnesses/:providerId/sessions/:projectFolder/:sessionId', '/repositories/:scopeId']
+    .map((route) => ({ route, reason: 'A detail page reached from its parent page.' })),
+]
 
 export const fixedChildren = (entry: NavEntry): NavChild[] =>
   entry.children === undefined ? [] : typeof entry.children === 'string' ? sourceLinks[entry.children] : entry.children

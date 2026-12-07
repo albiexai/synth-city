@@ -82,7 +82,7 @@ afterEach(() => { cleanup(); resetFactoryReads(); resetProviderOperations(); cle
 
 describe('the sidebar navigation table', () => {
   it("nav table matches today's top level", () => {
-    expect(navTable.map(({ label, href, icon }) => [label, href, icon])).toEqual([
+    expect(navTable.filter((entry) => !entry.switcherOnly).map(({ label, href, icon }) => [label, href, icon])).toEqual([
       ['Overview', '/', LayoutDashboard], ['Work', '/work', ClipboardList], ['Repositories', '/repositories', FolderGit2],
       ['Teams', '/teams', UsersRound], ['Live sessions', '/agent-bridge', MonitorPlay], ['Harnesses', '/harnesses', Settings],
       ['Agent Mail', '/agent-mail', Mail], ['Insights', '/insights', ScrollText], ['Installation', '/installation', ShieldCheck],
