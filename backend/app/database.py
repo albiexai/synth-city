@@ -182,6 +182,68 @@ async def _sqlite_ensure_unique_partial_index(
     )
 
 
+async def _require_distinct_active_github_logins(conn) -> None:
+    collisions = (await conn.execute(text(
+        "SELECT github_login FROM factory_users WHERE removed_at IS NULL "
+        "AND lower(github_login) IN ("
+        "SELECT lower(github_login) FROM factory_users "
+        "WHERE removed_at IS NULL AND github_login IS NOT NULL "
+        "GROUP BY lower(github_login) HAVING count(*) > 1) ORDER BY github_login"
+    ))).scalars().all()
+    if collisions:
+        logins = ", ".join(repr(login) for login in collisions)
+        raise RuntimeError(
+            f"Case-insensitive GitHub login collision: {logins}. "
+            "Remove a duplicate through the users API on the previous version, then retry the upgrade."
+        )
+
+
+_ACTIVE_GITHUB_LOGIN_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_active_login "
+    "ON factory_users (lower(github_login)) WHERE removed_at IS NULL"
+)
+
+
+async def _sqlite_migrate_factory_users(conn, columns: set[str]) -> None:
+    ddl = await conn.scalar(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='factory_users'"))
+    replacement = re.sub(
+        r',\s*(?:CONSTRAINT\s+"?\w+"?\s+)?UNIQUE\s*\(\s*"?github_login"?\s*\)',
+        "", ddl, flags=re.IGNORECASE,
+    )
+    rebuild = replacement != ddl
+    if rebuild:
+        # Keep IDs and inbound foreign keys while removing SQLite's inline UNIQUE constraint.
+        await conn.commit()
+        await conn.execute(text("PRAGMA foreign_keys=OFF"))
+        await conn.commit()
+    try:
+        if rebuild:
+            await conn.execute(text("BEGIN IMMEDIATE"))
+        await _require_distinct_active_github_logins(conn)
+        if rebuild:
+            artifacts = (await conn.execute(text(
+                "SELECT sql FROM sqlite_master WHERE tbl_name='factory_users' "
+                "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+            ))).scalars().all()
+            await conn.execute(text("CREATE TABLE factory_users_upgrade " + replacement[replacement.index("("):]))
+            names = ", ".join(_sqlite_ident(name) for name in sorted(columns))
+            await conn.execute(text(f"INSERT INTO factory_users_upgrade ({names}) SELECT {names} FROM factory_users"))
+            await conn.execute(text("DROP TABLE factory_users"))
+            await conn.execute(text("ALTER TABLE factory_users_upgrade RENAME TO factory_users"))
+            for statement in artifacts:
+                await conn.execute(text(statement))
+        if "last_signed_in_at" not in columns:
+            await conn.execute(text("ALTER TABLE factory_users ADD COLUMN last_signed_in_at DATETIME"))
+        await conn.execute(text(_ACTIVE_GITHUB_LOGIN_INDEX))
+        if rebuild:
+            await conn.commit()
+    finally:
+        if rebuild:
+            await conn.rollback()
+            await conn.execute(text("PRAGMA foreign_keys=ON"))
+            await conn.commit()
+
+
 def _canonical_payload_fingerprint(payload: dict) -> str:
     canonical = json.dumps(
         payload,
@@ -1485,8 +1547,11 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     if user_columns:
         if "github_user_id" not in user_columns:
             await conn.execute(text("ALTER TABLE factory_users ADD COLUMN github_user_id BIGINT"))
+            user_columns.add("github_user_id")
         if "github_avatar_url" not in user_columns:
             await conn.execute(text("ALTER TABLE factory_users ADD COLUMN github_avatar_url VARCHAR"))
+            user_columns.add("github_avatar_url")
+        await _sqlite_migrate_factory_users(conn, user_columns)
         await conn.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
         ))
@@ -1536,8 +1601,14 @@ async def init_db() -> None:
                 ))
                 await conn.execute(text(
                     "ALTER TABLE factory_users ADD COLUMN IF NOT EXISTS github_user_id BIGINT, "
-                    "ADD COLUMN IF NOT EXISTS github_avatar_url VARCHAR"
+                    "ADD COLUMN IF NOT EXISTS github_avatar_url VARCHAR, "
+                    "ADD COLUMN IF NOT EXISTS last_signed_in_at TIMESTAMP"
                 ))
+                await _require_distinct_active_github_logins(conn)
+                await conn.execute(text(
+                    "ALTER TABLE factory_users DROP CONSTRAINT IF EXISTS factory_users_github_login_key"
+                ))
+                await conn.execute(text(_ACTIVE_GITHUB_LOGIN_INDEX))
                 await conn.execute(text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
                 ))

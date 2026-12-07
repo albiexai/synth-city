@@ -47,11 +47,15 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/auth/sign-out"): Authority("any_user"),
     ("GET", "/auth/sessions"): Authority("any_user"),
     ("DELETE", "/auth/sessions/{id}"): Authority("any_user"),
+    ("POST", "/auth/github/web/start"): Authority("open", reason="Start a configured browser sign-in."),
+    ("POST", "/auth/github/web/complete"): Authority("open", reason="Validate the signed state before exchanging a browser code."),
 
     # users
     ("POST", "/users"): Authority("admin", reason="Factory user management."),
     ("PATCH", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
     ("DELETE", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
+    ("POST", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap claim also requires the emergency key."),
+    ("DELETE", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap unclaim also requires the emergency key."),
 
     # config
     ("PUT", "/config/settings"): _SETTINGS,
