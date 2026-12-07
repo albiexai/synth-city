@@ -265,6 +265,17 @@ describe('required catalog native guards', () => {
   expect(document.title).toBe(before)
  })
  // invariant
+ it('sets no tab title for a name that an object inherits', async()=>{
+  for (const [provider,surface] of [['claude-code','constructor'],['codex-cli','constructor'],['codex-cli','toString'],['claude-code','__proto__']]) {
+   const before=document.title
+   fixtureFetch(answer); const view=native(`/harnesses/${provider}/${surface}`); await settle()
+   expect(screen.getByText('Native page unavailable')).toBeInTheDocument()
+   expect(document.title,`${provider}/${surface}`).toBe(before)
+   expect(document.title).not.toMatch(/Object|toString|native code/)
+   view.unmount()
+  }
+ })
+ // invariant
  it('permits only the known exact operations GET bootstrap and no catalog POST/subpaths', async()=>{
   const {requests}=fixtureFetch(answer);window.history.replaceState({},'', '/harnesses/codex-cli/config')
   await apiClient('providers/codex-cli/operations')
