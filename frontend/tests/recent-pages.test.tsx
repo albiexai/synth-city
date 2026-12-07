@@ -32,7 +32,10 @@ const recentLinks = () => {
 }
 function openApp(url: string) {
   window.history.replaceState({}, '', url)
-  fixtureFetch(() => jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [], campaigns: [] }))
+  fixtureFetch((path) => jsonResponse(path === 'factory/campaigns'
+    ? { schema_version: 1, generated_at: '2026-11-27T00:00:00', campaigns: [], total: 0, counts: { live: 0, finished: 0 },
+      hidden_unknown_repositories: 0, finished_before_recording: 0, recording_began_at: null, has_more: false, next_cursor: null, startable_teams: [] }
+    : { projects: [], rows: [], items: [], repositories: [], presets: [], providers: [], campaigns: [] }))
   return render(<ThemeProvider><App /></ThemeProvider>)
 }
 
@@ -49,11 +52,15 @@ describe('recent pages', () => {
     expect(recentPaths()).toEqual(['/installation', '/work', '/repositories'])
     await record('/agent-mail?tab=conversations&member_id=4', '/work/7?x=1')
     expect(recentPaths()).toEqual(['/work/7', '/agent-mail?tab=conversations', '/installation'])
+    await record('/installation/', '/work/7/') // one page, with or without a trailing slash
+    expect(recentPaths()).toEqual(['/work/7', '/installation', '/agent-mail?tab=conversations'])
   })
 
   it('never lists the current page', async () => {
     seed(['/work', '/teams', '/repositories'])
     showSidebar('/work')
+    expect(recentLinks()).toEqual([['Teams', '/teams'], ['Repositories', '/repositories']])
+    cleanup(); showSidebar('/work/')
     expect(recentLinks()).toEqual([['Teams', '/teams'], ['Repositories', '/repositories']])
     cleanup()
     seed(['/agent-mail?tab=conversations', '/work'])
@@ -86,6 +93,13 @@ describe('recent pages', () => {
     }
     openApp('/repositories/new'); await settle(); await settle()
     expect(recentPaths()).toEqual(['/repositories/new', ...three.slice(0, 2)]) // a real page is recorded
+    cleanup()
+
+    // A route that redirects at once (/insights opens /insights/retrospectives) takes one slot, not two.
+    seed(three)
+    openApp('/insights'); await settle(); await settle()
+    expect(window.location.pathname).toBe('/insights/retrospectives')
+    expect(recentPaths()).toEqual(['/insights/retrospectives', ...three.slice(0, 2)])
   })
 
   it('stores paths only', async () => {
@@ -137,6 +151,16 @@ describe('recent pages', () => {
       showSidebar('/')
       expect(recentLinks()).toEqual([['Work', '/work']])
     } finally { navTable.splice(navTable.indexOf(hidden), 1) }
+    cleanup()
+    // A hidden child of a visible section is hidden too, not shown under the section's name.
+    const mail = navTable.find((entry) => entry.label === 'Agent Mail')!
+    const actors = (mail.children as { label: string; visible?: () => boolean }[]).find((child) => child.label === 'External actors')!
+    actors.visible = () => false
+    try {
+      seed(['/agent-mail/external-actors', '/work', '/agent-mail?tab=team'])
+      showSidebar('/')
+      expect(recentLinks()).toEqual([['Work', '/work'], ['Agent Mail › Team', '/agent-mail?tab=team']])
+    } finally { delete actors.visible }
   })
 })
 

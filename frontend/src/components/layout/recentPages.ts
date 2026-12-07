@@ -1,7 +1,7 @@
 import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import { harnesses } from '@/features/factory/filterHelpers'
 import { surfaceInfo, surfaceName } from '@/features/harnesses/surfaceCatalog'
-import { flattenNav, navTable, type NavViewer } from './navTable'
+import { fixedChildren, navTable, type NavChild, type NavViewer } from './navTable'
 
 const KEY = PRODUCT_STORAGE_KEYS.navRecent
 export const RECENT_LIMIT = 3
@@ -50,8 +50,10 @@ export function recentPaths(): string[] {
   return read()
 }
 
-/** The path a location records, or none: the pathname under a section of the nav (never `/`), and on Agent Mail its tab. */
-export function recentPathOf(pathname: string, search: string): string | null {
+/** A page's identity, used alike to record, to collapse duplicates and to leave out the current page: the pathname
+ * without trailing slashes, under a section of the nav (never `/`), and on Agent Mail its tab. Otherwise none. */
+export function recentPathOf(rawPathname: string, search: string): string | null {
+  const pathname = rawPathname.replace(/\/+$/, '') || '/'
   if (!navTable.some((entry) => entry.href !== '/' && (pathname === entry.href || pathname.startsWith(`${entry.href}/`)))) return null
   const path = pathname === '/agent-mail'
     ? `/agent-mail?tab=${new URLSearchParams(search).get('tab') === 'conversations' ? 'conversations' : 'team'}`
@@ -73,12 +75,13 @@ export function markNotFound(pathname: string): void {
 }
 
 /** Record a page the viewer opened. The write waits until the effects of this render have run, so that the not-found
- * page, which marks its path in the same render, is never recorded and never pushes a valid page out of the list. */
-export function recordPath(pathname: string, search: string): void {
+ * page, which marks its path in the same render, is never recorded and never pushes a valid page out of the list.
+ * ``stillHere`` says whether the page is still the one shown: a route that redirected at once (``/insights``) is not. */
+export function recordPath(pathname: string, search: string, stillHere?: () => boolean): void {
   const path = recentPathOf(pathname, search)
   if (!path) return
   queueMicrotask(() => {
-    if (notFound.has(pathnameOf(path))) return
+    if (notFound.has(pathnameOf(path)) || (stillHere && !stillHere())) return
     const paths = read()
     if (paths[0] === path) return
     write([path, ...paths.filter((item) => item !== path)].slice(0, RECENT_LIMIT))
@@ -98,13 +101,17 @@ export function rememberName(path: string, name: string): void {
 /** The label of a recent path for this viewer, or null when the viewer cannot see its entry. */
 export function recentLabel(path: string, viewer: NavViewer): string | null {
   const pathname = pathnameOf(path)
-  let best: { href: string; path: string[] } | null = null
-  for (const item of flattenNav(viewer)) {
-    const matches = item.href === path || (!item.href.includes('?') && item.href !== '/'
-      && (pathname === item.href || pathname.startsWith(`${item.href}/`)))
-    if (matches && (!best || item.href.length > best.href.length)) best = item
+  // The most specific entry for the page, with its parents. Each one's visibility applies: a hidden child of a visible
+  // section hides the page, rather than falling back to the section's name.
+  let best: { href: string; chain: NavChild[] } | null = null
+  for (const entry of navTable) {
+    for (const [item, chain] of [[entry, [entry]] as const, ...fixedChildren(entry).map((child) => [child, [entry, child]] as const)]) {
+      const matches = item.href === path || (!item.href.includes('?') && item.href !== '/'
+        && (pathname === item.href || pathname.startsWith(`${item.href}/`)))
+      if (matches && (!best || item.href.length > best.href.length)) best = { href: item.href, chain: [...chain] }
+    }
   }
-  if (!best) return null
+  if (!best || best.chain.some((item) => item.visible?.(viewer) === false)) return null
   const [, section, id, rest] = pathname.split('/')
   if (section === 'teams' && id) return names.get(`/teams/${id}`) ?? `Team #${id}`
   if (section === 'insights' && id === 'retrospectives' && rest) return names.get(`/insights/retrospectives/${rest}`) ?? `Campaign #${rest}`
@@ -114,5 +121,5 @@ export function recentLabel(path: string, viewer: NavViewer): string | null {
     const page = rest && Object.hasOwn(surfaceInfo, rest) ? surfaceName(id, rest) : undefined
     return ['Harnesses', harness, ...(page ? [page] : [])].join(' › ')
   }
-  return best.path.join(' › ')
+  return best.chain.map((item) => item.label).join(' › ')
 }

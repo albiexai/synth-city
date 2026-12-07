@@ -10,7 +10,8 @@ export function MainLayout() {
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 768)
   const { pathname, search } = useLocation()
   // The sidebar's Recent list: each page the viewer opens.
-  useEffect(() => { recordPath(pathname, search) }, [pathname, search])
+  // A route that redirects at once is not recorded: by the write, the browser shows another path.
+  useEffect(() => { recordPath(pathname, search, () => window.location.pathname === pathname) }, [pathname, search])
 
   return (
     <SidebarContext.Provider value={{ collapsed, setCollapsed }}>
