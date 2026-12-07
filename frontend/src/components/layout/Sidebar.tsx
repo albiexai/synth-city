@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
-import { NavLink, useLocation } from 'react-router-dom'
+import { Link, NavLink, useLocation } from 'react-router-dom'
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSidebar } from '@/contexts/SidebarContext'
 import { linkClass, navTable, readNavOpen, writeNavOpen, type NavViewer } from './navTable'
 import { SidebarSection, type OpenState } from './SidebarSection'
+import { recentLabel, recentPathOf, recentPaths, subscribeRecent } from './recentPages'
 
 // N1 sets no ``visible`` predicate; the sign-in items give the viewer a role.
 const viewer: NavViewer = { role: null }
@@ -50,6 +51,26 @@ function useOpenState(): OpenState {
   return { isOpen, toggle, isManual, toggleManual }
 }
 
+/** The last pages the viewer opened, without the current one, labelled from the nav at render. */
+function RecentPages() {
+  const { pathname, search } = useLocation()
+  const [paths, setPaths] = useState(recentPaths)
+  useEffect(() => subscribeRecent(() => setPaths(recentPaths())), [])
+  const current = recentPathOf(pathname, search) ?? pathname
+  const items = paths.filter((path) => path !== current)
+    .map((path) => ({ path, label: recentLabel(path, viewer) }))
+    .filter((item): item is { path: string; label: string } => item.label !== null)
+  if (!items.length) return null
+  return <nav aria-label="Recent" className="border-t p-2">
+    <h2 className="px-2 pb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Recent</h2>
+    <ul className="space-y-0.5">{items.map(({ path, label }) => <li key={path}>
+      <Link to={path} title={label} className="flex min-h-9 items-center rounded px-2 py-1 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-inset">
+        <span className="min-w-0 truncate">{label}</span>
+      </Link>
+    </li>)}</ul>
+  </nav>
+}
+
 export function Sidebar() {
   const { collapsed, setCollapsed } = useSidebar()
   const wide = useWide()
@@ -58,6 +79,7 @@ export function Sidebar() {
     <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto p-2">{navTable.filter((entry) => entry.visible?.(viewer) ?? true).map((entry) => entry.children
       ? <SidebarSection key={entry.href} entry={entry} collapsed={collapsed} iconOnly={collapsed || !wide} nav={nav} viewer={viewer} />
       : <NavLink key={entry.href} title={entry.label} aria-label={entry.label} to={entry.href} end={entry.end} className={linkClass}><entry.icon className="h-4 w-4 shrink-0" />{!collapsed && <span className="hidden md:inline">{entry.label}</span>}</NavLink>)}</nav>
+    {!collapsed && wide && <RecentPages />}
     <button className="hidden min-h-11 md:flex justify-center border-t p-3 transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-inset" aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={() => setCollapsed(!collapsed)}>{collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}</button>
   </aside>
 }

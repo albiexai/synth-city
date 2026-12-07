@@ -13,6 +13,7 @@ import { harnesses } from '@/features/factory/filterHelpers'
 import { availablePages } from '@/features/harnesses/harnessPages'
 import { surfaceInfo, surfaceName } from '@/features/harnesses/surfaceCatalog'
 import type { AgentProviderId } from '@/types/providers'
+import { rememberName } from './recentPages'
 import { activeHref, fixedChildren, linkClass, teamRows, type NavChild, type NavEntry, type NavRow as Row, type NavSource, type NavViewer } from './navTable'
 
 const focus = 'focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-inset'
@@ -27,7 +28,7 @@ function useTeamRows(wanted: boolean): Row[] {
   useEffect(() => {
     if (!wanted || started.current) return
     started.current = true
-    fetchAgentTeamPresets().then(({ presets }) => setRows(teamRows(presets))).catch(() => setRows([]))
+    fetchAgentTeamPresets().then(({ presets }) => setRows(remembered(teamRows(presets)))).catch(() => setRows([]))
   }, [wanted])
   return rows
 }
@@ -42,15 +43,18 @@ function useInsightRows(wanted: boolean): Row[] {
     if (!wanted || started.current) return
     started.current = true
     const read = (status: 'live' | 'finished') => apiClient<CampaignListResponse>(`factory/campaigns?status=${status}&limit=${CAMPAIGN_LIMIT}`)
-    Promise.all([read('live'), read('finished')]).then(([live, finished]) => setRows([
+    Promise.all([read('live'), read('finished')]).then(([live, finished]) => setRows(remembered([
       ...live.campaigns.slice(0, CAMPAIGN_LIMIT).map((row) => campaignRow(row, true)),
       ...finished.campaigns.slice(0, CAMPAIGN_LIMIT).map((row) => campaignRow(row, false)),
-    ])).catch(() => setRows([]))
+    ]))).catch(() => setRows([]))
   }, [wanted])
   return rows
 }
 
 const CAMPAIGN_LIMIT = 3
+
+/** Loaded team and campaign names label the Recent list; they stay in memory. */
+const remembered = (rows: Row[]) => { rows.forEach((row) => rememberName(row.href, row.label)); return rows }
 const campaignRow = (row: CampaignRow, live: boolean): Row => ({
   label: `${nameOf(row.selector).name}${row.team ? ` · ${row.team.name}` : ''}`, href: `/insights/retrospectives/${row.id}`, live,
 })

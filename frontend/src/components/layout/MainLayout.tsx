@@ -1,12 +1,17 @@
-import { useState } from 'react'
-import { Outlet } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Outlet, useLocation } from 'react-router-dom'
 import { Header } from './Header'
 import { Sidebar } from './Sidebar'
 import { Footer } from './Footer'
 import { SidebarContext } from '@/contexts/SidebarContext'
+import { recordPath } from './recentPages'
 
 export function MainLayout() {
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 768)
+  const { pathname, search } = useLocation()
+  // The sidebar's Recent list: each page the viewer opens.
+  // A route that redirects at once is not recorded: by the write, the browser shows another path.
+  useEffect(() => { recordPath(pathname, search, () => window.location.pathname === pathname) }, [pathname, search])
 
   return (
     <SidebarContext.Provider value={{ collapsed, setCollapsed }}>

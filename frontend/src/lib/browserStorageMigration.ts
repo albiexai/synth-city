@@ -5,6 +5,7 @@ export const PRODUCT_STORAGE_KEYS = {
   actorKey: 'albiex-synth-city-agent-mail-actor-key',
   actorToken: 'albiex-synth-city-agent-mail-actor-token',
   navOpen: 'albiex-synth-city:nav-open',
+  navRecent: 'albiex-synth-city:nav-recent',
 } as const
 
 const LEGACY_STORAGE_KEYS = {
