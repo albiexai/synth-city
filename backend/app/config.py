@@ -97,6 +97,10 @@ class Settings(BaseSettings):
     mail_capability_tokens_required: bool = True
     operator_token: str = Field(default="", repr=False)
 
+    # User session lifetimes
+    user_session_idle_minutes: int = Field(default=720, ge=1)
+    user_session_max_hours: int = Field(default=168, ge=1)
+
     # Server settings
     host: str = "127.0.0.1"
     port: int = 8000

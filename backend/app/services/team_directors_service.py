@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamPreset, FactoryUser, TeamDirector
 from app.services.factory_audit_service import derive_actor, record_event
+from app.services.user_sessions import revoke_user_sessions
 
 if TYPE_CHECKING:
     from app.services.principal import Principal
@@ -163,6 +164,7 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
         team_ids = (await db.scalars(sole_teams.order_by("preset_id"))).all()
         raise UserPolicyError(409, "last_team_director", team_ids=list(team_ids))
 
+    await revoke_user_sessions(db, user_id, reason="user_removed")
     team_ids = (await db.scalars(
         delete(TeamDirector).where(TeamDirector.user_id == user_id).returning(TeamDirector.preset_id)
     )).all()

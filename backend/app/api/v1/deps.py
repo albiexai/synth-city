@@ -17,6 +17,7 @@ from app.database import get_db
 from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
 from app.services.team_targets import team_for_route
+from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 from app.utils import peer_process
 from app.utils.path_utils import resolve_scope_user, set_scope_home, _scope_home
 
@@ -221,9 +222,9 @@ async def operator_write_context(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """How an operator-key write reached the server, for the audit trail (#945).
+    """How a user-authority write reached the server, for the audit trail (#945).
 
-    The key remains the authority for an operator write. This context never grants or refuses anything. A usable Mail
+    The principal determines the write authority. A usable Mail
     session token is the one server-derived fact (``mail_tool``, with the session id read from the session row, never
     from the request). The other paths are labels from the browser's Origin header: a configured origin reads ``ui``,
     anything else ``api``. Neither proves who called. A token that is unknown, closed or stale does not refuse the
@@ -256,7 +257,7 @@ def operator_audit_actor(context: dict | None) -> dict:
 
 async def enforce_director_access_path(
     db: AsyncSession, context: dict, *, operator_token: str | None, source: str,
-    preset_id: int | None = None,
+    preset_id: int | None = None, session_user: "Principal | None" = None,
 ) -> None:
     """Refuse a current Mail session and attribute the refusal to verified authority."""
     if context["via"] != "mail_tool":
@@ -265,13 +266,18 @@ async def enforce_director_access_path(
 
     code = "director_action_not_via_mail"
     session_id = context["session_id"]
-    try:
-        await require_operator(operator_token)
-    except HTTPException:
-        actor = audit.derive_actor(actor_kind="member", member_id=context["member_id"],
-                                   via="mail_tool", session_id=session_id)
+    if session_user is not None:
+        with _audit_principal(session_user):
+            actor = audit.derive_actor(actor_kind="operator", via="mail_tool", session_id=session_id)
     else:
-        actor = audit.derive_actor(actor_kind="operator", via="mail_tool", session_id=session_id)
+        try:
+            await require_operator(operator_token)
+        except HTTPException:
+            actor = audit.derive_actor(actor_kind="member", member_id=context["member_id"],
+                                       via="mail_tool", session_id=session_id)
+        else:
+            actor = audit.derive_actor(actor_kind="operator", via="mail_tool", session_id=session_id)
+            actor["actor_credential"] = "emergency_key"
     preset = await db.get(AgentTeamPreset, preset_id) if preset_id is not None and 0 < preset_id < 2**63 else None
     await audit.record_observation(
         db, event_kind="policy_change", source=source, occurred_at=datetime.now(timezone.utc),
@@ -315,7 +321,9 @@ async def _authorize_user_route(
         return None
     session_token = request.headers.get("x-synth-city-session-token")
     if holder == "agent_or_team_director" and session_token:
-        return await mail_session(session_token, db)
+        mail_identity = await mail_session(session_token, db)
+        if not (USER_SESSION_HEADER in request.headers and signin_enabled()):
+            return mail_identity
 
     if context is None:
         context = await operator_write_context(origin=request.headers.get("origin"),

@@ -1,0 +1,95 @@
+"""Current-user identity and session management."""
+
+from datetime import datetime
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Response
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.v1.deps import require_route_authority, route_principal
+from app.database import get_db
+from app.models.database import FactoryUser, UserSession
+from app.services.principal import Principal
+from app.services.user_sessions import SessionClient, device_flow_enabled, revoke_session, signin_enabled
+
+router = APIRouter(prefix="/auth")
+Database = Annotated[AsyncSession, Depends(get_db)]
+UserPrincipal = Annotated[Principal, Depends(route_principal)]
+SessionId = Annotated[int, Path(alias="id", ge=1, le=2**63 - 1)]
+
+
+def require_signin_configured(response: Response) -> None:
+    if not signin_enabled():
+        raise HTTPException(404, detail="signin_not_configured")
+    response.headers["Cache-Control"] = "no-store"
+
+
+protected = APIRouter(dependencies=[Depends(require_signin_configured), Depends(require_route_authority)])
+
+
+class UserIdentity(BaseModel):
+    user_id: int
+    github_login: str | None
+    display_name: str
+    role: Literal["admin", "member"]
+    credential: Literal["emergency_key", "session"]
+    directed_preset_ids: list[int]
+    github_avatar_url: str | None
+
+
+class SessionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    client: SessionClient
+    created_at: datetime
+    last_used_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
+    user_agent: str | None
+
+
+@router.get("/status")
+async def auth_status() -> dict[str, bool]:
+    return {"signin_enabled": signin_enabled(), "device_flow_enabled": device_flow_enabled()}
+
+
+@protected.get("/me", response_model=UserIdentity)
+async def auth_me(principal: UserPrincipal, db: Database):
+    user = await db.get(FactoryUser, principal.user_id)
+    if user is None:
+        raise HTTPException(401, detail="user_session_invalid")
+    return UserIdentity(
+        user_id=user.id, github_login=user.github_login, display_name=user.display_name,
+        role=principal.role, credential=principal.credential, directed_preset_ids=[],
+        github_avatar_url=user.github_avatar_url,
+    )
+
+
+@protected.post("/sign-out", status_code=204)
+async def sign_out(principal: UserPrincipal, db: Database):
+    if principal.session_id is not None:
+        await revoke_session(db, principal.session_id, owner_id=principal.user_id)
+
+
+@protected.get("/sessions", response_model=list[SessionRead])
+async def list_sessions(principal: UserPrincipal, db: Database):
+    rows = await db.scalars(
+        select(UserSession).where(UserSession.user_id == principal.user_id).order_by(UserSession.id.desc())
+    )
+    return rows.all()
+
+
+@protected.delete("/sessions/{id}", status_code=204)
+async def delete_session(session_id: SessionId, principal: UserPrincipal, db: Database):
+    owner_id = None if principal.role == "admin" else principal.user_id
+    if await revoke_session(db, session_id, owner_id=owner_id):
+        return
+    if owner_id is not None:
+        raise HTTPException(403, detail="user_session_revoke_forbidden")
+    raise HTTPException(404, detail="user_session_not_found")
+
+
+router.include_router(protected)

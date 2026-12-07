@@ -77,6 +77,8 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "github_publish_summaries_enabled",
     "github_continuation_leader_nudge_cooldown_seconds",
     "github_continuation_owner_ack_nudge_cooldown_seconds",
+    "user_session_idle_minutes",
+    "user_session_max_hours",
     "github_recovery_nudge_cooldown_seconds",
     "host",
     "port",

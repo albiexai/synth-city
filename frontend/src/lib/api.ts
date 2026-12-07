@@ -79,6 +79,11 @@ const operatorErrorMessages: Record<string, string> = {
   operator_token_required: 'Enter the Director key to continue.',
   operator_token_invalid: 'The Director key was rejected. Clear it and enter a valid key.',
   operator_token_unconfigured: 'The Director key is not configured on the backend.',
+  signin_required: 'Sign in to continue.',
+  signin_not_configured: 'Sign-in is unavailable on this factory.',
+  user_session_invalid: 'Your session has ended. Sign in again.',
+  user_session_not_found: 'That session could not be found.',
+  user_session_revoke_forbidden: 'You can only end your own sessions.',
   installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
 }

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { apiErrorMessage } from "../src/lib/api";
 import type { AuditEventRead } from "../src/features/factory/auditApi";
 import {
   REFUSAL_REASONS,
@@ -33,6 +34,14 @@ function refusal(id: number, code: string, hoursAgo: number, overrides: Partial<
 }
 
 describe("plain reasons for refused requests", () => { // invariant
+  it("maps session refusals to plain language", () => {
+    expect(apiErrorMessage({ detail: "signin_required" })).toBe("Sign in to continue.");
+    expect(apiErrorMessage({ detail: "signin_not_configured" })).toBe("Sign-in is unavailable on this factory.");
+    expect(apiErrorMessage({ detail: "user_session_invalid" })).toBe("Your session has ended. Sign in again.");
+    expect(apiErrorMessage({ detail: "user_session_not_found" })).toBe("That session could not be found.");
+    expect(apiErrorMessage({ detail: "user_session_revoke_forbidden" })).toBe("You can only end your own sessions.");
+  });
+
   it("has one short sentence for each code that the controller can record", () => {
     const source = ["../backend/app/services/github_approval_service.py", "../backend/app/api/v1/agent_teams.py",
       "../backend/app/services/github_terminal_revision_service.py"]
