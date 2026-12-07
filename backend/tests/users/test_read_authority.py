@@ -22,7 +22,7 @@ from app.main import app
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, MailAgentSession, MailExternalActor, MailTeamMember,
 )
-from app.services import agent_mail_install_service
+from app.services import agent_mail_install_service, github_signin
 from app.services.agent_mail_service import agent_mail_service
 from app.services.backup_service import BackupService
 from app.services.codex_config_service import CodexConfigService
@@ -32,6 +32,7 @@ from app.services.providers import launch_options
 from sqlalchemy import select
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.factory.test_factory_context_keys import add_team, record
+from tests.users.test_github_signin import CHALLENGE, complete as complete_web_signin
 from tests.users.test_single_user_probe import _record_external_effects
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import previewed_user as previewed_user
@@ -495,6 +496,21 @@ async def test_anonymous_read_401_everywhere_but_public(read_client):
     assert effects == []
 
 
+async def _assert_web_completion_checks(client, monkeypatch):
+    now = 1000
+    with monkeypatch.context() as patch:
+        patch.setattr(github_signin, "time", lambda: now)
+        state = github_signin.start_web_signin("fixture-nonce", CHALLENGE, False)["state"]
+        payload, signature = state.split(".")
+        invalid_signature = ("x" if signature[0] != "x" else "y") + signature[1:]
+        invalid = await complete_web_signin(client, f"{payload}.{invalid_signature}")
+        wrong_verifier = await complete_web_signin(client, state, verifier="w" * 43)
+        now += 600
+        expired = await complete_web_signin(client, state)
+    for response in (invalid, wrong_verifier, expired):
+        assert refusal(response) == (400, "github_state_invalid")
+
+
 @pytest.mark.asyncio
 async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(read_client, monkeypatch, tmp_path):
     public = {
@@ -518,6 +534,10 @@ async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(read_client
             url = re.sub(r"\{[^}]+\}", "0", path)
             response = await read_client.request(method, url, json=registration if path == register else {})
             assert 400 <= response.status_code < 500, (method, path, response.status_code)
+        await _assert_web_completion_checks(read_client, monkeypatch)
+        status = await read_client.get(f"{API}/auth/status")
+        assert status.status_code == 200
+        assert status.json()["signin_enabled"] is True
     assert effects == []
 
 
