@@ -284,6 +284,15 @@ describe('sidebar sections', () => {
     expect(requested(requests, /\/operations$/)).toBe(0) // no catalog read for a harness the route opened
     act(() => go('/harnesses/codex-cli/not-a-surface')); await settle()
     expect(leaves()).toEqual([])
+    for (const inherited of ['constructor', 'toString', '__proto__']) { // names an object inherits are no surface
+      act(() => go(`/harnesses/codex-cli/${inherited}`)); await settle()
+      expect(leaves()).toEqual([])
+      expect(within(nav()).queryByRole('link', { name: 'Object' })).toBeNull()
+      expect(within(nav()).queryAllByRole('link', { current: 'page' }).map((link) => link.textContent)).not.toContain('Object')
+    }
+    act(() => go('/harnesses/codex-cli/config')); await settle()
+    expect(leaves()).toEqual(['/harnesses/codex-cli/config']) // a known surface still shows
+    expect(within(nav()).getByRole('link', { name: 'Configuration' })).toHaveAttribute('aria-current', 'page')
     act(() => go('/harnesses/codex-cli')); await settle()
     expect(leaves()).toEqual([]) // the harness page itself has no active page
     act(() => go('/harnesses/codex-cli/skills')); await settle()

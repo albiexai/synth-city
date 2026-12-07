@@ -123,7 +123,7 @@ function routeLeaf(id: AgentProviderId, pathname: string): NavChild | null {
   const prefix = `/harnesses/${id}/`
   if (!pathname.startsWith(prefix)) return null
   const surface = pathname.slice(prefix.length).split('/')[0]
-  if (!(surface in surfaceInfo)) return null
+  if (!Object.hasOwn(surfaceInfo, surface)) return null
   const label = surfaceName(id, surface)
   return label ? { label, href: `${prefix}${surface}` } : null
 }
