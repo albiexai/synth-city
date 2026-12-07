@@ -468,6 +468,43 @@ async def test_bootstrap_claim_then_signin_binds_bootstrap_admin(web, user_store
 
 
 @pytest.mark.asyncio
+async def test_second_bootstrap_claim_preserves_admin_and_session(web, user_store):
+    client, provider = web
+    first_claim = await client.post(
+        CLAIM, headers=OPERATOR, json={"github_login": "fixture-member", "github_user_id": 51},
+    )
+    assert first_claim.status_code == 200
+    signed_in = await sign_in(client)
+    assert signed_in.status_code == 200
+    bootstrap_id = signed_in.json()["user"]["user_id"]
+    session_headers = {USER_SESSION: signed_in.json()["session_token"]}
+
+    admin_row = select(FactoryUser.__table__).where(FactoryUser.id == bootstrap_id)
+    session_row = select(UserSession.__table__).where(UserSession.user_id == bootstrap_id)
+    async with user_store() as db:
+        original_admin = (await db.execute(admin_row)).mappings().one()
+        original_session = (await db.execute(session_row)).mappings().one()
+    assert (original_admin["is_bootstrap"], original_admin["role"], original_admin["github_user_id"]) == (
+        True, "admin", 51,
+    )
+
+    provider.logins["other-fixture-member"] = profile(52, "other-fixture-member") | {
+        "avatar_url": "https://avatars.test/other-fixture",
+    }
+    second_claim = await client.post(
+        CLAIM, headers=OPERATOR, json={"github_login": "other-fixture-member", "github_user_id": 52},
+    )
+    assert refusal(second_claim) == (409, "bootstrap_already_claimed")
+    async with user_store() as db:
+        assert (await db.execute(admin_row)).mappings().one() == original_admin
+        assert (await db.execute(session_row)).mappings().one() == original_session
+
+    current_user = await client.get(AUTH_ME, headers=session_headers)
+    assert current_user.status_code == 200
+    assert (current_user.json()["user_id"], current_user.json()["role"]) == (bootstrap_id, "admin")
+
+
+@pytest.mark.asyncio
 async def test_legacy_bootstrap_claim_defers_lookup_until_signin(web, user_store, monkeypatch):
     client, provider = web
     with monkeypatch.context() as setting:
