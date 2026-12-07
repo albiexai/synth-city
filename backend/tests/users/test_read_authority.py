@@ -1,5 +1,6 @@
 """Check the mounted read policy with synthetic credentials and isolated data."""
 
+import re
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -11,22 +12,29 @@ from httpx import ASGITransport, AsyncClient
 from starlette.routing import Route
 
 from app import database
+from app.api.v1 import agent_mail, factory, read_authority
 from app.api.v1.config import config_service
 from app.api.v1.mcp import oauth_service
 from app.api.v1.read_authority import API_DOCUMENTATION_PATHS, READ_AUTHORITY
 from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
 from app.main import app
-from app.models.database import GithubApprovalRequest, MailAgentSession, MailTeamMember
+from app.models.database import (
+    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, MailAgentSession, MailExternalActor, MailTeamMember,
+)
 from app.services import agent_mail_install_service
 from app.services.agent_mail_service import agent_mail_service
 from app.services.backup_service import BackupService
 from app.services.codex_config_service import CodexConfigService
+from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.github_client import GithubUserProfile, github_client
 from app.services.providers import launch_options
+from sqlalchemy import select
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.factory.test_factory_context_keys import add_team, record
+from tests.users.test_single_user_probe import _record_external_effects
 from tests.users.test_user_sessions import issue_session
+from tests.users.test_user_sessions import previewed_user as previewed_user
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal
 from tests.users.test_users_api import user_store as user_store
@@ -211,16 +219,19 @@ async def read_client(user_store, signin_config, monkeypatch):
 @pytest_asyncio.fixture
 async def mail_headers(user_store):
     token = "synthetic-read-mail-capability"
+    await add_team(user_store, 98, "Mail fixture")
     async with user_store.begin() as db:
         member = MailTeamMember(
             identity_key="read-fixture", display_name="Read fixture",
             repo_id="fixture", repo_path="/fixture", repo_name="fixture",
+            team_preset_id=98,
         )
         db.add(member)
         await db.flush()
         db.add(MailAgentSession(
             member_id=member.id, source="mcp", session_key="read-fixture",
             capability_token_hash=agent_mail_service.hash_capability_token(token),
+            team_preset_id=98,
         ))
     return {"X-Synth-City-Session-Token": token}
 
@@ -452,7 +463,9 @@ async def test_public_liveness_and_protected_reads(read_client, user_store, sign
     _, _, member = await issue_session(user_store, "member")
     url = f"{API}/health"
     assert refusal(await read_client.get(url)) == (401, "signin_required")
-    assert (await read_client.get(url, headers=member)).status_code == 200
+    protected_health = await read_client.get(url, headers=member)
+    assert protected_health.status_code == 200
+    assert {"name", "version", "health", "reasons", "read_admission"} <= protected_health.json().keys()
     for path in API_DOCUMENTATION_PATHS:
         assert refusal(await read_client.get(path)) == (401, "signin_required")
         assert (await read_client.head(path)).status_code == 401
@@ -469,6 +482,139 @@ async def test_public_liveness_and_protected_reads(read_client, user_store, sign
     signin_config.github_oauth_client_id = ""
     assert (await read_client.get("/docs")).status_code == 200
     assert (await read_client.get(url)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_anonymous_read_401_everywhere_but_public(read_client):
+    effects = []
+    with _record_external_effects(effects):
+        for (method, path), authority in READ_AUTHORITY.items():
+            if authority in {"user", "admin", "agent_or_user"}:
+                response = await read_client.request(method, re.sub(r"\{[^}]+\}", "0", path))
+                assert response.status_code == 401, (method, path, response.status_code)
+    assert effects == []
+
+
+@pytest.mark.asyncio
+async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(read_client, monkeypatch, tmp_path):
+    public = {
+        ("GET", f"{API}/auth/status"),
+        ("GET", f"{API}/mcp/auth/callback"),
+        ("POST", f"{API}/auth/github/web/start"),
+        ("POST", f"{API}/auth/github/web/complete"),
+        ("POST", f"{API}/auth/github/device/start"),
+        ("POST", f"{API}/auth/github/device/poll"),
+    }
+    reads = {"GET", "HEAD", "OPTIONS", "WEBSOCKET"}
+    register = f"{API}/agent-mail/agent/register"
+    registration = {"source": "mcp", "provider": "codex-cli", "session_key": "mcp:anonymous-fixture",
+                    "cwd": str(tmp_path)}
+    monkeypatch.setattr(agent_mail, "resolve_request_pane", lambda request: None)
+    effects = []
+    with _record_external_effects(effects):
+        for (method, path), authority in ROUTE_AUTHORITY.items():
+            if method in reads or (method, path) in public or authority.holder not in {"open", "agent"}:
+                continue
+            url = re.sub(r"\{[^}]+\}", "0", path)
+            response = await read_client.request(method, url, json=registration if path == register else {})
+            assert 400 <= response.status_code < 500, (method, path, response.status_code)
+    assert effects == []
+
+
+@pytest.mark.asyncio
+async def test_emergency_key_reads_and_writes_with_signin_on(read_client, user_store, previewed_user):
+    url = f"{API}/users"
+    assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
+    assert (await read_client.post(url, headers=OPERATOR, json=previewed_user)).status_code == 201
+    async with user_store() as db:
+        event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.actor_credential == "emergency_key"))
+    assert event is not None
+    assert (event.actor_kind, event.via) == ("operator", "api")
+
+
+@pytest.mark.asyncio
+async def test_factory_read_visibility_uses_signin_principal(read_client, user_store, monkeypatch):
+    observed = []
+
+    async def project(request, db, visibility, query, model, load, *, retain=None):
+        observed.append(visibility)
+        return Response(status_code=204)
+
+    monkeypatch.setattr(factory, "_shared_projection", project)
+    member_id, _, headers = await issue_session(user_store, "visibility-member")
+    _, _, admin = await issue_session(user_store, "visibility-admin", role="admin")
+    for credential in (headers, admin, OPERATOR):
+        assert (await read_client.get(f"{API}/factory/overview", headers=credential)).status_code == 204
+    assert observed == [("user", member_id, "member"), ("operator",), ("operator",)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", ["mail", "user"])
+async def test_wrong_key_refused_with_mail_session_signin_on(credential, read_client, user_store, mail_headers):
+    if credential == "user":
+        _, _, headers = await issue_session(user_store, "read-member")
+        path = "/users"
+    else:
+        headers = mail_headers
+        path = "/agent-mail/agent/inbox"
+    assert refusal(await read_client.get(API + path, headers=headers | WRONG_KEY)) == (401, "operator_token_invalid")
+    if credential == "mail":
+        result = await read_client.post(
+            API + "/agent-teams/github-work-items/-1/retry", headers=headers | WRONG_KEY, json={},
+        )
+        assert refusal(result) == (401, "operator_token_invalid")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge,purpose", [("agent", "readonly"), ("agent", "attachment"), ("cc", "readonly")])
+async def test_readonly_ticket_needs_signin_when_on(bridge, purpose, read_client, user_store):
+    path = f"{API}/{bridge}-bridge/token"
+    params = {"target": "fixture-pane", "purpose": purpose}
+    assert refusal(await read_client.get(path, params=params)) == (401, "signin_required")
+    _, _, member = await issue_session(user_store, "ticket-member")
+    response = await read_client.get(path, params=params, headers=member)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["token"]
+
+
+@pytest.mark.asyncio
+async def test_shim_ticket_with_mail_session_still_works(read_client, mail_headers, monkeypatch):
+    async def target_team(db, targets, params):
+        assert targets == (("pane", "target"),)
+        return {"own-pane": 98, "other-pane": 99}.get(params["target"])
+
+    monkeypatch.setattr(read_authority, "team_for_route", target_team)
+    path = f"{API}/agent-bridge/token"
+    response = await read_client.get(path, params={"target": "own-pane", "purpose": "attachment"}, headers=mail_headers)
+    assert response.status_code == 200
+    response = await read_client.get(path, params={"target": "other-pane", "purpose": "attachment"}, headers=mail_headers)
+    assert refusal(response) == (403, "not_team_member")
+
+
+@pytest.mark.asyncio
+async def test_actor_reads_limited_to_own_team(read_client, user_store, mail_headers):
+    token = "synthetic-actor-read-key"
+    await add_team(user_store, 1, "Actor team")
+    await add_team(user_store, 2, "Other team")
+    async with user_store.begin() as db:
+        actor = MailExternalActor(actor_key="read-actor", display_name="Read actor",
+                                  token_hash=external_agent_mail_service._hash_token(token))
+        db.add(actor)
+        await db.flush()
+        team = await db.get(AgentTeamPreset, 1)
+        team.supervisor_actor_id = actor.id
+
+    base = f"{API}/agent-teams/presets"
+    bearer = {"Authorization": f"Bearer {token}"}
+    own, other = f"{base}/1/github-work-items", f"{base}/2/github-work-items"
+    assert (await read_client.get(own, headers=bearer)).status_code == 200
+    assert refusal(await read_client.get(own, headers=bearer | WRONG_KEY)) == (401, "operator_token_invalid")
+    assert refusal(await read_client.get(other, headers=bearer)) == (403, "not_team_member")
+    assert refusal(await read_client.get(own, headers=bearer | mail_headers)) == (403, "not_team_member")
+    assert [team["id"] for team in (await read_client.get(base, headers=bearer)).json()["presets"]] == [1]
+    _, _, member = await issue_session(user_store, "actor-test-user")
+    assert (await read_client.get(other, headers=member)).status_code == 200
 
 
 @pytest.mark.asyncio

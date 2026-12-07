@@ -1,4 +1,6 @@
 """Main API router for v1 endpoints."""
+from dataclasses import asdict
+
 from fastapi import APIRouter, Depends
 from .config import router as config_router
 from .projects import router as projects_router
@@ -38,6 +40,9 @@ from .auth_sessions import router as auth_sessions_router
 from .users import router as users_router
 from .deps import apply_harness_scope, require_route_authority
 from .harness_scope import router as harness_scope_router
+from app.config import settings
+from app.services.heavy_read_admission import heavy_read_admission
+from app.services.user_sessions import signin_enabled
 
 # Apply the table once at each protected router's mount. Harness scope remains
 # separate from the authority decision.
@@ -59,7 +64,15 @@ async def health_check():
     # 'status' keeps its value: the factory deploy gate and scripts read it. #941's findings report as
     # 'health' (ok or degraded), the reason codes and the count of open findings.
     from app.services.operations_health_service import operations_health_service
-    return {"status": "ok", **await operations_health_service.health()}
+    findings = await operations_health_service.health()
+    body = {"status": "ok", **findings}
+    if signin_enabled():
+        body.update(
+            name=settings.app_name,
+            version=settings.app_version,
+            read_admission=asdict(heavy_read_admission.health_limits(findings["reasons"])),
+        )
+    return body
 
 
 # Include sub-routers

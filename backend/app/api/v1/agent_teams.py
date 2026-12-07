@@ -31,7 +31,9 @@ from app.api.v1.deps import (
     require_session_slot,
     resolve_request_pane_detailed,
 )
-from app.api.v1.read_authority import ReadIdentity, read_identity, require_user_or_legacy_operator
+from app.api.v1.read_authority import (
+    ActorReadIdentity, ReadIdentity, read_identity, read_team_scope, require_user_or_legacy_operator,
+)
 from app.config import settings
 from app.database import get_db
 from app.models.factory_schemas import AgentTeamSummaryResponse
@@ -1906,7 +1908,9 @@ async def list_github_work_item_scope_revisions(
     if principal is None and signin_enabled():
         raise HTTPException(401, detail="signin_required")
     mail_principal = principal if isinstance(principal, MailAgentSession) else None
-    member_read = isinstance(principal, Principal) and principal.role == "member"
+    member_read = isinstance(principal, ActorReadIdentity) or (
+        isinstance(principal, Principal) and principal.role == "member"
+    )
     item = await db.get(GithubWorkItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="work_item_not_found")
@@ -2542,8 +2546,12 @@ async def read_configuration_observation(
 
 
 @router.get("/presets", response_model=AgentTeamPresetListResponse)
-async def list_presets(db: AsyncSession = Depends(get_db)):
-    return AgentTeamPresetListResponse(presets=await agent_team_service.list_presets(db))
+async def list_presets(db: AsyncSession = Depends(get_db), request: Request = None):
+    scope = read_team_scope(request)
+    presets = await agent_team_service.list_presets(db)
+    return AgentTeamPresetListResponse(
+        presets=[preset for preset in presets if scope is None or preset.id in scope],
+    )
 
 
 @router.post("/presets", response_model=AgentTeamPresetResponse)

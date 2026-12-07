@@ -424,7 +424,6 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("DELETE", "/cc-bridge/sessions/{target}"): Authority("admin", (("pane", "target"),)),
 
     # agent bridge
-    ("GET", "/agent-bridge/token"): Authority("admin", (("pane", "target"),), inline=True),
     ("WEBSOCKET", "/agent-bridge/sessions/{target}/terminal"): Authority(
         "admin", (("pane", "target"),), inline=True,
     ),

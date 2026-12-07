@@ -29,7 +29,7 @@ from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
-from app.services.user_sessions import missing_signin_settings
+from app.services.user_sessions import missing_signin_settings, signin_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -128,17 +128,14 @@ app.include_router(api_v1_router, prefix=settings.api_v1_prefix, dependencies=[D
 @app.get("/health", dependencies=[Depends(require_read_authority)])
 async def health():
     """Health check endpoint."""
-    body = {
-        "name": settings.app_name,
-        "version": settings.app_version,
-        "status": "running"
-    }
-    # Deploy tooling and the E2E harness read the liveness status. Open or
-    # unreadable findings add separate health details.
-    findings = await operations_health_service.health()
-    body["read_admission"] = asdict(heavy_read_admission.health_limits(findings["reasons"]))
-    if findings["reasons"]:
-        body.update(findings)
+    if signin_enabled():
+        body = {"status": "running"}
+    else:
+        body = {"name": settings.app_name, "version": settings.app_version, "status": "running"}
+        findings = await operations_health_service.health()
+        body["read_admission"] = asdict(heavy_read_admission.health_limits(findings["reasons"]))
+        if findings["reasons"]:
+            body.update(findings)
     if settings.test_instance:
         # The E2E harness checks that this server is its own run's instance.
         body["test_instance"] = {

@@ -6,10 +6,13 @@ from sqlalchemy import select
 
 from app.database import get_db
 from app.main import app
-from app.models.database import AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailTeamMember
+from app.api.v1 import agent_mail
+from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailTeamMember
 from app.models.schemas import MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from app.utils.repo_utils import derive_repo_identity
+from app.utils.peer_process import PeerPane
+from tests.users.test_user_sessions import signin_config as signin_config
 
 
 @pytest_asyncio.fixture
@@ -29,6 +32,56 @@ async def _authenticated_headers(client, cwd):
         "source": "mcp", "provider": "claude-code", "session_key": "mcp:s1", "cwd": str(cwd)})
     assert response.status_code == 200
     return {"X-Synth-City-Session-Token": response.json()["capability_token"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("hook", [
+    "session-start", "user-prompt-submit", "session-end",
+    "input-wait", "pre-tool-use", "post-tool-use",
+])
+async def test_hook_requires_bound_open_session_with_signin_on(client, db, signin_config, monkeypatch, hook):
+    preset = AgentTeamPreset(name="Hook fixture")
+    db.add(preset)
+    await db.flush()
+    slot = AgentTeamSlot(
+        preset_id=preset.id, position=0, display_name="Fixture slot", provider="codex-cli",
+        repo_id="fixture", repo_path="/fixture", repo_name="fixture",
+    )
+    db.add(slot)
+    await db.flush()
+    pane = PeerPane(pane_pid=1400, pane_proc_start="1700", tmux_target="fixture:0.0", peer_pid=1401)
+    db.add(AgentPaneBinding(
+        pane_pid=pane.pane_pid, pane_proc_start=pane.pane_proc_start, slot_id=slot.id, preset_id=preset.id,
+    ))
+    await db.commit()
+    monkeypatch.setattr(agent_mail, "resolve_request_pane", lambda request: pane)
+    url = f"/api/v1/agent-mail/hooks/{hook}"
+    assert (await client.post(url, json={})).status_code == 401
+
+    member = MailTeamMember(
+        identity_key="verified-hook-member", display_name="Hook member",
+        repo_id="fixture", repo_path="/fixture", repo_name="fixture",
+        team_preset_id=preset.id, team_slot_id=slot.id,
+    )
+    db.add(member)
+    await db.flush()
+    db.add(MailAgentSession(
+        member_id=member.id, source="mcp", session_key="mcp:verified-hook",
+        provider=slot.provider, team_preset_id=preset.id, team_slot_id=slot.id,
+        bound_pane_pid=pane.pane_pid, bound_pane_proc_start=pane.pane_proc_start,
+    ))
+    await db.commit()
+    response = await client.post(url, json={})
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_hook_from_unbound_process_refused(client, signin_config, monkeypatch):
+    monkeypatch.setattr(agent_mail, "resolve_request_pane", lambda request: None)
+    response = await client.post("/api/v1/agent-mail/hooks/session-start", json={})
+    assert response.status_code == 401
 
 
 @pytest.mark.asyncio

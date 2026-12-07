@@ -26,6 +26,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 from app.utils.repo_utils import derive_repo_identity
+from tests.users.test_user_sessions import signin_config as signin_config
 
 
 @pytest_asyncio.fixture
@@ -722,6 +723,39 @@ async def test_no_pane_ancestor_mints_unbound(client, tmp_path, pane_resolver):
     response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
     assert response.status_code == 200
     assert response.json()["capability_token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_first_registration_requires_bound_pane_with_signin_on(client, db, slot, pane_resolver, signin_config):
+    url = "/api/v1/agent-mail/agent/register"
+    body = _body(slot.repo_path, provider=slot.provider, team_slot_id=slot.id, team_preset_id=slot.preset_id)
+    pane_resolver(None)
+    response = await client.post(url, json=body)
+    assert (response.status_code, response.json()["detail"]) == (409, "bind_unverifiable")
+    pane_resolver(_pane())
+    response = await client.post(url, json=body)
+    assert (response.status_code, response.json()["detail"]) == (409, "bind_pending")
+    binding = AgentPaneBinding(pane_pid=3000, pane_proc_start="111", preset_id=slot.preset_id)
+    db.add(binding)
+    await db.commit()
+    response = await client.post(url, json=body)
+    assert (response.status_code, response.json()["detail"]) == (409, "bind_pending")
+    binding.slot_id = slot.id
+    await db.commit()
+    response = await client.post(url, json=body)
+    assert response.status_code == 200
+    assert response.json()["capability_token"]
+    repeat = await client.post(url, json=body)
+    assert (repeat.status_code, repeat.json()["detail"]) == (409, "token_required_for_rebind")
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_unteamed_registration_refused_with_signin_on(client, tmp_path, pane_resolver, signin_config):
+    pane_resolver(None)
+    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
+    assert (response.status_code, response.json()["detail"]) == (409, "bind_unverifiable")
 
 
 @pytest.mark.asyncio

@@ -32,6 +32,29 @@ def test_supervisor_checkin_sends_only_actor_authentication(monkeypatch):
         "ok": True, "data": {"status": "healthy"}}
 
 
+@pytest.mark.invariant
+def test_supervisor_shim_reads_with_actor_credential(monkeypatch):
+    import mcp_shim.agent_mail_server as shim
+
+    token = "synthetic-read-actor-key"
+    monkeypatch.setenv("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN", token)
+    monkeypatch.setitem(shim._state, "capability_token", None)
+    monkeypatch.setitem(shim._state, "offline_until", 0.0)
+    monkeypatch.setattr(shim, "_ensure_registered", lambda: pytest.fail("Actor reads do not register a member"))
+
+    def request(method, url, **kwargs):
+        assert method == "GET"
+        assert url.endswith("/api/v1/agent-teams/presets")
+        assert kwargs["headers"] == {"Authorization": f"Bearer {token}"}
+        return httpx.Response(200, json={"presets": [], "test_value": token}, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(shim.httpx, "request", request)
+    result = shim.synth_city_list_teams()
+    assert result["ok"]
+    assert result["presets"] == []
+    assert token not in json.dumps(result)
+
+
 @pytest.mark.parametrize("mode", ["http", "timeout"])
 @pytest.mark.invariant
 def test_supervisor_transport_never_returns_error_prose(monkeypatch, mode):

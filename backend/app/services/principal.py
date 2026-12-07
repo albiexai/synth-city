@@ -57,7 +57,7 @@ PRINCIPAL_SOURCES: list[PrincipalSource] = [operator_key_source, user_session_so
 
 
 async def validate_supplied_operator_key(operator_token: str | None) -> None:
-    """Validate a key sent alongside an enabled user-session credential."""
+    """Validate a supplied key before trying other enabled credentials."""
     if operator_token is None:
         return
     if not operator_token:

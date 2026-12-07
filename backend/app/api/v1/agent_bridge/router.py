@@ -22,6 +22,7 @@ from app.models.schemas import (
 )
 from app.config import settings
 from app.api.v1.deps import authorize_admin, route_mail_session
+from app.api.v1.read_authority import authorize_readonly_ticket, read_identity
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
@@ -321,6 +322,8 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
+    elif read_identity(request) is None:
+        await authorize_readonly_ticket(request)
     response.headers["Cache-Control"] = "no-store"
     return {"token": _terminal_tokens.issue(target, purpose)}
 
