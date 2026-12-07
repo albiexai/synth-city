@@ -85,7 +85,7 @@ describe('recent pages', () => {
     expect(recentPaths()).toEqual(three)
 
     // Through the application's own routes: a top-level and a nested unknown path.
-    for (const url of ['/nonsense', '/teams/77/not-a-page']) {
+    for (const url of ['/nonsense', '/teams/77/not-a-page', '/teams/88/not-a-page/']) { // also with a trailing slash
       openApp(url); await settle(); await settle()
       expect(screen.getByRole('heading', { name: 'Page not found' })).toBeInTheDocument()
       expect(recentPaths()).toEqual(three)

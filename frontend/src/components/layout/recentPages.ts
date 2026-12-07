@@ -53,7 +53,7 @@ export function recentPaths(): string[] {
 /** A page's identity, used alike to record, to collapse duplicates and to leave out the current page: the pathname
  * without trailing slashes, under a section of the nav (never `/`), and on Agent Mail its tab. Otherwise none. */
 export function recentPathOf(rawPathname: string, search: string): string | null {
-  const pathname = rawPathname.replace(/\/+$/, '') || '/'
+  const pathname = canonical(rawPathname)
   if (!navTable.some((entry) => entry.href !== '/' && (pathname === entry.href || pathname.startsWith(`${entry.href}/`)))) return null
   const path = pathname === '/agent-mail'
     ? `/agent-mail?tab=${new URLSearchParams(search).get('tab') === 'conversations' ? 'conversations' : 'team'}`
@@ -62,10 +62,13 @@ export function recentPathOf(rawPathname: string, search: string): string | null
 }
 
 const pathnameOf = (path: string) => path.split('?')[0]
+/** A pathname without trailing slashes, so that `/work` and `/work/` are one page everywhere. */
+const canonical = (pathname: string) => pathname.replace(/\/+$/, '') || '/'
 const notFound = new Set<string>()
 
 /** The not-found page reports its own path: it is never recorded, and it leaves the list if it was. */
-export function markNotFound(pathname: string): void {
+export function markNotFound(rawPathname: string): void {
+  const pathname = canonical(rawPathname)
   notFound.add(pathname)
   const paths = read()
   if (paths.some((path) => pathnameOf(path) === pathname)) {
