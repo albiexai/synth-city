@@ -26,6 +26,7 @@ from app.services.github_rate_limit_service import github_rate_limit_service
 
 _GITHUB_API = "https://api.github.com"
 _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_GITHUB_LOGIN_RE = re.compile(r"[a-zA-Z0-9-]{1,39}")
 _GIT_ENTRY_MODES = {
     "blob": {"100644", "100755", "120000"},
     "tree": {"040000"},
@@ -74,6 +75,15 @@ class GithubTreeEntry:
 class GithubPullFile:
     path: str
     lines: int
+
+
+@dataclass(frozen=True)
+class GithubUserProfile:
+    github_user_id: int
+    login: str
+    name: str | None
+    avatar_url: str | None
+    created_at: str | None
 
 
 class GithubClient:
@@ -160,6 +170,39 @@ class GithubClient:
                 f"GitHub {label} response was not a list"
             )
         return body
+
+    async def get_user_profile(
+        self, *, login: str | None = None, access_token: str | None = None,
+    ) -> GithubUserProfile | None:
+        if login is not None:
+            if _GITHUB_LOGIN_RE.fullmatch(login) is None:
+                return None
+            endpoint = f"/users/{login}"
+        elif access_token:
+            endpoint = "/user"
+        else:
+            raise ValueError("A login or an OAuth access token is required")
+
+        client = self._client()
+        try:
+            response = await client.get(endpoint, headers=self._headers(access_token))
+            if login is not None and response.status_code == 404:
+                return None
+            response.raise_for_status()
+            data = self._json_object(response, "user profile")
+            user_id, returned_login = data.get("id"), data.get("login")
+            if (
+                type(user_id) is not int or not 0 < user_id < 2**63
+                or not isinstance(returned_login, str) or not _GITHUB_LOGIN_RE.fullmatch(returned_login)
+            ):
+                raise GithubClientResponseError("GitHub returned an invalid user profile")
+            fields = (data.get("name"), data.get("avatar_url"), data.get("created_at"))
+            if any(value is not None and not isinstance(value, str) for value in fields):
+                raise GithubClientResponseError("GitHub returned an invalid user profile")
+            return GithubUserProfile(user_id, returned_login, *fields)
+        finally:
+            if self._http is None:
+                await client.aclose()
 
     async def list_issues_with_label(self, owner: str, repo: str, label: str) -> list[dict]:
         client = self._client()

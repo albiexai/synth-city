@@ -98,6 +98,11 @@ class Settings(BaseSettings):
     operator_token: str = Field(default="", repr=False)
 
     # User session lifetimes
+    github_oauth_client_id: str = ""
+    github_oauth_client_secret: str = Field(default="", repr=False)
+    github_oauth_base_url: str = "https://github.com"
+    synth_city_public_url: str = ""
+
     user_session_idle_minutes: int = Field(
         default=720,
         ge=15,

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamPreset, FactoryUser, TeamDirector
 from app.services.factory_audit_service import derive_actor, record_event
+from app.services.github_client import GithubUserProfile
 from app.services.user_sessions import revoke_user_sessions
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ class UserPolicyError(ValueError):
         self.detail = {"code": reason, **detail} if status == 409 else reason
 
 
-async def _serialize_policy_write(db: AsyncSession) -> None:
+async def serialize_policy_write(db: AsyncSession) -> None:
     # Users are soft-deleted, so the oldest row is a stable common lock.
     # A SQLite write acquires its writer lock. On PostgreSQL, the row lock
     # serializes decisions even when the writes target different users.
@@ -91,7 +92,7 @@ async def _record_change(db: AsyncSession, principal: "Principal", action: str, 
 
 async def assign_preset_creator(db: AsyncSession, preset: AgentTeamPreset, principal: "Principal") -> None:
     """Attach the creator and initial Director inside the preset transaction."""
-    await _serialize_policy_write(db)
+    await serialize_policy_write(db)
     creator = await _active_user(db, principal.user_id)
     preset.created_by_user_id = creator.id
     db.add(TeamDirector(preset_id=preset.id, user_id=creator.id, added_by_user_id=creator.id))
@@ -103,21 +104,80 @@ async def list_users(db: AsyncSession):
     )).all()
 
 
-async def create_user(db: AsyncSession, principal: "Principal", *, github_login: str,
-                      display_name: str, role: str) -> FactoryUser:
-    await _serialize_policy_write(db)
-    if await db.scalar(select(FactoryUser.id).where(FactoryUser.github_login == github_login)) is not None:
+def _active_login(login: str):
+    return (func.lower(FactoryUser.github_login) == login.lower()) & FactoryUser.removed_at.is_(None)
+
+
+async def create_user(
+    db: AsyncSession, principal: "Principal", *, github_login: str,
+    display_name: str, role: str, profile: GithubUserProfile | None = None,
+) -> FactoryUser:
+    await serialize_policy_write(db)
+    login_conflict = _active_login(github_login)
+    if profile is None:
+        login_conflict = or_(login_conflict, FactoryUser.github_login == github_login)
+    if await db.scalar(select(FactoryUser.id).where(login_conflict).limit(1)) is not None:
         raise UserPolicyError(409, "user_exists")
-    user = FactoryUser(github_login=github_login, display_name=display_name, role=role)
-    db.add(user)
+
+    user = None
+    if profile is not None:
+        user = await db.scalar(select(FactoryUser).where(FactoryUser.github_user_id == profile.github_user_id))
+        if user is not None and user.removed_at is None:
+            raise UserPolicyError(409, "user_exists")
+    revived = user is not None
+    if user is None:
+        user = FactoryUser()
+        db.add(user)
+    user.github_login = github_login
+    user.display_name = display_name
+    user.role = role
+    if profile is not None:
+        user.github_user_id = profile.github_user_id
+        user.github_avatar_url = profile.avatar_url
+        user.removed_at = None
     await db.flush()
-    await _record_change(db, principal, "Created", user.id)
+    await _record_change(db, principal, "Revived" if revived else "Created", user.id)
     return user
+
+
+async def claim_bootstrap(
+    db: AsyncSession, principal: "Principal", login: str, profile: GithubUserProfile | None,
+) -> FactoryUser:
+    await serialize_policy_write(db)
+    user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
+    if user is None or not user.is_bootstrap or user.removed_at is not None:
+        raise UserPolicyError(403, "emergency_key_required")
+    if user.github_user_id is not None or user.github_login is not None:
+        raise UserPolicyError(409, "bootstrap_already_claimed")
+    conflict = _active_login(login)
+    if profile is not None:
+        conflict = or_(conflict, FactoryUser.github_user_id == profile.github_user_id)
+    if await db.scalar(select(FactoryUser.id).where(conflict).limit(1)) is not None:
+        raise UserPolicyError(409, "user_exists")
+    user.github_login = login
+    if profile is not None:
+        user.github_user_id = profile.github_user_id
+        user.github_avatar_url = profile.avatar_url
+    await db.flush()
+    await _record_change(db, principal, "Claimed bootstrap", user.id)
+    return user
+
+
+async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
+    await serialize_policy_write(db)
+    user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
+    if user is None or not user.is_bootstrap or user.removed_at is not None:
+        raise UserPolicyError(403, "emergency_key_required")
+    user.github_login = None
+    user.github_user_id = None
+    user.github_avatar_url = None
+    await revoke_user_sessions(db, user.id, reason="bootstrap_unclaimed")
+    await _record_change(db, principal, "Unclaimed bootstrap", user.id)
 
 
 async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
                       role: str | None, display_name: str | None) -> FactoryUser:
-    await _serialize_policy_write(db)
+    await serialize_policy_write(db)
     user = await _active_user(db, user_id)
     changes = {}
     if display_name is not None and display_name != user.display_name:
@@ -141,7 +201,7 @@ async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
 
 
 async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) -> None:
-    await _serialize_policy_write(db)
+    await serialize_policy_write(db)
     user = await _active_user(db, user_id)
     sole_teams = _teams_without_another_director(user_id)
     removed = await db.scalar(
@@ -196,7 +256,7 @@ async def list_directors(db: AsyncSession, preset_id: int) -> dict:
 
 
 async def add_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> dict:
-    await _serialize_policy_write(db)
+    await serialize_policy_write(db)
     await _team(db, preset_id, for_update=True)
     user = await _active_user(db, user_id)
     assignment = await db.get(TeamDirector, (preset_id, user_id))
@@ -209,7 +269,7 @@ async def add_director(db: AsyncSession, principal: "Principal", preset_id: int,
 
 
 async def remove_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> None:
-    await _serialize_policy_write(db)
+    await serialize_policy_write(db)
     await _team(db, preset_id, for_update=True)
     active_count = (
         select(func.count()).select_from(TeamDirector)

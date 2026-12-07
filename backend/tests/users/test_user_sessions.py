@@ -19,6 +19,7 @@ from app.database import Base, _run_sqlite_compat_migrations, get_db
 from app.models.database import FactoryAuditEvent, FactoryUser, MailAgentSession, MailTeamMember, UserSession
 from app.services import user_sessions
 from app.services.agent_mail_service import agent_mail_service
+from app.services.github_client import GithubUserProfile, github_client
 from tests.users.test_users_api import OPERATOR, refusal, seed_user
 from tests.users.test_users_api import user_store as user_store
 
@@ -64,6 +65,16 @@ async def issue_session(user_store, login, role="member", client="browser", user
         token = await user_sessions.create_session(db, user.id, client, user_agent)
         session_id = await db.scalar(select(UserSession.id).where(UserSession.user_id == user.id))
     return user.id, session_id, {USER_SESSION: token}
+
+
+@pytest.fixture
+def previewed_user(monkeypatch):
+    async def profile(*, login):
+        assert login == "other"
+        return GithubUserProfile(91, login, "Other", None, None)
+
+    monkeypatch.setattr(github_client, "get_user_profile", profile)
+    return {"github_login": "other", "github_user_id": 91, "display_name": "Other", "role": "member"}
 
 
 async def test_session_token_stored_hashed_only(user_store, tmp_path):
@@ -224,21 +235,20 @@ async def test_cannot_issue_session_for_removed_user(user_store):
         assert await db.scalar(select(UserSession.id)) is None
 
 
-async def test_removed_user_session_refused_everywhere(client, user_store):
+async def test_removed_user_session_refused_everywhere(client, user_store, previewed_user):
     user_id, session_id, headers = await issue_session(user_store, "admin", role="admin")
     write = "/api/v1/users"
     ticket = "/api/v1/agent-bridge/token"
-    user_payload = {"github_login": "other", "display_name": "Other", "role": "member"}
     ticket_query = {"target": "fixture-pane", "purpose": "interactive"}
     assert (await client.get(f"{AUTH}/me", headers=headers)).status_code == 200
-    assert (await client.post(write, headers=headers, json=user_payload)).status_code == 201
+    assert (await client.post(write, headers=headers, json=previewed_user)).status_code == 201
     assert (await client.get(ticket, headers=headers, params=ticket_query)).status_code == 200
     assert (await client.delete(f"{write}/{user_id}", headers=OPERATOR)).status_code == 204
     async with user_store() as db:
         assert (await db.get(UserSession, session_id)).revoked_at is not None
     for response in (
         await client.get(f"{AUTH}/me", headers=headers),
-        await client.post(write, headers=headers, json=user_payload),
+        await client.post(write, headers=headers, json=previewed_user),
         await client.get(ticket, headers=headers, params=ticket_query),
     ):
         assert refusal(response) == (401, "user_session_invalid")
@@ -277,11 +287,10 @@ async def test_session_with_mail_session_refused_on_user_route(client, user_stor
         assert event.via == "mail_tool"
 
 
-async def test_key_and_session_together_audited_as_emergency_key(client, user_store):
+async def test_key_and_session_together_audited_as_emergency_key(client, user_store, previewed_user):
     user_id, _, headers = await issue_session(user_store, "member")
-    user_payload = {"github_login": "other", "display_name": "Other", "role": "member"}
-    assert refusal(await client.post("/api/v1/users", headers=headers, json=user_payload)) == (403, "admin_required")
-    result = await client.post("/api/v1/users", headers=headers | OPERATOR, json=user_payload)
+    assert refusal(await client.post("/api/v1/users", headers=headers, json=previewed_user)) == (403, "admin_required")
+    result = await client.post("/api/v1/users", headers=headers | OPERATOR, json=previewed_user)
     assert result.status_code == 201
     async with user_store() as db:
         event = await db.scalar(select(FactoryAuditEvent))

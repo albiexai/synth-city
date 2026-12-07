@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     event,
+    func,
     literal,
     text,
 )
@@ -1010,7 +1011,7 @@ class FactoryUser(Base):
     __table_args__ = (CheckConstraint("role IN ('admin', 'member')", name="ck_factory_users_role"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    github_login: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
+    github_login: Mapped[str | None] = mapped_column(String, nullable=True)
     github_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     github_avatar_url: Mapped[str | None] = mapped_column(String, nullable=True)
     display_name: Mapped[str] = mapped_column(String, nullable=False)
@@ -1018,6 +1019,7 @@ class FactoryUser(Base):
     is_bootstrap: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_signed_in_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 FACTORY_BOOTSTRAP_INDEX = Index(
@@ -1026,6 +1028,10 @@ FACTORY_BOOTSTRAP_INDEX = Index(
 )
 
 Index("uix_factory_users_github_user_id", FactoryUser.github_user_id, unique=True)
+Index(
+    "uix_factory_users_active_login", func.lower(FactoryUser.github_login), unique=True,
+    sqlite_where=FactoryUser.removed_at.is_(None), postgresql_where=FactoryUser.removed_at.is_(None),
+)
 
 
 class UserSession(Base):

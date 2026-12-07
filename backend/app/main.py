@@ -29,8 +29,19 @@ from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
+from app.services.user_sessions import missing_signin_settings
 
 logger = logging.getLogger(__name__)
+
+
+class CallbackAccessLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            path, _, _ = args[2].partition("?")
+            if path == "/auth/callback":
+                record.args = (*args[:2], path, *args[3:])
+        return True
 
 
 @asynccontextmanager
@@ -39,6 +50,13 @@ async def lifespan(app: FastAPI):
     warn_legacy_environment()
     history = GithubRateLimitHistory(AsyncSessionLocal)
     async with AsyncExitStack() as cleanup:
+        missing = missing_signin_settings()
+        if missing:
+            logger.warning("GitHub sign-in is off. Missing or disabled settings: %s", ", ".join(missing))
+        access_log = logging.getLogger("uvicorn.access")
+        callback_filter = CallbackAccessLogFilter()
+        access_log.addFilter(callback_filter)
+        cleanup.callback(access_log.removeFilter, callback_filter)
         await cleanup.enter_async_context(memory_diagnostics(
             enabled=settings.memory_diagnostics_enabled,
             interval_seconds=settings.memory_diagnostics_interval_seconds,

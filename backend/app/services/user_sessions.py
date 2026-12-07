@@ -16,16 +16,21 @@ SessionClient = Literal["browser", "device"]
 _TOUCH_INTERVAL = timedelta(minutes=5)
 
 
-def signin_enabled() -> bool:
-    # The OAuth settings arrive with the sign-in flows. Require the full
-    # configuration so every installation defaults to sign-in off.
-    return bool(
-        getattr(settings, "github_oauth_client_id", "")
-        and getattr(settings, "github_oauth_client_secret", "")
-        and settings.operator_token
-        and getattr(settings, "synth_city_public_url", "")
-        and settings.mail_capability_tokens_required
+def missing_signin_settings() -> tuple[str, ...]:
+    return tuple(
+        name for name in (
+            "github_oauth_client_id",
+            "github_oauth_client_secret",
+            "operator_token",
+            "synth_city_public_url",
+            "mail_capability_tokens_required",
+        )
+        if not getattr(settings, name)
     )
+
+
+def signin_enabled() -> bool:
+    return not missing_signin_settings()
 
 
 def device_flow_enabled() -> bool:
