@@ -65,7 +65,7 @@ Returns a captured pane preview.
 GET /api/v1/agent-bridge/token?target={target}&purpose=readonly
 ```
 
-Returns a 30-second, single-use token bound to one exact tmux target and purpose. `purpose=readonly` is available for terminal viewing; `purpose=attachment` is used for attachment routes. `purpose=interactive` requires `X-Synth-City-Operator-Token` and permits terminal input only for that target. Agent session tokens do not authorize interactive terminal grants. An attachment or read-only token cannot be upgraded by changing the WebSocket query or sending a mode control frame.
+Returns a 30-second, single-use token bound to one exact tmux target and purpose. `purpose=readonly` is available for terminal viewing, and `purpose=attachment` is used for attachment routes. `purpose=interactive` requires admin authorization. The operator key authorizes the bootstrap admin through `X-Synth-City-Operator-Token`. A ticket can be used only for its issued purpose and target.
 
 ### Attach Terminal
 
@@ -79,7 +79,7 @@ Send the issued token as the single WebSocket subprotocol `deck-terminal.{token}
 
 Use image attachments to upload a screenshot or mockup to the Albiex Synth City host, then paste a file-path prompt into a live tmux session.
 
-All attachment endpoints require a fresh token from `GET /api/v1/agent-bridge/token?target={target}&purpose=attachment` in the `X-Synth-City-Terminal-Token` header. The paste endpoint also requires an operator token or a current authenticated Agent Mail MCP session bound to that exact live pane. An attachment token alone cannot send input.
+All attachment endpoints require a fresh token from `GET /api/v1/agent-bridge/token?target={target}&purpose=attachment` in the `X-Synth-City-Terminal-Token` header. Pasting into a terminal also requires admin authorization, including for a session on the caller's own team.
 
 ```http
 POST /api/v1/agent-bridge/sessions/{target}/attachments
@@ -142,7 +142,7 @@ Agentic interfaces can use the MCP shim tools:
 - `synth_city_list_bridge_attachments(target)`
 - `synth_city_paste_bridge_attachment(target, attachment_id, submit)`
 
-MCP tools intentionally omit `require_interactive_relay`; MCP callers are trusted agentic callers and may paste into a live tmux target without an attached browser relay. `file_path` is resolved on the MCP host and may point to any image readable by that trusted MCP process; the backend validates the image and copies it into the attachment store before generating the agent-visible prompt.
+The paste tools call the same REST endpoint. A current Agent Mail session receives `403 director_action_not_via_mail` for paste. If paste is refused after upload, the attach tool returns the stored attachment and the error. `file_path` is resolved on the MCP host. The backend validates the image and copies it into the attachment store before generating the agent-visible prompt.
 
 ### Spawn Session
 
@@ -228,7 +228,7 @@ OpenCode launches with `--standalone`. A plain launch chooses an exact `ses_…`
 DELETE /api/v1/agent-bridge/sessions/{target}
 ```
 
-Kills the tmux session or pane target.
+Requires admin authorization and terminates the tmux session identified by the target.
 
 ## Legacy Route
 

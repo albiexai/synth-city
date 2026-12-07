@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Annotated
 
 from pydantic import Field, TypeAdapter, ValidationError
@@ -61,9 +60,6 @@ async def team_for(db: AsyncSession, kind: TargetKind, raw: str) -> int | None:
         pane = next(iter(matches.values()))
         start = peer_process.live_tmux_pane_start(pane)
         return await _pane_team(db, pane.pid, start) if start is not None else None
-    if kind == "pane_session":
-        session = await bound_pane_session(db, raw)
-        return session.team_id if session else None
     statement = _TEAM_QUERIES.get(kind)
     if statement is None:
         return None
@@ -79,51 +75,6 @@ async def _pane_team(db: AsyncSession, pid: int, start: str) -> int | None:
         _PRESET.join(AgentPaneBinding, AgentPaneBinding.preset_id == AgentTeamPreset.id)
         .where(AgentPaneBinding.pane_pid == pid, AgentPaneBinding.pane_proc_start == start)
     )
-
-
-@dataclass(frozen=True)
-class BoundPaneSession:
-    session_id: str
-    session_name: str
-    team_id: int
-    processes: frozenset[tuple[str, int, str]]
-
-
-def _live_processes(panes: list[peer_process.TmuxPane]) -> frozenset[tuple[str, int, str]]:
-    processes = set()
-    for pane in panes:
-        start = peer_process.live_tmux_pane_start(pane)
-        if start is None:
-            return frozenset()
-        processes.add((pane.pane_id, pane.pid, start))
-    return frozenset(processes)
-
-
-async def bound_pane_session(db: AsyncSession, raw: str) -> BoundPaneSession | None:
-    """Verify that every pane of one exact session belongs to the same team."""
-    inventory = await asyncio.to_thread(peer_process.list_tmux_panes)
-    matches = {pane.session_id for pane in inventory if raw in (
-        pane.session_id, pane.session_name, pane.target, pane.pane_id,
-    )}
-    if len(matches) != 1:
-        return None
-    session_id = matches.pop()
-    panes = [pane for pane in inventory if pane.session_id == session_id]
-    processes = _live_processes(panes)
-    if not processes:
-        return None
-    teams = {await _pane_team(db, pid, start) for _, pid, start in processes}
-    if len(teams) != 1 or None in teams:
-        return None
-    team_id = teams.pop()
-    assert team_id is not None
-    return BoundPaneSession(session_id, panes[0].session_name, team_id, processes)
-
-
-def pane_session_is_current(session: BoundPaneSession) -> bool:
-    panes = [pane for pane in peer_process.list_tmux_panes()
-             if pane.session_id == session.session_id and pane.session_name == session.session_name]
-    return _live_processes(panes) == session.processes
 
 
 async def team_for_route(

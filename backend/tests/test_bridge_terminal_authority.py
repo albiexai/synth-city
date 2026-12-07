@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -17,7 +18,6 @@ from app.models.database import AgentPaneBinding, MailAgentSession, MailTeamMemb
 from app.services.agent_bridge import spawn
 from app.services.agent_mail_service import agent_mail_service
 from app.services.cc_bridge.pty_relay import PtyRelay
-from app.services.team_targets import BoundPaneSession
 from app.utils import peer_process
 from tests.users.test_team_directors_api import seed_directed_team
 from tests.users.test_users_api import OPERATOR, acting_as, refusal, seed_user
@@ -100,11 +100,12 @@ async def test_interactive_token_requires_operator_and_binds_websocket(namespace
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_team_director_needs_admin_for_interactive_ticket(namespace, user_client, user_store):
+async def test_team_director_needs_admin_for_interactive_ticket(namespace, user_client, user_store, monkeypatch):
     mail_token = "synthetic-terminal-mail-token"
     async with user_store.begin() as db:
         director = await seed_user(db, "terminal-director")
         admin = await seed_user(db, "terminal-admin", "admin")
+        watcher = await seed_user(db, "terminal-member")
         team = await seed_directed_team(db, director)
         db.add(AgentPaneBinding(preset_id=team.id, pane_pid=110, pane_proc_start="10", tmux_target="deck:0.0"))
         member = MailTeamMember(identity_key="terminal-mail-fixture", display_name="Terminal Mail fixture",
@@ -124,40 +125,36 @@ async def test_team_director_needs_admin_for_interactive_ticket(namespace, user_
     assert refusal(await user_client.get(path, params=params, headers=mail_headers)) == (
         403, "director_action_not_via_mail",
     )
-    assert (await user_client.get(path, params={"target": "deck:0.0"})).status_code == 200
+    relays = []
+
+    async def fake_run(self, websocket, *, subprotocol=None):
+        relays.append((self.target, self.read_only))
+        await websocket.accept(subprotocol=subprotocol)
+        await websocket.close()
+
+    monkeypatch.setattr(PtyRelay, "run", fake_run)
+    for viewer in (director, watcher):
+        watch = await user_client.get(path, params={"target": "deck:0.0"}, headers=acting_as(viewer.id))
+        assert watch.status_code == 200
+        token = watch.json()["token"]
+        with _connect(namespace, "deck:0.0", token, "readonly") as websocket:
+            assert websocket.accepted_subprotocol == f"deck-terminal.{token}"
+    assert relays == [("deck:0.0", True), ("deck:0.0", True)]
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["same-team", "other-team", "unbound", "stale", "dead", "unreadable", "changed"])
-async def test_director_kill_requires_all_panes_in_their_team(case, user_client, user_store, monkeypatch):
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+async def test_team_director_needs_admin_to_kill_session(namespace, user_client, user_store, monkeypatch):
     async with user_store.begin() as db:
         director = await seed_user(db, "kill-director")
         admin = await seed_user(db, "kill-admin", "admin")
         team = await seed_directed_team(db, director)
-        other = await seed_directed_team(db, admin, "Other team")
-        db.add(AgentPaneBinding(preset_id=team.id, pane_pid=110, pane_proc_start="10"))
-        if case != "unbound":
-            db.add(AgentPaneBinding(preset_id=other.id if case == "other-team" else team.id,
-                                    pane_pid=120, pane_proc_start="20"))
+        db.add(AgentPaneBinding(preset_id=team.id, pane_pid=110, pane_proc_start="10", tmux_target="deck:0.0"))
 
-    second_pane_dead = 1 if case == "dead" else 0
-    panes = f"$4\tdeck\t0.0\t%10\t110\t0\n$4\tdeck\t1.0\t%20\t120\t{second_pane_dead}\n"
-    observations = 0
-
-    def fake_inventory(*args):
-        nonlocal observations
-        assert args[:3] == ("list-panes", "-a", "-F")
-        observations += 1
-        if case == "unreadable":
-            return None
-        if case == "changed" and observations >= 2:
-            return panes + "$4\tdeck\t2.0\t%30\t130\t0\n"
-        return panes
-
-    starts = {110: "10", 120: "21" if case == "stale" else "20", 130: "30"}
-    monkeypatch.setattr(peer_process, "_run_tmux", fake_inventory)
-    monkeypatch.setattr(peer_process, "read_proc_stat", lambda pid: (1, starts[pid]))
+    monkeypatch.setattr(peer_process, "_run_tmux", lambda *_: "$4\tdeck\t0.0\t%10\t110\t0\n")
+    monkeypatch.setattr(peer_process, "read_proc_stat", lambda pid: (1, "10") if pid == 110 else None)
+    monkeypatch.setattr(spawn, "_spawned_sessions", {})
     killed = []
 
     def fake_kill(argv, **kwargs):
@@ -165,43 +162,76 @@ async def test_director_kill_requires_all_panes_in_their_team(case, user_client,
         killed.append(argv[3])
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(peer_process.subprocess, "run", fake_kill)
-    path = "/api/v1/agent-bridge/sessions/deck"
-    response = await user_client.delete(path, headers=acting_as(director.id))
-    if case == "same-team":
-        assert response.json() == {"killed": True}
-        assert killed == ["$4"]
-        outsider = await user_client.delete(path, headers=acting_as(admin.id))
-        assert refusal(outsider) == (403, "not_team_director")
-        assert killed == ["$4"]
-    else:
-        assert refusal(response) == (403, "admin_required")
-        assert killed == []
-        if case != "changed":
-            assert (await user_client.delete(path, headers=acting_as(admin.id))).json() == {"killed": True}
-            assert killed == ["deck"]
+    monkeypatch.setattr(spawn.subprocess, "run", fake_kill)
+    path = f"/api/v1/{namespace}/sessions/deck"
+    assert refusal(await user_client.delete(path, headers=acting_as(director.id))) == (403, "admin_required")
+    assert killed == []
+    accepted = await user_client.delete(path, headers=acting_as(admin.id))
+    assert accepted.status_code == 200
+    assert accepted.json() == {"killed": True}
+    assert killed == ["deck"]
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("matching_metadata", [True, False], ids=["matching", "stale"])
-def test_authorized_session_kill_cleans_only_the_matching_worktree(monkeypatch, matching_metadata):
-    session = BoundPaneSession("$4", "deck", 1, frozenset({("%10", 110, "10")}))
-    pane_id, pane_pid = ("%10", 110) if matching_metadata else ("%20", 120)
-    metadata = {"pane_id": pane_id, "pane_pid": pane_pid, "provider": "claude-code", "mode": "worktree",
-                "directory": "/fixture/repo", "worktree_name": "fixture-worktree"}
+@pytest.mark.asyncio
+async def test_team_director_needs_admin_to_paste_attachment(user_client, user_store, monkeypatch):
+    target = "deck:0.0"
+    async with user_store.begin() as db:
+        director = await seed_user(db, "paste-director")
+        admin = await seed_user(db, "paste-admin", "admin")
+        team = await seed_directed_team(db, director)
+        db.add(AgentPaneBinding(preset_id=team.id, pane_pid=110, pane_proc_start="10", tmux_target=target))
+
+    monkeypatch.setattr(peer_process, "_run_tmux", lambda *_: "$4\tdeck\t0.0\t%10\t110\t0\n")
+    monkeypatch.setattr(peer_process, "read_proc_stat", lambda pid: (1, "10") if pid == 110 else None)
+    paste = AsyncMock(return_value={"pasted": True, "submitted": True, "target": target})
+    monkeypatch.setattr(agent_bridge.agent_bridge_attachment_service, "paste_attachment", paste)
+
+    async def paste_as(user, purpose="attachment"):
+        headers = acting_as(user.id)
+        grant = await user_client.get("/api/v1/agent-bridge/token", headers=headers,
+                                      params={"target": target, "purpose": purpose})
+        assert grant.status_code == 200
+        headers["X-Synth-City-Terminal-Token"] = grant.json()["token"]
+        return await user_client.post(f"/api/v1/agent-bridge/sessions/{target}/attachments/1/paste",
+                                      headers=headers, json={"submit": True})
+
+    assert refusal(await paste_as(director)) == (403, "admin_required")
+    assert (await paste_as(admin, "readonly")).status_code == 401
+    paste.assert_not_awaited()
+
+    accepted = await paste_as(admin)
+    assert accepted.status_code == 200
+    assert accepted.json() == {"pasted": True, "submitted": True, "target": target}
+    paste.assert_awaited_once()
+    assert paste.await_args.kwargs["target"] == target
+    assert paste.await_args.kwargs["attachment_id"] == 1
+    assert paste.await_args.kwargs["request"].submit is True
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("kill_returncode", [0, 1], ids=["success", "failure"])
+def test_session_kill_cleans_worktree_only_after_success(monkeypatch, kill_returncode):
+    metadata = {"provider": "claude-code", "mode": "worktree", "directory": "/fixture/repo",
+                "worktree_name": "fixture-worktree"}
     monkeypatch.setattr(spawn, "_spawned_sessions", {"deck": metadata})
     commands = []
 
     def fake_run(argv, **kwargs):
         commands.append(argv)
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=kill_returncode, stderr="fixture failure")
 
     monkeypatch.setattr(spawn.subprocess, "run", fake_run)
-    assert spawn.kill_session("deck", cleanup_worktree=True, authorized_session=session) == {"killed": True}
-    expected = [["tmux", "kill-session", "-t", "$4"]]
-    if matching_metadata:
-        expected.append(["git", "-C", "/fixture/repo", "worktree", "remove", "fixture-worktree", "--force"])
-    assert commands == expected
+    result = spawn.kill_session("deck", cleanup_worktree=True)
+    kill_command = ["tmux", "kill-session", "-t", "deck"]
+    if kill_returncode == 0:
+        assert result == {"killed": True}
+        assert commands == [kill_command, ["git", "-C", "/fixture/repo", "worktree", "remove", "fixture-worktree", "--force"]]
+        assert "deck" not in spawn.get_spawned_sessions()
+    else:
+        assert result == {"killed": False, "error": "fixture failure"}
+        assert commands == [kill_command]
+        assert spawn.get_spawned_sessions()["deck"] == metadata
 
 
 @pytest.mark.invariant

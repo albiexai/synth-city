@@ -16,7 +16,7 @@ from app.config import settings
 from app.database import get_db
 from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
-from app.services.team_targets import bound_pane_session, team_for_route
+from app.services.team_targets import team_for_route
 from app.utils import peer_process
 from app.utils.path_utils import resolve_scope_user, set_scope_home, _scope_home
 
@@ -305,19 +305,6 @@ async def _is_team_director(
     return await db.get(TeamDirector, (team_id, principal.user_id)) is not None
 
 
-async def _authorize_pane_session(request: Request, db: AsyncSession, principal: "Principal", target: str) -> None:
-    if await _uses_operator_key(request, principal):
-        return
-    session = await bound_pane_session(db, target)
-    if session is None:
-        if principal.role != "admin":
-            raise HTTPException(403, detail={"code": "admin_required"})
-        return
-    if not await _is_team_director(request, db, principal, session.team_id):
-        raise HTTPException(403, detail={"code": "not_team_director"})
-    request.state.authorized_pane_session = session
-
-
 async def _authorize_user_route(
     request: Request, db: AsyncSession, authority: Authority, context: dict | None = None,
 ) -> "Principal | MailAgentSession | None":
@@ -348,9 +335,7 @@ async def _authorize_user_route(
     if holder in {"team_director", "agent_or_team_director"}:
         parameters = dict(request.query_params)
         parameters.update((name, str(value)) for name, value in request.path_params.items())
-        if authority.targets == (("pane_session", "target"),):
-            await _authorize_pane_session(request, db, principal, parameters.get("target", ""))
-        elif authority.targets == (("pane", "target"),) and await _uses_operator_key(request, principal):
+        if authority.targets == (("pane", "target"),) and await _uses_operator_key(request, principal):
             # Existing operator calls do not depend on the native pane inventory.
             pass
         else:

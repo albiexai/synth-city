@@ -20,7 +20,7 @@ except ImportError:
     iter_route_contexts = iter
 
 
-TargetKind = Literal["preset", "scope", "work_item", "campaign", "design_finding", "workspace", "slot", "pane", "pane_session"]
+TargetKind = Literal["preset", "scope", "work_item", "campaign", "design_finding", "workspace", "slot", "pane"]
 
 
 @dataclass(frozen=True)
@@ -421,13 +421,13 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "agent_or_team_director", (("pane", "target"),), reason="authorized by an attachment ticket issued to the principal", inline=True,
     ),
     ("POST", "/agent-bridge/sessions/{target}/attachments/{attachment_id}/paste"): Authority(
-        "agent_or_team_director", (("pane", "target"),),
+        "admin", (("pane", "target"),),
     ),
     ("DELETE", "/agent-bridge/sessions/{target}/attachments/{attachment_id}"): Authority(
         "agent_or_team_director", (("pane", "target"),), reason="authorized by an attachment ticket issued to the principal", inline=True,
     ),
     ("POST", "/agent-bridge/sessions"): Authority("agent_or_team_director"),
-    ("DELETE", "/agent-bridge/sessions/{target}"): Authority("team_director", (("pane_session", "target"),)),
+    ("DELETE", "/agent-bridge/sessions/{target}"): Authority("admin", (("pane", "target"),)),
 
     # providers
     ("POST", "/providers/{provider_id}/mcp"): _SETTINGS,

@@ -34,7 +34,6 @@ from app.services.bridge_terminal_tokens import (
 )
 from app.services.providers import get_provider
 from app.services.providers.base import ProviderLaunchError, SpawnCommandOptions
-from app.services.team_targets import pane_session_is_current
 from app.services.agent_mail_service import (
     MCP_HEARTBEAT_TTL_SECONDS,
     OBSERVED_TTL_SECONDS,
@@ -424,30 +423,9 @@ async def paste_session_attachment(
     paste_request: BridgeAttachmentPasteRequest,
     request: Request,
     token: str = Header(default="", alias="X-Synth-City-Terminal-Token"),
-    principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
 ):
     _require_attachment_access(request, token, target)
-    if principal is not None:
-        matches = (
-            principal.source == "mcp"
-            and principal.tmux_target == target
-            and principal.pane_id is not None
-            and principal.bound_pane_pid is not None
-            and principal.bound_pane_proc_start is not None
-            and principal.pid == principal.bound_pane_pid
-            and peer_process.pane_is_alive(
-                principal.bound_pane_pid, principal.bound_pane_proc_start
-            ) is True
-            and any(
-                pane.get("tmux_target") == target
-                and pane.get("pane_id") == principal.pane_id
-                and str(pane.get("pid")) == str(principal.pid)
-                for pane in discover_agent_sessions()
-            )
-        )
-        if not matches:
-            raise HTTPException(status_code=403, detail="attachment_target_not_owned")
     if paste_request.require_interactive_relay and not is_target_interactive(target):
         raise HTTPException(status_code=409, detail="Terminal relay is read-only or not attached")
     try:
@@ -456,7 +434,6 @@ async def paste_session_attachment(
             target=target,
             attachment_id=attachment_id,
             request=paste_request,
-            send_target=principal.pane_id if principal is not None else None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -556,14 +533,7 @@ def spawn_session_endpoint(
 
 @router.delete("/sessions/{target}")
 def kill_session_endpoint(
-    request: Request,
     target: str,
     cleanup_worktree: bool = False,
 ):
-    session = getattr(request.state, "authorized_pane_session", None)
-    if session is not None:
-        if not pane_session_is_current(session):
-            raise HTTPException(403, detail={"code": "admin_required"})
-        return kill_session(session_name=session.session_name, cleanup_worktree=cleanup_worktree,
-                            authorized_session=session)
     return kill_session(session_name=target, cleanup_worktree=cleanup_worktree)
