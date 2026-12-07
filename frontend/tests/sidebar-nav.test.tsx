@@ -273,6 +273,39 @@ describe('sidebar sections', () => {
     expect(requested(collapsed.requests, /\/operations$/)).toBe(0)
   })
 
+  it('auto-opened harness shows only the active leaf until expanded', async () => {
+    const { requests } = serve()
+    show('/harnesses/codex-cli/skills')
+    await settle()
+    const leaves = () => Array.from(document.getElementById('nav-harness-codex-cli')!.querySelectorAll('a')).map((link) => link.getAttribute('href'))
+    expect(chevron('Codex CLI')).toHaveAttribute('aria-expanded', 'false')
+    expect(leaves()).toEqual(['/harnesses/codex-cli/skills']) // the route's page only, from the route
+    expect(within(nav()).getByRole('link', { name: 'Skills' })).toHaveAttribute('aria-current', 'page')
+    expect(requested(requests, /\/operations$/)).toBe(0) // no catalog read for a harness the route opened
+    act(() => go('/harnesses/codex-cli/not-a-surface')); await settle()
+    expect(leaves()).toEqual([])
+    act(() => go('/harnesses/codex-cli')); await settle()
+    expect(leaves()).toEqual([]) // the harness page itself has no active page
+    act(() => go('/harnesses/codex-cli/skills')); await settle()
+
+    fireEvent.click(chevron('Codex CLI')); await settle()
+    expect(chevron('Codex CLI')).toHaveAttribute('aria-expanded', 'true')
+    expect(localStorage.getItem(OPEN_KEY)).toContain('/harnesses/codex-cli') // kept like other manual open state
+    expect(requested(requests, 'providers/codex-cli/operations')).toBe(1)
+    const pages = { hrefs: [] as string[] }
+    function Pages() {
+      const { catalog } = useProviderOperations('codex-cli')
+      useEffect(() => {
+        const metadata = providers.find((provider) => provider.id === 'codex-cli') as unknown as AgentProviderStatus
+        pages.hrefs = catalog ? availablePages('codex-cli', metadata, catalog).map((page) => `/harnesses/codex-cli/${page.surface}`) : []
+      })
+      return null
+    }
+    render(<Pages />); await settle()
+    expect(pages.hrefs.length).toBeGreaterThan(1)
+    expect(leaves()).toEqual(pages.hrefs) // expanded: every available page
+  })
+
   it('collapsed menu opens on Enter and closes on Escape', async () => {
     serve()
     show('/', true)

@@ -40,7 +40,14 @@ function useOpenState(): OpenState {
     setStored(next)
     writeNavOpen(next)
   }, [isOpen, stored, pathname])
-  return { isOpen, toggle }
+  // A harness's full page list shows only when the viewer expanded it; the route alone shows only its active page.
+  const isManual = useCallback((key: string) => stored.includes(key), [stored])
+  const toggleManual = useCallback((key: string) => {
+    const next = stored.includes(key) ? stored.filter((item) => item !== key) : [...stored, key]
+    setStored(next)
+    writeNavOpen(next)
+  }, [stored])
+  return { isOpen, toggle, isManual, toggleManual }
 }
 
 export function Sidebar() {

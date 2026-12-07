@@ -11,7 +11,7 @@ import { apiClient } from '@/lib/api'
 import type { CampaignListResponse, CampaignRow } from '@/types/factory'
 import { harnesses } from '@/features/factory/filterHelpers'
 import { availablePages } from '@/features/harnesses/harnessPages'
-import { surfaceName } from '@/features/harnesses/surfaceCatalog'
+import { surfaceInfo, surfaceName } from '@/features/harnesses/surfaceCatalog'
 import type { AgentProviderId } from '@/types/providers'
 import { activeHref, fixedChildren, linkClass, teamRows, type NavChild, type NavEntry, type NavRow as Row, type NavSource, type NavViewer } from './navTable'
 
@@ -72,7 +72,7 @@ function useSourceRows(source: NavSource | null, wanted: boolean): Row[] {
   return []
 }
 
-export type OpenState = { isOpen: (key: string) => boolean; toggle: (key: string) => void }
+export type OpenState = { isOpen: (key: string) => boolean; toggle: (key: string) => void; isManual: (key: string) => boolean; toggleManual: (key: string) => void }
 
 /** A section of the nav: today's link, a chevron, and its children inline, or in a menu when the sidebar shows icons only. */
 export function SidebarSection({ entry, collapsed, iconOnly, nav, viewer }: { entry: NavEntry; collapsed: boolean; iconOnly: boolean; nav: OpenState; viewer: NavViewer }) {
@@ -117,28 +117,45 @@ function ChildLink({ row, active, onSelect }: { row: Row; active: boolean; onSel
   </Link>
 }
 
-/** A harness, with its own pages as a third level while it is expanded. Its catalog is read only then. */
+/** The page of a harness that the route names, from the route alone: ``/harnesses/:id/:surface`` and deeper. A surface
+ * the catalog of surfaces does not know gives none, and so does the harness page itself. */
+function routeLeaf(id: AgentProviderId, pathname: string): NavChild | null {
+  const prefix = `/harnesses/${id}/`
+  if (!pathname.startsWith(prefix)) return null
+  const surface = pathname.slice(prefix.length).split('/')[0]
+  if (!(surface in surfaceInfo)) return null
+  const label = surfaceName(id, surface)
+  return label ? { label, href: `${prefix}${surface}` } : null
+}
+
+/** A harness, with its own pages as a third level. The route alone shows only its active page, without a catalog
+ * read. When the viewer expands the harness, its catalog is read and every available page shows; until the catalog
+ * arrives, only the active page. */
 function HarnessRow({ row, active, nav }: { row: Row & { harness: AgentProviderId }; active: boolean; nav: OpenState }) {
-  const open = nav.isOpen(row.href)
+  const { pathname } = useLocation()
+  const expanded = nav.isManual(row.href)
+  const leaf = routeLeaf(row.harness, pathname)
   const id = `nav-harness-${row.harness}`
   return <>
     <div className="flex items-center gap-1">
       <ChildLink row={row} active={active} />
-      <button type="button" className={cn(chevronClass, 'h-9 w-7')} aria-label={`${open ? 'Collapse' : 'Expand'} ${row.label}`} aria-expanded={open} aria-controls={id} onClick={() => nav.toggle(row.href)}>
-        <ChevronRight className={cn('h-3.5 w-3.5 transition-transform', open && 'rotate-90')} aria-hidden="true" />
+      <button type="button" className={cn(chevronClass, 'h-9 w-7')} aria-label={`${expanded ? 'Collapse' : 'Expand'} ${row.label}`} aria-expanded={expanded} aria-controls={id} onClick={() => nav.toggleManual(row.href)}>
+        <ChevronRight className={cn('h-3.5 w-3.5 transition-transform', expanded && 'rotate-90')} aria-hidden="true" />
       </button>
     </div>
-    <ul id={id} hidden={!open} className="space-y-0.5 pl-4">{open && <HarnessPages id={row.harness} />}</ul>
+    <ul id={id} hidden={!expanded && !leaf} className="space-y-0.5 pl-4">
+      {expanded ? <HarnessPages id={row.harness} leaf={leaf} /> : leaf && <li><ChildLink row={leaf} active /></li>}
+    </ul>
   </>
 }
 
-function HarnessPages({ id }: { id: AgentProviderId }) {
+function HarnessPages({ id, leaf }: { id: AgentProviderId; leaf: NavChild | null }) {
   const { pathname, search } = useLocation()
   const metadata = useOptionalProviderContext()?.providers.find((provider) => provider.id === id)
   const { catalog } = useProviderOperations(id)
-  if (!catalog) return null
-  const pages: NavChild[] = availablePages(id, metadata, catalog)
-    .map((page) => ({ label: surfaceName(id, page.surface) ?? page.info.name, href: `/harnesses/${id}/${page.surface}` }))
+  const pages: NavChild[] = catalog
+    ? availablePages(id, metadata, catalog).map((page) => ({ label: surfaceName(id, page.surface) ?? page.info.name, href: `/harnesses/${id}/${page.surface}` }))
+    : leaf ? [leaf] : []
   const current = activeHref(pages, pathname, new URLSearchParams(search))
   return <>{pages.map((page) => <li key={page.href}><ChildLink row={page} active={current === page.href} /></li>)}</>
 }
