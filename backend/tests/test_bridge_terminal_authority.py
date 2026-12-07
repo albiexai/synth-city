@@ -1,6 +1,7 @@
 """Terminal grants never turn read-only access into pane input."""
 
 from dataclasses import replace
+from urllib.parse import quote
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,7 +16,7 @@ from app.main import app
 from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.cc_bridge import router as cc_bridge
 from app.models.database import AgentPaneBinding, MailAgentSession, MailTeamMember
-from app.services.agent_bridge import spawn
+from app.services.agent_bridge import discovery, spawn
 from app.services.agent_mail_service import agent_mail_service
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.utils import peer_process
@@ -365,3 +366,55 @@ async def test_relay_echoes_validated_websocket_subprotocol_before_starting_pty(
         await relay.run(websocket, subprotocol="deck-terminal.validated-token")
 
     assert websocket.selected_subprotocol == "deck-terminal.validated-token"
+
+
+@pytest.fixture
+def fake_panes(monkeypatch):
+    """#2186: discovery lists one agent pane; capture records every target it is called with. No tmux runs."""
+    captured = []
+
+    def capture(target):
+        captured.append(target)
+        return f"screen of {target}"
+
+    monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [{"tmux_target": "deck:0.0", "pane_id": "%3"}])
+    monkeypatch.setattr(agent_bridge, "capture_pane_preview", capture)
+    monkeypatch.setattr(cc_bridge, "capture_pane_preview", capture)
+    return captured
+
+
+async def _preview(namespace: str, target: str):
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.get(f"/api/v1/{namespace}/sessions/{quote(target, safe='')}/preview")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+async def test_preview_refuses_undiscovered_target(namespace, fake_panes):
+    # A pane that exists on the tmux server (a shell, another user's session) but is not a discovered agent pane.
+    response = await _preview(namespace, "private:1.0")
+    assert (response.status_code, response.json()["detail"]) == (404, "session_not_found")
+    assert fake_panes == []
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+async def test_preview_allows_discovered_session(namespace, fake_panes):
+    response = await _preview(namespace, "deck:0.0")
+    assert response.status_code == 200
+    assert response.json() == {"target": "deck:0.0", "content": "screen of deck:0.0"}
+    assert fake_panes == ["deck:0.0"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("target", ["deck", "deck:0", "deck:0.0.1", "deck:0.0:1", "deck:0.0 ", "%3"])
+async def test_preview_target_suffix_refused(namespace, target, fake_panes):
+    # Only the exact discovered target: tmux would resolve each of these forms to some pane.
+    response = await _preview(namespace, target)
+    assert (response.status_code, response.json()["detail"]) == (404, "session_not_found")
+    assert fake_panes == []

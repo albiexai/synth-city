@@ -23,7 +23,7 @@ from app.models.schemas import (
 from app.config import settings
 from app.api.v1.deps import authorize_admin, route_mail_session
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
-from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
+from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions, is_discovered_target
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
 from app.services.agent_bridge.spawn import kill_session, spawn_session
 from app.services.bridge_terminal_tokens import (
@@ -305,6 +305,8 @@ async def list_sessions(
 
 @router.get("/sessions/{target:path}/preview")
 def get_session_preview(target: str):
+    if not is_discovered_target(target):
+        raise HTTPException(status_code=404, detail="session_not_found")
     content = capture_pane_preview(target)
     if not content:
         raise HTTPException(status_code=404, detail="Could not capture pane")

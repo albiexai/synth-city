@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import authorize_admin
 from app.database import get_db
+from app.services.agent_bridge.discovery import is_discovered_target
 from app.services.cc_bridge.discovery import discover_cc_sessions, capture_pane_preview
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import (
@@ -42,7 +43,9 @@ def list_sessions():
 
 @router.get("/sessions/{target:path}/preview")
 def get_session_preview(target: str):
-    """Get a capture-pane text snapshot of a tmux session."""
+    """Get a capture-pane text snapshot of a discovered agent session."""
+    if not is_discovered_target(target):
+        raise HTTPException(status_code=404, detail="session_not_found")
     content = capture_pane_preview(target)
     if not content:
         raise HTTPException(status_code=404, detail="Could not capture pane")

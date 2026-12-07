@@ -151,6 +151,11 @@ def discover_agent_sessions(provider_id: str | None = None) -> list[dict[str, An
     return sessions
 
 
+def is_discovered_target(target: str) -> bool:
+    """#2186: true only for the exact tmux target of a pane the session list discovers (no prefix, suffix or pane id)."""
+    return any(session.get("tmux_target") == target for session in discover_agent_sessions())
+
+
 def capture_pane_preview(target: str) -> str:
     """Capture the current visible content of a tmux pane."""
     try:
