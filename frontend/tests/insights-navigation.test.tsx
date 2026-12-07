@@ -42,7 +42,8 @@ describe("the Insights entry in the main navigation", () => {
     await settle();
     expect(within(nav()).getByRole("link", { name: "Insights" })).toHaveAttribute("href", "/insights");
     expect(within(nav()).queryByRole("link", { name: "Audit" })).not.toBeInTheDocument();
-    expect(within(nav()).getAllByRole("link")).toHaveLength(9);
+    // The top-level entries carry an aria-label; the links of an open section (#2169) do not.
+    expect(within(nav()).getAllByRole("link").filter((link) => link.hasAttribute("aria-label"))).toHaveLength(9);
   });
 
   it.each(["/insights/retrospectives", "/insights/audit"])("is the current page on %s", async (path) => { // invariant

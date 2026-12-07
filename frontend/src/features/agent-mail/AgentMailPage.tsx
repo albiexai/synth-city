@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { BookOpen, Inbox, KeyRound, Mail, MessageSquarePlus, Plug, Terminal, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiHttpError } from '@/lib/api'
@@ -92,7 +92,14 @@ export function AgentMailPage() {
   const [installStatus, setInstallStatus] = useState<AgentMailInstallStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [installLoading, setInstallLoading] = useState(true)
-  const [activeTab, setActiveTab] = useState('team')
+  // The tab lives in the URL, so the sidebar can link to it. Other query parameters stay.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeTab = searchParams.get('tab') === 'conversations' ? 'conversations' : 'team'
+  const setActiveTab = useCallback((tab: string) => setSearchParams((current) => {
+    const next = new URLSearchParams(current)
+    next.set('tab', tab)
+    return next
+  }, { replace: true }), [setSearchParams])
   const [teamSearch, setTeamSearch] = useState('')
   const [teamStatus, setTeamStatus] = useState<TeamStatusFilter>('all')
   const [conversationSearch, setConversationSearch] = useState('')
