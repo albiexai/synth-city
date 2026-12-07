@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, NavLink, useLocation } from 'react-router-dom'
-import { PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import { PanelLeftClose, PanelLeftOpen, Search } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSidebar } from '@/contexts/SidebarContext'
 import { linkClass, navTable, readNavOpen, writeNavOpen, type NavViewer } from './navTable'
 import { SidebarSection, type OpenState } from './SidebarSection'
 import { recentLabel, recentPathOf, recentPaths, subscribeRecent } from './recentPages'
+import { isMacPlatform, openSwitcher } from './quickSwitcherSearch'
 
 // N1 sets no ``visible`` predicate; the sign-in items give the viewer a role.
 const viewer: NavViewer = { role: null }
@@ -75,8 +76,14 @@ export function Sidebar() {
   const { collapsed, setCollapsed } = useSidebar()
   const wide = useWide()
   const nav = useOpenState()
+  const [shortcut] = useState(() => isMacPlatform() ? '⌘K' : 'Ctrl K')
   return <aside className={cn('flex shrink-0 flex-col border-r bg-background w-14 md:relative', collapsed ? 'md:w-14' : 'md:w-60')}>
-    <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto p-2">{navTable.filter((entry) => entry.visible?.(viewer) ?? true).map((entry) => entry.children
+    <div className="px-2 pt-2">{collapsed || !wide
+      ? <button type="button" aria-label="Go to…" title="Go to…" onClick={openSwitcher} className="flex min-h-11 w-full items-center justify-center rounded p-2 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-inset"><Search className="h-4 w-4" /></button>
+      : <button type="button" onClick={openSwitcher} className="flex min-h-9 w-full items-center gap-2 rounded-md border bg-background px-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-inset">
+        <Search className="h-4 w-4 shrink-0" /><span className="flex-1 text-left">Go to…</span><kbd className="rounded border px-1 font-sans text-xs">{shortcut}</kbd>
+      </button>}</div>
+    <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto p-2">{navTable.filter((entry) => !entry.switcherOnly && (entry.visible?.(viewer) ?? true)).map((entry) => entry.children
       ? <SidebarSection key={entry.href} entry={entry} collapsed={collapsed} iconOnly={collapsed || !wide} nav={nav} viewer={viewer} />
       : <NavLink key={entry.href} title={entry.label} aria-label={entry.label} to={entry.href} end={entry.end} className={linkClass}><entry.icon className="h-4 w-4 shrink-0" />{!collapsed && <span className="hidden md:inline">{entry.label}</span>}</NavLink>)}</nav>
     {!collapsed && wide && <RecentPages />}
