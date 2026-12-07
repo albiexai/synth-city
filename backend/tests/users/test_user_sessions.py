@@ -311,6 +311,29 @@ async def test_key_is_checked_before_mail_on_a_mixed_authority_route(client, use
     assert refusal(result) == (401, "session_token_invalid")
 
 
+async def test_mail_session_with_wrong_key_unchanged_signin_off(client, user_store, signin_config, monkeypatch):
+    monkeypatch.setattr(signin_config, "github_oauth_client_id", "")
+    assert (await client.get(f"{AUTH}/status")).json()["signin_enabled"] is False
+
+    mail_token = "synthetic-signin-off-mail-capability"
+    async with user_store.begin() as db:
+        member = MailTeamMember(identity_key="test-member", display_name="Test member", repo_id="fixture",
+                                repo_path="/fixture", repo_name="fixture")
+        db.add(member)
+        await db.flush()
+        db.add(MailAgentSession(
+            member_id=member.id, source="mcp", session_key="fixture-session", mailbox_status="connected",
+            capability_token_hash=agent_mail_service.hash_capability_token(mail_token),
+        ))
+
+    url = "/api/v1/agent-teams/github-work-items/-1/retry"
+    mail_headers = {"X-Synth-City-Session-Token": mail_token}
+    wrong_key = {"X-Synth-City-Operator-Token": "synthetic-wrong-director-key"}
+    control = await client.post(url, headers=mail_headers, json={})
+    result = await client.post(url, headers=mail_headers | wrong_key, json={})
+    assert refusal(control) == refusal(result) == (404, "GitHub work item not found")
+
+
 async def test_member_cannot_revoke_others_sessions(client, user_store):
     _, first, first_headers = await issue_session(user_store, "member")
     _, other, other_headers = await issue_session(user_store, "other")
