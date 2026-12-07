@@ -1,7 +1,8 @@
 """Resolve user authority through the current credential sources."""
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from fastapi import HTTPException, Request
@@ -17,6 +18,10 @@ class Principal:
     role: Literal["admin", "member"]
     credential: Literal["emergency_key"]
     via: str
+    is_bootstrap_operator: bool = field(default=False, compare=False, repr=False)
+
+
+current_principal: ContextVar[Principal | None] = ContextVar("current_principal", default=None)
 
 
 PrincipalSource = Callable[[Request, AsyncSession], Awaitable[Principal | None]]
@@ -30,7 +35,8 @@ async def operator_key_source(request: Request, db: AsyncSession) -> Principal |
     except HTTPException:
         return None
     context = await operator_write_context(origin=request.headers.get("origin"), x_synth_city_session_token=None, db=db)
-    return Principal(await bootstrap_user_id(db), "admin", "emergency_key", context["via"])
+    return Principal(await bootstrap_user_id(db), "admin", "emergency_key", context["via"],
+                     is_bootstrap_operator=True)
 
 
 PRINCIPAL_SOURCES: list[PrincipalSource] = [operator_key_source]

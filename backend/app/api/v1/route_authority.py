@@ -413,21 +413,21 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("DELETE", "/cc-bridge/sessions/{target}"): Authority("admin", (("pane", "target"),)),
 
     # agent bridge
-    ("GET", "/agent-bridge/token"): Authority("team_director", (("pane", "target"),), inline=True),
+    ("GET", "/agent-bridge/token"): Authority("admin", (("pane", "target"),), inline=True),
     ("WEBSOCKET", "/agent-bridge/sessions/{target}/terminal"): Authority(
-        "team_director", (("pane", "target"),), inline=True,
+        "admin", (("pane", "target"),), inline=True,
     ),
     ("POST", "/agent-bridge/sessions/{target}/attachments"): Authority(
         "agent_or_team_director", (("pane", "target"),), reason="authorized by an attachment ticket issued to the principal", inline=True,
     ),
     ("POST", "/agent-bridge/sessions/{target}/attachments/{attachment_id}/paste"): Authority(
-        "agent_or_team_director", (("pane", "target"),),
+        "admin", (("pane", "target"),),
     ),
     ("DELETE", "/agent-bridge/sessions/{target}/attachments/{attachment_id}"): Authority(
         "agent_or_team_director", (("pane", "target"),), reason="authorized by an attachment ticket issued to the principal", inline=True,
     ),
     ("POST", "/agent-bridge/sessions"): Authority("agent_or_team_director"),
-    ("DELETE", "/agent-bridge/sessions/{target}"): Authority("team_director", (("pane", "target"),)),
+    ("DELETE", "/agent-bridge/sessions/{target}"): Authority("admin", (("pane", "target"),)),
 
     # providers
     ("POST", "/providers/{provider_id}/mcp"): _SETTINGS,

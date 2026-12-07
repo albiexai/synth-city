@@ -1651,6 +1651,8 @@ class FactoryAuditEvent(Base):
     actor_member_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     actor_session_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     actor_reference: Mapped[str | None] = mapped_column(String, nullable=True)
+    actor_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True)
     # #945: how an operator-key write reached the server (ui, mail_tool or api); empty for older events.
     via: Mapped[str | None] = mapped_column(String, nullable=True)
 

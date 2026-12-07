@@ -1,5 +1,6 @@
 """Resolve the resources named by a route to their current team."""
 
+import asyncio
 from collections.abc import Mapping
 from typing import Annotated
 
@@ -11,6 +12,7 @@ from app.api.v1.route_authority import TargetKind
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
+    AgentPaneBinding,
     Campaign,
     CampaignDesignFinding,
     CampaignDesignReview,
@@ -19,6 +21,7 @@ from app.models.database import (
     GithubWorkspace,
     TeamGithubScope,
 )
+from app.utils import peer_process
 
 # Match the route handlers' integer validation before applying the database ID bounds.
 _ROUTE_ID = TypeAdapter(Annotated[int, Field(ge=1, le=2**63 - 1)])
@@ -48,7 +51,15 @@ _TEAM_QUERIES = {
 
 
 async def team_for(db: AsyncSession, kind: TargetKind, raw: str) -> int | None:
-    """Look up a team using the target's live binding. Pane lookup is deferred to Task 8."""
+    """Look up a team using the target's live binding."""
+    if kind == "pane":
+        panes = await asyncio.to_thread(peer_process.list_tmux_panes)
+        matches = {(pane.pane_id, pane.pid, pane.dead): pane for pane in panes if raw in (pane.target, pane.pane_id)}
+        if len(matches) != 1:
+            return None
+        pane = next(iter(matches.values()))
+        start = peer_process.live_tmux_pane_start(pane)
+        return await _pane_team(db, pane.pid, start) if start is not None else None
     statement = _TEAM_QUERIES.get(kind)
     if statement is None:
         return None
@@ -57,6 +68,13 @@ async def team_for(db: AsyncSession, kind: TargetKind, raw: str) -> int | None:
     except ValidationError:
         return None
     return await db.scalar(statement, {"target_id": target_id})
+
+
+async def _pane_team(db: AsyncSession, pid: int, start: str) -> int | None:
+    return await db.scalar(
+        _PRESET.join(AgentPaneBinding, AgentPaneBinding.preset_id == AgentTeamPreset.id)
+        .where(AgentPaneBinding.pane_pid == pid, AgentPaneBinding.pane_proc_start == start)
+    )
 
 
 async def team_for_route(

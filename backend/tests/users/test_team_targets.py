@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.database import Base
 from app.models.database import (
+    AgentPaneBinding,
     AgentTeamPreset,
     AgentTeamSlot,
     Campaign,
@@ -19,6 +20,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services.team_targets import team_for, team_for_route
+from app.utils import peer_process
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
@@ -96,8 +98,15 @@ async def test_largest_supported_id(db):
     assert await team_for(db, "preset", str(last_id)) == last_id
 
 
-async def test_pane_resolution_is_deferred(db, targets):
-    assert await team_for(db, "pane", "%1") is None
+@pytest.mark.parametrize(("stat", "expected"), [((1, "10"), 1), ((1, "11"), None), (None, None)])
+async def test_pane_resolution_requires_the_live_process_binding(db, targets, monkeypatch, stat, expected):
+    db.add(AgentPaneBinding(preset_id=1, pane_pid=100, pane_proc_start="10", tmux_target="other:0.0"))
+    await db.flush()
+    monkeypatch.setattr(peer_process, "_run_tmux", lambda *_: "$1\tdeck\t0.0\t%1\t100\t0\n")
+    monkeypatch.setattr(peer_process, "read_proc_stat", lambda _: stat)
+    assert await team_for(db, "pane", "%1") == expected
+    assert await team_for(db, "pane", "deck:0.0") == expected
+    assert await team_for(db, "pane", "other:0.0") is None
     assert await team_for_route(
         db, (("preset", "preset_id"), ("pane", "target")), {"preset_id": "1", "target": "1"},
     ) is None

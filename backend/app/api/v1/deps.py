@@ -1,6 +1,7 @@
 """Shared route dependencies for capability-token enforcement."""
 
 import hmac
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, AsyncIterator, Optional
 
@@ -284,18 +285,23 @@ async def enforce_director_access_path(
     })
 
 
+async def _uses_operator_key(request: Request, principal: "Principal") -> bool:
+    if principal.role != "admin" or principal.credential != "emergency_key":
+        return False
+    try:
+        await require_operator(request.headers.get("x-synth-city-operator-token"))
+    except HTTPException:
+        return False
+    return True
+
+
 async def _is_team_director(
     request: Request, db: AsyncSession, principal: "Principal", team_id: int | None,
 ) -> bool:
     if team_id is None:
         return principal.role == "admin"
-    if principal.role == "admin" and principal.credential == "emergency_key":
-        try:
-            await require_operator(request.headers.get("x-synth-city-operator-token"))
-        except HTTPException:
-            pass
-        else:
-            return True
+    if await _uses_operator_key(request, principal):
+        return True
     return await db.get(TeamDirector, (team_id, principal.user_id)) is not None
 
 
@@ -329,10 +335,14 @@ async def _authorize_user_route(
     if holder in {"team_director", "agent_or_team_director"}:
         parameters = dict(request.query_params)
         parameters.update((name, str(value)) for name, value in request.path_params.items())
-        team_id = await team_for_route(db, authority.targets, parameters)
-        admin_override = authority.allow_admin_without_directorship and principal.role == "admin"
-        if not admin_override and not await _is_team_director(request, db, principal, team_id):
-            raise HTTPException(403, detail={"code": "not_team_director"})
+        if authority.targets == (("pane", "target"),) and await _uses_operator_key(request, principal):
+            # Existing operator calls do not depend on the native pane inventory.
+            pass
+        else:
+            team_id = await team_for_route(db, authority.targets, parameters)
+            admin_override = authority.allow_admin_without_directorship and principal.role == "admin"
+            if not admin_override and not await _is_team_director(request, db, principal, team_id):
+                raise HTTPException(403, detail={"code": "not_team_director"})
 
     if authority.confirm is not None:
         try:
@@ -349,14 +359,21 @@ def _user_authority_dependency(authority: Authority):
         request: Request,
         context: dict = Depends(operator_write_context),
         db: AsyncSession = Depends(get_db),
-    ) -> "Principal | MailAgentSession | None":
-        return await _authorize_user_route(request, db, authority, context)
+    ) -> "AsyncIterator[Principal | MailAgentSession | None]":
+        identity = await _authorize_user_route(request, db, authority, context)
+        with _audit_principal(identity):
+            yield identity
 
     return dependency
 
 
 def require_admin(confirm: str | None = None):
     return _user_authority_dependency(Authority("admin", confirm=confirm))
+
+
+async def authorize_admin(request: Request, db: AsyncSession) -> None:
+    """Apply admin authority inside handlers that gate only a specific operation."""
+    await _authorize_user_route(request, db, Authority("admin"))
 
 
 def require_director_action(confirm: str | None = None):
@@ -380,11 +397,18 @@ def require_mail_session_or_team_director(targets: tuple[tuple[TargetKind, str],
     return _user_authority_dependency(Authority("agent_or_team_director", targets))
 
 
-async def require_route_authority(
-    request: HTTPConnection,
-    db: AsyncSession = Depends(get_db),
-) -> "Principal | MailAgentSession | None":
-    """Apply the table entry for a mounted route before its handler runs."""
+@contextmanager
+def _audit_principal(identity: "Principal | MailAgentSession | None"):
+    from app.services.principal import Principal, current_principal
+
+    token = current_principal.set(identity if isinstance(identity, Principal) else None)
+    try:
+        yield
+    finally:
+        current_principal.reset(token)
+
+
+async def _table_authority(request: HTTPConnection, db: AsyncSession) -> "Principal | MailAgentSession | None":
     if not isinstance(request, Request):
         # Terminal WebSockets enforce their tickets inline.
         return None
@@ -401,6 +425,16 @@ async def require_route_authority(
     identity = await _authorize_user_route(request, db, authority)
     request.state.route_authority_identity = identity
     return identity
+
+
+async def require_route_authority(
+    request: HTTPConnection,
+    db: AsyncSession = Depends(get_db),
+) -> "AsyncIterator[Principal | MailAgentSession | None]":
+    """Apply the table guard and attribute audit events during the request."""
+    identity = await _table_authority(request, db)
+    with _audit_principal(identity):
+        yield identity
 
 
 def route_authority_identity(request: Request) -> "Principal | MailAgentSession | None":
