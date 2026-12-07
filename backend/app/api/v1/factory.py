@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.database import get_db
 from app.api.v1.deps import factory_read_visibility, operator_audit_actor, operator_write_context, require_operator
+from app.api.v1.read_authority import require_user_or_legacy_operator
 from app.config import settings
 from app.models import factory_schemas as wire
 from app.models.database import Campaign
@@ -34,6 +35,7 @@ from app.services import campaign_snapshot_service as campaign_snapshots
 from app.services import factory_campaign_list_service as campaign_list_service
 from app.services import factory_projection_service as projections
 from app.services import milestone_state_service
+from app.services.principal import Principal
 from app.services.retro_bottleneck_service import CampaignBottleneckResponse
 from app.services.shared_read_cache import shared_read_cache
 from app.utils.repo_utils import is_primary_github_checkout
@@ -589,10 +591,10 @@ async def list_factory_audit_events(
     item_id: int | None = None,
     occurred_after: datetime | None = None,
     occurred_before: datetime | None = None,
-    _operator: None = Depends(require_operator),
+    identity=Depends(require_user_or_legacy_operator),
     db=Depends(get_db),
 ):
-    """A15/A16/A21/A38: operator-protected paginated audit reads.
+    """A15/A16/A21/A38: paginated audit reads with member team filtering.
 
     ``occurred_after`` and ``occurred_before`` bound the event time (#516). A
     time without a zone is UTC. Without them the read is unchanged.
@@ -607,6 +609,12 @@ async def list_factory_audit_events(
     from app.models.database import FactoryAuditEvent
     from app.models.schemas import FactoryAuditEventPage, FactoryAuditEventRead
     from app.services.factory_audit_service import current_context_key as _current_key
+
+    if isinstance(identity, Principal) and identity.role == "member":
+        # An empty explicit key must not suppress resolution of a numeric team.
+        team_context_key = (team_context_key or "").strip() or None
+        if team_id is None and team_context_key is None:
+            raise HTTPException(403, detail={"code": "admin_required"})
 
     # C05/R01: current-ID filters resolve the active key of the current
     # resource lifetime. The read never allocates a key and performs no write.

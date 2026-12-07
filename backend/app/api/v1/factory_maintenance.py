@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import operator_audit_actor, operator_write_context, require_operator
+from app.api.v1.read_authority import require_user_or_legacy_operator
 from app.database import get_db
 from app.models.api_model import format_utc_time
 from app.models.database import GithubAcceptedSourceImport, GithubMaintenanceEvent, GithubOwnerObservationPause, GithubWorkItem, TeamGithubScope
@@ -23,6 +24,7 @@ from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
 from app.services.owner_observation_pause import resume_observation_pause
 from app.services.maintenance_operations import digest
+from app.services.principal import Principal
 from typing import Literal
 
 router = APIRouter()
@@ -74,9 +76,14 @@ async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedIte
 
 @router.get("/presets/{preset_id}/terminal-revisions")
 async def terminal_revisions(preset_id: int, response: Response,
-                             _operator=Depends(require_operator), db: AsyncSession = Depends(get_db)):
+                             identity=Depends(require_user_or_legacy_operator), db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return await terminal_revision_report(db, preset_id)
+    report = await terminal_revision_report(db, preset_id)
+    if isinstance(identity, Principal) and identity.role == "member":
+        for revision in report["revisions"]:
+            revision.pop("context_sha256")
+            revision["details_redacted"] = True
+    return report
 
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/terminal-revisions/{revision_id}/reconcile")
