@@ -335,6 +335,8 @@ async def test_web_flow_binds_existing_legacy_login_once(web, user_store, monkey
         (200, {"error": "redirect_uri_mismatch"}, (503, "signin_misconfigured")),
         (200, {"error": "unsupported_grant_type"}, (503, "signin_misconfigured")),
         (503, {"error": "synthetic-upstream-detail"}, (502, "github_unavailable")),
+        (400, {"error": "invalid_grant"}, (400, "github_code_invalid")),  # #2185: a PKCE mismatch
+        (400, {"error": "synthetic-upstream-detail"}, (502, "github_unavailable")),
     ],
 )
 async def test_github_error_is_502_without_detail(web, user_store, upstream, body, expected):
@@ -345,10 +347,11 @@ async def test_github_error_is_502_without_detail(web, user_store, upstream, bod
     assert body["error"] not in result.text
     async with user_store() as db:
         event = await db.scalar(select(FactoryAuditEvent))
-        if upstream == 200:
+        if expected[1] != "github_unavailable":
             assert body["error"] in event.sanitized_reason
         else:
             assert event.sanitized_reason == "github_unavailable"
+        assert await db.scalar(select(UserSession.id)) is None
     assert provider.calls == [("POST", "/login/oauth/access_token")]
 
 

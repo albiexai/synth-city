@@ -28,6 +28,8 @@ _NONCE = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
 _STATE_PAYLOAD = re.compile(r"[A-Za-z0-9_-]{1,512}")
 _MISCONFIGURED = {"incorrect_client_credentials", "redirect_uri_mismatch", "unsupported_grant_type"}
+# GitHub answers a code it rejects with HTTP 200 bad_verification_code, and a PKCE mismatch with HTTP 400 invalid_grant.
+_CODE_INVALID = {"bad_verification_code", "invalid_grant"}
 
 
 class SigninError(Exception):
@@ -88,14 +90,17 @@ async def exchange_web_code(code: str, verifier: str) -> str:
                     "redirect_uri": _redirect_uri(), "code": code, "code_verifier": verifier,
                 },
             )
-            response.raise_for_status()
-            data = response.json()
+            data = response.json() if response.status_code == 400 else None
+            # #2185: only a 400 invalid_grant is read; every other failure status stays unavailable.
+            if not (isinstance(data, dict) and data.get("error") == "invalid_grant"):
+                response.raise_for_status()
+                data = response.json()
     except (httpx.HTTPError, ValueError):
         raise SigninError(502, "github_unavailable") from None
     if not isinstance(data, dict):
         raise SigninError(502, "github_unavailable")
     error = data.get("error")
-    if error == "bad_verification_code":
+    if isinstance(error, str) and error in _CODE_INVALID:
         raise SigninError(400, "github_code_invalid", error)
     if isinstance(error, str) and error in _MISCONFIGURED:
         raise SigninError(503, "signin_misconfigured", error)
