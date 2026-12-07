@@ -10,11 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth_sessions import UserIdentity, require_signin_configured
 from app.database import get_db
 from app.services.factory_audit_service import record_observation
+from app.services.github_device_signin import SigninStartLimiter
 from app.services.github_signin import (
     SigninError, complete_signin, exchange_web_code, start_web_signin, verify_web_state,
 )
 
 router = APIRouter(prefix="/auth/github/web", dependencies=[Depends(require_signin_configured)])
+_start_limiter = SigninStartLimiter()
 
 
 class WebStart(BaseModel):
@@ -29,8 +31,9 @@ class WebSession(BaseModel):
 
 
 @router.post("/start")
-async def start(payload: WebStart) -> dict[str, str]:
+async def start(payload: WebStart, request: Request) -> dict[str, str]:
     try:
+        _start_limiter.acquire(request.client.host if request.client is not None else "")
         return start_web_signin(payload.nonce, payload.code_challenge, payload.select_account)
     except SigninError as exc:
         raise HTTPException(exc.status, detail=exc.code) from None

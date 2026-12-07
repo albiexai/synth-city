@@ -1054,6 +1054,22 @@ class UserSession(Base):
     user_agent: Mapped[str | None] = mapped_column(String(200))
 
 
+class SigninAttempt(Base):
+    """A short-lived GitHub device authorization keyed by a handle digest."""
+
+    __tablename__ = "signin_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    handle_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    flow: Mapped[str] = mapped_column(String)
+    device_code: Mapped[str | None] = mapped_column(String)
+    interval_seconds: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class TeamDirector(Base):
     """A user's Director assignment for one team."""
 

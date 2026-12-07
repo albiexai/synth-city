@@ -241,6 +241,7 @@ _EXTERNAL_ACTOR_READS = frozenset(
 _MOUNTED_SHIM_TARGETS = {
     settings.api_v1_prefix + path: targets for path, targets in _SHIM_READ_TARGETS.items()
 }
+_AGENT_BRIDGE_TICKET_PATH = settings.api_v1_prefix + "/agent-bridge/token"
 _TEAM_SUMMARY_PATH = settings.api_v1_prefix + "/agent-teams/presets/{preset_id}/summary"
 
 # Use the existing session lifecycle without declaring an eager app-wide
@@ -341,9 +342,9 @@ async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity |
     return identity
 
 
-async def authorize_readonly_ticket(request: Request) -> None:
-    """Apply the user read gate to CC Bridge's inline ticket handler."""
-    if signin_enabled():
+async def authorize_attachment_ticket(request: Request) -> None:
+    """Use the mounted read identity or authenticate a standalone request."""
+    if read_identity(request) is None:
         await _authenticate_read(request, allow_mail=False)
 
 
@@ -367,13 +368,17 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
         # The existing actor dependency, not the header itself, grants access.
         return
 
+    allow_agent = authority == "agent_or_user" and (
+        path != _AGENT_BRIDGE_TICKET_PATH or request.query_params.get("purpose") == "attachment"
+    )
+    shim_read = allow_agent and path in _MOUNTED_SHIM_TARGETS
     actor_only = (
-        path in _MOUNTED_SHIM_TARGETS
+        shim_read
         and "authorization" in request.headers
         and not any(header in request.headers for header in (_MAIL_HEADER, _OPERATOR_HEADER, USER_SESSION_HEADER))
     )
-    identity = None if actor_only else await _authenticate_read(request, allow_mail=authority == "agent_or_user")
-    if path in _MOUNTED_SHIM_TARGETS and (actor_only or isinstance(identity, MailAgentSession)):
+    identity = None if actor_only else await _authenticate_read(request, allow_mail=allow_agent)
+    if shim_read and (actor_only or isinstance(identity, MailAgentSession)):
         identity = await _scope_shim_read(request, path, identity)
     if authority == "admin" and identity != "emergency_key":
         if not isinstance(identity, Principal) or identity.role != "admin":

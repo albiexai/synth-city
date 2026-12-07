@@ -49,6 +49,8 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("DELETE", "/auth/sessions/{id}"): Authority("any_user"),
     ("POST", "/auth/github/web/start"): Authority("open", reason="Start a configured browser sign-in."),
     ("POST", "/auth/github/web/complete"): Authority("open", reason="Validate the signed state before exchanging a browser code."),
+    ("POST", "/auth/github/device/start"): Authority("open", reason="Start a configured device sign-in within its attempt limits."),
+    ("POST", "/auth/github/device/poll"): Authority("open", reason="Poll a live device sign-in by its opaque handle."),
 
     # users
     ("POST", "/users"): Authority("admin", reason="Factory user management."),
