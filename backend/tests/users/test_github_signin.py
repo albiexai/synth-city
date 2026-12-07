@@ -271,7 +271,7 @@ async def test_device_handle_cannot_complete_web_flow(device):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interval,raised", [(15, 15), (None, 10)])
+@pytest.mark.parametrize("interval,raised", [(15, 15), (None, 10), (5, 10), (3, 10)])
 async def test_github_device_slow_down_raises_the_interval(device, user_store, interval, raised):
     client, provider = device
     handle = (await device_start(client))["handle"]
@@ -357,6 +357,25 @@ async def test_github_device_start_disabled_is_audited_without_retaining_reserva
         event = await db.scalar(select(FactoryAuditEvent))
         assert event.sanitized_reason == "client=device signin_misconfigured: device_flow_disabled"
         assert await db.scalar(select(SigninAttempt.id)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri", [
+    "http://oauth.test/login/device",
+    "https://synthetic-user@oauth.test/login/device",
+    "https:///login/device",
+    "https://[::1/login/device",
+])
+async def test_device_start_refuses_unsafe_verification_uri(device, user_store, uri):
+    client, provider = device
+    provider.device_start_body["verification_uri"] = uri
+    response = await client.post(DEVICE_START)
+    assert refusal(response) == (502, "github_unavailable")
+    assert uri not in response.text and FAKE_DEVICE_CODE not in response.text
+    async with user_store() as db:
+        assert await db.scalar(select(SigninAttempt.id)) is None
+        event = await db.scalar(select(FactoryAuditEvent))
+        assert event.sanitized_reason == "client=device github_unavailable"
 
 
 @pytest.mark.asyncio
