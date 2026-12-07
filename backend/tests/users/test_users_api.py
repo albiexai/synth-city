@@ -6,12 +6,13 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.router import router
 from app.config import settings
-from app.database import Base, get_db
+from app.database import Base, _sqlite_columns, _sqlite_migrate_factory_users, get_db
 from app.models.base import configure_sqlite_connection
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, TeamDirector
 from app.services import principal
@@ -92,7 +93,10 @@ async def test_active_user_lifecycle_and_audit(user_client, user_store):
     assert response.status_code == 201
     user = response.json()
     user_id = user["id"]
-    assert user == {"id": user_id, **payload, "is_bootstrap": False}
+    legacy = {"id": user_id, **payload, "is_bootstrap": False}
+    assert user == {
+        **legacy, "github_user_id": None, "github_avatar_url": None, "removed_at": None, "last_signed_in_at": None,
+    }
     assert refusal(await user_client.post(USERS, headers=OPERATOR, json=payload)) == (409, "user_exists")
 
     listing = await user_client.get(USERS)
@@ -103,7 +107,7 @@ async def test_active_user_lifecycle_and_audit(user_client, user_store):
     patched = await user_client.patch(f"{USERS}/{user_id}", headers=OPERATOR,
                                       json={"role": "admin", "display_name": "New name"})
     assert patched.status_code == 200
-    assert patched.json() == {**user, "display_name": "New name", "role": "admin"}
+    assert patched.json() == {**legacy, "display_name": "New name", "role": "admin"}
     assert (await user_client.delete(f"{USERS}/{user_id}", headers=OPERATOR)).status_code == 204
     assert user_id not in {entry["id"] for entry in (await user_client.get(USERS)).json()}
 
@@ -114,6 +118,55 @@ async def test_active_user_lifecycle_and_audit(user_client, user_store):
         for entry in audit:
             assert (entry.actor_kind, entry.via, entry.team_preset_id) == ("operator", "api", None)
             assert f"user {user_id}." in entry.sanitized_reason
+
+
+@pytest_asyncio.fixture
+async def login_migration_db(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'login-upgrade.db'}")
+    event.listen(engine.sync_engine, "connect", lambda conn, _: configure_sqlite_connection(conn))
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("""CREATE TABLE factory_users (
+                id INTEGER PRIMARY KEY, github_login VARCHAR, github_user_id BIGINT,
+                github_avatar_url VARCHAR, removed_at DATETIME, UNIQUE (github_login)
+            )"""))
+            await conn.execute(text(
+                "CREATE TABLE user_ref (id INTEGER PRIMARY KEY REFERENCES factory_users(id) ON DELETE CASCADE)"
+            ))
+            await conn.execute(text(
+                "INSERT INTO factory_users (id, github_login, github_user_id) VALUES (1, 'Alice', 21), (2, 'alice', 22)"
+            ))
+            await conn.execute(text("INSERT INTO user_ref (id) VALUES (1), (2)"))
+            await conn.commit()
+            yield conn
+    finally:
+        await engine.dispose()
+
+
+async def test_login_case_migration_refuses_collisions(login_migration_db):
+    conn = login_migration_db
+    columns = await _sqlite_columns(conn, "factory_users")
+    with pytest.raises(RuntimeError, match="Case-insensitive GitHub login collision: 'Alice', 'alice'"):
+        await _sqlite_migrate_factory_users(conn, columns)
+    assert await _sqlite_columns(conn, "factory_users") == columns
+    rows = (await conn.execute(text("SELECT id, github_login, github_user_id FROM factory_users ORDER BY id"))).all()
+    assert rows == [(1, "Alice", 21), (2, "alice", 22)]
+    assert (await conn.execute(text("SELECT id FROM user_ref ORDER BY id"))).scalars().all() == [1, 2]
+    assert await conn.scalar(text("PRAGMA foreign_keys")) == 1
+
+
+async def test_login_case_migration_ignores_removed(login_migration_db):
+    conn = login_migration_db
+    await conn.execute(text("UPDATE factory_users SET removed_at=CURRENT_TIMESTAMP WHERE id=1"))
+    await _sqlite_migrate_factory_users(conn, await _sqlite_columns(conn, "factory_users"))
+    await _sqlite_migrate_factory_users(conn, await _sqlite_columns(conn, "factory_users"))
+    assert "last_signed_in_at" in await _sqlite_columns(conn, "factory_users")
+    assert (await conn.execute(text("SELECT id FROM user_ref ORDER BY id"))).scalars().all() == [1, 2]
+    assert (await conn.execute(text("PRAGMA foreign_key_check"))).all() == []
+    with pytest.raises(IntegrityError):
+        await conn.execute(text("INSERT INTO factory_users (id, github_login) VALUES (3, 'ALICE')"))
+    await conn.execute(text("UPDATE factory_users SET removed_at=CURRENT_TIMESTAMP WHERE id=2"))
+    await conn.execute(text("INSERT INTO factory_users (id, github_login) VALUES (3, 'Alice')"))
 
 
 @pytest.mark.parametrize(("method", "path", "payload"), [

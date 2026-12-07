@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 SECRET_SETTINGS: frozenset[str] = frozenset({
     "database_url",
     "github_token",
+    "github_oauth_client_secret",
     "github_app_private_key_path",
     "github_app_token_refresh_margin_seconds",
     "github_recovery_only_attempt",
@@ -58,6 +59,9 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "bridge_attachment_max_per_session_per_day",
     "github_app_id",
     "github_app_bot_login",
+    "github_oauth_client_id",
+    "github_oauth_base_url",
+    "synth_city_public_url",
     "github_dispatch_interval_seconds",
     "github_check_signal_grace_seconds",
     "github_owner_registration_grace_seconds",
