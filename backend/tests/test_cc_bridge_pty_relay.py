@@ -185,6 +185,31 @@ async def test_old_relay_does_not_deregister_replacement(monkeypatch):
         pty_relay._active_relays.pop(target, None)
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_pane_bound_relay_keeps_paste_lookup_on_requested_target(monkeypatch):
+    """#2191: tmux attaches by the pane id, and the paste guard still finds the relay by the requested target."""
+    fake_relay_io(monkeypatch)
+    fake_popen = pty_relay.subprocess.Popen
+    commands = []
+
+    def recording_popen(args, **kwargs):
+        commands.append(list(args))
+        return fake_popen(args, **kwargs)
+
+    monkeypatch.setattr(pty_relay.subprocess, "Popen", recording_popen)
+    seen = []
+    websocket = FakeWebSocket(on_receive=lambda: seen.append(
+        (pty_relay.is_target_interactive("deck:0.0"), pty_relay.is_target_interactive("%3"))))
+    relay = pty_relay.PtyRelay("deck:0.0", read_only=False, attach_target="%3")
+
+    await asyncio.wait_for(relay.run(websocket), timeout=1)
+
+    assert commands == [[pty_relay.TMUX_BINARY, "attach-session", "-t", "%3"]]
+    assert seen == [(True, False)]
+    assert "deck:0.0" not in pty_relay._active_relays
+
+
 @pytest.mark.asyncio
 async def test_close_all_relays_waits_off_event_loop():
     relay = pty_relay.PtyRelay("test:shutdown")

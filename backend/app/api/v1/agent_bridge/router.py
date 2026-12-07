@@ -24,6 +24,8 @@ from app.config import settings
 from app.api.v1.deps import authorize_admin, route_mail_session
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions, discovered_pane_id
+from app.services.agent_bridge.terminal_access import attach_binding_ok, authorize_terminal_ticket, discovered_pane
+from app.services.user_sessions import signin_enabled
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
 from app.services.agent_bridge.spawn import kill_session, spawn_session
 from app.services.bridge_terminal_tokens import (
@@ -324,8 +326,12 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
+    binding_required = False
+    if purpose in ("readonly", "interactive") and signin_enabled():
+        # #2191: an authenticated caller and a discovered session; a member also needs a current team-slot binding.
+        binding_required = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
-    return {"token": _terminal_tokens.issue(target, purpose)}
+    return {"token": _terminal_tokens.issue(target, purpose, binding_required=binding_required)}
 
 
 def _is_same_origin_host(origin: str, request_host: str) -> bool:
@@ -369,11 +375,24 @@ async def session_terminal(
         return
 
     token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
-    if mode not in ("readonly", "interactive") or not _terminal_tokens.consume(token, target, mode):
+    grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
+    if grant is None:
         await websocket.close(code=4401, reason="Invalid or expired token")
         return
 
-    relay = PtyRelay(target=target, read_only=mode != "interactive")
+    attach_target = None
+    if signin_enabled():
+        # #2191: with sign-in on, every attach re-checks discovery and, for a member's ticket, the team-slot binding,
+        # then attaches by the discovered pane id.
+        pane = discovered_pane(target)
+        if pane is None:
+            await websocket.close(code=4404, reason="Session not found")
+            return
+        if grant.binding_required and not await attach_binding_ok(pane):
+            await websocket.close(code=4403, reason="Admin required")
+            return
+        attach_target = pane.pane_id
+    relay = PtyRelay(target=target, read_only=mode != "interactive", attach_target=attach_target)
     await relay.run(websocket, subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
 
 

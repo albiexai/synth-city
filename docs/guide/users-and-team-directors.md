@@ -10,7 +10,7 @@ Albiex Synth City records factory users and the Directors of each team. The oper
 | Member | Read factory data and create teams. The creator becomes the team's first Director. |
 | Team Director | Manage the team's roster, launches, campaign and work settings. Add and remove its Directors. |
 
-Team Directors and members can watch terminals read-only. Image paste through Agent Bridge requires admin authorization as well as an attachment ticket. The attachment ticket also authorizes its scoped upload, list and delete operations.
+Team Directors and members can watch terminals read-only. With sign-in on, they can watch only discovered agent sessions bound to a current team slot; sessions started by hand are admin-only, and a terminal shows its tmux session's current window. See [Agent Bridge](/features/agent-bridge#which-sessions-a-terminal-can-open-and-what-it-shows). Image paste through Agent Bridge requires admin authorization as well as an attachment ticket. The attachment ticket also authorizes its scoped upload, list and delete operations.
 
 A current Agent Mail session cannot supply human authority. Sending an operator key together with a current Mail session to a user-authority route returns `403 director_action_not_via_mail`. Routes that explicitly support agent actions retain their separate Mail authority.
 

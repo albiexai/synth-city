@@ -89,6 +89,18 @@ Claude Code and Codex support a launch-time platform choice:
 
 For Codex Bedrock sessions, Albiex Synth City passes a per-session Codex config override for `model_provider = "amazon-bedrock"`. Optional AWS region and profile values are passed as process environment variables. Synth City does not collect AWS secret keys or Bedrock bearer tokens; Codex resolves credentials from the existing shell environment or AWS SDK credential chain.
 
+## Which sessions a terminal can open, and what it shows
+
+With sign-in on, a terminal ticket is issued only to a signed-in user or the operator key, and only for a session that Agent Bridge discovered: an agent pane in the session list. Discovery lists every pane running a recognized agent program, including sessions started by hand. So who may watch what depends on the caller:
+
+- **Admins and the operator key** may open a read-only or interactive terminal on any discovered session.
+- **Members and team Directors** may open a read-only terminal only on a discovered session that is bound to a current team slot. A session started by hand, or one whose slot was removed, is admin-only: the request is refused with `403 admin_required`.
+- **A request with no sign-in**, or with only an Agent Mail session, gets no ticket (`401 signin_required`).
+
+A target that is not discovered is refused with `404 session_not_found`. Every attach checks again. If the session has ended since the ticket was issued, the connection closes with code `4404`; if a member's session is no longer bound to a team slot, it closes with code `4403`. No terminal opens in either case. At attach, the target is looked up again and the terminal attaches by that pane's stable pane ID, so renumbering between that lookup and the attach cannot redirect it. With sign-in off, tickets and attach work as before. The preview's discovery rule applies in both modes (#2186).
+
+The boundary is the tmux session, not the single pane. A terminal attaches to the whole tmux session that contains the pane and makes that pane's window current. A viewer sees that window, including any other pane in it, and sees another window if another client switches the session's current window. For members and Directors this is accepted for team-bound sessions. Pane-level isolation is planned for v4.6 (#2160).
+
 ## Terminals when agents run as another user
 
 Albiex Synth City can run its controller and the agents as different OS users. Then `tmux` is a wrapper that starts tmux as the agent user, for example with `sudo`. Terminal lanes in Team lanes and Live sessions attach through that wrapper.
