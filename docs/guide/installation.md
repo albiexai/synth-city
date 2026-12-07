@@ -165,7 +165,7 @@ The controller needs read access to that user's `~/.claude`, and write access fo
 
 ## What Gets Read
 
-Synth City reads these Claude Code configuration files:
+For **Claude Code**, Synth City reads these configuration files:
 
 | File/Directory | Scope | Description |
 |----------------|-------|-------------|
@@ -180,3 +180,5 @@ Synth City reads these Claude Code configuration files:
 | `.claude/commands/` | Project | Project commands |
 | `.mcp.json` | Project | Project MCP servers |
 | `CLAUDE.md` | Project | Project instructions |
+
+For **Codex CLI**, Synth City reads safe configuration and diagnostic metadata under `CODEX_HOME` (default `~/.codex`), including `config.toml`, profile files, and CLI-reported MCP/plugin inventories; see [Multi-Provider and Codex CLI](/guide/multi-provider-codex-v2). For the other registered harnesses (`copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, and isolated-trial `omp-cli`), see [Harnesses](/features/harnesses) for the exact files touched by Agent Mail setup and session observation.
