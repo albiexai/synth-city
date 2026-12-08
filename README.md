@@ -41,7 +41,7 @@ Developers and small teams who already use coding-agent CLIs and want them to wo
 
 - Runs locally. No Synth City account, no cloud service, no telemetry.
 - Agents use your own CLI logins and model credentials. GitHub uses your token or GitHub App.
-- Synth City edits your real agent configuration files. Use the built-in Backup & Restore before big changes.
+- Synth City edits your real agent configuration files when you change them. Use the built-in Backup & Restore before big Claude Code changes (Codex supports redacted API-only exports without automatic restore; see [Backup & Restore](docs/features/backup.md)).
 - It is a single-operator tool, protected by your Director key. For remote access, use a trusted network or tunnel, not the open internet.
 
 ## How a factory works

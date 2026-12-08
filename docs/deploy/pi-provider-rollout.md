@@ -1,5 +1,15 @@
 # Pi Provider Rollout and Preserved-Team Migration
 
+> [!NOTE]
+> **Historical v3.x rollout record (pre-v4.0 rename).** This procedure is preserved from the Claude Deck v3.x Pi rollout. On Albiex Synth City v4.x, pre-rename headers, tools, and environment names were replaced:
+> - `X-Deck-Operator-Token` → `X-Synth-City-Operator-Token`
+> - `X-Deck-Session-Token` → `X-Synth-City-Session-Token`
+> - `CLAUDE_DECK_MAIL_OPT_IN` → `SYNTH_CITY_MAIL_OPT_IN`
+> - `deck_get_work_item_context` / `__deck_mail_close_generation` → `synth_city_get_work_item_context` / `__synth_city_mail_close_generation`
+> - `$XDG_RUNTIME_DIR/claude-deck-pi/` (or `/tmp/claude-deck-pi-<uid>/claude-deck-pi/`) → `$XDG_RUNTIME_DIR/albiex-synth-city-pi/` (or `/tmp/albiex-synth-city-pi-<uid>/albiex-synth-city-pi/`)
+>
+> For current v4.x authentication and configuration references, see [Security model](../guide/security.md) and [Environment variables and configuration](../reference/environment-variables.md).
+
 Issue #357. The implementation PR targets `feature/autonomous-github-dispatch`, not master. This document is a checkpointed operator procedure, not authorization to execute it. Do not resume the soak as part of installing this provider.
 
 ## P0 — Prepare and Inspect
