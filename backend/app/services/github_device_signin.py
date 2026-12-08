@@ -45,7 +45,9 @@ class _StartBucket:
     hour: float = 30
 
 
-class _StartLimiter:
+class SigninStartLimiter:
+    """Limit public sign-in starts per client address."""
+
     def __init__(self):
         self.buckets: dict[str, _StartBucket] = {}
         self.last_pruned = 0.0
@@ -69,7 +71,7 @@ class _StartLimiter:
         bucket.hour -= 1
 
 
-_start_limiter = _StartLimiter()
+_start_limiter = SigninStartLimiter()
 
 
 @dataclass(frozen=True)

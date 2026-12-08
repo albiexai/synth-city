@@ -216,6 +216,27 @@ async def test_health_is_unchanged_on_a_normal_installation(monkeypatch):
     assert set(body) == {"name", "version", "status", "read_admission"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_instance", [False, True])
+async def test_health_up_down_only_with_signin_on(monkeypatch, test_instance):
+    monkeypatch.setattr(main, "signin_enabled", lambda: True)
+    monkeypatch.setattr(settings, "test_instance", test_instance)
+    monkeypatch.setattr(settings, "test_instance_root", "/tmp/deck-e2e.synthetic")
+    monkeypatch.setattr(settings, "test_instance_token", "synthetic-run-token-0001")
+
+    async def unexpected_health():
+        pytest.fail("Public liveness should not read operations diagnostics when sign-in is on")
+
+    monkeypatch.setattr(main.operations_health_service, "health", unexpected_health)
+    response = await main.health()
+    expected = {"status": "running"}
+    if test_instance:
+        expected["test_instance"] = {
+            "root": "/tmp/deck-e2e.synthetic", "token": "synthetic-run-token-0001",
+        }
+    assert response == expected
+
+
 @pytest.mark.invariant
 def test_run_identity_settings_stay_out_of_repr():
     configured = Settings(_env_file=None, test_instance_root="/tmp/x", test_instance_token="secret-token")

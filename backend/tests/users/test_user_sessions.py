@@ -236,19 +236,24 @@ async def test_cannot_issue_session_for_removed_user(user_store):
 
 
 async def test_removed_user_session_refused_everywhere(client, user_store, previewed_user, monkeypatch):
-    from app.services.agent_bridge import discovery
-
     from app import database
+    from app.main import app
+    from app.services.agent_bridge import discovery
 
     # #2191: with sign-in on, an interactive ticket needs an authenticated caller and a discovered session (pane id and
     # pid from one record); this one is synthetic, no tmux runs. The ticket route authenticates on the app session.
     monkeypatch.setattr(discovery, "discover_agent_sessions",
                         lambda *_: [{"tmux_target": "fixture-pane", "pane_id": "%9", "pid": "4242"}])
-    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
     user_id, session_id, headers = await issue_session(user_store, "admin", role="admin")
     write = "/api/v1/users"
     ticket = "/api/v1/agent-bridge/token"
     ticket_query = {"target": "fixture-pane", "purpose": "interactive"}
+    readonly_query = {"target": "fixture-pane", "purpose": "readonly"}
+    read = "/api/v1/users"
+    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as mounted:
+        assert (await mounted.get(read, headers=headers)).status_code == 200
+        assert (await mounted.get(ticket, headers=headers, params=readonly_query)).status_code == 200
     assert (await client.get(f"{AUTH}/me", headers=headers)).status_code == 200
     assert (await client.post(write, headers=headers, json=previewed_user)).status_code == 201
     assert (await client.get(ticket, headers=headers, params=ticket_query)).status_code == 200
@@ -260,6 +265,10 @@ async def test_removed_user_session_refused_everywhere(client, user_store, previ
         await client.post(write, headers=headers, json=previewed_user),
         await client.get(ticket, headers=headers, params=ticket_query),
     ):
+        assert refusal(response) == (401, "user_session_invalid")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as mounted:
+        assert refusal(await mounted.get(read, headers=headers)) == (401, "user_session_invalid")
+        response = await mounted.get(ticket, headers=headers, params=readonly_query)
         assert refusal(response) == (401, "user_session_invalid")
 
 

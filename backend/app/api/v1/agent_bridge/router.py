@@ -22,6 +22,7 @@ from app.models.schemas import (
 )
 from app.config import settings
 from app.api.v1.deps import authorize_admin, route_mail_session
+from app.api.v1.read_authority import authorize_attachment_ticket
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions, discovered_pane_id
 from app.services.agent_bridge.terminal_access import attach_binding_ok, authorize_terminal_ticket, discovered_pane
@@ -327,9 +328,11 @@ async def get_terminal_token(
     if purpose == "interactive":
         await authorize_admin(request, db)
     binding_required = False
-    if purpose in ("readonly", "interactive") and signin_enabled():
-        # #2191: an authenticated caller and a discovered session; a member also needs a current team-slot binding.
-        binding_required = await authorize_terminal_ticket(request, db, target)
+    if signin_enabled():
+        if purpose == "attachment":
+            await authorize_attachment_ticket(request)
+        else:
+            binding_required = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
     return {"token": _terminal_tokens.issue(target, purpose, binding_required=binding_required)}
 

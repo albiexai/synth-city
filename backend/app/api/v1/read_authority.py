@@ -2,23 +2,54 @@
 
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Literal, cast
 
 from fastapi import Header, HTTPException, Request, Response
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import HTTPConnection
 from starlette.routing import Route
 
 from app.api.v1.deps import mail_session, operator_write_context, require_operator
-from app.api.v1.route_authority import ROUTE_AUTHORITY
+from app.api.v1.route_authority import ROUTE_AUTHORITY, TargetKind
 from app.config import settings
 from app.database import get_db
-from app.models.database import MailAgentSession
-from app.services.principal import Principal, resolve_principal
+from app.models.database import AgentTeamPreset, MailAgentSession
+from app.services.principal import Principal, resolve_principal, validate_supplied_operator_key
+from app.services.team_targets import team_for_route
 from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 
 ReadAuthority = Literal["public", "user", "admin", "agent_or_user", "ticket"]
-ReadIdentity = Principal | MailAgentSession | Literal["emergency_key"]
+
+
+@dataclass(frozen=True)
+class ActorReadIdentity:
+    actor_id: int
+    team_ids: frozenset[int]
+
+
+ReadIdentity = Principal | MailAgentSession | ActorReadIdentity | Literal["emergency_key"]
+
+# Each shim read either has an existing subject check, filters its collection
+# in the handler, or names a resource whose team can be checked here.
+_SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
+    "/agent-bridge/token": (("pane", "target"),),
+    "/agent-mail/agent/inbox": (),
+    "/agent-mail/messages/{message_id}/thread": (),
+    "/agent-mail/team": (),
+    "/agent-teams/campaign-design-reviews": (),
+    "/agent-teams/github-pull-summaries/{scope_id}/{pull_number}": (("scope", "scope_id"),),
+    "/agent-teams/github-scopes/{scope_id}/coordination-request": (("scope", "scope_id"),),
+    "/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace/context": (("work_item", "item_id"),),
+    "/agent-teams/github-work-items/{item_id}/remaining-work-context": (("work_item", "item_id"),),
+    "/agent-teams/github-work-items/{item_id}/review-binding": (("work_item", "item_id"),),
+    "/agent-teams/github-work-items/{item_id}/scope-revisions": (("work_item", "item_id"),),
+    "/agent-teams/presets": (),
+    "/agent-teams/presets/{preset_id}/github-work-items": (("preset", "preset_id"),),
+    "/agent-teams/presets/{preset_id}/human-actions": (("preset", "preset_id"),),
+    "/agent-teams/presets/{preset_id}/summary": (("preset", "preset_id"),),
+}
 
 # Explicit inventory: adding a read requires deciding who can use it. The
 # real-app test checks both coverage and exclusivity with ROUTE_AUTHORITY.
@@ -35,12 +66,10 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/agent-teams/github-scopes/{scope_id}/coordination",
         "/agent-teams/github-scopes/{scope_id}/settings",
         "/agent-teams/github-work-items/{item_id}/progress",
-        "/agent-teams/github-work-items/{item_id}/scope-revisions",
         "/agent-teams/presets/{preset_id}",
         "/agent-teams/presets/{preset_id}/activity",
         "/agent-teams/presets/{preset_id}/directors",
         "/agent-teams/presets/{preset_id}/github-scopes",
-        "/agent-teams/presets/{preset_id}/github-work-items",
         "/agent-teams/presets/{preset_id}/terminal-revisions",
         "/cc-bridge/sessions",
         "/cc-bridge/sessions/{target}/preview",
@@ -170,21 +199,10 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/users/github/{login}",
     ),
     "agent_or_user": (
-        "/agent-mail/agent/inbox",
+        *_SHIM_READ_TARGETS,
         "/agent-mail/authentication-status",
         "/agent-mail/messages",
-        "/agent-mail/messages/{message_id}/thread",
-        "/agent-mail/team",
-        "/agent-teams/campaign-design-reviews",
-        "/agent-teams/github-pull-summaries/{scope_id}/{pull_number}",
-        "/agent-teams/github-scopes/{scope_id}/coordination-request",
         "/agent-teams/github-work-items/{item_id}/approval-requests",
-        "/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace/context",
-        "/agent-teams/github-work-items/{item_id}/remaining-work-context",
-        "/agent-teams/github-work-items/{item_id}/review-binding",
-        "/agent-teams/presets",
-        "/agent-teams/presets/{preset_id}/human-actions",
-        "/agent-teams/presets/{preset_id}/summary",
         "/external/agent-mail/actors/me",
         "/external/agent-mail/members",
         "/external/agent-mail/requests/{message_id}/status",
@@ -214,12 +232,17 @@ READ_AUTHORITY[("GET", "/")] = "public"
 _READ_METHODS = frozenset({"GET", "HEAD"})
 _OPERATOR_HEADER = "x-synth-city-operator-token"
 _MAIL_HEADER = "x-synth-city-session-token"
-_WORK_ITEM_REVISIONS = settings.api_v1_prefix + "/agent-teams/github-work-items/{item_id}/scope-revisions"
 _EXTERNAL_ACTOR_READS = frozenset(
     settings.api_v1_prefix + path
     for path in _V1_READS["agent_or_user"]
     if path.startswith("/external/agent-mail/")
 )
+
+_MOUNTED_SHIM_TARGETS = {
+    settings.api_v1_prefix + path: targets for path, targets in _SHIM_READ_TARGETS.items()
+}
+_AGENT_BRIDGE_TICKET_PATH = settings.api_v1_prefix + "/agent-bridge/token"
+_TEAM_SUMMARY_PATH = settings.api_v1_prefix + "/agent-teams/presets/{preset_id}/summary"
 
 # Use the existing session lifecycle without declaring an eager app-wide
 # Depends(get_db). The dependency is an async generator.
@@ -229,6 +252,13 @@ _read_db = asynccontextmanager(cast(Callable[[Request], AsyncIterator[AsyncSessi
 def read_identity(request: Request) -> ReadIdentity | None:
     """Return the identity already authenticated by the app read gate."""
     return getattr(request.state, "read_authority_identity", None)
+
+
+def read_team_scope(request: Request | None) -> frozenset[int] | None:
+    """Team filter for an agent read. Human reads have no agent filter."""
+    if request is None:
+        return None
+    return getattr(request.state, "read_authority_team_ids", None)
 
 
 def is_admin_read_session(request: Request | None) -> bool:
@@ -275,6 +305,49 @@ async def _authenticate_read(
         return await resolve_principal(request, db, context, source="read_authority")
 
 
+async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity | None) -> ReadIdentity:
+    from app.api.v1.external_agent_mail import external_actor
+
+    is_mail = isinstance(identity, MailAgentSession)
+    identity_team = identity.team_preset_id if is_mail else None
+    team_ids = frozenset({identity_team}) if identity_team is not None else frozenset()
+    async with _read_db(request) as db:
+        authorization = request.headers.get("authorization")
+        if authorization is not None:
+            actor = await external_actor(authorization, db)
+            actor_id = actor.id
+            actor_teams = frozenset(await db.scalars(
+                select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
+            ))
+            if is_mail:
+                team_ids &= actor_teams
+            else:
+                team_ids = actor_teams
+                identity = ActorReadIdentity(actor_id, actor_teams)
+        if not team_ids:
+            raise HTTPException(403, detail="not_team_member")
+
+        targets = _MOUNTED_SHIM_TARGETS[path]
+        params = dict(request.query_params)
+        params.update(request.path_params)
+        if targets:
+            team = await team_for_route(db, targets, params)
+            if team not in team_ids:
+                raise HTTPException(403, detail="not_team_member")
+            if path == _TEAM_SUMMARY_PATH:
+                for parameter, kind in (("scope_id", "scope"), ("work_item_id", "work_item")):
+                    if parameter in params and await team_for_route(db, ((kind, parameter),), params) != team:
+                        raise HTTPException(403, detail="not_team_member")
+        request.state.read_authority_team_ids = team_ids
+    return identity
+
+
+async def authorize_attachment_ticket(request: Request) -> None:
+    """Use the mounted read identity or authenticate a standalone request."""
+    if read_identity(request) is None:
+        await _authenticate_read(request, allow_mail=False)
+
+
 async def _enforce_read_authority(request: Request, path: str) -> None:
     key = (request.method, path)
     if key in ROUTE_AUTHORITY:
@@ -295,9 +368,18 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
         # The existing actor dependency, not the header itself, grants access.
         return
 
-    identity = await _authenticate_read(
-        request, allow_mail=authority == "agent_or_user" or path == _WORK_ITEM_REVISIONS,
+    allow_agent = authority == "agent_or_user" and (
+        path != _AGENT_BRIDGE_TICKET_PATH or request.query_params.get("purpose") == "attachment"
     )
+    shim_read = allow_agent and path in _MOUNTED_SHIM_TARGETS
+    actor_only = (
+        shim_read
+        and "authorization" in request.headers
+        and not any(header in request.headers for header in (_MAIL_HEADER, _OPERATOR_HEADER, USER_SESSION_HEADER))
+    )
+    identity = None if actor_only else await _authenticate_read(request, allow_mail=allow_agent)
+    if shim_read and (actor_only or isinstance(identity, MailAgentSession)):
+        identity = await _scope_shim_read(request, path, identity)
     if authority == "admin" and identity != "emergency_key":
         if not isinstance(identity, Principal) or identity.role != "admin":
             raise HTTPException(403, detail={"code": "admin_required"})
@@ -306,16 +388,19 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
 
 async def require_read_authority(connection: HTTPConnection) -> None:
     """Apply the sign-in read gate once to the effective app route."""
-    if not isinstance(connection, Request) or connection.method not in _READ_METHODS or not signin_enabled():
+    if not isinstance(connection, Request) or not signin_enabled():
         return
-    route = connection.scope.get("fastapi", {}).get("effective_route_context") or connection.scope["route"]
-    await _enforce_read_authority(connection, route.path_format)
+    await validate_supplied_operator_key(connection.headers.get(_OPERATOR_HEADER))
+    if connection.method in _READ_METHODS:
+        route = connection.scope.get("fastapi", {}).get("effective_route_context") or connection.scope["route"]
+        await _enforce_read_authority(connection, route.path_format)
 
 
 def protect_api_documentation(route: Route) -> Route:
     """Keep FastAPI's built-in docs responses behind the same read gate."""
     async def protected(request: Request) -> Response:
         if signin_enabled():
+            await validate_supplied_operator_key(request.headers.get(_OPERATOR_HEADER))
             await _enforce_read_authority(request, route.path_format)
         return await route.endpoint(request)
 

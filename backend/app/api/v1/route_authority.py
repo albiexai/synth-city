@@ -426,7 +426,6 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("DELETE", "/cc-bridge/sessions/{target}"): Authority("admin", (("pane", "target"),)),
 
     # agent bridge
-    ("GET", "/agent-bridge/token"): Authority("admin", (("pane", "target"),), inline=True),
     ("WEBSOCKET", "/agent-bridge/sessions/{target}/terminal"): Authority(
         "admin", (("pane", "target"),), inline=True,
     ),
@@ -488,7 +487,6 @@ _AUTHORITY_GET_PATHS = frozenset({
     "/auth/status",
     "/auth/me",
     "/auth/sessions",
-    "/agent-bridge/token",
     "/cc-bridge/token",
     "/agent-teams/{preset_id}/campaign/start",
     "/agent-teams/campaigns/{campaign_id}/finish",

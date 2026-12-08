@@ -147,9 +147,17 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
     normalized_path = path if path.startswith("/") else f"/{path}"
     url = f"{DECK_API}/{api_prefix.strip('/')}{normalized_path}"
     session_token = _state.get("capability_token")
-    if session_token:
+    actor_token = (
+        os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
+        if method.upper() == "GET" and api_prefix in {"agent-mail", "agent-teams", "agent-bridge"}
+        else None
+    )
+    if session_token or actor_token:
         headers = dict(kwargs.pop("headers", {}) or {})
-        headers["X-Synth-City-Session-Token"] = session_token
+        if session_token:
+            headers["X-Synth-City-Session-Token"] = session_token
+        if actor_token:
+            headers.setdefault("Authorization", f"Bearer {actor_token}")
         kwargs["headers"] = headers
     budget = kwargs.pop("total_timeout", None)
     deadline = getattr(_request_budget, "deadline", None)
@@ -167,15 +175,22 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
         response.raise_for_status()
         _state["offline_until"] = 0.0
         _state["last_error"] = None
-        return {"ok": True, "data": response.json()}
+        data = response.json()
+        if actor_token:
+            data = _redact_actor_credential(data, actor_token)
+        return {"ok": True, "data": data}
     except httpx.HTTPStatusError as exc:
         _state["offline_until"] = 0.0
         _state["last_error"] = None
-        return _http_error_result(exc)
+        result = _http_error_result(exc)
+        return _redact_actor_credential(result, actor_token) if actor_token else result
     except (httpx.HTTPError, TimeoutError) as exc:
+        message = str(exc)
+        if actor_token:
+            message = _redact_actor_credential(message, actor_token)
         _state["offline_until"] = time.monotonic() + OFFLINE_BACKOFF_SECONDS
-        _state["last_error"] = str(exc)
-        result = _unreachable_result(str(exc))
+        _state["last_error"] = message
+        result = _unreachable_result(message)
         if method.upper() not in {"GET", "HEAD"}:
             result["outcome"] = "unknown"
             result["suggestion"] = "Do not repeat this mutation blindly; reconcile its outcome first."

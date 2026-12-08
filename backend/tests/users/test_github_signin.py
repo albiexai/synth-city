@@ -14,6 +14,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from sqlalchemy import func, select, update
 
+from app.api.v1 import auth_github
 from app.api.v1.router import router
 from app.config import settings
 from app.database import get_db
@@ -108,6 +109,7 @@ class FakeGithub:
 
 @pytest_asyncio.fixture
 async def web(user_store, monkeypatch):
+    monkeypatch.setattr(auth_github, "_start_limiter", github_device_signin.SigninStartLimiter())
     for name, val in {
         "github_oauth_client_id": "fixture-client", "github_oauth_client_secret": FAKE_SECRET,
         "github_oauth_base_url": "https://oauth.test", "synth_city_public_url": "https://factory.test",
@@ -167,7 +169,7 @@ async def sign_in(client, **options):
 @pytest_asyncio.fixture
 async def device(web, monkeypatch):
     monkeypatch.setattr(settings, "github_device_flow_enabled", True)
-    monkeypatch.setattr(github_device_signin, "_start_limiter", github_device_signin._StartLimiter())
+    monkeypatch.setattr(github_device_signin, "_start_limiter", github_device_signin.SigninStartLimiter())
     return web
 
 

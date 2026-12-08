@@ -190,8 +190,24 @@ async def factory_read_visibility(
     x_synth_city_operator_token: str | None = Header(default=None),
     x_synth_city_session_token: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
 ) -> tuple:
     """Partition shared reads by verified visibility without changing public read access."""
+    if request is not None and signin_enabled():
+        from app.api.v1.read_authority import ActorReadIdentity, read_identity
+        from app.services.principal import Principal
+
+        identity = read_identity(request)
+        if identity == "emergency_key":
+            return ("operator",)
+        if isinstance(identity, Principal):
+            if identity.role == "admin":
+                return ("operator",)
+            return ("user", identity.user_id, identity.role)
+        if isinstance(identity, ActorReadIdentity):
+            return ("actor", identity.actor_id, tuple(sorted(identity.team_ids)))
+        if isinstance(identity, MailAgentSession):
+            return ("member", identity.id, identity.member_id, identity.team_preset_id, identity.team_slot_id)
     if x_synth_city_operator_token:
         try:
             await require_operator(x_synth_city_operator_token)
