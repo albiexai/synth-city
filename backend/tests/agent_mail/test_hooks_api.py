@@ -1,4 +1,6 @@
 """Hook ingest endpoints: register, inject, heartbeat, fail soft."""
+from datetime import datetime, timezone
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -66,11 +68,18 @@ async def test_hook_requires_bound_open_session_with_signin_on(client, db, signi
     )
     db.add(member)
     await db.flush()
-    db.add(MailAgentSession(
+    session = MailAgentSession(
         member_id=member.id, source="mcp", session_key="mcp:verified-hook",
         provider=slot.provider, team_preset_id=preset.id, team_slot_id=slot.id,
         bound_pane_pid=pane.pane_pid, bound_pane_proc_start=pane.pane_proc_start,
-    ))
+        closed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(session)
+    await db.commit()
+    response = await client.post(url, json={})
+    assert (response.status_code, response.json()["detail"]) == (401, "session_token_required")
+
+    session.closed_at = None
     await db.commit()
     response = await client.post(url, json={})
     assert response.status_code == 200

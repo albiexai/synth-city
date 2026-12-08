@@ -1,7 +1,7 @@
 """Check the mounted read policy with synthetic credentials and isolated data."""
 
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -22,8 +22,8 @@ from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, MailAgentSession, MailExternalActor, MailTeamMember,
-    SigninAttempt,
+    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, MailAgentSession, MailExternalActor,
+    MailTeamMember, SigninAttempt,
 )
 from app.services import agent_mail_install_service, github_device_signin, github_signin
 from app.services.agent_mail_service import agent_mail_service
@@ -702,6 +702,45 @@ async def test_actor_reads_limited_to_own_team(read_client, user_store, mail_hea
     assert [team["id"] for team in (await read_client.get(base, headers=bearer)).json()["presets"]] == [1]
     _, _, member = await issue_session(user_store, "actor-test-user")
     assert (await read_client.get(other, headers=member)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_mail_roster_lists_only_the_callers_team(read_client, user_store, mail_headers):
+    await add_team(user_store, 99, "Other team")
+    async with user_store.begin() as db:
+        db.add(MailTeamMember(
+            identity_key="other-team-member", display_name="Other team member",
+            repo_id="fixture", repo_path="/fixture", repo_name="fixture", team_preset_id=99,
+        ))
+
+    response = await read_client.get(f"{API}/agent-mail/team", params={"sync": False}, headers=mail_headers)
+    assert response.status_code == 200
+    assert [member["team_preset_id"] for member in response.json()["members"]] == [98]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_name", ["scope_id", "work_item_id"])
+async def test_team_summary_refuses_foreign_filter(
+    filter_name, read_client, user_store, mail_headers,
+):
+    other_scope_id = 56
+    await add_team(user_store, 99, "Other team", scope=(other_scope_id, "fixture", "other-repo"))
+    async with user_store.begin() as db:
+        item = GithubWorkItem(
+            scope_id=other_scope_id, issue_number=7, issue_title="Other issue",
+            issue_url="https://example.invalid/fixture/other-repo/issues/7",
+            github_updated_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(item)
+        await db.flush()
+        foreign_ids = {"scope_id": other_scope_id, "work_item_id": item.id}
+
+    response = await read_client.get(
+        f"{API}/agent-teams/presets/98/summary",
+        params={filter_name: foreign_ids[filter_name]},
+        headers=mail_headers,
+    )
+    assert refusal(response) == (403, "not_team_member")
 
 
 @pytest.mark.asyncio
