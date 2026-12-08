@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { operatorWriteHeaders } from "@/lib/api";
+import { apiErrorMessage, operatorWriteHeaders } from "@/lib/api";
 import type { MarketplacePlugin, PluginInstallResponse, PluginScope } from "@/types/plugins";
 import {
   Dialog,
@@ -88,7 +88,16 @@ export function PluginInstallWizard({
       });
 
       const data = await response.json();
-      setInstallResult(data);
+      if (!response.ok) {
+        setInstallResult({
+          success: false,
+          message: apiErrorMessage(data, `Installation failed (HTTP ${response.status})`),
+          stdout: "",
+          stderr: "",
+        });
+      } else {
+        setInstallResult(data);
+      }
       setStep("result");
     } catch (error) {
       setInstallResult({
