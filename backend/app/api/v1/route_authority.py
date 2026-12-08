@@ -487,7 +487,6 @@ _AUTHORITY_GET_PATHS = frozenset({
     "/auth/status",
     "/auth/me",
     "/auth/sessions",
-    "/agent-bridge/token",
     "/cc-bridge/token",
     "/agent-teams/{preset_id}/campaign/start",
     "/agent-teams/campaigns/{campaign_id}/finish",
