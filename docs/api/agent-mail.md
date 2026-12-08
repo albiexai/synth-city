@@ -414,6 +414,15 @@ The work-item scope amendment, revision review, submitted-revision settlement, L
 
 See [Agent Teams API — Work item scope amendments, reviews, and leader recovery](/api/agent-teams#healthy-work-item-scope-amendments-and-submitted-review-settlement) for the full route list and rules.
 
+### Continuation phases
+
+A continuation or amendment request names one phase (used by `synth_city_decide_continuation` and recovery proposals):
+
+> Temporary diagnostic changes (instrumentation, hosted log collection, probe edits) use phase `diagnostic` and must be reverted with `revert_diagnostic_changes`. Any change that stays in the PR, including re-adding tests or code, uses phase `implementation` and includes `push_pr_head` plus `request_verification`.
+
+- **Example, `diagnostic`:** add a temporary log line to a probe script and read the hosted run's output. The PR returns to its approved baseline with `revert_diagnostic_changes` before the attempt can continue.
+- **Example, `implementation`:** re-add a test that an earlier revision removed. The test is a permanent change, so the revision allows `push_pr_head` and `request_verification`, and the test stays in the PR.
+
 ### Campaign feature design verdicts
 
 An independent verifier uses `synth_city_list_campaign_design_reviews` to find features whose tracked work has

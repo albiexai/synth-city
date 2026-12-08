@@ -18,7 +18,7 @@ Why: a plan that is too big hides its real size and cannot be reviewed in one pa
 
 ### Light review tier
 
-A PR that changes only docs, UI or tests gets a focused review without mutation probes. A PR with the `security` label always gets a full review, whatever files it changes. This tier is a charter convention rather than a backend-enforced policy.
+A PR that changes only docs, UI or tests gets a focused review without mutation probes. A PR with the `security` label always gets a full review, whatever files it changes. This tier is a charter convention (Director, 2026-11-16) rather than a backend-enforced policy.
 
 Why: a cheap review for low-risk changes keeps the reviewers free for risky ones, and a security change is never low-risk.
 

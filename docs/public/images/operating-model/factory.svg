@@ -49,10 +49,10 @@
   <rect x="264" y="204" width="272" height="122" rx="8" fill="#fff" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="274" y="224" font-size="13" font-weight="700">Team preset = the campaign</text>
   <text x="274" y="242" font-size="11.5" fill="#57534e">description = outcome · Leader · scopes</text>
-  <rect x="272" y="252" width="256" height="64" rx="6" fill="#dcfce7" stroke="#15803d" stroke-width="1.5"/>
-  <text x="282" y="270" font-size="11.5" fill="#14532d" font-weight="700">+ parent_issue_url</text>
-  <text x="282" y="287" font-size="11.5" fill="#14532d" font-weight="700">+ supervisor_actor_id (optional)</text>
-  <text x="282" y="304" font-size="11.5" fill="#14532d" font-weight="700">+ next_check_at (optional)</text>
+  <rect x="272" y="252" width="256" height="64" rx="6" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="282" y="270" font-size="11.5" fill="#1e293b" font-weight="600">parent_issue_url</text>
+  <text x="282" y="287" font-size="11.5" fill="#1e293b" font-weight="600">supervisor_actor_id (optional)</text>
+  <text x="282" y="304" font-size="11.5" fill="#1e293b" font-weight="600">next_check_at (optional)</text>
 
   <g font-size="12" text-anchor="middle">
     <rect x="264" y="338" width="130" height="44" rx="7" fill="#fff" stroke="#94a3b8" stroke-width="1.5"/>
@@ -68,8 +68,8 @@
     <rect x="406" y="442" width="130" height="44" rx="7" fill="#fff" stroke="#94a3b8" stroke-width="1.5"/>
     <text x="471" y="461" font-weight="600">Attention signals</text><text x="471" y="477" font-size="9.5" fill="#57534e">stall·stop·review·HOLD</text>
   </g>
-  <rect x="264" y="496" width="272" height="28" rx="6" fill="#dcfce7" stroke="#15803d" stroke-width="1.5"/>
-  <text x="400" y="515" text-anchor="middle" font-size="12.5" font-weight="700" fill="#14532d">+ One summary card (planned)</text>
+  <rect x="264" y="496" width="272" height="28" rx="6" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 3"/>
+  <text x="400" y="515" text-anchor="middle" font-size="12" font-weight="600" fill="#475569">One summary card (planned)</text>
 
   <!-- Team (agents) -->
   <rect x="590" y="145" width="170" height="245" rx="10" fill="#ede9fe" stroke="#6d28d9" stroke-width="2.5"/>
@@ -113,7 +113,7 @@
 
   <!-- Arrows: human -->
   <path d="M500,74 L500,141" stroke="#b45309" stroke-width="2.2" fill="none" marker-end="url(#mh)"/>
-  <text x="508" y="94" font-size="12" fill="#78350f">reads one card</text>
+  <text x="508" y="94" font-size="12" fill="#78350f">reads Overview</text>
   <path d="M650,43 L968,43 L968,266" stroke="#b45309" stroke-width="2.6" fill="none" marker-end="url(#mh)"/>
   <text x="668" y="35" font-size="12" font-weight="700" fill="#78350f">owns + refines the backlog · decides</text>
   <path d="M350,43 C200,43 100,90 100,176" stroke="#b45309" stroke-width="2.2" fill="none" marker-end="url(#mh)"/>
