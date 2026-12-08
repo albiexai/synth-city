@@ -454,3 +454,12 @@ describe("changes required where review is shown (#1565 item 15)", () => {
       .toBeInTheDocument();
   });
 });
+
+describe("the share column (#2114)", () => {
+  it("fills each stage's share against the recorded total and marks it partial on a partial snapshot", async () => {
+    open(page());
+    mount();
+    // Building: 267,309 s of 812,826 s recorded total
+    expect((await region("Where the time went")).getByRole("row", { name: /^Building/ })).toHaveTextContent("32.9% (partial)");
+  });
+});
