@@ -1485,6 +1485,7 @@ async def hook_session_start(
             member_id = member.id
         context = await agent_mail_service.build_session_start_context(
             db, member_id, session.session_key if session is not None else None,
+            team_preset_id=verified.team_preset_id if verified is not None else None,
         )
         if not context:
             return {}

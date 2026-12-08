@@ -36,13 +36,8 @@ async def _authenticated_headers(client, cwd):
     return {"X-Synth-City-Session-Token": response.json()["capability_token"]}
 
 
-@pytest.mark.asyncio
-@pytest.mark.invariant
-@pytest.mark.parametrize("hook", [
-    "session-start", "user-prompt-submit", "session-end",
-    "input-wait", "pre-tool-use", "post-tool-use",
-])
-async def test_hook_requires_bound_open_session_with_signin_on(client, db, signin_config, monkeypatch, hook):
+@pytest_asyncio.fixture
+async def bound_hook_session(db, monkeypatch):
     preset = AgentTeamPreset(name="Hook fixture")
     db.add(preset)
     await db.flush()
@@ -56,10 +51,7 @@ async def test_hook_requires_bound_open_session_with_signin_on(client, db, signi
     db.add(AgentPaneBinding(
         pane_pid=pane.pane_pid, pane_proc_start=pane.pane_proc_start, slot_id=slot.id, preset_id=preset.id,
     ))
-    await db.commit()
     monkeypatch.setattr(agent_mail, "resolve_request_pane", lambda request: pane)
-    url = f"/api/v1/agent-mail/hooks/{hook}"
-    assert (await client.post(url, json={})).status_code == 401
 
     member = MailTeamMember(
         identity_key="verified-hook-member", display_name="Hook member",
@@ -67,22 +59,65 @@ async def test_hook_requires_bound_open_session_with_signin_on(client, db, signi
         team_preset_id=preset.id, team_slot_id=slot.id,
     )
     db.add(member)
-    await db.flush()
-    session = MailAgentSession(
+    await db.commit()
+    return MailAgentSession(
         member_id=member.id, source="mcp", session_key="mcp:verified-hook",
         provider=slot.provider, team_preset_id=preset.id, team_slot_id=slot.id,
         bound_pane_pid=pane.pane_pid, bound_pane_proc_start=pane.pane_proc_start,
-        closed_at=datetime.now(timezone.utc).replace(tzinfo=None),
     )
-    db.add(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("hook", [
+    "session-start", "user-prompt-submit", "session-end",
+    "input-wait", "pre-tool-use", "post-tool-use",
+])
+async def test_hook_requires_bound_open_session_with_signin_on(client, db, signin_config, bound_hook_session, hook):
+    url = f"/api/v1/agent-mail/hooks/{hook}"
+    assert (await client.post(url, json={})).status_code == 401
+
+    bound_hook_session.closed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.add(bound_hook_session)
     await db.commit()
     response = await client.post(url, json={})
     assert (response.status_code, response.json()["detail"]) == (401, "session_token_required")
 
-    session.closed_at = None
+    bound_hook_session.closed_at = None
     await db.commit()
     response = await client.post(url, json={})
     assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_signin_session_start_shows_only_verified_team(client, db, signin_config, bound_hook_session):
+    other_team = AgentTeamPreset(name="Separate roster fixture")
+    db.add(other_team)
+    await db.flush()
+    db.add_all([
+        bound_hook_session,
+        MailTeamMember(
+            identity_key="same-team-roster-fixture", display_name="Same team fixture",
+            repo_id="fixture", repo_path="/fixture", repo_name="fixture",
+            team_preset_id=bound_hook_session.team_preset_id,
+        ),
+        MailTeamMember(
+            identity_key="other-team-roster-fixture", display_name="Other team fixture",
+            repo_id="other-fixture", repo_path="/other-fixture", repo_name="other-fixture",
+            team_preset_id=other_team.id,
+        ),
+    ])
+    await db.commit()
+
+    response = await client.post("/api/v1/agent-mail/hooks/session-start", json={})
+
+    assert response.status_code == 200
+    context = response.json()["hookSpecificOutput"]["additionalContext"]
+    assert 'You are "Hook member"' in context
+    assert "Same team fixture (fixture, offline)" in context
+    assert "Other team fixture" not in context
+    assert "other-fixture" not in context
 
 
 @pytest.mark.asyncio

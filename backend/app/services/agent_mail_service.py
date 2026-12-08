@@ -1043,13 +1043,21 @@ class AgentMailService:
             }
         return context
 
-    async def list_team(self, db: AsyncSession) -> List[MailMemberResponse]:
+    async def list_team(self, db: AsyncSession, *, team_preset_id: int | None = None) -> List[MailMemberResponse]:
         from app.services.agent_status_service import agent_status_service
 
         now = datetime.utcnow()
-        members = (await db.execute(select(MailTeamMember))).scalars().all()
+        member_query = select(MailTeamMember)
+        session_query = select(MailAgentSession)
+        if team_preset_id is not None:
+            team_filter = MailTeamMember.team_preset_id == team_preset_id
+            member_query = member_query.where(team_filter)
+            session_query = session_query.where(
+                MailAgentSession.member_id.in_(select(MailTeamMember.id).where(team_filter))
+            )
+        members = (await db.execute(member_query)).scalars().all()
         display_statuses = await agent_status_service.for_members(db, members)
-        sessions = (await db.execute(select(MailAgentSession))).scalars().all()
+        sessions = (await db.execute(session_query)).scalars().all()
         team_context = await self._team_context_by_session(db, sessions)
         member_team_context = await self._team_context_by_member(db, members)
         by_member: dict[int, list[MailAgentSession]] = {}
@@ -2971,12 +2979,14 @@ class AgentMailService:
         db: AsyncSession,
         member_id: int,
         session_key: str | None = None,
+        *,
+        team_preset_id: int | None = None,
     ) -> str:
         member = await db.get(MailTeamMember, member_id)
         if member is None:
             return ""
         preset, slot = await self._session_team_context(db, member_id, session_key)
-        team = await self.list_team(db)
+        team = await self.list_team(db, team_preset_id=team_preset_id)
         me = next((candidate for candidate in team if candidate.id == member_id), None)
         others = [candidate for candidate in team if candidate.id != member_id]
 
