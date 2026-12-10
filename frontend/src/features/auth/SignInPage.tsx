@@ -10,6 +10,7 @@ import { refreshCredentials, useAuthState } from './useSession'
 // #2088 (S2-d1): the sign-in page (mockups sign-in.html, sign-in-phone.html and sign-in-states.html). It names the
 // product only, never the factory (R13).
 const PRODUCT = 'Albiex Synth City'
+const signInAction = 'h-12 w-full rounded-lg text-[15px] max-sm:shadow-none sm:h-11 sm:rounded-md sm:text-sm'
 
 type Notice = { title: string; text: string; retry?: 'again' | 'different'; keyFirst?: boolean }
 
@@ -47,9 +48,9 @@ function noticeFor(error: string | null, reason: string | null): Notice | null {
   return null
 }
 
-function GitHubMark() {
+function GitHubMark({ className = '' }: { className?: string }) {
   return (
-    <svg aria-hidden="true" viewBox="0 0 16 16" className="h-4 w-4 fill-current">
+    <svg aria-hidden="true" viewBox="0 0 16 16" className={`h-4 w-4 fill-current ${className}`}>
       <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
     </svg>
   )
@@ -109,30 +110,30 @@ export function SignInPage() {
 
   const ready = status?.signin_enabled === true && !signingOut
   const githubButton = (
-    <Button className="h-11 w-full gap-2" disabled={!ready || starting} onClick={() => github(notice?.retry === 'different')}>
-      <GitHubMark />
+    <Button className={`${signInAction} gap-2`} disabled={!ready || starting} onClick={() => github(notice?.retry === 'different')}>
+      <GitHubMark className={notice?.retry === 'different' ? 'max-sm:hidden' : ''} />
       {signingOut ? 'Signing out…' : notice?.retry === 'again' ? 'Try again' : notice?.retry === 'different' ? 'Sign in with a different account' : 'Sign in with GitHub'}
     </Button>
   )
   const keyButton = (
-    <Button variant="outline" className="h-11 w-full" disabled={!ready} onClick={() => { setKeyError(null); setKeyOpen(true) }}>
+    <Button variant="outline" className={signInAction} disabled={!ready} onClick={() => { setKeyError(null); setKeyOpen(true) }}>
       Use the emergency key
     </Button>
   )
 
   return (
     <div className="flex min-h-dvh flex-col bg-background text-foreground">
-      <header className="border-b px-5 py-4">
-        <p className="text-base font-semibold">{PRODUCT}</p>
+      <header className="flex h-14 items-center border-b px-4 sm:block sm:h-auto sm:px-5 sm:py-4">
+        <p className="text-[15px] font-bold sm:text-base sm:font-semibold">{PRODUCT}</p>
       </header>
-      <main className="flex flex-1 items-center justify-center px-4 py-10">
-        <section aria-labelledby="sign-in-title" className="flex w-full max-w-105 flex-col gap-5 rounded-xl border bg-card p-6 sm:p-8">
+      <main className="flex flex-1 items-start justify-center px-4 py-7 sm:items-center sm:py-10">
+        <section aria-labelledby="sign-in-title" className="flex w-full flex-col gap-4.5 sm:max-w-105 sm:gap-5 sm:rounded-xl sm:border sm:bg-card sm:p-8">
           <div>
-            <h1 id="sign-in-title" className="text-xl font-bold">Sign in to {PRODUCT}</h1>
+            <h1 id="sign-in-title" className="text-[22px] leading-8 font-semibold sm:text-xl sm:leading-7 sm:font-bold">Sign in to {PRODUCT}</h1>
             {notice ? (
-              <div role="alert" className="mt-3 space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-3">
-                <p className="text-sm font-semibold">{notice.title}</p>
-                <p className="text-sm text-muted-foreground">{notice.text}</p>
+              <div role="alert" className="mt-4.5 space-y-1.5 rounded-lg border border-destructive bg-destructive/7 px-3.5 py-3 dark:max-sm:bg-destructive/12 sm:mt-3 sm:space-y-1 sm:rounded-md sm:border-destructive/40 sm:bg-destructive/5 sm:px-3">
+                <p className="text-[15px] font-bold text-destructive sm:text-sm sm:font-semibold sm:text-foreground">{notice.title}</p>
+                <p className="text-sm sm:text-muted-foreground">{notice.text}</p>
               </div>
             ) : (
               <p className="mt-1.5 text-sm text-muted-foreground">Use the GitHub account an admin added for you.</p>
@@ -140,13 +141,13 @@ export function SignInPage() {
           </div>
           {notice?.keyFirst ? keyButton : githubButton}
           {startError && <p role="alert" className="text-sm text-destructive">{startError}</p>}
-          <div className="flex items-center gap-2.5 text-muted-foreground" aria-hidden="true">
+          <div className="hidden items-center gap-2.5 text-muted-foreground sm:flex" aria-hidden="true">
             <span className="h-px flex-1 bg-border" /><span className="text-xs">or</span><span className="h-px flex-1 bg-border" />
           </div>
           {notice?.keyFirst ? (
-            <Button variant="outline" className="h-11 w-full" disabled={!ready || starting} onClick={() => github()}>Sign in with GitHub</Button>
+            <Button variant="outline" className={signInAction} disabled={!ready || starting} onClick={() => github()}>Sign in with GitHub</Button>
           ) : keyButton}
-          <p className="text-xs text-muted-foreground">
+          <p className="text-[13px] text-muted-foreground sm:text-xs">
             {notice?.retry === 'different'
               ? '"Sign in with a different account" asks GitHub to let you pick another account.'
               : 'The emergency key is for setup and for when GitHub is unavailable. Every action taken with it is audited as the emergency key.'}
