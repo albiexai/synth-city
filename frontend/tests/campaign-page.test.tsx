@@ -201,6 +201,7 @@ describe("where the time went", () => {
     expect(within(checks).getByRole("cell", { name: "org/repo:Product CI gate" })).toBeInTheDocument()
     expect(within(checks).getByRole("cell", { name: "4" })).toBeInTheDocument()
     expect(within(building).getByRole("cell", { name: "50%" })).toBeInTheDocument()
+    expect(building).not.toHaveTextContent("partial") // a full row of a full total is never marked partial (#2114)
     expect(stageRow(/Unaccounted/)).toHaveTextContent("30 min")
     fireEvent.click(view.getByRole("link", { name: "Audit log" }))
     expect(await screen.findByRole("heading", { name: "Audit page stub" })).toBeInTheDocument()
@@ -212,7 +213,7 @@ describe("where the time went", () => {
       groups: { waiting: 3600, process: null, active: 0 },
       group_coverage: { waiting: "partial", process: "unavailable", active: "partial" },
       stages: [stage("waiting", "decision", "leader", 3600, 2, "partial"),
-        stage("process", "required_check", "org/repo:Product CI gate", 28800, 1, "unavailable"),
+        stage("process", "required_check", "albiexai/synth-city[github-actions]:Full backend regression tests", 28800, 1, "unavailable"),
         stage("active", "building", "owner", 0, 0, "partial")],
     }) }) }))
     mount()
@@ -221,14 +222,34 @@ describe("where the time went", () => {
     expect(stageRow(/Leader decisions/)).toHaveTextContent(/1 h.*partial/i)
     expect(stageRow(/Leader decisions/).querySelector("[style]")).toHaveStyle({ width: "100%" })
     expect(stageRow(/Required checks/)).toHaveTextContent(/unknown/i)
+    // #2114 item 3c: a required check is named by its check name in the figure, never by its raw actor key
+    expect(within(stageRow(/Required checks/)).getByRole("cell", { name: "Full backend regression tests" })).toBeInTheDocument()
+    expect(view.queryByText(/\[github-actions\]/)).not.toBeInTheDocument()
     expect(stageRow(/Required checks/)).not.toHaveTextContent("8 h")
     expect(stageRow(/Required checks/).querySelector("[style]")).toBeNull()
     expect(stageRow(/Building/)).toHaveTextContent(/partial/i)
     expect(stageRow(/Building/)).not.toHaveTextContent("under 1 min")
-    expect(view.queryByText("25%")).not.toBeInTheDocument()
+    expect(view.queryByText("25%")).not.toBeInTheDocument() // a share of a partial total is never bare
+    expect(stageRow(/Leader decisions/)).toHaveTextContent("25% (partial)")
     expect(Array.from(view.getByRole("img").children, (segment) => (segment as HTMLElement).style.width))
       .toEqual(["25%", "12.5%"])
     expect(view.getByText(/unfilled part of the bar has unavailable stage attribution/)).toBeInTheDocument()
+  })
+
+  it("fills the Share column against a partial total, marked partial, and keeps a dash only for an unknown stage", async () => { // invariant
+    open(page({ snapshot: snapshot({ time_went: timeWent({
+      coverage: "partial", unknown_items: 1, unknown_reasons: ["decision_waits: recording_started_late"],
+      stages: [stage("waiting", "decision", "leader", 3600, 2), // full row, partial total: this row showed a dash
+        stage("process", "required_check", "org/repo:Product CI gate", 1800, 4, "unavailable"),
+        stage("active", "building", "owner", 7200, 3, "partial")],
+    }) }) }))
+    mount()
+    await section()
+    const share = (name: RegExp) => within(stageRow(name)).getAllByRole("cell").map((cell) => cell.textContent).find((text) => /%|—/.test(text ?? "") && !/^\d+$/.test(text ?? ""))
+    expect(share(/Leader decisions/)).toBe("25% (partial)")
+    expect(share(/Building/)).toBe("50% (partial)")
+    expect(stageRow(/Required checks/)).not.toHaveTextContent("%")
+    expect(within(stageRow(/Required checks/)).getAllByRole("cell").some((cell) => cell.textContent === "—")).toBe(true)
   })
 
   it.each([
@@ -374,11 +395,13 @@ describe("the five headline tiles", () => {
     expect(cost).toHaveTextContent(/B3 unknown: its harness is not read yet/)
   })
 
-  it("shows hand merges against the classified pull requests, not the delivered issues", async () => { // invariant
-    open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 2, { counting_unit: "pull_request", sample_count: 39 }) }) }) }))
+  it.each([[2, 39], [0, 9]])("shows hand merges against the classified pull requests, not the delivered issues: %i of %i", async (merges, classified) => { // invariant, #2114
+    open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", merges, { counting_unit: "pull_request", sample_count: classified }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/2\s*of 39 pull requests/)
+    const sentence = `${merges} of ${classified} classified pull requests were merged by hand` // never "none classified"
+    expect(tile("Hand merges")).toHaveTextContent(new RegExp(`${merges}\\s*of ${classified} classified pull requests were merged by hand`))
+    expect(screen.getByRole("group", { name: /^Hand merges:/ }).getAttribute("aria-label")).toContain(sentence)
     expect(tile("Hand merges")).toHaveTextContent(/merged outside Synth City, by a person or a bot/)
     expect(tile("Hand merges")).not.toHaveTextContent(/of 41/) // 41 is the delivered issues: two can share one pull request
     expect(tile("Waits on a decision")).toHaveTextContent(/23/)
@@ -389,7 +412,8 @@ describe("the five headline tiles", () => {
       counting_unit: "pull_request", sample_count: 3, coverage: "partial", unknown_count: 2, unknown_reasons: ["merge_path_unknown"] }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/1\s*partial\s*of 3 pull requests classified/)
+    expect(tile("Hand merges")).toHaveTextContent(/1\s*partial\s*of 3 classified pull requests were merged by hand/)
+    expect(tile("Hand merges")).not.toHaveTextContent("pull requests classified")
     expect(tile("Hand merges")).toHaveTextContent(/partial/)
     expect(tile("Hand merges")).toHaveTextContent(/2 unknown · merge path unknown/)
   })

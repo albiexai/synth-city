@@ -277,7 +277,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
             asks={Array.isArray(around.asks?.state.data) ? (around.asks.state.data as CampaignAsk[]) : undefined} />
           <SnapshotSections tab={tab} atTop={finishing} pace={around.pace} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id} version={data.snapshot_version}
             asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
-            verifiers={around.ask?.verifiers} frozen={frozenLessons ? data.snapshot.lessons?.views ?? [] : []} />}
+            verifiers={around.ask?.verifiers} frozen={frozenLessons ? data.snapshot.lessons?.views ?? [] : []} finished={data.source === "frozen"} />}
             ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
             lessons={frozenLessons && <CampaignLessons lessons={data.snapshot.lessons} listed={Boolean(around.asks)} />}
             diagnosis={data.source === "frozen" ? null
