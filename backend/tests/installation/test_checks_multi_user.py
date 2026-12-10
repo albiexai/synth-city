@@ -177,11 +177,32 @@ async def test_partial_oauth_config_fails_naming_missing_part(check_database, fi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [
+    ("github_oauth_client_id", "fake-oauth-client"),
+    ("github_oauth_client_secret", "fake-oauth-secret"),
+    ("github_oauth_base_url", "https://oauth.example"),
+    ("github_device_flow_enabled", True),
+])
+async def test_any_oauth_setting_requires_operator_key(check_database, field, value):
+    _, ctx = check_database
+    ctx.settings = settings.model_copy(update={**OFF, field: value})
+
+    rows = {row.id: row for row in await run_checks(ctx, ids={SIGNIN_CONFIGURED, OPERATOR_KEY})}
+
+    assert rows[SIGNIN_CONFIGURED].state == "fail"
+    assert (rows[OPERATOR_KEY].state, rows[OPERATOR_KEY].severity) == ("fail", "required")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("user", "state"), [
     pytest.param(None, "fail", id="empty"),
     pytest.param({"is_bootstrap": True}, "fail", id="unclaimed-bootstrap"),
+    pytest.param({"github_login": ""}, "fail", id="empty-login"),
     pytest.param({"github_user_id": 321, "removed_at": datetime(2026, 12, 1)}, "fail", id="removed"),
+    pytest.param({"github_login": "fixture-login", "removed_at": datetime(2026, 12, 1)}, "fail", id="removed-login"),
     pytest.param({"github_user_id": 321}, "pass", id="pinned"),
+    pytest.param({"github_login": "fixture-login"}, "pass", id="login-only"),
+    pytest.param({"github_login": "fixture-login", "is_bootstrap": True}, "pass", id="claimed-bootstrap"),
 ])
 async def test_signin_on_empty_allowlist_fails(check_database, user, state):
     database, ctx = check_database
@@ -198,7 +219,9 @@ async def test_signin_on_empty_allowlist_fails(check_database, user, state):
     assert rows[SIGNIN_CONFIGURED].state == "pass"
     assert rows[SIGNIN_CONFIGURED].evidence == {"state": "on"}
     assert rows[SIGNIN_ALLOWLIST].state == state
-    assert "Private fixture user" not in rows[SIGNIN_ALLOWLIST].model_dump_json()
+    result = rows[SIGNIN_ALLOWLIST].model_dump_json()
+    assert "Private fixture user" not in result
+    assert "fixture-login" not in result
 
 
 @pytest.mark.asyncio
@@ -225,6 +248,8 @@ async def test_signin_allowlist_unreadable_is_unknown(check_database, has_sessio
     (200, {"error": "unrecognized-provider-error", "device_code": "fake-device-code",
            "user_code": "fake-user-code"}, "unknown"),
     (200, {"device_code": ""}, "unknown"),
+    (200, {"device_code": "fake-device-code"}, "unknown"),
+    (200, {"user_code": "fake-user-code"}, "unknown"),
     (503, {"error": "device_flow_disabled"}, "unknown"),
     (None, {}, "unknown"),
 ])

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from app.config import Settings
 from app.models.database import AgentTeamPreset, FactoryUser, TeamDirector
@@ -121,7 +121,8 @@ async def _signin_allowlist(ctx: CheckContext) -> Reading:
 
     admitted = select(FactoryUser.id).where(
         FactoryUser.removed_at.is_(None),
-        FactoryUser.github_user_id.is_not(None),
+        # Users added before sign-in was enabled can pin their ID on first login.
+        or_(FactoryUser.github_user_id.is_not(None), FactoryUser.github_login != ""),
     ).exists()
     async with asyncio.timeout(10), ctx.session_factory() as session:
         has_admitted_user = await session.scalar(select(admitted))
