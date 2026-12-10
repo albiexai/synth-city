@@ -67,6 +67,28 @@ describe("the headline CI tile", () => {
   });
 });
 
+describe("the CI trend note on a short campaign", () => {
+  const tests = (started_at: string, as_of: string) => {
+    render(<MemoryRouter><CampaignTiles snapshot={{ ...withGrowth(synth), started_at, as_of } as CampaignSnapshot} /></MemoryRouter>);
+    return screen.getByRole("group", { name: /^Tests:/ });
+  };
+
+  it.each([
+    ["one day", "2026-11-27T08:00:00", "2026-11-28T08:00:00", true],
+    ["exactly two days", "2026-11-27T08:00:00", "2026-11-29T08:00:00", true],
+    ["two days and one second", "2026-11-27T08:00:00", "2026-11-29T08:00:01", false],
+  ])("for a campaign of %s, says the first and last two days are the same period, or keeps the trend note", (_name, started, asOf, same) => {
+    const tile = tests(started, asOf);
+    if (same) {
+      expect(tile).toHaveTextContent("The campaign ran two days or less, so the first and last two days are the same period.");
+      expect(tile).not.toHaveTextContent("median CI time of job runs, first two days → last two days");
+    } else {
+      expect(tile).toHaveTextContent("median CI time of job runs, first two days → last two days");
+      expect(tile).not.toHaveTextContent("same period");
+    }
+  });
+});
+
 // #2113, from the v4.4.4 retrospective: only one of five suites has both a start and an end count in each unit.
 const partialSize = [
   { unit: "test_cases", start: 1425, end: 1391, change: -34, change_percent: -34 / 14.25, known_suites: 1, expected_suites: 5 },
