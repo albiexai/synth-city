@@ -23,6 +23,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "test_instance", False)
     monkeypatch.setattr(settings, "operator_token", SECRET)
     monkeypatch.setattr(settings, "github_token", "")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "")
     monkeypatch.setattr(secrets_env, "_controller_environment", lambda: {})
     monkeypatch.setattr(checks.shutil, "which", lambda binary: str(tmp_path / "bin/tmux"))
     return CheckContext(LayoutResult(layout, "file", None, []), settings, datetime.now(UTC), None, True)
@@ -94,6 +95,22 @@ async def test_env_check_matches_secret_value_in_one_session(context, monkeypatc
     assert SECRET not in caplog.text
     assert any(call[-4:] == ("show-environment", "-s", "-t", "$1") for call in calls)
     assert any(call[-2:] == ("show-environment", "-gs") for call in calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("variable", "value"), [
+    ("GITHUB_OAUTH_CLIENT_SECRET", "fake-unconfigured-value"),
+    ("UNRELATED", "fake-configured-oauth-secret"),
+])
+async def test_oauth_secret_in_tmux_session_fails(context, monkeypatch, caplog, variable, value):
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "fake-configured-oauth-secret")
+    tmux_env(monkeypatch, sessions={"s1": "", "s2": f'{variable}="{value}"; export {variable};\n'})
+
+    [result] = await results(context)
+
+    assert (result.state, result.severity, result.subject) == ("fail", "required", "tmux:s2")
+    assert result.evidence == {"variables": variable}
+    assert value not in result.model_dump_json() + caplog.text
 
 
 def test_known_name_with_other_value_is_hit():
