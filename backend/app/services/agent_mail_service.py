@@ -1582,7 +1582,7 @@ class AgentMailService:
         ))
         return team_ids if was_bound or team_ids else None
 
-    async def _check_tool_broadcast_target(
+    async def _check_tool_audience_target(
         self, db: AsyncSession, team_ids: set[int], audience_type: str, audience_id: str,
     ) -> TeamGithubScope | None:
         if audience_type == "team_preset" and int(audience_id) not in team_ids:
@@ -1629,6 +1629,10 @@ class AgentMailService:
             await self._tool_actor_send_teams(db, sender_actor_id) if sender_actor_id is not None else None
         )
         try:
+            if tool_team_ids is not None and request.thread_root_id is not None:
+                root = await db.get(MailMessage, request.thread_root_id, populate_existing=True, with_for_update=True)
+                if root is not None and root.audience_type is not None and root.audience_id is not None:
+                    await self._check_tool_audience_target(db, tool_team_ids, root.audience_type, root.audience_id)
             audience_type, audience_id = await self._message_audience(
                 db, request, operator_authorized=operator_authorized, sender_actor_id=sender_actor_id,
             )
@@ -1639,17 +1643,11 @@ class AgentMailService:
             if is_broadcast:
                 scope = None
                 if tool_team_ids is not None:
-                    scope = await self._check_tool_broadcast_target(db, tool_team_ids, audience_type, audience_id)
+                    scope = await self._check_tool_audience_target(db, tool_team_ids, audience_type, audience_id)
                 recipients = await self._broadcast_recipient_ids(
                     db, audience_type, audience_id, request.sender_member_id, work_item_scope=scope,
                 )
             elif request.thread_root_id is not None:
-                if tool_team_ids is not None:
-                    root = await db.get(MailMessage, request.thread_root_id, populate_existing=True, with_for_update=True)
-                    if root is not None and root.audience_type is not None and root.audience_id is not None:
-                        await self._check_tool_broadcast_target(
-                            db, tool_team_ids, root.audience_type, root.audience_id,
-                        )
                 recipients = await self._thread_participants(db, request, sender_actor_id)
             else:
                 assert request.recipient_member_id is not None
