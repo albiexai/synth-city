@@ -247,6 +247,32 @@ def test_ignored_production_api_override_warning_redacts_value(caplog):
 
 
 @pytest.mark.asyncio
+async def test_loopback_github_signin_ignores_environment_proxy(monkeypatch):
+    async def endpoint(status):
+        async def respond(reader, writer):
+            try:
+                await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2)
+                writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        return await asyncio.start_server(respond, "127.0.0.1", 0)
+
+    async with await endpoint("200 OK") as origin, await endpoint("502 Bad Gateway") as proxy:
+        base_url = f"http://127.0.0.1:{origin.sockets[0].getsockname()[1]}"
+        proxy_url = f"http://127.0.0.1:{proxy.sockets[0].getsockname()[1]}"
+        monkeypatch.setenv("http_proxy", proxy_url)
+        monkeypatch.setenv("no_proxy", "")
+
+        async with github_signin_http_client(base_url, Settings(test_instance=True)) as client:
+            response = await client.get("/user")
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("test_instance", "port", "status"), [
     (True, 3101, 200),
     (False, 3101, 502),
