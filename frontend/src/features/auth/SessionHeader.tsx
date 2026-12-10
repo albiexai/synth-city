@@ -35,9 +35,10 @@ export function SessionHeader() {
         <span className="hidden min-w-0 truncate text-sm sm:inline">
           <span className="font-medium">{login}</span> <span className="text-muted-foreground">· {me.role}</span>
         </span>
-        <Button variant="outline" size="sm" onClick={leave} className="shrink-0 gap-1.5">
+        {/* Below sm the button shows its icon only, so the header fits a 390 px phone. */}
+        <Button variant="outline" size="sm" onClick={leave} aria-label="Sign out" title="Sign out" className="w-8 shrink-0 gap-1.5 px-0 sm:w-auto sm:px-3">
           <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-          Sign out
+          <span className="hidden sm:inline">Sign out</span>
         </Button>
       </div>
     )
@@ -50,13 +51,13 @@ export function SessionHeader() {
           <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           Emergency key · actions audited as such
         </span>
-        <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground sm:hidden" aria-label="Emergency key" />
-        <Button variant="outline" size="sm" className="shrink-0" onClick={() => {
+        <Button variant="outline" size="sm" aria-label="Forget key" title="Forget the emergency key" className="w-8 shrink-0 gap-1.5 px-0 sm:w-auto sm:px-3" onClick={() => {
           clearOperatorToken()
           void navigate(signInPath(`${location.pathname}${location.search}${location.hash}`), { replace: true })
           refreshCredentials()
         }}>
-          Forget key
+          <KeyRound className="h-3.5 w-3.5 sm:hidden" aria-hidden="true" />
+          <span className="hidden sm:inline">Forget key</span>
         </Button>
       </div>
     )

@@ -121,7 +121,7 @@ export function SignInPage() {
       <main className="flex flex-1 items-center justify-center px-4 py-10">
         <section aria-labelledby="sign-in-title" className="flex w-full max-w-105 flex-col gap-5 rounded-xl border bg-card p-6 sm:p-8">
           <div>
-            <h1 id="sign-in-title" className="text-2xl font-bold">Sign in to {PRODUCT}</h1>
+            <h1 id="sign-in-title" className="text-xl font-bold">Sign in to {PRODUCT}</h1>
             {notice ? (
               <div role="alert" className="mt-3 space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-3">
                 <p className="text-sm font-semibold">{notice.title}</p>
