@@ -9,6 +9,7 @@ import {
   forceReleaseGithubWorkspace, releaseGithubRecoveryCheckpoint, resumeGithubWorkItem,
 } from './api'
 import type { ItemOperatorAction } from './WorkItemActions'
+import type { DirectorCredential } from '@/lib/authHeaders'
 
 /** Item handlers. Every request, method and body is the one the Autonomy tab sent. */
 export function useWorkItemOperations({
@@ -20,11 +21,11 @@ export function useWorkItemOperations({
   onCancelContinuationRequest,
 }: {
   presetId: number
-  withOperatorToken: <Result>(action: (token: string) => Promise<Result>) => Promise<Result>
+  withOperatorToken: <Result>(action: (credential: DirectorCredential) => Promise<Result>) => Promise<Result>
   onRefresh: () => Promise<void>
-  onRetryWorkItem?: (item: GithubWorkItem, operatorToken: string) => Promise<void>
-  onFetchScopeRevisions: (itemId: number, operatorToken: string) => Promise<GithubScopeRevision[]>
-  onCancelContinuationRequest: (item: GithubWorkItem, requestId: number, operatorToken: string) => Promise<void>
+  onRetryWorkItem?: (item: GithubWorkItem, credential: DirectorCredential) => Promise<void>
+  onFetchScopeRevisions: (itemId: number, credential: DirectorCredential) => Promise<GithubScopeRevision[]>
+  onCancelContinuationRequest: (item: GithubWorkItem, requestId: number, credential: DirectorCredential) => Promise<void>
 }) {
   const [retryingWorkItemId, setRetryingWorkItemId] = useState<number | null>(null)
   const [retryTarget, setRetryTarget] = useState<GithubWorkItem | null>(null)

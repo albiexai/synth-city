@@ -27,6 +27,7 @@ import {
 import type { WorkProjection } from "@/types/factory";
 import { markWorkListsDirty } from "../reads";
 import { panel } from "./styles";
+import { credentialFor } from "@/lib/authHeaders";
 
 export function ProtectedRemedies({
   work,
@@ -59,7 +60,9 @@ export function ProtectedRemedies({
     };
   }, []);
 
-  async function run(action: "retry", credential: string) {
+  async function run(action: "retry", key: string) {
+    // The key this page holds goes as the session instead while one is stored (#2089, R1).
+    const credential = credentialFor(key);
     const target = context.current;
     if (!target.active || running.current) return;
     if (action === "retry") {
@@ -112,7 +115,8 @@ export function ProtectedRemedies({
       if (!current()) return;
       const message =
         failure instanceof Error ? failure.message : "Action failed";
-      if (failure instanceof ApiHttpError && failure.status === 401) {
+      // A refused session is not a refused key: the stored key stays, and no key prompt opens (R1).
+      if (failure instanceof ApiHttpError && failure.status === 401 && credential.kind === "key") {
         clearOperatorToken();
         setToken("");
         setOperation(action);
@@ -126,8 +130,8 @@ export function ProtectedRemedies({
   }
   const begin = (action: "retry") => {
     if (!context.current.active || running.current) return;
-    const credential = getOperatorToken();
-    if (credential) void run(action, credential);
+    const key = getOperatorToken();
+    if (key) void run(action, key);
     else setOperation(action);
   };
   return (

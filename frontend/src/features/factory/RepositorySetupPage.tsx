@@ -15,6 +15,7 @@ import {
   updateTeamGithubScope,
 } from "@/features/agent-teams/api";
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from "@/features/agent-teams/operatorAuth";
+import { credentialFor, credentialHeaders, type DirectorCredential, storedCredential } from "@/lib/authHeaders";
 import { OperatorTokenDialog } from "@/features/agent-teams/AutonomyPanel";
 import { useOptionalProjectContext } from "@/contexts/ProjectContext";
 import type { AgentTeamPreset, AgentTeamPresetInput, AgentTeamLaunchPlan, AgentTeamSlotInput, RepositoryTestSuite, TeamGithubMergePolicy, TeamGithubScope } from "@/types/agentTeams";
@@ -257,8 +258,8 @@ export function RepositorySetupPage() {
   const [pathChoice, setPathChoice] = useState("");
   const [manual, setManual] = useState(false);
   const projects = useOptionalProjectContext()?.projects ?? [];
-  const tokenPromiseRef = useRef<Promise<string | null> | null>(null);
-  const tokenResolverRef = useRef<((value: string | null) => void) | null>(null);
+  const tokenPromiseRef = useRef<Promise<DirectorCredential | null> | null>(null);
+  const tokenResolverRef = useRef<((value: DirectorCredential | null) => void) | null>(null);
   const [confirmSave, setConfirmSave] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -299,7 +300,7 @@ export function RepositorySetupPage() {
   const liveLaunchSlots = useRef<number[]>([]);
   liveLaunchSlots.current = launchSlots;
 
-  async function readTeamActivationBlockers(currentScope: TeamGithubScope, operatorToken: string): Promise<string[]> {
+  async function readTeamActivationBlockers(currentScope: TeamGithubScope, credential: DirectorCredential): Promise<string[]> {
     // Server-derived authenticated bindings. Hook sessions and spawn-only
     // plans are not readiness. The route names stale, ambiguous,
     // unauthenticated and wrong-member bindings as blockers.
@@ -307,7 +308,7 @@ export function RepositorySetupPage() {
       status: string;
       blockers: Array<{ code: string; message: string }>;
     }>(`agent-teams/github-scopes/${currentScope.id}/activation-readiness`, {
-      headers: { "X-Synth-City-Operator-Token": operatorToken },
+      headers: credentialHeaders(credential),
     });
     return readiness.blockers.map((blocker) => `${blocker.message} (${blocker.code})`);
   }
@@ -330,21 +331,22 @@ export function RepositorySetupPage() {
     setActivationSnapshot(buildActivationSnapshot(fresh.scopes, fresh.presets, freshTeam));
   }
 
-  function requestOperatorToken(error: string | null = null, reason?: string): Promise<string | null> {
-    const stored = getOperatorToken();
+  // #2089 (R1): the session first, then the stored key, read now; only with neither does the key prompt open.
+  function requestOperatorToken(error: string | null = null, reason?: string): Promise<DirectorCredential | null> {
+    const stored = storedCredential();
     if (stored) return Promise.resolve(stored);
     if (tokenPromiseRef.current) return tokenPromiseRef.current;
     setTokenReason(reason ?? "to change watched repositories");
     setTokenError(error);
     setTokenDialogOpen(true);
-    const pending = new Promise<string | null>((resolve) => { tokenResolverRef.current = resolve; });
+    const pending = new Promise<DirectorCredential | null>((resolve) => { tokenResolverRef.current = resolve; });
     tokenPromiseRef.current = pending;
     return pending;
   }
 
   function settleOperatorToken(value: string | null) {
     if (value) setOperatorToken(value);
-    tokenResolverRef.current?.(value);
+    tokenResolverRef.current?.(value ? { kind: "key", token: value } : null);
     tokenResolverRef.current = null;
     tokenPromiseRef.current = null;
     setTokenDialogOpen(false);
@@ -352,7 +354,7 @@ export function RepositorySetupPage() {
     setTokenError(null);
   }
 
-  async function withOperatorToken<Result>(action: (value: string, attempt: number) => Promise<Result>, reason?: string): Promise<Result> {
+  async function withOperatorToken<Result>(action: (value: DirectorCredential, attempt: number) => Promise<Result>, reason?: string): Promise<Result> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const value = await requestOperatorToken(attempt ? "The Director key was rejected. Enter a valid key to retry." : null, reason);
       // Typed pre-send credential cancellation: the prompt cancel sends
@@ -362,6 +364,8 @@ export function RepositorySetupPage() {
       try { return await action(value, attempt); }
       catch (cause) {
         if (!(cause instanceof ApiHttpError) || cause.status !== 401 || attempt > 0) throw cause;
+        // A refused session is not a refused key: the stored key stays, and no key prompt opens (R1).
+        if (value.kind === "session") throw cause;
         clearOperatorToken();
       }
     }
@@ -449,7 +453,7 @@ export function RepositorySetupPage() {
     const checkedKey = inputKey;
     try {
       const value = await withOperatorToken((operatorToken) => apiClient<Preflight>("factory/setup-preflight", {
-        method: "POST", headers: { "X-Synth-City-Operator-Token": operatorToken },
+        method: "POST", headers: credentialHeaders(operatorToken),
         body: JSON.stringify({ repo_owner: draft.owner.trim(), repo_name: draft.repo.trim(), repo_path: draft.path.trim(), dispatch_label: draft.dispatch.trim(), design_label: draft.design.trim(), dispatch_auth_mode: draft.authMode, base_ref: draft.baseRef.trim(), include_suite_suggestions: true }),
       }), "to check access to this repository");
       if (currentKey.current !== checkedKey) return;
@@ -776,7 +780,7 @@ export function RepositorySetupPage() {
     try {
       const checkedKey = inputKey;
       const check = await apiClient<Preflight>("factory/setup-preflight", {
-        method: "POST", headers: { "X-Synth-City-Operator-Token": token },
+        method: "POST", headers: credentialHeaders(credentialFor(token)),
         body: JSON.stringify(scopePreflightInput(scope)),
       });
       if (checkedKey !== currentKey.current || check.status !== "ready") { setPreflight({ key: checkedKey, value: check }); setActivationSnapshot(null); setError("Inputs changed or current checks are not ready. Review the new result before activation."); return; }
@@ -822,7 +826,7 @@ export function RepositorySetupPage() {
         throw new Error("Acknowledge each listed overlap, active collisions and prospective overlaps, before activation.");
       }
       if (!refreshedTeam.autonomy_enabled) throw new Error("Enable team automation as a separate reviewed action before enabling this scope.");
-      const updatedScope = await updateTeamGithubScope(refreshedScope.id, { enabled: true }, token);
+      const updatedScope = await updateTeamGithubScope(refreshedScope.id, { enabled: true }, credentialFor(token));
       setScope(updatedScope); await refreshConfiguration();
       setActivationSnapshot(null); setError("Scope activated after current access, label, readiness, and overlap checks.");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Activation could not be completed."); }
@@ -835,7 +839,7 @@ export function RepositorySetupPage() {
     const requestedKey = currentKey.current;
     setBusy(true); setError("");
     try {
-      const planned = await planAgentTeamLaunch(team.id, { slot_ids: requestedSlots, reuse_existing: true }, token);
+      const planned = await planAgentTeamLaunch(team.id, { slot_ids: requestedSlots, reuse_existing: true }, credentialFor(token));
       // A late plan response for stale inputs or a changed selection is
       // discarded (R2 family).
       const live = liveLaunchSlots.current;
@@ -879,7 +883,7 @@ export function RepositorySetupPage() {
           const results = await Promise.all(batch.map(async (item) => ({
             scopeId: item.id,
             result: await apiClient<Preflight>("factory/setup-preflight", {
-              method: "POST", headers: { "X-Synth-City-Operator-Token": token },
+              method: "POST", headers: credentialHeaders(credentialFor(token)),
               body: JSON.stringify(scopePreflightInput(item)),
             }),
           })));
@@ -918,7 +922,7 @@ export function RepositorySetupPage() {
         throw new Error("Acknowledge each listed overlap, active collisions and prospective overlaps, before enabling team automation.");
       }
       if (!teamActivationAck) throw new Error("Confirm team activation and review every enabled sibling scope first.");
-      const updatedTeam = await updateAgentTeamPreset(reviewedTeam.id, { autonomy_enabled: true }, token);
+      const updatedTeam = await updateAgentTeamPreset(reviewedTeam.id, { autonomy_enabled: true }, credentialFor(token));
       setTeam(updatedTeam); setActivationSnapshot(null); setTeamActivationAck(false);
       setError("Team automation enabled. Review scope activation separately before enabling this scope.");
       await refreshConfiguration();
@@ -930,7 +934,7 @@ export function RepositorySetupPage() {
     if (!team || !launchPlan || !token) return;
     setBusy(true); setError("");
     try {
-      const result = await launchAgentTeam(team.id, { slot_ids: launchSlots, reuse_existing: true, confirm_plan_hash: launchPlan.plan_hash }, token);
+      const result = await launchAgentTeam(team.id, { slot_ids: launchSlots, reuse_existing: true, confirm_plan_hash: launchPlan.plan_hash }, credentialFor(token));
       setError(`Launch completed with status: ${result.status}. Review its result before a separate activation decision.`);
       setLaunchPlan(null);
       setLaunchUncertain(false);
@@ -957,7 +961,7 @@ export function RepositorySetupPage() {
     if (!team || !token || !uncertainLaunch || uncertainLaunch.slotIds.length === 0) return;
     setBusy(true); setError(""); setLaunchReconciliationReady(false);
     try {
-      const current = await planAgentTeamLaunch(team.id, { slot_ids: uncertainLaunch.slotIds, reuse_existing: true }, token);
+      const current = await planAgentTeamLaunch(team.id, { slot_ids: uncertainLaunch.slotIds, reuse_existing: true }, credentialFor(token));
       setLaunchPlan(current);
       const selectedItems = current.items.filter((item) => uncertainLaunch.slotIds.includes(item.slot_id));
       const confirmed = selectedItems.length === uncertainLaunch.slotIds.length && selectedItems.every((item) => item.action === "reuse" && Boolean(item.matching_session));

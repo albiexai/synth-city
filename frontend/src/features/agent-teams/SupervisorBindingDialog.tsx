@@ -92,7 +92,7 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
     const mine = generation.current
     pending.current.add(page)
     try {
-      const result = await withOperatorToken((token) => fetchAuditEvents({ teamId: presetId, eventKind: 'policy_change', page, pageSize: PAGE_SIZE, operatorToken: token }))
+      const result = await withOperatorToken((token) => fetchAuditEvents({ teamId: presetId, eventKind: 'policy_change', page, pageSize: PAGE_SIZE, credential: token }))
       if (mine !== generation.current) return
       const items = result.items.filter((item) => item.source === SOURCE)
       setHistory((current) => (page === 1 ? items : [...current, ...items.filter((item) => !current.some((seen) => seen.id === item.id))]))

@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { operatorHeaders } from "@/features/agent-teams/api";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
+import type { DirectorCredential } from "@/lib/authHeaders";
 import { MODAL_SIZES } from "@/lib/constants";
 import type { CampaignDesignBlocker, CampaignFinishState } from "@/types/factory";
 import { CampaignDesignNotes, DesignIssueLink } from "./CampaignDesignReviews";
@@ -60,11 +61,14 @@ export function FinishPrompt({ children }: { children?: ReactNode }) {
 // whether the server applied the action, so the page says the outcome is unknown and reads the campaign state again.
 // Shared by Finish and Freeze now (#1541).
 // eslint-disable-next-line react-refresh/only-export-components
-export function directorFailure(error: unknown, { write, action, retry, clearStoredToken, onRefresh }: {
+export function directorFailure(error: unknown, { write, action, retry, clearStoredToken, onRefresh, credential }: {
   write: boolean; action: string; retry: string; clearStoredToken: () => void; onRefresh: () => void;
+  credential?: DirectorCredential | null;
 }) {
   const reason = error instanceof Error ? error.message : String(error);
   if (error instanceof ApiHttpError && error.status === 401) {
+    // A refused session is not a refused key: the stored key stays (#2089, R1).
+    if (credential?.kind === "session") return "Your sign-in session was refused. Sign in again.";
     clearStoredToken();
     return "The Director key was rejected.";
   }
@@ -84,15 +88,19 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
   const [acceptanceError, setAcceptanceError] = useState<string | null>(null);
   const endpoint = `agent-teams/campaigns/${campaignId}/finish`;
 
+  // The credential of the action now running, so a refusal knows whether a key or the session was refused.
+  const used = useRef<DirectorCredential | null>(null);
   const failure = (error: unknown, write: boolean) =>
-    directorFailure(error, { write, action: "Finish", retry: "finishing", clearStoredToken, onRefresh });
+    directorFailure(error, { write, action: "Finish", retry: "finishing", clearStoredToken, onRefresh, credential: used.current });
 
-  async function run(action: (token: string) => Promise<void>, write: boolean, onError?: (error: unknown) => void) {
+  async function run(action: (token: DirectorCredential) => Promise<void>, write: boolean, onError?: (error: unknown) => void) {
     if (working.current) return;
     working.current = true;
     setResult(null);
+    used.current = null;
     try {
       const token = await requestToken();
+      used.current = token;
       if (token) await action(token);
     } catch (error) {
       if (onError) onError(error);
@@ -102,7 +110,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
     }
   }
 
-  const readPreview = (token: string) => apiClient<CampaignFinishState>(endpoint, { headers: operatorHeaders(token) });
+  const readPreview = (token: DirectorCredential) => apiClient<CampaignFinishState>(endpoint, { headers: operatorHeaders(token) });
 
   // The preview is a Director-only read: reads never carry the key, so it is sent here. Only an active campaign can be
   // confirmed; a later state (another Director finished meanwhile) is reported and the page reads it.
@@ -138,7 +146,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
     }, true, (error) => {
       setAcceptanceError(directorFailure(error, {
         write: true, action: "Acceptance", retry: "accepting", clearStoredToken,
-        onRefresh: () => { setPreview(null); onRefresh(); },
+        onRefresh: () => { setPreview(null); onRefresh(); }, credential: used.current,
       }));
       if (!(error instanceof ApiHttpError) || error.status >= 500) {
         setResult({ kind: "error", message: "The acceptance outcome is unknown. Reopen the finish preview to check it." });

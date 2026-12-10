@@ -18,6 +18,7 @@ import { SharedOperatorUserWarning } from '@/features/agent-teams/SharedOperator
 import { killSession } from './api'
 import type { CCSession } from './types'
 import type { InstanceIdentity } from '@/types/status'
+import { credentialFor } from '@/lib/authHeaders'
 
 interface KillSessionDialogProps {
   open: boolean
@@ -51,7 +52,7 @@ export function KillSessionDialog({
     setSubmitting(true)
     setError(null)
     try {
-      const result = await killSession(session.session_name, operatorToken, cleanupWorktree)
+      const result = await killSession(session.session_name, credentialFor(operatorToken), cleanupWorktree)
       if (result.error) {
         setError(result.error)
       } else {

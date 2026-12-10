@@ -1,7 +1,11 @@
 import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRegistry'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
+import {
+  carriesBothCredentials, clearUserSession, CREDENTIAL_HEADERS, credentialHeaders, getUserSession,
+} from './authHeaders'
 import { API_BASE_URL } from './constants'
+
+export { clearUserSession, getUserSession, setUserSession } from './authHeaders'
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
@@ -36,36 +40,12 @@ function isFileContentRead(endpoint?: string): boolean {
 export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<string, string> {
   if (READ_METHODS.has(method.toUpperCase()) && !isFileContentRead(endpoint)) return {}
   const token = getOperatorToken()
-  return token ? { 'X-Synth-City-Operator-Token': token } : {}
+  return token ? credentialHeaders({ kind: 'key', token }) : {}
 }
 
-// #2088 (S2-d1): a signed-in person's session. Like the Director key it lives in this tab's sessionStorage only.
-const USER_SESSION_KEY = PRODUCT_STORAGE_KEYS.userSession
-const USER_SESSION_HEADER = 'X-Synth-City-User-Session'
-const OPERATOR_TOKEN_HEADER = 'x-synth-city-operator-token'
 /** Sent on this window when a request needs sign-in: the session (if any) has already been cleared. */
 export const SIGNIN_REQUIRED_EVENT = 'synth-city:signin-required'
 const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid'])
-
-export function getUserSession(): string | null {
-  try {
-    return typeof window === 'undefined' ? null : window.sessionStorage.getItem(USER_SESSION_KEY)?.trim() || null
-  } catch {
-    return null
-  }
-}
-
-export function setUserSession(token: string): void {
-  try {
-    window.sessionStorage.setItem(USER_SESSION_KEY, token)
-  } catch { /* Storage can be unavailable for this tab. */ }
-}
-
-export function clearUserSession(): void {
-  try {
-    window.sessionStorage.removeItem(USER_SESSION_KEY)
-  } catch { /* Storage can be unavailable for this tab. */ }
-}
 
 // Whether this factory has sign-in on, from /auth/status: null until it is known. Until then requests go as with
 // sign-in off.
@@ -79,19 +59,37 @@ export function setSigninEnabled(enabled: boolean | null): void {
  * so a request never carries both. With sign-in on, a person who chose the emergency key sends it on every request,
  * because reads need a credential too. With sign-in off the key goes exactly as before sign-in existed.
  */
-export function credentialHeaders(method = 'GET', endpoint?: string): Record<string, string> {
+function storedCredentialHeaders(method = 'GET', endpoint?: string): Record<string, string> {
   const session = getUserSession()
-  if (session) return { [USER_SESSION_HEADER]: session }
+  if (session) return credentialHeaders({ kind: 'session', token: session })
   const key = signinEnabled ? getOperatorToken() : null
-  return key ? { 'X-Synth-City-Operator-Token': key } : operatorWriteHeaders(method, endpoint)
+  return key ? credentialHeaders({ kind: 'key', token: key }) : operatorWriteHeaders(method, endpoint)
 }
 
-/** A caller's own headers, without a Director key while a session is stored (the session is the credential). */
-function callerHeaders(headers: HeadersInit | undefined): HeadersInit | undefined {
-  if (!headers || !getUserSession()) return headers
-  const kept = new Headers(headers)
-  kept.delete(OPERATOR_TOKEN_HEADER)
-  return Object.fromEntries(kept.entries())
+/**
+ * The headers a request is sent with: this tab's own (content type, stored credential, scope user), then the caller's.
+ * A caller's header replaces this tab's header of the same name, whatever its letter case, so a name is never sent
+ * twice.
+ */
+function mergeHeaders(own: Record<string, string>, callers: HeadersInit | undefined): Record<string, string> {
+  const given = callers instanceof Headers || Array.isArray(callers) ? Object.fromEntries(new Headers(callers).entries()) : callers ?? {}
+  const merged = { ...own }
+  for (const name of Object.keys(given)) {
+    for (const ownName of Object.keys(merged)) if (ownName.toLowerCase() === name.toLowerCase()) delete merged[ownName]
+  }
+  return { ...merged, ...given }
+}
+
+/**
+ * A request that would carry both the session and the Director key (#2089, step 3 plan R1). The session is the
+ * credential while one is stored, and every Director action asks for it first, so this only stops a caller that still
+ * hands in a key it got before sign-in. The request never reaches the network.
+ */
+export class CredentialConflictError extends Error {
+  constructor() {
+    super('A request may carry the session or the Director key, never both.')
+    this.name = 'CredentialConflictError'
+  }
 }
 
 /**
@@ -236,10 +234,7 @@ export class ApiClient {
 
 export const api = new ApiClient()
 
-// Helper function for simpler API calls
-// #2088: headers that are a credential of their own; a request that sent one is never retried with the key.
-const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-token', 'x-synth-city-session-token',
-  'x-synth-city-terminal-token', 'authorization']
+// #2088: a request that sent a credential of its own (CREDENTIAL_HEADERS) is never retried with the key.
 const KEY_RETRY_METHODS = new Set(['GET', 'HEAD'])
 
 /** The error body of a response, read from a copy so the caller can still read it; null when it cannot be read. */
@@ -289,12 +284,13 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
   const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
-  const sent = {
+  const sent = mergeHeaders({
     'Content-Type': 'application/json',
-    ...credentialHeaders(options?.method, endpoint),
-      ...scopeUserHeaders(),
-    ...callerHeaders(options?.headers),
-  } as Record<string, string>
+    ...storedCredentialHeaders(options?.method, endpoint),
+    ...scopeUserHeaders(),
+  }, options?.headers)
+  // The one-credential rule, checked on what would be sent (R1): never both the session and the key.
+  if (carriesBothCredentials(sent)) throw new CredentialConflictError()
   let response = await fetch(url, { ...options, headers: sent })
   const candidate = await signinRequiredRead(response, method, sent)
   // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
@@ -304,7 +300,7 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
   // user too, even if the page has moved since), which carried no credential, and adds the key alone.
   if (key !== null && !ended()) {
     if (signinEnabled === null) setSigninEnabled(true)
-    response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
+    response = await fetch(url, { ...options, headers: { ...sent, ...credentialHeaders({ kind: 'key', token: key }) } })
   }
   if (response.status === 401) {
     const body = await peekError(response)
@@ -347,7 +343,7 @@ export function resetRequestTracking(): void {
 export function revokeSession(session: string, signal?: AbortSignal): Promise<Response> {
   return fetch(`${API_BASE_URL}auth/sign-out`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', [USER_SESSION_HEADER]: session },
+    headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) },
     signal,
   })
 }

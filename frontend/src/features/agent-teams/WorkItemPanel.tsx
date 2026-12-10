@@ -13,6 +13,7 @@ import { useAgentActivity } from './useAgentActivity'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 import { useWorkItemOperations } from './useWorkItemOperations'
 import { WorkItemActions } from './WorkItemActions'
+import type { DirectorCredential } from '@/lib/authHeaders'
 
 /**
  * Protected history by work item ID. It needs no item record, so it still works
@@ -20,7 +21,7 @@ import { WorkItemActions } from './WorkItemActions'
  */
 function HistoryById({ workItemId, withOperatorToken }: {
   workItemId: number
-  withOperatorToken: <Result>(action: (token: string) => Promise<Result>) => Promise<Result>
+  withOperatorToken: <Result>(action: (credential: DirectorCredential) => Promise<Result>) => Promise<Result>
 }) {
   const [lines, setLines] = useState<string[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -70,7 +71,7 @@ export function WorkItemPanel({ presetId, workItemId }: { presetId: number; work
     withOperatorToken,
     onRefresh: refresh,
     onFetchScopeRevisions: fetchGithubScopeRevisions,
-    onCancelContinuationRequest: async (item: GithubWorkItem, requestId: number, token: string) => {
+    onCancelContinuationRequest: async (item: GithubWorkItem, requestId: number, token: DirectorCredential) => {
       try {
         await cancelGithubContinuationRequest(item.id, requestId, token)
         await refresh()
@@ -107,7 +108,7 @@ export function WorkItemPanel({ presetId, workItemId }: { presetId: number; work
           onFetchScopeRevisions={operations.fetchRevisions}
           onFetchWorkspaces={operations.fetchWorkspaces}
           operatorTokenStored={operatorTokenStored}
-          onRequestOperatorToken={() => requestToken()}
+          onRequestOperatorToken={() => requestToken().then((credential) => credential?.kind === 'key' ? credential.token : null)}
           slots={slots}
           onOperate={operations.operateItem}
           hideSummary
