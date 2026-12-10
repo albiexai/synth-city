@@ -20,7 +20,7 @@ from app.database import (
     _sqlite_rebuild_agent_team_slots,
 )
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, FactoryContextKey, GithubCheckRunHistory, GithubMilestoneWait, GithubWorkItem,
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryContextKey, GithubCheckRunHistory, GithubMilestoneWait, GithubWorkItem,
     MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.services.campaign_ask_service import _requests
@@ -1197,14 +1197,32 @@ async def test_legacy_external_actor_credentials_are_preserved_on_migration():
     try:
         async with engine.connect() as conn:
             await conn.execute(text("CREATE TABLE mail_external_actors (id INTEGER PRIMARY KEY, token_hash TEXT)"))
-            await conn.execute(text("INSERT INTO mail_external_actors VALUES (1, 'fixture-digest')"))
-            row = text("SELECT token_hash, revoked_at, revoked_by FROM mail_external_actors")
-            await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(row)).one() == ("fixture-digest", None, None)
             await conn.execute(text(
-                "UPDATE mail_external_actors SET revoked_at='2026-11-27 12:00:00', revoked_by='fixture-operator'"))
+                "INSERT INTO mail_external_actors VALUES (1, 'fixture-digest'), (2, 'other-fixture-digest')"
+            ))
+            await conn.execute(text(
+                "CREATE TABLE agent_team_presets (id INTEGER PRIMARY KEY, supervisor_actor_id INTEGER)"
+            ))
+            await conn.run_sync(AgentTeamSlot.__table__.create, checkfirst=True)
+            await conn.execute(text("INSERT INTO agent_team_presets VALUES (1, 1)"))
+            row = text(
+                "SELECT token_hash, revoked_at, revoked_by, was_bound_as_supervisor "
+                "FROM mail_external_actors ORDER BY id"
+            )
             await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(row)).one() == ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator")
+            assert (await conn.execute(row)).all() == [
+                ("fixture-digest", None, None, 1), ("other-fixture-digest", None, None, 0),
+            ]
+            await conn.execute(text("UPDATE agent_team_presets SET supervisor_actor_id=NULL"))
+            await conn.execute(text(
+                "UPDATE mail_external_actors SET revoked_at='2026-11-27 12:00:00', revoked_by='fixture-operator' "
+                "WHERE id=1"
+            ))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(row)).all() == [
+                ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator", 1),
+                ("other-fixture-digest", None, None, 0),
+            ]
     finally:
         await engine.dispose()
 

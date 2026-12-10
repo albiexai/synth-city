@@ -127,6 +127,8 @@ curl -s "$DECK_API/external/agent-mail/broadcasts" \
 
 The broadcast endpoint also accepts `team_preset` or `work_item` with the corresponding ID. It does not accept `operator_global`; all-member maintenance notices require operator authorization. Requests without an explicit audience are rejected.
 
+A Supervisor credential can send only within its current team bindings, including direct sends and replies. A repository broadcast spanning an unbound team is refused in full, and an explicit team or work-item target requires a binding even when nobody would receive it. A scope refusal includes no recipient details.
+
 ## Agent Teams Integration
 
 External tools should use the existing Agent Teams API to launch or reuse a saved roster. Listing presets needs no credential. Planning and launching need the operator token (`X-Synth-City-Operator-Token`) or an authenticated Mail session token (`X-Synth-City-Session-Token`). A Mail session qualifies only when the backend enforces Agent Mail capability tokens (`mail_capability_tokens_required=true`), the session comes from MCP, and its mailbox is connected; otherwise the route returns 403 `authenticated_mcp_session_required`. The route authenticates a non-empty session header first, also when both headers are sent. With no session header, or an empty one, it requires the operator token. The external Agent Mail bearer token above does not authorize team planning or launch. Use the operator token only from an operator-controlled tool; do not export it into an agent environment.
