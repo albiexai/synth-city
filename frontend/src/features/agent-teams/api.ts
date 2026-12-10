@@ -1,4 +1,5 @@
 import { apiClient } from '@/lib/api'
+import { credentialHeaders, type DirectorCredential } from '@/lib/authHeaders'
 import type {
   AgentTeamActivityResponse,
   AgentTeamCreateFromBridgeRequest,
@@ -43,26 +44,26 @@ export function fetchAgentTeamPresets(): Promise<AgentTeamPresetListResponse> {
   return apiClient<AgentTeamPresetListResponse>('agent-teams/presets')
 }
 
-export function createAgentTeamPreset(input: AgentTeamPresetInput, operatorToken: string): Promise<AgentTeamPreset> {
+export function createAgentTeamPreset(input: AgentTeamPresetInput, credential: DirectorCredential): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>('agent-teams/presets', {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
 
-export function createAgentTeamFromMail(input: AgentTeamCreateFromMailRequest, operatorToken: string): Promise<AgentTeamPreset> {
+export function createAgentTeamFromMail(input: AgentTeamCreateFromMailRequest, credential: DirectorCredential): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>('agent-teams/presets/from-agent-mail', {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
 
-export function createAgentTeamFromBridge(input: AgentTeamCreateFromBridgeRequest, operatorToken: string): Promise<AgentTeamPreset> {
+export function createAgentTeamFromBridge(input: AgentTeamCreateFromBridgeRequest, credential: DirectorCredential): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>('agent-teams/presets/from-agent-bridge', {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
@@ -70,11 +71,11 @@ export function createAgentTeamFromBridge(input: AgentTeamCreateFromBridgeReques
 export function updateTeamSupervisor(
   presetId: number,
   input: SupervisorBindingUpdate,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<SupervisorObservation> {
   return apiClient<SupervisorObservation>(`agent-teams/presets/${presetId}/supervisor`, {
     method: 'PUT',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
@@ -82,11 +83,11 @@ export function updateTeamSupervisor(
 export function updateAgentTeamLeader(
   presetId: number,
   input: { leader_slot_id: number; expected_leader_slot_id: number | null; expected_updated_at: string; reason: string },
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>(`agent-teams/presets/${presetId}/leader`, {
     method: 'PUT',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
@@ -94,46 +95,46 @@ export function updateAgentTeamLeader(
 export function updateAgentTeamPreset(
   presetId: number,
   input: AgentTeamPresetUpdate,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>(`agent-teams/presets/${presetId}`, {
     method: 'PATCH',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
 
-export function setTeamDispatchPause(presetId: number, paused: boolean, reason: string, operatorToken: string) {
+export function setTeamDispatchPause(presetId: number, paused: boolean, reason: string, credential: DirectorCredential) {
   return apiClient<AgentTeamPreset>(`agent-teams/presets/${presetId}/dispatch-pause`, {
     method: 'PUT',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify({ paused, reason }),
   })
 }
 
-export function fetchTeamWorkSettings(presetId: number, operatorToken: string, beforeId?: number): Promise<TeamWorkSettingsResponse> {
+export function fetchTeamWorkSettings(presetId: number, credential: DirectorCredential, beforeId?: number): Promise<TeamWorkSettingsResponse> {
   const query = beforeId == null ? '' : `?before_id=${beforeId}`
   return apiClient<TeamWorkSettingsResponse>(`agent-teams/presets/${presetId}/work-settings${query}`, {
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     cache: 'no-store',
   })
 }
 
-export function deleteAgentTeamPreset(presetId: number, operatorToken: string): Promise<Record<string, never>> {
+export function deleteAgentTeamPreset(presetId: number, credential: DirectorCredential): Promise<Record<string, never>> {
   return apiClient<Record<string, never>>(`agent-teams/presets/${presetId}`, {
     method: 'DELETE',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   })
 }
 
 export function duplicateAgentTeamPreset(
   presetId: number,
   input: AgentTeamPresetUpdate,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>(`agent-teams/presets/${presetId}/duplicate`, {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
@@ -141,11 +142,11 @@ export function duplicateAgentTeamPreset(
 export function addAgentTeamSlot(
   presetId: number,
   input: AgentTeamSlotInput,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>(`agent-teams/presets/${presetId}/slots`, {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
@@ -153,30 +154,30 @@ export function addAgentTeamSlot(
 export function updateAgentTeamSlot(
   slotId: number,
   input: AgentTeamSlotUpdate,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>(`agent-teams/slots/${slotId}`, {
     method: 'PATCH',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
 
-export function deleteAgentTeamSlot(slotId: number, operatorToken: string): Promise<AgentTeamPreset> {
+export function deleteAgentTeamSlot(slotId: number, credential: DirectorCredential): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>(`agent-teams/slots/${slotId}`, {
     method: 'DELETE',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   })
 }
 
 export function reorderAgentTeamSlots(
   presetId: number,
   slotIds: number[],
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<AgentTeamPreset> {
   return apiClient<AgentTeamPreset>(`agent-teams/presets/${presetId}/slots/reorder`, {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify({ slot_ids: slotIds }),
   })
 }
@@ -184,11 +185,11 @@ export function reorderAgentTeamSlots(
 export function planAgentTeamLaunch(
   presetId: number,
   input: AgentTeamLaunchRequest = {},
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<AgentTeamLaunchPlan> {
   return apiClient<AgentTeamLaunchPlan>(`agent-teams/presets/${presetId}/plan-launch`, {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
@@ -196,23 +197,23 @@ export function planAgentTeamLaunch(
 export function launchAgentTeam(
   presetId: number,
   input: AgentTeamLaunchRequest,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<AgentTeamLaunchResult> {
   return apiClient<AgentTeamLaunchResult>(`agent-teams/presets/${presetId}/launch`, {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
 
-export function fetchConfigurationObservation(operatorToken: string): Promise<{
+export function fetchConfigurationObservation(credential: DirectorCredential): Promise<{
   observed_at: string;
   complete: boolean;
   presets: AgentTeamPreset[];
   scopes: TeamGithubScope[];
 }> {
   return apiClient('agent-teams/configuration-observation', {
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   })
 }
 
@@ -223,11 +224,11 @@ export function fetchTeamGithubScopes(presetId: number): Promise<TeamGithubScope
 export function createTeamGithubScope(
   presetId: number,
   input: TeamGithubScopeInput,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<TeamGithubScope> {
   return apiClient<TeamGithubScope>(`agent-teams/presets/${presetId}/github-scopes`, {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
@@ -235,20 +236,20 @@ export function createTeamGithubScope(
 export function updateTeamGithubScope(
   scopeId: number,
   input: TeamGithubScopeUpdate,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<TeamGithubScope> {
   return apiClient<TeamGithubScope>(`agent-teams/github-scopes/${scopeId}`, {
     method: 'PATCH',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
 
 /** The setting ranges and the change history of one repository. Operator-protected (#1297). */
-export function fetchScopeSettings(scopeId: number, operatorToken: string, beforeId?: number): Promise<ScopeSettingsResponse> {
+export function fetchScopeSettings(scopeId: number, credential: DirectorCredential, beforeId?: number): Promise<ScopeSettingsResponse> {
   return apiClient<ScopeSettingsResponse>(
     `agent-teams/github-scopes/${scopeId}/settings${beforeId === undefined ? '' : `?before_id=${beforeId}`}`,
-    { headers: operatorHeaders(operatorToken) },
+    { headers: operatorHeaders(credential) },
   )
 }
 
@@ -256,63 +257,64 @@ export function fetchScopeSettings(scopeId: number, operatorToken: string, befor
 export function updateTeamGithubDeliveryPolicy(
   scopeId: number,
   input: DeliveryPolicyUpdate,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<{ scope_id: number; revision: number; policy: DeliveryPolicy }> {
   return apiClient(`agent-teams/github-scopes/${scopeId}/delivery-policy`, {
     method: 'PATCH',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
 
 /** The latest 100 policy changes of one repository, newest first. Operator-protected. */
-export function fetchDeliveryPolicyHistory(scopeId: number, operatorToken: string): Promise<DeliveryPolicyHistoryResponse> {
+export function fetchDeliveryPolicyHistory(scopeId: number, credential: DirectorCredential): Promise<DeliveryPolicyHistoryResponse> {
   return apiClient<DeliveryPolicyHistoryResponse>(`agent-teams/github-scopes/${scopeId}/delivery-policy/history`, {
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   })
 }
 
-export function deleteTeamGithubScope(scopeId: number, operatorToken: string): Promise<Record<string, never>> {
+export function deleteTeamGithubScope(scopeId: number, credential: DirectorCredential): Promise<Record<string, never>> {
   return apiClient<Record<string, never>>(`agent-teams/github-scopes/${scopeId}`, {
     method: 'DELETE',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   })
 }
 
-export function operatorHeaders(operatorToken: string): HeadersInit {
-  return { 'X-Synth-City-Operator-Token': operatorToken }
+/** The credential header of a Director action: the session or the key, never both (#2089, R1). */
+export function operatorHeaders(credential: DirectorCredential): HeadersInit {
+  return credentialHeaders(credential)
 }
 
 export function updateTeamGithubContinuationPolicy(
   scopeId: number,
   input: TeamGithubContinuationPolicyUpdate,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<TeamGithubScope> {
   return apiClient<TeamGithubScope>(`agent-teams/github-scopes/${scopeId}/continuation-policy`, {
     method: 'PATCH',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
     body: JSON.stringify(input),
   })
 }
 
 export function fetchGithubScopeRevisions(
   workItemId: number,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<GithubScopeRevision[]> {
   return apiClient<GithubScopeRevision[]>(
     `agent-teams/github-work-items/${workItemId}/scope-revisions`,
-    { headers: operatorHeaders(operatorToken) }
+    { headers: operatorHeaders(credential) }
   )
 }
 
 export function cancelGithubContinuationRequest(
   workItemId: number,
   requestId: number,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<GithubApprovalRequest> {
   return apiClient<GithubApprovalRequest>(
     `agent-teams/github-work-items/${workItemId}/continuation-requests/${requestId}/cancel`,
-    { method: 'POST', headers: operatorHeaders(operatorToken) }
+    { method: 'POST', headers: operatorHeaders(credential) }
   )
 }
 
@@ -322,16 +324,16 @@ export function fetchGithubWorkItems(presetId: number, limit = 50): Promise<Gith
   )
 }
 
-export function retryGithubWorkItem(workItemId: number, operatorToken: string): Promise<GithubWorkItem> {
+export function retryGithubWorkItem(workItemId: number, credential: DirectorCredential): Promise<GithubWorkItem> {
   return apiClient<GithubWorkItem>(`agent-teams/github-work-items/${workItemId}/retry`, {
     method: 'POST',
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   })
 }
 
-export function fetchGithubRecoveryGate(operatorToken: string): Promise<GithubRecoveryGate> {
+export function fetchGithubRecoveryGate(credential: DirectorCredential): Promise<GithubRecoveryGate> {
   return apiClient<GithubRecoveryGate>('agent-teams/github-recovery-gate', {
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   })
 }
 
@@ -339,21 +341,21 @@ export function fetchGithubRecoveryGateActive(): Promise<{ active: boolean }> {
   return apiClient<{ active: boolean }>('agent-teams/github-recovery-gate/active')
 }
 
-export function fetchGithubWorkspaces(scopeId: number, operatorToken: string): Promise<{ workspaces: GithubWorkspace[] }> {
+export function fetchGithubWorkspaces(scopeId: number, credential: DirectorCredential): Promise<{ workspaces: GithubWorkspace[] }> {
   return apiClient<{ workspaces: GithubWorkspace[] }>(`agent-teams/github-scopes/${scopeId}/workspaces`, {
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   })
 }
 
-export function abandonGithubWorkItem(workItemId: number, reason: string, operatorToken: string): Promise<GithubWorkItem> {
+export function abandonGithubWorkItem(workItemId: number, reason: string, credential: DirectorCredential): Promise<GithubWorkItem> {
   return apiClient<GithubWorkItem>(`agent-teams/github-work-items/${workItemId}/abandon`, {
-    method: 'POST', headers: operatorHeaders(operatorToken), body: JSON.stringify({ reason }),
+    method: 'POST', headers: operatorHeaders(credential), body: JSON.stringify({ reason }),
   })
 }
 
-export function resumeGithubWorkItem(presetId: number, workItemId: number, operatorToken: string, reassignToSlotId?: number): Promise<GithubWorkItem> {
+export function resumeGithubWorkItem(presetId: number, workItemId: number, credential: DirectorCredential, reassignToSlotId?: number): Promise<GithubWorkItem> {
   return apiClient<GithubWorkItem>(`agent-teams/presets/${presetId}/work-items/${workItemId}/resume-attempt`, {
-    method: 'POST', headers: operatorHeaders(operatorToken),
+    method: 'POST', headers: operatorHeaders(credential),
     body: JSON.stringify({ resume: true, reassign_to_slot_id: reassignToSlotId ?? null }),
   })
 }
@@ -362,12 +364,12 @@ export function releaseGithubRecoveryCheckpoint(
   workItemId: number,
   revision: GithubScopeRevision,
   stage: 'decision' | 'ack',
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<GithubScopeRevision> {
   return apiClient<GithubScopeRevision>(
     `agent-teams/github-work-items/${workItemId}/scope-revisions/${revision.revision}/checkpoint-release`,
     {
-      method: 'POST', headers: operatorHeaders(operatorToken),
+      method: 'POST', headers: operatorHeaders(credential),
       body: JSON.stringify({ release: true, dispatch_nonce: revision.dispatch_nonce, approval_request_id: revision.approval_request_id, stage }),
     }
   )
@@ -377,12 +379,12 @@ export function cancelGithubActiveRevision(
   workItemId: number,
   revision: GithubScopeRevision,
   reason: string,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<GithubWorkItem> {
   return apiClient<GithubWorkItem>(
     `agent-teams/github-work-items/${workItemId}/scope-revisions/${revision.revision}/cancel`,
     {
-      method: 'POST', headers: operatorHeaders(operatorToken),
+      method: 'POST', headers: operatorHeaders(credential),
       body: JSON.stringify({ cancel: true, dispatch_nonce: revision.dispatch_nonce, reason }),
     }
   )
@@ -392,10 +394,10 @@ export function forceReleaseGithubWorkspace(
   scopeId: number,
   workspace: GithubWorkspace,
   reason: string,
-  operatorToken: string
+  credential: DirectorCredential
 ): Promise<{ released_item_id: number; discarded_paths?: string | null; unpushed_commits?: number | null }> {
   return apiClient(`agent-teams/github-scopes/${scopeId}/workspaces/${workspace.id}/force-release`, {
-    method: 'POST', headers: operatorHeaders(operatorToken),
+    method: 'POST', headers: operatorHeaders(credential),
     body: JSON.stringify({ force: true, expected_leased_at: workspace.leased_at, reason, requested_by: 'Synth City UI operator' }),
   })
 }

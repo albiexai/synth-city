@@ -36,6 +36,7 @@ import { workItemAttention } from './workItemAttention'
 import { isOperatorTokenRequired } from './operatorAuth'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 import { fetchGithubRecoveryGate, fetchGithubRecoveryGateActive } from './api'
+import type { DirectorCredential } from '@/lib/authHeaders'
 
 export { OperatorTokenDialog } from './OperatorTokenDialog'
 
@@ -66,8 +67,8 @@ export function AutonomyPanel({
   lastRefreshedAt: Date | null
   loadError: string | null
   onRefresh: () => Promise<void>
-  onToggleAutonomy: (enabled: boolean, operatorToken: string) => Promise<void>
-  onSetDispatchPause: (paused: boolean, reason: string, operatorToken: string) => Promise<void>
+  onToggleAutonomy: (enabled: boolean, credential: DirectorCredential) => Promise<void>
+  onSetDispatchPause: (paused: boolean, reason: string, credential: DirectorCredential) => Promise<void>
 }) {
   const enableTriggerRef = useRef<HTMLButtonElement | null>(null)
   const [toggleSaving, setToggleSaving] = useState(false)

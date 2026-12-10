@@ -1,6 +1,6 @@
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { ApiHttpError } from '@/lib/api'
 import { AgentMailPage } from '@/features/agent-mail/AgentMailPage'
 import { HarnessMailDetails, HarnessMailSetup } from '@/features/agent-mail/HarnessMailSetup'
@@ -14,7 +14,9 @@ import {
   mailSetupState,
   mailTechnicalLines,
 } from '@/features/agent-mail/mailSetup'
-import { setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { clearUserSession, setUserSession } from '@/lib/authHeaders'
+import { useAgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
 import type { AgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
 import type { AgentMailInstallStatus, AgentMailSnippets } from '@/types/agentMail'
 
@@ -309,5 +311,48 @@ describe('Agent Mail page', () => {
     expect(await screen.findByText('Enter the Director key to see Agent Mail')).toBeInTheDocument()
     expect(screen.queryByText('Agent setup required')).not.toBeInTheDocument()
     expect(screen.queryByRole('link', { name: /Set up in Harnesses/ })).not.toBeInTheDocument()
+  })
+})
+
+// #2089 (V1 review 1019): the setup reads go with the session while one is stored. Only the key's own refusal clears
+// the stored key; a refused session never does.
+describe('Agent Mail setup reads keep the key unless the key itself was refused', () => {
+  const refused = (detail: string) => new ApiHttpError(detail, 401, undefined, undefined, undefined, detail)
+
+  it('a refused session keeps the stored key', async () => {
+    setOperatorToken('stored-key')
+    setUserSession('sess-1')
+    try {
+      vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(refused('user_session_invalid'))
+      renderHook(() => useAgentMailSetup())
+      await waitFor(() => expect(fetchAgentMailInstallStatus).toHaveBeenCalled())
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+      expect(getOperatorToken()).toBe('stored-key')
+    } finally {
+      clearUserSession()
+    }
+  })
+
+  it('entering a key after a refused session does not clear the untested stored key', async () => {
+    setOperatorToken('stored-key')
+    setUserSession('sess-1')
+    try {
+      vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(refused('user_session_invalid'))
+      const { result } = renderHook(() => useAgentMailSetup())
+      await waitFor(() => expect(fetchAgentMailInstallStatus).toHaveBeenCalled())
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+      await act(async () => { await result.current.enterKey() })
+      expect(getOperatorToken()).toBe('stored-key')
+    } finally {
+      clearUserSession()
+    }
+  })
+
+  it('with no session, a refused key is cleared as before', async () => {
+    setOperatorToken('stored-key')
+    vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(refused('operator_token_invalid'))
+    renderHook(() => useAgentMailSetup())
+    await waitFor(() => expect(fetchAgentMailInstallStatus).toHaveBeenCalled())
+    await waitFor(() => expect(getOperatorToken()).toBeNull())
   })
 })

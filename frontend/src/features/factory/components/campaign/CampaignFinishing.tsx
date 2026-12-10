@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { operatorHeaders } from "@/features/agent-teams/api";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { apiClient } from "@/lib/api";
+import type { DirectorCredential } from "@/lib/authHeaders";
 import { MODAL_SIZES } from "@/lib/constants";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignFinishingStatus, CampaignFinishingView } from "@/types/factory";
@@ -73,15 +74,16 @@ export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number
     working.current = true;
     setConfirming(false);
     setResult(null);
+    let token: DirectorCredential | null = null;
     try {
-      const token = await requestToken();
+      token = await requestToken();
       if (!token) return;
       // apiClient refreshes the campaign observation after a successful write.
       await apiClient(`agent-teams/campaigns/${campaignId}/finish/freeze-now`, { method: "POST", headers: operatorHeaders(token) });
       setResult({ kind: "success", message: "Frozen: the snapshot is final." });
     } catch (error) {
       setResult({ kind: "error", message: directorFailure(error, {
-        write: true, action: "Freeze now", retry: "freezing", clearStoredToken, onRefresh }) });
+        write: true, action: "Freeze now", retry: "freezing", clearStoredToken, onRefresh, credential: token }) });
     } finally {
       working.current = false;
     }

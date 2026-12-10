@@ -137,7 +137,7 @@ describe('WorkItemActions (moved from the Autonomy tab dialog)', () => { // inva
     await user.click(screen.getByRole('button', { name: 'Use key' }))
 
     expect(await screen.findByText('Hosted-only diagnostic')).toBeInTheDocument()
-    expect(fetchRevisions).toHaveBeenCalledWith(23, 'test-token')
+    expect(fetchRevisions).toHaveBeenCalledWith(23, { kind: 'key', token: 'test-token' })
   })
 
   it('shows a rejected-token prompt and retries with the replacement token', async () => {
@@ -153,7 +153,7 @@ describe('WorkItemActions (moved from the Autonomy tab dialog)', () => { // inva
     await user.click(screen.getByRole('button', { name: 'Use key' }))
 
     expect(await screen.findByText('Hosted-only diagnostic')).toBeInTheDocument()
-    expect(fetchRevisions).toHaveBeenLastCalledWith(23, 'new-token')
+    expect(fetchRevisions).toHaveBeenLastCalledWith(23, { kind: 'key', token: 'new-token' })
   })
 
   it('keeps a delayed history request alive across StrictMode and parent polling', async () => {

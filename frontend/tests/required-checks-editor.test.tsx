@@ -193,7 +193,7 @@ describe('saving', () => {
     const { user, refresh } = await openEditor()
     expect(name(1)).toHaveValue('Unit tests')
     expect(app(2)).toHaveValue('github-actions')
-    expect(fetchDeliveryPolicyHistory).toHaveBeenCalledWith(2, 'director-key')
+    expect(fetchDeliveryPolicyHistory).toHaveBeenCalledWith(2, { kind: 'key', token: 'director-key' })
     expect(screen.getByText(/Revision 4/)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Add a check' }))
     await type(user, name(3), '  End-to-end tests ')
@@ -208,7 +208,7 @@ describe('saving', () => {
       expected_revision: 4,
       policy: policy([check('Unit tests'), check('End-to-end tests')]),
       reason: 'Add the end-to-end job',
-    }, 'director-key')
+    }, { kind: 'key', token: 'director-key' })
     expect(refresh).toHaveBeenCalled()
     // a saved change appears in the history, with what it added and removed
     expect(await screen.findByText('Added: End-to-end tests (github-actions)')).toBeInTheDocument()

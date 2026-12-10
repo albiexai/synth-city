@@ -101,13 +101,13 @@ describe('the supervisor binding editor', () => {
       ['no current supervisor', async () => {
         const { user, refresh } = await openEditor(none)
         await retype(user, actor(), '12'); await user.click(save())
-        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, { kind: 'key', token: 'director-key' }))
         expect(refresh).toHaveBeenCalled()
       }],
       ['replace an existing supervisor', async () => {
         const { user } = await openEditor()
         await retype(user, actor(), '9'); await user.click(save())
-        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 9, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 9, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, { kind: 'key', token: 'director-key' }))
       }],
     ])
   })
@@ -126,7 +126,7 @@ describe('the supervisor binding editor', () => {
   it('changes only the grace: the current actor id and the new grace are sent', async () => {
     const { user } = await openEditor()
     await retype(user, grace(), '900'); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 900, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 900, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant
@@ -149,7 +149,7 @@ describe('the supervisor binding editor', () => {
     expect(useDefault()).not.toBeChecked(); expect(grace()).toBeEnabled()
     expect(grace()).toHaveValue('700')
     await user.click(useDefault()); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: null, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: null, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant
@@ -179,7 +179,7 @@ describe('the supervisor binding editor', () => {
     expect(updateTeamSupervisor).not.toHaveBeenCalled()
     await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
     await user.click(screen.getByRole('button', { name: 'Remove' }))
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: null, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: null, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant
@@ -211,7 +211,7 @@ describe('the supervisor binding editor', () => {
     expect(screen.queryByText(/healthy|absent/)).not.toBeInTheDocument()
     expect(within(screen.getByRole('region', { name: 'History' })).getAllByRole('listitem')).toHaveLength(3)
     expect(screen.getAllByText(/director/).length).toBeGreaterThan(0)
-    expect(fetchAuditEvents).toHaveBeenCalledWith(expect.objectContaining({ teamId: 1, eventKind: 'policy_change', operatorToken: 'director-key' }))
+    expect(fetchAuditEvents).toHaveBeenCalledWith(expect.objectContaining({ teamId: 1, eventKind: 'policy_change', credential: { kind: 'key', token: 'director-key' } }))
   })
 
   // invariant
@@ -396,7 +396,7 @@ describe('the supervisor binding editor', () => {
         expect(screen.getByText('No supervisor is bound.')).toBeInTheDocument()
         expect(actor()).toHaveValue(''); expect(save()).toBeEnabled()
         await retype(user, actor(), '12'); await user.click(save())
-        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, { kind: 'key', token: 'director-key' }))
       }],
       ['version changes while the same actor stays bound', async () => {
         const { user, view, refresh } = await openEditor()
@@ -420,7 +420,7 @@ describe('the supervisor binding editor', () => {
     await flush()
     expect(screen.queryByText(/changed while you edited/)).not.toBeInTheDocument()
     await retype(user, grace(), '300'); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 300, expected_binding_version: 6, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 300, expected_binding_version: 6, expected_team_context_key: 'team:1:k7' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant
@@ -437,7 +437,7 @@ describe('the supervisor binding editor', () => {
         expect(updateTeamSupervisor).not.toHaveBeenCalled()
         await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
         await user.click(screen.getByRole('button', { name: 'Remove' }))
-        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: null, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: null, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, { kind: 'key', token: 'director-key' }))
       }],
       ['team context key changes', async () => {
         const { user, view, refresh } = await openEditor()
@@ -482,7 +482,7 @@ describe('the supervisor binding editor', () => {
     expect(save()).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Review the current binding' }))
     await retype(user, grace(), '950'); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 950, expected_binding_version: 4, expected_team_context_key: 'team:1:k8' }, 'director-key'))
+    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 950, expected_binding_version: 4, expected_team_context_key: 'team:1:k8' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant

@@ -19,9 +19,11 @@ import {
 } from "../src/features/agent-teams/api";
 import {
   clearOperatorToken,
+  getOperatorToken,
   setOperatorToken,
 } from "../src/features/agent-teams/operatorAuth";
 import { ApiHttpError } from "../src/lib/api";
+import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 import type {
   AgentTeamLaunchPlan,
   AgentTeamLaunchResult,
@@ -254,6 +256,31 @@ describe("Autonomy refresh and recurring polling", () => { // invariant
 });
 
 describe("AgentTeamsPage launch authorization", () => { // invariant
+  // #2089 (V2 review 274): the page's own key flow takes the session first, and a refused session is not a refused
+  // key: the stored key stays and no key prompt opens.
+  it("a refused session keeps the stored key and opens no key prompt", async () => {
+    const user = userEvent.setup();
+    setOperatorToken("stored-key");
+    setUserSession("sess-1");
+    try {
+      vi.mocked(planAgentTeamLaunch).mockRejectedValueOnce(new ApiHttpError("The session was refused.", 401));
+      render(
+        <MemoryRouter>
+          <AgentTeamsPage />
+        </MemoryRouter>,
+      );
+      await user.click(await screen.findByRole("button", { name: "Plan launch" }));
+      await waitFor(() => expect(planAgentTeamLaunch).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(planAgentTeamLaunch).mock.calls[0][2]).toEqual({ kind: "session", token: "sess-1" });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      expect(screen.queryByRole("dialog", { name: "Director key" })).not.toBeInTheDocument();
+      expect(planAgentTeamLaunch).toHaveBeenCalledTimes(1);
+      expect(getOperatorToken()).toBe("stored-key");
+    } finally {
+      clearUserSession();
+    }
+  });
+
   it("shows only the token dialog before the first plan request", async () => {
     const user = userEvent.setup();
     render(
@@ -282,7 +309,7 @@ describe("AgentTeamsPage launch authorization", () => { // invariant
       expect(planAgentTeamLaunch).toHaveBeenCalledWith(
         1,
         { slot_ids: null, adopt_unbound_sessions: false, reuse_existing: true },
-        "test-token",
+        { kind: "key", token: "test-token" },
       ),
     );
     expect(
@@ -329,7 +356,7 @@ describe("AgentTeamsPage launch authorization", () => { // invariant
       expect(launchAgentTeam).toHaveBeenLastCalledWith(
         1,
         expect.objectContaining({ confirm_plan_hash: "plan-hash" }),
-        "new-token",
+        { kind: "key", token: "new-token" },
       ),
     );
     expect(
@@ -432,7 +459,7 @@ describe("Teams current route and stale reads", () => { // invariant
       expect(planAgentTeamLaunch).toHaveBeenCalledWith(
         2,
         { slot_ids: [2], adopt_unbound_sessions: false, reuse_existing: true },
-        "synthetic-route-operator",
+        { kind: "key", token: "synthetic-route-operator" },
       ),
     );
     expect(launchAgentTeam).not.toHaveBeenCalled();
@@ -544,8 +571,8 @@ describe("Teams current route and stale reads", () => { // invariant
     expect(
       vi.mocked(launchAgentTeam).mock.calls.map((call) => call[0]),
     ).toEqual([1]);
-    expect(vi.mocked(launchAgentTeam).mock.calls[0][2]).toBe(
-      "synthetic-rejected-token",
+    expect(vi.mocked(launchAgentTeam).mock.calls[0][2]).toEqual(
+      { kind: "key", token: "synthetic-rejected-token" },
     );
   });
   it("ignores an old launch result without refreshing presets after navigation", async () => {

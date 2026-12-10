@@ -7,6 +7,7 @@ import '@xterm/xterm/css/xterm.css'
 import { fetchTerminalToken, buildTerminalWsUrl } from './api'
 import type { TeamSlotTerminalTheme } from '@/lib/agentTeamColors'
 import type { LeaderNavigationDirection } from './types'
+import { credentialFor, type DirectorCredential } from '@/lib/authHeaders'
 
 const DEFAULT_TERMINAL_THEME: TeamSlotTerminalTheme = {
   background: '#0c1521',
@@ -189,14 +190,14 @@ export function useTerminal(
   const attach = useCallback(async (
     target: string,
     mode: 'readonly' | 'interactive' = 'readonly',
-    operatorToken?: string,
+    credential?: DirectorCredential,
   ) => {
     const sequence = ++attachSequenceRef.current
     initTerminal()
     const term = termRef.current
     if (!term) return
 
-    const { token } = await fetchTerminalToken(target, mode, operatorToken)
+    const { token } = await fetchTerminalToken(target, mode, credential)
 
     // Guard against StrictMode race: if the terminal was disposed and replaced
     // during the async token fetch, this attach call is stale — bail out.
@@ -268,7 +269,8 @@ export function useTerminal(
   const setReadOnly = useCallback(async (value: boolean, operatorToken?: string) => {
     const target = sourceTargetRef.current
     if (!target) return
-    await attach(target, value ? 'readonly' : 'interactive', operatorToken)
+    // A key the view holds goes as the session instead while one is stored (#2089, R1).
+    await attach(target, value ? 'readonly' : 'interactive', operatorToken ? credentialFor(operatorToken) : undefined)
   }, [attach])
 
   const detach = useCallback(() => {

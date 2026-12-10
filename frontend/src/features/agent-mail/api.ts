@@ -1,5 +1,5 @@
 import { apiClient, buildEndpoint } from '@/lib/api'
-import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { credentialHeaders, type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import { actorFetch } from './actorAuth'
 import type {
   AgentMailInstallStatus,
@@ -30,26 +30,26 @@ export interface ExternalActor {
 export type ExternalActorAction = 'revoke' | 'rotate' | 'restore'
 const externalActorsPath = 'external/agent-mail/actors'
 
-export function fetchExternalActors(operatorToken: string): Promise<ExternalActor[]> {
+export function fetchExternalActors(credential: DirectorCredential): Promise<ExternalActor[]> {
   return apiClient(externalActorsPath, {
-    headers: { 'X-Synth-City-Operator-Token': operatorToken },
+    headers: credentialHeaders(credential),
     cache: 'no-store',
   })
 }
 
 export function changeExternalActor(
-  actorId: number, action: ExternalActorAction, operatorToken: string,
+  actorId: number, action: ExternalActorAction, credential: DirectorCredential,
 ): Promise<ExternalActor | { actor: ExternalActor; token: string }> {
   return apiClient(`${externalActorsPath}/${actorId}/${action}`, {
     method: 'POST',
-    headers: { 'X-Synth-City-Operator-Token': operatorToken },
+    headers: credentialHeaders(credential),
     cache: 'no-store',
   })
 }
 
 function directorReadHeaders(): Record<string, string> {
-  const token = getOperatorToken()
-  return token ? { 'X-Synth-City-Operator-Token': token } : {}
+  const credential = storedCredential()
+  return credential ? credentialHeaders(credential) : {}
 }
 
 export function fetchAgentMailTeam(sync = true): Promise<TeamListResponse> {
@@ -147,11 +147,11 @@ export function markAgentMailRead(messageId: number, memberId: number): Promise<
 export function queueAgentMailInboxCheck(
   memberId: number
 ): Promise<{ ok: boolean; method?: string; target: string; prompt: string; turn_id?: string }> {
-  const operatorToken = getOperatorToken()
-  if (!operatorToken) return Promise.reject(new Error('Set the Director key in Teams before requesting a wake.'))
+  const credential = storedCredential()
+  if (!credential) return Promise.reject(new Error('Set the Director key in Teams before requesting a wake.'))
   return apiClient<{ ok: boolean; method?: string; target: string; prompt: string; turn_id?: string }>(
     `agent-mail/members/${memberId}/queue-inbox-check`,
-    { method: 'POST', headers: { 'X-Synth-City-Operator-Token': operatorToken } }
+    { method: 'POST', headers: credentialHeaders(credential) }
   )
 }
 

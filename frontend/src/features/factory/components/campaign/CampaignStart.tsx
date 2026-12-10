@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input'
 import { operatorHeaders } from '@/features/agent-teams/api'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { ApiHttpError, apiClient } from '@/lib/api'
+import type { DirectorCredential } from '@/lib/authHeaders'
 import { MODAL_SIZES } from '@/lib/constants'
 import { directorFailure } from './CampaignFinish'
 
@@ -39,13 +40,14 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
   const team = teams.find(({ id }) => id === selectedId) ?? teams[0]
   const offeredStart = draft?.selector.trim() === draft?.selectors[0] ? draft?.firstDispatchAt : undefined
 
-  async function run(action: (token: string) => Promise<void>, write: boolean) {
+  async function run(action: (token: DirectorCredential) => Promise<void>, write: boolean) {
     if (working.current) return
     working.current = true
     setError(null)
     setBusy(true)
+    let token: DirectorCredential | null = null
     try {
-      const token = await requestToken()
+      token = await requestToken()
       if (token) await action(token)
     } catch (cause) {
       if (cause instanceof ApiHttpError && cause.status === 409 && cause.message === 'campaign_already_active') {
@@ -53,7 +55,7 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
         setError('This team already has a live or finishing campaign.')
         onRefresh()
       } else {
-        setError(directorFailure(cause, { write, action: 'Start', retry: 'starting', clearStoredToken, onRefresh }))
+        setError(directorFailure(cause, { write, action: 'Start', retry: 'starting', clearStoredToken, onRefresh, credential: token }))
       }
     } finally {
       working.current = false

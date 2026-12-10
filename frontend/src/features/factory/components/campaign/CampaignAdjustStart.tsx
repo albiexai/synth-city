@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input'
 import { operatorHeaders } from '@/features/agent-teams/api'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { ApiHttpError, apiClient } from '@/lib/api'
+import type { DirectorCredential } from '@/lib/authHeaders'
 import { MODAL_SIZES } from '@/lib/constants'
 import { supersedeCampaignReads } from '../../reads'
 import { formatServerTime } from '@/lib/serverTime'
@@ -46,8 +47,9 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
     working.current = true
     setError(null)
     setBusy(true)
+    let token: DirectorCredential | null = null
     try {
-      const token = await requestToken()
+      token = await requestToken()
       if (!token) return
       await apiClient(`agent-teams/${teamId}/campaign/start`, {
         method: 'PATCH',
@@ -62,7 +64,7 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
         setStale(true)
         setError('The start changed since this page loaded. Reload to see the current start.')
       } else {
-        setError(directorFailure(cause, { write: true, action: 'Adjust start', retry: 'adjusting', clearStoredToken, onRefresh: onChanged }))
+        setError(directorFailure(cause, { write: true, action: 'Adjust start', retry: 'adjusting', clearStoredToken, onRefresh: onChanged, credential: token }))
       }
     } finally {
       working.current = false

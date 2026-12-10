@@ -1,21 +1,29 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TerminalView } from '@/features/cc-bridge/TerminalView'
-import { getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { ApiHttpError } from '@/lib/api'
+import { clearUserSession, setUserSession } from '@/lib/authHeaders'
 
 const terminal = vi.hoisted(() => ({
   attach: vi.fn(),
   detach: vi.fn(),
   focusTerminal: vi.fn(),
   setReadOnly: vi.fn(),
+  readOnly: true,
+}))
+const attachments = vi.hoisted(() => ({ upload: vi.fn(), paste: vi.fn() }))
+
+vi.mock('@/features/cc-bridge/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/features/cc-bridge/api')>()),
+  uploadBridgeAttachment: attachments.upload,
+  pasteBridgeAttachment: attachments.paste,
 }))
 
 vi.mock('@/features/cc-bridge/useTerminal', () => ({
   useTerminal: () => ({
     connected: false,
-    readOnly: true,
     ...terminal,
   }),
 }))
@@ -25,7 +33,17 @@ beforeEach(() => {
   terminal.detach.mockReset()
   terminal.focusTerminal.mockReset()
   terminal.setReadOnly.mockReset().mockResolvedValue(undefined)
+  terminal.readOnly = true
+  attachments.upload.mockReset().mockResolvedValue({ id: 9 })
+  attachments.paste.mockReset().mockResolvedValue({ ok: true })
 })
+afterEach(() => {
+  clearUserSession()
+  vi.unstubAllGlobals()
+})
+
+/** A 401 as the backend answers it: the refusal code is the detail. */
+const refused = (detail: string) => new ApiHttpError(detail, 401, undefined, undefined, undefined, detail)
 
 describe('interactive terminal entry', () => { // invariant
   it('keeps delivery context locked read-only even with a stored operator credential', async () => {
@@ -56,12 +74,78 @@ describe('interactive terminal entry', () => { // invariant
   it('clears a rejected stored token and prompts for a replacement', async () => {
     const user = userEvent.setup()
     setOperatorToken('stale-secret')
-    terminal.setReadOnly.mockRejectedValueOnce(new ApiHttpError('operator_token_invalid', 401))
+    terminal.setReadOnly.mockRejectedValueOnce(refused('operator_token_invalid'))
     render(<TerminalView target="deck:0.0" />)
 
     await user.click(screen.getByRole('button', { name: 'Interactive' }))
     await waitFor(() => expect(getOperatorToken()).toBeNull())
     expect(screen.getByText(/Director key was rejected/i)).toBeInTheDocument()
     expect(screen.getByLabelText('Director key')).toHaveValue('')
+  })
+})
+
+// #2089 (V1 review 1019): the stored key is stored or cleared only on an outcome of the key itself.
+describe('the terminal keeps the key on outcomes that are not the key own', () => {
+  it('a refused session keeps the stored key and opens no key prompt', async () => {
+    const user = userEvent.setup()
+    setOperatorToken('stored-key')
+    setUserSession('sess-1')
+    terminal.setReadOnly.mockRejectedValueOnce(refused('user_session_invalid'))
+    render(<TerminalView target="deck:0.0" />)
+    await user.click(screen.getByRole('button', { name: 'Interactive' }))
+    await waitFor(() => expect(terminal.setReadOnly).toHaveBeenCalledWith(false, 'stored-key'))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+    expect(getOperatorToken()).toBe('stored-key')
+    expect(screen.queryByLabelText('Director key')).not.toBeInTheDocument()
+  })
+
+  it('a typed key is not stored when the interactive ticket went with the session', async () => {
+    const user = userEvent.setup()
+    clearOperatorToken()
+    setUserSession('sess-1')
+    render(<TerminalView target="deck:0.0" />)
+    await user.click(screen.getByRole('button', { name: 'Interactive' }))
+    await user.type(screen.getByLabelText('Director key'), 'typed-key')
+    await user.click(screen.getByRole('button', { name: 'Enable interactive' }))
+    await waitFor(() => expect(terminal.setReadOnly).toHaveBeenCalledWith(false, 'typed-key'))
+    expect(getOperatorToken()).toBeNull()
+  })
+})
+
+describe('the attachment paste keeps the key unless the key itself was refused', () => {
+  async function pasteWith(error: ApiHttpError) {
+    terminal.readOnly = false
+    attachments.paste.mockRejectedValueOnce(error)
+    vi.stubGlobal('URL', Object.assign(Object.create(URL), { createObjectURL: () => 'blob:probe', revokeObjectURL: () => undefined }))
+    const { container } = render(<TerminalView target="deck:0.0" />)
+    const image = new File(['png'], 'shot.png', { type: 'image/png' })
+    const wrapper = container.querySelector('[class*="flex-1"]') ?? container.firstElementChild!.children[0]
+    await act(async () => { fireEvent.drop(wrapper, { dataTransfer: { files: [image], types: ['Files'] } }) })
+    await waitFor(() => expect(attachments.upload).toHaveBeenCalled())
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Paste reference' })) })
+    await waitFor(() => expect(attachments.paste).toHaveBeenCalled())
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+  }
+
+  it('a refused terminal ticket keeps the stored key', async () => {
+    setOperatorToken('stored-key')
+    await pasteWith(refused('Invalid or expired token'))
+    expect(getOperatorToken()).toBe('stored-key')
+    expect(screen.queryByLabelText('Director key')).not.toBeInTheDocument()
+  })
+
+  it('a refused session keeps the stored key', async () => {
+    setOperatorToken('stored-key')
+    setUserSession('sess-1')
+    await pasteWith(refused('user_session_invalid'))
+    expect(getOperatorToken()).toBe('stored-key')
+    expect(screen.queryByLabelText('Director key')).not.toBeInTheDocument()
+  })
+
+  it('with no session, a refused key is cleared and asked for again', async () => {
+    setOperatorToken('stored-key')
+    await pasteWith(refused('operator_token_invalid'))
+    expect(getOperatorToken()).toBeNull()
+    expect(await screen.findByLabelText('Director key')).toBeInTheDocument()
   })
 })

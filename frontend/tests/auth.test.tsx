@@ -9,7 +9,7 @@ import { SignInPage } from '../src/features/auth/SignInPage'
 import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { apiClient, endSession, getUserSession, isSigningOut, resetRequestTracking, revokeSession, SignedOutError, SIGNING_OUT_EVENT, setSigninEnabled, setUserSession } from '../src/lib/api'
+import { apiClient, CredentialConflictError, endSession, getUserSession, isSigningOut, resetRequestTracking, revokeSession, SignedOutError, SIGNING_OUT_EVENT, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2088 (S2-d1): the web sign-in UI. GitHub and the backend are faked at fetch; nothing here reaches a network.
 
@@ -129,11 +129,11 @@ describe('the GitHub callback', () => {
     await waitFor(() => expect(where()).toBe('/teams?tab=x'))
     expect(getUserSession()).toBe('sess-1')
     expect(getOperatorToken()).toBeNull()
-    // Even a caller that passes the key itself sends only the session.
-    await apiClient('agent-teams/presets', { method: 'POST', headers: { 'X-Synth-City-Operator-Token': 'director-key-123' } })
-    const sent = calls.find((call) => call.path === 'agent-teams/presets')!.headers
-    expect(sent['x-synth-city-user-session']).toBe('sess-1')
-    expect(sent['x-synth-city-operator-token']).toBeUndefined()
+    // A caller that still hands in the key beside the session is refused before anything is sent (#2089, R1).
+    const before = calls.length
+    await expect(apiClient('agent-teams/presets', { method: 'POST', headers: { 'X-Synth-City-Operator-Token': 'director-key-123' } }))
+      .rejects.toBeInstanceOf(CredentialConflictError)
+    expect(calls).toHaveLength(before)
     // A key stored later in the tab does not ride along: the session is the one credential.
     setOperatorToken('later-key')
     await apiClient('agent-teams/presets', { method: 'POST' })

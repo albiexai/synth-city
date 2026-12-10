@@ -31,7 +31,7 @@ describe("audit browser clients at the HTTP boundary", () => { // invariant
     }) as unknown as typeof fetch;
 
     await fetchMetricsWindow({ windowStart: "s", windowEnd: "e" });
-    await fetchAuditEvents({ operatorToken: "synthetic-operator", page: 1, pageSize: 25 });
+    await fetchAuditEvents({ credential: { kind: "key", token: "synthetic-operator" }, page: 1, pageSize: 25 });
 
     expect(calls[0].url).toContain("/factory/metrics?");
     expect(calls[0].url).not.toContain("/api/v1//");
@@ -54,9 +54,9 @@ describe("audit browser clients at the HTTP boundary", () => { // invariant
         : { items: [], total: 0, page: 1, page_size: 25, snapshot_labels: [] });
     }) as unknown as typeof fetch;
 
-    await fetchContextKeys("synthetic-operator");
-    await fetchAuditEvents({ operatorToken: "synthetic-operator", occurredAfter: "2026-10-06T00:00:00.000Z", occurredBefore: "2026-10-13T00:00:00.000Z" });
-    await fetchAuditEvents({ operatorToken: "synthetic-operator" });
+    await fetchContextKeys({ kind: "key", token: "synthetic-operator" });
+    await fetchAuditEvents({ credential: { kind: "key", token: "synthetic-operator" }, occurredAfter: "2026-10-06T00:00:00.000Z", occurredBefore: "2026-10-13T00:00:00.000Z" });
+    await fetchAuditEvents({ credential: { kind: "key", token: "synthetic-operator" } });
 
     expect(calls[0].url).toContain("/api/v1/factory/context-keys");
     expect((calls[0].headers as Record<string, string>)["X-Synth-City-Operator-Token"]).toBe("synthetic-operator");
@@ -83,7 +83,7 @@ describe("audit browser clients at the HTTP boundary", () => { // invariant
     const metrics = await fetchMetricsWindow({ windowStart: "s", windowEnd: "e" });
     expect(metrics.metrics[0].value).toBeNull();
     // C14: the exact refusal status and operator message reach the caller.
-    const refusal = await fetchAuditEvents({ operatorToken: "bad", page: 1, pageSize: 25 })
+    const refusal = await fetchAuditEvents({ credential: { kind: "key", token: "bad" }, page: 1, pageSize: 25 })
       .then(() => null, (error: unknown) => error);
     expect(refusal).toBeInstanceOf(ApiHttpError);
     expect((refusal as ApiHttpError).status).toBe(401);
@@ -95,7 +95,7 @@ describe("audit browser clients at the HTTP boundary", () => { // invariant
     globalThis.fetch = vi.fn(async () => jsonResponse(
       { detail: "operator_token_unconfigured" }, 503)) as unknown as typeof fetch;
 
-    const refusal = await fetchAuditEvents({ operatorToken: "synthetic-operator" })
+    const refusal = await fetchAuditEvents({ credential: { kind: "key", token: "synthetic-operator" } })
       .then(() => null, (error: unknown) => error);
     expect((refusal as ApiHttpError).status).toBe(503);
     expect((refusal as ApiHttpError).message).toBe(
@@ -121,7 +121,7 @@ describe("audit browser clients at the HTTP boundary", () => { // invariant
       teamContextKey: "team:9:z", scopeContextKey: "scope:7:y",
     });
     await fetchAuditEvents({
-      operatorToken: "synthetic-operator", page: 1, pageSize: 25,
+      credential: { kind: "key", token: "synthetic-operator" }, page: 1, pageSize: 25,
       teamContextKey: "team:9:z", scopeContextKey: "scope:7:y",
     });
 
@@ -139,7 +139,7 @@ describe("audit browser clients at the HTTP boundary", () => { // invariant
       return jsonResponse({ items: [], total: 30, page: 2, page_size: 25, snapshot_labels: [] });
     }) as unknown as typeof fetch;
 
-    await fetchAuditEvents({ operatorToken: "synthetic-operator", page: 2, pageSize: 25 });
+    await fetchAuditEvents({ credential: { kind: "key", token: "synthetic-operator" }, page: 2, pageSize: 25 });
     expect(calls[0]).toContain("page=2");
     expect(calls[0]).toContain("page_size=25");
   });

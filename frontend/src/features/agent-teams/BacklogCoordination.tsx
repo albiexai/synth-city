@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { apiClient } from '@/lib/api'
+import { credentialHeaders, type DirectorCredential } from '@/lib/authHeaders'
 import { relativeAge } from '@/lib/relativeAge'
 import { formatServerTime, parseServerTime } from '@/lib/serverTime'
 
@@ -123,7 +124,7 @@ function validFollowups(values: unknown): values is OwnerFollowup[] {
 
 export function BacklogCoordination({ scopeId, withOperatorToken }: {
   scopeId: number
-  withOperatorToken: <T>(action: (token: string) => Promise<T>) => Promise<T>
+  withOperatorToken: <T>(action: (credential: DirectorCredential) => Promise<T>) => Promise<T>
 }) {
   const [data, setData] = useState<Summary | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -209,8 +210,8 @@ export function BacklogCoordination({ scopeId, withOperatorToken }: {
       if (!daily.trim() || !Number.isInteger(cap) || cap < 1 || cap > 48) throw new Error('Use a daily notification limit from 1 to 48.')
       const latest = await apiClient<Summary>(path, { cache: 'no-store' })
       if (JSON.stringify(policy(latest)) !== JSON.stringify(originalPolicy.current)) throw new Error('Coordination policy changed. Close and reopen this dialog to review it.')
-      await withOperatorToken((token) => apiClient<Summary>(`${path}-policy`, {
-        method: 'PUT', headers: { 'X-Synth-City-Operator-Token': token },
+      await withOperatorToken((credential) => apiClient<Summary>(`${path}-policy`, {
+        method: 'PUT', headers: credentialHeaders(credential),
         body: JSON.stringify({ expected_version: latest.version, enabled, issue_numbers: selected,
           fallback_seconds: fallback, max_daily_requests: cap }),
       }))

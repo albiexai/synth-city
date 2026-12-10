@@ -91,6 +91,7 @@ import { HumanActionSummary } from './HumanActionSummary'
 import { TeamSummaryCard } from './TeamSummaryCard'
 import { useAgentActivity } from './useAgentActivity'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from './operatorAuth'
+import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 
 type PresetDialogState = 'new' | 'from-mail' | 'from-bridge' | null
 type SlotDialogState = { mode: 'add' | 'edit'; slot?: AgentTeamSlot } | null
@@ -868,8 +869,8 @@ export function AgentTeamsPage() {
   const [tokenInput, setTokenInput] = useState('')
   const [tokenError, setTokenError] = useState<string | null>(null)
   const [tokenReason, setTokenReason] = useState(DEFAULT_TOKEN_REASON)
-  const tokenResolverRef = useRef<((token: string | null) => void) | null>(null)
-  const tokenPromiseRef = useRef<Promise<string | null> | null>(null)
+  const tokenResolverRef = useRef<((credential: DirectorCredential | null) => void) | null>(null)
+  const tokenPromiseRef = useRef<Promise<DirectorCredential | null> | null>(null)
   const teamContextGenerationRef = useRef(0)
   const currentTeamIdRef = useRef(selectedPresetId)
 
@@ -890,20 +891,21 @@ export function AgentTeamsPage() {
     tokenPromiseRef.current = null
   }, [])
 
-  const requestOperatorToken = (error: string | null = null, reason = DEFAULT_TOKEN_REASON): Promise<string | null> => {
-    const stored = getOperatorToken()
+  // #2089 (R1): the session first, then the stored key, read now; only with neither does the key prompt open.
+  const requestOperatorToken = (error: string | null = null, reason = DEFAULT_TOKEN_REASON): Promise<DirectorCredential | null> => {
+    const stored = storedCredential()
     if (stored) return Promise.resolve(stored)
     if (tokenPromiseRef.current) return tokenPromiseRef.current
     setTokenError(error)
     setTokenReason(reason)
     setTokenDialogOpen(true)
-    const pending = new Promise<string | null>((resolve) => { tokenResolverRef.current = resolve })
+    const pending = new Promise<DirectorCredential | null>((resolve) => { tokenResolverRef.current = resolve })
     tokenPromiseRef.current = pending
     return pending
   }
 
-  const settleOperatorToken = (token: string | null) => {
-    tokenResolverRef.current?.(token)
+  const settleOperatorToken = (credential: DirectorCredential | null) => {
+    tokenResolverRef.current?.(credential)
     tokenResolverRef.current = null
     tokenPromiseRef.current = null
     setTokenDialogOpen(false)
@@ -911,7 +913,7 @@ export function AgentTeamsPage() {
     setTokenError(null)
   }
 
-  const withOperatorToken = async <Result,>(action: (token: string) => Promise<Result>, reason = DEFAULT_TOKEN_REASON): Promise<Result> => {
+  const withOperatorToken = async <Result,>(action: (credential: DirectorCredential) => Promise<Result>, reason = DEFAULT_TOKEN_REASON): Promise<Result> => {
     const generation = teamContextGenerationRef.current
     const targetId = currentTeamIdRef.current
     const assertCurrentContext = () => {
@@ -921,16 +923,18 @@ export function AgentTeamsPage() {
     }
     for (let attempt = 0; attempt < 2; attempt++) {
       assertCurrentContext()
-      const token = await requestOperatorToken(attempt ? 'The Director key was rejected. Enter a valid key to retry.' : null, reason)
+      const credential = await requestOperatorToken(attempt ? 'The Director key was rejected. Enter a valid key to retry.' : null, reason)
       assertCurrentContext()
-      if (!token) throw new Error('The Director key is required for this action.')
+      if (!credential) throw new Error('The Director key is required for this action.')
       try {
-        const result = await action(token)
+        const result = await action(credential)
         assertCurrentContext()
         return result
       } catch (error) {
         assertCurrentContext()
         if (!(error instanceof ApiHttpError) || error.status !== 401) throw error
+        // A refused session is not a refused key: the stored key stays, and no key prompt opens (R1).
+        if (credential.kind === 'session') throw error
         clearOperatorToken()
         if (attempt === 1) throw error
       }
@@ -1220,12 +1224,12 @@ export function AgentTeamsPage() {
     await loadAutonomy(selectedPreset.id, false, true)
   }
 
-  const toggleAutonomy = async (enabled: boolean, operatorToken: string) => {
+  const toggleAutonomy = async (enabled: boolean, credential: DirectorCredential) => {
     if (!selectedPreset) return
     try {
       const updated = await updateAgentTeamPreset(selectedPreset.id, {
         autonomy_enabled: enabled,
-      }, operatorToken)
+      }, credential)
       replacePreset(updated)
       toast.success(enabled ? 'Autonomy enabled' : 'Autonomy disabled')
     } catch (error) {
@@ -1234,10 +1238,10 @@ export function AgentTeamsPage() {
     }
   }
 
-  const setDispatchPause = async (paused: boolean, reason: string, operatorToken: string) => {
+  const setDispatchPause = async (paused: boolean, reason: string, credential: DirectorCredential) => {
     if (!selectedPreset) return
     try {
-      const updated = await setTeamDispatchPause(selectedPreset.id, paused, reason, operatorToken)
+      const updated = await setTeamDispatchPause(selectedPreset.id, paused, reason, credential)
       replacePreset(updated)
       toast.success(paused ? 'Dispatch paused' : 'Dispatch resumed')
     } catch (error) {
@@ -1575,7 +1579,7 @@ export function AgentTeamsPage() {
           const token = tokenInput.trim()
           if (!token) return
           setOperatorToken(token)
-          settleOperatorToken(token)
+          settleOperatorToken({ kind: 'key', token })
         }}
         onCancel={() => settleOperatorToken(null)}
       />
