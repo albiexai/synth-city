@@ -89,6 +89,24 @@ describe("the CI trend note on a short campaign", () => {
   });
 });
 
+// #2113, from the v4.4.4 retrospective: only one of five suites has both a start and an end count in each unit.
+const partialSize = [
+  { unit: "test_cases", start: 1425, end: 1391, change: -34, change_percent: -34 / 14.25, known_suites: 1, expected_suites: 5 },
+  { unit: "test_definitions", start: 261, end: 261, change: 0, change_percent: 0, known_suites: 1, expected_suites: 5 },
+];
+const partialGrowth = { ...synth, size: partialSize, repositories: [{ ...synth.repositories[0], size: partialSize }] };
+
+describe("a tests change that only some suites measured (#2113)", () => {
+  it("names the suites the change covers and how many are unknown, never as the whole campaign's change", () => {
+    render(<MemoryRouter><CampaignTiles snapshot={withGrowth(partialGrowth)} /></MemoryRouter>);
+    const tile = screen.getByRole("group", { name: /^Tests:/ });
+    for (const part of ["−34 (−2.4%) test cases in 1 of 5 suites", "0 (0.0%) test definitions in 1 of 5 suites"]) expect(tile).toHaveTextContent(part);
+    expect(within(tile).getAllByText("partial: change unknown for 4 of 5 suites")).toHaveLength(2);
+    expect(tile).toHaveAccessibleName(/−34 \(−2\.4%\) test cases in 1 of 5 suites, [^;]+, partial: change unknown for 4 of 5 suites; 0 \(0\.0%\) test definitions in 1 of 5 suites, counted from source, partial: change unknown for 4 of 5 suites/);
+    expect(tile).not.toHaveTextContent(/test cases ·/);
+  });
+});
+
 describe("the daily trend in Flow", () => {
   const unavailable = { coverage: "unavailable" };
   it.each([
