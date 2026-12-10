@@ -130,7 +130,7 @@ async def create_external_actor(
         principal = route_authority_identity(request)
         if isinstance(principal, Principal) and principal.credential == "session":
             return await external_agent_mail_service.provision_browser_actor(
-                db, actor_request, principal.user_id, operator_audit_actor(write_context),
+                db, actor_request, principal.user_id, principal.session_id, operator_audit_actor(write_context),
             )
         if not _is_loopback_request(request):
             raise HTTPException(status_code=403, detail="External actor tokens can only be created locally")

@@ -1005,6 +1005,7 @@ class MailExternalActor(Base):
     revoked_by: Mapped[str | None] = mapped_column(String, nullable=True)
     was_bound_as_supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     browser_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
+    browser_admission: Mapped[int | None] = mapped_column(Integer)
 
 
 class FactoryUser(Base):
@@ -1023,6 +1024,7 @@ class FactoryUser(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_signed_in_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    browser_actor_admission: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
 
 
 FACTORY_BOOTSTRAP_INDEX = Index(

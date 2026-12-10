@@ -129,7 +129,7 @@ The broadcast endpoint also accepts `team_preset` or `work_item` with the corres
 
 A Supervisor credential can send only within its current team bindings, including direct sends and replies. A repository broadcast spanning an unbound team is refused in full, and an explicit team or work-item target requires a binding even when nobody would receive it. A scope refusal includes no recipient details.
 
-With sign-in on, a browser actor uses its recorded user's current role and team Director assignments. Admins may send to any team. Members may send to the teams they direct. The factory checks sends against current assignments and refuses sends from a removed user.
+With sign-in on, a browser actor uses its recorded user's current role and team Director assignments. Admins may send to any team. Members may send to the teams they direct. Account removal or bootstrap unclaim retires the old tab credential. A new admission provisions a separate tab actor.
 
 ## Agent Teams Integration
 

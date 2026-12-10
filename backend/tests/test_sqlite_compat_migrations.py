@@ -1196,6 +1196,13 @@ async def test_legacy_external_actor_credentials_are_preserved_on_migration():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
+            await conn.execute(text("""CREATE TABLE factory_users (
+                id INTEGER PRIMARY KEY, github_login VARCHAR, github_user_id BIGINT, github_avatar_url VARCHAR,
+                display_name VARCHAR NOT NULL, role VARCHAR NOT NULL, is_bootstrap BOOLEAN NOT NULL,
+                created_at DATETIME NOT NULL, removed_at DATETIME, last_signed_in_at DATETIME
+            )"""))
+            await conn.execute(text("""INSERT INTO factory_users (id, display_name, role, is_bootstrap, created_at)
+                VALUES (1, 'Legacy user', 'admin', 0, CURRENT_TIMESTAMP)"""))
             await conn.execute(text("CREATE TABLE mail_external_actors (id INTEGER PRIMARY KEY, token_hash TEXT)"))
             await conn.execute(text(
                 "INSERT INTO mail_external_actors VALUES (1, 'fixture-digest'), (2, 'other-fixture-digest')"
@@ -1206,13 +1213,15 @@ async def test_legacy_external_actor_credentials_are_preserved_on_migration():
             await conn.run_sync(AgentTeamSlot.__table__.create, checkfirst=True)
             await conn.execute(text("INSERT INTO agent_team_presets VALUES (1, 1)"))
             row = text(
-                "SELECT token_hash, revoked_at, revoked_by, was_bound_as_supervisor, browser_user_id "
+                "SELECT token_hash, revoked_at, revoked_by, was_bound_as_supervisor, browser_user_id, browser_admission "
                 "FROM mail_external_actors ORDER BY id"
             )
             await _run_sqlite_compat_migrations(conn)
             assert (await conn.execute(row)).all() == [
-                ("fixture-digest", None, None, 1, None), ("other-fixture-digest", None, None, 0, None),
+                ("fixture-digest", None, None, 1, None, None), ("other-fixture-digest", None, None, 0, None, None),
             ]
+            assert await conn.scalar(text("SELECT browser_actor_admission FROM factory_users WHERE id = 1")) == 0
+            await conn.execute(text("UPDATE factory_users SET browser_actor_admission = 3 WHERE id = 1"))
             await conn.execute(text("UPDATE agent_team_presets SET supervisor_actor_id=NULL"))
             await conn.execute(text(
                 "UPDATE mail_external_actors SET revoked_at='2026-11-27 12:00:00', revoked_by='fixture-operator' "
@@ -1220,9 +1229,10 @@ async def test_legacy_external_actor_credentials_are_preserved_on_migration():
             ))
             await _run_sqlite_compat_migrations(conn)
             assert (await conn.execute(row)).all() == [
-                ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator", 1, None),
-                ("other-fixture-digest", None, None, 0, None),
+                ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator", 1, None, None),
+                ("other-fixture-digest", None, None, 0, None, None),
             ]
+            assert await conn.scalar(text("SELECT browser_actor_admission FROM factory_users WHERE id = 1")) == 3
     finally:
         await engine.dispose()
 

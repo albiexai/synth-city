@@ -1587,7 +1587,8 @@ class AgentMailService:
             update(MailExternalActor)
             .where(MailExternalActor.id == actor_id)
             .values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
-            .returning(MailExternalActor.was_bound_as_supervisor, MailExternalActor.browser_user_id)
+            .returning(MailExternalActor.was_bound_as_supervisor, MailExternalActor.browser_user_id,
+                       MailExternalActor.browser_admission)
         )).one_or_none()
         supervisor_refusal = "supervisor_actor_not_bound"
         browser_refusal = "external_actor_send_forbidden"
@@ -1604,6 +1605,7 @@ class AgentMailService:
             return tool_scope or ActorSendScope(set(), browser_refusal)
         role = await db.scalar(select(FactoryUser.role).where(
             FactoryUser.id == actor.browser_user_id, FactoryUser.removed_at.is_(None),
+            FactoryUser.browser_actor_admission == actor.browser_admission,
         ).with_for_update())
         if role == "admin":
             return tool_scope or ActorSendScope(None, browser_refusal)

@@ -19,12 +19,17 @@ from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, GithubWorkItem, MailAgentSession,
     MailExternalActor, MailMessage, MailReceipt, MailTeamMember, TeamDirector, TeamGithubScope,
 )
-from app.services.agent_mail_service import agent_mail_service
+from app.models.schemas import MailMessageCreate
+from app.services import team_directors_service as user_policy
+from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service
 from app.services.agent_team_supervisor_service import bind_supervisor
 from app.services.external_agent_mail_service import (
     ExternalAgentMailAuthError, ExternalAgentMailCredentialError, external_agent_mail_service,
 )
-from app.services.user_sessions import USER_SESSION_HEADER, create_session
+from app.services.github_client import GithubUserProfile
+from app.services.principal import Principal
+from app.services.user_bootstrap import bootstrap_user_id
+from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
 
@@ -609,6 +614,11 @@ async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(clie
             db, first_actor["id"], "rotate", {"actor_kind": "operator", "actor_reference": "fixture-user"},
             browser_user_id=second_id,
         )
+    with pytest.raises(ExternalAgentMailCredentialError, match="external_actor_state_conflict"):
+        await external_agent_mail_service.change_actor_credential(
+            db, first_actor["id"], "rotate", {"actor_kind": "operator", "actor_reference": "fixture-user"},
+            browser_user_id=first_id, browser_admission=1,
+        )
     thread = f"/api/v1/external/agent-mail/threads/{thread_id}"
     assert (await client.get(thread, headers=_auth(rotated))).status_code == 200
     assert (await client.get(thread, headers=_auth(first_token))).status_code == 401
@@ -646,7 +656,115 @@ async def test_browser_actor_rechecks_role_directorship_and_removed_user(client,
     assert (await client.patch(user_path, headers=DIRECTOR_HEADERS, json={"role": "admin"})).status_code == 200
     assert (await send(second)).status_code == 200
     assert (await client.delete(user_path, headers=DIRECTOR_HEADERS)).status_code == 204
-    _assert_browser_send_refused(await send(first))
+    await db.commit()
+    assert (await send(first)).status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
+async def test_removed_browser_actor_stays_retired_after_readmission(client, db, tool_mail_world):
+    admin = Principal(await bootstrap_user_id(db), "admin", "emergency_key", "api")
+    profile = GithubUserProfile(601, "fixture-admission", "Admission test user", None, None)
+
+    async def admit():
+        user = await user_policy.create_user(
+            db, admin, github_login=profile.login, display_name="Admission test user", role="admin", profile=profile,
+        )
+        session = await create_session(db, user.id, "browser", None)
+        await db.commit()
+        return user.id, {USER_SESSION_HEADER: session}
+
+    recipient_id = tool_mail_world.member_ids[0]
+    user_id, session = await admit()
+    tab_key = "same-key-across-admission"
+    old_token, old_actor = await _actor_token(client, tab_key, headers=session)
+
+    async def send(token):
+        return await client.post("/api/v1/external/agent-mail/messages", headers=_auth(token), json={
+            "recipient_member_id": recipient_id, "body_markdown": "Admission check",
+        })
+
+    first_send = await send(old_token)
+    assert first_send.status_code == 200
+    old_thread_id = first_send.json()["message"]["id"]
+    assert (await client.delete(f"/api/v1/users/{user_id}", headers=DIRECTOR_HEADERS)).status_code == 204
+    await db.commit()
+    assert (await send(old_token)).status_code == 401
+    revived_id, fresh_session = await admit()
+    assert revived_id == user_id
+    assert (await send(old_token)).status_code == 401
+    # A send already authenticated before the admission changed is fenced at the write too.
+    with pytest.raises(ActorSendScopeError, match="external_actor_send_forbidden"):
+        await agent_mail_service.send_message(db, MailMessageCreate(
+            kind="message", recipient_member_id=recipient_id, body_markdown="Earlier authorization snapshot",
+        ), sender_actor_id=old_actor["id"], auto_nudge=False)
+    await db.rollback()
+    new_token, new_actor = await _actor_token(client, tab_key, headers=fresh_session)
+    assert new_actor["id"] != old_actor["id"]
+    assert (await send(new_token)).status_code == 200
+    assert (await client.get(f"/api/v1/external/agent-mail/threads/{old_thread_id}",
+                             headers=_auth(new_token))).status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
+async def test_bootstrap_unclaim_retires_the_earlier_tab_actor(client, db, tool_mail_world):
+    user_id = await bootstrap_user_id(db)
+    principal = Principal(user_id, "admin", "emergency_key", "api")
+
+    async def claim(github_id, login):
+        user = await user_policy.claim_bootstrap(db, principal, login,
+                                                 GithubUserProfile(github_id, login, None, None, None))
+        assert user.id == user_id
+        session = await create_session(db, user.id, "browser", None)
+        await db.commit()
+        return {USER_SESSION_HEADER: session}
+
+    tab_key = "shared-bootstrap-tab"
+    first = await claim(602, "fixture-first-claim")
+    old_token, old_actor = await _actor_token(client, tab_key, headers=first)
+    path = "/api/v1/external/agent-mail/messages"
+
+    async def send(token):
+        return await client.post(path, headers=_auth(token), json={
+            "recipient_member_id": tool_mail_world.member_ids[0], "body_markdown": "Bootstrap claim check",
+        })
+
+    assert (await send(old_token)).status_code == 200
+    assert (await client.delete("/api/v1/users/bootstrap/claim", headers=DIRECTOR_HEADERS)).status_code == 204
+    await db.commit()
+    assert (await send(old_token)).status_code == 401
+    second = await claim(603, "fixture-second-claim")
+    assert (await send(old_token)).status_code == 401
+    new_token, new_actor = await _actor_token(client, tab_key, headers=second)
+    assert new_actor["id"] != old_actor["id"]
+    assert (await send(new_token)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
+async def test_browser_provisioning_refuses_a_session_revoked_after_route_auth(client, db, tool_mail_world, monkeypatch):
+    user_id, headers = await _browser_user(db, "Revoked tab session", "member", team_id=tool_mail_world.team_ids[0])
+    await create_session(db, user_id, "browser", None)
+    await db.commit()
+    initial_count = await db.scalar(select(func.count()).select_from(MailExternalActor))
+    provision = external_agent_mail_service.provision_browser_actor
+
+    async def revoke_before_provision(db, request, user_id, session_id, acting_user):
+        assert await revoke_session(db, session_id, owner_id=user_id)
+        await db.commit()
+        return await provision(db, request, user_id, session_id, acting_user)
+
+    monkeypatch.setattr(external_agent_mail_service, "provision_browser_actor", revoke_before_provision)
+    response = await client.post(ACTORS_PATH, headers=headers, json={
+        "actor_key": "revoked-before-provision", "display_name": "Fixture tab",
+    })
+    assert response.status_code == 401
+    assert response.json() == {"detail": "user_session_invalid"}
+    assert await db.scalar(select(func.count()).select_from(MailExternalActor)) == initial_count
 
 
 @pytest.mark.asyncio
