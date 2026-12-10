@@ -51,15 +51,28 @@ def test_new_field_must_be_classified():
 def test_secret_shown_as_set_only(tmp_path, caplog):
     caplog.set_level(logging.DEBUG)
     dotenv = tmp_path / ".env"
-    dotenv.write_text(f"github_token={NEW_GITHUB_VALUE}\n")
-    current = Settings(_env_file=None, operator_token=OPERATOR_VALUE, github_token=GITHUB_VALUE)
+    oauth = {
+        "github_oauth_client_id": "fake-oauth-client",
+        "github_oauth_client_secret": "fake-oauth-secret",
+        "github_oauth_base_url": "https://oauth.example",
+    }
+    new_oauth = {name: f"{value}-pending" for name, value in oauth.items()}
+    dotenv.write_text(f"github_token={NEW_GITHUB_VALUE}\n" + "".join(
+        f"{name}={value}\n" for name, value in new_oauth.items()
+    ))
+    current = Settings(_env_file=None, operator_token=OPERATOR_VALUE, github_token=GITHUB_VALUE, **oauth)
     rows = _rows(current, {}, dotenv)
 
     assert rows["operator_token"].is_set and rows["operator_token"].value is None
     assert not rows["github_app_private_key_path"].is_set
     assert rows["github_token"].pending_change and rows["github_token"].pending_value is None
+    for name in oauth:
+        assert name in SECRET_SETTINGS
+        row = rows[name]
+        assert row.is_set and row.pending_change
+        assert row.value is None and row.pending_value is None
     dumped = json.dumps([row.model_dump() for row in rows.values()]) + caplog.text
-    for value in (OPERATOR_VALUE, GITHUB_VALUE, NEW_GITHUB_VALUE):
+    for value in (OPERATOR_VALUE, GITHUB_VALUE, NEW_GITHUB_VALUE, *oauth.values(), *new_oauth.values()):
         assert value not in dumped
 
 

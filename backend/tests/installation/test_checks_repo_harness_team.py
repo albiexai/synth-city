@@ -575,10 +575,11 @@ async def test_one_scope_credential_failure_keeps_its_siblings(database, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_multi_user_placeholders_unknown(tmp_path):
-    rows = await engine._run_checks(context(None, tmp_path), multi_user.CHECKS)
+async def test_multi_user_database_checks_unknown_without_database(tmp_path):
+    rows = await engine._run_checks(
+        context(None, tmp_path), multi_user.CHECKS, ids={"users.first_admin", "users.every_team_has_director"},
+    )
 
-    assert {row.id for row in rows} == {
-        "users.first_admin", "users.every_team_has_director", "signin.configured", "signin.allowlist"}
+    assert {row.id for row in rows} == {"users.first_admin", "users.every_team_has_director"}
     assert {(row.state, row.severity, row.summary) for row in rows} == {
         ("unknown", "recommended", "available after multi-user step 1/2")}

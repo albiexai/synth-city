@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -7,11 +8,34 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.config import settings
 from app.models.base import Base
 from app.models.database import FACTORY_BOOTSTRAP_INDEX, AgentTeamPreset, FactoryUser, TeamDirector
+from app.services.installation.checks import multi_user
 from app.services.installation.engine import CheckContext, run_checks
 from app.services.installation.layout import InstallationLayout, LayoutResult
 
 FIRST_ADMIN = "users.first_admin"
 TEAM_DIRECTORS = "users.every_team_has_director"
+SIGNIN_CONFIGURED = "signin.configured"
+SIGNIN_ALLOWLIST = "signin.allowlist"
+OPERATOR_KEY = "users.operator_key_present"
+
+OFF = {
+    "github_oauth_client_id": "",
+    "github_oauth_client_secret": "",
+    "github_oauth_base_url": "https://github.com",
+    "github_device_flow_enabled": False,
+    "operator_token": "",
+    "synth_city_public_url": "",
+    "mail_capability_tokens_required": False,
+    "test_instance": True,
+}
+SIGNIN = {
+    **OFF,
+    "github_oauth_client_id": "fake-oauth-client",
+    "github_oauth_client_secret": "fake-oauth-secret",
+    "operator_token": "fake-operator-key",
+    "synth_city_public_url": "https://factory.example",
+    "mail_capability_tokens_required": True,
+}
 
 
 @pytest_asyncio.fixture
@@ -113,3 +137,127 @@ async def test_pre_step1_database_is_unknown(check_database, missing_tables, unk
     assert {(result.id, result.subject, result.state) for result in results} == {
         (check_id, None, "unknown") for check_id in unknown_ids
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operator_token", ["", "fake-single-user-key"])
+async def test_signin_off_by_default_passes(check_database, operator_token):
+    _, ctx = check_database
+    ctx.settings = settings.model_copy(update={**OFF, "operator_token": operator_token})
+
+    results = await run_checks(ctx, ids={SIGNIN_CONFIGURED, SIGNIN_ALLOWLIST, OPERATOR_KEY})
+    rows = {row.id: row for row in results}
+
+    assert rows[SIGNIN_CONFIGURED].state == rows[SIGNIN_ALLOWLIST].state == "pass"
+    assert rows[SIGNIN_CONFIGURED].evidence == {"state": "off"}
+    assert rows[OPERATOR_KEY].severity == "recommended"
+    assert rows[OPERATOR_KEY].state == ("pass" if operator_token else "warn")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "missing", "label"), [
+    ("github_oauth_client_id", "", "OAuth client ID"),
+    ("github_oauth_client_secret", "", "OAuth secret"),
+    ("operator_token", "", "operator key"),
+    ("synth_city_public_url", "", "public URL"),
+    ("mail_capability_tokens_required", False, "Mail capability tokens"),
+])
+async def test_partial_oauth_config_fails_naming_missing_part(check_database, field, missing, label):
+    _, ctx = check_database
+    ctx.settings = settings.model_copy(update={**SIGNIN, "github_device_flow_enabled": True, field: missing})
+
+    rows = {row.id: row for row in await run_checks(ctx, ids={SIGNIN_CONFIGURED, OPERATOR_KEY})}
+    result = rows[SIGNIN_CONFIGURED]
+
+    assert result.state == "fail"
+    assert label in result.summary
+    assert rows[OPERATOR_KEY].severity == "required"
+    assert rows[OPERATOR_KEY].state == ("fail" if field == "operator_token" else "pass")
+    assert "fake-oauth-secret" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("user", "state"), [
+    pytest.param(None, "fail", id="empty"),
+    pytest.param({"is_bootstrap": True}, "fail", id="unclaimed-bootstrap"),
+    pytest.param({"github_user_id": 321, "removed_at": datetime(2026, 12, 1)}, "fail", id="removed"),
+    pytest.param({"github_user_id": 321}, "pass", id="pinned"),
+])
+async def test_signin_on_empty_allowlist_fails(check_database, user, state):
+    database, ctx = check_database
+    ctx.settings = settings.model_copy(update=SIGNIN)
+    async with database.begin() as connection:
+        await connection.run_sync(FactoryUser.__table__.create)
+    if user is not None:
+        async with ctx.session_factory() as session:
+            session.add(FactoryUser(display_name="Private fixture user", role="admin", **user))
+            await session.commit()
+
+    rows = {row.id: row for row in await run_checks(ctx, ids={SIGNIN_CONFIGURED, SIGNIN_ALLOWLIST})}
+
+    assert rows[SIGNIN_CONFIGURED].state == "pass"
+    assert rows[SIGNIN_CONFIGURED].evidence == {"state": "on"}
+    assert rows[SIGNIN_ALLOWLIST].state == state
+    assert "Private fixture user" not in rows[SIGNIN_ALLOWLIST].model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_session_factory", [False, True])
+async def test_signin_allowlist_unreadable_is_unknown(check_database, has_session_factory):
+    _, ctx = check_database
+    ctx.settings = settings.model_copy(update=SIGNIN)
+    if not has_session_factory:
+        ctx.session_factory = None
+
+    [result] = await run_checks(ctx, ids={SIGNIN_ALLOWLIST})
+
+    assert result.state == "unknown"
+    if not has_session_factory:
+        assert result.summary == "The Synth City database is not available to this check"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider_status", "payload", "state"), [
+    (200, {"error": "device_flow_disabled"}, "fail"),
+    (400, {"error": "device_flow_disabled"}, "fail"),
+    (200, {"device_code": "fake-device-code", "user_code": "fake-user-code"}, "pass"),
+    (200, {"error": "unrecognized-provider-error"}, "unknown"),
+    (200, {"error": "unrecognized-provider-error", "device_code": "fake-device-code",
+           "user_code": "fake-user-code"}, "unknown"),
+    (200, {"device_code": ""}, "unknown"),
+    (503, {"error": "device_flow_disabled"}, "unknown"),
+    (None, {}, "unknown"),
+])
+async def test_device_flow_reports_provider_evidence(
+    check_database, monkeypatch, caplog, provider_status, payload, state,
+):
+    _, ctx = check_database
+    base_url = "https://oauth.example"
+    ctx.settings = settings.model_copy(update={
+        **SIGNIN, "github_device_flow_enabled": True, "github_oauth_base_url": base_url,
+    })
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if provider_status is None:
+            raise httpx.ConnectError("fake unavailable", request=request)
+        return httpx.Response(provider_status, json=payload)
+
+    def client(url, config):
+        assert url == base_url and config is ctx.settings
+        return httpx.AsyncClient(base_url=url, transport=httpx.MockTransport(handle))
+
+    monkeypatch.setattr(multi_user, "github_http_client", client)
+
+    [result] = await run_checks(ctx, ids={SIGNIN_CONFIGURED})
+
+    [request] = requests
+    assert request.method == "POST"
+    assert request.url.path == "/login/device/code"
+    assert request.content == b"client_id=fake-oauth-client"
+    assert result.state == state
+    if state == "fail":
+        assert "Enable Device Flow" in result.fix.text
+    for value in ("fake-oauth-secret", "fake-device-code", "fake-user-code", "unrecognized-provider-error"):
+        assert value not in result.model_dump_json() + caplog.text

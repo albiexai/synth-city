@@ -8,7 +8,7 @@ from typing import Literal
 from sqlalchemy import func, insert, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
+from app.config import Settings, settings
 from app.models.database import FactoryUser, UserSession
 
 USER_SESSION_HEADER = "x-synth-city-user-session"
@@ -16,7 +16,9 @@ SessionClient = Literal["browser", "device"]
 _TOUCH_INTERVAL = timedelta(minutes=5)
 
 
-def missing_signin_settings() -> tuple[str, ...]:
+def missing_signin_settings(config: Settings | None = None) -> tuple[str, ...]:
+    if config is None:
+        config = settings
     return tuple(
         name for name in (
             "github_oauth_client_id",
@@ -25,7 +27,7 @@ def missing_signin_settings() -> tuple[str, ...]:
             "synth_city_public_url",
             "mail_capability_tokens_required",
         )
-        if not getattr(settings, name)
+        if not getattr(config, name)
     )
 
 
