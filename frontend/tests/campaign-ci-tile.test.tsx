@@ -67,6 +67,28 @@ describe("the headline CI tile", () => {
   });
 });
 
+describe("the CI trend note on a short campaign", () => {
+  const tests = (started_at: string, as_of: string) => {
+    render(<MemoryRouter><CampaignTiles snapshot={{ ...withGrowth(synth), started_at, as_of } as CampaignSnapshot} /></MemoryRouter>);
+    return screen.getByRole("group", { name: /^Tests:/ });
+  };
+
+  it.each([
+    ["one day", "2026-11-27T08:00:00", "2026-11-28T08:00:00"],
+    ["exactly two days", "2026-11-27T08:00:00", "2026-11-29T08:00:00"],
+  ])("says that the first and last two days are the same period for a campaign of %s", (_name, started, asOf) => {
+    const tile = tests(started, asOf);
+    expect(tile).toHaveTextContent("The campaign ran two days or less, so the first and last two days are the same period.");
+    expect(tile).not.toHaveTextContent("median CI time of job runs, first two days → last two days");
+  });
+
+  it("keeps the trend note for a campaign of more than two days", () => {
+    const tile = tests("2026-11-27T08:00:00", "2026-11-29T08:00:01");
+    expect(tile).toHaveTextContent("median CI time of job runs, first two days → last two days");
+    expect(tile).not.toHaveTextContent("same period");
+  });
+});
+
 describe("the daily trend in Flow", () => {
   const unavailable = { coverage: "unavailable" };
   it.each([

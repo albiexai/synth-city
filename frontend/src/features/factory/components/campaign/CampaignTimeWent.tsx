@@ -65,6 +65,13 @@ function share(seconds: number | null, total: number | null) {
   return formatPercent(100 * seconds / total);
 }
 
+// #2114: a table share is taken against the recorded total, also when that total is partial, and then it says so: a partial
+// total is a lower bound, and so is every share of it. A stage whose own time is unknown still has no share.
+function tableShare(seconds: number | null, coverage: HealthCoverage, total: number | null, totalCoverage: HealthCoverage) {
+  const value = share(coverage === "unavailable" ? null : seconds, totalCoverage === "unavailable" ? null : total);
+  return value !== "—" && (coverage !== "full" || totalCoverage !== "full") ? `${value} (partial)` : value;
+}
+
 function Swatch({ color }: { color: string }) {
   return <span aria-hidden="true" className={`mr-1.5 inline-block size-2.5 shrink-0 rounded-sm ${color}`} />;
 }
@@ -149,7 +156,7 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
                     )}
                   </td>
                   <td className="py-1.5 pr-2 text-right tabular-nums">{timeLabel(row.seconds, row.coverage)}</td>
-                  <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{share(row.seconds, row.coverage === "full" ? exactTotal : null)}</td>
+                  <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{tableShare(row.seconds, row.coverage, total, time.coverage)}</td>
                   <td className="py-1.5 text-right tabular-nums">{row.attempts}</td>
                 </tr>
                 <tr className="border-b sm:hidden">
@@ -165,7 +172,7 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
             <td className="hidden sm:table-cell" />
             <td />
             <td className="py-1.5 pr-2 text-right tabular-nums">{timeLabel(remainder.seconds, remainder.coverage)}</td>
-            <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{share(remainder.seconds, exactTotal)}</td>
+            <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{tableShare(remainder.seconds, remainder.coverage, total, time.coverage)}</td>
             <td className="py-1.5 text-right">—</td>
           </tr>
           {reasons.map(([reason, seconds]) => (

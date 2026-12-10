@@ -1,4 +1,5 @@
 import type { CampaignCost, CampaignSnapshot, CampaignSuiteGrowth, RepositoryGrowth, SnapshotMetric, SuiteCount, SuiteCountUnit, SuiteGrowthTotal } from "@/types/factory";
+import { parseServerTime } from "@/lib/serverTime";
 import { formatDuration } from "../../auditSummary";
 import { formatUsd } from "./campaignFormat";
 import { reasonsText, Unknown } from "./campaignReasons";
@@ -107,12 +108,12 @@ function Friction({ snapshot, className }: { snapshot: CampaignSnapshot; classNa
   return (
     <>
       <Tile className={className} name="Hand merges" figure={spoken(hand?.value == null ? null
-        : `${hand.value} of ${hand.sample_count} pull requests classified`, ["", hand?.coverage])}>
+        : `${hand.value} of ${hand.sample_count} classified pull requests were hand merges`, ["", hand?.coverage])}>
         {friction === null ? none : (
           <>
             <Count metric={hand} />
             {hand?.value != null && (
-              <span className="text-sm text-muted-foreground"> of {hand.sample_count} pull requests classified</span>
+              <span className="text-sm text-muted-foreground"> of {hand.sample_count} classified pull requests were hand merges</span>
             )}
             {hand?.value != null && hand.unknown_count > 0 && <Note>{hand.unknown_count} unknown · {reasonsText(hand.unknown_reasons)}</Note>}
             <Note>merged outside Synth City, by a person or a bot</Note>
@@ -203,6 +204,14 @@ function ciHeadline(growth: CampaignSuiteGrowth | null | undefined): CiHeadline 
   return { figure: `${said}, slowest required suite ${slowest}${partial.replaceAll(" · ", ", ")}${measured ? `, ${measured}` : ""}`, changes, slowest, partial, measured };
 }
 
+/** #2114: the first and the last two days are the same period for a campaign of two days or less, so the trend compares a window with itself.
+ * A snapshot without usable times keeps the trend note. */
+function ranTwoDaysOrLess(snapshot: CampaignSnapshot) {
+  if (!snapshot.started_at || !snapshot.as_of) return false;
+  const length = parseServerTime(snapshot.as_of).getTime() - parseServerTime(snapshot.started_at).getTime();
+  return Number.isFinite(length) && length <= 2 * 24 * 3600 * 1000;
+}
+
 /** #1924: the tests change and the slowest required suite's CI time. No tile for a snapshot without suite growth. */
 function Tests({ snapshot }: { snapshot: CampaignSnapshot }) {
   const headline = ciHeadline(snapshot.ci?.suite_growth);
@@ -213,7 +222,9 @@ function Tests({ snapshot }: { snapshot: CampaignSnapshot }) {
         <p key={text} className="wrap-anywhere"><span className="text-sm font-semibold">{text}</span> <span className="text-xs text-muted-foreground">· {source}</span></p>
       ))}
       <Note>slowest required suite: {headline.slowest}</Note>
-      <Note>median CI time of job runs, first two days → last two days</Note>
+      <Note>{ranTwoDaysOrLess(snapshot)
+        ? "The campaign ran two days or less, so the first and last two days are the same period."
+        : "median CI time of job runs, first two days → last two days"}</Note>
       {headline.partial && <Note>{headline.partial.replace(/^ · /, "")}</Note>}
       {headline.measured && <Note>{headline.measured}</Note>}
     </Tile>
