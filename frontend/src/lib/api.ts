@@ -242,6 +242,15 @@ const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-
   'x-synth-city-terminal-token', 'authorization']
 const KEY_RETRY_METHODS = new Set(['GET', 'HEAD'])
 
+/** The error body of a response, read from a copy so the caller can still read it; null when it cannot be read. */
+async function peekError(response: Response): Promise<ApiError | null> {
+  try {
+    return await response.clone().json()
+  } catch {
+    return null
+  }
+}
+
 /**
  * A read sent before /auth/status said sign-in is on carries no key, so a factory with sign-in on refuses it with
  * 401 signin_required although the person chose the emergency key. Such a read is a candidate for one retry with the
@@ -252,7 +261,7 @@ async function signinRequiredRead(response: Response, method: string, sent: Reco
   if (response.status !== 401 || !KEY_RETRY_METHODS.has(method)) return false
   const names = new Set(Object.keys(sent).map((name) => name.toLowerCase()))
   if (CREDENTIAL_HEADERS.some((name) => names.has(name))) return false
-  const body: ApiError | null = await response.clone().json().catch(() => null)
+  const body = await peekError(response)
   return body?.detail === 'signin_required'
 }
 
@@ -283,13 +292,47 @@ async function sendWithCredentials(endpoint: string, options?: RequestInit): Pro
     response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
   }
   if (response.status === 401) {
-    const body: ApiError | null = await response.clone().json().catch(() => null)
+    const body = await peekError(response)
     if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail)) {
       clearUserSession()
       window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
   }
   return response
+}
+
+/** The file name a download response gives (Content-Disposition), or the fallback. */
+function downloadName(disposition: string | null, fallback: string): string {
+  const encoded = disposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded)
+    } catch {
+      return fallback
+    }
+  }
+  return disposition?.match(/filename="?([^";]+)"?/i)?.[1] ?? fallback
+}
+
+/**
+ * #2202: download a file through the same credentialed request as every other read (a plain link would carry no
+ * credential, so with sign-in on it would be refused), and save it from a blob under the server's file name.
+ */
+export async function apiDownload(endpoint: string, fallbackName: string): Promise<void> {
+  const response = await apiFetch(endpoint)
+  if (!response.ok) {
+    const error: ApiError = (await peekError(response)) ?? { message: `HTTP ${response.status}` }
+    throw new Error(apiErrorMessage(error, 'The download failed'))
+  }
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = downloadName(response.headers.get('Content-Disposition'), fallbackName)
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  // Revoked once the click has handed the blob to the download.
+  setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
 /** The raw Response of an API request made with this tab's credential, for a caller that reads a status or a blob. */

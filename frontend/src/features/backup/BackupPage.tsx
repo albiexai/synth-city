@@ -12,7 +12,7 @@ import { BackupList } from "./BackupList";
 import { BackupWizard } from "./BackupWizard";
 import { RestoreWizard } from "./RestoreWizard";
 import { RefreshButton } from "@/components/shared/RefreshButton";
-import { apiClient, apiErrorMessage, apiFetch, buildEndpoint, type ApiError } from "@/lib/api";
+import { apiClient, apiDownload, buildEndpoint } from "@/lib/api";
 import { useProjectContext } from "@/contexts/ProjectContext";
 import { useProviderContext } from "@/contexts/ProviderContext";
 import { toast } from "sonner";
@@ -22,40 +22,6 @@ import {
   type BackupListResponse,
   formatBytes,
 } from "@/types/backup";
-
-/**
- * #2202: download a backup through the same credentialed request as every other read (a plain link would carry no
- * credential, so with sign-in on it would be refused), and save it from a blob under the server's file name.
- */
-export async function downloadBackup(backup: { id: string | number; name: string }): Promise<void> {
-  const response = await apiFetch(`backup/${backup.id}/download`);
-  if (!response.ok) {
-    const error: ApiError = await response.json().catch(() => ({ message: `HTTP ${response.status}` }));
-    throw new Error(apiErrorMessage(error, "Failed to download backup"));
-  }
-  const url = URL.createObjectURL(await response.blob());
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = downloadName(response.headers.get("Content-Disposition"), `${backup.name}.zip`);
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  // Revoked once the click has handed the blob to the download.
-  setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-/** The file name the server gives a download (Content-Disposition), or the fallback. */
-function downloadName(disposition: string | null, fallback: string): string {
-  const encoded = disposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  if (encoded) {
-    try {
-      return decodeURIComponent(encoded);
-    } catch {
-      return fallback;
-    }
-  }
-  return disposition?.match(/filename="?([^";]+)"?/i)?.[1] ?? fallback;
-}
 
 export function BackupPage() {
   const { activeProject } = useProjectContext();
@@ -134,7 +100,7 @@ export function BackupPage() {
 
   const handleDownload = async (backup: Backup) => {
     try {
-      await downloadBackup(backup);
+      await apiDownload(`backup/${backup.id}/download`, `${backup.name}.zip`);
       toast.success("Download started");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to download backup");

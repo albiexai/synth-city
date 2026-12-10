@@ -5,11 +5,10 @@ import { AllAvailablePlugins } from '../src/features/plugins/AllAvailablePlugins
 import { MarketplaceBrowser } from '../src/features/plugins/MarketplaceBrowser'
 import { MarketplaceManager } from '../src/features/plugins/MarketplaceManager'
 import { PluginInstallWizard } from '../src/features/plugins/PluginInstallWizard'
-import { downloadBackup } from '../src/features/backup/BackupPage'
 import { actorFetch, resetActorToken } from '../src/features/agent-mail/actorAuth'
 import { uploadBridgeAttachment } from '../src/features/cc-bridge/api'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { apiFetch, clearUserSession, setSigninEnabled, setUserSession } from '../src/lib/api'
+import { apiDownload, apiFetch, clearUserSession, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2202 (S2-d2): every API caller that made its own request now goes through the shared credential path, so with
 // sign-in on each carries the session (or the chosen key). Three callers keep a credential of their own and never get
@@ -80,7 +79,7 @@ const CALLERS: { name: string; path: string; method: string; run: () => Promise<
     await actorFetch('external/agent-mail/inbox').catch(() => undefined)
   } },
   { name: 'backup download', path: 'backup/7/download', method: 'GET', run: async () => {
-    await downloadBackup({ id: 7, name: 'nightly' }).catch(() => undefined)
+    await apiDownload('backup/7/download', 'nightly.zip').catch(() => undefined)
   } },
 ]
 
@@ -160,7 +159,7 @@ describe('apiFetch shares the stored-key retry of apiClient (#2202 parity)', () 
   const keyOr401 = (ok: Answer) => (call: Call): Answer => call.headers[KEY] === 'stored-key' ? ok : signinRequired
 
   it.each([
-    ['the backup download', () => downloadBackup({ id: 7, name: 'nightly' }), 'backup/7/download',
+    ['the backup download', () => apiDownload('backup/7/download', 'nightly.zip'), 'backup/7/download',
       { body: new Blob(['zip']), headers: { 'Content-Disposition': 'attachment; filename="nightly.zip"' } }],
     ['a migrated read (all available plugins)', () => apiFetch('plugins/available'), 'plugins/available', { body: { plugins: [] } }],
   ] as const)('%s: before sign-in is known, a stored key is retried once with the original headers', async (_name, run, path, ok) => {
@@ -208,14 +207,14 @@ describe('the backup download (#2202)', () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { clicks.push(this.download) })
     try {
       fakeBackend(answers)
-      await downloadBackup({ id: 7, name: 'nightly' })
+      await apiDownload('backup/7/download', 'nightly.zip')
       expect(clicks).toEqual(['nightly-2026.zip'])
       expect(URL.createObjectURL).toHaveBeenCalledTimes(1)
       vi.runAllTimers()
       expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake')
 
       fakeBackend(() => ({ status: 404, body: { detail: 'Backup not found' } }))
-      await expect(downloadBackup({ id: 7, name: 'nightly' })).rejects.toThrow('Backup not found')
+      await expect(apiDownload('backup/7/download', 'nightly.zip')).rejects.toThrow('Backup not found')
     } finally {
       click.mockRestore()
       vi.useRealTimers()
