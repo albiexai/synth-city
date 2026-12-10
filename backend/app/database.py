@@ -872,6 +872,14 @@ async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
                     f"CREATE INDEX IF NOT EXISTS {_sqlite_ident(name)} ON {_sqlite_ident(table)} ({expressions})")
 
 
+async def _backfill_supervisor_mail_actor_provenance(conn) -> None:
+    await conn.execute(text(
+        "UPDATE mail_external_actors SET was_bound_as_supervisor = TRUE "
+        "WHERE was_bound_as_supervisor = FALSE AND id IN ("
+        "SELECT supervisor_actor_id FROM agent_team_presets WHERE supervisor_actor_id IS NOT NULL)"
+    ))
+
+
 async def _run_sqlite_compat_migrations(conn) -> None:
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
@@ -938,7 +946,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         )
 
     external_actor_columns = await _sqlite_columns(conn, "mail_external_actors")
-    for column, sql_type in (("revoked_at", "DATETIME"), ("revoked_by", "VARCHAR")):
+    for column, sql_type in (
+        ("revoked_at", "DATETIME"), ("revoked_by", "VARCHAR"),
+        ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
+    ):
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
 
@@ -1059,6 +1070,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     ):
         if preset_columns and column not in preset_columns:
             await conn.execute(text(f"ALTER TABLE agent_team_presets ADD COLUMN {column} {definition}"))
+    if preset_columns and external_actor_columns:
+        await _backfill_supervisor_mail_actor_provenance(conn)
     if preset_columns:
         await conn.execute(text(
             "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
@@ -1584,6 +1597,11 @@ async def init_db() -> None:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             if conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
+                    "was_bound_as_supervisor BOOLEAN DEFAULT FALSE NOT NULL"
+                ))
+                await _backfill_supervisor_mail_actor_provenance(conn)
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
                 await conn.execute(text(

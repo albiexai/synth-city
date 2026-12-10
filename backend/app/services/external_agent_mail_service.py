@@ -218,8 +218,6 @@ class ExternalAgentMailService:
             if recipient_member_id is _REQUEST_RECIPIENT
             else recipient_member_id
         )
-        if resolved_recipient_id is not None:
-            await self._require_member(db, int(resolved_recipient_id))
         message_request = MailMessageCreate(
             kind=kind,
             recipient_member_id=resolved_recipient_id,
@@ -230,12 +228,16 @@ class ExternalAgentMailService:
             audience_type=request.audience_type if kind == "broadcast" else None,
             audience_id=request.audience_id if kind == "broadcast" else None,
         )
-        message = await agent_mail_service.send_message(
-            db,
-            message_request,
-            auto_nudge=False,
-            sender_actor_id=actor.id,
-        )
+        try:
+            message = await agent_mail_service.send_message(
+                db,
+                message_request,
+                auto_nudge=False,
+                sender_actor_id=actor.id,
+            )
+        except PermissionError:
+            await db.rollback()
+            raise
         recipient_ids = await agent_mail_service.recipient_ids_for_message(db, message.id)
         wake_results = await agent_mail_service.wake_members_with_results(db, recipient_ids)
         recipients = await self._delivery_recipients(db, recipient_ids, wake_results)
@@ -315,7 +317,14 @@ class ExternalAgentMailService:
         root_id: int,
         request: ExternalAgentMailMessageRequest,
     ) -> ExternalAgentMailSendResponse:
-        await self.thread(db, actor, root_id)
+        try:
+            await self.thread(db, actor, root_id)
+        except (ValueError, OverflowError):
+            team_ids = await agent_mail_service.lock_tool_actor_send_teams(db, actor.id)
+            await db.rollback()
+            if team_ids is not None:
+                raise PermissionError("supervisor_actor_not_bound") from None
+            raise
         return await self.send_message(
             db,
             actor,
@@ -479,10 +488,6 @@ class ExternalAgentMailService:
                 )
             )
         return recipients
-
-    async def _require_member(self, db: AsyncSession, member_id: int) -> None:
-        if await db.get(MailTeamMember, member_id) is None:
-            raise ValueError(f"Recipient member {member_id} not found")
 
     def _require_actor_owns_thread(
         self,

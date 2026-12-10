@@ -1,20 +1,26 @@
 """External Agent Mail orchestration API behavior."""
 import asyncio
 import hashlib
+import sqlite3
 from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.database import Base, configure_sqlite_connection, get_db
 from app.main import app
-from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, MailAgentSession, MailExternalActor, MailTeamMember
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkItem, MailAgentSession,
+    MailExternalActor, MailMessage, MailReceipt, MailTeamMember, TeamGithubScope,
+)
 from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_team_supervisor_service import bind_supervisor
 from app.services.external_agent_mail_service import ExternalAgentMailAuthError, external_agent_mail_service
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
@@ -53,14 +59,14 @@ async def _member(db, repo_id, name):
     return member
 
 
-async def _actor_token(client, key="openclaw", name="OpenClaw"):
+async def _actor_token(client, key="openclaw", name="OpenClaw", *, kind="external_tool"):
     resp = await client.post(
         "/api/v1/external/agent-mail/actors",
         headers={"X-Synth-City-Operator-Token": "test-director-key"},
         json={
             "actor_key": key,
             "display_name": name,
-            "kind": "external_tool",
+            "kind": kind,
             "description": "local orchestrator",
         },
     )
@@ -85,6 +91,56 @@ async def _bind_roster_actor(client, preset_id, actor_id):
         json={"actor_id": actor_id},
     )
     assert response.status_code == 200
+
+
+@pytest_asyncio.fixture(params=[False, True], ids=["sign-in-off", "sign-in-on"])
+async def tool_mail_world(request, client, db, monkeypatch):
+    signin = request.param
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin else "")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
+    monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    first, second = AgentTeamPreset(name="Bound send team"), AgentTeamPreset(name="Other send team")
+    db.add_all([first, second])
+    await db.flush()
+    members, items = [], []
+    for preset in (first, second):
+        slot = AgentTeamSlot(
+            preset_id=preset.id, position=0, display_name=preset.name, provider="codex-cli",
+            repo_id="shared-send-repo", repo_path="/tmp/shared-send", repo_name="shared-send",
+        )
+        scope = TeamGithubScope(
+            preset_id=preset.id, repo_owner="test", repo_name="empty-audience", repo_path="/tmp/empty-audience",
+        )
+        db.add_all([slot, scope])
+        await db.flush()
+        members.append(await agent_mail_service.get_or_create_slot_member(db, slot))
+        item = GithubWorkItem(
+            scope_id=scope.id, issue_number=1, issue_title="Empty broadcast fixture",
+            issue_url="https://github.com/test/empty-audience/issues/1", github_updated_at=datetime.utcnow(),
+        )
+        db.add(item)
+        await db.flush()
+        items.append(item)
+    await db.commit()
+    token, actor = await _actor_token(client)
+    await _bind_roster_actor(client, first.id, actor["id"])
+    return SimpleNamespace(
+        team_ids=(first.id, second.id), member_ids=[member.id for member in members],
+        empty_item_ids=[item.id for item in items], headers=_auth(token), actor_id=actor["id"],
+    )
+
+
+async def _mail_write_counts(db):
+    return (
+        await db.scalar(select(func.count()).select_from(MailMessage)),
+        await db.scalar(select(func.count()).select_from(MailReceipt)),
+    )
+
+
+def _assert_scoped_send_refused(response):
+    assert response.status_code == 403
+    assert response.json() == {"detail": "supervisor_actor_not_bound"}
 
 
 @pytest.mark.asyncio
@@ -376,6 +432,178 @@ async def test_external_actor_roster_follows_current_team_bindings(client, db):
     assert {member["id"] for member in operator_roster.json()["members"]} == {
         first_member.id, second_member.id, standalone.id,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_supervisor_tool_direct_and_thread_sends_follow_bindings(client, db, tool_mail_world, monkeypatch):
+    world = tool_mail_world
+    first, second = world.member_ids
+    external = "/api/v1/external/agent-mail"
+
+    wake_calls = []
+
+    async def record_wake(_db, recipient_ids):
+        wake_calls.append(recipient_ids)
+        return {}
+
+    monkeypatch.setattr(agent_mail_service, "wake_members_with_results", record_wake)
+    for endpoint in ("messages", "context-requests", "handoffs"):
+        sent = await client.post(f"{external}/{endpoint}", headers=world.headers, json={
+            "recipient_member_id": first, "body_markdown": "Bound team only",
+        })
+        assert sent.status_code == 200
+        assert [row["member_id"] for row in sent.json()["recipients"]] == [first]
+        before = await _mail_write_counts(db)
+        wake_count = len(wake_calls)
+        for outsider in (second, 100000):
+            refused = await client.post(f"{external}/{endpoint}", headers=world.headers, json={
+                "recipient_member_id": outsider, "body_markdown": "Refused",
+            })
+            _assert_scoped_send_refused(refused)
+        assert await _mail_write_counts(db) == before
+        assert len(wake_calls) == wake_count
+
+    root = sent.json()["message"]["id"]
+    reply_path = f"{external}/threads/{root}/replies"
+    assert (await client.post(reply_path, headers=world.headers, json={"body_markdown": "Still bound"})).status_code == 200
+
+    unresolved_reply_path = f"{external}/threads/100000/replies"
+    unresolved_reply = {"body_markdown": "Unresolved reply"}
+    before = await _mail_write_counts(db)
+    wake_count = len(wake_calls)
+    _assert_scoped_send_refused(await client.post(unresolved_reply_path, headers=world.headers, json=unresolved_reply))
+    assert await _mail_write_counts(db) == before
+    assert len(wake_calls) == wake_count
+
+    await _bind_roster_actor(client, world.team_ids[0], None)
+    before = await _mail_write_counts(db)
+    wake_count = len(wake_calls)
+    _assert_scoped_send_refused(await client.post(reply_path, headers=world.headers, json={"body_markdown": "Removed"}))
+    _assert_scoped_send_refused(await client.post(unresolved_reply_path, headers=world.headers, json=unresolved_reply))
+    _assert_scoped_send_refused(await client.post(f"{external}/messages", headers=world.headers, json={
+        "recipient_member_id": first, "body_markdown": "Removed",
+    }))
+    assert await _mail_write_counts(db) == before
+    assert len(wake_calls) == wake_count
+
+    # A browser's existing unbound per-tab credential remains on the legacy path in this slice.
+    tab, _ = await _actor_token(client, "deck-ui-fixture", "Browser tab", kind="supervisor")
+    assert (await client.post(f"{external}/messages", headers=_auth(tab), json={
+        "recipient_member_id": second, "body_markdown": "Legacy browser",
+    })).status_code == 200
+    legacy = await client.post(unresolved_reply_path, headers=_auth(tab), json=unresolved_reply)
+    assert legacy.status_code == 400
+    assert legacy.json() == {"detail": "Message 100000 not found"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_supervisor_tool_send_holds_binding_until_commit(concurrent_actor_client, monkeypatch):
+    client, sessions = concurrent_actor_client
+    async with sessions() as db:
+        preset = AgentTeamPreset(name="Mail binding serialization")
+        db.add(preset)
+        await db.flush()
+        member = await _member(db, "mail-binding", "Bound recipient")
+        member.team_preset_id = preset.id
+        preset_id, member_id = preset.id, member.id
+        await db.commit()
+    token, actor = await _actor_token(client)
+    await _bind_roster_actor(client, preset_id, actor["id"])
+    resolve_audience = agent_mail_service._message_audience
+
+    async def require_binding_fence(db, request, **kwargs):
+        # The send has read its binding snapshot and has yet to write Mail.
+        async with sessions() as binding_db:
+            await binding_db.execute(text("PRAGMA busy_timeout=0"))
+            with pytest.raises(OperationalError) as busy:
+                await bind_supervisor(binding_db, preset_id, actor_id=actor["id"],
+                                      grace_seconds=None, set_grace=False)
+            assert busy.value.orig.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+        return await resolve_audience(db, request, **kwargs)
+
+    monkeypatch.setattr(agent_mail_service, "_message_audience", require_binding_fence)
+    sent = await client.post("/api/v1/external/agent-mail/messages", headers=_auth(token), json={
+        "recipient_member_id": member_id, "body_markdown": "Scoped message during binding write",
+    })
+    assert sent.status_code == 200
+    assert [row["member_id"] for row in sent.json()["recipients"]] == [member_id]
+    await _bind_roster_actor(client, preset_id, actor["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_supervisor_tool_broadcasts_are_atomic_and_check_empty_targets(client, db, tool_mail_world, monkeypatch):
+    world = tool_mail_world
+    first, second = world.team_ids
+    empty = AgentTeamPreset(name="Unbound empty team")
+    db.add(empty)
+    await db.commit()
+    empty_id = empty.id
+    endpoint = "/api/v1/external/agent-mail/broadcasts"
+    wake_calls = []
+
+    async def record_wake(_db, recipient_ids):
+        wake_calls.append(recipient_ids)
+        return {}
+
+    monkeypatch.setattr(agent_mail_service, "wake_members_with_results", record_wake)
+
+    async def send(audience_type, audience_id):
+        return await client.post(endpoint, headers=world.headers, json={
+            "audience_type": audience_type, "audience_id": str(audience_id),
+            "body_markdown": "Scoped broadcast",
+        })
+
+    assert (await send("team_preset", first)).status_code == 200
+    bound_empty = await send("work_item", world.empty_item_ids[0])
+    assert bound_empty.status_code == 200
+    assert bound_empty.json()["recipients"] == []
+    before = await _mail_write_counts(db)
+    wake_count = len(wake_calls)
+    for kind, target in (
+        ("repository", "shared-send-repo"),
+        ("team_preset", second),
+        ("team_preset", empty_id),
+        ("work_item", world.empty_item_ids[1]),
+    ):
+        _assert_scoped_send_refused(await send(kind, target))
+    assert await _mail_write_counts(db) == before
+    assert len(wake_calls) == wake_count
+
+    await _bind_roster_actor(client, second, world.actor_id)
+    sent = await send("repository", "shared-send-repo")
+    assert sent.status_code == 200
+    assert {row["member_id"] for row in sent.json()["recipients"]} == set(world.member_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_supervisor_tool_reply_rechecks_an_empty_thread_target_at_send(client, db, tool_mail_world, monkeypatch):
+    from app.services.campaign_ask_service import _send_ask
+
+    world = tool_mail_world
+    first, second = world.team_ids
+    await _bind_roster_actor(client, second, world.actor_id)
+    version = SimpleNamespace(campaign_id=1, id=1, version=1, calculation_version=1, payload={})
+    root = await _send_ask(
+        db, first, version, "supervisor", f"supervisor:{world.actor_id}", None, world.actor_id, 1, finish=True,
+    )
+    await db.commit()
+    before = await _mail_write_counts(db)
+    read_thread = external_agent_mail_service.thread
+
+    async def thread_before_binding_change(session, actor, message_id):
+        response = await read_thread(session, actor, message_id)
+        await _bind_roster_actor(client, first, None)
+        return response
+
+    monkeypatch.setattr(external_agent_mail_service, "thread", thread_before_binding_change)
+    response = await client.post(f"/api/v1/external/agent-mail/threads/{root}/replies",
+                                 headers=world.headers, json={"body_markdown": "Stale team reply"})
+    _assert_scoped_send_refused(response)
+    assert await _mail_write_counts(db) == before
 
 
 @pytest.mark.asyncio
