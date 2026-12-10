@@ -108,7 +108,7 @@ describe('the GitHub callback', () => {
   })
 
   it.each([
-    ['https://evil.example/teams'], ['//evil.example/teams'], ['/\\evil.example'], ['javascript:alert(1)'], [''],
+    ['https://evil.example/teams'], ['//evil.example/teams'], ['/\\evil.example'], ['/\t/evil.example/teams'], ['javascript:alert(1)'], ['teams'], [''],
   ])('an external returnTo falls back to /: %s', async (returnTo) => {
     expect(sameOriginPath(returnTo)).toBe('/')
     const { challenge } = await startedSignin(returnTo)
@@ -133,6 +133,11 @@ describe('the GitHub callback', () => {
     const sent = calls.find((call) => call.path === 'agent-teams/presets')!.headers
     expect(sent['x-synth-city-user-session']).toBe('sess-1')
     expect(sent['x-synth-city-operator-token']).toBeUndefined()
+    // A key stored later in the tab does not ride along: the session is the one credential.
+    setOperatorToken('later-key')
+    await apiClient('agent-teams/presets', { method: 'POST' })
+    expect(calls.at(-1)!.headers['x-synth-city-operator-token']).toBeUndefined()
+    expect(calls.at(-1)!.headers['x-synth-city-user-session']).toBe('sess-1')
   })
 
   it('shows GitHub\'s refusal in plain words: not admitted, without the login the backend never returns', async () => {
@@ -204,7 +209,8 @@ describe('the session gate and the header', () => {
   it('with sign-in off nothing changes: no header, no redirect, /sign-in goes home, and an old session is dropped', async () => {
     setUserSession('sess-stale')
     resetAuthState()
-    fakeBackend({ 'auth/status': OFF, 'agent-teams/presets': { body: [] } })
+    setOperatorToken('director-key-123')
+    fakeBackend({ 'auth/status': OFF, 'agent-teams/presets': { body: [] }, 'factory/work-items': { body: [] } })
     const { container } = render(<MemoryRouter initialEntries={['/teams']}><Gate /><SessionHeader /><Where /></MemoryRouter>)
     await waitFor(() => expect(getUserSession()).toBeNull())
     expect(where()).toBe('/teams')
@@ -212,6 +218,10 @@ describe('the session gate and the header', () => {
     expect(calls.map((call) => call.path)).toEqual(['auth/status'])
     await apiClient('agent-teams/presets', { method: 'POST' })
     expect(calls.at(-1)!.headers['x-synth-city-user-session']).toBeUndefined()
+    expect(calls.at(-1)!.headers['x-synth-city-operator-token']).toBe('director-key-123')
+    // As before sign-in existed, a read carries no key.
+    await apiClient('factory/work-items')
+    expect(calls.at(-1)!.headers['x-synth-city-operator-token']).toBeUndefined()
   })
 
   it('/sign-in with sign-in off returns to the page it was given', async () => {
