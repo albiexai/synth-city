@@ -149,6 +149,25 @@ describe('R5 holder rules with a session', () => {
     expect(current.whyNot('team_director')).toBe('Only an admin can do this.')
   })
 
+  it('settings stays admin-only for a member, even with a team they direct (V2 review 1036)', async () => {
+    setUserSession('sess-1')
+    fakeFetch(on, identity('member', [7]))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('member'))
+    expect(current.canAct('settings', 7)).toBe(false)
+    expect(current.whyNot('settings', 7)).toBe('Only an admin can do this.')
+  })
+
+  it('directed_preset_ids that are not whole numbers count as unknown, so everything is enabled (V2 review 1036)', async () => {
+    setUserSession('sess-1')
+    fakeFetch(on, identity('member', ['1'] as unknown as number[]))
+    renderProvider()
+    await waitFor(() => expect(meReads()).toHaveLength(1))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
+    expect(current.mode).toBe('session')
+    expect(allAllowed()).toBe(true)
+  })
+
   it('directed_preset_ids "all" counts as a Director of every team', async () => {
     setUserSession('sess-1')
     fakeFetch(on, identity('member', 'all'))
@@ -169,6 +188,44 @@ describe('the emergency key', () => {
     expect(meReads()[0].headers[keyHeader]).toBe('emergency-key')
     expect(meReads()[0].headers[sessionHeader]).toBeUndefined()
     expect(allAllowed()).toBe(true)
+  })
+})
+
+describe('a member identity kept after the session ends (V2 review 1036)', () => {
+  it('with the emergency key held, every holder is allowed', async () => {
+    setUserSession('sess-1')
+    setOperatorToken('emergency-key')
+    fakeFetch(on, identity('member', [7]))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('member'))
+    // The session ends while the key stays; the identity read before is kept until it is read again.
+    clearUserSession()
+    act(() => { setOperatorToken('emergency-key') })
+    await waitFor(() => expect(current.mode).toBe('emergency_key'))
+    expect(allAllowed()).toBe(true)
+  })
+
+  it('when sign-in turns off, every holder is allowed', async () => {
+    setUserSession('sess-1')
+    setOperatorToken('emergency-key')
+    let signinOn = true
+    fakeFetch(() => (signinOn ? on() : off()), identity('member', [7]))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('member'))
+    signinOn = false
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    await waitFor(() => expect(current.mode).toBe('signin_off'))
+    expect(allAllowed()).toBe(true)
+  })
+
+  it('with only the key held, the identity is kept when the stored credentials are read again', async () => {
+    setOperatorToken('emergency-key')
+    fakeFetch(on, identity('admin', 'all', 'emergency_key'))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('admin'))
+    act(() => { setOperatorToken('emergency-key') })
+    expect(current.role).toBe('admin')
+    expect(meReads()).toHaveLength(1)
   })
 })
 
@@ -196,6 +253,16 @@ describe('the permissions are read again', () => {
     await signedInMember()
     await act(async () => { notifyApiWrite('POST', endpoint) })
     await waitFor(() => expect(meReads()).toHaveLength(2))
+  })
+
+  it('on window focus with only the emergency key held (V2 review 1036)', async () => {
+    setOperatorToken('emergency-key')
+    fakeFetch(on, identity('admin', 'all', 'emergency_key'))
+    renderProvider()
+    await waitFor(() => expect(meReads()).toHaveLength(1))
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    await waitFor(() => expect(meReads()).toHaveLength(2))
+    expect(meReads()[1].headers[keyHeader]).toBe('emergency-key')
   })
 
   it('not after an unrelated write', async () => {
