@@ -96,10 +96,37 @@ async def create_schema() -> None:
     await init_db()
 
 
+async def seed_signin_users() -> None:
+    import httpx
+
+    from app.config import settings
+    from app.main import app
+    from app.services.user_sessions import signin_enabled
+    from fake_github import ADMIN, MEMBER
+
+    if not settings.test_instance or signin_enabled():
+        raise SystemExit("seed: sign-in users require an isolated seed with OAuth off")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+        headers={"X-Synth-City-Operator-Token": settings.operator_token},
+    ) as client:
+        users = settings.api_v1_prefix + "/users"
+        claim = await client.post(users + "/bootstrap/claim", json={"github_login": ADMIN})
+        if claim.status_code != 200:
+            raise SystemExit(f"seed: bootstrap claim failed with status {claim.status_code}")
+        member = await client.post(users, json={
+            "github_login": MEMBER, "display_name": "E2E Member", "role": "member",
+        })
+        if member.status_code != 201:
+            raise SystemExit(f"seed: member creation failed with status {member.status_code}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", required=True, type=Path)
     parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--signin-users", action="store_true")
     args = parser.parse_args()
 
     db_path: Path = args.database.resolve()
@@ -117,6 +144,8 @@ def main() -> int:
             seed_all(Seeder(conn), root=args.root.resolve())
     finally:
         conn.close()
+    if args.signin_users:
+        asyncio.run(seed_signin_users())
     print(f"seed: wrote {db_path}", file=sys.stderr)
     return 0
 

@@ -13,11 +13,12 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
+from app.config import DEFAULT_GITHUB_API_BASE_URL, settings
 from app.models.database import FactoryUser
 from app.services.factory_audit_service import record_event
-from app.services.github_client import GithubClientResponseError, GithubUserProfile, github_client
-from app.services.github_offline import github_http_client
+from app.services.github_client import GithubClient, GithubClientResponseError, GithubUserProfile, github_client
+from app.services.github_offline import github_signin_http_client as github_http_client
+from app.services.github_offline import is_test_github_base
 from app.services.team_directors_service import serialize_policy_write
 from app.services.user_sessions import SessionClient, create_session
 
@@ -51,6 +52,8 @@ def _redirect_uri() -> str:
 
 
 def start_web_signin(nonce: str, challenge: str, select_account: bool) -> dict[str, str]:
+    if settings.test_instance and not is_test_github_base(settings.github_oauth_base_url, settings):
+        raise SigninError(503, "signin_misconfigured")
     if not _NONCE.fullmatch(nonce) or not _CHALLENGE.fullmatch(challenge):
         raise SigninError(400, "github_state_invalid")
     payload = _base64url(f"{nonce}|{challenge}|{int(time()) + _STATE_TTL_SECONDS}".encode())
@@ -122,11 +125,18 @@ async def lookup_github_login(login: str, expected_id: int | None = None) -> Git
     return profile
 
 
+async def _oauth_user_profile(access_token: str) -> GithubUserProfile | None:
+    if settings.test_instance and settings.github_api_base_url != DEFAULT_GITHUB_API_BASE_URL:
+        async with github_http_client(settings.github_api_base_url, settings) as http:
+            return await GithubClient(http=http, token="").get_user_profile(access_token=access_token)
+    return await github_client.get_user_profile(access_token=access_token)
+
+
 async def complete_signin(
     db: AsyncSession, github_access_token: str, client: SessionClient, ua: str | None,
 ) -> tuple[str, FactoryUser]:
     try:
-        profile = await github_client.get_user_profile(access_token=github_access_token)
+        profile = await _oauth_user_profile(github_access_token)
     except (httpx.HTTPError, GithubClientResponseError):
         raise SigninError(502, "github_unavailable") from None
     if profile is None:

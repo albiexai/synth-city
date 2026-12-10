@@ -5,6 +5,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.services.agent_config_settings import AgentConfigSettings, load_agent_config_settings
 
 
+DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
+
+
 class Settings(BaseSettings):
     """Application settings."""
 
@@ -101,6 +104,7 @@ class Settings(BaseSettings):
     github_oauth_client_id: str = ""
     github_oauth_client_secret: str = Field(default="", repr=False)
     github_oauth_base_url: str = "https://github.com"
+    github_api_base_url: str = Field(default=DEFAULT_GITHUB_API_BASE_URL, repr=False)
     github_device_flow_enabled: bool = False
     synth_city_public_url: str = ""
 

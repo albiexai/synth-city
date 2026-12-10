@@ -21,6 +21,7 @@ from app.services.github_app_auth_service import (
     GithubAppRevokeError,
     GithubAppUnconfigured,
 )
+from app.services.github_offline import OfflineGithubTransport
 
 
 def _key_pair(tmp_path):
@@ -45,6 +46,22 @@ def _settings(private_path, **overrides):
     }
     values.update(overrides)
     return Settings(**values)
+
+
+@pytest.mark.asyncio
+async def test_github_app_keeps_default_host_with_test_signin_override(tmp_path, monkeypatch):
+    private_path, _ = _key_pair(tmp_path)
+    config = _settings(private_path, test_instance=True, github_api_base_url="http://127.0.0.1:3102")
+    requested = []
+
+    async def offline(_transport, request):
+        requested.append(request.url)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(OfflineGithubTransport, "handle_async_request", offline)
+    assert await GithubAppAuthService(config=config).resolve_installation("owner", "repo") is None
+    [url] = requested
+    assert url.host == "api.github.com"
 
 
 @pytest.mark.invariant
