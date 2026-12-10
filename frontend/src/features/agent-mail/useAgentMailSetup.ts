@@ -98,6 +98,12 @@ export function useAgentMailSetup() {
         setStatus(null)
         setSnippets(null)
       }
+      // #2214 (R4): a refused session is answered by signing in again (the central handler sends this tab to the sign-in
+      // page), never by the Director key prompt; the stored key is kept.
+      if (error.status === 401 && sent?.kind === 'session') {
+        setNeedsKey(false)
+        return
+      }
       if (error.status === 401) {
         if (refusedKeyRejected.current && getOperatorToken() === key) clearOperatorToken()
         try { await readAuthenticationStatus(true) } catch { /* Keep protected reads stopped. */ }

@@ -348,6 +348,21 @@ describe('Agent Mail setup reads keep the key unless the key itself was refused'
     }
   })
 
+  it('a refused session asks for no Director key: signing in again answers it (#2214, R4)', async () => {
+    setOperatorToken('stored-key')
+    setUserSession('sess-1')
+    try {
+      vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(refused('user_session_invalid'))
+      const { result } = renderHook(() => useAgentMailSetup())
+      await waitFor(() => expect(fetchAgentMailInstallStatus).toHaveBeenCalled())
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+      expect(result.current.needsKey).toBe(false)
+      expect(getOperatorToken()).toBe('stored-key')
+    } finally {
+      clearUserSession()
+    }
+  })
+
   it('with no session, a refused key is cleared as before', async () => {
     setOperatorToken('stored-key')
     vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(refused('operator_token_invalid'))

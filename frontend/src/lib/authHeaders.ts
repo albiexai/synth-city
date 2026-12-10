@@ -24,6 +24,15 @@ export function credentialHeaders(cred: DirectorCredential): Record<string, stri
   return cred.kind === 'session' ? { [USER_SESSION_HEADER]: cred.token } : { [OPERATOR_TOKEN_HEADER]: cred.token }
 }
 
+/** The Director credential a request's headers carry, whatever the header's letter case: the session first, else the key. */
+export function sentCredential(headers: Record<string, string>): DirectorCredential | null {
+  const byName = new Map(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
+  const session = byName.get(USER_SESSION_HEADER.toLowerCase())
+  if (session) return { kind: 'session', token: session }
+  const key = byName.get(OPERATOR_TOKEN_HEADER.toLowerCase())
+  return key ? { kind: 'key', token: key } : null
+}
+
 /** True when the headers carry both the session and the Director key: a request that must never be sent. */
 export function carriesBothCredentials(headers: Record<string, string>): boolean {
   const names = new Set(Object.keys(headers).map((name) => name.toLowerCase()))
