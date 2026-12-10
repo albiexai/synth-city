@@ -108,12 +108,12 @@ function Friction({ snapshot, className }: { snapshot: CampaignSnapshot; classNa
   return (
     <>
       <Tile className={className} name="Hand merges" figure={spoken(hand?.value == null ? null
-        : `${hand.value} of ${hand.sample_count} classified pull requests were hand merges`, ["", hand?.coverage])}>
+        : `${hand.value} of ${hand.sample_count} classified pull requests were merged by hand`, ["", hand?.coverage])}>
         {friction === null ? none : (
           <>
             <Count metric={hand} />
             {hand?.value != null && (
-              <span className="text-sm text-muted-foreground"> of {hand.sample_count} classified pull requests were hand merges</span>
+              <span className="text-sm text-muted-foreground"> of {hand.sample_count} classified pull requests were merged by hand</span>
             )}
             {hand?.value != null && hand.unknown_count > 0 && <Note>{hand.unknown_count} unknown · {reasonsText(hand.unknown_reasons)}</Note>}
             <Note>merged outside Synth City, by a person or a bot</Note>

@@ -418,7 +418,7 @@ describe("the five headline tiles", () => {
     open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 2, { counting_unit: "pull_request", sample_count: 39 }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/2\s*of 39 classified pull requests were hand merges/)
+    expect(tile("Hand merges")).toHaveTextContent(/2\s*of 39 classified pull requests were merged by hand/)
     expect(tile("Hand merges")).toHaveTextContent(/merged outside Synth City, by a person or a bot/)
     expect(tile("Hand merges")).not.toHaveTextContent(/of 41/) // 41 is the delivered issues: two can share one pull request
     expect(tile("Waits on a decision")).toHaveTextContent(/23/)
@@ -428,15 +428,15 @@ describe("the five headline tiles", () => {
     open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 0, { counting_unit: "pull_request", sample_count: 9 }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/0\s*of 9 classified pull requests were hand merges/)
-    expect(screen.getByRole("group", { name: /^Hand merges:/ }).getAttribute("aria-label")).toContain("0 of 9 classified pull requests were hand merges")
+    expect(tile("Hand merges")).toHaveTextContent(/0\s*of 9 classified pull requests were merged by hand/)
+    expect(screen.getByRole("group", { name: /^Hand merges:/ }).getAttribute("aria-label")).toContain("0 of 9 classified pull requests were merged by hand")
   })
   it("says how many pull requests are classified and how many are unknown when hand merges are partial", async () => { // invariant
     open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 1, {
       counting_unit: "pull_request", sample_count: 3, coverage: "partial", unknown_count: 2, unknown_reasons: ["merge_path_unknown"] }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/1\s*partial\s*of 3 classified pull requests were hand merges/)
+    expect(tile("Hand merges")).toHaveTextContent(/1\s*partial\s*of 3 classified pull requests were merged by hand/)
     expect(tile("Hand merges")).not.toHaveTextContent("pull requests classified")
     expect(tile("Hand merges")).toHaveTextContent(/partial/)
     expect(tile("Hand merges")).toHaveTextContent(/2 unknown · merge path unknown/)
