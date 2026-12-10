@@ -48,6 +48,7 @@ vi.mock("@/features/agent-teams/api", () => ({
 }));
 
 import { RepositorySetupPage } from "../src/features/factory/RepositorySetupPage";
+import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 
 describe("guided repository setup", () => {
   function resetSetupScenario() {
@@ -868,6 +869,100 @@ describe("guided repository setup", () => {
     fireEvent.click(screen.getByRole("button", { name: "Launch reviewed slots" }));
     await screen.findByText(/Launch outcome needs operator reconciliation/);
   }
+
+  // #2089 (V2 review 274): the page holds the stored key, but while a session is stored it plans and launches with the
+  // session, and a refused session is not a refused key.
+  it("plans and launches with the session while one is stored", async () => {
+    setUserSession("sess-1");
+    try {
+      await runToUncertainLaunchSetupWithPlanConflict();
+      await waitFor(() => expect(mocks.launchAgentTeam).toHaveBeenCalledTimes(1));
+      const session = { kind: "session", token: "sess-1" };
+      expect(mocks.planAgentTeamLaunch.mock.calls[0][2]).toEqual(session);
+      expect(mocks.launchAgentTeam.mock.calls[0][2]).toEqual(session);
+    } finally {
+      clearUserSession();
+    }
+  });
+
+  /** The activation scenario with a session stored: every protected call the page makes goes with the session. */
+  async function runActivationWithSession(teamAutomation: boolean) {
+    const team = teamFixture(teamAutomation);
+    const ownScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
+    mockReadyPreflightAndRoster();
+    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [team] });
+    mocks.fetchTeamGithubScopes.mockImplementation((teamId: number) =>
+      Promise.resolve({ scopes: [ownScope].filter((item) => item.preset_id === teamId) }));
+    mocks.createAgentTeamPreset.mockResolvedValue(team);
+    mocks.updateAgentTeamPreset.mockResolvedValue({ ...team, autonomy_enabled: true });
+    mocks.updateTeamGithubScope.mockResolvedValue({ ...ownScope, enabled: true });
+    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+    await runDraftToSavedSetup();
+    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    await screen.findByRole("button", { name: "Enable this scope" });
+  }
+  const sessionHeaders = { "X-Synth-City-User-Session": "sess-1" };
+  /** The page's own protected POSTs (the preflight checks) carried the session alone. */
+  const preflightPosts = () => mocks.apiClient.mock.calls.filter(([endpoint, options]) =>
+    String(endpoint).startsWith("factory/setup-preflight") && (options as RequestInit | undefined)?.method === "POST");
+
+  it("enables team automation with the session while one is stored", async () => {
+    setUserSession("sess-1");
+    try {
+      await runActivationWithSession(false);
+      mocks.apiClient.mockClear();
+      fireEvent.click(screen.getByLabelText(/Enable team automation\. This also/));
+      fireEvent.click(screen.getByRole("button", { name: "Enable team automation" }));
+      await waitFor(() => expect(mocks.updateAgentTeamPreset).toHaveBeenCalled());
+      expect(mocks.updateAgentTeamPreset.mock.calls.at(-1)![2]).toEqual({ kind: "session", token: "sess-1" });
+      expect(preflightPosts().length).toBeGreaterThan(0);
+      for (const [, options] of preflightPosts()) expect((options as RequestInit).headers).toEqual(sessionHeaders);
+    } finally {
+      clearUserSession();
+    }
+  });
+
+  it("enables the scope with the session while one is stored", async () => {
+    setUserSession("sess-1");
+    try {
+      await runActivationWithSession(true);
+      mocks.apiClient.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Enable this scope" }));
+      await waitFor(() => expect(mocks.updateTeamGithubScope).toHaveBeenCalled());
+      expect(mocks.updateTeamGithubScope.mock.calls.at(-1)![2]).toEqual({ kind: "session", token: "sess-1" });
+      expect(preflightPosts().length).toBeGreaterThan(0);
+      for (const [, options] of preflightPosts()) expect((options as RequestInit).headers).toEqual(sessionHeaders);
+    } finally {
+      clearUserSession();
+    }
+  });
+
+  it("a refused session keeps the stored key and opens no key prompt", async () => {
+    setUserSession("sess-1");
+    try {
+      mockReadyPreflightAndRoster();
+      mocks.fetchConfigurationObservation.mockRejectedValue(new mocks.ApiHttpError("The session was refused.", 401));
+      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+      fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
+      fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
+      fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
+      fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
+      fireEvent.click(screen.getByLabelText(/Save configuration only/));
+      fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+      await waitFor(() => expect(mocks.fetchConfigurationObservation).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mocks.fetchConfigurationObservation).toHaveBeenCalledTimes(1);
+      expect(mocks.fetchConfigurationObservation.mock.calls[0][0]).toEqual({ kind: "session", token: "sess-1" });
+      expect(mocks.clearOperatorToken).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog", { name: /Director key/ })).not.toBeInTheDocument();
+    } finally {
+      clearUserSession();
+    }
+  });
 
   // invariant
   it("freezes the original launch request after an uncertain outcome (V21)", async () => {

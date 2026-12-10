@@ -10,7 +10,8 @@ import { describe, expect, it } from 'vitest'
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src')
 const HEADER_MODULE = 'lib/authHeaders.ts'
 const CREDENTIAL_HEADER = /x-synth-city-(operator-token|user-session)/i
-const RAW_FETCH = /(^|[^\w.])fetch\(/
+// A bare fetch( and a fetch reached through the global object (window., globalThis., self.) are both raw fetches.
+const RAW_FETCH = /(^|[^\w.])fetch\(|\b(window|globalThis|self)\.fetch\(/
 
 /**
  * The raw fetches outside src/lib, each a credential of its own by design, never the person's session or key. The
