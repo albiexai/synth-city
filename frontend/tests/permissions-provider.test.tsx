@@ -6,11 +6,11 @@ import type { UserIdentity } from '../src/features/auth/types'
 import {
   type Holder, type Permissions, PermissionsProvider, useDirectorCredential, usePermissions,
 } from '../src/features/auth/usePermissions'
-import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
+import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import {
-  notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, setSigninEnabled,
+  apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, setSigninEnabled,
 } from '../src/lib/api'
-import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
+import { clearUserSession, getUserSession as getUserSessionNow, setUserSession } from '../src/lib/authHeaders'
 
 // #2220 (S3-b1b-3, step 3 plan R2, R3 and R5): the permissions provider, with fetch faked. It gates nothing; these cases
 // pin what canAct and whyNot answer in each mode, and when the permissions are read again.
@@ -21,13 +21,18 @@ const keyHeader = 'x-synth-city-operator-token'
 const sessionHeader = 'x-synth-city-user-session'
 
 type Answer = { status?: number; body?: unknown } | Promise<{ status?: number; body?: unknown }>
-/** fetch answers /auth/status and /auth/me from these; anything else is an empty 200. */
-function fakeFetch(statusAnswer: () => Answer, meAnswer: () => Answer = () => ({ status: 404 })) {
+/** fetch answers /auth/status and /auth/me from these (the identity answer sees the request headers); anything else from `other`. */
+function fakeFetch(
+  statusAnswer: () => Answer,
+  meAnswer: (headers: Record<string, string>) => Answer = () => ({ status: 404 }),
+  other: () => Answer = () => ({}),
+) {
   sent = []
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'http://fixture.test').pathname.replace(/^\/api\/v1\//, '')
     sent.push({ path, headers: Object.fromEntries(new Headers(init.headers).entries()) })
-    const { status = 200, body = {} } = await (path === 'auth/status' ? statusAnswer() : path === 'auth/me' ? meAnswer() : {})
+    const headers = sent[sent.length - 1].headers
+    const { status = 200, body = {} } = await (path === 'auth/status' ? statusAnswer() : path === 'auth/me' ? meAnswer(headers) : other())
     return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
   }))
 }
@@ -37,6 +42,14 @@ const off = () => ({ body: { signin_enabled: false, device_flow_enabled: false }
 const identity = (role: 'admin' | 'member', directed: number[] | 'all', credential: UserIdentity['credential'] = 'session') =>
   () => ({ body: { user_id: 1, github_login: 'octo', display_name: 'Octo', role, credential, directed_preset_ids: directed, github_avatar_url: null } })
 const meReads = () => sent.filter((request) => request.path === 'auth/me')
+const statusReads = () => sent.filter((request) => request.path === 'auth/status')
+const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)) })
+/** A promise and its resolver, to hold an answer until the test lets it go. */
+function held<T>() {
+  let release!: (value: T) => void
+  const promise = new Promise<T>((resolve) => { release = resolve })
+  return { promise, release }
+}
 
 let current: Permissions
 function Probe({ seen }: { seen: (permissions: Permissions) => void }) {
@@ -270,6 +283,112 @@ describe('the permissions are read again', () => {
     await act(async () => { notifyApiWrite('POST', 'agent-teams/presets/7') })
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
     expect(meReads()).toHaveLength(1)
+  })
+})
+
+describe('a refresh that is pending, failed or malformed counts as unknown (V1 review 1038)', () => {
+  async function knownMember(statusAnswer: () => Answer) {
+    setUserSession('sess-1')
+    fakeFetch(statusAnswer, identity('member', [7]))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('member'))
+    expect(current.canAct('admin')).toBe(false)
+  }
+
+  it('while a refresh is pending, the old identity no longer restricts anything', async () => {
+    let next: Promise<{ body: unknown }> | null = null
+    await knownMember(() => next ?? on())
+    const pending = held<{ body: unknown }>()
+    next = pending.promise
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    expect(current.canAct('admin')).toBe(true)
+    pending.release(on())
+    await waitFor(() => expect(current.canAct('admin')).toBe(false))
+  })
+
+  it('after a failed refresh, the old identity no longer restricts anything', async () => {
+    let fail = false
+    await knownMember(() => (fail ? { status: 503 } : on()))
+    fail = true
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    await settle()
+    expect(statusReads()).toHaveLength(2)
+    expect(current.canAct('admin')).toBe(true)
+  })
+
+  it('a malformed status clears nothing and leaves the permissions unknown', async () => {
+    let malformed = false
+    await knownMember(() => (malformed ? { body: { signin_enabled: 'no', device_flow_enabled: false } } : on()))
+    malformed = true
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    await settle()
+    expect(getUserSessionNow()).toBe('sess-1')
+    expect(current.canAct('admin')).toBe(true)
+  })
+})
+
+describe('only the current permission result is published (V1 review 1038)', () => {
+  it('an identity read for a replaced session is dropped; the new session\'s identity wins', async () => {
+    const oldAnswer = held<{ body: unknown }>()
+    const newAnswer = held<{ body: unknown }>()
+    setUserSession('sess-1')
+    fakeFetch(on, (headers) => (headers[sessionHeader] === 'sess-1' ? oldAnswer.promise : newAnswer.promise))
+    renderProvider()
+    await waitFor(() => expect(meReads()).toHaveLength(1))
+    // A newer sign-in replaces the session while the older identity read is still out.
+    setUserSession('sess-2')
+    act(() => { refreshCredentials() })
+    oldAnswer.release(identity('member', [])())
+    await waitFor(() => expect(meReads()).toHaveLength(2))
+    // The older answer was never published: the identity stays unknown until the new session's read answers.
+    expect(current.role).toBeNull()
+    expect(current.canAct('admin')).toBe(true)
+    newAnswer.release(identity('admin', [7])())
+    await waitFor(() => expect(current.role).toBe('admin'))
+    await settle()
+    expect(current.role).toBe('admin')
+    expect(meReads().map((request) => request.headers[sessionHeader])).toEqual(['sess-1', 'sess-2'])
+  })
+
+  it('replacing the key with another key reads the identity again for the new key', async () => {
+    setOperatorToken('key-1')
+    fakeFetch(on, identity('admin', 'all', 'emergency_key'))
+    renderProvider()
+    await waitFor(() => expect(meReads()).toHaveLength(1))
+    act(() => { setOperatorToken('key-2') })
+    await waitFor(() => expect(meReads()).toHaveLength(2))
+    expect(meReads()[1].headers[keyHeader]).toBe('key-2')
+  })
+})
+
+describe('a refresh never repeats its own 403 (V1 review 1038)', () => {
+  it('a 403 on the refresh\'s own identity read ends after that round', async () => {
+    setUserSession('sess-1')
+    fakeFetch(on, () => ({ status: 403, body: { detail: { code: 'admin_required' } } }))
+    renderProvider()
+    await waitFor(() => expect(meReads()).toHaveLength(1))
+    await settle()
+    expect(meReads()).toHaveLength(1)
+    expect(current.canAct('admin')).toBe(true)
+  })
+
+  it('an unrelated 403 during a refresh is still answered by one more refresh', async () => {
+    let next: Promise<{ body: unknown }> | null = null
+    setUserSession('sess-1')
+    fakeFetch(() => next ?? on(), identity('member', [7]), () => ({ status: 403, body: { detail: { code: 'not_team_director' } } }))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('member'))
+    expect(statusReads()).toHaveLength(1)
+    const pending = held<{ body: unknown }>()
+    next = pending.promise
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    // Another page's request is refused while the refresh is still reading the status.
+    await act(async () => { await apiClient('agent-teams/presets/7', { method: 'PATCH', body: '{}' }).catch(() => undefined) })
+    next = null
+    pending.release(on())
+    await waitFor(() => expect(statusReads()).toHaveLength(3))
+    await settle()
+    expect(statusReads()).toHaveLength(3)
   })
 })
 

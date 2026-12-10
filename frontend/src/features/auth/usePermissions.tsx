@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'r
 import { onApiWrite, PERMISSIONS_REFRESH_EVENT } from '@/lib/api'
 import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import type { UserIdentity } from './types'
-import { refreshAuth, useAuthState } from './useSession'
+import { refreshAuth, requestAuthRefresh, useAuthState } from './useSession'
 
 // #2220 (S3-b1b-3, step 3 plan R2, R3 and R5): one place that says what this tab may do. It gates nothing yet: S3-b2 and
 // S3-b3 ask it. While anything is unknown (loading, an error, an unparseable reply) everything is enabled, because the
@@ -35,8 +35,10 @@ function usable(me: UserIdentity | null): me is UserIdentity {
   return directed === 'all' || (Array.isArray(directed) && directed.every((id) => Number.isInteger(id)))
 }
 
-function reason(mode: PermissionsMode, me: UserIdentity | null, holder: Holder, presetId?: number): string | null {
+function reason(mode: PermissionsMode, known: boolean, me: UserIdentity | null, holder: Holder, presetId?: number): string | null {
   if (mode === 'signin_off' || mode === 'emergency_key') return null
+  // R3 (V1 review 1038): while a read is pending, or after it failed, nothing is known, so everything is enabled.
+  if (!known) return null
   if (mode === 'signed_out') return SIGN_IN
   if (!usable(me)) return null
   if (holder === 'any_user') return null
@@ -58,15 +60,17 @@ const writtenPath = (endpoint: string) => endpoint.replace(/^\/+/, '').replace(/
 
 /** Holds the permissions for the whole app, and reads them again on focus, on a 403, and after a users or Directors write. */
 export function PermissionsProvider({ children }: { children: ReactNode }) {
-  const { status, me, session, key } = useAuthState()
+  const { status, me, session, key, known } = useAuthState()
   useEffect(() => {
-    const refresh = () => { void refreshAuth() }
+    const refresh = () => { void requestAuthRefresh() }
+    // A 403 is told apart from a change, so a refusal of the refresh's own read never starts another round.
+    const refused = () => { void requestAuthRefresh('refusal') }
     window.addEventListener('focus', refresh)
-    window.addEventListener(PERMISSIONS_REFRESH_EVENT, refresh)
+    window.addEventListener(PERMISSIONS_REFRESH_EVENT, refused)
     const stopWrites = onApiWrite((endpoint) => { if (endpoint && PERMISSION_WRITES.test(writtenPath(endpoint))) refresh() })
     return () => {
       window.removeEventListener('focus', refresh)
-      window.removeEventListener(PERMISSIONS_REFRESH_EVENT, refresh)
+      window.removeEventListener(PERMISSIONS_REFRESH_EVENT, refused)
       stopWrites()
     }
   }, [])
@@ -75,12 +79,12 @@ export function PermissionsProvider({ children }: { children: ReactNode }) {
       : session ? 'session' : key ? 'emergency_key' : 'signed_out'
     return {
       mode,
-      role: mode === 'session' || mode === 'emergency_key' ? (usable(me) ? me.role : null) : null,
-      canAct: (holder, presetId) => reason(mode, me, holder, presetId) === null,
-      whyNot: (holder, presetId) => reason(mode, me, holder, presetId),
+      role: (mode === 'session' || mode === 'emergency_key') && usable(me) ? me.role : null,
+      canAct: (holder, presetId) => reason(mode, known, me, holder, presetId) === null,
+      whyNot: (holder, presetId) => reason(mode, known, me, holder, presetId),
       refresh: refreshAuth,
     }
-  }, [status?.signin_enabled, session, key, me])
+  }, [status?.signin_enabled, session, key, me, known])
   return <PermissionsContext.Provider value={value}>{children}</PermissionsContext.Provider>
 }
 
