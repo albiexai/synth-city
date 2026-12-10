@@ -191,9 +191,9 @@ class ExternalAgentMailService:
             raise ExternalAgentMailRateLimitError(retry_after)
         window.append(now)
 
-    async def list_members(self, db: AsyncSession) -> TeamListResponse:
+    async def list_members(self, db: AsyncSession, *, actor_id: int) -> TeamListResponse:
         await agent_mail_service.sync_observed_sessions(db)
-        return TeamListResponse(members=await agent_mail_service.list_team(db))
+        return TeamListResponse(members=await agent_mail_service.list_team(db, supervisor_actor_id=actor_id))
 
     async def send_message(
         self,
