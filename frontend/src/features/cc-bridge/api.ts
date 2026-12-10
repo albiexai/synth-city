@@ -1,4 +1,4 @@
-import { ApiHttpError, apiClient, apiErrorMessage, buildEndpoint, notifyApiWrite, type ApiError } from '@/lib/api'
+import { apiClient, buildEndpoint, errorFromResponse, notifyApiWrite } from '@/lib/api'
 import { API_BASE_URL } from '@/lib/constants'
 import { credentialHeaders, type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import type { AgentProviderId } from '@/types/providers'
@@ -37,12 +37,8 @@ async function attachmentRequest<T>(
     headers,
   })
 
-  if (!response.ok) {
-    const error: ApiError = await response.json().catch(() => ({
-      message: `HTTP ${response.status}: ${response.statusText}`,
-    }))
-    throw new ApiHttpError(apiErrorMessage(error), response.status)
-  }
+  // The shared conversion keeps the server's detail, so a refused key is told from a refused ticket or session.
+  if (!response.ok) throw await errorFromResponse(response)
 
   notifyApiWrite(options.method)
   return response.json()

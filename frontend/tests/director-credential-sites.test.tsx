@@ -333,6 +333,144 @@ describe('ProtectedRemedies stores a typed key only when the retry sends it', ()
   })
 })
 
+describe('ProtectedRemedies keeps a typed key in memory until a retry sent with it succeeds (V1 review 1023)', () => {
+  const retries = () => sent.filter((request) => request.path === 'agent-teams/github-work-items/7/retry')
+  async function typeKey(value: string) {
+    fireEvent.change(await screen.findByLabelText('Director key'), { target: { value } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Authorize retry' })) })
+  }
+  beforeEach(() => {
+    clearUserSession()
+    clearOperatorToken()
+  })
+
+  it('stores the typed key after the retry sent with it succeeds', async () => {
+    fakeFetch(() => ({ body: { id: 7, dispatch_status: 'pending', status_note: null } }))
+    await confirmRetry()
+    await typeKey('typed-key')
+    await waitFor(() => expect(retries()).toHaveLength(1))
+    expect(retries()[0].headers[KEY]).toBe('typed-key')
+    await waitFor(() => expect(getOperatorToken()).toBe('typed-key'))
+  })
+
+  it.each([
+    ['a server error', 500, 'boom'],
+    ['a refused key', 401, 'operator_token_invalid'],
+  ])('does not store the typed key after %s', async (_name, status, detail) => {
+    fakeFetch(() => ({ status, body: { detail } }))
+    await confirmRetry()
+    await typeKey('typed-key')
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(retries()).toHaveLength(1)
+    expect(getOperatorToken()).toBeNull()
+  })
+
+  it('keeps no key after a failed retry is closed: the next retry asks for a key again', async () => {
+    fakeFetch(() => ({ status: 500, body: { detail: 'boom' } }))
+    await confirmRetry()
+    await typeKey('typed-key')
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    // The failed attempt leaves the key entry open; closing it leaves no key in this tab.
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(getOperatorToken()).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry issue' }))
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Confirm retry' })) })
+    expect(await screen.findByLabelText('Director key')).toBeInTheDocument()
+    expect(retries()).toHaveLength(1)
+  })
+
+  it('drops a key typed after a refusal when the re-confirmed retry with it fails', async () => {
+    let calls = 0
+    fakeFetch((request) => request.path.endsWith('/retry')
+      ? (calls++ === 0 ? { status: 401, body: { detail: 'operator_token_invalid' } } : { status: 500, body: { detail: 'boom' } })
+      : undefined)
+    await confirmRetry()
+    await typeKey('first-key')
+    await typeKey('second-key')
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Confirm retry' })) })
+    await waitFor(() => expect(retries()).toHaveLength(2))
+    expect(retries()[1].headers[KEY]).toBe('second-key')
+    expect(getOperatorToken()).toBeNull()
+    // The failed key is not reused: the next retry asks for a key, and sends nothing until one is given.
+    fireEvent.click(screen.getByRole('button', { name: 'Retry issue' }))
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Confirm retry' })) })
+    expect(await screen.findByLabelText('Director key')).toBeInTheDocument()
+    expect(retries()).toHaveLength(2)
+  })
+
+  it('a cancelled re-confirmation stores nothing; the next confirmed retry sends the replacement and stores it on success', async () => {
+    let calls = 0
+    fakeFetch((request) => request.path.endsWith('/retry')
+      ? (calls++ === 0 ? { status: 401, body: { detail: 'operator_token_invalid' } } : { body: { id: 7, dispatch_status: 'pending', status_note: null } })
+      : undefined)
+    await confirmRetry()
+    await typeKey('first-key')
+    expect(retries()).toHaveLength(1)
+    // The refusal consumed the confirmation, so the replacement waits for a new one, which is cancelled.
+    await typeKey('second-key')
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+    expect(getOperatorToken()).toBeNull()
+    expect(retries()).toHaveLength(1)
+    // A fresh confirmation sends the replacement with no new prompt; only its success stores it.
+    fireEvent.click(screen.getByRole('button', { name: 'Retry issue' }))
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Confirm retry' })) })
+    await waitFor(() => expect(retries()).toHaveLength(2))
+    expect(retries()[1].headers[KEY]).toBe('second-key')
+    expect(screen.queryByLabelText('Director key')).toBeNull()
+    await waitFor(() => expect(getOperatorToken()).toBe('second-key'))
+  })
+
+  it('a key held after a cancel does not follow the page to another work item', async () => {
+    fakeFetch(() => ({ status: 401, body: { detail: 'operator_token_invalid' } }))
+    const refresh = vi.fn(async () => undefined)
+    const other = { ...work, item: { id: 8, issue_number: 13 } }
+    // Mounted the way WorkDetailPage mounts it: keyed by the work item.
+    const { rerender } = render(<ProtectedRemedies key={7} work={work as never} refresh={refresh} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry issue' }))
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Confirm retry' })) })
+    await typeKey('first-key')
+    await typeKey('second-key')
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+    rerender(<ProtectedRemedies key={8} work={other as never} refresh={refresh} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry issue' }))
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Confirm retry' })) })
+    expect(await screen.findByLabelText('Director key')).toBeInTheDocument()
+    expect(sent.filter((request) => request.path.endsWith('/retry'))).toHaveLength(1)
+    expect(getOperatorToken()).toBeNull()
+  })
+})
+
+describe('attachment paste keeps the server reason at the HTTP boundary (V1 review 1023)', () => {
+  const pasteRefused = (detail: string) => fakeFetch((request) =>
+    request.path.endsWith('/attachments/9/paste') ? { status: 401, body: { detail } } : { body: { token: 'attachment-ticket' } })
+  const failure = () => pasteBridgeAttachment('deck:1', 9, { submit: false }).then(() => null, (error: unknown) => error)
+
+  it('a refused key reaches keyWasRefused as the key refusal', async () => {
+    clearUserSession()
+    pasteRefused('operator_token_invalid')
+    const error = await failure()
+    expect(error).toBeInstanceOf(ApiHttpError)
+    expect((error as ApiHttpError).detailCode).toBe('operator_token_invalid')
+    expect(keyWasRefused(error, { kind: 'key', token: 'stored-key' })).toBe(true)
+  })
+
+  it('a refused ticket keeps its own reason and is not the key refusal', async () => {
+    clearUserSession()
+    pasteRefused('Invalid or expired token')
+    const error = await failure()
+    expect((error as ApiHttpError).detailCode).toBe('Invalid or expired token')
+    expect(keyWasRefused(error, { kind: 'key', token: 'stored-key' })).toBe(false)
+  })
+
+  it('a refused session keeps its own reason and is not the key refusal', async () => {
+    pasteRefused('user_session_invalid')
+    const error = await failure()
+    expect((error as ApiHttpError).detailCode).toBe('user_session_invalid')
+    expect(keyWasRefused(error, { kind: 'session', token: 'sess-1' })).toBe(false)
+  })
+})
+
 describe('paste carries its ticket and one Director credential', () => {
   it('with no session: the ticket and the key, never a session', async () => {
     clearUserSession()

@@ -45,6 +45,8 @@ export function ProtectedRemedies({
   const retry = work.actions.find((action) => action.name === "retry");
   const context = useRef({ generation: 0, active: false, work, refresh });
   const retryConfirmed = useRef(false);
+  // A key typed into this page's prompt, kept in memory until a retry sent with it succeeds (#2089, V1 review 1023).
+  const typedKey = useRef<string | null>(null);
   const running = useRef(false);
   useLayoutEffect(() => {
     context.current.work = work;
@@ -57,12 +59,15 @@ export function ProtectedRemedies({
       target.active = false;
       target.generation += 1;
       retryConfirmed.current = false;
+      typedKey.current = null;
     };
   }, []);
 
-  async function run(action: "retry", key: string) {
+  async function run(action: "retry", key: string, typed: boolean) {
     // The key this page holds goes as the session instead while one is stored (#2089, R1).
     const credential = credentialFor(key);
+    // A typed key is used by one attempt only: dropped on any return or failure, stored only after it succeeded.
+    typedKey.current = null;
     const target = context.current;
     if (!target.active || running.current) return;
     if (action === "retry") {
@@ -92,6 +97,8 @@ export function ProtectedRemedies({
         const response = await retryGithubWorkItem(workItemId, credential);
         // A sent mutation may affect a paused list even after detail navigation.
         markWorkListsDirty();
+        // The server accepted the typed key itself, so this tab keeps it (never when the session was sent instead).
+        if (typed && credential.kind === "key" && response.id === workItemId) setOperatorToken(key);
         if (!current()) return;
         if (response.id !== workItemId) {
           throw new Error(
@@ -130,8 +137,9 @@ export function ProtectedRemedies({
   }
   const begin = (action: "retry") => {
     if (!context.current.active || running.current) return;
-    const key = getOperatorToken();
-    if (key) void run(action, key);
+    const stored = getOperatorToken();
+    const key = stored ?? typedKey.current;
+    if (key) void run(action, key, !stored);
     else setOperation(action);
   };
   return (
@@ -166,6 +174,7 @@ export function ProtectedRemedies({
         open={confirmRetry}
         onOpenChange={(open) => {
           setConfirmRetry(open);
+          // A cancelled confirmation keeps a typed key in memory for this flow, never stored (#2089, revision 6).
           if (!open) retryConfirmed.current = false;
         }}
       >
@@ -224,15 +233,16 @@ export function ProtectedRemedies({
                 operation && token.trim() && context.current.active &&
                 !running.current
               ) {
-                // #2089 (R1): store the typed key only when it is what the retry sends (no session stored).
-                if (credentialFor(token.trim()).kind === "key") setOperatorToken(token);
+                // #2089 (V1 review 1023): the typed key is not stored here. It is kept in memory through the
+                // confirmation, and stored only after a retry sent with it succeeds.
                 if (operation === "retry" && !retryConfirmed.current) {
                   // A 401 consumed the prior confirmation. Review again before retrying.
+                  typedKey.current = token.trim();
                   setOperation(null);
                   setToken("");
                   setConfirmRetry(true);
                 } else {
-                  void run(operation, token.trim());
+                  void run(operation, token.trim(), true);
                 }
               }
             }}

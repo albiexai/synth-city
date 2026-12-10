@@ -212,6 +212,17 @@ function httpError(response: Response, body: ApiError): ApiHttpError {
     typeof detail === 'string' ? detail : undefined)
 }
 
+/**
+ * The error for a failed response, read the one way every request reads it: the JSON body, else the status line. A
+ * string detail is kept as detailCode, so keyWasRefused sees it on every path, the allow-listed raw fetches too.
+ */
+export async function errorFromResponse(response: Response): Promise<ApiHttpError> {
+  const body: ApiError = await response.json().catch(() => ({
+    message: `HTTP ${response.status}: ${response.statusText}`,
+  }))
+  return httpError(response, body)
+}
+
 export class ApiClient {
   private async request<T>(
     endpoint: string,
@@ -465,10 +476,7 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
     }
 
     if (!response.ok) {
-      const error: ApiError = await response.json().catch(() => ({
-        message: `HTTP ${response.status}: ${response.statusText}`,
-      }))
-      throw httpError(response, error)
+      throw await errorFromResponse(response)
     }
 
     return response.json()
