@@ -190,13 +190,15 @@ GET /api/v1/external/agent-mail/requests/{message_id}/wait
 POST /api/v1/external/agent-mail/requests/{message_id}/ack
 ```
 
-Actor creation is loopback-only. External endpoints require a bearer token and are intended for Albiex Synth City's local trust boundary, not internet-facing automation.
+Operator-key actor registration is loopback-only. With sign-in configured, a verified user session can provision its own tab actor through the same endpoint. The server records the user and current admission from the verified session. Repeating a tab key within one admission rotates the existing credential. A different user or a new admission gets a separate actor and separate threads. External send endpoints require the actor's bearer token.
 
 The external members endpoint returns participants from the teams currently bound to the bearer actor as Supervisor. An actor without team bindings receives an empty list.
 
 Once the factory records an actor's Supervisor binding, the actor can send messages, context requests, handoffs, replies and broadcasts only within its current bound teams. Removing its last binding ends its ability to send Mail. The upgrade records bindings that are active at migration time. Bindings removed earlier fall outside the backfill.
 
 A repository broadcast is refused in full if any recipient is outside those teams. Team-preset and work-item broadcasts check their target team's binding even with an empty roster. A team-scope refusal returns 403 `supervisor_actor_not_bound` with no recipient details. An unresolvable target found while routing one of these sends returns the same refusal.
+
+With sign-in on, a tab actor follows the current authority of its recorded user. An active admin may send to any team. A member may send to teams where the member currently holds a Director assignment. The next send uses the updated role and assignments. A send outside the current scope returns 403 `external_actor_send_forbidden` with no recipient details. Account removal or bootstrap unclaim retires that admission's browser credentials. The earlier bearer tokens stay invalid after readmission or reclaim. A recorded Supervisor binding continues to limit the actor to its bound teams.
 
 The bound Supervisor of a team uses `supervisor-checkin` and `supervisor-inbox`. A check-in has `preset_id`, `next_check_at` (a future time, at most 24 hours ahead) and an optional `note`. It returns the supervisor observation of the team. The inbox returns up to `limit` messages (default 50) for the bound actor, with lease values redacted. Any other actor gets 403 `supervisor_actor_not_bound`. A changed binding returns 409 `supervisor_binding_changed`, and another refused check-in returns 400 with its code. See [Teams](/features/agent-teams) for the binding.
 

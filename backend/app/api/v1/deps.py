@@ -341,6 +341,8 @@ async def _authorize_user_route(
     from app.services.principal import resolve_principal, validate_supplied_operator_key
 
     holder = authority.holder
+    if authority.allow_user_session and signin_enabled() and USER_SESSION_HEADER in request.headers:
+        holder = "any_user"
     if holder == "settings" and not settings.operator_token:
         return None
     session_token = request.headers.get("x-synth-city-session-token")

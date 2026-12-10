@@ -171,6 +171,7 @@ async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
     user.github_login = None
     user.github_user_id = None
     user.github_avatar_url = None
+    user.browser_actor_admission += 1
     await revoke_user_sessions(db, user.id, reason="bootstrap_unclaimed")
     await _record_change(db, principal, "Unclaimed bootstrap", user.id)
 
@@ -213,7 +214,7 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
             or_(FactoryUser.role != "admin", _active_admin_count() > 1),
             ~sole_teams.exists(),
         )
-        .values(removed_at=datetime.utcnow())
+        .values(removed_at=datetime.utcnow(), browser_actor_admission=FactoryUser.browser_actor_admission + 1)
         .returning(FactoryUser.id)
     )
     if removed is None:
