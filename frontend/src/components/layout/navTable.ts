@@ -60,6 +60,8 @@ export const SWITCHER_EXCLUDED_ROUTES: { route: string; reason: string }[] = [
     '/plans', '/plugins', '/sessions', '/skills', '/statusline', '/usage', '/plans/:filename', '/sessions/:projectFolder/:sessionId']
     .map((route) => ({ route, reason: 'A legacy settings path that redirects to its harness page.' })),
   { route: '/*', reason: 'The not-found page.' },
+  ...['/sign-in', '/auth/callback']
+    .map((route) => ({ route, reason: 'A sign-in step reached by redirect, not chosen from the switcher.' })),
   ...['/insights/retrospectives/:campaignId/ci', '/harnesses/:providerId/plans/:filename', '/harnesses/:providerId/sessions/:projectFolder/:sessionId', '/repositories/:scopeId']
     .map((route) => ({ route, reason: 'A detail page reached from its parent page.' })),
 ]

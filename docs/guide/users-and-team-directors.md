@@ -1,6 +1,6 @@
 # Users and team Directors
 
-Albiex Synth City records factory users and the Directors of each team. The operator key resolves to the first admin. That user cannot be demoted or removed, and the key has Director authority for every team. Human sign-in arrives in [step 2](https://github.com/albiexai/synth-city/issues/1962).
+Albiex Synth City records factory users and the Directors of each team. The operator key resolves to the first admin. That user cannot be demoted or removed, and the key has Director authority for every team. People sign in with GitHub once an admin configures sign-in; see [Signing in to the web UI](#signing-in-to-the-web-ui).
 
 ## Roles
 
@@ -15,6 +15,27 @@ Team Directors and members can watch terminals read-only. With sign-in on, they 
 A current Agent Mail session cannot supply human authority. Sending an operator key together with a current Mail session to a user-authority route returns `403 director_action_not_via_mail`. Routes that explicitly support agent actions retain their separate Mail authority.
 
 Authorized operator writes record the acting user's ID in new audit events, along with the existing actor kind, reference and access path. Director changes also identify the affected user and team.
+
+## Signing in to the web UI
+
+Sign-in is off until an admin configures GitHub sign-in, and it is off on the live factory at 4.5. With sign-in off, the web UI works exactly as before: there is nothing to sign in to, and `/sign-in` returns to the page it names.
+
+With sign-in on, a page opened without a credential goes to the sign-in page.
+
+- **Sign in with GitHub** uses the GitHub account an admin added for you. GitHub sends the browser back to `/auth/callback`, which removes the code from the address bar before it does anything else. The tab keeps its own PKCE verifier and a random value for each sign-in, and it refuses a callback that it did not start.
+- The session is kept in this browser tab only (`sessionStorage`); there are no cookies. A new tab, including one a page opens for you, signs in again.
+- The header shows your login and role, with **Sign out**. Signing out ends the session on the server and in the tab. When a session ends for another reason (it expired, or an admin removed you or ended it), the next page shows "You've been signed out", and signing in again returns you to that page.
+- **This GitHub account is not admitted** means no admin has added that account. Ask an admin to add you on the Users page. **Sign in with a different account** asks GitHub to let you pick another account.
+- **GitHub didn't answer:** try again in a minute, or use the emergency key. **Sign-in isn't set up correctly:** an admin checks the GitHub OAuth app settings; the Installation page shows what is wrong.
+
+**Use the emergency key** opens the key prompt. The emergency key is for setup and for when GitHub is unavailable, and every action taken with it is audited as the emergency key. While it is in use, the header says "Emergency key · actions audited as such", with **Forget key**. Signing in with GitHub clears a key stored in that tab. Every request carries one credential: the session or the key, never both.
+
+Other clients on a factory with sign-in on:
+
+- The TUI needs the device flow, which arrives with its own step 3 work. Until then it reads with the emergency key.
+- The Android app does not work until its own sign-in milestone. It never holds the emergency key.
+
+A few pages still make their own requests and do not send the session yet, among them the plugin pages and the backup download. On a factory with sign-in on they are refused until [#2202](https://github.com/albiexai/synth-city/issues/2202) moves them to the shared credential. With sign-in off they work as before.
 
 ## Sign-in session idle limit
 

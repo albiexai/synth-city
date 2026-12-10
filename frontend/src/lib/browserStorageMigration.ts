@@ -6,6 +6,8 @@ export const PRODUCT_STORAGE_KEYS = {
   actorToken: 'albiex-synth-city-agent-mail-actor-token',
   navOpen: 'albiex-synth-city:nav-open',
   navRecent: 'albiex-synth-city:nav-recent',
+  // #2088: the step 2 plan names this sessionStorage key. It is new, so it has no legacy name to convert.
+  userSession: 'synthCityUserSession',
 } as const
 
 const LEGACY_STORAGE_KEYS = {

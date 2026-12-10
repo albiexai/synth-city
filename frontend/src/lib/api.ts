@@ -1,5 +1,6 @@
 import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRegistry'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import { API_BASE_URL } from './constants'
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
@@ -36,6 +37,61 @@ export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<
   if (READ_METHODS.has(method.toUpperCase()) && !isFileContentRead(endpoint)) return {}
   const token = getOperatorToken()
   return token ? { 'X-Synth-City-Operator-Token': token } : {}
+}
+
+// #2088 (S2-d1): a signed-in person's session. Like the Director key it lives in this tab's sessionStorage only.
+const USER_SESSION_KEY = PRODUCT_STORAGE_KEYS.userSession
+const USER_SESSION_HEADER = 'X-Synth-City-User-Session'
+const OPERATOR_TOKEN_HEADER = 'x-synth-city-operator-token'
+/** Sent on this window when a request needs sign-in: the session (if any) has already been cleared. */
+export const SIGNIN_REQUIRED_EVENT = 'synth-city:signin-required'
+const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid'])
+
+export function getUserSession(): string | null {
+  try {
+    return typeof window === 'undefined' ? null : window.sessionStorage.getItem(USER_SESSION_KEY)?.trim() || null
+  } catch {
+    return null
+  }
+}
+
+export function setUserSession(token: string): void {
+  try {
+    window.sessionStorage.setItem(USER_SESSION_KEY, token)
+  } catch { /* Storage can be unavailable for this tab. */ }
+}
+
+export function clearUserSession(): void {
+  try {
+    window.sessionStorage.removeItem(USER_SESSION_KEY)
+  } catch { /* Storage can be unavailable for this tab. */ }
+}
+
+// Whether this factory has sign-in on, from /auth/status: null until it is known. Until then requests go as with
+// sign-in off.
+let signinEnabled: boolean | null = null
+export function setSigninEnabled(enabled: boolean | null): void {
+  signinEnabled = enabled
+}
+
+/**
+ * The one credential a request carries. A stored session goes on every request; the Director key then never does,
+ * so a request never carries both. With sign-in on, a person who chose the emergency key sends it on every request,
+ * because reads need a credential too. With sign-in off the key goes exactly as before sign-in existed.
+ */
+export function credentialHeaders(method = 'GET', endpoint?: string): Record<string, string> {
+  const session = getUserSession()
+  if (session) return { [USER_SESSION_HEADER]: session }
+  const key = signinEnabled ? getOperatorToken() : null
+  return key ? { 'X-Synth-City-Operator-Token': key } : operatorWriteHeaders(method, endpoint)
+}
+
+/** A caller's own headers, without a Director key while a session is stored (the session is the credential). */
+function callerHeaders(headers: HeadersInit | undefined): HeadersInit | undefined {
+  if (!headers || !getUserSession()) return headers
+  const kept = new Headers(headers)
+  kept.delete(OPERATOR_TOKEN_HEADER)
+  return Object.fromEntries(kept.entries())
 }
 
 /**
@@ -123,14 +179,17 @@ export class ApiHttpError extends Error {
   readonly blockCode?: string
   readonly code?: string
   readonly provenNonWrite?: boolean
+  /** A plain string `detail`, such as `not_admitted`: the refusal code itself, before it becomes a message. */
+  readonly detailCode?: string
 
-  constructor(message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean) {
+  constructor(message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean, detailCode?: string) {
     super(message)
     this.name = 'ApiHttpError'
     this.status = status
     this.blockCode = blockCode
     this.code = code
     this.provenNonWrite = provenNonWrite
+    this.detailCode = detailCode
   }
 }
 
@@ -140,7 +199,8 @@ function httpError(response: Response, body: ApiError): ApiHttpError {
     ? detail.block_code
     : undefined
   return new ApiHttpError(apiErrorMessage(body), response.status, blockCode, detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.code : undefined,
-    detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.proven_non_write : undefined)
+    detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.proven_non_write : undefined,
+    typeof detail === 'string' ? detail : undefined)
 }
 
 export class ApiClient {
@@ -177,20 +237,48 @@ export class ApiClient {
 export const api = new ApiClient()
 
 // Helper function for simpler API calls
+// #2088: headers that are a credential of their own; a request that sent one is never retried with the key.
+const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-token', 'x-synth-city-session-token',
+  'x-synth-city-terminal-token', 'authorization']
+const KEY_RETRY_METHODS = new Set(['GET', 'HEAD'])
+
+/**
+ * A read sent before /auth/status said sign-in is on carries no key, so a factory with sign-in on refuses it with
+ * 401 signin_required although the person chose the emergency key. Such a read is a candidate for one retry with the
+ * key: a GET or HEAD (the backend's read gate refuses it before any handler runs) that sent no credential and was
+ * refused with signin_required. Whether it is retried is decided by the state at the retry site (see apiClient).
+ */
+async function signinRequiredRead(response: Response, method: string, sent: Record<string, string>): Promise<boolean> {
+  if (response.status !== 401 || !KEY_RETRY_METHODS.has(method)) return false
+  const names = new Set(Object.keys(sent).map((name) => name.toLowerCase()))
+  if (CREDENTIAL_HEADERS.some((name) => names.has(name))) return false
+  const body: ApiError | null = await response.clone().json().catch(() => null)
+  return body?.detail === 'signin_required'
+}
+
 export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
     const url = `${API_BASE_URL}${endpoint}`
+  const method = (options?.method ?? 'GET').toUpperCase()
 
   try {
-    const response = await fetch(url, {
-      ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...operatorWriteHeaders(options?.method, endpoint),
-          ...scopeUserHeaders(),
-        ...options?.headers,
-      },
-    })
+    const sent = {
+      'Content-Type': 'application/json',
+      ...credentialHeaders(options?.method, endpoint),
+        ...scopeUserHeaders(),
+      ...callerHeaders(options?.headers),
+    } as Record<string, string>
+    let response = await fetch(url, { ...options, headers: sent })
+    const candidate = await signinRequiredRead(response, method, sent)
+    // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
+    // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
+    const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
+    // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
+    // user too, even if the page has moved since), which carried no credential, and adds the key alone.
+    if (key !== null) {
+      if (signinEnabled === null) setSigninEnabled(true)
+      response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
+    }
 
     if (response.ok) notifyApiWrite(options?.method, endpoint)
 
@@ -203,6 +291,10 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
       const error: ApiError = await response.json().catch(() => ({
         message: `HTTP ${response.status}: ${response.statusText}`,
       }))
+      if (response.status === 401 && typeof error.detail === 'string' && SIGNIN_REQUIRED_CODES.has(error.detail)) {
+        clearUserSession()
+        window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
+      }
       throw httpError(response, error)
     }
 
