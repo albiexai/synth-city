@@ -88,6 +88,36 @@ describe('a refused session signs this tab out once (R4)', () => {
     expect(signinEvents).toBe(1)
   })
 
+  it('a success that carried no credential does not allow a second redirect (V2 review 1029)', async () => {
+    fakeFetch(() => ({ status: 401, detail: 'signin_required' }))
+    await refusal(apiClient('projects'))
+    expect(signinEvents).toBe(1)
+    // An answer that proves nothing about a sign-in, such as the anonymous status read.
+    fakeFetch(() => ({ status: 200 }))
+    await apiClient('auth/status')
+    fakeFetch(() => ({ status: 401, detail: 'signin_required' }))
+    await refusal(apiClient('projects'))
+    expect(signinEvents).toBe(1)
+  })
+
+  it('a success with a key this tab no longer holds does not allow a second redirect (V2 review 1029)', async () => {
+    fakeFetch(() => ({ status: 401, detail: 'signin_required' }))
+    await refusal(apiClient('projects'))
+    expect(signinEvents).toBe(1)
+    setOperatorToken('key-1')
+    const late = held<Answer>()
+    fakeFetch(() => late.promise)
+    const slow = apiClient('projects')
+    // The stored key is replaced before the answer for key-1 arrives.
+    setOperatorToken('key-2')
+    late.release({ status: 200 })
+    await slow
+    clearOperatorToken()
+    fakeFetch(() => ({ status: 401, detail: 'signin_required' }))
+    await refusal(apiClient('projects'))
+    expect(signinEvents).toBe(1)
+  })
+
   it('a new sign-in allows the next redirect', async () => {
     signedIn('sess-1')
     fakeFetch(() => ({ status: 401, detail: 'user_session_invalid' }))
