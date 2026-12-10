@@ -1,0 +1,98 @@
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react'
+import { onApiWrite, PERMISSIONS_REFRESH_EVENT } from '@/lib/api'
+import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
+import type { UserIdentity } from './types'
+import { refreshAuth, useAuthState } from './useSession'
+
+// #2220 (S3-b1b-3, step 3 plan R2, R3 and R5): one place that says what this tab may do. It gates nothing yet: S3-b2 and
+// S3-b3 ask it. While anything is unknown (loading, an error, an unparseable reply) everything is enabled, because the
+// backend decides and buttons never flash disabled.
+
+/**
+ * Who may act (R5). `settings` is everyone with sign-in off and admins with sign-in on. A route's
+ * `agent_or_team_director` is asked as `team_director`; with no team given that means admins only, as on the backend.
+ */
+export type Holder = 'admin' | 'team_director' | 'any_user' | 'settings'
+export type PermissionsMode = 'signin_off' | 'emergency_key' | 'session' | 'signed_out'
+
+export interface Permissions {
+  mode: PermissionsMode
+  role: 'admin' | 'member' | null
+  canAct(holder: Holder, presetId?: number): boolean
+  /** One plain sentence saying why not, or null when the action is allowed. */
+  whyNot(holder: Holder, presetId?: number): string | null
+  refresh(): Promise<void>
+}
+
+const ADMIN_ONLY = 'Only an admin can do this.'
+const DIRECTORS_ONLY = 'Only a Director of this team can do this.'
+const SIGN_IN = 'Sign in to do this.'
+
+/** An identity whose rules can be applied; anything else counts as unknown. */
+function usable(me: UserIdentity | null): me is UserIdentity {
+  if (!me || (me.role !== 'admin' && me.role !== 'member')) return false
+  const directed = me.directed_preset_ids
+  return directed === 'all' || (Array.isArray(directed) && directed.every((id) => Number.isInteger(id)))
+}
+
+function reason(mode: PermissionsMode, me: UserIdentity | null, holder: Holder, presetId?: number): string | null {
+  if (mode === 'signin_off' || mode === 'emergency_key') return null
+  if (mode === 'signed_out') return SIGN_IN
+  if (!usable(me)) return null
+  if (holder === 'any_user') return null
+  if (holder === 'admin' || holder === 'settings') return me.role === 'admin' ? null : ADMIN_ONLY
+  // team_director: with no team given, admins only (R5); with a team, its Directors.
+  if (presetId === undefined) return me.role === 'admin' ? null : ADMIN_ONLY
+  const directed = me.directed_preset_ids
+  return directed === 'all' || directed.includes(presetId) ? null : DIRECTORS_ONLY
+}
+
+const ALL_ENABLED: Permissions = {
+  mode: 'signin_off', role: null, canAct: () => true, whyNot: () => null, refresh: async () => undefined,
+}
+const PermissionsContext = createContext<Permissions>(ALL_ENABLED)
+
+/** Writes after which who may act can have changed: users, and a team's Directors. */
+const PERMISSION_WRITES = /^(users(\/|$)|agent-teams\/presets\/\d+\/directors(\/|$))/
+const writtenPath = (endpoint: string) => endpoint.replace(/^\/+/, '').replace(/^api\/v1\//, '').split('?')[0]
+
+/** Holds the permissions for the whole app, and reads them again on focus, on a 403, and after a users or Directors write. */
+export function PermissionsProvider({ children }: { children: ReactNode }) {
+  const { status, me, session, key } = useAuthState()
+  useEffect(() => {
+    const refresh = () => { void refreshAuth() }
+    window.addEventListener('focus', refresh)
+    window.addEventListener(PERMISSIONS_REFRESH_EVENT, refresh)
+    const stopWrites = onApiWrite((endpoint) => { if (endpoint && PERMISSION_WRITES.test(writtenPath(endpoint))) refresh() })
+    return () => {
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener(PERMISSIONS_REFRESH_EVENT, refresh)
+      stopWrites()
+    }
+  }, [])
+  const value = useMemo<Permissions>(() => {
+    const mode: PermissionsMode = !status?.signin_enabled ? 'signin_off'
+      : session ? 'session' : key ? 'emergency_key' : 'signed_out'
+    return {
+      mode,
+      role: mode === 'session' || mode === 'emergency_key' ? (usable(me) ? me.role : null) : null,
+      canAct: (holder, presetId) => reason(mode, me, holder, presetId) === null,
+      whyNot: (holder, presetId) => reason(mode, me, holder, presetId),
+      refresh: refreshAuth,
+    }
+  }, [status?.signin_enabled, session, key, me])
+  return <PermissionsContext.Provider value={value}>{children}</PermissionsContext.Provider>
+}
+
+/** What this tab may do. Outside the provider everything is enabled, as with sign-in off. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function usePermissions(): Permissions {
+  return useContext(PermissionsContext)
+}
+
+/** The credential this tab holds now, for UI logic: the session first, else the Director key, else none (R1). */
+// eslint-disable-next-line react-refresh/only-export-components
+export function useDirectorCredential(): DirectorCredential | null {
+  useAuthState()
+  return storedCredential()
+}

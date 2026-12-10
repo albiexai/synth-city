@@ -19,7 +19,29 @@ function update(next: Partial<AuthState>): void {
 /** Re-read the stored credentials (after sign-in, sign-out, or a key entered or cleared elsewhere on the page). */
 export function refreshCredentials(): void {
   const session = getUserSession() !== null
-  update({ session, key: getOperatorToken() !== null, ...(session ? {} : { me: null }) })
+  const key = getOperatorToken() !== null
+  update({ session, key, ...(session || key ? {} : { me: null }) })
+}
+
+/** Take a fresh /auth/status: a session from when sign-in was on is never sent to a factory that has it off. */
+function applyStatus(next: AuthStatus): void {
+  if (!next.signin_enabled && getUserSession() !== null) clearUserSession()
+  setSigninEnabled(next.signin_enabled)
+  update({ status: next })
+  refreshCredentials()
+}
+
+/**
+ * #2220 (R3): read again whether sign-in is on and who this tab acts as, for the permissions refresh. /auth/me is read
+ * only with sign-in on and a credential held; with the emergency key the key goes on that read. A failed read leaves
+ * the identity unknown, which enables everything.
+ */
+export async function refreshAuth(): Promise<void> {
+  let next: AuthStatus
+  try { next = await fetchAuthStatus() } catch { return }
+  applyStatus(next)
+  if (!next.signin_enabled || (!state.session && !state.key)) return
+  try { update({ me: await fetchMe() }) } catch { update({ me: null }) }
 }
 
 function subscribe(listener: () => void): () => void {
@@ -61,22 +83,19 @@ export function useSessionGate(): void {
   useEffect(() => {
     let current = true
     fetchAuthStatus().then((next) => {
-      if (!current) return
-      // A session from when sign-in was on is never sent to a factory that has it off.
-      if (!next.signin_enabled && getUserSession() !== null) clearUserSession()
-      setSigninEnabled(next.signin_enabled)
-      update({ status: next })
-      refreshCredentials()
+      if (current) applyStatus(next)
     }, () => { /* An unknown status changes nothing: the reads behind it answer for themselves. */ })
     return () => { current = false }
   }, [])
 
+  // #2220 (R3): /auth/me once sign-in is known on and a credential is held: the session, or the emergency key, which
+  // goes on this one read.
   useEffect(() => {
-    if (!status?.signin_enabled || !session) return
+    if (!status?.signin_enabled || (!session && !key)) return
     let current = true
     fetchMe().then((me) => { if (current) update({ me }) }, () => { /* 401 arrives as SIGNIN_REQUIRED_EVENT. */ })
     return () => { current = false }
-  }, [status?.signin_enabled, session])
+  }, [status?.signin_enabled, session, key])
 
   // The page as it is now, for the handlers below. Only a page load (sign-in found on) redirects by itself; a session
   // or key that ends later redirects from where it ended (the event below, Sign out, Forget key).
