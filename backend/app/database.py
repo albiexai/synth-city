@@ -234,6 +234,8 @@ async def _sqlite_migrate_factory_users(conn, columns: set[str]) -> None:
                 await conn.execute(text(statement))
         if "last_signed_in_at" not in columns:
             await conn.execute(text("ALTER TABLE factory_users ADD COLUMN last_signed_in_at DATETIME"))
+        if "browser_actor_admission" not in columns:
+            await conn.execute(text("ALTER TABLE factory_users ADD COLUMN browser_actor_admission INTEGER NOT NULL DEFAULT 0"))
         await conn.execute(text(_ACTIVE_GITHUB_LOGIN_INDEX))
         if rebuild:
             await conn.commit()
@@ -949,6 +951,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     for column, sql_type in (
         ("revoked_at", "DATETIME"), ("revoked_by", "VARCHAR"),
         ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
+        ("browser_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
+        ("browser_admission", "INTEGER"),
     ):
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
@@ -1600,6 +1604,16 @@ async def init_db() -> None:
                 await conn.execute(text(
                     "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
                     "was_bound_as_supervisor BOOLEAN DEFAULT FALSE NOT NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
+                    "browser_user_id INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS browser_admission INTEGER"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE factory_users ADD COLUMN IF NOT EXISTS browser_actor_admission INTEGER NOT NULL DEFAULT 0"
                 ))
                 await _backfill_supervisor_mail_actor_provenance(conn)
                 await conn.execute(text(

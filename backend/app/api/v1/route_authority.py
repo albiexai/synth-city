@@ -31,11 +31,12 @@ class Authority:
     reason: str | None = None
     inline: bool = False
     allow_admin_without_directorship: bool = False
+    allow_user_session: bool = False
 
 
 _SETTINGS = Authority("settings")
 _MAIL_SESSION = Authority("agent", reason="Agent Mail session and the route's existing session authority checks.")
-_EXTERNAL_ACTOR_REASON = "external actor credential; unchanged in 4.5; tying actors to teams is step 5 (#1292, v4.6)"
+_EXTERNAL_ACTOR_REASON = "External actor credential with route-specific authority checks."
 _EXTERNAL_ACTOR = Authority("agent", reason=_EXTERNAL_ACTOR_REASON, inline=True)
 
 # The entries are relative to the configured v1 mount. Keys exported below
@@ -402,7 +403,10 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ),
 
     # external agent mail
-    ("POST", "/external/agent-mail/actors"): _SETTINGS,
+    ("POST", "/external/agent-mail/actors"): Authority(
+        "settings", allow_user_session=True,
+        reason="A signed-in user can provision their own tab actor. Other registration uses settings authority.",
+    ),
     ("POST", "/external/agent-mail/actors/{actor_id}/revoke"): Authority("admin"),
     ("POST", "/external/agent-mail/actors/{actor_id}/rotate"): Authority("admin"),
     ("POST", "/external/agent-mail/actors/{actor_id}/restore"): Authority("admin"),
