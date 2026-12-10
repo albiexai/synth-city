@@ -215,13 +215,13 @@ it('sends a reason for dispatch pause through the Director key flow', async () =
     expect(screen.getByRole('button', { name: 'Pause dispatch' })).toBeDisabled()
     await user.type(screen.getByRole('textbox', { name: 'Reason' }), 'Drain for checkpoint')
     await user.click(screen.getByRole('button', { name: 'Pause dispatch' }))
-    await waitFor(() => expect(props.onSetDispatchPause).toHaveBeenCalledWith(true, 'Drain for checkpoint', 'fixture-operator-key'))
+    await waitFor(() => expect(props.onSetDispatchPause).toHaveBeenCalledWith(true, 'Drain for checkpoint', { kind: 'key', token: 'fixture-operator-key' }))
     expect(screen.getByRole('switch', { name: 'Enable autonomous GitHub dispatch' })).toBeChecked()
     view.rerender(<AutonomyPanel {...props} preset={{ ...props.preset, dispatch_paused: true }} />)
     await user.click(screen.getByRole('button', { name: 'Resume new dispatch' }))
     await user.type(screen.getByRole('textbox', { name: 'Reason' }), 'Checkpoint finished')
     await user.click(screen.getByRole('button', { name: 'Resume dispatch' }))
-    await waitFor(() => expect(props.onSetDispatchPause).toHaveBeenLastCalledWith(false, 'Checkpoint finished', 'fixture-operator-key'))
+    await waitFor(() => expect(props.onSetDispatchPause).toHaveBeenLastCalledWith(false, 'Checkpoint finished', { kind: 'key', token: 'fixture-operator-key' }))
   } finally {
     clearOperatorToken()
   }

@@ -192,7 +192,7 @@ describe('saving', () => { // invariant
     expect(updateTeamGithubDeliveryPolicy).toHaveBeenCalledWith(2, {
       expected_revision: 4, reason: 'Tighten delivery',
       policy: policy({ broad_checks: 'local', accepted_base_update: 'fast_forward', owner_idle_seconds: null, caller_inventory_required: true, regression_proof_required: true }),
-    }, 'director-key')
+    }, { kind: 'key', token: 'director-key' })
     expect(refresh).toHaveBeenCalled()
     expect(fetchDeliveryPolicyHistory).toHaveBeenCalledTimes(2) // on open and after the save
   })

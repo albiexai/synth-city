@@ -222,7 +222,7 @@ describe('Edit team', () => { // invariant
     await user.clear(dialog.getByLabelText('Name'))
     await user.type(dialog.getByLabelText('Name'), 'renamed')
     await user.click(dialog.getByRole('button', { name: 'Save' }))
-    await waitFor(() => expect(updateAgentTeamPreset).toHaveBeenCalledWith(1, { name: 'renamed', description: 'Release Deck v3.0.0 and its website.' }, 'test-key'))
+    await waitFor(() => expect(updateAgentTeamPreset).toHaveBeenCalledWith(1, { name: 'renamed', description: 'Release Deck v3.0.0 and its website.' }, { kind: 'key', token: 'test-key' }))
     await waitFor(() => expect(screen.queryByRole('region', { name: 'Edit team' })).not.toBeInTheDocument())
   })
 
@@ -244,7 +244,7 @@ describe('Edit team', () => { // invariant
     open()
     await user.click(await screen.findByRole('button', { name: 'Edit team' }))
     await user.click(within(await screen.findByRole('region', { name: 'Edit team' })).getByRole('button', { name: 'Duplicate' }))
-    await waitFor(() => expect(duplicateAgentTeamPreset).toHaveBeenCalledWith(1, { name: 'major-release-v3 copy' }, 'test-key'))
+    await waitFor(() => expect(duplicateAgentTeamPreset).toHaveBeenCalledWith(1, { name: 'major-release-v3 copy' }, { kind: 'key', token: 'test-key' }))
   })
 
   it('deletes through the existing handler', async () => {
@@ -252,7 +252,7 @@ describe('Edit team', () => { // invariant
     open()
     await user.click(await screen.findByRole('button', { name: 'Edit team' }))
     await user.click(within(await screen.findByRole('region', { name: 'Edit team' })).getByRole('button', { name: 'Delete' }))
-    await waitFor(() => expect(deleteAgentTeamPreset).toHaveBeenCalledWith(1, 'test-key'))
+    await waitFor(() => expect(deleteAgentTeamPreset).toHaveBeenCalledWith(1, { kind: 'key', token: 'test-key' }))
   })
 })
 
@@ -302,13 +302,13 @@ describe('members', () => { // invariant
     open()
     await user.click(await screen.findByRole('button', { name: 'Actions for R2 implementer' }))
     await user.click(screen.getByRole('menuitem', { name: 'Set Leader' }))
-    await waitFor(() => expect(updateAgentTeamLeader).toHaveBeenCalledWith(1, expect.objectContaining({ leader_slot_id: 12 }), 'test-key'))
+    await waitFor(() => expect(updateAgentTeamLeader).toHaveBeenCalledWith(1, expect.objectContaining({ leader_slot_id: 12 }), { kind: 'key', token: 'test-key' }))
     await user.click(screen.getByRole('button', { name: 'Actions for R2 implementer' }))
     await user.click(screen.getByRole('menuitem', { name: 'Move down' }))
-    await waitFor(() => expect(reorderAgentTeamSlots).toHaveBeenCalledWith(1, [11, 13, 12, 14], 'test-key'))
+    await waitFor(() => expect(reorderAgentTeamSlots).toHaveBeenCalledWith(1, [11, 13, 12, 14], { kind: 'key', token: 'test-key' }))
     await user.click(screen.getByRole('button', { name: 'Actions for R2 implementer' }))
     await user.click(screen.getByRole('menuitem', { name: 'Launch' }))
-    await waitFor(() => expect(planAgentTeamLaunch).toHaveBeenCalledWith(1, expect.objectContaining({ slot_ids: [12] }), 'test-key'))
+    await waitFor(() => expect(planAgentTeamLaunch).toHaveBeenCalledWith(1, expect.objectContaining({ slot_ids: [12] }), { kind: 'key', token: 'test-key' }))
   })
 
   it('runs Delete through the existing handler', async () => {
@@ -316,7 +316,7 @@ describe('members', () => { // invariant
     open()
     await user.click(await screen.findByRole('button', { name: 'Actions for R4 verifier' }))
     await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
-    await waitFor(() => expect(deleteAgentTeamSlot).toHaveBeenCalledWith(14, 'test-key'))
+    await waitFor(() => expect(deleteAgentTeamSlot).toHaveBeenCalledWith(14, { kind: 'key', token: 'test-key' }))
   })
 
   it('cannot launch a disabled member', async () => {

@@ -29,7 +29,7 @@ describe('creation-family client authorization', () => { // invariant
   it.each(families)('%s sends the shared operator credential header', async (_label, invoke) => {
     const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
-    await invoke('client-operator-token')
+    await invoke({ kind: 'key', token: 'client-operator-token' })
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     const headers = init.headers as Record<string, string>
     expect(headers['X-Synth-City-Operator-Token']).toBe('client-operator-token')
@@ -63,7 +63,7 @@ describe('configuration observation client authorization', () => { // invariant
       observed_at: '2026-10-06T00:00:00Z', complete: true, presets: [], scopes: [],
     }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
-    await fetchConfigurationObservation('observation-operator-token')
+    await fetchConfigurationObservation({ kind: 'key', token: 'observation-operator-token' })
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     const headers = init.headers as Record<string, string>
     expect(headers['X-Synth-City-Operator-Token']).toBe('observation-operator-token')

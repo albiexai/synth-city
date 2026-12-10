@@ -282,7 +282,7 @@ describe("AgentTeamsPage launch authorization", () => { // invariant
       expect(planAgentTeamLaunch).toHaveBeenCalledWith(
         1,
         { slot_ids: null, adopt_unbound_sessions: false, reuse_existing: true },
-        "test-token",
+        { kind: "key", token: "test-token" },
       ),
     );
     expect(
@@ -329,7 +329,7 @@ describe("AgentTeamsPage launch authorization", () => { // invariant
       expect(launchAgentTeam).toHaveBeenLastCalledWith(
         1,
         expect.objectContaining({ confirm_plan_hash: "plan-hash" }),
-        "new-token",
+        { kind: "key", token: "new-token" },
       ),
     );
     expect(
@@ -432,7 +432,7 @@ describe("Teams current route and stale reads", () => { // invariant
       expect(planAgentTeamLaunch).toHaveBeenCalledWith(
         2,
         { slot_ids: [2], adopt_unbound_sessions: false, reuse_existing: true },
-        "synthetic-route-operator",
+        { kind: "key", token: "synthetic-route-operator" },
       ),
     );
     expect(launchAgentTeam).not.toHaveBeenCalled();
@@ -544,8 +544,8 @@ describe("Teams current route and stale reads", () => { // invariant
     expect(
       vi.mocked(launchAgentTeam).mock.calls.map((call) => call[0]),
     ).toEqual([1]);
-    expect(vi.mocked(launchAgentTeam).mock.calls[0][2]).toBe(
-      "synthetic-rejected-token",
+    expect(vi.mocked(launchAgentTeam).mock.calls[0][2]).toEqual(
+      { kind: "key", token: "synthetic-rejected-token" },
     );
   });
   it("ignores an old launch result without refreshing presets after navigation", async () => {

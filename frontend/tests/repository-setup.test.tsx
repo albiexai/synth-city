@@ -263,7 +263,7 @@ describe("guided repository setup", () => {
     expect(slots).toHaveLength(3);
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       merge_policy: "human", max_auto_merges_per_day: 0,
-    }), expect.any(String));
+    }), expect.objectContaining({ kind: "key" }));
   });
 
   // invariant
@@ -432,10 +432,10 @@ describe("guided repository setup", () => {
     expect(input.slots[2]).toMatchObject({ display_name: "Verifier", role: "verifier", enabled: true, area_labels: [], expertise: null });
     expect(mocks.updateAgentTeamLeader).toHaveBeenCalledWith(12, expect.objectContaining({
       leader_slot_id: 101, expected_leader_slot_id: null,
-    }), expect.any(String));
+    }), expect.objectContaining({ kind: "key" }));
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       merge_policy: "auto", max_auto_merges_per_day: 5, enabled: false,
-    }), expect.any(String));
+    }), expect.objectContaining({ kind: "key" }));
     expect(mocks.launchAgentTeam).not.toHaveBeenCalled();
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
@@ -538,7 +538,7 @@ describe("guided repository setup", () => {
     await screen.findByRole("heading", { name: "Saved configuration" });
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       test_suites: [{ ...suite, name: "Python unit", report_glob: null, artifact_glob: null, source_regex: null }],
-    }), expect.any(String));
+    }), expect.objectContaining({ kind: "key" }));
   });
 
   async function runDraftToSavedSetup() {

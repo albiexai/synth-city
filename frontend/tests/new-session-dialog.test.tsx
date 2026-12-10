@@ -94,7 +94,7 @@ describe('NewSessionDialog', () => {
 
     await waitFor(() => expect(spawnSession).toHaveBeenCalledTimes(1))
     expect(vi.mocked(spawnSession).mock.calls[0][0]).toMatchObject({ provider: 'claude-code', directory: TEAM, mode: 'plain' })
-    expect(vi.mocked(spawnSession).mock.calls[0][1]).toBe('stored-key')
+    expect(vi.mocked(spawnSession).mock.calls[0][1]).toEqual({ kind: 'key', token: 'stored-key' })
     await waitFor(() => expect(onSpawned).toHaveBeenCalledWith('deck:1.0'))
     expect(onOpenChange).toHaveBeenCalledWith(false)
   })
@@ -223,7 +223,7 @@ describe('NewSessionDialog', () => {
     await user.type(within(dialog).getByLabelText(/Director key/), 'new-key{Enter}')
 
     await waitFor(() => expect(spawnSession).toHaveBeenCalledTimes(1))
-    expect(vi.mocked(spawnSession).mock.calls[0][1]).toBe('new-key')
+    expect(vi.mocked(spawnSession).mock.calls[0][1]).toEqual({ kind: 'key', token: 'new-key' })
     expect(getOperatorToken()).toBe('new-key')
   })
 
@@ -240,7 +240,7 @@ describe('NewSessionDialog', () => {
     await user.type(within(dialog).getByLabelText(/Director key/), 'good-key{Enter}')
 
     await waitFor(() => expect(spawnSession).toHaveBeenCalledTimes(2))
-    expect(vi.mocked(spawnSession).mock.calls[1][1]).toBe('good-key')
+    expect(vi.mocked(spawnSession).mock.calls[1][1]).toEqual({ kind: 'key', token: 'good-key' })
     expect(document.body.textContent).not.toContain('old-key')
   })
 

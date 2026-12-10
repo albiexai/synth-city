@@ -91,7 +91,7 @@ describe('the review hold and effort limit editors', () => {
         await user.click(screen.getByLabelText('owner offline'))
         expect(screen.queryByLabelText('Type safety_bounds to confirm')).toBeNull()
         await user.click(save())
-        expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { continuation_allowed_reasons: ['plan_blocked'] }, 'director-key')
+        expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { continuation_allowed_reasons: ['plan_blocked'] }, { kind: 'key', token: 'director-key' })
       }],
       ['lower amendment request limit', async () => {
         const { user } = await openEditor({ max_scope_amendment_requests: 5 })
@@ -101,7 +101,7 @@ describe('the review hold and effort limit editors', () => {
         expect(screen.queryByLabelText('Type safety_bounds to confirm')).not.toBeInTheDocument()
         await user.click(save())
         await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2,
-          { max_scope_amendment_requests: 0 }, 'director-key'))
+          { max_scope_amendment_requests: 0 }, { kind: 'key', token: 'director-key' }))
       }],
     ])
   })
@@ -117,7 +117,7 @@ describe('the review hold and effort limit editors', () => {
     await user.click(save())
     expect(updateTeamGithubScope).toHaveBeenCalledWith(2, {
       continuation_allowed_reasons: null, verifier_roles: null, confirm: 'safety_bounds',
-    }, 'director-key')
+    }, { kind: 'key', token: 'director-key' })
   })
 
   // invariant
@@ -137,7 +137,7 @@ describe('the review hold and effort limit editors', () => {
     const { user } = await openEditor()
     for (const value of ['20', '600']) {
       await user.clear(effort()); await user.type(effort(), value); await user.click(save())
-      await waitFor(() => expect(updateTeamGithubScope).toHaveBeenLastCalledWith(2, expect.objectContaining({ max_item_effort_minutes: Number(value) }), 'director-key'))
+      await waitFor(() => expect(updateTeamGithubScope).toHaveBeenLastCalledWith(2, expect.objectContaining({ max_item_effort_minutes: Number(value) }), { kind: 'key', token: 'director-key' }))
     }
   })
 
@@ -158,7 +158,7 @@ describe('the review hold and effort limit editors', () => {
     expect(updateTeamGithubScope).not.toHaveBeenCalled()
     await user.click(screen.getByLabelText('No hold label (clear it)'))
     await user.click(save())
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { review_hold_label: null }, 'director-key'))
+    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { review_hold_label: null }, { kind: 'key', token: 'director-key' }))
     await user.keyboard('{Escape}')
     view.rerender(withScope({ review_hold_label: null }))
     expect(within(screen.getByRole('region', { name: 'Review hold and effort limit' })).getByText('No hold label')).toBeInTheDocument()
@@ -178,7 +178,7 @@ describe('the review hold and effort limit editors', () => {
     await user.type(screen.getByLabelText('Type safety_bounds to confirm'), 'safety_bounds')
     await user.click(save())
     await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2,
-      { max_scope_amendments: 4, max_companion_paths: 40, confirm: 'safety_bounds' }, 'director-key'))
+      { max_scope_amendments: 4, max_companion_paths: 40, confirm: 'safety_bounds' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant
@@ -192,7 +192,7 @@ describe('the review hold and effort limit editors', () => {
     await user.click(required)
     await user.click(save())
     expect(await screen.findByText('First-plan paths required: false → true')).toBeInTheDocument()
-    expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { initial_paths_required: true }, 'director-key')
+    expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { initial_paths_required: true }, { kind: 'key', token: 'director-key' })
   })
 
   // invariant
@@ -222,7 +222,7 @@ describe('the review hold and effort limit editors', () => {
   // invariant
   it('reads the server ranges and history, saves only the change and shows the new event', async () => {
     const { user, refresh } = await openEditor()
-    expect(fetchScopeSettings).toHaveBeenCalledWith(2, 'director-key', undefined)
+    expect(fetchScopeSettings).toHaveBeenCalledWith(2, { kind: 'key', token: 'director-key' }, undefined)
     expect(screen.getByText(/20 to 600 minutes/)).toHaveTextContent('default 90')
     expect(screen.getByText('Effort ceiling: 60 → 120')).toBeInTheDocument()
     expect(screen.getByText(/director/)).toBeInTheDocument()
@@ -236,7 +236,7 @@ describe('the review hold and effort limit editors', () => {
     expect(refresh).toHaveBeenCalled()
     expect(screen.getByLabelText('Reason (optional)')).toHaveValue('')
     expect(fetchScopeSettings).toHaveBeenCalledTimes(2)
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { max_item_effort_minutes: 90, reason: 'Shorter items' }, 'director-key'))
+    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { max_item_effort_minutes: 90, reason: 'Shorter items' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant
@@ -247,7 +247,7 @@ describe('the review hold and effort limit editors', () => {
     vi.mocked(fetchScopeSettings).mockResolvedValueOnce(page([entry(3, { review_hold_label: { before: null, after: 'review-hold' } })]))
     await user.click(screen.getByRole('button', { name: 'Load more history' }))
     expect(await screen.findByText('Review hold label: none → review-hold')).toBeInTheDocument()
-    expect(fetchScopeSettings).toHaveBeenLastCalledWith(2, 'director-key', 7)
+    expect(fetchScopeSettings).toHaveBeenLastCalledWith(2, { kind: 'key', token: 'director-key' }, 7)
     expect(screen.queryByRole('button', { name: 'Load more history' })).not.toBeInTheDocument()
   })
 
@@ -282,7 +282,7 @@ describe('the review hold and effort limit editors', () => {
     expect(screen.getByLabelText('Reason (optional)')).toHaveValue('Audit')
     expect(screen.getByLabelText('Review hold label')).toHaveValue('other-label')
     await user.clear(effort()); await user.type(effort(), '90'); await user.click(save())
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { max_item_effort_minutes: 90, reason: 'Audit' }, 'director-key'))
+    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { max_item_effort_minutes: 90, reason: 'Audit' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant
@@ -333,7 +333,7 @@ describe('the review hold and effort limit editors', () => {
     expect(screen.getByLabelText('Review hold label')).toHaveValue('mine')
     expect(screen.getByRole('checkbox', { name: 'No hold label (clear it)' })).not.toBeChecked()
     await user.click(save())
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { review_hold_label: 'mine' }, 'director-key'))
+    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { review_hold_label: 'mine' }, { kind: 'key', token: 'director-key' }))
   })
 
   // invariant

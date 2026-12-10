@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BacklogCoordination } from '../src/features/agent-teams/BacklogCoordination'
 import { apiClient } from '../src/lib/api'
+import type { DirectorCredential } from '../src/lib/authHeaders'
 
 vi.mock('../src/lib/api', () => ({ apiClient: vi.fn() }))
 const summary = {
@@ -17,7 +18,7 @@ const summary = {
     { issue_number: 8, disposition: 'human_decision_blocked', reason: 'pilot_decision', required_actor: 'operator', evidence_issue_numbers: [7, 8] },
   ],
 }
-const withToken = <T,>(action: (token: string) => Promise<T>) => action('fixture-token')
+const withToken = <T,>(action: (credential: DirectorCredential) => Promise<T>) => action({ kind: 'key', token: 'fixture-token' })
 const followup = { work_item_id: 10, issue_number: 9, state: 'capped', event_sequence: 18,
   settled_at: '2026-10-06T09:08:52Z', current: true, history_reason: null,
   required_actor: 'leader', notification_limit: 'snapshot' }
