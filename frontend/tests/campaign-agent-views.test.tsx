@@ -189,25 +189,23 @@ describe("the cards", () => { // invariant
   // #2114: the freeze writes a final version with the same numbers over a pin to the staged one. On a finished campaign
   // an unchanged comparison is not a stale view.
   const finished = (extra: Record<string, unknown> = {}) => ({ ...live, source: "frozen", campaign: { ...campaign, status: "finished" }, ...extra });
-  it("drops the Stale banner on a finished campaign when the recorded numbers are unchanged", async () => {
-    serve([ask(15, "member:1", "L1", "leader", { stale: true, version_changed: true, metrics_unchanged: true })], finished());
-    mount();
-    const leader = await card("Leader's view");
-    expect(leader).toHaveTextContent("Current · the final snapshot has the same numbers");
-    expect(leader).not.toHaveTextContent("Stale");
-    expect(leader).not.toHaveTextContent("out of date");
-  });
-
   it.each([
+    [true, null],
     [false, "The recorded numbers have changed."],
     [null, "The recorded numbers could not be compared."],
-  ])("keeps the Stale banner on a finished campaign when the comparison is %s", async (same, sentence) => {
+  ])("on a finished campaign, drops the Stale banner only when the recorded numbers are unchanged (comparison %s)", async (same, sentence) => {
     serve([ask(15, "member:1", "L1", "leader", { stale: true, version_changed: true, metrics_unchanged: same })], finished());
     mount();
     const leader = await card("Leader's view");
-    expect(leader).toHaveTextContent("Stale: the pinned snapshot is out of date.");
-    expect(leader).toHaveTextContent(sentence);
-    expect(leader).not.toHaveTextContent("Current");
+    if (sentence === null) {
+      expect(leader).toHaveTextContent("Current · the final snapshot has the same numbers");
+      expect(leader).not.toHaveTextContent("Stale");
+      expect(leader).not.toHaveTextContent("out of date");
+    } else {
+      expect(leader).toHaveTextContent("Stale: the pinned snapshot is out of date.");
+      expect(leader).toHaveTextContent(sentence);
+      expect(leader).not.toHaveTextContent("Current");
+    }
   });
 
   it("links each sent ask to its own pin and keeps frozen cards read-only", async () => {

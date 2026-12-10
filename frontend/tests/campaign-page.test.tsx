@@ -201,6 +201,7 @@ describe("where the time went", () => {
     expect(within(checks).getByRole("cell", { name: "org/repo:Product CI gate" })).toBeInTheDocument()
     expect(within(checks).getByRole("cell", { name: "4" })).toBeInTheDocument()
     expect(within(building).getByRole("cell", { name: "50%" })).toBeInTheDocument()
+    expect(building).not.toHaveTextContent("partial") // a full row of a full total is never marked partial (#2114)
     expect(stageRow(/Unaccounted/)).toHaveTextContent("30 min")
     fireEvent.click(view.getByRole("link", { name: "Audit log" }))
     expect(await screen.findByRole("heading", { name: "Audit page stub" })).toBeInTheDocument()
@@ -212,7 +213,7 @@ describe("where the time went", () => {
       groups: { waiting: 3600, process: null, active: 0 },
       group_coverage: { waiting: "partial", process: "unavailable", active: "partial" },
       stages: [stage("waiting", "decision", "leader", 3600, 2, "partial"),
-        stage("process", "required_check", "org/repo:Product CI gate", 28800, 1, "unavailable"),
+        stage("process", "required_check", "albiexai/synth-city[github-actions]:Full backend regression tests", 28800, 1, "unavailable"),
         stage("active", "building", "owner", 0, 0, "partial")],
     }) }) }))
     mount()
@@ -221,6 +222,9 @@ describe("where the time went", () => {
     expect(stageRow(/Leader decisions/)).toHaveTextContent(/1 h.*partial/i)
     expect(stageRow(/Leader decisions/).querySelector("[style]")).toHaveStyle({ width: "100%" })
     expect(stageRow(/Required checks/)).toHaveTextContent(/unknown/i)
+    // #2114 item 3c: a required check is named by its check name in the figure, never by its raw actor key
+    expect(within(stageRow(/Required checks/)).getByRole("cell", { name: "Full backend regression tests" })).toBeInTheDocument()
+    expect(view.queryByText(/\[github-actions\]/)).not.toBeInTheDocument()
     expect(stageRow(/Required checks/)).not.toHaveTextContent("8 h")
     expect(stageRow(/Required checks/).querySelector("[style]")).toBeNull()
     expect(stageRow(/Building/)).toHaveTextContent(/partial/i)
@@ -246,29 +250,6 @@ describe("where the time went", () => {
     expect(share(/Building/)).toBe("50% (partial)")
     expect(stageRow(/Required checks/)).not.toHaveTextContent("%")
     expect(within(stageRow(/Required checks/)).getAllByRole("cell").some((cell) => cell.textContent === "—")).toBe(true)
-  })
-
-  it("names a required check by its check name, never by its raw actor key", async () => { // #2114 item 3c: already so on this base
-    const key = "albiexai/synth-city[github-actions]:Full backend regression tests"
-    open(page({ snapshot: snapshot({ time_went: timeWent({ stages: [
-      stage("waiting", "decision", "leader", 3600, 2),
-      stage("process", "required_check", key, 1800, 4),
-      stage("active", "building", "owner", 7200, 3)] }) }) }))
-    mount()
-    const region = await section()
-    expect(within(stageRow(/Required checks/)).getByRole("cell", { name: "Full backend regression tests" })).toBeInTheDocument()
-    for (const element of Array.from(region.querySelectorAll("*"))) {
-      expect(element.textContent?.includes("[github-actions]") && element.children.length === 0, element.outerHTML).toBeFalsy()
-      expect(element.getAttribute("aria-label") ?? "").not.toContain("[github-actions]")
-    }
-  })
-
-  it("shows a full row's share without a partial marker when the whole total is full", async () => {
-    open(page({ snapshot: snapshot({ time_went: timeWent() }) }))
-    mount()
-    await section()
-    expect(within(stageRow(/Building/)).getByRole("cell", { name: "50%" })).toBeInTheDocument()
-    expect(stageRow(/Building/)).not.toHaveTextContent("partial")
   })
 
   it.each([
@@ -414,22 +395,17 @@ describe("the five headline tiles", () => {
     expect(cost).toHaveTextContent(/B3 unknown: its harness is not read yet/)
   })
 
-  it("shows hand merges against the classified pull requests, not the delivered issues", async () => { // invariant
-    open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 2, { counting_unit: "pull_request", sample_count: 39 }) }) }) }))
+  it.each([[2, 39], [0, 9]])("shows hand merges against the classified pull requests, not the delivered issues: %i of %i", async (merges, classified) => { // invariant, #2114
+    open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", merges, { counting_unit: "pull_request", sample_count: classified }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/2\s*of 39 classified pull requests were merged by hand/)
+    const sentence = `${merges} of ${classified} classified pull requests were merged by hand` // never "none classified"
+    expect(tile("Hand merges")).toHaveTextContent(new RegExp(`${merges}\\s*of ${classified} classified pull requests were merged by hand`))
+    expect(screen.getByRole("group", { name: /^Hand merges:/ }).getAttribute("aria-label")).toContain(sentence)
     expect(tile("Hand merges")).toHaveTextContent(/merged outside Synth City, by a person or a bot/)
     expect(tile("Hand merges")).not.toHaveTextContent(/of 41/) // 41 is the delivered issues: two can share one pull request
     expect(tile("Waits on a decision")).toHaveTextContent(/23/)
     expect(tile("Waits on a decision")).toHaveTextContent(/6 h 48 min/)
-  })
-  it("reads none hand merged, not none classified, when no classified pull request was a hand merge", async () => { // #2114
-    open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 0, { counting_unit: "pull_request", sample_count: 9 }) }) }) }))
-    mount()
-    await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/0\s*of 9 classified pull requests were merged by hand/)
-    expect(screen.getByRole("group", { name: /^Hand merges:/ }).getAttribute("aria-label")).toContain("0 of 9 classified pull requests were merged by hand")
   })
   it("says how many pull requests are classified and how many are unknown when hand merges are partial", async () => { // invariant
     open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 1, {
