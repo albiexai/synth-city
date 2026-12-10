@@ -79,6 +79,8 @@ Synth City starts the backend at `http://localhost:8000` and the frontend dev se
 ./scripts/build.sh
 ```
 
+To run the full installation check suite (layout, permissions, services, secrets, repositories, harnesses, teams, and multi-user settings), run `bash scripts/synth-city doctor` or open **Installation** in the web UI. See [Installation health](/guide/installation-health).
+
 ## Upgrade and Rollback
 
 Synth City runs from a clone of the repository. An upgrade changes the source. It keeps your database, your operator and GitHub settings in `backend/.env`, and your agent configuration files.
@@ -128,7 +130,7 @@ Records written after the upgrade are not in the copy. They are lost when you re
 
 ## Configuration
 
-The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env`. Factory polling (`github_token`) and operator-protected actions (`operator_token`) need host settings; see [Autonomous GitHub dispatch](/autonomy). The SQLite database is created automatically on first run at `backend/synth_city.db`.
+The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env`. Factory polling (`github_token`) and operator-protected actions (`operator_token`) need host settings; see [Autonomous GitHub dispatch](/autonomy). The SQLite database is created automatically on first run at `backend/synth_city.db`. To see which values the running controller loaded and which `backend/.env` edits need a restart, open **Settings in force** on the **Installation** page ([Installation health](/guide/installation-health#settings-in-force-tab)).
 
 ## Remote Use
 
