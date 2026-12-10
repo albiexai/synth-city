@@ -15,8 +15,10 @@ import { verifyInstance } from './instance-identity'
 type ExpectedStatus = { method: string; url: RegExp; status: number }
 type SigninRequired = { method: string; path: RegExp }
 
-// Each of these is a credential on its own. A request that carried one is never exempt as "not signed in yet".
-const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-token', 'authorization', 'x-synth-city-terminal-token']
+// Each of these is a credential on its own (as in src/lib/api.ts). A request that carried one is never exempt as "not
+// signed in yet", and lane-f/signin.spec.ts counts them to check that a request carries at most one.
+export const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-token', 'x-synth-city-session-token',
+  'authorization', 'x-synth-city-terminal-token']
 
 export class Guard {
   readonly violations: string[] = []

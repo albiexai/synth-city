@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Page, Request } from '@playwright/test'
-import { expect, test, type Guard } from '../support/guard'
+import { CREDENTIAL_HEADERS, expect, test, type Guard } from '../support/guard'
 
 // #2202 (S2-d2): sign in with GitHub, see the Teams page and sign out, on a factory with sign-in on. GitHub is the
 // same-origin fake from #2200 (scripts/e2e/fake_github.py), so nothing leaves the instance.
@@ -17,8 +17,6 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const script = path.join(repoRoot, 'scripts', 'e2e-instance.sh')
 const port = Number(process.env.E2E_ISOLATION_PORT)
 const origin = `http://127.0.0.1:${port}`
-// Each of these is a credential on its own; a request carries at most one of them.
-const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-token', 'authorization', 'x-synth-city-terminal-token']
 
 let instance: ChildProcess | undefined
 let root = ''

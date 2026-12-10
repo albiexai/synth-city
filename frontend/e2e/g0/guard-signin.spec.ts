@@ -36,6 +36,7 @@ test('@active the guard judges as usual every response outside the declared exce
     ['a request that carried the key', g => respond(g, request('GET', '/api/v1/projects', { 'x-synth-city-operator-token': 'k' }), 401)],
     ['a request that carried a Bearer', g => respond(g, request('GET', '/api/v1/projects', { authorization: 'Bearer t' }), 401)],
     ['a request that carried a terminal ticket', g => respond(g, request('GET', '/api/v1/projects', { 'x-synth-city-terminal-token': 't' }), 401)],
+    ['a request that carried an Agent Mail session', g => respond(g, request('GET', '/api/v1/projects', { 'x-synth-city-session-token': 'm' }), 401)],
     ['an undeclared route', g => respond(g, request('GET', '/api/v1/factory/work-items'), 401)],
     ['a declared route with a query', g => respond(g, request('GET', '/api/v1/projects?all=1'), 401)],
     ['another method', g => respond(g, request('POST', '/api/v1/projects'), 401)],

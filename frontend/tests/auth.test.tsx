@@ -9,7 +9,7 @@ import { SignInPage } from '../src/features/auth/SignInPage'
 import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { apiClient, endSession, getUserSession, resetRequestTracking, SignedOutError, setSigninEnabled, setUserSession } from '../src/lib/api'
+import { apiClient, endSession, getUserSession, isSigningOut, resetRequestTracking, revokeSession, SignedOutError, SIGNING_OUT_EVENT, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2088 (S2-d1): the web sign-in UI. GitHub and the backend are faked at fetch; nothing here reaches a network.
 
@@ -609,5 +609,132 @@ describe('a read sent before a session that sign-out then ends (#2202, V2 review
     expect(calls.filter((c) => c.path === 'auth/sign-out')).toHaveLength(1)
     expect(calls.some((c) => c.headers['x-synth-city-operator-token'] === 'later-key')).toBe(false)
     expect(events).toEqual([])
+  })
+})
+
+describe('a revoke that does not answer cannot hold the sign-out (#2202, V1 review 1008)', () => {
+  type Attempt = { session: string; signal: AbortSignal; resolve: (response: Response) => void; reject: (error: Error) => void }
+  let attempts: Attempt[] = []
+  /** A revoke whose every try waits until the test answers it, recording the session and signal it was given. */
+  const heldRevoke = vi.fn((session: string, signal: AbortSignal) => new Promise<Response>((resolve, reject) => {
+    attempts.push({ session, signal, resolve, reject })
+  }))
+  let signingOutEvents = 0
+  const countSigningOut = () => { signingOutEvents++ }
+
+  beforeEach(() => {
+    attempts = []
+    heldRevoke.mockClear()
+    signingOutEvents = 0
+    window.addEventListener(SIGNING_OUT_EVENT, countSigningOut)
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    window.removeEventListener(SIGNING_OUT_EVENT, countSigningOut)
+  })
+
+  /** Sign out of `session` with nothing in flight; returns whether endSession has settled. */
+  function signOut(session: string, revoke = heldRevoke) {
+    setUserSession(session)
+    let settled = false
+    const ending = endSession(revoke).then(() => { settled = true })
+    return { ending, settled: () => settled }
+  }
+
+  it('gives each try five seconds, tries once more, and lowers the barrier at the latest 11 s after the wait', async () => {
+    const out = signOut('sess-A')
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0].signal.aborted).toBe(false)
+    expect(isSigningOut()).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(attempts[0].signal.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[1].session).toBe('sess-A')
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(out.settled()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    await out.ending
+    expect(attempts[1].signal.aborted).toBe(true)
+    expect(isSigningOut()).toBe(false)
+    expect(signingOutEvents).toBe(2)
+    expect(getUserSession()).toBeNull()
+    // V1's case: a minute later nothing more has happened, and requests go out again.
+    await vi.advanceTimersByTimeAsync(49_000)
+    expect(heldRevoke).toHaveBeenCalledTimes(2)
+    fakeBackend({ 'factory/work-items': { body: [] } })
+    await apiClient('factory/work-items')
+    expect(calls.map((call) => call.path)).toEqual(['factory/work-items'])
+  })
+
+  it('a first try that does not answer and a second that does: two tries, done 5 s + 1 s after the wait', async () => {
+    const out = signOut('sess-A')
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(attempts).toHaveLength(2)
+    attempts[1].resolve(new Response(null, { status: 204 }))
+    await vi.advanceTimersByTimeAsync(0)
+    await out.ending
+    expect(out.settled()).toBe(true)
+    expect(attempts[1].signal.aborted).toBe(false)
+    expect(isSigningOut()).toBe(false)
+    expect(heldRevoke).toHaveBeenCalledTimes(2)
+  })
+
+  it('the real revoke hands its signal to fetch, so a try past its deadline is cancelled', async () => {
+    fakeBackend({ 'auth/sign-out': { status: 204 } })
+    const controller = new AbortController()
+    await revokeSession('sess-A', controller.signal)
+    const init = vi.mocked(fetch).mock.calls[0][1]!
+    expect(init.signal).toBe(controller.signal)
+    expect(init.method).toBe('POST')
+    expect(calls[0].headers['x-synth-city-user-session']).toBe('sess-A')
+  })
+
+  it('late answers from timed-out tries change nothing for the session that follows', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    const signinRequired: string[] = []
+    const onSigninRequired = () => signinRequired.push('signin-required')
+    window.addEventListener('synth-city:signin-required', onSigninRequired)
+    try {
+      const out = signOut('sess-A')
+      await vi.advanceTimersByTimeAsync(11_000)
+      await out.ending
+      expect(isSigningOut()).toBe(false)
+      // The person signs in again, and a page read with the new session is in flight.
+      setUserSession('sess-B')
+      let release: (response: Response) => void = () => {}
+      fakeBackend({ 'factory/work-items': () => new Promise<never>((resolve) => { release = resolve as never }) as never })
+      const read = apiClient<string[]>('factory/work-items')
+      await vi.advanceTimersByTimeAsync(0)
+      // Now both timed-out tries answer: the first with a 200, the second by failing.
+      attempts[0].resolve(new Response(null, { status: 200 }))
+      attempts[1].reject(new TypeError('Failed to fetch'))
+      await vi.advanceTimersByTimeAsync(10_000)
+      vi.useRealTimers()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(isSigningOut()).toBe(false)
+      expect(signingOutEvents).toBe(2)
+      expect(getUserSession()).toBe('sess-B')
+      expect(heldRevoke).toHaveBeenCalledTimes(2)
+      release(new Response(JSON.stringify(['ok']), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      await expect(read).resolves.toEqual(['ok'])
+      fakeBackend({ 'factory/work-items': { body: [] } })
+      await apiClient('factory/work-items')
+      expect(calls[0].headers['x-synth-city-user-session']).toBe('sess-B')
+      expect(signinRequired).toEqual([])
+      expect(unhandled).toEqual([])
+      // Signing out of the new session revokes the new session, never the old one.
+      const revoked: string[] = []
+      await endSession(async (session) => { revoked.push(session); return new Response(null, { status: 204 }) })
+      expect(revoked).toEqual(['sess-B'])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      window.removeEventListener('synth-city:signin-required', onSigninRequired)
+    }
   })
 })

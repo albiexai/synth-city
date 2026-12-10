@@ -328,6 +328,7 @@ export class SignedOutError extends Error {
 export const SIGNING_OUT_EVENT = 'synth-city:signing-out'
 const SIGNOUT_WAIT_MS = 5_000
 const REVOKE_RETRY_MS = 1_000
+const REVOKE_TIMEOUT_MS = 5_000
 let signingOut = false
 let sessionGeneration = 0
 const inFlight = new Set<Promise<Response>>()
@@ -343,22 +344,43 @@ export function resetRequestTracking(): void {
 }
 
 /** POST /auth/sign-out with the session being ended. It is the one request a sign-out sends past its own barrier. */
-export function revokeSession(session: string): Promise<Response> {
+export function revokeSession(session: string, signal?: AbortSignal): Promise<Response> {
   return fetch(`${API_BASE_URL}auth/sign-out`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', [USER_SESSION_HEADER]: session },
+    signal,
   })
+}
+
+/** One revoke try, given five seconds. A try that has not answered by then is cancelled and counts as a network failure;
+ * whatever it answers later is never read, so it cannot change the barrier, the stored session or a later session. */
+async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => Promise<Response>, session: string): Promise<Response> {
+  const controller = new AbortController()
+  const sent = revoke(session, controller.signal)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new DOMException('The sign-out request did not answer in time.', 'TimeoutError'))
+    }, REVOKE_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([sent, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
  * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
  * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
  * revocation; one still pending then is answered as an ended session's request (see sendOnce). (4) The session is
- * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error or 5xx is tried
- * once more after a second. When both tries fail, the tab is still signed out and the server ends the session at its
- * idle limit. (5) Whatever happens, requests may start again at the end.
+ * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error, a 5xx or a try
+ * that does not answer within five seconds is tried once more after a second. When both tries fail, the tab is still
+ * signed out and the server ends the session at its idle limit. (5) Whatever happens, requests may start again at the
+ * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
  */
-export async function endSession(revoke: (session: string) => Promise<Response> = revokeSession): Promise<void> {
+export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
   const session = getUserSession()
   if (session === null) return
   signingOut = true
@@ -374,9 +396,9 @@ export async function endSession(revoke: (session: string) => Promise<Response> 
     clearTimeout(waited)
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        const response = await revoke(session)
+        const response = await revokeAttempt(revoke, session)
         if (response.status < 500) return
-      } catch { /* The network failed: try once more. */ }
+      } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
     }
   } finally {
