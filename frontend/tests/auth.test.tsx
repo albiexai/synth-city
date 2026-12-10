@@ -70,7 +70,7 @@ function renderCallback(query: string) {
   )
 }
 
-beforeEach(() => { setSigninEnabled(false); resetAuthState() })
+beforeEach(() => { setSigninEnabled(null); resetAuthState() })
 afterEach(() => { vi.unstubAllGlobals(); window.history.pushState({}, '', '/') })
 
 describe('the GitHub callback', () => {
@@ -108,7 +108,7 @@ describe('the GitHub callback', () => {
   })
 
   it.each([
-    ['https://evil.example/teams'], ['//evil.example/teams'], ['/\\evil.example'], ['/\t/evil.example/teams'], ['javascript:alert(1)'], ['teams'], [''],
+    ['https://evil.example/teams'], ['//evil.example/teams'], ['/\\evil.example'], ['/\t/evil.example/teams'], ['javascript:alert(1)'], ['teams'], ['/.//evil.example/x'], ['/a/..//evil.example'], [''],
   ])('an external returnTo falls back to /: %s', async (returnTo) => {
     expect(sameOriginPath(returnTo)).toBe('/')
     const { challenge } = await startedSignin(returnTo)
@@ -290,5 +290,57 @@ describe('the sign-in page', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent("Sign-in isn't set up correctly")
     const buttons = screen.getAllByRole('button').map((button) => button.textContent)
     expect(buttons.indexOf('Use the emergency key')).toBeLessThan(buttons.indexOf('Sign in with GitHub'))
+  })
+})
+
+describe('a key stored before the page knows sign-in is on', () => {
+  const denied = { status: 401, body: { detail: 'signin_required' } }
+  const withKey = (ok: Answer) => (call: Call) => call.headers['x-synth-city-operator-token'] === 'stored-key' ? ok : denied
+  const pathCalls = (path: string) => calls.filter((call) => call.path === path)
+  const startWithKey = () => { setOperatorToken('stored-key'); resetAuthState() }
+
+  it('an early read refused with signin_required is retried once with the key, and the page stays', async () => {
+    startWithKey()
+    fakeBackend({ 'auth/status': new Promise<never>(() => {}), 'factory/work-items': withKey({ body: [{ id: 1 }] }) })
+    renderAt('/work')
+    await expect(apiClient('factory/work-items')).resolves.toEqual([{ id: 1 }])
+    const [first, second] = pathCalls('factory/work-items')
+    expect(pathCalls('factory/work-items')).toHaveLength(2)
+    expect(first.headers['x-synth-city-operator-token']).toBeUndefined()
+    expect(second.headers['x-synth-city-operator-token']).toBe('stored-key')
+    expect(second.headers['x-synth-city-user-session']).toBeUndefined()
+    expect(where()).toBe('/work')
+  })
+
+  it('a read refused again after the retry is sent exactly twice, then goes to /sign-in', async () => {
+    startWithKey()
+    fakeBackend({ 'auth/status': new Promise<never>(() => {}), 'factory/work-items': denied })
+    renderAt('/work')
+    await act(async () => { await expect(apiClient('factory/work-items')).rejects.toThrow() })
+    expect(pathCalls('factory/work-items')).toHaveLength(2)
+    await waitFor(() => expect(where()).toBe('/sign-in?returnTo=%2Fwork'))
+  })
+
+  it.each([
+    ['a write (it carries the key already)', 'POST', () => startWithKey(), 'stored-key'],
+    ['an OPTIONS request (only GET and HEAD are retried)', 'OPTIONS', () => startWithKey(), undefined],
+    ['a read with no stored key', 'GET', () => resetAuthState(), undefined],
+    ['a read once sign-in is known off', 'GET', () => { startWithKey(); setSigninEnabled(false) }, undefined],
+    ['a read that sent a credential (a session)', 'GET', () => { setOperatorToken('stored-key'); setUserSession('sess-x'); resetAuthState() }, undefined],
+  ])('is never retried for %s', async (_name, method, setup, keyHeader) => {
+    setup()
+    fakeBackend({ 'auth/status': new Promise<never>(() => {}), 'agent-teams/presets': denied })
+    renderAt('/work')
+    await act(async () => { await expect(apiClient('agent-teams/presets', { method })).rejects.toThrow() })
+    expect(pathCalls('agent-teams/presets')).toHaveLength(1)
+    expect(pathCalls('agent-teams/presets')[0].headers['x-synth-city-operator-token']).toBe(keyHeader)
+  })
+
+  it('a 401 with another code is not retried', async () => {
+    startWithKey()
+    fakeBackend({ 'auth/status': new Promise<never>(() => {}), 'factory/work-items': { status: 401, body: { detail: 'operator_token_required' } } })
+    renderAt('/work')
+    await act(async () => { await expect(apiClient('factory/work-items')).rejects.toThrow() })
+    expect(pathCalls('factory/work-items')).toHaveLength(1)
   })
 })

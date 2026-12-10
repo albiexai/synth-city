@@ -26,7 +26,9 @@ export function sameOriginPath(value: string | null | undefined): string {
   if (!value || !value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) return '/'
   try {
     const url = new URL(value, window.location.origin)
-    return url.origin === window.location.origin ? `${url.pathname}${url.search}${url.hash}` : '/'
+    // Dot segments can resolve "/.//host" to the path "//host", which a browser reads as another origin.
+    if (url.origin !== window.location.origin || url.pathname.startsWith('//')) return '/'
+    return `${url.pathname}${url.search}${url.hash}`
   } catch {
     return '/'
   }
