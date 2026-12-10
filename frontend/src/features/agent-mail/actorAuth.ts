@@ -1,6 +1,5 @@
 import { API_BASE_URL } from '@/lib/constants'
-import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, notifyApiWrite } from '@/lib/api'
+import { ApiHttpError, apiFetch, notifyApiWrite } from '@/lib/api'
 import { clearSessionStorageValue, migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 
 const KEY_STORAGE_KEY = PRODUCT_STORAGE_KEYS.actorKey
@@ -35,12 +34,9 @@ function actorKey(): string {
 }
 
 async function provision(): Promise<string> {
-  const directorKey = getOperatorToken()
-  const response = await fetch(`${API_BASE_URL}external/agent-mail/actors`, {
+  // #2202: a person's own credential (their session, or the emergency key) creates the actor row.
+  const response = await apiFetch('external/agent-mail/actors', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json',
-      ...(directorKey ? { 'X-Synth-City-Operator-Token': directorKey } : {}),
-    },
     body: JSON.stringify({
       actor_key: actorKey(),
       display_name: 'Synth City UI',
@@ -90,6 +86,9 @@ export function resetActorIdentity(): void {
  * also why these calls do not go through apiClient -- it throws
  * `new Error(message)` and discards response.status (lib/api.ts:117-122), so
  * 401 could not be told apart from 403.
+ *
+ * #2202: these calls carry the actor's Bearer only, never the person's session or key. The Bearer is a credential
+ * of its own (an agent_or_user read), and a request carries one credential.
  */
 export async function actorFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const send = async (bearer: string) =>

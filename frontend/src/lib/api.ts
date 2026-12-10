@@ -256,29 +256,50 @@ async function signinRequiredRead(response: Response, method: string, sent: Reco
   return body?.detail === 'signin_required'
 }
 
-export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
+/**
+ * One request with this tab's credential, shared by apiClient and apiFetch so both behave the same (#2202): the
+ * session, or the key only when no session is stored; the one stored-key retry of a read sent before sign-in was known
+ * (#2205); and, on a final 401 that needs sign-in, the session cleared and SIGNIN_REQUIRED_EVENT sent.
+ */
+async function sendWithCredentials(endpoint: string, options?: RequestInit): Promise<Response> {
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
-    const url = `${API_BASE_URL}${endpoint}`
+  const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
-
-  try {
-    const sent = {
-      'Content-Type': 'application/json',
-      ...credentialHeaders(options?.method, endpoint),
-        ...scopeUserHeaders(),
-      ...callerHeaders(options?.headers),
-    } as Record<string, string>
-    let response = await fetch(url, { ...options, headers: sent })
-    const candidate = await signinRequiredRead(response, method, sent)
-    // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
-    // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
-    const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
-    // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
-    // user too, even if the page has moved since), which carried no credential, and adds the key alone.
-    if (key !== null) {
-      if (signinEnabled === null) setSigninEnabled(true)
-      response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
+  const sent = {
+    'Content-Type': 'application/json',
+    ...credentialHeaders(options?.method, endpoint),
+      ...scopeUserHeaders(),
+    ...callerHeaders(options?.headers),
+  } as Record<string, string>
+  let response = await fetch(url, { ...options, headers: sent })
+  const candidate = await signinRequiredRead(response, method, sent)
+  // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
+  // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
+  const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
+  // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
+  // user too, even if the page has moved since), which carried no credential, and adds the key alone.
+  if (key !== null) {
+    if (signinEnabled === null) setSigninEnabled(true)
+    response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
+  }
+  if (response.status === 401) {
+    const body: ApiError | null = await response.clone().json().catch(() => null)
+    if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail)) {
+      clearUserSession()
+      window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
+  }
+  return response
+}
+
+/** The raw Response of an API request made with this tab's credential, for a caller that reads a status or a blob. */
+export function apiFetch(endpoint: string, options?: RequestInit): Promise<Response> {
+  return sendWithCredentials(endpoint, options)
+}
+
+export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  try {
+    const response = await sendWithCredentials(endpoint, options)
 
     if (response.ok) notifyApiWrite(options?.method, endpoint)
 
@@ -291,10 +312,6 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
       const error: ApiError = await response.json().catch(() => ({
         message: `HTTP ${response.status}: ${response.statusText}`,
       }))
-      if (response.status === 401 && typeof error.detail === 'string' && SIGNIN_REQUIRED_CODES.has(error.detail)) {
-        clearUserSession()
-        window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
-      }
       throw httpError(response, error)
     }
 

@@ -35,7 +35,7 @@ Other clients on a factory with sign-in on:
 - The TUI needs the device flow, which arrives with its own step 3 work. Until then it reads with the emergency key.
 - The Android app does not work until its own sign-in milestone. It never holds the emergency key.
 
-A few pages still make their own requests and do not send the session yet, among them the plugin pages and the backup download. On a factory with sign-in on they are refused until [#2202](https://github.com/albiexai/synth-city/issues/2202) moves them to the shared credential. With sign-in off they work as before.
+Every page request carries the tab's one credential, including the plugin pages and the backup download, which is saved from the browser after a credentialed request. Three kinds of request carry a credential of their own instead and never the session: Agent Mail reads that act as the tab's Mail identity (its own Bearer), and terminal image attachments and live terminal connections (a short-lived terminal ticket).
 
 ## Sign-in session idle limit
 
