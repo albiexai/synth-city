@@ -2,7 +2,7 @@
 import asyncio
 import hashlib
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -17,7 +17,7 @@ from app.database import Base, configure_sqlite_connection, get_db
 from app.main import app
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, GithubWorkItem, MailAgentSession,
-    MailExternalActor, MailMessage, MailReceipt, MailTeamMember, TeamDirector, TeamGithubScope,
+    MailExternalActor, MailMessage, MailReceipt, MailTeamMember, TeamDirector, TeamGithubScope, UserSession,
 )
 from app.models.schemas import MailMessageCreate
 from app.services import team_directors_service as user_policy
@@ -746,21 +746,29 @@ async def test_bootstrap_unclaim_retires_the_earlier_tab_actor(client, db, tool_
 @pytest.mark.asyncio
 @pytest.mark.invariant
 @pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
-async def test_browser_provisioning_refuses_a_session_revoked_after_route_auth(client, db, tool_mail_world, monkeypatch):
-    user_id, headers = await _browser_user(db, "Revoked tab session", "member", team_id=tool_mail_world.team_ids[0])
+@pytest.mark.parametrize("session_change", ["revoked", "expired"])
+async def test_browser_provisioning_refuses_a_session_invalidated_after_route_auth(
+    client, db, tool_mail_world, monkeypatch, session_change,
+):
+    user_id, headers = await _browser_user(db, "Tab session user", "member", team_id=tool_mail_world.team_ids[0])
     await create_session(db, user_id, "browser", None)
     await db.commit()
     initial_count = await db.scalar(select(func.count()).select_from(MailExternalActor))
     provision = external_agent_mail_service.provision_browser_actor
 
-    async def revoke_before_provision(db, request, user_id, session_id, acting_user):
-        assert await revoke_session(db, session_id, owner_id=user_id)
+    async def invalidate_before_provision(db, request, user_id, session_id, acting_user):
+        if session_change == "revoked":
+            assert await revoke_session(db, session_id, owner_id=user_id)
+        else:
+            session = await db.get(UserSession, session_id)
+            assert session.user_id == user_id and session.revoked_at is None
+            session.expires_at = datetime.utcnow() - timedelta(seconds=1)
         await db.commit()
         return await provision(db, request, user_id, session_id, acting_user)
 
-    monkeypatch.setattr(external_agent_mail_service, "provision_browser_actor", revoke_before_provision)
+    monkeypatch.setattr(external_agent_mail_service, "provision_browser_actor", invalidate_before_provision)
     response = await client.post(ACTORS_PATH, headers=headers, json={
-        "actor_key": "revoked-before-provision", "display_name": "Fixture tab",
+        "actor_key": "invalidated-before-provision", "display_name": "Fixture tab",
     })
     assert response.status_code == 401
     assert response.json() == {"detail": "user_session_invalid"}
