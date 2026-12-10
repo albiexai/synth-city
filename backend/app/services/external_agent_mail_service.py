@@ -317,7 +317,14 @@ class ExternalAgentMailService:
         root_id: int,
         request: ExternalAgentMailMessageRequest,
     ) -> ExternalAgentMailSendResponse:
-        await self.thread(db, actor, root_id)
+        try:
+            await self.thread(db, actor, root_id)
+        except (ValueError, OverflowError):
+            team_ids = await agent_mail_service.lock_tool_actor_send_teams(db, actor.id)
+            await db.rollback()
+            if team_ids is not None:
+                raise PermissionError("supervisor_actor_not_bound") from None
+            raise
         return await self.send_message(
             db,
             actor,

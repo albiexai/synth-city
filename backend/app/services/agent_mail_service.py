@@ -1565,7 +1565,8 @@ class AgentMailService:
             recipients.discard(sender_member_id)
         return recipients
 
-    async def _tool_actor_send_teams(self, db: AsyncSession, actor_id: int) -> set[int] | None:
+    async def lock_tool_actor_send_teams(self, db: AsyncSession, actor_id: int) -> set[int] | None:
+        """Lock the actor's send scope. None identifies an actor without Supervisor provenance or bindings."""
         # An update takes a SQLite write lock and also serializes PostgreSQL sends
         # with changes to this actor's bindings until the receipts are committed.
         was_bound = await db.scalar(
@@ -1626,7 +1627,7 @@ class AgentMailService:
             raise ValueError("messages cannot have both sender_member_id and sender_actor_id")
         is_broadcast = request.recipient_member_id is None and request.thread_root_id is None
         tool_team_ids = (
-            await self._tool_actor_send_teams(db, sender_actor_id) if sender_actor_id is not None else None
+            await self.lock_tool_actor_send_teams(db, sender_actor_id) if sender_actor_id is not None else None
         )
         try:
             if tool_team_ids is not None and request.thread_root_id is not None:

@@ -1,13 +1,15 @@
 """External Agent Mail orchestration API behavior."""
 import asyncio
 import hashlib
+import sqlite3
 from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -18,6 +20,7 @@ from app.models.database import (
     MailExternalActor, MailMessage, MailReceipt, MailTeamMember, TeamGithubScope,
 )
 from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_team_supervisor_service import bind_supervisor
 from app.services.external_agent_mail_service import ExternalAgentMailAuthError, external_agent_mail_service
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
@@ -465,10 +468,19 @@ async def test_supervisor_tool_direct_and_thread_sends_follow_bindings(client, d
     reply_path = f"{external}/threads/{root}/replies"
     assert (await client.post(reply_path, headers=world.headers, json={"body_markdown": "Still bound"})).status_code == 200
 
+    unresolved_reply_path = f"{external}/threads/100000/replies"
+    unresolved_reply = {"body_markdown": "Unresolved reply"}
+    before = await _mail_write_counts(db)
+    wake_count = len(wake_calls)
+    _assert_scoped_send_refused(await client.post(unresolved_reply_path, headers=world.headers, json=unresolved_reply))
+    assert await _mail_write_counts(db) == before
+    assert len(wake_calls) == wake_count
+
     await _bind_roster_actor(client, world.team_ids[0], None)
     before = await _mail_write_counts(db)
     wake_count = len(wake_calls)
     _assert_scoped_send_refused(await client.post(reply_path, headers=world.headers, json={"body_markdown": "Removed"}))
+    _assert_scoped_send_refused(await client.post(unresolved_reply_path, headers=world.headers, json=unresolved_reply))
     _assert_scoped_send_refused(await client.post(f"{external}/messages", headers=world.headers, json={
         "recipient_member_id": first, "body_markdown": "Removed",
     }))
@@ -480,6 +492,44 @@ async def test_supervisor_tool_direct_and_thread_sends_follow_bindings(client, d
     assert (await client.post(f"{external}/messages", headers=_auth(tab), json={
         "recipient_member_id": second, "body_markdown": "Legacy browser",
     })).status_code == 200
+    legacy = await client.post(unresolved_reply_path, headers=_auth(tab), json=unresolved_reply)
+    assert legacy.status_code == 400
+    assert legacy.json() == {"detail": "Message 100000 not found"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_supervisor_tool_send_holds_binding_until_commit(concurrent_actor_client, monkeypatch):
+    client, sessions = concurrent_actor_client
+    async with sessions() as db:
+        preset = AgentTeamPreset(name="Mail binding serialization")
+        db.add(preset)
+        await db.flush()
+        member = await _member(db, "mail-binding", "Bound recipient")
+        member.team_preset_id = preset.id
+        preset_id, member_id = preset.id, member.id
+        await db.commit()
+    token, actor = await _actor_token(client)
+    await _bind_roster_actor(client, preset_id, actor["id"])
+    resolve_audience = agent_mail_service._message_audience
+
+    async def require_binding_fence(db, request, **kwargs):
+        # The send has read its binding snapshot and has yet to write Mail.
+        async with sessions() as binding_db:
+            await binding_db.execute(text("PRAGMA busy_timeout=0"))
+            with pytest.raises(OperationalError) as busy:
+                await bind_supervisor(binding_db, preset_id, actor_id=actor["id"],
+                                      grace_seconds=None, set_grace=False)
+            assert busy.value.orig.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+        return await resolve_audience(db, request, **kwargs)
+
+    monkeypatch.setattr(agent_mail_service, "_message_audience", require_binding_fence)
+    sent = await client.post("/api/v1/external/agent-mail/messages", headers=_auth(token), json={
+        "recipient_member_id": member_id, "body_markdown": "Scoped message during binding write",
+    })
+    assert sent.status_code == 200
+    assert [row["member_id"] for row in sent.json()["recipients"]] == [member_id]
+    await _bind_roster_actor(client, preset_id, actor["id"])
 
 
 @pytest.mark.asyncio
