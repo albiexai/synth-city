@@ -400,3 +400,34 @@ describe('the retry decision uses the state when the first read comes back (#220
     }
   })
 })
+
+describe('a retried read keeps the headers it was first sent with (#2205, V1 review 266)', () => {
+  it.each([
+    ['to a page with no scope user', '/work'],
+    ['to another scope user', '/harnesses?scope_user=bob'],
+  ])('the page moves %s while the first read is pending: the retry still carries the first scope user and the key', async (_name, moveTo) => {
+    setOperatorToken('stored-key')
+    window.history.pushState({}, '', '/harnesses?scope_user=alice')
+    let release = () => {}
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    calls = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      calls.push({ path: url.replace(/^\/api\/v1\//, ''), method: init.method ?? 'GET', headers: Object.fromEntries(new Headers(init.headers).entries()), body: undefined })
+      if (calls.length === 1) {
+        await pending
+        return new Response(JSON.stringify({ detail: 'signin_required' }), { status: 401, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify([{ id: 1 }]), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    const read = apiClient('factory/work-items')
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0].headers['x-harness-scope-user']).toBe('alice')
+    window.history.pushState({}, '', moveTo)
+    release()
+    await expect(read).resolves.toEqual([{ id: 1 }])
+    expect(calls).toHaveLength(2)
+    expect(calls[1].headers['x-harness-scope-user']).toBe('alice')
+    expect(calls[1].headers['x-synth-city-operator-token']).toBe('stored-key')
+    expect(calls[1].headers['x-synth-city-user-session']).toBeUndefined()
+  })
+})

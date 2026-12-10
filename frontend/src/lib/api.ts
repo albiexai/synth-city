@@ -260,7 +260,6 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
     const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
-  const plainHeaders = () => ({ 'Content-Type': 'application/json', ...scopeUserHeaders(), ...callerHeaders(options?.headers) })
 
   try {
     const sent = {
@@ -274,10 +273,11 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
     // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
     // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
     const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
-    // At most one retry: a single second call, never a loop, carrying the key alone.
+    // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
+    // user too, even if the page has moved since), which carried no credential, and adds the key alone.
     if (key !== null) {
       if (signinEnabled === null) setSigninEnabled(true)
-      response = await fetch(url, { ...options, headers: { ...plainHeaders(), 'X-Synth-City-Operator-Token': key } })
+      response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
     }
 
     if (response.ok) notifyApiWrite(options?.method, endpoint)
