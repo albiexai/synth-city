@@ -60,11 +60,15 @@ export function signedIn(session: string): void {
   signinRedirectSent = false
 }
 
-/** Whether the credential a request carried is still the one this tab holds (R4): an older answer never acts on a newer one. */
+/**
+ * Whether the credential a request carried is still the one this tab holds (R4): an older answer never acts on a newer
+ * one. A request that carried nothing matches only while nothing is held (V1 review 1033): its refusal never evaluated a
+ * key stored since.
+ */
 function stillStored(sent: DirectorCredential | null): boolean {
   const session = getUserSession()
   if (sent?.kind === 'session') return session === sent.token
-  return session === null && (sent === null || getOperatorToken() === sent.token)
+  return session === null && getOperatorToken() === (sent?.token ?? null)
 }
 
 // Whether this factory has sign-in on, from /auth/status: null until it is known. Until then requests go as with

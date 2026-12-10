@@ -170,6 +170,43 @@ describe('an older request never undoes a newer sign-in (R4 token equality)', ()
     expect(signinEvents).toBe(0)
   })
 
+  it.each(['POST', 'DELETE'])('an older %s refused after a newer sign-in keeps the newer session and the redirect state (V1 review 1033)', async (method) => {
+    signedIn('sess-old')
+    const answer = held<Answer>()
+    fakeFetch((session) => session === 'sess-old' ? answer.promise : { status: 401, detail: 'user_session_invalid' })
+    const older = refusal(apiClient('projects/1', { method, body: method === 'POST' ? '{}' : undefined }))
+    signedIn('sess-new')
+    answer.release({ status: 401, detail: 'user_session_invalid' })
+    const error = await older
+    // The refusal reaches the caller that sent the write, and nothing else changes.
+    expect(error).toBeInstanceOf(ApiHttpError)
+    expect((error as ApiHttpError).status).toBe(401)
+    expect(getUserSession()).toBe('sess-new')
+    expect(signinEvents).toBe(0)
+    // The redirect was not used up: a refusal of the newer session still sends this tab to sign in, once.
+    await refusal(apiClient('projects'))
+    expect(getUserSession()).toBeNull()
+    expect(signinEvents).toBe(1)
+  })
+
+  it('a late refusal of a request that carried nothing leaves a tab now using the emergency key alone (V1 review 1033)', async () => {
+    // A write: a read refused this way is retried once with the stored key (#2205), so the key itself answers it.
+    const answer = held<Answer>()
+    fakeFetch(() => answer.promise)
+    const older = refusal(apiClient('projects', { method: 'POST', body: '{}' }))
+    // The person signs in with the emergency key before the earlier credential-free read is answered.
+    setOperatorToken('emergency-key')
+    answer.release({ status: 401, detail: 'signin_required' })
+    expect(await older).toBeInstanceOf(ApiHttpError)
+    expect(signinEvents).toBe(0)
+  })
+
+  it('with nothing held, a refusal of a request that carried nothing redirects to sign in', async () => {
+    fakeFetch(() => ({ status: 401, detail: 'signin_required' }))
+    expect(await refusal(apiClient('projects'))).toBeInstanceOf(ApiHttpError)
+    expect(signinEvents).toBe(1)
+  })
+
   it('a refusal of the session this tab still holds clears it and redirects', async () => {
     setUserSession('sess-1')
     fakeFetch(() => ({ status: 401, detail: 'user_session_invalid' }))
