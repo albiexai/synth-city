@@ -7,6 +7,7 @@ import { MarketplaceManager } from '../src/features/plugins/MarketplaceManager'
 import { PluginInstallWizard } from '../src/features/plugins/PluginInstallWizard'
 import { actorFetch, resetActorToken } from '../src/features/agent-mail/actorAuth'
 import { uploadBridgeAttachment } from '../src/features/cc-bridge/api'
+import { ExportCard } from '../src/features/usage/ExportCard'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { apiDownload, apiFetch, clearUserSession, resetRequestTracking, setSigninEnabled, setUserSession } from '../src/lib/api'
 
@@ -78,6 +79,10 @@ const CALLERS: { name: string; path: string; method: string; run: () => Promise<
   { name: 'Agent Mail actor provision', path: 'external/agent-mail/actors', method: 'POST', run: async () => {
     await actorFetch('external/agent-mail/inbox').catch(() => undefined)
   } },
+  { name: 'usage export', path: 'usage/export', method: 'GET', run: async () => {
+    render(<ExportCard projectPath={null} />)
+    await userEvent.click(screen.getByRole('button', { name: /Download/ }))
+  } },
   { name: 'backup download', path: 'backup/7/download', method: 'GET', run: async () => {
     await apiDownload('backup/7/download', 'nightly.zip').catch(() => undefined)
   } },
@@ -85,6 +90,7 @@ const CALLERS: { name: string; path: string; method: string; run: () => Promise<
 
 const answers = (call: Call): Answer => {
   if (call.path === 'external/agent-mail/actors') return { body: { token: 'actor-token' } }
+  if (call.path === 'usage/export') return { body: new Blob(['date,cost']), headers: { 'Content-Disposition': 'attachment; filename="usage-daily-2026-12-10.csv"' } }
   if (call.path === 'backup/7/download') return { body: new Blob(['zip']), headers: { 'Content-Disposition': 'attachment; filename="nightly-2026.zip"' } }
   if (call.path === 'plugins/marketplace/m1/browse') return { body: { plugins: [PLUGIN] } }
   if (call.path === 'plugins/available') return { body: { plugins: [] } }
@@ -219,6 +225,24 @@ describe('the backup download (#2202)', () => {
     } finally {
       click.mockRestore()
       vi.useRealTimers()
+    }
+  })
+})
+
+describe('the usage export (#2202, V2 review 269)', () => {
+  it('saves the export under the server file name, through the credentialed request', async () => {
+    const clicks: string[] = []
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { clicks.push(this.download) })
+    try {
+      setUserSession('sess-1')
+      fakeBackend(answers)
+      render(<ExportCard projectPath={null} />)
+      await userEvent.click(screen.getByRole('button', { name: /Download/ }))
+      await waitFor(() => expect(clicks).toEqual(['usage-daily-2026-12-10.csv']))
+      const call = calls.find((c) => c.path === 'usage/export')!
+      expect(credentialsOf(call)).toEqual([SESSION])
+    } finally {
+      click.mockRestore()
     }
   })
 })

@@ -9,7 +9,7 @@ import { SignInPage } from '../src/features/auth/SignInPage'
 import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { apiClient, getUserSession, resetRequestTracking, SignedOutError, setSigninEnabled, setUserSession } from '../src/lib/api'
+import { apiClient, endSession, getUserSession, resetRequestTracking, SignedOutError, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2088 (S2-d1): the web sign-in UI. GitHub and the backend are faked at fetch; nothing here reaches a network.
 
@@ -562,5 +562,52 @@ describe('sign-out keeps its order whatever the page is doing (#2202)', () => {
     const from = calls.length
     await apiClient('factory/work-items').catch(() => undefined)
     expect(after(from)).toEqual(['GET factory/work-items'])
+  })
+})
+
+describe('a read sent before a session that sign-out then ends (#2202, V2 review 269)', () => {
+  it('is never retried with a key stored later: its answer belongs to the ended session', async () => {
+    // (a) A key is stored and sign-in is not known yet, so this read goes out with no credential.
+    setOperatorToken('stored-key')
+    let release: (response: Response) => void = () => {}
+    const held = new Promise<Response>((resolve) => { release = resolve })
+    calls = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      const path = String(url).replace(/^\/api\/v1\//, '').split('?')[0]
+      calls.push({ path, method: (init.method ?? 'GET').toUpperCase(), headers: Object.fromEntries(new Headers(init.headers).entries()), body: undefined })
+      if (path === 'factory/work-items' && calls.filter((c) => c.path === path).length === 1) return held
+      if (path === 'auth/sign-out') return new Response(null, { status: 204 })
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    const read = apiClient('factory/work-items')
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0].headers['x-synth-city-operator-token']).toBeUndefined()
+    // (b) While it is pending the person signs in, then stores a key again through a Director-key prompt.
+    clearOperatorToken()
+    setUserSession('sess-1')
+    setOperatorToken('later-key')
+    // (c) They sign out: the generation moves on, the session is cleared, the key stays.
+    const events: string[] = []
+    const listen = () => events.push('signin-required')
+    window.addEventListener('synth-city:signin-required', listen)
+    // The read is still in flight, so sign-out waits its five seconds before revoking.
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const ending = endSession()
+      await vi.advanceTimersByTimeAsync(5_100)
+      await ending
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(getUserSession()).toBeNull()
+    expect(getOperatorToken()).toBe('later-key')
+    // (d) The held read answers 401 signin_required now. Every other retry condition holds; the ended session stops it.
+    release(new Response(JSON.stringify({ detail: 'signin_required' }), { status: 401, headers: { 'Content-Type': 'application/json' } }))
+    await expect(read).rejects.toThrow()
+    window.removeEventListener('synth-city:signin-required', listen)
+    expect(calls.filter((c) => c.path === 'factory/work-items')).toHaveLength(1)
+    expect(calls.filter((c) => c.path === 'auth/sign-out')).toHaveLength(1)
+    expect(calls.some((c) => c.headers['x-synth-city-operator-token'] === 'later-key')).toBe(false)
+    expect(events).toEqual([])
   })
 })
