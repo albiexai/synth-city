@@ -35,7 +35,7 @@ curl -s "$DECK_API/external/agent-mail/members" \
   -H "Authorization: Bearer $DECK_EXTERNAL_AGENT_TOKEN"
 ```
 
-The response includes each Agent Mail participant's repo, role, charter, connection status, inbox load, `wake_state`, `wake_methods`, and current Agent Team preset/slot context when present. A repository can have multiple participants when Agent Team slots represent distinct same-repo roles.
+The response lists participants from the teams currently bound to the external actor as Supervisor. An actor without team bindings receives an empty list. Each participant entry includes its repo, role, charter, connection status, inbox load, `wake_state`, `wake_methods`, and current Agent Team preset and slot.
 
 Wake states mean:
 
