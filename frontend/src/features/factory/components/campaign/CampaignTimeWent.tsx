@@ -65,8 +65,8 @@ function share(seconds: number | null, total: number | null) {
   return formatPercent(100 * seconds / total);
 }
 
-// #2114: a table share is taken against the recorded total, also when that total is partial, and then it says so: a partial
-// total is a lower bound, and so is every share of it. A stage whose own time is unknown still has no share.
+// #2114: a table share is taken against the recorded total, also when that total is partial, and then it says so: it is a
+// partial share of the recorded time, not a bound on the true share. A stage whose own time is unknown still has no share.
 function tableShare(seconds: number | null, coverage: HealthCoverage, total: number | null, totalCoverage: HealthCoverage) {
   const value = share(coverage === "unavailable" ? null : seconds, totalCoverage === "unavailable" ? null : total);
   return value !== "—" && (coverage !== "full" || totalCoverage !== "full") ? `${value} (partial)` : value;
