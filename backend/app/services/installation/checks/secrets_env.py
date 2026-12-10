@@ -12,12 +12,13 @@ from pathlib import Path
 
 from dotenv.parser import parse_stream
 
-from app.services.installation.engine import CheckContext, Fix
+from app.services.installation.engine import CheckContext, Fix, Severity, State
 
 from . import DEDICATED, MachineCheck, Reading, read_command, resolve_tmux_socket
+from .multi_user import oauth_settings_present
 
-SECRET_VALUE_SETTINGS = ("operator_token", "github_token")
-KNOWN_SECRET_NAMES = ("OPERATOR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
+SECRET_VALUE_SETTINGS = ("operator_token", "github_token", "github_oauth_client_secret")
+KNOWN_SECRET_NAMES = ("OPERATOR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_OAUTH_CLIENT_SECRET")
 DOTENV = Path(".env")
 TMUX_SESSION_TIMEOUT_SECONDS = 20
 _VARIABLE = r"[A-Za-z_][A-Za-z0-9_]*"
@@ -201,16 +202,28 @@ async def _operator_key_file(ctx: CheckContext) -> Reading:
         return Reading("unknown", "The backend settings file ownership or contents could not be read")
 
 
+class _OperatorKeyCheck(MachineCheck):
+    def severity(self, ctx: CheckContext) -> Severity:
+        if oauth_settings_present(ctx.settings):
+            return "required"
+        return super().severity(ctx)
+
+
 async def _operator_key_present(ctx: CheckContext) -> Reading:
     if ctx.settings.operator_token.strip():
         return Reading("pass", "An operator key is configured")
-    state = "fail" if ctx.layout.layout.mode == "dedicated" else "warn"
+    state: State = "fail" if _OPERATOR_KEY_CHECK.severity(ctx) == "required" else "warn"
     return Reading(state, "No operator key is configured")
+
+
+_OPERATOR_KEY_CHECK = _OperatorKeyCheck(
+    "users.operator_key_present", _operator_key_present, frozenset({"mode"}), required_modes=DEDICATED,
+)
 
 
 CHECKS = (
     MachineCheck("secrets.operator_key_file", _operator_key_file, frozenset({"mode", "controller_user"}),
                  required_modes=DEDICATED),
     MachineCheck("secrets.env_credentials", _credentials),
-    MachineCheck("users.operator_key_present", _operator_key_present, frozenset({"mode"}), required_modes=DEDICATED),
+    _OPERATOR_KEY_CHECK,
 )
