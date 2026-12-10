@@ -236,8 +236,7 @@ async def list_external_agent_mail_members(
     actor: MailExternalActor = Depends(external_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    _ = actor
-    return await external_agent_mail_service.list_members(db)
+    return await external_agent_mail_service.list_members(db, actor_id=actor.id)
 
 
 @router.post("/messages", response_model=ExternalAgentMailSendResponse)

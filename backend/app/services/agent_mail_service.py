@@ -1043,17 +1043,24 @@ class AgentMailService:
             }
         return context
 
-    async def list_team(self, db: AsyncSession, *, team_preset_id: int | None = None) -> List[MailMemberResponse]:
+    async def list_team(
+        self, db: AsyncSession, *, team_preset_id: int | None = None, supervisor_actor_id: int | None = None,
+    ) -> List[MailMemberResponse]:
         from app.services.agent_status_service import agent_status_service
 
         now = datetime.utcnow()
         member_query = select(MailTeamMember)
         session_query = select(MailAgentSession)
+        team_filters = []
         if team_preset_id is not None:
-            team_filter = MailTeamMember.team_preset_id == team_preset_id
-            member_query = member_query.where(team_filter)
+            team_filters.append(MailTeamMember.team_preset_id == team_preset_id)
+        if supervisor_actor_id is not None:
+            bound_teams = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == supervisor_actor_id)
+            team_filters.append(MailTeamMember.team_preset_id.in_(bound_teams))
+        if team_filters:
+            member_query = member_query.where(*team_filters)
             session_query = session_query.where(
-                MailAgentSession.member_id.in_(select(MailTeamMember.id).where(team_filter))
+                MailAgentSession.member_id.in_(member_query.with_only_columns(MailTeamMember.id))
             )
         members = (await db.execute(member_query)).scalars().all()
         display_statuses = await agent_status_service.for_members(db, members)

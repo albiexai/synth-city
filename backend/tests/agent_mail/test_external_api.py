@@ -74,7 +74,17 @@ def _auth(token):
 
 
 ACTORS_PATH = "/api/v1/external/agent-mail/actors"
+MEMBERS_PATH = "/api/v1/external/agent-mail/members"
 DIRECTOR_HEADERS = {"X-Synth-City-Operator-Token": "test-director-key"}
+
+
+async def _bind_roster_actor(client, preset_id, actor_id):
+    response = await client.put(
+        f"/api/v1/agent-teams/presets/{preset_id}/supervisor",
+        headers=DIRECTOR_HEADERS,
+        json={"actor_id": actor_id},
+    )
+    assert response.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -309,21 +319,63 @@ async def test_external_actor_registration_and_auth(client, db):
 
     assert actor["display_name"] == "OpenClaw"
 
-    unauthenticated = await client.get("/api/v1/external/agent-mail/members")
+    unauthenticated = await client.get(MEMBERS_PATH)
     assert unauthenticated.status_code == 401
 
-    resp = await client.get("/api/v1/external/agent-mail/members", headers=_auth(token))
+    resp = await client.get(MEMBERS_PATH, headers=_auth(token))
     assert resp.status_code == 200
-    members = resp.json()["members"]
-    assert members[0]["display_name"] == "alpha"
-    assert "wake_state" in members[0]
-    assert members[0]["agent_status"]["session_state"] == "offline"
-    assert members[0]["agent_status"]["wake_state"] == "cannot_wake"
-    assert members[0]["agent_status"]["wake_reason"] == "wake_target_unbound"
+    assert resp.json()["members"] == []
 
     me = await client.get("/api/v1/external/agent-mail/actors/me", headers=_auth(token))
     assert me.status_code == 200
     assert me.json()["actor_key"] == "openclaw"
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_external_actor_roster_follows_current_team_bindings(client, db):
+    first = AgentTeamPreset(name="First roster team")
+    second = AgentTeamPreset(name="Second roster team")
+    db.add_all([first, second])
+    await db.flush()
+    members = []
+    for preset in (first, second):
+        slot = AgentTeamSlot(
+            preset_id=preset.id, position=0, display_name=preset.name, provider="codex-cli",
+            repo_id="shared-roster-repo", repo_path="/tmp/shared-roster", repo_name="shared-roster",
+        )
+        db.add(slot)
+        await db.flush()
+        members.append(await agent_mail_service.get_or_create_slot_member(db, slot))
+    first_member, second_member = members
+    standalone = await _member(db, "standalone-roster-repo", "Standalone participant")
+    token, actor = await _actor_token(client)
+
+    await _bind_roster_actor(client, first.id, actor["id"])
+    response = await client.get(MEMBERS_PATH, headers=_auth(token))
+    assert response.status_code == 200
+    visible = response.json()["members"]
+    assert [member["id"] for member in visible] == [first_member.id]
+    assert visible[0]["team_preset_id"] == first.id
+    assert visible[0]["agent_status"]["session_state"] == "offline"
+    assert visible[0]["agent_status"]["wake_state"] == "cannot_wake"
+    assert visible[0]["agent_status"]["wake_reason"] == "wake_target_unbound"
+
+    await _bind_roster_actor(client, second.id, actor["id"])
+    response = await client.get(MEMBERS_PATH, headers=_auth(token))
+    assert response.status_code == 200
+    assert {member["id"] for member in response.json()["members"]} == {first_member.id, second_member.id}
+
+    await _bind_roster_actor(client, first.id, None)
+    response = await client.get(MEMBERS_PATH, headers=_auth(token))
+    assert response.status_code == 200
+    assert [member["id"] for member in response.json()["members"]] == [second_member.id]
+
+    operator_roster = await client.get("/api/v1/agent-mail/team?sync=false", headers=DIRECTOR_HEADERS)
+    assert operator_roster.status_code == 200
+    assert {member["id"] for member in operator_roster.json()["members"]} == {
+        first_member.id, second_member.id, standalone.id,
+    }
 
 
 @pytest.mark.asyncio
@@ -501,7 +553,7 @@ async def test_external_delivery_reports_non_tmux_agent_as_delivered_waiting(cli
     assert body["recipients"][0]["wake_state"] == "delivered_waiting"
     assert body["recipients"][0]["wake_attempted"] is False
     assert body["recipients"][0]["wake_succeeded"] is False
-    roster = await client.get("/api/v1/external/agent-mail/members", headers=_auth(token))
+    roster = await client.get("/api/v1/agent-mail/team?sync=false", headers=DIRECTOR_HEADERS)
     member = next(m for m in roster.json()["members"] if m["id"] == recipient.id)
     assert member["agent_status"]["session_state"] == "online"
     assert member["agent_status"]["wake_state"] == "cannot_wake"
@@ -574,8 +626,9 @@ async def test_external_delivery_reports_tmux_wake_success(
     monkeypatch.setattr("app.services.agent_mail_service.subprocess.run", fake_run)
     monkeypatch.setattr("app.services.agent_mail_service.time.sleep", lambda delay: None)
 
-    token, _ = await _actor_token(client)
-    members = await client.get("/api/v1/external/agent-mail/members", headers=_auth(token))
+    token, actor = await _actor_token(client)
+    await _bind_roster_actor(client, preset.id, actor["id"])
+    members = await client.get(MEMBERS_PATH, headers=_auth(token))
     recipient_id = members.json()["members"][0]["id"]
 
     resp = await client.post(
