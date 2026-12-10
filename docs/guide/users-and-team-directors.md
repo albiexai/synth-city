@@ -24,7 +24,7 @@ With sign-in on, a page opened without a credential goes to the sign-in page.
 
 - **Sign in with GitHub** uses the GitHub account an admin added for you. GitHub sends the browser back to `/auth/callback`, which removes the code from the address bar before it does anything else. The tab keeps its own PKCE verifier and a random value for each sign-in, and it refuses a callback that it did not start.
 - The session is kept in this browser tab only (`sessionStorage`); there are no cookies. A new tab, including one a page opens for you, signs in again.
-- The header shows your login and role, with **Sign out**. Signing out ends the session on the server and in the tab. When a session ends for another reason (it expired, or an admin removed you or ended it), the next page shows "You've been signed out", and signing in again returns you to that page.
+- The header shows your login and role, with **Sign out**. Signing out ends the session on the server and in the tab. If the server cannot be reached, or does not answer within a few seconds, the tab is signed out anyway and the server ends the session at its idle limit (see below). When a session ends for another reason (it expired, or an admin removed you or ended it), the next page shows "You've been signed out", and signing in again returns you to that page.
 - **This GitHub account is not admitted** means no admin has added that account. Ask an admin to add you on the Users page. **Sign in with a different account** asks GitHub to let you pick another account.
 - **GitHub didn't answer:** try again in a minute, or use the emergency key. **Sign-in isn't set up correctly:** an admin checks the GitHub OAuth app settings; the Installation page shows what is wrong.
 
@@ -35,7 +35,7 @@ Other clients on a factory with sign-in on:
 - The TUI needs the device flow, which arrives with its own step 3 work. Until then it reads with the emergency key.
 - The Android app does not work until its own sign-in milestone. It never holds the emergency key.
 
-A few pages still make their own requests and do not send the session yet, among them the plugin pages and the backup download. On a factory with sign-in on they are refused until [#2202](https://github.com/albiexai/synth-city/issues/2202) moves them to the shared credential. With sign-in off they work as before.
+Every page request carries the tab's one credential, including the plugin pages and the backup download, which is saved from the browser after a credentialed request. Three kinds of request carry a credential of their own instead and never the session: Agent Mail reads that act as the tab's Mail identity (its own Bearer), and terminal image attachments and live terminal connections (a short-lived terminal ticket).
 
 ## Sign-in session idle limit
 

@@ -56,7 +56,7 @@ The instance refuses to start (exit status 2) when:
 
 ### Ports and run identity
 
-`playwright.config.ts` chooses two free ports for each run: `E2E_PORT` for the instance and `E2E_ISOLATION_PORT` for the second instance in `g0/isolation.spec.ts`. It also makes a random run token, `E2E_RUN_TOKEN`. So several runs on one host do not collide. Set `E2E_PORT` or `E2E_ISOLATION_PORT` to choose a port yourself.
+`playwright.config.ts` chooses two free ports for each run: `E2E_PORT` for the instance and `E2E_ISOLATION_PORT` for a second instance, started by `g0/isolation.spec.ts` and by `lane-f/signin.spec.ts` (a sign-in instance with `E2E_SIGNIN=1`). The run has one worker, so the two never use the port at the same time; each stops only the process it started. It also makes a random run token, `E2E_RUN_TOKEN`. So several runs on one host do not collide. Set `E2E_PORT` or `E2E_ISOLATION_PORT` to choose a port yourself.
 
 Before the first journey, the guard fixture reads `/health` and refuses to run when the server is not a Deck test instance, or when it reports another run token. A run therefore never tests another agent's instance. The refusal message shows neither the token nor the root. Teardown stops the instance, so both ports are free again.
 

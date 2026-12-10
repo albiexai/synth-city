@@ -20,6 +20,8 @@ import type {
 
 const BASE = 'agent-bridge'
 
+// #2202: an attachment request carries its terminal ticket only, never the person's session or key. The ticket is the
+// credential for these routes (ticket class), and a request carries one credential.
 async function attachmentRequest<T>(
   endpoint: string,
   target: string,
