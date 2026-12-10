@@ -28,7 +28,7 @@ export function SessionHeader() {
       refreshCredentials()
     }
     return (
-      <div role="group" aria-label={`Signed in as ${login}, ${me.role}`} className="flex min-w-0 items-center gap-2">
+      <div role="group" aria-label={`Signed in as ${login}, ${me.role}`} className="flex shrink-0 items-center gap-2 sm:min-w-0 sm:shrink">
         <span aria-hidden="true" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-semibold text-primary">
           {initials(login)}
         </span>
@@ -46,7 +46,7 @@ export function SessionHeader() {
 
   if (!session && key) {
     return (
-      <div role="group" aria-label="Using the emergency key" className="flex min-w-0 items-center gap-2">
+      <div role="group" aria-label="Using the emergency key" className="flex shrink-0 items-center gap-2 sm:min-w-0 sm:shrink">
         <span className="hidden min-w-0 items-center gap-1.5 truncate text-sm text-muted-foreground sm:inline-flex">
           <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           Emergency key · actions audited as such

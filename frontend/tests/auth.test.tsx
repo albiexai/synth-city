@@ -548,7 +548,7 @@ describe('sign-out keeps its order whatever the page is doing (#2202)', () => {
     ['a network error, then a 2xx', ['network', 204], 2],
     ['two failures', [503, 'network'], 2],
     ['a 401 (the session had already ended)', [401], 1],
-  ] as const)('the revoke answers %s: %i tries, the tab is signed out, and requests start again', async (_name, answers, tries) => {
+  ] as const)('the revoke answers %s: the tab is signed out after the expected tries, and requests start again', async (_name, answers, tries) => {
     let n = 0
     await signedInOnTeams({ 'auth/sign-out': () => {
       const answer = answers[Math.min(n++, answers.length - 1)]

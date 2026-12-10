@@ -112,6 +112,9 @@ test('@active sign in with GitHub, see the Teams page and sign out (an admin, de
 })
 
 test('@active sign in with GitHub, see the Teams page and sign out (a member, 390 px)', async ({ page, guard }) => {
+  // A member is refused the launch options, an admin read, which the Teams page asks for whoever signs in. Which
+  // controls a member sees is step 3's work; the refusal is the server's answer here.
+  guard.expectStatus('GET', /\/api\/v1\/providers\/[a-z-]+\/launch-options$/, 403)
   await page.setViewportSize({ width: 390, height: 844 })
   await signInAndOut(page, guard, 'E2E Member', 'e2e-member', 'member')
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
