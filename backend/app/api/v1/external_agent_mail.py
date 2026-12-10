@@ -6,7 +6,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Re
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import enforce_director_access_path, operator_audit_actor, operator_write_context, require_operator
+from app.api.v1.deps import (
+    enforce_director_access_path, operator_audit_actor, operator_write_context, require_operator,
+    route_authority_identity,
+)
 from app.database import get_db
 from app.models.database import MailExternalActor
 from app.models.schemas import (
@@ -27,6 +30,7 @@ from app.models.schemas import (
     SupervisorCheckinRequest,
     SupervisorReportObservation,
 )
+from app.services.agent_mail_service import ActorSendScopeError
 from app.services.external_agent_mail_service import (
     ExternalAgentMailAuthError,
     ExternalAgentMailCredentialError,
@@ -37,6 +41,7 @@ from app.services.factory_audit_service import AuditWriteError
 from app.services import campaign_pace_service as pace
 from app.services.campaign_pace_catalog import Submission
 from app.services.mail_redaction import redact_lease_thread
+from app.services.principal import Principal
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
 
 from app.services.github_coordination_service import CoordinationError
@@ -88,6 +93,11 @@ def _rate_limit_response(exc: ExternalAgentMailRateLimitError) -> HTTPException:
     )
 
 
+def _send_refusal(exc: PermissionError) -> HTTPException:
+    code = str(exc) if isinstance(exc, ActorSendScopeError) else "supervisor_actor_not_bound"
+    return HTTPException(status_code=403, detail=code)
+
+
 async def _change_actor_credential(
     db: AsyncSession, actor_id: int, action: Literal["revoke", "rotate", "restore"],
     write_context: dict, profile_request: MailExternalActorCreate | None = None,
@@ -114,22 +124,29 @@ async def create_external_actor(
     db: AsyncSession = Depends(get_db),
     write_context: dict = Depends(operator_write_context),
 ):
-    """Preserve local registration while requiring direct authority for any existing key."""
-    if not _is_loopback_request(request):
-        raise HTTPException(status_code=403, detail="External actor tokens can only be created locally")
+    """Provision a tab for the verified user or register through the local operator path."""
     response.headers["Cache-Control"] = "no-store"
-    actor_id = await external_agent_mail_service.actor_id_for_key(db, actor_request.actor_key)
-    if actor_id is not None:
-        await enforce_director_access_path(db, write_context, operator_token=x_synth_city_operator_token,
-                                           source="director_action.create_external_actor")
-        await require_operator(x_synth_city_operator_token)
-        return await _change_actor_credential(db, actor_id, "rotate", write_context, actor_request)
     try:
+        principal = route_authority_identity(request)
+        if isinstance(principal, Principal) and principal.credential == "session":
+            return await external_agent_mail_service.provision_browser_actor(
+                db, actor_request, principal.user_id, operator_audit_actor(write_context),
+            )
+        if not _is_loopback_request(request):
+            raise HTTPException(status_code=403, detail="External actor tokens can only be created locally")
+        actor_id = await external_agent_mail_service.actor_id_for_key(db, actor_request.actor_key)
+        if actor_id is not None:
+            await enforce_director_access_path(db, write_context, operator_token=x_synth_city_operator_token,
+                                               source="director_action.create_external_actor")
+            await require_operator(x_synth_city_operator_token)
+            return await _change_actor_credential(db, actor_id, "rotate", write_context, actor_request)
         return await external_agent_mail_service.create_actor(db, actor_request)
     except ExternalAgentMailCredentialError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except SqliteBusyExhausted as exc:
         raise HTTPException(status_code=503, detail="external_actor_busy") from exc
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail="external_actor_audit_unavailable") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -248,7 +265,7 @@ async def send_external_agent_mail_message(
     try:
         return await external_agent_mail_service.send_direct_message(db, actor, request)
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
+        raise _send_refusal(exc) from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:
@@ -295,7 +312,7 @@ async def send_external_agent_mail_broadcast(
     try:
         return await external_agent_mail_service.send_broadcast(db, actor, request)
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
+        raise _send_refusal(exc) from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:
@@ -311,7 +328,7 @@ async def send_external_agent_mail_context_request(
     try:
         return await external_agent_mail_service.send_context_request(db, actor, request)
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
+        raise _send_refusal(exc) from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:
@@ -327,7 +344,7 @@ async def send_external_agent_mail_handoff(
     try:
         return await external_agent_mail_service.send_handoff(db, actor, request)
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
+        raise _send_refusal(exc) from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:
@@ -344,7 +361,7 @@ async def reply_external_agent_mail_thread(
     try:
         return await external_agent_mail_service.reply_in_thread(db, actor, message_id, request)
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
+        raise _send_refusal(exc) from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:

@@ -949,6 +949,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     for column, sql_type in (
         ("revoked_at", "DATETIME"), ("revoked_by", "VARCHAR"),
         ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
+        ("browser_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
     ):
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
@@ -1600,6 +1601,10 @@ async def init_db() -> None:
                 await conn.execute(text(
                     "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
                     "was_bound_as_supervisor BOOLEAN DEFAULT FALSE NOT NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
+                    "browser_user_id INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"
                 ))
                 await _backfill_supervisor_mail_actor_provenance(conn)
                 await conn.execute(text(

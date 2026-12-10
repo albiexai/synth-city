@@ -29,8 +29,9 @@ from app.models.schemas import (
 )
 from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service
 from app.services.sqlite_busy_retry import retry_when_busy
+from app.services.user_sessions import signin_enabled
 
 ACTOR_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{2,80}$")
 EXTERNAL_RATE_LIMIT_MAX_MESSAGES = 30
@@ -97,13 +98,15 @@ class ExternalAgentMailService:
     async def actor_id_for_key(self, db: AsyncSession, key: str) -> int | None:
         return await db.scalar(select(MailExternalActor.id).where(MailExternalActor.actor_key == key.strip()))
 
-    async def create_actor(self, db: AsyncSession, request: MailExternalActorCreate) -> MailExternalActorCreateResponse:
+    async def create_actor(
+        self, db: AsyncSession, request: MailExternalActorCreate, *, browser_user_id: int | None = None,
+    ) -> MailExternalActorCreateResponse:
         """Insert a fresh identity. A competing insert never grants rotation authority."""
         profile = self._actor_profile(request)
         token = secrets.token_urlsafe(32)
 
         async def insert_actor():
-            actor = MailExternalActor(**profile, token_hash=self._hash_token(token))
+            actor = MailExternalActor(**profile, token_hash=self._hash_token(token), browser_user_id=browser_user_id)
             db.add(actor)
             await db.flush()
             return actor
@@ -119,15 +122,36 @@ class ExternalAgentMailService:
         await db.commit()
         return response
 
+    async def provision_browser_actor(
+        self, db: AsyncSession, request: MailExternalActorCreate, user_id: int, acting_user: dict,
+    ) -> MailExternalActorCreateResponse:
+        tab_key = self._actor_profile(request)["actor_key"]
+        actor_key = f"browser-{hashlib.sha256(f'{user_id}:{tab_key}'.encode()).hexdigest()}"
+        profile = request.model_copy(update={"actor_key": actor_key})
+        actor_id = await self.actor_id_for_key(db, actor_key)
+        if actor_id is None:
+            try:
+                return await self.create_actor(db, profile, browser_user_id=user_id)
+            except ExternalAgentMailCredentialError as exc:
+                if exc.code != "external_actor_key_exists":
+                    raise
+                actor_id = await self.actor_id_for_key(db, actor_key)
+                if actor_id is None:
+                    raise
+        return await self.change_actor_credential(db, actor_id, "rotate", acting_user, profile, browser_user_id=user_id)
+
     async def change_actor_credential(
         self, db: AsyncSession, actor_id: int, action: Literal["revoke", "rotate", "restore"],
         director: dict, profile_request: MailExternalActorCreate | None = None,
+        *, browser_user_id: int | None = None,
     ) -> MailExternalActorResponse | MailExternalActorCreateResponse:
         now = datetime.utcnow()
         restore = action == "restore"
         revoke = action == "revoke"
         conditions = [MailExternalActor.id == actor_id,
                       MailExternalActor.revoked_at.is_not(None) if restore else MailExternalActor.revoked_at.is_(None)]
+        if browser_user_id is not None:
+            conditions.append(MailExternalActor.browser_user_id == browser_user_id)
         values = self._actor_profile(profile_request) if profile_request is not None else {}
         if profile_request is not None:
             conditions.append(MailExternalActor.actor_key == values.pop("actor_key"))
@@ -319,11 +343,13 @@ class ExternalAgentMailService:
     ) -> ExternalAgentMailSendResponse:
         try:
             await self.thread(db, actor, root_id)
-        except (ValueError, OverflowError):
-            team_ids = await agent_mail_service.lock_tool_actor_send_teams(db, actor.id)
+        except (PermissionError, ValueError, OverflowError) as exc:
+            if isinstance(exc, PermissionError) and not signin_enabled():
+                raise
+            send_scope = await agent_mail_service.lock_actor_send_scope(db, actor.id)
             await db.rollback()
-            if team_ids is not None:
-                raise PermissionError("supervisor_actor_not_bound") from None
+            if send_scope is not None:
+                raise ActorSendScopeError(send_scope.refusal_code) from None
             raise
         return await self.send_message(
             db,

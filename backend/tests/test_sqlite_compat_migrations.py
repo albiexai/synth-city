@@ -1206,12 +1206,12 @@ async def test_legacy_external_actor_credentials_are_preserved_on_migration():
             await conn.run_sync(AgentTeamSlot.__table__.create, checkfirst=True)
             await conn.execute(text("INSERT INTO agent_team_presets VALUES (1, 1)"))
             row = text(
-                "SELECT token_hash, revoked_at, revoked_by, was_bound_as_supervisor "
+                "SELECT token_hash, revoked_at, revoked_by, was_bound_as_supervisor, browser_user_id "
                 "FROM mail_external_actors ORDER BY id"
             )
             await _run_sqlite_compat_migrations(conn)
             assert (await conn.execute(row)).all() == [
-                ("fixture-digest", None, None, 1), ("other-fixture-digest", None, None, 0),
+                ("fixture-digest", None, None, 1, None), ("other-fixture-digest", None, None, 0, None),
             ]
             await conn.execute(text("UPDATE agent_team_presets SET supervisor_actor_id=NULL"))
             await conn.execute(text(
@@ -1220,8 +1220,8 @@ async def test_legacy_external_actor_credentials_are_preserved_on_migration():
             ))
             await _run_sqlite_compat_migrations(conn)
             assert (await conn.execute(row)).all() == [
-                ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator", 1),
-                ("other-fixture-digest", None, None, 0),
+                ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator", 1, None),
+                ("other-fixture-digest", None, None, 0, None),
             ]
     finally:
         await engine.dispose()
