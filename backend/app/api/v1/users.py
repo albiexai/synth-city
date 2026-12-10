@@ -59,6 +59,10 @@ class UserProfileRead(UserRead):
     last_signed_in_at: datetime | None
 
 
+class UserDirectoryRead(UserProfileRead):
+    directed_preset_ids: list[int]
+
+
 class BootstrapClaimRead(BaseModel):
     github_login: str
     github_user_id: int | None
@@ -123,11 +127,18 @@ async def _resolve_claim(payload: GithubClaim, *, enabled: bool) -> GithubUserPr
     return await _lookup_login(payload.github_login, payload.github_user_id)
 
 
-@router.get("/users", response_model=list[UserProfileRead])
+@router.get("/users", response_model=list[UserDirectoryRead])
 async def list_users(request: Request, response: Response, db: Database):
     response.headers["Cache-Control"] = "no-store"
     admin = await _can_read_last_signin(request, db)
-    return [_user_profile(user, admin=admin) for user in await users.list_users(db)]
+    assignments = await users.list_directed_preset_ids_by_user(db)
+    return [
+        UserDirectoryRead(
+            **_user_profile(user, admin=admin).model_dump(),
+            directed_preset_ids=assignments.get(user.id, []),
+        )
+        for user in await users.list_users(db)
+    ]
 
 
 @router.get("/users/github/{login}", dependencies=[Depends(require_signin_configured), Depends(require_admin())])

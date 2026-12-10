@@ -12,6 +12,7 @@ from app.api.v1.deps import require_route_authority, route_principal
 from app.database import get_db
 from app.models.database import FactoryUser, UserSession
 from app.services.principal import Principal
+from app.services.team_directors_service import list_directed_preset_ids
 from app.services.user_sessions import SessionClient, device_flow_enabled, revoke_session, signin_enabled
 
 router = APIRouter(prefix="/auth")
@@ -35,8 +36,20 @@ class UserIdentity(BaseModel):
     display_name: str
     role: Literal["admin", "member"]
     credential: Literal["emergency_key", "session"]
-    directed_preset_ids: list[int]
+    directed_preset_ids: list[int] | Literal["all"]
     github_avatar_url: str | None
+
+
+async def read_user_identity(
+    db: AsyncSession, user: FactoryUser, credential: Literal["emergency_key", "session"] = "session",
+) -> UserIdentity:
+    emergency = credential == "emergency_key"
+    return UserIdentity(
+        user_id=user.id, github_login=user.github_login, display_name=user.display_name,
+        role="admin" if emergency else user.role, credential=credential,
+        directed_preset_ids="all" if emergency else await list_directed_preset_ids(db, user.id),
+        github_avatar_url=user.github_avatar_url,
+    )
 
 
 class SessionRead(BaseModel):
@@ -61,11 +74,7 @@ async def auth_me(principal: UserPrincipal, db: Database):
     user = await db.get(FactoryUser, principal.user_id)
     if user is None:
         raise HTTPException(401, detail="user_session_invalid")
-    return UserIdentity(
-        user_id=user.id, github_login=user.github_login, display_name=user.display_name,
-        role=principal.role, credential=principal.credential, directed_preset_ids=[],
-        github_avatar_url=user.github_avatar_url,
-    )
+    return await read_user_identity(db, user, principal.credential)
 
 
 @protected.post("/sign-out", status_code=204)

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth_sessions import UserIdentity
+from app.api.v1.auth_sessions import UserIdentity, read_user_identity
 from app.database import get_db
 from app.services.github_device_signin import DeviceProgress, poll_device_signin, start_device_signin
 from app.services.github_signin import SigninError
@@ -60,10 +60,4 @@ async def poll(request: Request, response: Response, db: Database) -> DeviceSess
         return {"status": result.status}
 
     session_token, user = result
-    return DeviceSession(
-        session_token=session_token,
-        user=UserIdentity(
-            user_id=user.id, github_login=user.github_login, display_name=user.display_name,
-            role=user.role, credential="session", directed_preset_ids=[], github_avatar_url=user.github_avatar_url,
-        ),
-    )
+    return DeviceSession(session_token=session_token, user=await read_user_identity(db, user))

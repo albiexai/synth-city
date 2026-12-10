@@ -124,9 +124,18 @@ export function buildEndpoint(
   return queryString ? `${endpoint}?${queryString}` : endpoint;
 }
 
+interface StructuredApiErrorDetail {
+  message?: string
+  block_code?: string
+  code?: string
+  msg?: string
+  proven_non_write?: boolean
+  [key: string]: unknown
+}
+
 export interface ApiError {
   message?: string
-  detail?: string | { message?: string; block_code?: string; code?: string; msg?: string; proven_non_write?: boolean } | Array<{ msg?: string }>
+  detail?: string | StructuredApiErrorDetail | Array<{ msg?: string }>
 }
 
 const operatorErrorMessages: Record<string, string> = {
@@ -181,8 +190,12 @@ export class ApiHttpError extends Error {
   readonly provenNonWrite?: boolean
   /** A plain string `detail`, such as `not_admitted`: the refusal code itself, before it becomes a message. */
   readonly detailCode?: string
+  readonly detail?: ApiError['detail']
 
-  constructor(message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean, detailCode?: string) {
+  constructor(
+    message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean,
+    detailCode?: string, detail?: ApiError['detail'],
+  ) {
     super(message)
     this.name = 'ApiHttpError'
     this.status = status
@@ -190,6 +203,7 @@ export class ApiHttpError extends Error {
     this.code = code
     this.provenNonWrite = provenNonWrite
     this.detailCode = detailCode
+    this.detail = detail
   }
 }
 
@@ -205,12 +219,11 @@ export function keyWasRefused(error: unknown, sent: DirectorCredential | null | 
 
 function httpError(response: Response, body: ApiError): ApiHttpError {
   const detail = body.detail
-  const blockCode = detail && !Array.isArray(detail) && typeof detail === 'object'
-    ? detail.block_code
-    : undefined
-  return new ApiHttpError(apiErrorMessage(body), response.status, blockCode, detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.code : undefined,
-    detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.proven_non_write : undefined,
-    typeof detail === 'string' ? detail : undefined)
+  const structured = detail && !Array.isArray(detail) && typeof detail === 'object' ? detail : undefined
+  return new ApiHttpError(
+    apiErrorMessage(body), response.status, structured?.block_code, structured?.code, structured?.proven_non_write,
+    typeof detail === 'string' ? detail : undefined, detail,
+  )
 }
 
 /**

@@ -8,7 +8,7 @@ export type UserIdentity = {
   display_name: string
   role: 'admin' | 'member'
   credential: 'emergency_key' | 'session'
-  directed_preset_ids: number[]
+  directed_preset_ids: number[] | 'all'
   github_avatar_url: string | null
 }
 

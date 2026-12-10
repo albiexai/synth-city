@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth_sessions import UserIdentity, require_signin_configured
+from app.api.v1.auth_sessions import UserIdentity, read_user_identity, require_signin_configured
 from app.database import get_db
 from app.services.factory_audit_service import record_observation
 from app.services.github_device_signin import SigninStartLimiter
@@ -70,10 +70,4 @@ async def complete(request: Request, db: Annotated[AsyncSession, Depends(get_db)
             action_outcome="rejected", sanitized_reason=reason,
         )
         raise HTTPException(exc.status, detail=exc.code) from None
-    return WebSession(
-        session_token=session_token,
-        user=UserIdentity(
-            user_id=user.id, github_login=user.github_login, display_name=user.display_name,
-            role=user.role, credential="session", directed_preset_ids=[], github_avatar_url=user.github_avatar_url,
-        ),
-    )
+    return WebSession(session_token=session_token, user=await read_user_identity(db, user))

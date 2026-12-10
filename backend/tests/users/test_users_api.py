@@ -75,6 +75,14 @@ async def seed_user(db, login, role="member", *, bootstrap=False):
     return user
 
 
+async def seed_directed_team(db, name, user_id):
+    team = AgentTeamPreset(name=name)
+    db.add(team)
+    await db.flush()
+    db.add(TeamDirector(preset_id=team.id, user_id=user_id))
+    return team.id
+
+
 async def policy_events(db):
     return (await db.scalars(
         select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "policy_change")
@@ -101,7 +109,7 @@ async def test_active_user_lifecycle_and_audit(user_client, user_store):
 
     listing = await user_client.get(USERS)
     assert listing.status_code == 200
-    assert user in listing.json()
+    assert {**user, "directed_preset_ids": []} in listing.json()
     assert sum(entry["is_bootstrap"] for entry in listing.json()) == 1
 
     patched = await user_client.patch(f"{USERS}/{user_id}", headers=OPERATOR,
@@ -118,6 +126,22 @@ async def test_active_user_lifecycle_and_audit(user_client, user_store):
         for entry in audit:
             assert (entry.actor_kind, entry.via, entry.team_preset_id) == ("operator", "api", None)
             assert f"user {user_id}." in entry.sanitized_reason
+
+
+async def test_users_lists_each_users_directed_presets(user_client, user_store):
+    async with user_store.begin() as db:
+        first = await seed_user(db, "first", role="admin")
+        second = await seed_user(db, "second")
+        first_team = await seed_directed_team(db, "first team", first.id)
+        second_team = await seed_directed_team(db, "second team", second.id)
+        shared_team = await seed_directed_team(db, "shared team", first.id)
+        db.add(TeamDirector(preset_id=shared_team, user_id=second.id))
+
+    response = await user_client.get(USERS, headers=OPERATOR)
+    assert response.status_code == 200
+    assignments = {row["id"]: row["directed_preset_ids"] for row in response.json()}
+    assert assignments[first.id] == [first_team, shared_team]
+    assert assignments[second.id] == [second_team, shared_team]
 
 
 @pytest_asyncio.fixture

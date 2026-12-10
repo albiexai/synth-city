@@ -20,7 +20,7 @@ from app.models.database import FactoryAuditEvent, FactoryUser, MailAgentSession
 from app.services import user_sessions
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_client import GithubUserProfile, github_client
-from tests.users.test_users_api import OPERATOR, refusal, seed_user
+from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_user
 from tests.users.test_users_api import user_store as user_store
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
@@ -108,6 +108,34 @@ async def test_session_resolves_to_user_principal(client, user_store):
         "directed_preset_ids": [],
         "github_avatar_url": "https://avatars.invalid/member",
     }
+
+
+@pytest.mark.parametrize("role", ["member", "admin"])
+async def test_me_lists_directed_presets(client, user_store, role):
+    user_id, _, headers = await issue_session(user_store, "director", role=role)
+    async with user_store.begin() as db:
+        other = await seed_user(db, "other director")
+        first = await seed_directed_team(db, "first team", user_id)
+        await seed_directed_team(db, "other team", other.id)
+        second = await seed_directed_team(db, "second team", user_id)
+
+    response = await client.get(f"{AUTH}/me", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["directed_preset_ids"] == [first, second]
+
+
+async def test_me_uses_all_only_for_emergency_key(client, user_store):
+    user_id, _, headers = await issue_session(user_store, "admin", role="admin")
+    async with user_store.begin() as db:
+        team = await seed_directed_team(db, "admin's team", user_id)
+
+    session = await client.get(f"{AUTH}/me", headers=headers)
+    emergency = await client.get(f"{AUTH}/me", headers=OPERATOR)
+    assert session.status_code == emergency.status_code == 200
+    assert session.json()["directed_preset_ids"] == [team]
+    assert emergency.json()["role"] == "admin"
+    assert emergency.json()["credential"] == "emergency_key"
+    assert emergency.json()["directed_preset_ids"] == "all"
 
 
 @pytest.mark.parametrize("condition", ["expired", "idle", "revoked", "removed"])
