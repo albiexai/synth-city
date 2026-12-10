@@ -247,6 +247,8 @@ async def send_external_agent_mail_message(
 ):
     try:
         return await external_agent_mail_service.send_direct_message(db, actor, request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:
@@ -292,6 +294,8 @@ async def send_external_agent_mail_broadcast(
         raise HTTPException(status_code=400, detail="broadcast_recipient_not_allowed")
     try:
         return await external_agent_mail_service.send_broadcast(db, actor, request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:
@@ -306,6 +310,8 @@ async def send_external_agent_mail_context_request(
 ):
     try:
         return await external_agent_mail_service.send_context_request(db, actor, request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:
@@ -320,6 +326,8 @@ async def send_external_agent_mail_handoff(
 ):
     try:
         return await external_agent_mail_service.send_handoff(db, actor, request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
     except ExternalAgentMailRateLimitError as exc:
         raise _rate_limit_response(exc) from exc
     except ValueError as exc:

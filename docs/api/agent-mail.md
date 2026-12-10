@@ -194,6 +194,10 @@ Actor creation is loopback-only. External endpoints require a bearer token and a
 
 The external members endpoint returns participants from the teams currently bound to the bearer actor as Supervisor. An actor without team bindings receives an empty list.
 
+Once the factory records an actor's Supervisor binding, the actor can send messages, context requests, handoffs, replies and broadcasts only within its current bound teams. Removing its last binding ends its ability to send Mail. The upgrade records bindings that are active at migration time. Bindings removed earlier fall outside the backfill.
+
+A repository broadcast is refused in full if any recipient is outside those teams. Team-preset and work-item broadcasts check their target team's binding even with an empty roster. A team-scope refusal returns 403 `supervisor_actor_not_bound` with no recipient details. An unresolvable target found while routing one of these sends returns the same refusal.
+
 The bound Supervisor of a team uses `supervisor-checkin` and `supervisor-inbox`. A check-in has `preset_id`, `next_check_at` (a future time, at most 24 hours ahead) and an optional `note`. It returns the supervisor observation of the team. The inbox returns up to `limit` messages (default 50) for the bound actor, with lease values redacted. Any other actor gets 403 `supervisor_actor_not_bound`. A changed binding returns 409 `supervisor_binding_changed`, and another refused check-in returns 400 with its code. See [Teams](/features/agent-teams) for the binding.
 
 External broadcasts require `audience_type` and `audience_id`. Supported scoped audiences are `team_preset` (preset ID), `repository` (the `repo_id` from the members response), and `work_item` (GitHub work-item ID). For example:

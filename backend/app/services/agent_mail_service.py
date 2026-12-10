@@ -1461,6 +1461,8 @@ class AgentMailService:
                 member_id = request.recipient_member_id
                 resolved_audience_id = str(member_id)
                 if await db.get(MailTeamMember, member_id) is None:
+                    if sender_actor_id is not None:
+                        raise ValueError(f"Recipient member {member_id} not found")
                     raise ValueError("recipient_member_id must reference an existing member")
             if audience_type == "member" and audience_id != resolved_audience_id:
                 raise ValueError("member audience_id must match the direct recipient or thread")
@@ -1509,6 +1511,8 @@ class AgentMailService:
         audience_type: str,
         audience_id: str,
         sender_member_id: int | None,
+        *,
+        work_item_scope: TeamGithubScope | None = None,
     ) -> set[int]:
         if audience_type == "member":
             recipients = {int(audience_id)}
@@ -1525,8 +1529,10 @@ class AgentMailService:
             )
             recipients = set(result.scalars().all())
         elif audience_type == "work_item":
-            item = await db.get(GithubWorkItem, int(audience_id))
-            scope = await db.get(TeamGithubScope, item.scope_id) if item else None
+            scope = work_item_scope
+            if scope is None:
+                item = await db.get(GithubWorkItem, int(audience_id))
+                scope = await db.get(TeamGithubScope, item.scope_id) if item else None
             if scope is None:
                 raise ValueError("work_item audience has no valid GitHub scope")
             configured_repo_ids = set(
@@ -1559,6 +1565,48 @@ class AgentMailService:
             recipients.discard(sender_member_id)
         return recipients
 
+    async def lock_tool_actor_send_teams(self, db: AsyncSession, actor_id: int) -> set[int] | None:
+        """Lock the actor's send scope. None identifies an actor without Supervisor provenance or bindings."""
+        # An update takes a SQLite write lock and also serializes PostgreSQL sends
+        # with changes to this actor's bindings until the receipts are committed.
+        was_bound = await db.scalar(
+            update(MailExternalActor)
+            .where(MailExternalActor.id == actor_id)
+            .values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
+            .returning(MailExternalActor.was_bound_as_supervisor)
+        )
+        if was_bound is None:
+            return set()
+        team_ids = set(await db.scalars(
+            select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
+            .order_by(AgentTeamPreset.id).with_for_update()
+        ))
+        return team_ids if was_bound or team_ids else None
+
+    async def _check_tool_audience_target(
+        self, db: AsyncSession, team_ids: set[int], audience_type: str, audience_id: str,
+    ) -> TeamGithubScope | None:
+        if audience_type == "team_preset" and int(audience_id) not in team_ids:
+            raise PermissionError("supervisor_actor_not_bound")
+        if audience_type != "work_item":
+            return None
+        scope = await db.scalar(
+            select(TeamGithubScope).join(GithubWorkItem, GithubWorkItem.scope_id == TeamGithubScope.id)
+            .where(GithubWorkItem.id == int(audience_id)).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if scope is None or scope.preset_id not in team_ids:
+            raise PermissionError("supervisor_actor_not_bound")
+        return scope
+
+    async def _check_tool_recipients(self, db: AsyncSession, team_ids: set[int], recipients: set[int]) -> None:
+        rows = (await db.execute(
+            select(MailTeamMember.id, MailTeamMember.team_preset_id)
+            .where(MailTeamMember.id.in_(recipients)).order_by(MailTeamMember.id).with_for_update()
+        )).all()
+        if not team_ids or len(rows) != len(recipients) or any(row.team_preset_id not in team_ids for row in rows):
+            raise PermissionError("supervisor_actor_not_bound")
+
     async def _create_message_row(
         self,
         db: AsyncSession,
@@ -1577,21 +1625,42 @@ class AgentMailService:
             raise ValueError(f"Invalid message kind: {request.kind}")
         if request.sender_member_id is not None and sender_actor_id is not None:
             raise ValueError("messages cannot have both sender_member_id and sender_actor_id")
-        audience_type, audience_id = await self._message_audience(
-            db, request, operator_authorized=operator_authorized, sender_actor_id=sender_actor_id,
-        )
         is_broadcast = request.recipient_member_id is None and request.thread_root_id is None
-        if request.kind == "broadcast" and not is_broadcast:
-            raise ValueError("broadcast messages cannot have a recipient or thread")
-        if is_broadcast and request.kind != "broadcast":
-            raise ValueError("messages without a recipient or thread must be broadcasts")
-        recipients = (
-            await self._broadcast_recipient_ids(
-                db, audience_type, audience_id, request.sender_member_id
-            )
-            if is_broadcast
-            else set()
+        tool_team_ids = (
+            await self.lock_tool_actor_send_teams(db, sender_actor_id) if sender_actor_id is not None else None
         )
+        try:
+            if tool_team_ids is not None and request.thread_root_id is not None:
+                root = await db.get(MailMessage, request.thread_root_id, populate_existing=True, with_for_update=True)
+                if root is not None and root.audience_type is not None and root.audience_id is not None:
+                    await self._check_tool_audience_target(db, tool_team_ids, root.audience_type, root.audience_id)
+            audience_type, audience_id = await self._message_audience(
+                db, request, operator_authorized=operator_authorized, sender_actor_id=sender_actor_id,
+            )
+            if request.kind == "broadcast" and not is_broadcast:
+                raise ValueError("broadcast messages cannot have a recipient or thread")
+            if is_broadcast and request.kind != "broadcast":
+                raise ValueError("messages without a recipient or thread must be broadcasts")
+            if is_broadcast:
+                scope = None
+                if tool_team_ids is not None:
+                    scope = await self._check_tool_audience_target(db, tool_team_ids, audience_type, audience_id)
+                recipients = await self._broadcast_recipient_ids(
+                    db, audience_type, audience_id, request.sender_member_id, work_item_scope=scope,
+                )
+            elif request.thread_root_id is not None:
+                recipients = await self._thread_participants(db, request, sender_actor_id)
+            else:
+                assert request.recipient_member_id is not None
+                recipients = {request.recipient_member_id}
+        except MailAuthorityError:
+            raise
+        except (ValueError, OverflowError):
+            if tool_team_ids is not None:
+                raise PermissionError("supervisor_actor_not_bound") from None
+            raise
+        if tool_team_ids is not None:
+            await self._check_tool_recipients(db, tool_team_ids, recipients)
         if request.kind == "answer" and request.thread_root_id is None:
             raise ValueError("answer messages require thread_root_id")
         if request.kind == "answer":
@@ -1661,13 +1730,6 @@ class AgentMailService:
         await db.flush()
         # #1240: a pending request waits on its recipient, in this message's transaction.
         await decision_waits.record_mail_wait_started(db, message, source="agent_mail_service._send_message")
-
-        if request.thread_root_id is not None:
-            # Already validated before the row existed: never empty, and any explicit recipient is
-            # one of these participants.
-            recipients |= await self._thread_participants(db, request, sender_actor_id)
-        elif request.recipient_member_id is not None:
-            recipients.add(request.recipient_member_id)
 
         for member_id in recipients:
             db.add(MailReceipt(message_id=message.id, member_id=member_id))

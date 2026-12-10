@@ -146,6 +146,7 @@ const operatorErrorMessages: Record<string, string> = {
   user_session_invalid: 'Your session has ended. Sign in again.',
   user_session_not_found: 'That session could not be found.',
   user_session_revoke_forbidden: 'You can only end your own sessions.',
+  supervisor_actor_not_bound: 'This Supervisor is not bound to the target team.',
   installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
 }
