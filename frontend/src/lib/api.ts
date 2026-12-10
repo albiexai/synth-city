@@ -244,12 +244,12 @@ const KEY_RETRY_METHODS = new Set(['GET', 'HEAD'])
 
 /**
  * A read sent before /auth/status said sign-in is on carries no key, so a factory with sign-in on refuses it with
- * 401 signin_required although the person chose the emergency key. That read is worth one retry with the key: only a
- * GET or HEAD (the backend's read gate refuses it before any handler runs), only when it sent no credential (a stored
- * session is always sent, so this also excludes one), only while a key is stored, and never once sign-in is known off.
+ * 401 signin_required although the person chose the emergency key. Such a read is a candidate for one retry with the
+ * key: a GET or HEAD (the backend's read gate refuses it before any handler runs) that sent no credential and was
+ * refused with signin_required. Whether it is retried is decided by the state at the retry site (see apiClient).
  */
-async function keyRetryWanted(response: Response, method: string, sent: Record<string, string>): Promise<boolean> {
-  if (response.status !== 401 || !KEY_RETRY_METHODS.has(method) || signinEnabled === false || getOperatorToken() === null) return false
+async function signinRequiredRead(response: Response, method: string, sent: Record<string, string>): Promise<boolean> {
+  if (response.status !== 401 || !KEY_RETRY_METHODS.has(method)) return false
   const names = new Set(Object.keys(sent).map((name) => name.toLowerCase()))
   if (CREDENTIAL_HEADERS.some((name) => names.has(name))) return false
   const body: ApiError | null = await response.clone().json().catch(() => null)
@@ -260,23 +260,24 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
     const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
-  const send = async () => {
-    const headers = {
+  const plainHeaders = () => ({ 'Content-Type': 'application/json', ...scopeUserHeaders(), ...callerHeaders(options?.headers) })
+
+  try {
+    const sent = {
       'Content-Type': 'application/json',
       ...credentialHeaders(options?.method, endpoint),
         ...scopeUserHeaders(),
       ...callerHeaders(options?.headers),
     } as Record<string, string>
-    return { headers, response: await fetch(url, { ...options, headers }) }
-  }
-
-  try {
-    const first = await send()
-    let response = first.response
-    // At most one retry: a single second call, never a loop. It carries the key, so it is never retried again.
-    if (await keyRetryWanted(response, method, first.headers)) {
-      setSigninEnabled(true)
-      response = (await send()).response
+    let response = await fetch(url, { ...options, headers: sent })
+    const candidate = await signinRequiredRead(response, method, sent)
+    // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
+    // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
+    const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
+    // At most one retry: a single second call, never a loop, carrying the key alone.
+    if (key !== null) {
+      if (signinEnabled === null) setSigninEnabled(true)
+      response = await fetch(url, { ...options, headers: { ...plainHeaders(), 'X-Synth-City-Operator-Token': key } })
     }
 
     if (response.ok) notifyApiWrite(options?.method, endpoint)

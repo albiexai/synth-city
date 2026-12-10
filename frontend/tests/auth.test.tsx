@@ -7,7 +7,7 @@ import { SessionHeader } from '../src/features/auth/SessionHeader'
 import { SignInPage } from '../src/features/auth/SignInPage'
 import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
-import { getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { apiClient, getUserSession, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2088 (S2-d1): the web sign-in UI. GitHub and the backend are faked at fetch; nothing here reaches a network.
@@ -336,11 +336,67 @@ describe('a key stored before the page knows sign-in is on', () => {
     expect(pathCalls('agent-teams/presets')[0].headers['x-synth-city-operator-token']).toBe(keyHeader)
   })
 
+  it('is never retried for a read that sent its own credential (a terminal token), so a request never carries two', async () => {
+    startWithKey()
+    fakeBackend({ 'auth/status': new Promise<never>(() => {}), 'factory/work-items': denied })
+    renderAt('/work')
+    await act(async () => { await expect(apiClient('factory/work-items', { headers: { 'X-Synth-City-Terminal-Token': 'ticket-1' } })).rejects.toThrow() })
+    expect(pathCalls('factory/work-items')).toHaveLength(1)
+    expect(pathCalls('factory/work-items')[0].headers['x-synth-city-operator-token']).toBeUndefined()
+  })
+
   it('a 401 with another code is not retried', async () => {
     startWithKey()
     fakeBackend({ 'auth/status': new Promise<never>(() => {}), 'factory/work-items': { status: 401, body: { detail: 'operator_token_required' } } })
     renderAt('/work')
     await act(async () => { await expect(apiClient('factory/work-items')).rejects.toThrow() })
     expect(pathCalls('factory/work-items')).toHaveLength(1)
+  })
+})
+
+describe('the retry decision uses the state when the first read comes back (#2205, V1 and V2)', () => {
+  const signinRequired = () => new Response(JSON.stringify({ detail: 'signin_required' }), { status: 401, headers: { 'Content-Type': 'application/json' } })
+
+  it('on a cold page load, with the module fresh and sign-in not yet known, a stored key is retried once', async () => {
+    vi.resetModules()
+    const fresh = await import('../src/lib/api')
+    const freshKey = await import('../src/features/agent-teams/operatorAuth')
+    freshKey.setOperatorToken('stored-key')
+    fakeBackend({ 'factory/work-items': (call) => call.headers['x-synth-city-operator-token'] === 'stored-key'
+      ? { body: [{ id: 1 }] } : { status: 401, body: { detail: 'signin_required' } } })
+    await expect(fresh.apiClient('factory/work-items')).resolves.toEqual([{ id: 1 }])
+    const reads = calls.filter((call) => call.path === 'factory/work-items')
+    expect(reads).toHaveLength(2)
+    expect(reads[0].headers['x-synth-city-operator-token']).toBeUndefined()
+    expect(reads[1].headers['x-synth-city-operator-token']).toBe('stored-key')
+    expect(reads[1].headers['x-synth-city-user-session']).toBeUndefined()
+  })
+
+  it.each([
+    ['sign-in turns out to be off', () => setSigninEnabled(false)],
+    ['the key is forgotten', () => clearOperatorToken()],
+    ['a session is stored', () => setUserSession('sess-late')],
+  ])('no retry when, while the first read is pending, %s', async (name, change) => {
+    setOperatorToken('stored-key')
+    let release = () => {}
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    calls = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      calls.push({ path: url.replace(/^\/api\/v1\//, ''), method: init.method ?? 'GET', headers: Object.fromEntries(new Headers(init.headers).entries()), body: undefined })
+      if (calls.length === 1) await pending
+      return signinRequired()
+    }))
+    const read = apiClient('factory/work-items')
+    await waitFor(() => expect(calls).toHaveLength(1))
+    change()
+    release()
+    await expect(read).rejects.toThrow()
+    expect(calls).toHaveLength(1)
+    if (name === 'sign-in turns out to be off') {
+      // The off status stays: a later read carries no key, as on any sign-in-off factory.
+      await apiClient('factory/work-items').catch(() => undefined)
+      expect(calls.at(-1)!.headers['x-synth-city-operator-token']).toBeUndefined()
+      expect(calls).toHaveLength(2)
+    }
   })
 })
