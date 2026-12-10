@@ -4,7 +4,8 @@ import { toast } from 'sonner'
 import { useTerminal } from './useTerminal'
 import { ImageAttachmentDialog } from './ImageAttachmentDialog'
 import { pasteBridgeAttachment, uploadBridgeAttachment } from './api'
-import { ApiHttpError } from '@/lib/api'
+import { ApiHttpError, keyWasRefused } from '@/lib/api'
+import { credentialFor, storedCredential } from '@/lib/authHeaders'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -154,18 +155,23 @@ export function TerminalView({
       setInteractiveTokenOpen(true)
       return
     }
+    // #2089 (R1): the ticket is asked for with the session while one is stored (useTerminal maps the key through
+    // credentialFor). Only an outcome of the key itself may store or clear it.
+    const credential = credentialFor(operatorToken)
     try {
       await setReadOnly(false, operatorToken)
-      if (candidate) setOperatorToken(operatorToken)
+      if (candidate && credential.kind === 'key') setOperatorToken(operatorToken)
       setInteractiveTokenInput('')
       setInteractiveTokenError(null)
       setInteractiveTokenOpen(false)
     } catch (error) {
-      if (error instanceof ApiHttpError && error.status === 401) {
+      if (keyWasRefused(error, credential)) {
         clearOperatorToken()
         setInteractiveTokenInput('')
         setInteractiveTokenError('The Director key was rejected. Enter a valid key.')
         setInteractiveTokenOpen(true)
+      } else if (credential.kind === 'session' && error instanceof ApiHttpError && error.status === 401) {
+        toast.error('Your sign-in session was refused. Sign in again.')
       } else {
         setInteractiveTokenError(error instanceof Error ? error.message : 'Failed to enable interactive mode')
         setInteractiveTokenOpen(true)
@@ -247,16 +253,20 @@ export function TerminalView({
     if (!target || !imageAttachment?.attachment || readOnly) return
     const attachment = imageAttachment.attachment
     setImageAttachment((current) => current ? { ...current, pasting: true, error: null } : current)
+    // #2089 (R1): the paste carries its terminal ticket and the Director credential this tab holds (the session first).
+    // The stored key is cleared only when that key itself was refused, not on a refused ticket or session.
+    const sent = storedCredential()
     try {
       await pasteBridgeAttachment(target, attachment.id, { submit, require_interactive_relay: true })
       toast.success(submit ? 'Image prompt pasted and submitted' : 'Image prompt pasted')
       closeImageAttachment()
     } catch (error) {
-      if (!getOperatorToken() || (error instanceof ApiHttpError && error.status === 401)) {
+      if (keyWasRefused(error, sent)) {
         clearOperatorToken()
-        setInteractiveTokenError(error instanceof ApiHttpError
-          ? 'The Director key was rejected. Enter a valid key.'
-          : 'Enter the Director key to paste into this session.')
+        setInteractiveTokenError('The Director key was rejected. Enter a valid key.')
+        setInteractiveTokenOpen(true)
+      } else if (!sent) {
+        setInteractiveTokenError('Enter the Director key to paste into this session.')
         setInteractiveTokenOpen(true)
       }
       setImageAttachment((current) => current

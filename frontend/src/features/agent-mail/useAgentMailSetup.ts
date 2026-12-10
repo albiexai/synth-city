@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { ApiHttpError } from '@/lib/api'
+import { ApiHttpError, keyWasRefused } from '@/lib/api'
+import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import { clearOperatorToken, getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import type { AgentMailInstallStatus, AgentMailSnippets } from '@/types/agentMail'
@@ -78,23 +79,27 @@ export function useAgentMailSetup() {
   const { requestToken, tokenDialog } = useOperatorTokenFlow('to set up Agent Mail')
   const protectedReadsBlocked = useRef(false)
   const refusedKey = useRef<string | null>(null)
+  // #2089 (R1): whether the refused read showed the stored key itself was refused. A refused session never clears the key.
+  const refusedKeyRejected = useRef(false)
   const loadPromise = useRef<Promise<void> | null>(null)
   const [needsKey, setNeedsKey] = useState(() => !getOperatorToken())
   const [status, setStatus] = useState<AgentMailInstallStatus | null>(null)
   const [snippets, setSnippets] = useState<AgentMailSnippets | null>(null)
   const [loading, setLoading] = useState(true)
 
-  const stopRefusedReads = useCallback(async (error: unknown, key: string | null, preserveStatus = false) => {
+  // `key` is the stored key when the read began; `sent` is the credential the read carried (the session first).
+  const stopRefusedReads = useCallback(async (error: unknown, key: string | null, sent: DirectorCredential | null, preserveStatus = false) => {
     if (error instanceof ApiHttpError && (error.status === 401 || error.status === 403 || error.status === 503)) {
       protectedReadsBlocked.current = true
       refusedKey.current = key
+      refusedKeyRejected.current = keyWasRefused(error, sent)
       setNeedsKey(true)
       if (!preserveStatus) {
         setStatus(null)
         setSnippets(null)
       }
       if (error.status === 401) {
-        if (getOperatorToken() === key) clearOperatorToken()
+        if (refusedKeyRejected.current && getOperatorToken() === key) clearOperatorToken()
         try { await readAuthenticationStatus(true) } catch { /* Keep protected reads stopped. */ }
       }
       setNeedsKey(requiresDirectorKey())
@@ -106,6 +111,7 @@ export function useAgentMailSetup() {
     setLoading(true)
     const pending = Promise.resolve().then(async () => {
       let key: string | null = null
+      let sent: DirectorCredential | null = null
       try {
         const configured = await readAuthenticationStatus()
         key = getOperatorToken()
@@ -114,11 +120,12 @@ export function useAgentMailSetup() {
           return
         }
         protectedReadsBlocked.current = false
+        sent = storedCredential()
         const next = await fetchAgentMailInstallStatus()
         setStatus(isCompleteInstallStatus(next) ? next : null)
         setNeedsKey(false)
       } catch (error) {
-        await stopRefusedReads(error, key)
+        await stopRefusedReads(error, key, sent)
         toast.error(error instanceof Error ? error.message : 'Failed to load install status')
       } finally {
         setLoading(false)
@@ -131,7 +138,7 @@ export function useAgentMailSetup() {
 
   const enterKey = useCallback(async () => {
     if (!await readAuthenticationStatus()) { await load(true); return }
-    if (protectedReadsBlocked.current && getOperatorToken() === refusedKey.current) clearOperatorToken()
+    if (protectedReadsBlocked.current && refusedKeyRejected.current && getOperatorToken() === refusedKey.current) clearOperatorToken()
     const token = await requestToken(protectedReadsBlocked.current
       ? 'The Director key was rejected. Enter a valid key to retry.' : null)
     if (!token) return
@@ -151,10 +158,11 @@ export function useAgentMailSetup() {
   const loadSnippets = useCallback(async () => {
     const key = getOperatorToken()
     if (snippets || (!key && requiresDirectorKey()) || needsKey || protectedReadsBlocked.current) return
+    const sent = storedCredential()
     try {
       setSnippets(await fetchAgentMailSnippets())
     } catch (error) {
-      await stopRefusedReads(error, key)
+      await stopRefusedReads(error, key, sent)
       toast.error(error instanceof Error ? error.message : 'Failed to load the fallback snippets')
     }
   }, [snippets, needsKey, requiresDirectorKey, stopRefusedReads])
@@ -162,6 +170,7 @@ export function useAgentMailSetup() {
   const run = useCallback(async (harness: MailActionHarness, mode: MailActionMode) => {
     const action = ACTIONS[harness][mode]
     const key = getOperatorToken()
+    const sent = storedCredential()
     try {
       const next = await action.run()
       setStatus(isCompleteInstallStatus(next) ? next : null)
@@ -169,7 +178,7 @@ export function useAgentMailSetup() {
       toast.success(action.label)
     } catch (error) {
       if (error instanceof ApiHttpError && (error.status === 401 || error.status === 403)) {
-        await stopRefusedReads(error, key, true)
+        await stopRefusedReads(error, key, sent, true)
       }
       toast.error(error instanceof Error ? error.message : 'Install action failed')
       throw error

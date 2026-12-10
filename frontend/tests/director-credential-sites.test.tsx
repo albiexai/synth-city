@@ -8,7 +8,7 @@ import { useTerminal } from '../src/features/cc-bridge/useTerminal'
 import { AuditMetricsPage } from '../src/features/factory/AuditMetricsPanel'
 import { directorFailure } from '../src/features/factory/components/campaign/CampaignFinish'
 import { ProtectedRemedies } from '../src/features/factory/components/ProtectedRemedies'
-import { ApiHttpError, apiClient, resetRequestTracking, setSigninEnabled } from '../src/lib/api'
+import { ApiHttpError, apiClient, keyWasRefused, resetRequestTracking, setSigninEnabled } from '../src/lib/api'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
 
 // #2089 (S3-b1a, V2 review 274): one failing test per Director-credential guard outside the shared key flow. Each case
@@ -262,5 +262,85 @@ describe('group 1: the audit page keeps the key when the session is refused', ()
       expect(request.headers[KEY]).toBeUndefined()
     }
     expect(getOperatorToken()).toBe('same-value')
+  })
+})
+
+// #2089 (V1 review 1019): the stored key is stored or cleared only on an outcome of the key itself. A refused session or
+// a refused terminal ticket never clears it, and a typed key is stored only after a request that sent it.
+describe('keyWasRefused: only the key, sent, and refused as the key', () => {
+  const refusal = (status: number, detail?: string) => new ApiHttpError('refused', status, undefined, undefined, undefined, detail)
+  const key = { kind: 'key', token: 'k' } as const
+  const session = { kind: 'session', token: 's' } as const
+
+  it('is true only for a sent key answered 401 operator_token_invalid', () => {
+    expect(keyWasRefused(refusal(401, 'operator_token_invalid'), key)).toBe(true)
+    expect(keyWasRefused(refusal(401, 'operator_token_invalid'), session)).toBe(false)
+    expect(keyWasRefused(refusal(401, 'operator_token_invalid'), null)).toBe(false)
+    expect(keyWasRefused(refusal(401, 'user_session_invalid'), key)).toBe(false)
+    expect(keyWasRefused(refusal(401, 'Invalid or expired token'), key)).toBe(false)
+    expect(keyWasRefused(refusal(403, 'operator_token_invalid'), key)).toBe(false)
+    expect(keyWasRefused(new Error('operator_token_invalid'), key)).toBe(false)
+  })
+})
+
+describe('KillSessionDialog keeps the key on outcomes that are not the key own', () => {
+  function renderKill() {
+    const onKilled = vi.fn()
+    render(<KillSessionDialog open onOpenChange={vi.fn()} session={{ session_name: 'deck:1' } as never}
+      isWorktreeSession={false} onKilled={onKilled} />)
+    return onKilled
+  }
+
+  it('a refused session keeps the stored key and says the session was refused', async () => {
+    fakeFetch(() => ({ status: 401, body: { detail: 'user_session_invalid' } }))
+    renderKill()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Kill' })) })
+    expect(await screen.findByText('Your sign-in session was refused. Sign in again.')).toBeInTheDocument()
+    expect(getOperatorToken()).toBe('stored-key')
+  })
+
+  it('a typed key is not stored when the kill went with the session', async () => {
+    clearOperatorToken()
+    fakeFetch(() => ({ body: { success: true } }))
+    const onKilled = renderKill()
+    fireEvent.change(screen.getByLabelText('Director key'), { target: { value: 'typed-key' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Kill' })) })
+    await waitFor(() => expect(onKilled).toHaveBeenCalled())
+    sessionOnly(sent.find((request) => request.method === 'DELETE'))
+    expect(getOperatorToken()).toBeNull()
+  })
+
+  it('with no session, a refused key is cleared as before', async () => {
+    clearUserSession()
+    fakeFetch(() => ({ status: 401, body: { detail: 'operator_token_invalid' } }))
+    renderKill()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Kill' })) })
+    expect(await screen.findByText(/Director key was rejected/)).toBeInTheDocument()
+    expect(getOperatorToken()).toBeNull()
+  })
+})
+
+describe('ProtectedRemedies stores a typed key only when the retry sends it', () => {
+  it('with a session, the typed key is not stored and the retry goes with the session', async () => {
+    clearOperatorToken()
+    fakeFetch(() => ({ body: { id: 7, dispatch_status: 'pending', status_note: null } }))
+    await confirmRetry()
+    fireEvent.change(await screen.findByLabelText('Director key'), { target: { value: 'typed-key' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Authorize retry' })) })
+    await waitFor(() => expect(sent.some((request) => request.path.endsWith('/retry'))).toBe(true))
+    sessionOnly(sent.find((request) => request.path === 'agent-teams/github-work-items/7/retry'))
+    expect(getOperatorToken()).toBeNull()
+  })
+})
+
+describe('paste carries its ticket and one Director credential', () => {
+  it('with no session: the ticket and the key, never a session', async () => {
+    clearUserSession()
+    fakeFetch(() => ({ body: { token: 'attachment-ticket' } }))
+    await pasteBridgeAttachment('deck:1', 9, { submit: false })
+    const paste = sent.find((request) => request.path.endsWith('/attachments/9/paste'))
+    expect(paste!.headers['x-synth-city-terminal-token']).toBe('attachment-ticket')
+    expect(paste!.headers[KEY]).toBe('stored-key')
+    expect(paste!.headers[SESSION]).toBeUndefined()
   })
 })

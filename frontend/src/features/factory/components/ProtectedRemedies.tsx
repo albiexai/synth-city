@@ -224,7 +224,8 @@ export function ProtectedRemedies({
                 operation && token.trim() && context.current.active &&
                 !running.current
               ) {
-                setOperatorToken(token);
+                // #2089 (R1): store the typed key only when it is what the retry sends (no session stored).
+                if (credentialFor(token.trim()).kind === "key") setOperatorToken(token);
                 if (operation === "retry" && !retryConfirmed.current) {
                   // A 401 consumed the prior confirmation. Review again before retrying.
                   setOperation(null);

@@ -20,8 +20,10 @@ import type {
 
 const BASE = 'agent-bridge'
 
-// #2202: an attachment request carries its terminal ticket only, never the person's session or key. The ticket is the
-// credential for these routes (ticket class), and a request carries one credential.
+// #2202, #2089 (Supervisor decision, Mail 51883): an attachment request carries its terminal ticket, the credential of
+// these routes. Upload and delete carry the ticket only. Paste is a terminal write, which is admin-only, so it also
+// carries the one Director credential this tab holds (the session first, else the key, never both), added by the standard
+// credential helper; the backend checks both.
 async function attachmentRequest<T>(
   endpoint: string,
   target: string,

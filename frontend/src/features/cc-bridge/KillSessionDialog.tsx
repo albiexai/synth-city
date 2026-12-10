@@ -12,7 +12,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
 import { DOC_PATHS, MODAL_SIZES, docsUrl } from '@/lib/constants'
-import { ApiHttpError } from '@/lib/api'
+import { ApiHttpError, keyWasRefused } from '@/lib/api'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { SharedOperatorUserWarning } from '@/features/agent-teams/SharedOperatorUserWarning'
 import { killSession } from './api'
@@ -51,20 +51,25 @@ export function KillSessionDialog({
     }
     setSubmitting(true)
     setError(null)
+    // #2089 (R1): the kill goes with the session while one is stored. Only an outcome of the key itself may store or
+    // clear it: a key is stored after a kill that sent it, and cleared when that key was refused.
+    const credential = credentialFor(operatorToken)
     try {
-      const result = await killSession(session.session_name, credentialFor(operatorToken), cleanupWorktree)
+      const result = await killSession(session.session_name, credential, cleanupWorktree)
       if (result.error) {
         setError(result.error)
       } else {
-        setOperatorToken(operatorToken)
+        if (credential.kind === 'key') setOperatorToken(operatorToken)
         handleOpenChange(false)
         onKilled()
       }
     } catch (err) {
-      if (err instanceof ApiHttpError && err.status === 401) {
+      if (keyWasRefused(err, credential)) {
         clearOperatorToken()
         setOperatorTokenInput('')
         setError('The Albiex Synth City Director key was rejected. Enter a valid key and retry.')
+      } else if (credential.kind === 'session' && err instanceof ApiHttpError && err.status === 401) {
+        setError('Your sign-in session was refused. Sign in again.')
       } else {
         setError(err instanceof Error ? err.message : 'Failed to kill session')
       }

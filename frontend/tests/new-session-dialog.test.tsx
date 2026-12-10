@@ -54,7 +54,8 @@ afterEach(() => { cleanup(); clearOperatorToken() })
 describe('KillSessionDialog', () => { // invariant
   it('names the full product name first when the Director key is rejected', async () => {
     setOperatorToken('token-123')
-    vi.mocked(killSession).mockRejectedValue(new ApiHttpError('unauthorized', 401))
+    // The backend refuses a key with 401 operator_token_invalid (#2089: only that outcome clears the stored key).
+    vi.mocked(killSession).mockRejectedValue(new ApiHttpError('unauthorized', 401, undefined, undefined, undefined, 'operator_token_invalid'))
     render(<MemoryRouter><KillSessionDialog open onOpenChange={() => {}} session={{ session_name: 'deck:1.0' } as never} onKilled={() => {}} /></MemoryRouter>)
     fireEvent.click(screen.getByRole('button', { name: 'Kill' }))
     expect(await screen.findByText('The Albiex Synth City Director key was rejected. Enter a valid key and retry.')).toBeInTheDocument()

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { BookOpen, Inbox, KeyRound, Mail, MessageSquarePlus, Plug, Terminal, Users } from 'lucide-react'
 import { toast } from 'sonner'
-import { ApiHttpError } from '@/lib/api'
+import { ApiHttpError, keyWasRefused } from '@/lib/api'
+import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import { clearOperatorToken, getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { useAgentMailAuthenticationStatus } from './useAgentMailSetup'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
@@ -76,12 +77,14 @@ export function AgentMailPage() {
   // The installation requires the Director key and none is held, or the key was refused. Nothing is read until it is entered.
   const [directorKeyNeeded, setDirectorKeyNeeded] = useState(false)
 
-  const stopRefusedReads = useCallback(async (error: unknown) => {
+  // #2089 (R1): `sent` is the credential the refused reads carried (the session first). A refused session stops the
+  // protected reads but keeps the stored key and asks for none; only the key's own refusal clears it.
+  const stopRefusedReads = useCallback(async (error: unknown, sent: DirectorCredential | null) => {
     if (error instanceof ApiHttpError && (error.status === 503 || (error.status >= 400 && error.status < 500))) {
       protectedReadsBlocked.current = true
       pollingEnabled.current = false
-      if (error.status === 401) {
-        clearOperatorToken()
+      if (error.status === 401 && sent?.kind !== 'session') {
+        if (keyWasRefused(error, sent)) clearOperatorToken()
         setDirectorKeyNeeded(true)
         try { await readAuthenticationStatus(true) } catch { /* Keep protected reads stopped. */ }
       }
@@ -123,6 +126,7 @@ export function AgentMailPage() {
     if (showLoading) {
       setLoading(true)
     }
+    const sent = storedCredential()
     try {
       const [team, roots] = await Promise.all([
         fetchAgentMailTeam(true),
@@ -132,7 +136,7 @@ export function AgentMailPage() {
       setMessages(roots)
       pollingEnabled.current = true
     } catch (error) {
-      await stopRefusedReads(error)
+      await stopRefusedReads(error, sent)
       toast.error(error instanceof Error ? error.message : 'Failed to load Agent Mail')
     } finally {
       if (showLoading) {
@@ -147,10 +151,11 @@ export function AgentMailPage() {
       return
     }
     setInstallLoading(true)
+    const sent = storedCredential()
     try {
       setInstallStatus(await fetchAgentMailInstallStatus())
     } catch (error) {
-      await stopRefusedReads(error)
+      await stopRefusedReads(error, sent)
       toast.error(error instanceof Error ? error.message : 'Failed to load install status')
     } finally {
       setInstallLoading(false)

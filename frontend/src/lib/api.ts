@@ -1,7 +1,7 @@
 import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRegistry'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
-  carriesBothCredentials, clearUserSession, CREDENTIAL_HEADERS, credentialHeaders, getUserSession,
+  carriesBothCredentials, clearUserSession, CREDENTIAL_HEADERS, credentialHeaders, type DirectorCredential, getUserSession,
 } from './authHeaders'
 import { API_BASE_URL } from './constants'
 
@@ -190,6 +190,16 @@ export class ApiHttpError extends Error {
     this.provenNonWrite = provenNonWrite
     this.detailCode = detailCode
   }
+}
+
+/**
+ * Whether an error shows that the stored Director key itself was refused (#2089, R1): the request sent the key, and
+ * the answer is 401 operator_token_invalid. A refused session (user_session_invalid) or a refused terminal ticket is
+ * not a refused key, so only this outcome may clear the stored key.
+ */
+export function keyWasRefused(error: unknown, sent: DirectorCredential | null | undefined): boolean {
+  return sent?.kind === 'key' && error instanceof ApiHttpError && error.status === 401
+    && error.detailCode === 'operator_token_invalid'
 }
 
 function httpError(response: Response, body: ApiError): ApiHttpError {
