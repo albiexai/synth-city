@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, setUserSession } from '@/lib/api'
+import { ApiHttpError, signedIn } from '@/lib/api'
 import { clearPending, completeWebSignin, readPending, stateClaims } from './api'
 import { refreshCredentials } from './useSession'
 
@@ -37,7 +37,8 @@ export function AuthCallbackPage() {
       return
     }
     completeWebSignin(code, state, pending.verifier).then(({ session_token }) => {
-      setUserSession(session_token)
+      // R4: storing the session also allows the next sign-in redirect.
+      signedIn(session_token)
       // R9: a signed-in person acts as themself; a Director key stored in this tab earlier is dropped.
       clearOperatorToken()
       refreshCredentials()

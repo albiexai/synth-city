@@ -2,6 +2,7 @@ import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRe
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
   carriesBothCredentials, clearUserSession, CREDENTIAL_HEADERS, credentialHeaders, type DirectorCredential, getUserSession,
+  sentCredential, setUserSession,
 } from './authHeaders'
 import { API_BASE_URL } from './constants'
 
@@ -46,6 +47,25 @@ export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<
 /** Sent on this window when a request needs sign-in: the session (if any) has already been cleared. */
 export const SIGNIN_REQUIRED_EVENT = 'synth-city:signin-required'
 const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid'])
+/** Sent on this window on a 403: the person's permissions may have changed, so whoever holds them reads them again (R4). */
+export const PERMISSIONS_REFRESH_EVENT = 'synth-city:permissions-refresh'
+
+// R4: the sign-in redirect goes out once. Set when SIGNIN_REQUIRED_EVENT is sent; reset at sign-in (signedIn), and when a
+// request carrying the credential this tab still holds succeeds (a person who went on with the emergency key).
+let signinRedirectSent = false
+
+/** Store the session a sign-in returned, and allow the next sign-in redirect (R4). */
+export function signedIn(session: string): void {
+  setUserSession(session)
+  signinRedirectSent = false
+}
+
+/** Whether the credential a request carried is still the one this tab holds (R4): an older answer never acts on a newer one. */
+function stillStored(sent: DirectorCredential | null): boolean {
+  const session = getUserSession()
+  if (sent?.kind === 'session') return session === sent.token
+  return session === null && (sent === null || getOperatorToken() === sent.token)
+}
 
 // Whether this factory has sign-in on, from /auth/status: null until it is known. Until then requests go as with
 // sign-in off.
@@ -321,16 +341,28 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
   const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
   // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
   // user too, even if the page has moved since), which carried no credential, and adds the key alone.
+  let used = sent
   if (key !== null && !ended()) {
     if (signinEnabled === null) setSigninEnabled(true)
-    response = await fetch(url, { ...options, headers: { ...sent, ...credentialHeaders({ kind: 'key', token: key }) } })
+    used = { ...sent, ...credentialHeaders({ kind: 'key', token: key }) }
+    response = await fetch(url, { ...options, headers: used })
   }
+  const carried = sentCredential(used)
   if (response.status === 401) {
     const body = await peekError(response)
-    if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail) && !ended()) {
+    // R4: only for the credential this request carried, while this tab still holds it (none for none), and only once
+    // until the next sign-in. A newer sign-in is never cleared or redirected by an older request's answer.
+    if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail) && !ended() && stillStored(carried)
+      && !signinRedirectSent) {
+      signinRedirectSent = true
       clearUserSession()
       window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
+  } else if (response.status === 403) {
+    // R4: a refusal may mean the permissions changed; the error itself reaches the caller as before.
+    if (!ended()) window.dispatchEvent(new Event(PERMISSIONS_REFRESH_EVENT))
+  } else if (response.ok && carried !== null && stillStored(carried)) {
+    signinRedirectSent = false
   }
   return response
 }
@@ -360,6 +392,7 @@ export function isSigningOut(): boolean {
 export function resetRequestTracking(): void {
   inFlight.clear()
   signingOut = false
+  signinRedirectSent = false
 }
 
 /** POST /auth/sign-out with the session being ended. It is the one request a sign-out sends past its own barrier. */
