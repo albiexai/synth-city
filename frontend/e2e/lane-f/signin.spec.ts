@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Page, Request } from '@playwright/test'
-import { expect, test } from '../support/guard'
+import { expect, test, type Guard } from '../support/guard'
 
 // #2202 (S2-d2): sign in with GitHub, see the Teams page and sign out, on a factory with sign-in on. GitHub is the
 // same-origin fake from #2200 (scripts/e2e/fake_github.py), so nothing leaves the instance.
@@ -78,11 +78,16 @@ function recordCredentials(page: Page): string[][] {
   return seen
 }
 
-async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', login: string, role: string) {
+// The app-wide reads (ProjectContext: projects and presets; ProviderContext: providers) start before anyone has
+// signed in, so a factory with sign-in on answers them 401 and they are read again after sign-in. A follow-up decides
+// whether they should wait; until then only these, credential-less and before sign-in, are declared (#2202).
+const READS_BEFORE_SIGNIN = /^\/api\/v1\/(projects|providers|agent-teams\/presets)$/
+
+async function signInAndOut(page: Page, guard: Guard, account: 'E2E Admin' | 'E2E Member', login: string, role: string) {
   const credentials = recordCredentials(page)
+  guard.expectSigninRequired('GET', READS_BEFORE_SIGNIN)
   // The sign-in page itself, as a page without a credential reaches it. (That redirect is covered in
-  // tests/auth.test.tsx: an anonymous /teams load sends its reads before /auth/status answers, and the guard here
-  // refuses every 401 and every repeat after one.)
+  // tests/auth.test.tsx: an anonymous /teams load also sends page reads that this guard would refuse.)
   await page.goto('/sign-in?returnTo=%2Fteams')
   await page.getByRole('button', { name: 'Sign in with GitHub' }).click()
   // The fake GitHub's account page, on the instance's own origin.
@@ -90,6 +95,8 @@ async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', log
   await expect(page).toHaveURL(new RegExp(`^${origin}/teams$`))
   await expect(page.getByRole('heading', { name: 'Teams', exact: true })).toBeVisible()
   await expect(page.getByRole('group', { name: `Signed in as ${login}, ${role}` })).toBeVisible()
+  // Signed in: from here every response, sign-out included, is judged as usual.
+  guard.signedIn()
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page).toHaveURL(/\/sign-in$/)
   await expect(page.getByRole('heading', { name: 'Sign in to Albiex Synth City' })).toBeVisible()
@@ -98,15 +105,15 @@ async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', log
   return credentials
 }
 
-test('@active sign in with GitHub, see the Teams page and sign out (an admin, desktop)', async ({ page }) => {
+test('@active sign in with GitHub, see the Teams page and sign out (an admin, desktop)', async ({ page, guard }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  const credentials = await signInAndOut(page, 'E2E Admin', 'e2e-admin', 'admin')
+  const credentials = await signInAndOut(page, guard, 'E2E Admin', 'e2e-admin', 'admin')
   expect(credentials.some(names => names.includes('x-synth-city-user-session')), 'the session was sent').toBe(true)
 })
 
-test('@active sign in with GitHub, see the Teams page and sign out (a member, 390 px)', async ({ page }) => {
+test('@active sign in with GitHub, see the Teams page and sign out (a member, 390 px)', async ({ page, guard }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await signInAndOut(page, 'E2E Member', 'e2e-member', 'member')
+  await signInAndOut(page, guard, 'E2E Member', 'e2e-member', 'member')
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
   expect(overflow).toBe(0)
 })
