@@ -11,12 +11,38 @@ from app.services.github_client import (
     GithubClientResponseError,
     GithubTreeEntry,
 )
+from app.services.github_offline import OfflineGithubTransport
 from app.services.github_rate_limit_service import GithubRateLimited, GithubRateLimitService, github_rate_limit_service
 
 
 COMMIT_SHA = "a" * 40
 TREE_SHA = "b" * 40
 BLOB_SHA = "c" * 40
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["issues", "login-lookup", "workspace-ref"])
+async def test_factory_github_paths_keep_default_host(monkeypatch, operation):
+    monkeypatch.setattr(settings, "test_instance", True)
+    monkeypatch.setattr(settings, "github_api_base_url", "http://127.0.0.1:3102")
+    requests = []
+
+    async def offline(_transport, request):
+        requests.append(request)
+        if operation == "issues":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    monkeypatch.setattr(OfflineGithubTransport, "handle_async_request", offline)
+    client = GithubClient(token="fixture-token")
+    if operation == "issues":
+        assert await client.list_issues_with_label("o", "r", "ready") == []
+    elif operation == "login-lookup":
+        assert await client.get_user_profile(login="fixture-login") is None
+    else:
+        assert await client.get_ref("o", "r", "fixture-branch", token="fixture-token") is None
+    [request] = requests
+    assert request.url.host == "api.github.com"
 
 
 @pytest.mark.asyncio

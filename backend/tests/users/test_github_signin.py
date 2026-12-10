@@ -16,13 +16,14 @@ from sqlalchemy import func, select, update
 
 from app.api.v1 import auth_github
 from app.api.v1.router import router
-from app.config import settings
+from app.config import Settings, settings
 from app.database import get_db
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, FactoryUser, SigninAttempt, TeamDirector, UserSession,
 )
 from app.services import github_device_signin, github_signin
 from app.services.github_client import github_client
+from app.services.github_offline import github_signin_http_client, warn_ignored_github_api_base
 from app.services.user_sessions import create_session, signin_enabled
 from tests.users.test_users_api import OPERATOR, refusal, seed_user, user_store as user_store
 
@@ -67,12 +68,14 @@ class FakeGithub:
         self.entered = asyncio.Event()
         self.resume = asyncio.Event()
         self.calls = []
+        self.hosts = []
         self.forms = []
         self.used_codes = set()
 
     async def handle(self, request):
         path = request.url.path
         self.calls.append((request.method, path))
+        self.hosts.append(request.url.netloc.decode())
         if path == "/login/device/code":
             self.forms.append(parse_qs(request.content.decode(), keep_blank_values=True))
             if self.pause_start:
@@ -189,6 +192,98 @@ async def advance_device_poll(user_store, seconds=5):
         await db.execute(update(SigninAttempt).values(
             last_polled_at=github_device_signin._utc_now() - timedelta(seconds=seconds),
         ))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flow", ["web", "device"])
+@pytest.mark.parametrize("test_instance", [False, True])
+async def test_signin_api_base_is_only_used_on_test_instances(device, user_store, monkeypatch, flow, test_instance):
+    client, provider = device
+    await seed_pinned(user_store)
+    monkeypatch.setattr(settings, "test_instance", test_instance)
+    monkeypatch.setattr(settings, "github_oauth_base_url", "http://127.0.0.1:3101")
+    monkeypatch.setattr(settings, "github_api_base_url", "http://127.0.0.1:3102")
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(provider.handle),
+    ) as factory:
+        monkeypatch.setattr(github_client, "_http", factory)
+        result = await sign_in(client) if flow == "web" else await device_poll(client, (await device_start(client))["handle"])
+    assert result.status_code == 200
+    assert provider.hosts[:-1] == ["127.0.0.1:3101"] * (1 if flow == "web" else 2)
+    assert provider.hosts[-1] == ("127.0.0.1:3102" if test_instance else "api.github.com")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_url", [
+    "https://github.com",
+    "http://127.0.0.1.example.test",
+    "http://fixture@127.0.0.1",
+    "ftp://127.0.0.1",
+    "http://127.0.0.1?fixture=wrong",
+    "http://127.0.0.1#fixture",
+])
+async def test_test_instance_stays_offline_outside_the_fake(web, monkeypatch, provider_url):
+    client, _ = web
+    monkeypatch.setattr(settings, "test_instance", True)
+    monkeypatch.setattr(settings, "github_oauth_base_url", provider_url)
+
+    async def no_socket(*_):
+        pytest.fail("The test sign-in client attempted a network request")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", no_socket)
+    assert refusal(await client.post(START, json=START_BODY)) == (503, "signin_misconfigured")
+    async with github_signin_http_client(provider_url, settings) as offline:
+        with pytest.raises(httpx.ConnectError, match="disabled on a test instance"):
+            await offline.get("/user")
+
+
+def test_ignored_production_api_override_warning_redacts_value(caplog):
+    base_url = "http://127.0.0.1:3102/fake-private-path"
+    warn_ignored_github_api_base(Settings(github_api_base_url=base_url))
+    warn_ignored_github_api_base(Settings(github_api_base_url=base_url, test_instance=True))
+    warn_ignored_github_api_base(Settings())
+    assert caplog.messages == ["GITHUB_API_BASE_URL is ignored unless TEST_INSTANCE is enabled"]
+    assert base_url not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_loopback_github_signin_ignores_environment_proxy(monkeypatch):
+    async def endpoint(status):
+        async def respond(reader, writer):
+            try:
+                await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2)
+                writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        return await asyncio.start_server(respond, "127.0.0.1", 0)
+
+    async with await endpoint("200 OK") as origin, await endpoint("502 Bad Gateway") as proxy:
+        base_url = f"http://127.0.0.1:{origin.sockets[0].getsockname()[1]}"
+        proxy_url = f"http://127.0.0.1:{proxy.sockets[0].getsockname()[1]}"
+        monkeypatch.setenv("http_proxy", proxy_url)
+        monkeypatch.setenv("no_proxy", "")
+
+        async with github_signin_http_client(base_url, Settings(test_instance=True)) as client:
+            response = await client.get("/user")
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("test_instance", "port", "status"), [
+    (True, 3101, 200),
+    (False, 3101, 502),
+    (True, 3102, 502),
+])
+async def test_device_http_verification_is_only_for_configured_test_fake(device, monkeypatch, test_instance, port, status):
+    client, provider = device
+    monkeypatch.setattr(settings, "test_instance", test_instance)
+    monkeypatch.setattr(settings, "github_oauth_base_url", "http://127.0.0.1:3101")
+    provider.device_start_body["verification_uri"] = f"http://127.0.0.1:{port}/login/device"
+    assert (await client.post(DEVICE_START)).status_code == status
 
 
 @pytest.mark.asyncio

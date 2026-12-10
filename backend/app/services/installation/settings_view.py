@@ -27,6 +27,7 @@ SECRET_SETTINGS: frozenset[str] = frozenset({
     "github_oauth_client_id",
     "github_oauth_client_secret",
     "github_oauth_base_url",
+    "github_api_base_url",
     "github_app_private_key_path",
     "github_app_token_refresh_margin_seconds",
     "github_recovery_only_attempt",

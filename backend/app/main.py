@@ -20,6 +20,7 @@ from app.config import settings
 from app.database import AsyncSessionLocal, engine, init_db
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
+from app.services.github_offline import warn_ignored_github_api_base
 from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.heavy_read_admission import heavy_read_admission
@@ -48,6 +49,7 @@ class CallbackAccessLogFilter(logging.Filter):
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     warn_legacy_environment()
+    warn_ignored_github_api_base(settings)
     history = GithubRateLimitHistory(AsyncSessionLocal)
     async with AsyncExitStack() as cleanup:
         missing = missing_signin_settings()

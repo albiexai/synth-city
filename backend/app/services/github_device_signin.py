@@ -17,7 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.database import FactoryUser, SigninAttempt
 from app.services.factory_audit_service import record_observation
-from app.services.github_offline import github_http_client
+from app.services.github_offline import github_signin_http_client as github_http_client
+from app.services.github_offline import is_test_github_base
 from app.services.github_signin import SigninError, complete_signin
 from app.services.team_directors_service import serialize_policy_write
 
@@ -164,7 +165,13 @@ async def start_device_signin(db: AsyncSession, address: str) -> dict[str, str |
             verification = urlsplit(uri)
         except ValueError:
             raise SigninError(502, "github_unavailable") from None
-        if verification.scheme != "https" or not verification.hostname or verification.username is not None:
+        local_fixture = is_test_github_base(settings.github_oauth_base_url, settings) and (
+            uri == settings.github_oauth_base_url.rstrip("/") + "/login/device"
+        )
+        if (
+            (verification.scheme != "https" and not local_fixture)
+            or not verification.hostname or verification.username is not None
+        ):
             raise SigninError(502, "github_unavailable")
         now = _utc_now()
         async with db.begin():
