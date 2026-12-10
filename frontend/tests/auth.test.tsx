@@ -1,0 +1,284 @@
+import { act, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { BrowserRouter, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AuthCallbackPage } from '../src/features/auth/AuthCallbackPage'
+import { SessionHeader } from '../src/features/auth/SessionHeader'
+import { SignInPage } from '../src/features/auth/SignInPage'
+import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
+import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
+import { getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { apiClient, getUserSession, setSigninEnabled, setUserSession } from '../src/lib/api'
+
+// #2088 (S2-d1): the web sign-in UI. GitHub and the backend are faked at fetch; nothing here reaches a network.
+
+type Answer = { status?: number; body?: unknown } | Promise<never>
+type Call = { path: string; method: string; headers: Record<string, string>; body: unknown }
+
+let calls: Call[] = []
+function fakeBackend(answers: Record<string, Answer | ((call: Call) => Answer)>) {
+  calls = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+    const path = url.replace(/^\/api\/v1\//, '').split('?')[0]
+    const call: Call = {
+      path, method: (init.method ?? 'GET').toUpperCase(),
+      headers: Object.fromEntries(new Headers(init.headers).entries()),
+      body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
+    }
+    calls.push(call)
+    const answer = typeof answers[path] === 'function' ? (answers[path] as (call: Call) => Answer)(call) : answers[path]
+    if (answer instanceof Promise) return answer
+    const { status = 200, body = {} } = answer ?? { status: 404, body: { detail: 'not_found' } }
+    return new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+  }))
+}
+
+const ON = { body: { signin_enabled: true, device_flow_enabled: false } }
+const OFF = { body: { signin_enabled: false, device_flow_enabled: false } }
+const ME = { user_id: 7, github_login: 'mpatel', display_name: 'M Patel', role: 'member', credential: 'session', directed_preset_ids: [], github_avatar_url: null }
+const pending = 'synthCitySigninPending'
+
+function Where() {
+  const location = useLocation()
+  return <output data-testid="where">{`${location.pathname}${location.search}`}</output>
+}
+function Gate() { useSessionGate(); return null }
+const where = () => screen.getByTestId('where').textContent
+const keyField = () => screen.getByLabelText(/^Director key/, { selector: 'input' })
+
+/** A state as the server signs it: base64url(nonce|challenge|expires) and a signature the browser never checks. */
+const signedState = (nonce: string, challenge: string) =>
+  `${base64url(new TextEncoder().encode(`${nonce}|${challenge}|4102444800`))}.${'s'.repeat(43)}`
+
+async function startedSignin(returnTo = '/teams') {
+  const verifier = 'v'.repeat(64)
+  const challenge = await challengeOf(verifier)
+  sessionStorage.setItem(pending, JSON.stringify({ verifier, nonce: 'tab-nonce', challenge, returnTo }))
+  return { verifier, challenge }
+}
+
+function renderCallback(query: string) {
+  window.history.pushState({}, '', `/auth/callback?${query}`)
+  return render(
+    <BrowserRouter>
+      <Gate />
+      <Routes>
+        <Route path="/auth/callback" element={<AuthCallbackPage />} />
+        <Route path="*" element={<Where />} />
+      </Routes>
+    </BrowserRouter>,
+  )
+}
+
+beforeEach(() => { setSigninEnabled(false); resetAuthState() })
+afterEach(() => { vi.unstubAllGlobals(); window.history.pushState({}, '', '/') })
+
+describe('the GitHub callback', () => {
+  it('strips code and state from the address bar before the completion request resolves', async () => {
+    const { verifier, challenge } = await startedSignin()
+    fakeBackend({ 'auth/status': ON, 'auth/github/web/complete': new Promise<never>(() => {}) })
+    const state = signedState('tab-nonce', challenge)
+    renderCallback(`code=the-code&state=${encodeURIComponent(state)}`)
+    await waitFor(() => expect(calls.some((call) => call.path === 'auth/github/web/complete')).toBe(true))
+    expect(window.location.search).toBe('')
+    expect(window.location.pathname).toBe('/auth/callback')
+    expect(calls.find((call) => call.path === 'auth/github/web/complete')!.body).toEqual({ code: 'the-code', state, code_verifier: verifier })
+    expect(screen.getByRole('status')).toHaveTextContent('The code from GitHub has been removed from the address bar.')
+  })
+
+  it('test_callback_rejects_foreign_state: a state without this tab\'s nonce is refused with no request', async () => {
+    const { challenge } = await startedSignin()
+    fakeBackend({ 'auth/status': ON })
+    renderCallback(`code=the-code&state=${encodeURIComponent(signedState('someone-elses-nonce', challenge))}`)
+    await waitFor(() => expect(where()).toBe('/sign-in?error=github_state_invalid&returnTo=%2Fteams'))
+    expect(calls.map((call) => call.path)).not.toContain('auth/github/web/complete')
+    expect(window.location.search).not.toContain('the-code')
+    expect(sessionStorage.getItem(pending)).toBeNull()
+  })
+
+  it('refuses a callback this tab never started, and a state whose challenge is not this tab\'s', async () => {
+    fakeBackend({ 'auth/status': ON })
+    renderCallback(`code=c&state=${encodeURIComponent(signedState('tab-nonce', 'x'.repeat(43)))}`)
+    await waitFor(() => expect(where()).toContain('error=github_state_invalid'))
+    const { challenge } = await startedSignin()
+    expect(challenge).not.toBe('x'.repeat(43))
+    renderCallback(`code=c&state=${encodeURIComponent(signedState('tab-nonce', 'x'.repeat(43)))}`)
+    await waitFor(() => expect(sessionStorage.getItem(pending)).toBeNull())
+    expect(calls.map((call) => call.path)).not.toContain('auth/github/web/complete')
+  })
+
+  it.each([
+    ['https://evil.example/teams'], ['//evil.example/teams'], ['/\\evil.example'], ['javascript:alert(1)'], [''],
+  ])('an external returnTo falls back to /: %s', async (returnTo) => {
+    expect(sameOriginPath(returnTo)).toBe('/')
+    const { challenge } = await startedSignin(returnTo)
+    fakeBackend({ 'auth/status': ON, 'auth/me': { body: ME }, 'auth/github/web/complete': { body: { session_token: 'sess-1', user: ME } } })
+    renderCallback(`code=c&state=${encodeURIComponent(signedState('tab-nonce', challenge))}`)
+    await waitFor(() => expect(where()).toBe('/'))
+  })
+
+  it('after sign-in the session header is sent and the key header is not, and a stored key is cleared', async () => {
+    setOperatorToken('director-key-123')
+    const { challenge } = await startedSignin('/teams?tab=x')
+    fakeBackend({
+      'auth/status': ON, 'auth/me': { body: ME }, 'auth/github/web/complete': { body: { session_token: 'sess-1', user: ME } },
+      'agent-teams/presets': { body: [] },
+    })
+    renderCallback(`code=c&state=${encodeURIComponent(signedState('tab-nonce', challenge))}`)
+    await waitFor(() => expect(where()).toBe('/teams?tab=x'))
+    expect(getUserSession()).toBe('sess-1')
+    expect(getOperatorToken()).toBeNull()
+    // Even a caller that passes the key itself sends only the session.
+    await apiClient('agent-teams/presets', { method: 'POST', headers: { 'X-Synth-City-Operator-Token': 'director-key-123' } })
+    const sent = calls.find((call) => call.path === 'agent-teams/presets')!.headers
+    expect(sent['x-synth-city-user-session']).toBe('sess-1')
+    expect(sent['x-synth-city-operator-token']).toBeUndefined()
+  })
+
+  it('shows GitHub\'s refusal in plain words: not admitted, without the login the backend never returns', async () => {
+    const { challenge } = await startedSignin()
+    fakeBackend({ 'auth/status': ON, 'auth/github/web/complete': { status: 403, body: { detail: 'not_admitted' } } })
+    renderCallback(`code=c&state=${encodeURIComponent(signedState('tab-nonce', challenge))}`)
+    await waitFor(() => expect(where()).toBe('/sign-in?error=not_admitted&returnTo=%2Fteams'))
+    expect(getUserSession()).toBeNull()
+  })
+})
+
+function renderAt(path: string, routes: React.ReactNode = <Route path="*" element={<Where />} />) {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <Gate />
+      <SessionHeader />
+      <Routes>
+        <Route path="/sign-in" element={<><SignInPage /><Where /></>} />
+        {routes}
+      </Routes>
+    </MemoryRouter>,
+  )
+}
+
+describe('the session gate and the header', () => {
+  it('a 401 signin_required from /auth/me ends the session and redirects to /sign-in', async () => {
+    setUserSession('sess-old')
+    resetAuthState()
+    fakeBackend({ 'auth/status': ON, 'auth/me': { status: 401, body: { detail: 'signin_required' } } })
+    renderAt('/teams/3?tab=members')
+    await waitFor(() => expect(where()).toBe('/sign-in?returnTo=%2Fteams%2F3%3Ftab%3Dmembers&reason=signed_out'))
+    expect(getUserSession()).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent("You've been signed out")
+  })
+
+  it('an ended session on any read redirects too', async () => {
+    setUserSession('sess-1')
+    resetAuthState()
+    fakeBackend({ 'auth/status': ON, 'auth/me': { body: ME }, 'factory/work-items': { status: 401, body: { detail: 'user_session_invalid' } } })
+    renderAt('/work')
+    await screen.findByRole('group', { name: 'Signed in as mpatel, member' })
+    await act(async () => { await apiClient('factory/work-items').catch(() => undefined) })
+    await waitFor(() => expect(where()).toBe('/sign-in?returnTo=%2Fwork&reason=signed_out'))
+  })
+
+  it('with sign-in on and no credential, a page sends the person to /sign-in', async () => {
+    fakeBackend({ 'auth/status': ON })
+    renderAt('/repositories')
+    await waitFor(() => expect(where()).toBe('/sign-in?returnTo=%2Frepositories'))
+    expect(screen.getByRole('heading', { name: 'Sign in to Albiex Synth City' })).toBeInTheDocument()
+    expect(calls.map((call) => call.path)).not.toContain('auth/me')
+  })
+
+  it('sign-out calls /auth/sign-out, clears storage and goes to /sign-in', async () => {
+    setUserSession('sess-1')
+    resetAuthState()
+    fakeBackend({ 'auth/status': ON, 'auth/me': { body: ME }, 'auth/sign-out': { status: 204 } })
+    renderAt('/teams')
+    const header = await screen.findByRole('group', { name: 'Signed in as mpatel, member' })
+    expect(header).toHaveTextContent('mpatel · member')
+    await userEvent.click(screen.getByRole('button', { name: 'Sign out' }))
+    await waitFor(() => expect(where()).toBe('/sign-in'))
+    const signOut = calls.find((call) => call.path === 'auth/sign-out')!
+    expect(signOut.method).toBe('POST')
+    expect(signOut.headers['x-synth-city-user-session']).toBe('sess-1')
+    expect(getUserSession()).toBeNull()
+  })
+
+  it('with sign-in off nothing changes: no header, no redirect, /sign-in goes home, and an old session is dropped', async () => {
+    setUserSession('sess-stale')
+    resetAuthState()
+    fakeBackend({ 'auth/status': OFF, 'agent-teams/presets': { body: [] } })
+    const { container } = render(<MemoryRouter initialEntries={['/teams']}><Gate /><SessionHeader /><Where /></MemoryRouter>)
+    await waitFor(() => expect(getUserSession()).toBeNull())
+    expect(where()).toBe('/teams')
+    expect(container.querySelector('[role="group"]')).toBeNull()
+    expect(calls.map((call) => call.path)).toEqual(['auth/status'])
+    await apiClient('agent-teams/presets', { method: 'POST' })
+    expect(calls.at(-1)!.headers['x-synth-city-user-session']).toBeUndefined()
+  })
+
+  it('/sign-in with sign-in off returns to the page it was given', async () => {
+    fakeBackend({ 'auth/status': OFF })
+    renderAt('/sign-in?returnTo=%2Fwork')
+    await waitFor(() => expect(where()).toBe('/work'))
+  })
+
+  it('the emergency key: chosen on the sign-in page, sent on reads with sign-in on, shown in the header, forgettable', async () => {
+    fakeBackend({
+      'auth/status': ON,
+      'auth/me': (call) => call.headers['x-synth-city-operator-token'] === 'good-key'
+        ? { body: { ...ME, credential: 'emergency_key', role: 'admin' } } : { status: 401, body: { detail: 'operator_token_invalid' } },
+    })
+    renderAt('/sign-in?returnTo=%2Fwork')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Use the emergency key' }))
+    await user.type(keyField(), 'bad-key')
+    await user.click(screen.getByRole('button', { name: 'Use key' }))
+    expect(await screen.findByText('That key was rejected. Check it and try again.')).toBeInTheDocument()
+    expect(getOperatorToken()).toBeNull()
+    await user.clear(keyField())
+    await user.type(keyField(), 'good-key')
+    await user.click(screen.getByRole('button', { name: 'Use key' }))
+    await waitFor(() => expect(where()).toBe('/work'))
+    expect(screen.getByRole('group', { name: 'Using the emergency key' })).toHaveTextContent('Emergency key · actions audited as such')
+    await user.click(screen.getByRole('button', { name: 'Forget key' }))
+    await waitFor(() => expect(where()).toBe('/sign-in?returnTo=%2Fwork'))
+    expect(getOperatorToken()).toBeNull()
+  })
+})
+
+describe('the sign-in page', () => {
+  it('starts the web flow with a PKCE challenge of this tab\'s verifier and a nonce, and goes to GitHub', async () => {
+    const assign = vi.fn()
+    vi.stubGlobal('location', { ...window.location, assign, origin: window.location.origin })
+    fakeBackend({ 'auth/status': ON, 'auth/github/web/start': { body: { authorize_url: 'https://github.test/login/oauth/authorize?x=1', state: 's' } } })
+    renderAt('/sign-in?returnTo=%2Fteams')
+    await userEvent.click(await screen.findByRole('button', { name: 'Sign in with GitHub' }))
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('https://github.test/login/oauth/authorize?x=1'))
+    const stored = JSON.parse(sessionStorage.getItem(pending)!)
+    const sent = calls.find((call) => call.path === 'auth/github/web/start')!.body as Record<string, unknown>
+    expect(sent).toEqual({ nonce: stored.nonce, code_challenge: await challengeOf(stored.verifier), select_account: false })
+    expect(stored.verifier).toMatch(/^[A-Za-z0-9_-]{64}$/)
+    expect(stored.nonce).toMatch(/^[A-Za-z0-9_-]{32}$/)
+    expect(stored.returnTo).toBe('/teams')
+  })
+
+  it.each([
+    ['not_admitted', 'This GitHub account is not admitted', 'Sign in with a different account', true],
+    ['github_unavailable', "GitHub didn't answer", 'Try again', false],
+  ])('shows %s in plain words, and its retry', async (code, title, retry, selectAccount) => {
+    const assign = vi.fn()
+    vi.stubGlobal('location', { ...window.location, assign, origin: window.location.origin })
+    fakeBackend({ 'auth/status': ON, 'auth/github/web/start': { body: { authorize_url: '/x', state: 's' } } })
+    renderAt(`/sign-in?error=${code}`)
+    expect(await screen.findByRole('alert')).toHaveTextContent(title)
+    expect(screen.getByRole('alert')).not.toHaveTextContent(code)
+    await userEvent.click(await screen.findByRole('button', { name: retry }))
+    await waitFor(() => expect(calls.find((call) => call.path === 'auth/github/web/start')?.body).toMatchObject({ select_account: selectAccount }))
+  })
+
+  it('shows signin_misconfigured with the emergency key first', async () => {
+    fakeBackend({ 'auth/status': ON })
+    renderAt('/sign-in?error=signin_misconfigured')
+    expect(await screen.findByRole('alert')).toHaveTextContent("Sign-in isn't set up correctly")
+    const buttons = screen.getAllByRole('button').map((button) => button.textContent)
+    expect(buttons.indexOf('Use the emergency key')).toBeLessThan(buttons.indexOf('Sign in with GitHub'))
+  })
+})

@@ -1,0 +1,160 @@
+import { useEffect, useState } from 'react'
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
+import { Button } from '@/components/ui/button'
+import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
+import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { ApiHttpError, apiErrorMessage } from '@/lib/api'
+import { fetchMe, sameOriginPath, startWebSignin } from './api'
+import { refreshCredentials, useAuthState } from './useSession'
+
+// #2088 (S2-d1): the sign-in page (mockups sign-in.html, sign-in-phone.html and sign-in-states.html). It names the
+// product only, never the factory (R13).
+const PRODUCT = 'Albiex Synth City'
+
+type Notice = { title: string; text: string; retry?: 'again' | 'different'; keyFirst?: boolean }
+
+/** The plain-words state for a refusal code or a reason. A code the page does not know reads as "start again". */
+function noticeFor(error: string | null, reason: string | null): Notice | null {
+  if (error === 'not_admitted') {
+    // The mockup names the GitHub login here; the backend returns only the code (R2: nothing about an unknown account
+    // is kept or returned), so the page says "the GitHub account you used".
+    return {
+      title: 'This GitHub account is not admitted',
+      text: "The GitHub account you signed in with hasn't been added here. Ask an admin to add you on the Users page, then sign in again.",
+      retry: 'different',
+    }
+  }
+  if (error === 'github_unavailable') {
+    return { title: "GitHub didn't answer", text: 'Try again in a minute. If GitHub is down, use the emergency key.', retry: 'again' }
+  }
+  if (error === 'signin_misconfigured') {
+    return {
+      title: "Sign-in isn't set up correctly",
+      text: 'An admin needs to check the GitHub OAuth app settings. The Installation page shows what is wrong.',
+      keyFirst: true,
+    }
+  }
+  if (error === 'signin_cancelled') {
+    return { title: 'Sign-in was cancelled', text: 'GitHub did not complete the sign-in. Start again when you are ready.' }
+  }
+  if (error) {
+    const known = apiErrorMessage({ detail: error }, '')
+    return { title: "Sign-in didn't finish", text: known && known !== error ? known : 'This sign-in is no longer valid. Start again.' }
+  }
+  if (reason === 'signed_out') {
+    return { title: "You've been signed out", text: 'Your session ended. Sign in again to continue where you were.' }
+  }
+  return null
+}
+
+function GitHubMark() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 16 16" className="h-4 w-4 fill-current">
+      <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
+    </svg>
+  )
+}
+
+export function SignInPage() {
+  const navigate = useNavigate()
+  const [params] = useSearchParams()
+  const { status } = useAuthState()
+  const returnTo = sameOriginPath(params.get('returnTo'))
+  const notice = noticeFor(params.get('error'), params.get('reason'))
+  const [starting, setStarting] = useState(false)
+  const [startError, setStartError] = useState<string | null>(null)
+  const [keyOpen, setKeyOpen] = useState(false)
+  const [keyValue, setKeyValue] = useState('')
+  const [keyError, setKeyError] = useState<string | null>(null)
+
+  useEffect(() => { document.title = `Sign in · ${PRODUCT}` }, [])
+
+  // With sign-in off there is nothing to sign in to: every page works as before.
+  if (status && !status.signin_enabled) return <Navigate replace to={returnTo} />
+
+  const github = async (selectAccount = false) => {
+    setStarting(true)
+    setStartError(null)
+    try {
+      await startWebSignin(returnTo, selectAccount)
+    } catch (error) {
+      setStarting(false)
+      setStartError(error instanceof Error ? error.message : 'Sign-in could not start. Try again.')
+    }
+  }
+
+  const submitKey = async () => {
+    setKeyError(null)
+    setOperatorToken(keyValue)
+    try {
+      await fetchMe()
+      setKeyOpen(false)
+      setKeyValue('')
+      refreshCredentials()
+      navigate(returnTo, { replace: true })
+    } catch (error) {
+      clearOperatorToken()
+      setKeyError(error instanceof ApiHttpError && error.status === 401
+        ? 'That key was rejected. Check it and try again.'
+        : error instanceof Error ? error.message : 'The key could not be checked. Try again.')
+    }
+  }
+
+  const ready = status?.signin_enabled === true
+  const githubButton = (
+    <Button className="h-11 w-full gap-2" disabled={!ready || starting} onClick={() => github(notice?.retry === 'different')}>
+      <GitHubMark />
+      {notice?.retry === 'again' ? 'Try again' : notice?.retry === 'different' ? 'Sign in with a different account' : 'Sign in with GitHub'}
+    </Button>
+  )
+  const keyButton = (
+    <Button variant="outline" className="h-11 w-full" disabled={!ready} onClick={() => { setKeyError(null); setKeyOpen(true) }}>
+      Use the emergency key
+    </Button>
+  )
+
+  return (
+    <div className="flex min-h-dvh flex-col bg-background text-foreground">
+      <header className="border-b px-5 py-4">
+        <p className="text-base font-semibold">{PRODUCT}</p>
+      </header>
+      <main className="flex flex-1 items-center justify-center px-4 py-10">
+        <section aria-labelledby="sign-in-title" className="flex w-full max-w-105 flex-col gap-5 rounded-xl border bg-card p-6 sm:p-8">
+          <div>
+            <h1 id="sign-in-title" className="text-2xl font-bold">Sign in to {PRODUCT}</h1>
+            {notice ? (
+              <div role="alert" className="mt-3 space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-3">
+                <p className="text-sm font-semibold">{notice.title}</p>
+                <p className="text-sm text-muted-foreground">{notice.text}</p>
+              </div>
+            ) : (
+              <p className="mt-1.5 text-sm text-muted-foreground">Use the GitHub account an admin added for you.</p>
+            )}
+          </div>
+          {notice?.keyFirst ? keyButton : githubButton}
+          {startError && <p role="alert" className="text-sm text-destructive">{startError}</p>}
+          <div className="flex items-center gap-2.5 text-muted-foreground" aria-hidden="true">
+            <span className="h-px flex-1 bg-border" /><span className="text-xs">or</span><span className="h-px flex-1 bg-border" />
+          </div>
+          {notice?.keyFirst ? (
+            <Button variant="outline" className="h-11 w-full" disabled={!ready || starting} onClick={() => github()}>Sign in with GitHub</Button>
+          ) : keyButton}
+          <p className="text-xs text-muted-foreground">
+            {notice?.retry === 'different'
+              ? '"Sign in with a different account" asks GitHub to let you pick another account.'
+              : 'The emergency key is for setup and for when GitHub is unavailable. Every action taken with it is audited as the emergency key.'}
+          </p>
+        </section>
+      </main>
+      <OperatorTokenDialog
+        open={keyOpen}
+        value={keyValue}
+        error={keyError}
+        reason="to sign in with the emergency key; every action taken with it is audited as the emergency key"
+        onValueChange={setKeyValue}
+        onSubmit={submitKey}
+        onCancel={() => { setKeyOpen(false); setKeyValue(''); setKeyError(null) }}
+      />
+    </div>
+  )
+}

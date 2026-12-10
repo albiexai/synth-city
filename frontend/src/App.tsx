@@ -23,9 +23,15 @@ import { CampaignPage } from './features/factory/pages/CampaignPage'
 import { CampaignCIPage } from './features/factory/pages/CampaignCIPage'
 import { InstallationPage } from './features/installation/InstallationPage'
 import { NotFoundPage } from './components/shared/NotFoundPage'
+import { SignInPage } from './features/auth/SignInPage'
+import { AuthCallbackPage } from './features/auth/AuthCallbackPage'
+import { useSessionGate } from './features/auth/useSession'
 
 function HarnessSummaryAlias() { const { providerId } = useParams(); const { search, hash } = useLocation(); return <Navigate replace to={`/harnesses/${encodeURIComponent(providerId ?? '')}${search}${hash}`} /> }
 function TeamsAlias() { const { search, hash } = useLocation(); return <Navigate replace to={`/teams${search}${hash}`} /> }
+
+// #2088: reads whether sign-in is on and sends a person without a credential to /sign-in. With sign-in off it changes nothing.
+function SessionGate() { useSessionGate(); return null }
 
 function App() {
   return (
@@ -34,7 +40,10 @@ function App() {
         <ProviderProvider>
 
             <Toaster richColors position="top-right" />
+            <SessionGate />
             <Routes>
+              <Route path="sign-in" element={<SignInPage />} />
+              <Route path="auth/callback" element={<AuthCallbackPage />} />
               <Route path="/" element={<MainLayout />}>
                 <Route index element={<OverviewPage />} />
                 <Route path="work" element={<WorkPage />} />

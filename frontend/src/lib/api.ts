@@ -1,5 +1,6 @@
 import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRegistry'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import { API_BASE_URL } from './constants'
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
@@ -36,6 +37,60 @@ export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<
   if (READ_METHODS.has(method.toUpperCase()) && !isFileContentRead(endpoint)) return {}
   const token = getOperatorToken()
   return token ? { 'X-Synth-City-Operator-Token': token } : {}
+}
+
+// #2088 (S2-d1): a signed-in person's session. Like the Director key it lives in this tab's sessionStorage only.
+const USER_SESSION_KEY = PRODUCT_STORAGE_KEYS.userSession
+const USER_SESSION_HEADER = 'X-Synth-City-User-Session'
+const OPERATOR_TOKEN_HEADER = 'x-synth-city-operator-token'
+/** Sent on this window when a request needs sign-in: the session (if any) has already been cleared. */
+export const SIGNIN_REQUIRED_EVENT = 'synth-city:signin-required'
+const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid'])
+
+export function getUserSession(): string | null {
+  try {
+    return typeof window === 'undefined' ? null : window.sessionStorage.getItem(USER_SESSION_KEY)?.trim() || null
+  } catch {
+    return null
+  }
+}
+
+export function setUserSession(token: string): void {
+  try {
+    window.sessionStorage.setItem(USER_SESSION_KEY, token)
+  } catch { /* Storage can be unavailable for this tab. */ }
+}
+
+export function clearUserSession(): void {
+  try {
+    window.sessionStorage.removeItem(USER_SESSION_KEY)
+  } catch { /* Storage can be unavailable for this tab. */ }
+}
+
+// Whether this factory has sign-in on, from /auth/status. Until it is known, requests go as with sign-in off.
+let signinEnabled = false
+export function setSigninEnabled(enabled: boolean): void {
+  signinEnabled = enabled
+}
+
+/**
+ * The one credential a request carries. A stored session goes on every request; the Director key then never does,
+ * so a request never carries both. With sign-in on, a person who chose the emergency key sends it on every request,
+ * because reads need a credential too. With sign-in off the key goes exactly as before sign-in existed.
+ */
+export function credentialHeaders(method = 'GET', endpoint?: string): Record<string, string> {
+  const session = getUserSession()
+  if (session) return { [USER_SESSION_HEADER]: session }
+  const key = signinEnabled ? getOperatorToken() : null
+  return key ? { 'X-Synth-City-Operator-Token': key } : operatorWriteHeaders(method, endpoint)
+}
+
+/** A caller's own headers, without a Director key while a session is stored (the session is the credential). */
+function callerHeaders(headers: HeadersInit | undefined): HeadersInit | undefined {
+  if (!headers || !getUserSession()) return headers
+  const kept = new Headers(headers)
+  kept.delete(OPERATOR_TOKEN_HEADER)
+  return Object.fromEntries(kept.entries())
 }
 
 /**
@@ -123,14 +178,17 @@ export class ApiHttpError extends Error {
   readonly blockCode?: string
   readonly code?: string
   readonly provenNonWrite?: boolean
+  /** A plain string `detail`, such as `not_admitted`: the refusal code itself, before it becomes a message. */
+  readonly detailCode?: string
 
-  constructor(message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean) {
+  constructor(message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean, detailCode?: string) {
     super(message)
     this.name = 'ApiHttpError'
     this.status = status
     this.blockCode = blockCode
     this.code = code
     this.provenNonWrite = provenNonWrite
+    this.detailCode = detailCode
   }
 }
 
@@ -140,7 +198,8 @@ function httpError(response: Response, body: ApiError): ApiHttpError {
     ? detail.block_code
     : undefined
   return new ApiHttpError(apiErrorMessage(body), response.status, blockCode, detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.code : undefined,
-    detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.proven_non_write : undefined)
+    detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.proven_non_write : undefined,
+    typeof detail === 'string' ? detail : undefined)
 }
 
 export class ApiClient {
@@ -186,9 +245,9 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
       ...options,
       headers: {
         'Content-Type': 'application/json',
-        ...operatorWriteHeaders(options?.method, endpoint),
+        ...credentialHeaders(options?.method, endpoint),
           ...scopeUserHeaders(),
-        ...options?.headers,
+        ...callerHeaders(options?.headers),
       },
     })
 
@@ -203,6 +262,10 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
       const error: ApiError = await response.json().catch(() => ({
         message: `HTTP ${response.status}: ${response.statusText}`,
       }))
+      if (response.status === 401 && typeof error.detail === 'string' && SIGNIN_REQUIRED_CODES.has(error.detail)) {
+        clearUserSession()
+        window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
+      }
       throw httpError(response, error)
     }
 
