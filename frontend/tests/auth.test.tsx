@@ -1,4 +1,5 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { useEffect } from 'react'
 import userEvent from '@testing-library/user-event'
 import { BrowserRouter, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,7 +9,7 @@ import { SignInPage } from '../src/features/auth/SignInPage'
 import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { apiClient, getUserSession, setSigninEnabled, setUserSession } from '../src/lib/api'
+import { apiClient, getUserSession, resetRequestTracking, SignedOutError, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2088 (S2-d1): the web sign-in UI. GitHub and the backend are faked at fetch; nothing here reaches a network.
 
@@ -70,7 +71,7 @@ function renderCallback(query: string) {
   )
 }
 
-beforeEach(() => { setSigninEnabled(null); resetAuthState() })
+beforeEach(() => { resetRequestTracking(); setSigninEnabled(null); resetAuthState() })
 afterEach(() => { vi.unstubAllGlobals(); window.history.pushState({}, '', '/') })
 
 describe('the GitHub callback', () => {
@@ -429,5 +430,137 @@ describe('a retried read keeps the headers it was first sent with (#2205, V1 rev
     expect(calls[1].headers['x-harness-scope-user']).toBe('alice')
     expect(calls[1].headers['x-synth-city-operator-token']).toBe('stored-key')
     expect(calls[1].headers['x-synth-city-user-session']).toBeUndefined()
+  })
+})
+
+describe('sign-out keeps its order whatever the page is doing (#2202)', () => {
+  const json = (status: number, body: unknown = {}) =>
+    new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+  function deferred() {
+    let resolve: (response: Response) => void = () => {}
+    const promise = new Promise<Response>((done) => { resolve = done })
+    return { promise, resolve }
+  }
+  /** A stand-in for a page whose reads poll, as the Observation-backed pages do. */
+  function Poller() {
+    useEffect(() => {
+      const timer = setInterval(() => { apiClient('factory/work-items').catch(() => undefined) }, 15)
+      return () => clearInterval(timer)
+    }, [])
+    return <Where />
+  }
+  const after = (from: number) => calls.slice(from).map((call) => `${call.method} ${call.path}`)
+
+  async function signedInOnTeams(answers: Record<string, Answer | ((call: Call) => Answer)>) {
+    setUserSession('sess-1')
+    resetAuthState()
+    fakeBackend({ 'auth/status': ON, 'auth/me': { body: ME }, 'factory/work-items': { body: [] }, 'auth/sign-out': { status: 204 }, ...answers })
+    render(
+      <MemoryRouter initialEntries={['/teams']}>
+        <Gate />
+        <SessionHeader />
+        <Routes>
+          <Route path="/sign-in" element={<><SignInPage /><Where /></>} />
+          <Route path="/teams" element={<Poller />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    await screen.findByRole('group', { name: 'Signed in as mpatel, member' })
+    await waitFor(() => expect(calls.some((call) => call.path === 'factory/work-items')).toBe(true))
+  }
+
+  it('leaves the page before revoking; no other request starts after the click; the revoke carries the session', async () => {
+    let atRevoke = { where: '', session: 'unset' as string | null }
+    await signedInOnTeams({ 'auth/sign-out': (call) => {
+      atRevoke = { where: screen.getByTestId('where').textContent ?? '', session: getUserSession() }
+      expect(call.headers['x-synth-city-user-session']).toBe('sess-1')
+      return { status: 204 }
+    } })
+    const from = calls.length
+    // A synchronous click: the handler runs before anything else can start a request.
+    act(() => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })) })
+    expect(getUserSession()).toBeNull()
+    await waitFor(() => expect(after(from)).toContain('POST auth/sign-out'))
+    await new Promise((r) => setTimeout(r, 100))
+    expect(atRevoke).toEqual({ where: '/sign-in', session: null })
+    expect(after(from)).toEqual(['POST auth/sign-out'])
+    expect(await screen.findByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled()
+  })
+
+  it('waits for a read already in flight before revoking', async () => {
+    const slow = deferred()
+    let reads = 0
+    await signedInOnTeams({ 'factory/work-items': () => (++reads === 2 ? slow.promise : Promise.resolve(json(200, []))) as never })
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2))
+    const from = calls.length
+    // A synchronous click: the handler runs before anything else can start a request.
+    act(() => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })) })
+    await new Promise((r) => setTimeout(r, 100))
+    expect(after(from)).toEqual([])
+    slow.resolve(json(200, []))
+    await waitFor(() => expect(after(from)).toEqual(['POST auth/sign-out']))
+  })
+
+  it('revokes after five seconds when a read is still pending, and its late 401 changes nothing', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const stuck = deferred()
+      let reads = 0
+      await signedInOnTeams({ 'factory/work-items': () => (++reads === 2 ? stuck.promise : Promise.resolve(json(200, []))) as never })
+      await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2))
+      const events: string[] = []
+      const listen = () => events.push('signin-required')
+      window.addEventListener('synth-city:signin-required', listen)
+      const from = calls.length
+      // A synchronous click: the handler runs before anything else can start a request.
+    act(() => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_900) })
+      expect(after(from)).toEqual([])
+      await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+      await waitFor(() => expect(after(from)).toEqual(['POST auth/sign-out']))
+      stuck.resolve(json(401, { detail: 'signin_required' }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      window.removeEventListener('synth-city:signin-required', listen)
+      expect(events).toEqual([])
+      expect(after(from)).toEqual(['POST auth/sign-out'])
+      expect(screen.getByTestId('where').textContent).toBe('/sign-in')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('while the revoke is pending, a new request is refused without the network and the page says Signing out', async () => {
+    const revoke = deferred()
+    await signedInOnTeams({ 'auth/sign-out': () => revoke.promise as never })
+    // A synchronous click: the handler runs before anything else can start a request.
+    act(() => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })) })
+    await waitFor(() => expect(calls.at(-1)!.path).toBe('auth/sign-out'))
+    const from = calls.length
+    await expect(apiClient('factory/work-items')).rejects.toBeInstanceOf(SignedOutError)
+    expect(calls.length).toBe(from)
+    expect(screen.getByRole('button', { name: /Signing out/ })).toBeDisabled()
+    revoke.resolve(json(204))
+    expect(await screen.findByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled()
+  })
+
+  it.each([
+    ['a 5xx, then a 2xx', [503, 204], 2],
+    ['a network error, then a 2xx', ['network', 204], 2],
+    ['two failures', [503, 'network'], 2],
+    ['a 401 (the session had already ended)', [401], 1],
+  ] as const)('the revoke answers %s: %i tries, the tab is signed out, and requests start again', async (_name, answers, tries) => {
+    let n = 0
+    await signedInOnTeams({ 'auth/sign-out': () => {
+      const answer = answers[Math.min(n++, answers.length - 1)]
+      return (answer === 'network' ? Promise.reject(new TypeError('Failed to fetch')) : Promise.resolve(json(answer, { detail: 'x' }))) as never
+    } })
+    // A synchronous click: the handler runs before anything else can start a request.
+    act(() => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })) })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled(), { timeout: 3000 })
+    expect(calls.filter((call) => call.path === 'auth/sign-out')).toHaveLength(tries)
+    expect(getUserSession()).toBeNull()
+    const from = calls.length
+    await apiClient('factory/work-items').catch(() => undefined)
+    expect(after(from)).toEqual(['GET factory/work-items'])
   })
 })

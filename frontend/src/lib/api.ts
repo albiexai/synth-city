@@ -271,6 +271,21 @@ async function signinRequiredRead(response: Response, method: string, sent: Reco
  * (#2205); and, on a final 401 that needs sign-in, the session cleared and SIGNIN_REQUIRED_EVENT sent.
  */
 async function sendWithCredentials(endpoint: string, options?: RequestInit): Promise<Response> {
+  // No request starts while this tab signs out (#2202): not with the old session, and not without one.
+  if (signingOut) throw new SignedOutError()
+  const work = sendOnce(endpoint, options, sessionGeneration)
+  inFlight.add(work)
+  try {
+    return await work
+  } finally {
+    inFlight.delete(work)
+  }
+}
+
+async function sendOnce(endpoint: string, options: RequestInit | undefined, generation: number): Promise<Response> {
+  // A request sent before a sign-out began belongs to an ended session: its answer no longer acts on this tab's
+  // credentials (no stored-key retry, no clearing, no sign-in redirect), whenever it arrives.
+  const ended = () => generation !== sessionGeneration
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
   const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
@@ -287,18 +302,87 @@ async function sendWithCredentials(endpoint: string, options?: RequestInit): Pro
   const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
   // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
   // user too, even if the page has moved since), which carried no credential, and adds the key alone.
-  if (key !== null) {
+  if (key !== null && !ended()) {
     if (signinEnabled === null) setSigninEnabled(true)
     response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
   }
   if (response.status === 401) {
     const body = await peekError(response)
-    if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail)) {
+    if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail) && !ended()) {
       clearUserSession()
       window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
   }
   return response
+}
+
+// #2202: signing out. The order is guaranteed here, in the one request path, not by when React unmounts a page.
+/** A request refused because this tab is signing out. It never reached the network. */
+export class SignedOutError extends Error {
+  constructor() {
+    super('Signing out.')
+    this.name = 'SignedOutError'
+  }
+}
+/** Sent on this window when a sign-out starts and when it ends. */
+export const SIGNING_OUT_EVENT = 'synth-city:signing-out'
+const SIGNOUT_WAIT_MS = 5_000
+const REVOKE_RETRY_MS = 1_000
+let signingOut = false
+let sessionGeneration = 0
+const inFlight = new Set<Promise<Response>>()
+
+export function isSigningOut(): boolean {
+  return signingOut
+}
+
+/** Only for tests: forget requests an earlier test left pending, and any sign-out it left running. */
+export function resetRequestTracking(): void {
+  inFlight.clear()
+  signingOut = false
+}
+
+/** POST /auth/sign-out with the session being ended. It is the one request a sign-out sends past its own barrier. */
+export function revokeSession(session: string): Promise<Response> {
+  return fetch(`${API_BASE_URL}auth/sign-out`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', [USER_SESSION_HEADER]: session },
+  })
+}
+
+/**
+ * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
+ * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
+ * revocation; one still pending then is answered as an ended session's request (see sendOnce). (4) The session is
+ * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error or 5xx is tried
+ * once more after a second. When both tries fail, the tab is still signed out and the server ends the session at its
+ * idle limit. (5) Whatever happens, requests may start again at the end.
+ */
+export async function endSession(revoke: (session: string) => Promise<Response> = revokeSession): Promise<void> {
+  const session = getUserSession()
+  if (session === null) return
+  signingOut = true
+  sessionGeneration++
+  window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
+  clearUserSession()
+  try {
+    let waited: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      Promise.allSettled([...inFlight]),
+      new Promise<void>((resolve) => { waited = setTimeout(resolve, SIGNOUT_WAIT_MS) }),
+    ])
+    clearTimeout(waited)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const response = await revoke(session)
+        if (response.status < 500) return
+      } catch { /* The network failed: try once more. */ }
+      if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
+    }
+  } finally {
+    signingOut = false
+    window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
+  }
 }
 
 /** The file name a download response gives (Content-Disposition), or the fallback. */

@@ -8,7 +8,7 @@ import { PluginInstallWizard } from '../src/features/plugins/PluginInstallWizard
 import { actorFetch, resetActorToken } from '../src/features/agent-mail/actorAuth'
 import { uploadBridgeAttachment } from '../src/features/cc-bridge/api'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { apiDownload, apiFetch, clearUserSession, setSigninEnabled, setUserSession } from '../src/lib/api'
+import { apiDownload, apiFetch, clearUserSession, resetRequestTracking, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2202 (S2-d2): every API caller that made its own request now goes through the shared credential path, so with
 // sign-in on each carries the session (or the chosen key). Three callers keep a credential of their own and never get
@@ -92,6 +92,7 @@ const answers = (call: Call): Answer => {
 }
 
 beforeEach(() => {
+  resetRequestTracking()
   setSigninEnabled(null)
   vi.stubGlobal('URL', Object.assign(Object.create(URL), URL, { createObjectURL: vi.fn(() => 'blob:fake'), revokeObjectURL: vi.fn() }))
   resetActorToken()

@@ -1,9 +1,9 @@
 import { KeyRound, LogOut } from 'lucide-react'
+import { flushSync } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { clearUserSession } from '@/lib/api'
-import { signOut } from './api'
+import { endSession } from '@/lib/api'
 import { refreshCredentials, signInPath, useAuthState } from './useSession'
 
 // #2088 (S2-d1): who the header says is using the page (mockup header-states.html). With sign-in off it shows nothing,
@@ -21,10 +21,10 @@ export function SessionHeader() {
   if (session && me) {
     const login = me.github_login ?? me.display_name
     const leave = async () => {
-      // The local session ends whatever the server answers; a failed call leaves only an expiring server-side row.
-      await signOut().catch(() => undefined)
-      clearUserSession()
-      void navigate('/sign-in', { replace: true })
+      // #2202: leave the page first, so its reads stop (flushSync commits the route change before returning); then end
+      // the session, which also refuses any request still trying to start. See endSession for the order it keeps.
+      flushSync(() => { void navigate('/sign-in', { replace: true }) })
+      await endSession()
       refreshCredentials()
     }
     return (

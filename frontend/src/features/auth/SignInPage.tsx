@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, apiErrorMessage } from '@/lib/api'
+import { ApiHttpError, apiErrorMessage, isSigningOut, SIGNING_OUT_EVENT } from '@/lib/api'
 import { fetchMe, sameOriginPath, startWebSignin } from './api'
 import { refreshCredentials, useAuthState } from './useSession'
 
@@ -55,6 +55,11 @@ function GitHubMark() {
   )
 }
 
+function subscribeSigningOut(listener: () => void): () => void {
+  window.addEventListener(SIGNING_OUT_EVENT, listener)
+  return () => window.removeEventListener(SIGNING_OUT_EVENT, listener)
+}
+
 export function SignInPage() {
   const navigate = useNavigate()
   const [params] = useSearchParams()
@@ -68,6 +73,8 @@ export function SignInPage() {
   const [keyError, setKeyError] = useState<string | null>(null)
 
   useEffect(() => { document.title = `Sign in · ${PRODUCT}` }, [])
+  // #2202: while this tab signs out, no request may start, so the page waits with its buttons off.
+  const signingOut = useSyncExternalStore(subscribeSigningOut, isSigningOut, () => false)
 
   // With sign-in off there is nothing to sign in to: every page works as before.
   if (status && !status.signin_enabled) return <Navigate replace to={returnTo} />
@@ -100,11 +107,11 @@ export function SignInPage() {
     }
   }
 
-  const ready = status?.signin_enabled === true
+  const ready = status?.signin_enabled === true && !signingOut
   const githubButton = (
     <Button className="h-11 w-full gap-2" disabled={!ready || starting} onClick={() => github(notice?.retry === 'different')}>
       <GitHubMark />
-      {notice?.retry === 'again' ? 'Try again' : notice?.retry === 'different' ? 'Sign in with a different account' : 'Sign in with GitHub'}
+      {signingOut ? 'Signing out…' : notice?.retry === 'again' ? 'Try again' : notice?.retry === 'different' ? 'Sign in with a different account' : 'Sign in with GitHub'}
     </Button>
   )
   const keyButton = (
