@@ -104,6 +104,22 @@ async def list_users(db: AsyncSession):
     )).all()
 
 
+async def list_directed_preset_ids(db: AsyncSession, user_id: int) -> list[int]:
+    return list(await db.scalars(
+        select(TeamDirector.preset_id).where(TeamDirector.user_id == user_id).order_by(TeamDirector.preset_id)
+    ))
+
+
+async def list_directed_preset_ids_by_user(db: AsyncSession) -> dict[int, list[int]]:
+    rows = await db.execute(
+        select(TeamDirector.user_id, TeamDirector.preset_id).order_by(TeamDirector.user_id, TeamDirector.preset_id)
+    )
+    assignments: dict[int, list[int]] = {}
+    for user_id, preset_id in rows:
+        assignments.setdefault(user_id, []).append(preset_id)
+    return assignments
+
+
 def _active_login(login: str):
     return (func.lower(FactoryUser.github_login) == login.lower()) & FactoryUser.removed_at.is_(None)
 

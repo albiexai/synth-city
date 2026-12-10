@@ -25,7 +25,7 @@ from app.services import github_device_signin, github_signin
 from app.services.github_client import github_client
 from app.services.github_offline import github_signin_http_client, warn_ignored_github_api_base
 from app.services.user_sessions import create_session, signin_enabled
-from tests.users.test_users_api import OPERATOR, refusal, seed_user, user_store as user_store
+from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_user, user_store as user_store
 
 pytestmark = pytest.mark.invariant
 VERIFIER = "v" * 43
@@ -291,6 +291,8 @@ async def test_device_flow_pending_then_success(device, user_store, tmp_path, ca
     client, provider = device
     monkeypatch.setattr(settings, "user_session_max_hours", 168)
     user_id = await seed_pinned(user_store)
+    async with user_store.begin() as db:
+        team = await seed_directed_team(db, "device director team", user_id)
     result = await device_start(client)
     assert set(result) == {"user_code", "verification_uri", "handle", "interval", "expires_in"}
     assert result["interval"] == 5
@@ -323,6 +325,7 @@ async def test_device_flow_pending_then_success(device, user_store, tmp_path, ca
     assert response.status_code == 200
     session = response.json()
     assert session["user"]["user_id"] == user_id
+    assert session["user"]["directed_preset_ids"] == [team]
     assert response.headers["cache-control"] == "no-store"
     assert refusal(await device_poll(client, handle)) == (400, "github_state_invalid")
     with sqlite3.connect(tmp_path / "users.db") as db:
@@ -695,6 +698,8 @@ async def test_routes_404_when_signin_off(monkeypatch):
 async def test_pkce_verifier_sent_on_exchange(web, user_store):
     client, provider = web
     user_id = await seed_pinned(user_store)
+    async with user_store.begin() as db:
+        team = await seed_directed_team(db, "browser director team", user_id)
     payload = await start(client, select_account=True)
     query = parse_qs(urlsplit(payload["authorize_url"]).query, keep_blank_values=True)
     assert query == {
@@ -706,6 +711,7 @@ async def test_pkce_verifier_sent_on_exchange(web, user_store):
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert response.json()["user"]["user_id"] == user_id
+    assert response.json()["user"]["directed_preset_ids"] == [team]
     assert provider.forms[0]["code_verifier"] == [VERIFIER]
     assert provider.calls == [("POST", "/login/oauth/access_token"), ("GET", "/user")]
 
