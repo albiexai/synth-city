@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from "react";
+import { apiFetch } from "@/lib/api";
 import type { MarketplacePlugin, Plugin } from "@/types/plugins";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -37,7 +38,7 @@ export function AllAvailablePlugins({
       setLoading(true);
       setError(null);
       try {
-        const response = await fetch("/api/v1/plugins/available");
+        const response = await apiFetch("plugins/available");
         if (!response.ok) {
           throw new Error("Failed to fetch available plugins");
         }

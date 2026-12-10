@@ -242,6 +242,15 @@ const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-
   'x-synth-city-terminal-token', 'authorization']
 const KEY_RETRY_METHODS = new Set(['GET', 'HEAD'])
 
+/** The error body of a response, read from a copy so the caller can still read it; null when it cannot be read. */
+async function peekError(response: Response): Promise<ApiError | null> {
+  try {
+    return await response.clone().json()
+  } catch {
+    return null
+  }
+}
+
 /**
  * A read sent before /auth/status said sign-in is on carries no key, so a factory with sign-in on refuses it with
  * 401 signin_required although the person chose the emergency key. Such a read is a candidate for one retry with the
@@ -252,33 +261,194 @@ async function signinRequiredRead(response: Response, method: string, sent: Reco
   if (response.status !== 401 || !KEY_RETRY_METHODS.has(method)) return false
   const names = new Set(Object.keys(sent).map((name) => name.toLowerCase()))
   if (CREDENTIAL_HEADERS.some((name) => names.has(name))) return false
-  const body: ApiError | null = await response.clone().json().catch(() => null)
+  const body = await peekError(response)
   return body?.detail === 'signin_required'
 }
 
-export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
-    const url = `${API_BASE_URL}${endpoint}`
-  const method = (options?.method ?? 'GET').toUpperCase()
-
+/**
+ * One request with this tab's credential, shared by apiClient and apiFetch so both behave the same (#2202): the
+ * session, or the key only when no session is stored; the one stored-key retry of a read sent before sign-in was known
+ * (#2205); and, on a final 401 that needs sign-in, the session cleared and SIGNIN_REQUIRED_EVENT sent.
+ */
+async function sendWithCredentials(endpoint: string, options?: RequestInit): Promise<Response> {
+  // No request starts while this tab signs out (#2202): not with the old session, and not without one.
+  if (signingOut) throw new SignedOutError()
+  const work = sendOnce(endpoint, options, sessionGeneration)
+  inFlight.add(work)
   try {
-    const sent = {
-      'Content-Type': 'application/json',
-      ...credentialHeaders(options?.method, endpoint),
-        ...scopeUserHeaders(),
-      ...callerHeaders(options?.headers),
-    } as Record<string, string>
-    let response = await fetch(url, { ...options, headers: sent })
-    const candidate = await signinRequiredRead(response, method, sent)
-    // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
-    // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
-    const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
-    // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
-    // user too, even if the page has moved since), which carried no credential, and adds the key alone.
-    if (key !== null) {
-      if (signinEnabled === null) setSigninEnabled(true)
-      response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
+    return await work
+  } finally {
+    inFlight.delete(work)
+  }
+}
+
+async function sendOnce(endpoint: string, options: RequestInit | undefined, generation: number): Promise<Response> {
+  // A request sent before a sign-out began belongs to an ended session: its answer no longer acts on this tab's
+  // credentials (no stored-key retry, no clearing, no sign-in redirect), whenever it arrives.
+  const ended = () => generation !== sessionGeneration
+  assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
+  const url = `${API_BASE_URL}${endpoint}`
+  const method = (options?.method ?? 'GET').toUpperCase()
+  const sent = {
+    'Content-Type': 'application/json',
+    ...credentialHeaders(options?.method, endpoint),
+      ...scopeUserHeaders(),
+    ...callerHeaders(options?.headers),
+  } as Record<string, string>
+  let response = await fetch(url, { ...options, headers: sent })
+  const candidate = await signinRequiredRead(response, method, sent)
+  // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
+  // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
+  const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
+  // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
+  // user too, even if the page has moved since), which carried no credential, and adds the key alone.
+  if (key !== null && !ended()) {
+    if (signinEnabled === null) setSigninEnabled(true)
+    response = await fetch(url, { ...options, headers: { ...sent, 'X-Synth-City-Operator-Token': key } })
+  }
+  if (response.status === 401) {
+    const body = await peekError(response)
+    if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail) && !ended()) {
+      clearUserSession()
+      window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
+  }
+  return response
+}
+
+// #2202: signing out. The order is guaranteed here, in the one request path, not by when React unmounts a page.
+/** A request refused because this tab is signing out. It never reached the network. */
+export class SignedOutError extends Error {
+  constructor() {
+    super('Signing out.')
+    this.name = 'SignedOutError'
+  }
+}
+/** Sent on this window when a sign-out starts and when it ends. */
+export const SIGNING_OUT_EVENT = 'synth-city:signing-out'
+const SIGNOUT_WAIT_MS = 5_000
+const REVOKE_RETRY_MS = 1_000
+const REVOKE_TIMEOUT_MS = 5_000
+let signingOut = false
+let sessionGeneration = 0
+const inFlight = new Set<Promise<Response>>()
+
+export function isSigningOut(): boolean {
+  return signingOut
+}
+
+/** Only for tests: forget requests an earlier test left pending, and any sign-out it left running. */
+export function resetRequestTracking(): void {
+  inFlight.clear()
+  signingOut = false
+}
+
+/** POST /auth/sign-out with the session being ended. It is the one request a sign-out sends past its own barrier. */
+export function revokeSession(session: string, signal?: AbortSignal): Promise<Response> {
+  return fetch(`${API_BASE_URL}auth/sign-out`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', [USER_SESSION_HEADER]: session },
+    signal,
+  })
+}
+
+/** One revoke try, given five seconds. A try that has not answered by then is cancelled and counts as a network failure;
+ * whatever it answers later is never read, so it cannot change the barrier, the stored session or a later session. */
+async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => Promise<Response>, session: string): Promise<Response> {
+  const controller = new AbortController()
+  const sent = revoke(session, controller.signal)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new DOMException('The sign-out request did not answer in time.', 'TimeoutError'))
+    }, REVOKE_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([sent, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
+ * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
+ * revocation; one still pending then is answered as an ended session's request (see sendOnce). (4) The session is
+ * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error, a 5xx or a try
+ * that does not answer within five seconds is tried once more after a second. When both tries fail, the tab is still
+ * signed out and the server ends the session at its idle limit. (5) Whatever happens, requests may start again at the
+ * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
+ */
+export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
+  const session = getUserSession()
+  if (session === null) return
+  signingOut = true
+  sessionGeneration++
+  window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
+  clearUserSession()
+  try {
+    let waited: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      Promise.allSettled([...inFlight]),
+      new Promise<void>((resolve) => { waited = setTimeout(resolve, SIGNOUT_WAIT_MS) }),
+    ])
+    clearTimeout(waited)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const response = await revokeAttempt(revoke, session)
+        if (response.status < 500) return
+      } catch { /* The network failed, or the try did not answer in time: try once more. */ }
+      if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
+    }
+  } finally {
+    signingOut = false
+    window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
+  }
+}
+
+/** The file name a download response gives (Content-Disposition), or the fallback. */
+function downloadName(disposition: string | null, fallback: string): string {
+  const encoded = disposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded)
+    } catch {
+      return fallback
+    }
+  }
+  return disposition?.match(/filename="?([^";]+)"?/i)?.[1] ?? fallback
+}
+
+/**
+ * #2202: download a file through the same credentialed request as every other read (a plain link would carry no
+ * credential, so with sign-in on it would be refused), and save it from a blob under the server's file name.
+ */
+export async function apiDownload(endpoint: string, fallbackName: string): Promise<void> {
+  const response = await apiFetch(endpoint)
+  if (!response.ok) {
+    const error: ApiError = (await peekError(response)) ?? { message: `HTTP ${response.status}` }
+    throw new Error(apiErrorMessage(error, 'The download failed'))
+  }
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = downloadName(response.headers.get('Content-Disposition'), fallbackName)
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  // Revoked once the click has handed the blob to the download.
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
+/** The raw Response of an API request made with this tab's credential, for a caller that reads a status or a blob. */
+export function apiFetch(endpoint: string, options?: RequestInit): Promise<Response> {
+  return sendWithCredentials(endpoint, options)
+}
+
+export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  try {
+    const response = await sendWithCredentials(endpoint, options)
 
     if (response.ok) notifyApiWrite(options?.method, endpoint)
 
@@ -291,10 +461,6 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
       const error: ApiError = await response.json().catch(() => ({
         message: `HTTP ${response.status}: ${response.statusText}`,
       }))
-      if (response.status === 401 && typeof error.detail === 'string' && SIGNIN_REQUIRED_CODES.has(error.detail)) {
-        clearUserSession()
-        window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
-      }
       throw httpError(response, error)
     }
 
