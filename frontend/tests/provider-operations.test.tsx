@@ -10,7 +10,8 @@ import { refreshProviderOperations, resetProviderOperations, isProviderOperation
 import { apiClient } from '../src/lib/api'
 import { providerOperationKeys, type AgentProviderId, type AgentProviderStatus, type ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
-import { fixtureFetch, jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { fixtureFetch } from './helpers/authStatus'
 
 vi.mock('../src/features/config/ConfigViewerPage', () => ({ ConfigViewerPage: function Editor() {
   const { selectedProviderId } = useProviderContext()

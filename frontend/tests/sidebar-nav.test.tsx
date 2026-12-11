@@ -17,7 +17,8 @@ import { resetProviderOperations, useProviderOperations } from '../src/hooks/use
 import { clearNativeCatalogs, updateNativeMetadata } from '../src/features/native-settings/surfaceRegistry'
 import type { AgentProviderStatus } from '../src/types/providers'
 import type { MailMemberResponse } from '../src/types/agentMail'
-import { fixtureFetch, jsonResponse, operationsFixtureResponse, settle } from './helpers/factory'
+import { jsonResponse, operationsFixtureResponse, settle } from './helpers/factory'
+import { fixtureFetch } from './helpers/authStatus'
 import catalogs from './fixtures/provider-operations/v1/catalog.json'
 
 vi.mock('@/features/agent-mail/api', async (importOriginal) => ({

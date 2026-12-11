@@ -7,7 +7,8 @@ import { resetProviderOperations } from '../src/hooks/useProviders'
 import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 import type { AgentProviderId, ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
-import { fixtureFetch, jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { fixtureFetch } from './helpers/authStatus'
 
 // #1069: the Harnesses UI shows the chosen user's Claude Code version, or the exact unknown message, whether or not
 // the controller has a claude of its own (installed describes the controller's binary).

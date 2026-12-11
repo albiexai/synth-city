@@ -11,6 +11,7 @@ vi.mock('../src/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/lib/api')>()),
   apiClient: vi.fn(),
 }))
+vi.mock('../src/features/auth/api', async (importOriginal) => (await import('./helpers/authStatus')).withSigninOffStatus(await importOriginal<typeof import('../src/features/auth/api')>()))
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/features/agent-teams/api')>()),
   fetchAgentTeamPresets: vi.fn(),
