@@ -103,9 +103,15 @@ async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', log
   return credentials
 }
 
-test('@active sign in with GitHub, see the Teams page and sign out (an admin, desktop)', async ({ page }) => {
+test('@active an admin can read repository workspace status with a session', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  const credentials = await signInAndOut(page, 'E2E Admin', 'e2e-admin', 'admin')
+  const credentials = await signInAndOut(page, 'E2E Admin', 'e2e-admin', 'admin', async () => {
+    await page.goto('/repositories/1#workspaces')
+    const workspaces = page.getByRole('region', { name: 'Workspaces' })
+    await workspaces.getByRole('button', { name: 'Load workspace status' }).click()
+    await expect(workspaces.getByRole('heading', { name: 'Waiting for a workspace' })).toBeVisible()
+    await expect(page.getByRole('dialog', { name: 'Director key' })).toHaveCount(0)
+  })
   expect(credentials.some(names => names.includes('x-synth-city-user-session')), 'the session was sent').toBe(true)
 })
 
@@ -113,10 +119,13 @@ for (const width of [1440, 390]) {
   for (const theme of ['light', 'dark'] as const) {
     test(`@active a member reads the Teams roster at ${width}px in ${theme} without admin requests`, async ({ page }) => {
       const adminReads: string[] = []
+      const mailReads = new Set<string>()
       page.on('request', (request) => {
         const { pathname } = new URL(request.url())
+        if (pathname === '/api/v1/agent-mail/team' || pathname === '/api/v1/agent-mail/messages') mailReads.add(pathname)
         if (request.method() === 'GET' &&
-          (pathname === '/api/v1/projects' || /^\/api\/v1\/providers\/[^/]+\/launch-options$/.test(pathname))) adminReads.push(pathname)
+          (pathname === '/api/v1/projects' || pathname === '/api/v1/agent-mail/install/status' ||
+            pathname.endsWith('/workspaces/readiness') || /^\/api\/v1\/providers\/[^/]+\/launch-options$/.test(pathname))) adminReads.push(pathname)
       })
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
       await useTheme(page, theme)
@@ -132,6 +141,23 @@ for (const width of [1440, 390]) {
         await edit.press('Enter')
         await edit.dispatchEvent('click')
         await expect(page.getByRole('region', { name: 'Edit team' })).toHaveCount(0)
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+
+        await page.goto('/repositories/1#workspaces')
+        const workspaceStatus = page.getByRole('button', { name: 'Load workspace status' })
+        await expect(workspaceStatus).toHaveAttribute('aria-disabled', 'true')
+        await expect(workspaceStatus).toHaveAccessibleDescription('Only an admin can do this.')
+        await workspaceStatus.press('Enter')
+        await workspaceStatus.dispatchEvent('click')
+
+        await page.goto('/agent-mail')
+        await expect(page.getByRole('heading', { name: 'Agent Mail', exact: true })).toBeVisible()
+        await expect.poll(() => mailReads.size).toBe(2)
+        const write = page.getByRole('button', { name: 'Write a message' })
+        await expect(write).toHaveAttribute('aria-disabled', 'true')
+        await write.press('Enter')
+        await write.dispatchEvent('click')
+        await expect(page.getByRole('dialog')).toHaveCount(0)
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
       })
       expect(adminReads).toEqual([])

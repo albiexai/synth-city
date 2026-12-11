@@ -27,6 +27,9 @@ import type { AgentProviderStatus } from "../src/types/providers";
 import type { CCSession } from "../src/features/cc-bridge/types";
 import adapters from "./fixtures/factory/native-adapters.json";
 import { answeringAuthStatus } from "./helpers/authStatus";
+import { PermissionsProvider } from "../src/features/auth/usePermissions";
+import { refreshAuth, resetAuthState } from "../src/features/auth/useSession";
+import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import {
   fixtureFetch,
@@ -165,6 +168,30 @@ describe("native adapters", () => { // invariant
       "pi-cli",
     );
   });
+  it("keeps the native route and avoids editor reads for a signed-in member Director", async () => {
+    const { requests } = fixtureFetch((path) => {
+      if (path === "auth/status") return jsonResponse({ signin_enabled: true, device_flow_enabled: false });
+      if (path === "auth/me") return jsonResponse({
+        user_id: 1, github_login: "fixture", role: "member", credential: "session", directed_preset_ids: [1],
+      });
+      return operationsFixtureResponse(path) ?? jsonResponse({ providers: statuses });
+    });
+    setUserSession("synthetic-member-session");
+    try {
+      await refreshAuth();
+      renderRoute(
+        <PermissionsProvider><ProviderProvider><NativeRoute /></ProviderProvider></PermissionsProvider>,
+        "/harnesses/codex-cli/config", "/harnesses/:providerId/:surface",
+      );
+      expect(await screen.findByText("Only an admin can do this.")).toBeVisible();
+      expect(screen.queryByText("Mounted codex-cli editor")).not.toBeInTheDocument();
+      expect(requests.some(r => r.path === "codex-config")).toBe(false);
+    } finally {
+      cleanup();
+      clearUserSession();
+      resetAuthState();
+    }
+  });
   it("guards compatibility entries and prevents writable editor mounting for read-only access", async () => {
     localStorage.setItem("albiex-synth-city:selected-provider", "opencode-cli");
     const { requests } = fixtureFetch((path) =>
@@ -178,7 +205,7 @@ describe("native adapters", () => { // invariant
       "/plugins",
     );
     await settle();
-    expect(requests).toHaveLength(1);
+    expect(requests.filter(({ path }) => path !== "auth/status").map(({ path }) => path)).toEqual(["providers"]);
     cleanup();
     localStorage.setItem("albiex-synth-city:selected-provider", "codex-cli");
     resetProviderOperations();

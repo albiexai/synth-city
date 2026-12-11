@@ -8,6 +8,8 @@ import { TeamLanesView } from './TeamLanesView'
 import { LANE_COUNT, clampStart, shiftStart, startToShow } from './teamLanesWindow'
 import { LeaderHintOverlay } from './LeaderHintOverlay'
 import { NewSessionDialog } from './NewSessionDialog'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { KillSessionDialog } from './KillSessionDialog'
 import type { CCSession, LeaderNavigationDirection } from './types'
 import { useProviderContext } from '@/contexts/ProviderContext'
@@ -65,6 +67,7 @@ function compareTeamLaneSessions(a: CCSession, b: CCSession): number {
 }
 
 export function CCBridgePage() {
+  const spawn = useTeamAction('admin')
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>(() => { const provider = new URLSearchParams(window.location.search).get('provider'); return PROVIDER_FILTERS.some(p => p.value === provider) ? provider as ProviderFilter : 'all' })
   const [teamFilter, setTeamFilter] = useState<TeamFilter>('all')
   const [lanesMenuOpen, setLanesMenuOpen] = useState(false)
@@ -441,7 +444,8 @@ export function CCBridgePage() {
 
       <div className="flex flex-1 min-h-0">
         {!isFullscreen && (
-          <div className="w-72 border-r shrink-0">
+          <div className="w-72 border-r shrink-0" role="region" aria-label="Bridge sessions" aria-describedby={spawn.reason ? spawn.id : undefined}>
+            {spawn.reason && <div className="px-3 pt-2"><ReadOnlyNotice id={spawn.id} reason={spawn.reason} /></div>}
             <SessionList
               sessions={visibleSessions}
               loading={loading}
@@ -449,12 +453,12 @@ export function CCBridgePage() {
               activeTargets={activeTargets}
               onToggleTarget={toggleTarget}
               onRefresh={refresh}
-              onNewSession={() => setNewSessionOpen(true)}
+              onNewSession={() => spawn.run(() => setNewSessionOpen(true))}
               onKillSession={setKillSession}
               providerFilter={providerFilter}
               teamLabel={selectedTeamLabel}
-              canCreateSession={canCreateSession}
-              createDisabledReason={canCreateSession ? null : createDisabledReason}
+              canCreateSession={canCreateSession && spawn.allowed}
+              createDisabledReason={spawn.reason ?? (canCreateSession ? null : createDisabledReason)}
               instance={instance}
             />
           </div>
@@ -532,7 +536,7 @@ export function CCBridgePage() {
       </div>
 
       <NewSessionDialog
-        open={newSessionOpen}
+        open={newSessionOpen && spawn.allowed}
         onOpenChange={setNewSessionOpen}
         onSpawned={handleSpawned}
         initialProvider={initialDialogProvider}

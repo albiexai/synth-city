@@ -90,9 +90,10 @@ export function resetActorIdentity(): void {
  * #2202: these calls carry the actor's Bearer only, never the person's session or key. The Bearer is a credential
  * of its own (an agent_or_user read), and a request carries one credential.
  */
-export async function actorFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const send = async (bearer: string) =>
-    fetch(`${API_BASE_URL}${path}`, {
+export async function actorFetch<T>(path: string, init?: RequestInit, assertCanSend?: () => void): Promise<T> {
+  const send = async (bearer: string) => {
+    assertCanSend?.()
+    return fetch(`${API_BASE_URL}${path}`, {
       ...init,
       headers: {
         'Content-Type': 'application/json',
@@ -100,11 +101,14 @@ export async function actorFetch<T>(path: string, init?: RequestInit): Promise<T
         Authorization: `Bearer ${bearer}`,
       },
     })
+  }
 
+  assertCanSend?.()
   let response = await send(await token())
   if (response.status === 401) {
     // The token is gone; the key is not. provision() re-POSTs the stored key,
     // so this rotates the credential on the tab's existing actor row.
+    assertCanSend?.()
     resetActorToken()
     response = await send(await provision())
   }

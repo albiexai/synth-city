@@ -1,8 +1,10 @@
-import { useId, useRef, useState, type FormEvent } from 'react'
+import { useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { operatorHeaders } from '@/features/agent-teams/api'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { ApiHttpError, apiClient } from '@/lib/api'
 import type { DirectorCredential } from '@/lib/authHeaders'
@@ -38,17 +40,21 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
   const optionsId = useId()
   const timeHintId = useId()
   const team = teams.find(({ id }) => id === selectedId) ?? teams[0]
+  const teamId = team?.id
+  const access = useTeamAction('team_director', teamId)
+  const latestTeam = useRef(teamId)
+  useLayoutEffect(() => { latestTeam.current = teamId }, [teamId])
   const offeredStart = draft?.selector.trim() === draft?.selectors[0] ? draft?.firstDispatchAt : undefined
 
-  async function run(action: (token: DirectorCredential) => Promise<void>, write: boolean) {
-    if (working.current) return
+  async function run(targetId: number, action: (token: DirectorCredential) => Promise<void>, write: boolean) {
+    if (working.current || !access.isAllowed() || latestTeam.current !== targetId) return
     working.current = true
     setError(null)
     setBusy(true)
     let token: DirectorCredential | null = null
     try {
       token = await requestToken()
-      if (token) await action(token)
+      if (token && access.isAllowed() && latestTeam.current === targetId) await action(token)
     } catch (cause) {
       if (cause instanceof ApiHttpError && cause.status === 409 && cause.message === 'campaign_already_active') {
         setDraft(null)
@@ -64,15 +70,17 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
   }
 
   function open(target: Team) {
-    void run(async (token) => {
+    void run(target.id, async (token) => {
       const { selectors, first_dispatch } = await apiClient<{
         selectors: string[]
         first_dispatch?: { started_at: string; source: 'dispatch_audit' | 'work_item' }
       }>(`agent-teams/${target.id}/campaign/start`, {
         headers: operatorHeaders(token),
       })
-      setDraft({ team: target, selectors, selector: selectors.length === 1 ? selectors[0] : '',
-        startedAt: localMinute(), firstDispatchAt: first_dispatch?.started_at, confirmation: '' })
+      if (access.isAllowed() && latestTeam.current === target.id) {
+        setDraft({ team: target, selectors, selector: selectors.length === 1 ? selectors[0] : '',
+          startedAt: localMinute(), firstDispatchAt: first_dispatch?.started_at, confirmation: '' })
+      }
     }, false)
   }
 
@@ -84,7 +92,7 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
       setError('Enter a start time at or before now.')
       return
     }
-    void run(async (token) => {
+    void run(request.team.id, async (token) => {
       await apiClient(`agent-teams/${request.team.id}/campaign`, {
         method: 'POST',
         headers: operatorHeaders(token),
@@ -109,11 +117,12 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
               </select>
             </label>
           )}
-          <Button variant="outline" type="button" onClick={() => open(team)} disabled={busy}>Start a campaign</Button>
+          <Button variant="outline" type="button" onClick={() => open(team)} disabled={busy} {...access.aria}>Start a campaign</Button>
         </div>
       )}
+      {team && <ReadOnlyNotice id={access.id} reason={access.reason} addSelfPresetId={access.addSelfPresetId} />}
       {error && !draft && <p role="alert" className="text-sm wrap-anywhere">{error}</p>}
-      <Dialog open={draft !== null} onOpenChange={(open) => { if (!open && !busy) setDraft(null) }}>
+      <Dialog open={draft !== null && access.allowed && draft.team.id === teamId} onOpenChange={(open) => { if (!open && !busy) setDraft(null) }}>
         {draft && (
           <DialogContent className={MODAL_SIZES.SM}>
             <DialogHeader>
@@ -160,7 +169,7 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
           </DialogContent>
         )}
       </Dialog>
-      {tokenDialog}
+      {access.allowed && tokenDialog}
     </>
   )
 }

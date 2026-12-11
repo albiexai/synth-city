@@ -1,6 +1,7 @@
 import { apiClient, buildEndpoint } from '@/lib/api'
 import { credentialHeaders, type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import { actorFetch } from './actorAuth'
+import type { Permissions } from '@/features/auth/usePermissions'
 import type {
   AgentMailInstallStatus,
   AgentMailSnippets,
@@ -71,8 +72,27 @@ interface ExternalSendResponse {
   delivery_state: string
 }
 
+export const MAIL_TEAM_REASON = 'You can address agents only on teams you direct.'
+
+export function canAddressMember(permissions: Permissions, member: MailMemberResponse | undefined) {
+  if (permissions.role !== 'member') return permissions.canAct('any_user')
+  return member?.team_preset_id != null && permissions.canAct('team_director', member.team_preset_id)
+}
+
+export function canAddressAudience(
+  permissions: Permissions, type: string, id: string, members: MailMemberResponse[],
+) {
+  if (permissions.role !== 'member') return permissions.canAct('any_user')
+  if (type === 'team_preset') return permissions.canAct('team_director', Number(id))
+  if (type === 'member') return canAddressMember(permissions, members.find(member => member.id === Number(id)))
+  const audience = members.filter(member => member.repo_id === id)
+  return type === 'repository' && audience.length > 0
+    && audience.every(member => canAddressMember(permissions, member))
+}
+
 export async function sendAgentMailMessage(
-  message: MailMessageCreate
+  message: MailMessageCreate,
+  assertCanSend?: () => void,
 ): Promise<MailMessageResponse> {
   const payload = (message.payload ?? {}) as Record<string, unknown>
   const base = {
@@ -110,7 +130,7 @@ export async function sendAgentMailMessage(
   const response = await actorFetch<ExternalSendResponse>(route.path, {
     method: 'POST',
     body: JSON.stringify(route.body),
-  })
+  }, assertCanSend)
   return response.message
 }
 
@@ -157,21 +177,25 @@ export function queueAgentMailInboxCheck(
 
 export async function replyInAgentMailThread(
   rootId: number,
-  bodyMarkdown: string
+  bodyMarkdown: string,
+  assertCanSend?: () => void,
 ): Promise<MailMessageResponse> {
   const response = await actorFetch<ExternalSendResponse>(
     `external/agent-mail/threads/${rootId}/replies`,
-    { method: 'POST', body: JSON.stringify({ body_markdown: bodyMarkdown }) }
+    { method: 'POST', body: JSON.stringify({ body_markdown: bodyMarkdown }) },
+    assertCanSend,
   )
   return response.message
 }
 
 export async function ackAgentMailRequest(
-  rootId: number
+  rootId: number,
+  assertCanSend?: () => void,
 ): Promise<{ request_status: string }> {
   return actorFetch<{ request_status: string }>(
     `external/agent-mail/requests/${rootId}/actor-ack`,
-    { method: 'POST' }
+    { method: 'POST' },
+    assertCanSend,
   )
 }
 

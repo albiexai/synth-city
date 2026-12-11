@@ -6,6 +6,9 @@ import { ImageAttachmentDialog } from '@/features/cc-bridge/ImageAttachmentDialo
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { ApiHttpError } from '@/lib/api'
 import { clearUserSession, setUserSession } from '@/lib/authHeaders'
+import { PermissionsProvider } from '@/features/auth/usePermissions'
+import { refreshAuth, resetAuthState } from '@/features/auth/useSession'
+import { fixtureFetch, jsonResponse } from './helpers/factory'
 
 const terminal = vi.hoisted(() => ({
   attach: vi.fn(),
@@ -47,6 +50,27 @@ afterEach(() => {
 const refused = (detail: string) => new ApiHttpError(detail, 401, undefined, undefined, undefined, detail)
 
 describe('interactive terminal entry', () => { // invariant
+  it('keeps terminal attachment read-only and refuses interaction without a prompt for members', async () => {
+    fixtureFetch(path => jsonResponse(path === 'auth/status' ? { signin_enabled: true, device_flow_enabled: false }
+      : { role: 'member', credential: 'session', directed_preset_ids: [1] }))
+    setUserSession('synthetic-terminal-member')
+    await refreshAuth()
+    const view = render(<PermissionsProvider><TerminalView target="fixture:0.0" /></PermissionsProvider>)
+    try {
+      const interact = screen.getByRole('button', { name: 'Interactive' })
+      expect(interact).toHaveAccessibleDescription('Only an admin can do this.')
+      interact.focus()
+      await userEvent.keyboard('{Enter}')
+      fireEvent.click(interact)
+      expect(terminal.attach).toHaveBeenCalledWith('fixture:0.0')
+      expect(terminal.setReadOnly).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).toBeNull()
+    } finally {
+      view.unmount()
+      resetAuthState()
+    }
+  })
+
   it('keeps delivery context locked read-only even with a stored operator credential', async () => {
     const user = userEvent.setup()
     setOperatorToken('test-stored')

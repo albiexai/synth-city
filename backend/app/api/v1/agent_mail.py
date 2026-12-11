@@ -24,7 +24,7 @@ from app.api.v1.deps import (
     resolve_request_pane,
     resolve_request_pane_detailed,
 )
-from app.api.v1.read_authority import read_team_scope
+from app.api.v1.read_authority import read_identity, read_team_scope
 from app.config import settings
 from app.database import get_db
 from app.models.api_model import format_utc_time
@@ -74,6 +74,7 @@ from app.services.agent_mail_service import (
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.mail_redaction import redact_lease_message, redact_lease_thread
+from app.services.principal import Principal
 from app.services.user_sessions import signin_enabled
 from app.services.github_approval_service import (
     GithubApprovalError,
@@ -120,16 +121,18 @@ _INITIAL_APPROVAL_MAX_ATTEMPTS = 2
 
 
 async def mail_read_session(
+    request: Request,
     x_synth_city_session_token: Optional[str] = Header(default=None),
     x_synth_city_operator_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> Optional[MailAgentSession]:
-    """Use a Mail session or Director key, with an explicit legacy opt-out."""
+    """Accept an authenticated web read, Mail session, or legacy Director key."""
     if x_synth_city_operator_token is not None:
         await require_mail_director(x_synth_city_operator_token)
     if x_synth_city_session_token is not None:
         return await require_mail_session(await mail_session(x_synth_city_session_token, db))
-    if (x_synth_city_operator_token is not None or not settings.operator_token
+    if (isinstance(read_identity(request), Principal)
+            or x_synth_city_operator_token is not None or not settings.operator_token
             or not settings.mail_capability_tokens_required):
         return None
     await require_operator(x_synth_city_operator_token)

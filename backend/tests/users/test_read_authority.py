@@ -23,7 +23,7 @@ from app.config import settings
 from app.main import app
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, MailAgentSession, MailExternalActor,
-    MailTeamMember, SigninAttempt,
+    MailMessage, MailTeamMember, SigninAttempt,
 )
 from app.services import agent_mail_install_service, github_device_signin, github_signin
 from app.services.agent_mail_service import agent_mail_service
@@ -716,6 +716,40 @@ async def test_mail_roster_lists_only_the_callers_team(read_client, user_store, 
     response = await read_client.get(f"{API}/agent-mail/team", params={"sync": False}, headers=mail_headers)
     assert response.status_code == 200
     assert [member["team_preset_id"] for member in response.json()["members"]] == [98]
+
+
+@pytest.mark.asyncio
+async def test_mail_operational_reads_accept_keyless_web_sessions(
+    read_client, user_store, mail_headers, signin_config,
+):
+    async with user_store.begin() as db:
+        recipient = await db.scalar(select(MailTeamMember).where(
+            MailTeamMember.identity_key == "read-fixture"
+        ))
+        root = MailMessage(recipient_member_id=recipient.id, body_markdown="Synthetic Mail thread")
+        db.add(root)
+        await db.flush()
+        root_id = root.id
+
+    _, _, member = await issue_session(user_store, "mail-web-member")
+    _, _, admin = await issue_session(user_store, "mail-web-admin", role="admin")
+    for path in ("/team?sync=false", "/messages", f"/messages/{root_id}/thread"):
+        url = f"{API}/agent-mail{path}"
+        assert refusal(await read_client.get(url)) == (401, "signin_required")
+        for headers in (member, admin, mail_headers, OPERATOR):
+            response = await read_client.get(url, headers=headers)
+            assert response.status_code == 200
+            if path.endswith("/thread"):
+                assert response.json()["root"]["id"] == root_id
+            assert refusal(await read_client.get(url, headers=headers | WRONG_KEY)) == (
+                401, "operator_token_invalid",
+            )
+
+    signin_config.github_oauth_client_id = ""
+    url = f"{API}/agent-mail/messages"
+    assert refusal(await read_client.get(url, headers=member)) == (401, "operator_token_required")
+    for headers in (mail_headers, OPERATOR):
+        assert (await read_client.get(url, headers=headers)).status_code == 200
 
 
 @pytest.mark.asyncio

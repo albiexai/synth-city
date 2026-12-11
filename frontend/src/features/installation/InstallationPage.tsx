@@ -6,6 +6,7 @@ import { ApiHttpError } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useObservation } from '@/features/factory/reads'
 import { useDirectorCredential, usePermissions } from '@/features/auth/usePermissions'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { useAuthState } from '@/features/auth/useSession'
 import { ChecksByArea, type FixActions } from './components/ChecksByArea'
 import { FixPreviewDialog } from './components/FixPreviewDialog'
@@ -63,6 +64,7 @@ export function InstallationPage() {
   // H8: with sign-in on, the page is for admins. A known member sees one line and the page reads nothing. Only a
   // stored session can be a member, so with one the page waits until who it is is known before it reads.
   const member = permissions.mode === 'session' && permissions.role === 'member'
+  const access = useTeamAction('settings')
   const { session, known } = useAuthState()
   const reading = !member && !(session && !known)
   const checks = useObservation<InstallationChecks>(reading ? 'installation/checks' : null)
@@ -72,6 +74,7 @@ export function InstallationPage() {
   const now = useNow()
 
   async function checkNow() {
+    if (!access.isAllowed()) return
     setBusy(true)
     try {
       await refreshChecks()
@@ -94,7 +97,7 @@ export function InstallationPage() {
   // Keyless Quick start: with sign-in off a configured key guards every checks read, so a read that succeeded with no
   // stored key means no key is configured, and a one-click fix would be refused. An admin session needs no key.
   const keyless = data !== null && !checks.error && permissions.mode === 'signin_off' && credential === null
-  const actions: FixActions = { open: setFixing, blocked: keyless ? KEYLESS : permissions.whyNot('admin') }
+  const actions: FixActions = { open: (fix) => access.run(() => setFixing(fix)), blocked: keyless ? KEYLESS : access.reason }
 
   if (member) {
     return (
@@ -164,7 +167,7 @@ export function InstallationPage() {
                     <Count label="Passing" value={data.counts.pass} tone={data.counts.pass > 0 ? 'text-success' : undefined} />
                   </div>
                   <ChecksByArea results={data.results} onCheck={checkNow} busy={busy} actions={actions} />
-                  {fixing?.action_id && (
+                  {access.allowed && fixing?.action_id && (
                     <FixPreviewDialog actionId={fixing.action_id} label={fixing.text} onClose={() => setFixing(null)} onDone={checks.refresh} />
                   )}
                 </>

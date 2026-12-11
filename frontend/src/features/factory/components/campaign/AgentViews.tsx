@@ -1,6 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
 import { formatCampaignTime } from "./campaignFormat";
 import type { CampaignAsk, CampaignLessons } from "@/types/factory";
 import type { ReadState } from "../../reads";
@@ -11,6 +12,7 @@ import { BOTTLENECK_EVIDENCE_LABEL, readAskQuestion } from "../../campaignAskEvi
 import type { AskRole } from "./AskDialog";
 import { ASK_ROLE, STALE_NOTICE } from "./campaignFormat";
 import { CampaignText } from "./CampaignText";
+import type { CampaignAction } from "./CampaignFinish";
 
 // #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent. It lists
 // every ask of that agent, newest first (#1575): the Director's questions and the finish lesson requests. Each ask shows its
@@ -152,24 +154,25 @@ function FrozenCard({ view }: { view: FrozenView }) {
 }
 
 // #1535, #1536: the Ask of one agent. One open request per agent, so an open ask waits for its reply.
-function AskButton({ ask, name, onClick }: { ask?: CampaignAsk; name: string; onClick: () => void }) {
+function AskButton({ ask, name, onClick, access }: { ask?: CampaignAsk; name: string; onClick: () => void; access?: CampaignAction }) {
   // A long display name wraps inside the button, and the button stays inside its card.
   const fit = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere text-left";
   if (ask?.status === "open") return <Button variant="outline" size="sm" className={fit} disabled>Waiting for the reply</Button>;
-  return <Button variant="outline" size="sm" className={fit} onClick={onClick}>Ask {name}{ask ? " again" : ""}</Button>;
+  return <Button variant="outline" size="sm" className={fit} onClick={onClick} {...access?.aria}>Ask {name}{ask ? " again" : ""}</Button>;
 }
 
 // #1537: a lesson is recorded once, from an answered ask of any role.
-function LessonButton({ ask, onLesson }: { ask: CampaignAsk; onLesson: (ask: CampaignAsk) => void }) {
+function LessonButton({ ask, onLesson, access }: { ask: CampaignAsk; onLesson: (ask: CampaignAsk) => void; access?: CampaignAction }) {
   if (ask.status !== "answered" || !ask.reply || ask.lesson) return null;
-  return <Button variant="outline" size="sm" className="min-h-11" onClick={() => onLesson(ask)}>Record a lesson…</Button>;
+  return <Button variant="outline" size="sm" className="min-h-11" onClick={() => onLesson(ask)} {...access?.aria}>Record a lesson…</Button>;
 }
 
 type Row = { rank: number; label: string; ask?: CampaignAsk; asks?: CampaignAsk[]; role: AskRole; verifier?: Verifier; view?: FrozenView }; // ask: the newest
 
-export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, supervisor = false, verifiers = [], frozen = [], finished = false }: {
+export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, access, supervisor = false, verifiers = [], frozen = [], finished = false }: {
   state: ReadState<unknown>; onRetry: () => void; wholeCampaign: boolean; onAsk?: (role: AskRole, verifier?: Verifier) => void;
   onLesson?: (ask: CampaignAsk) => void; supervisor?: boolean; verifiers?: Verifier[];
+  access?: CampaignAction;
   frozen?: FrozenView[]; // the final snapshot's finish views (#1992), on a frozen whole-campaign page
   finished?: boolean; // #2114: the page shows the final snapshot of a finished campaign
 }) {
@@ -196,8 +199,8 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, sup
         const who = role === "verifier" ? verifier?.label : ASK_ROLE[role];
         const name = role === "verifier" ? verifier?.label : `the ${ASK_ROLE[role]}`;
         const action = onAsk && name && (role !== "supervisor" || supervisor)
-          ? <AskButton ask={ask} name={name} onClick={() => onAsk(role, verifier)} /> : undefined;
-        const lesson = ask && onLesson ? <LessonButton ask={ask} onLesson={onLesson} /> : undefined;
+          ? <AskButton ask={ask} name={name} access={access} onClick={() => onAsk(role, verifier)} /> : undefined;
+        const lesson = ask && onLesson ? <LessonButton ask={ask} access={access} onLesson={onLesson} /> : undefined;
         return ask ? <Card key={ask.agent_key} asks={agentAsks ?? [ask]} frozen={frozenReplies} finished={finished} action={action || lesson ? <div className="flex flex-wrap gap-2">{action}{lesson}</div> : undefined} /> : (
           <article key={`${role}:${verifier?.memberId ?? ""}`} aria-label={`${who}'s view`} className="min-w-0 space-y-2 border-t pt-3 text-sm">
             <h4 className="font-medium wrap-anywhere">{who}'s view</h4>
@@ -211,6 +214,7 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, sup
   return (
     <Section id="agents-views" title="Agents' views" surface="detail" summary={asks === null ? undefined : `${asks.length} ${asks.length === 1 ? "ask" : "asks"}`}>
       {wholeCampaign && <p className="text-sm text-muted-foreground">Asks cover the whole campaign, not the chosen repository.</p>}
+      {access && (onAsk || onLesson) && <ReadOnlyNotice id={access.id} reason={access.reason} addSelfPresetId={access.addSelfPresetId} />}
       {asks === null ? (
         state.data === null && !state.error ? (
           <p role="status" className="text-sm text-muted-foreground">Reading the asks…</p>
