@@ -4,20 +4,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProjectProvider } from '../src/contexts/ProjectContext'
 import { ProviderProvider } from '../src/contexts/ProviderContext'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { refreshCredentials, resetAuthState } from '../src/features/auth/useSession'
+import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { resetRequestTracking, setSigninEnabled, signedIn } from '../src/lib/api'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
 import { jsonResponse } from './helpers/factory'
 
-// #2221 (S3-b1b-4): with no credential held, the projects, presets and providers reads wait for the first /auth/status.
-// They keep waiting only while sign-in is on and no session or key is held. A status read that fails or is malformed
-// holds nothing. The providers are rendered alone: nothing but them starts the status read.
+// The providers wait for sign-in status when no credential is held. Projects also needs admin read access.
+function SessionGate() {
+  useSessionGate()
+  return null
+}
 
 const READS = ['projects', 'agent-teams/presets', 'providers']
 let sent: string[] = []
 type Answer = { status?: number; body?: unknown } | Promise<{ status?: number; body?: unknown }>
 
-function fakeFetch(statusAnswer: () => Answer) {
+function fakeFetch(statusAnswer: () => Answer, role: 'admin' | 'member' = 'admin', identity?: Promise<void>) {
   sent = []
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'http://fixture.test').pathname.replace(/^\/api\/v1\//, '')
@@ -26,13 +28,18 @@ function fakeFetch(statusAnswer: () => Answer) {
       const { status = 200, body = {} } = await statusAnswer()
       return jsonResponse(body, status)
     }
+    if (path === 'auth/me') {
+      await identity
+      return jsonResponse({ user_id: 1, github_login: 'fixture', display_name: 'Fixture',
+        role, credential: 'session', directed_preset_ids: [], github_avatar_url: null })
+    }
     return jsonResponse(path === 'projects' ? { projects: [] } : path === 'agent-teams/presets' ? { presets: [] } : { providers: [] })
   }))
 }
 const status = (signin_enabled: boolean) => () => ({ body: { signin_enabled, device_flow_enabled: false } })
 const reads = () => sent.filter((path) => READS.includes(path)).sort()
 const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)) })
-const renderProviders = () => render(<MemoryRouter><ProjectProvider><ProviderProvider><p>page</p></ProviderProvider></ProjectProvider></MemoryRouter>)
+const renderProviders = () => render(<MemoryRouter><SessionGate /><ProjectProvider><ProviderProvider><p>page</p></ProviderProvider></ProjectProvider></MemoryRouter>)
 
 beforeEach(() => {
   resetRequestTracking()
@@ -61,7 +68,8 @@ describe('the app-wide reads and the first /auth/status', () => {
     renderProviders()
     await settle()
     expect(sent.filter((path) => path === 'auth/status')).toHaveLength(1)
-    expect(reads()).toEqual(runs ? [...READS].sort() : [])
+    const expected = runs ? READS.filter((path) => path !== 'projects' || _name === 'sign-in is off') : []
+    expect(reads()).toEqual(expected.sort())
   })
 
   it.each([
@@ -73,6 +81,20 @@ describe('the app-wide reads and the first /auth/status', () => {
     renderProviders()
     await settle()
     expect(reads()).toEqual([...READS].sort())
+  })
+
+  it.each(['admin', 'member'] as const)('waits for the session role before reading projects (%s)', async (role) => {
+    let finishIdentity!: () => void
+    const identity = new Promise<void>((resolve) => { finishIdentity = resolve })
+    setUserSession('sess-1')
+    fakeFetch(status(true), role, identity)
+    renderProviders()
+    await settle()
+    expect(sent).toContain('auth/me')
+    expect(reads()).toEqual(['agent-teams/presets', 'providers'])
+    finishIdentity()
+    await settle()
+    expect(reads()).toEqual(role === 'admin' ? [...READS].sort() : ['agent-teams/presets', 'providers'])
   })
 
   it('no read starts before the first status ends, and with sign-in off they start when it does', async () => {

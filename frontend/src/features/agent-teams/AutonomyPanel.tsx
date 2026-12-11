@@ -35,6 +35,8 @@ import { hasLiveQueuedHandoff } from './queuedHandoff'
 import { workItemAttention } from './workItemAttention'
 import { isOperatorTokenRequired } from './operatorAuth'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { useTeamAction } from './teamActionPermissions'
 import { fetchGithubRecoveryGate, fetchGithubRecoveryGateActive } from './api'
 import type { DirectorCredential } from '@/lib/authHeaders'
 
@@ -70,6 +72,8 @@ export function AutonomyPanel({
   onToggleAutonomy: (enabled: boolean, credential: DirectorCredential) => Promise<void>
   onSetDispatchPause: (paused: boolean, reason: string, credential: DirectorCredential) => Promise<void>
 }) {
+  const director = useTeamAction('team_director', preset.id)
+  const recoveryDetails = useTeamAction('admin')
   const enableTriggerRef = useRef<HTMLButtonElement | null>(null)
   const [toggleSaving, setToggleSaving] = useState(false)
   const [pauseEditor, setPauseEditor] = useState(false)
@@ -116,13 +120,17 @@ export function AutonomyPanel({
   const now = useNow()
   const queuedHandoffs = workItems.filter((item) => hasLiveQueuedHandoff(item, now))
   const inspectGate = async () => {
+    if (!recoveryDetails.isAllowed()) return
     setGateOpen(false)
     setGateLoading(true)
     setGate(null)
     setGateError(null)
     let cancelled = false
     try {
-      setGate(await withOperatorToken(fetchGithubRecoveryGate))
+      setGate(await withOperatorToken((credential) => {
+        recoveryDetails.assertAllowed()
+        return fetchGithubRecoveryGate(credential)
+      }))
     } catch (error) {
       if (isOperatorTokenRequired(error)) {
         cancelled = true
@@ -136,6 +144,7 @@ export function AutonomyPanel({
   }
 
   const applyToggle = async (enabled: boolean) => {
+    if (!director.isAllowed()) return
     setToggleSaving(true)
     try {
       if (enabled) {
@@ -146,7 +155,10 @@ export function AutonomyPanel({
           return
         }
       }
-      await withOperatorToken((token) => onToggleAutonomy(enabled, token))
+      await withOperatorToken((credential) => {
+        director.assertAllowed()
+        return onToggleAutonomy(enabled, credential)
+      })
     } catch {
       // Parent handlers surface the error toast; keep the controlled switch stable.
     } finally {
@@ -156,10 +168,13 @@ export function AutonomyPanel({
 
   const applyDispatchPause = async () => {
     const reason = pauseReason.trim()
-    if (!reason || pauseSaving) return
+    if (!reason || pauseSaving || !director.isAllowed()) return
     setPauseSaving(true)
     try {
-      await withOperatorToken((token) => onSetDispatchPause(!preset.dispatch_paused, reason, token))
+      await withOperatorToken((credential) => {
+        director.assertAllowed()
+        return onSetDispatchPause(!preset.dispatch_paused, reason, credential)
+      })
       setPauseEditor(false)
       setPauseReason('')
     } catch {
@@ -170,6 +185,7 @@ export function AutonomyPanel({
   }
 
   const toggle = async (enabled: boolean) => {
+    if (!director.isAllowed()) return
     if (!enabled) {
       await applyToggle(false)
       return
@@ -180,6 +196,7 @@ export function AutonomyPanel({
       setEnableError('Recovery-only mode could not be checked. Refresh before enabling autonomy.')
       return
     }
+    if (!director.isAllowed()) return
     setEnableGateActive(currentGate)
     const warnings: string[] = []
     if (!scopes.some((scope) => scope.enabled)) warnings.push('No watched repo is enabled, so no issues can dispatch.')
@@ -223,18 +240,20 @@ export function AutonomyPanel({
               id="autonomy-enabled"
               aria-label="Enable autonomous GitHub dispatch"
               checked={preset.autonomy_enabled}
-              disabled={toggleSaving}
+              disabled={toggleSaving && director.allowed}
+              {...director.aria}
               onCheckedChange={toggle}
             />
           </div>
         </CardContent>
       </Card>
+      <ReadOnlyNotice {...director} />
       {enableError && <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{enableError}</p>}
       <Card>
         <CardContent className="space-y-3 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-muted-foreground">Pause new assignments while reviews, checks and merges continue.</p>
-            {!pauseEditor && <Button variant="outline" onClick={() => setPauseEditor(true)}>
+            {!pauseEditor && <Button variant="outline" {...director.aria} onClick={() => director.run(() => setPauseEditor(true))}>
               {preset.dispatch_paused ? 'Resume new dispatch' : 'Pause new dispatch'}
             </Button>}
           </div>
@@ -244,7 +263,7 @@ export function AutonomyPanel({
               <Input id="dispatch-pause-reason" maxLength={500} required disabled={pauseSaving}
                 value={pauseReason} onChange={(event) => setPauseReason(event.target.value)} />
               <div className="flex flex-wrap gap-2">
-                <Button type="submit" disabled={pauseSaving || !pauseReason.trim()}>
+                <Button type="submit" disabled={director.allowed && (pauseSaving || !pauseReason.trim())} {...director.aria}>
                   {preset.dispatch_paused ? 'Resume dispatch' : 'Pause dispatch'}
                 </Button>
                 <Button type="button" variant="outline" disabled={pauseSaving}
@@ -261,7 +280,7 @@ export function AutonomyPanel({
           <p className="text-sm text-muted-foreground">{scopeCount} watched repo{scopeCount === 1 ? '' : 's'}</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {gateStatus === 'active' && <Button variant="outline" disabled={gateLoading} onClick={() => void inspectGate()}>{gateLoading ? 'Checking gate…' : 'Recovery-only mode'}</Button>}
+          {gateStatus === 'active' && <Button variant="outline" disabled={gateLoading && recoveryDetails.allowed} {...recoveryDetails.aria} onClick={() => recoveryDetails.run(() => void inspectGate())}>{gateLoading ? 'Checking gate…' : 'Recovery-only mode'}</Button>}
           {directorCredential?.kind !== 'session' && (
             <>
               <Button
@@ -280,14 +299,19 @@ export function AutonomyPanel({
             <RefreshCw className={cn('mr-2 h-4 w-4', refreshing && 'animate-spin')} />
             Refresh
           </Button>
-          <Link className={buttonVariants({})} to={`/repositories/new?team_id=${preset.id}`}>
-            <Plus className="mr-2 h-4 w-4" />
-            Add a repository
-          </Link>
+          {director.allowed ? (
+            <Link className={buttonVariants({})} to={`/repositories/new?team_id=${preset.id}`}>
+              <Plus className="mr-2 h-4 w-4" />
+              Add a repository
+            </Link>
+          ) : (
+            <Button {...director.aria}><Plus className="mr-2 h-4 w-4" />Add a repository</Button>
+          )}
         </div>
       </div>
 
-      {gateStatus === 'active' && <p role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">Recovery-only mode is active: Synth City&apos;s scheduler is limited to one configured issue attempt. Select Recovery-only mode for details.</p>}
+      {gateStatus === 'active' && <ReadOnlyNotice {...recoveryDetails} />}
+      {gateStatus === 'active' && <p role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">Recovery-only mode is active: Synth City&apos;s scheduler is limited to one configured issue attempt. {recoveryDetails.allowed && 'Select Recovery-only mode for details.'}</p>}
       {gateStatus === 'unknown' && <p role="alert" className="text-sm text-destructive">Recovery-only mode could not be checked. Refresh before enabling autonomy.</p>}
       {gateStatus === 'loading' && <p role="status" className="text-xs text-muted-foreground">Checking recovery-only mode…</p>}
 
@@ -323,7 +347,7 @@ export function AutonomyPanel({
                   <Link className="font-medium underline underline-offset-4" to={`/repositories/${scope.id}#workspaces`} aria-label={`Workspaces for ${scope.repo_owner}/${scope.repo_name}`}>Workspaces ›</Link>
                 </div>
               </div>
-              <BacklogCoordination scopeId={scope.id} withOperatorToken={withOperatorToken} />
+              <BacklogCoordination scopeId={scope.id} permission={director} withOperatorToken={withOperatorToken} />
             </CardContent>
           </Card>
         ))}
@@ -362,7 +386,7 @@ export function AutonomyPanel({
       </Card>
 
       {tokenDialog}
-      <AlertDialog open={enableConfirmOpen} onOpenChange={setEnableConfirmOpen}>
+      <AlertDialog open={enableConfirmOpen && director.allowed} onOpenChange={setEnableConfirmOpen}>
         <AlertDialogContent onCloseAutoFocus={(event) => { event.preventDefault(); enableTriggerRef.current?.focus() }}>
           <AlertDialogHeader>
             <AlertDialogTitle>Enable autonomous dispatch?</AlertDialogTitle>

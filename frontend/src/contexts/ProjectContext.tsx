@@ -7,11 +7,14 @@ import {
   useState,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   type ReactNode,
 } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { apiClient } from '@/lib/api';
+import { useAdminReadAccess } from '@/features/auth/usePermissions';
 import { useReadsHeld } from '@/features/auth/useSession';
 import { fetchAgentTeamPresets } from '@/features/agent-teams/api';
 import { projectScopedSurface } from '@/features/native-settings/projectScope';
@@ -92,7 +95,18 @@ interface ProjectContextType {
 const ProjectContext = createContext<ProjectContextType | undefined>(undefined);
 
 export function ProjectProvider({ children }: { children: ReactNode }) {
-  const [projects, setProjects] = useState<ProjectResponse[]>([]);
+  const canReadProjects = useAdminReadAccess();
+  const [projectList, setProjects] = useState<ProjectResponse[]>([]);
+  const projects = useMemo(() => canReadProjects ? projectList : [], [canReadProjects, projectList]);
+  const projectRead = useRef<AbortController | null>(null);
+  const projectsAllowed = useRef(canReadProjects);
+  useLayoutEffect(() => {
+    projectsAllowed.current = canReadProjects;
+    return () => {
+      projectsAllowed.current = false;
+      projectRead.current?.abort();
+    };
+  }, [canReadProjects]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [teamSlots, setTeamSlots] = useState<TeamSlot[] | null>(null);
@@ -108,15 +122,19 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   }
 
   const fetchProjects = useCallback(async () => {
+    if (!projectsAllowed.current) return;
+    projectRead.current?.abort();
+    const read = new AbortController();
+    projectRead.current = read;
     setLoading(true);
     setError(null);
     try {
-      const response = await apiClient<ProjectListResponse>('projects');
-      setProjects(response.projects);
+      const response = await apiClient<ProjectListResponse>('projects', { signal: read.signal });
+      if (!read.signal.aborted) setProjects(response.projects);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch projects');
+      if (!read.signal.aborted) setError(err instanceof Error ? err.message : 'Failed to fetch projects');
     } finally {
-      setLoading(false);
+      if (!read.signal.aborted) setLoading(false);
     }
   }, []);
 
@@ -289,10 +307,18 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     };
   }, [harness, held]);
 
-  // Fetch projects on mount
   useEffect(() => {
-    if (!held) fetchProjects();
-  }, [fetchProjects, held]);
+    if (!canReadProjects) {
+      queueMicrotask(() => {
+        if (projectsAllowed.current) return;
+        setProjects([]);
+        setLoading(false);
+        setError(null);
+      });
+      return;
+    }
+    queueMicrotask(() => { void fetchProjects(); });
+  }, [canReadProjects, fetchProjects]);
 
   return (
     <ProjectContext.Provider

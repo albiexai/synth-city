@@ -1,12 +1,17 @@
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
 import { OperatorTokenDialog } from '../src/features/agent-teams/OperatorTokenDialog'
+import { PermissionsProvider } from '../src/features/auth/usePermissions'
+import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
+import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
+import { setSigninEnabled } from '../src/lib/api'
+import { fetchProviderLaunchOptions } from '../src/hooks/useProviders'
 import { ProviderProvider } from '../src/contexts/ProviderContext'
 import {
-  deleteAgentTeamPreset, deleteAgentTeamSlot, duplicateAgentTeamPreset, fetchAgentTeamPresets,
+  deleteAgentTeamPreset, deleteAgentTeamSlot, duplicateAgentTeamPreset, fetchAgentTeamPresets, fetchGithubRecoveryGateActive,
   planAgentTeamLaunch, reorderAgentTeamSlots, updateAgentTeamLeader, updateAgentTeamPreset,
 } from '../src/features/agent-teams/api'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
@@ -78,6 +83,7 @@ beforeEach(() => {
   vi.mocked(reorderAgentTeamSlots).mockResolvedValue(team)
   vi.mocked(updateAgentTeamLeader).mockResolvedValue(team)
   fixtureFetch((path) => {
+    if (path === 'auth/status') return jsonResponse({ signin_enabled: false, device_flow_enabled: false })
     if (path === 'agent-teams/presets/1/summary') return jsonResponse(summary)
     if (path === 'agent-teams/presets/1/directors') return jsonResponse({
       created_by_user_id: null,
@@ -91,15 +97,23 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  clearUserSession()
+  setSigninEnabled(null)
   clearOperatorToken()
+  resetAuthState()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
 })
 
-function open(path = '/teams/1?tab=roster') {
+function SignedInTeam() {
+  useSessionGate()
+  return <PermissionsProvider><AgentTeamsPage /></PermissionsProvider>
+}
+
+function open(path = '/teams/1?tab=roster', signedIn = false) {
   return render(
     <MemoryRouter initialEntries={[path]}>
-      <Routes><Route path="/teams/:teamId" element={<AgentTeamsPage />} /></Routes>
+      <Routes><Route path="/teams/:teamId" element={signedIn ? <SignedInTeam /> : <AgentTeamsPage />} /></Routes>
     </MemoryRouter>,
   )
 }
@@ -137,6 +151,128 @@ describe('shared OS user warning', () => { // invariant
     else expect(within(dialog).queryByText(unknown)).not.toBeInTheDocument()
     expect(requests.filter(({ path }) => path === 'providers')).toHaveLength(1)
     expect(requests.some(({ path }) => path === 'harness-scope')).toBe(false)
+  })
+})
+
+describe('Teams action permissions', () => {
+  function signIn(role: 'member' | 'admin' = 'member', alreadyDirects = false) {
+    let directed = alreadyDirects
+    clearOperatorToken()
+    setUserSession('fixture-session')
+    resetAuthState()
+    const directors = [{ user_id: 1, display_name: 'Director', added_at: stamp, added_by_user_id: null }]
+    fixtureFetch((path, _query, init) => {
+      if (path === 'auth/status') return jsonResponse({ signin_enabled: true, device_flow_enabled: false })
+      if (path === 'auth/me') return jsonResponse({
+        user_id: 2, github_login: 'actor', display_name: 'Actor', github_avatar_url: null,
+        role, credential: 'session', directed_preset_ids: directed ? [1] : [],
+      })
+      if (path === 'users') return jsonResponse([{ id: 2, display_name: 'Actor', github_login: 'actor', role }])
+      if (path === 'agent-teams/presets/1/directors') {
+        if (init?.method !== 'POST') return jsonResponse({ created_by_user_id: null, directors })
+        const headers = new Headers(init.headers)
+        expect(headers.get('x-synth-city-user-session')).toBe('fixture-session')
+        expect(headers.has('x-synth-city-operator-token')).toBe(false)
+        expect(JSON.parse(String(init.body))).toEqual({ user_id: 2 })
+        directed = true
+        const director = { user_id: 2, display_name: 'Actor', added_at: stamp, added_by_user_id: 2 }
+        directors.push(director)
+        return jsonResponse(director, 201)
+      }
+      return jsonResponse({ detail: 'fixture' }, 404)
+    })
+    open('/teams/1?tab=roster', true)
+  }
+
+  it('test_disabled_action_has_reason_notice', async () => {
+    signIn()
+    const header = await screen.findByRole('banner', { name: /Team:/ })
+    const edit = within(header).getByRole('button', { name: 'Edit team' })
+    await waitFor(() => expect(edit).toHaveAttribute('aria-disabled', 'true'))
+    expect(edit).toHaveAccessibleDescription('You are not a Director of this team.')
+    expect(within(header).getByText('You are not a Director of this team.')).toBeVisible()
+    expect(within(header).getByRole('button', { name: 'Duplicate team' })).toBeEnabled()
+    expect(fetchProviderLaunchOptions).not.toHaveBeenCalled()
+  })
+
+  it('lets a member Director edit this team but describes and blocks team deletion', async () => {
+    const user = userEvent.setup()
+    signIn('member', true)
+    const edit = await screen.findByRole('button', { name: 'Edit team' })
+    await user.click(edit)
+    const panel = await screen.findByRole('region', { name: 'Edit team' })
+    const remove = within(panel).getByRole('button', { name: 'Delete', exact: true })
+    await waitFor(() => expect(remove).toHaveAttribute('aria-disabled', 'true'))
+    expect(remove).toHaveAccessibleDescription('Only an admin can do this.')
+    await user.click(remove)
+    expect(deleteAgentTeamPreset).not.toHaveBeenCalled()
+    expect(within(panel).getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('shares the roster notice and blocks member and autonomy actions for a viewer', async () => {
+    const user = userEvent.setup()
+    signIn()
+    const add = await screen.findByRole('button', { name: 'Add member' })
+    await waitFor(() => expect(add).toHaveAttribute('aria-disabled', 'true'))
+    const why = 'You are not a Director of this team.'
+    expect(add).toHaveAccessibleDescription(why)
+    await user.click(add)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Actions for R2 implementer' }))
+    const menu = screen.getByRole('menu', { name: 'Actions for R2 implementer' })
+    for (const control of within(menu).getAllByRole('menuitem')) {
+      expect(control).toHaveAccessibleDescription(why)
+      await user.click(control)
+      expect(menu).toBeVisible()
+    }
+    expect(planAgentTeamLaunch).not.toHaveBeenCalled()
+    expect(deleteAgentTeamSlot).not.toHaveBeenCalled()
+    expect(reorderAgentTeamSlots).not.toHaveBeenCalled()
+    expect(updateAgentTeamLeader).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('tab', { name: 'Autonomy' }))
+    const toggle = await screen.findByRole('switch', { name: 'Enable autonomous GitHub dispatch' })
+    const pause = screen.getByRole('button', { name: 'Pause new dispatch' })
+    const repository = screen.getByRole('button', { name: 'Add a repository' })
+    const gateCheckCount = vi.mocked(fetchGithubRecoveryGateActive).mock.calls.length
+    for (const control of [toggle, pause, repository]) {
+      expect(control).toHaveAccessibleDescription(why)
+      await user.click(control)
+    }
+    expect(fetchGithubRecoveryGateActive).toHaveBeenCalledTimes(gateCheckCount)
+    expect(screen.queryByLabelText('Reason', { exact: true })).not.toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(updateAgentTeamPreset).not.toHaveBeenCalled()
+  })
+
+  it('test_admin_add_self_enables_actions', async () => {
+    const user = userEvent.setup()
+    signIn('admin')
+    const edit = await screen.findByRole('button', { name: 'Edit team' })
+    await waitFor(() => expect(edit).toHaveAttribute('aria-disabled', 'true'))
+    const header = screen.getByRole('banner', { name: /Team:/ })
+    const addSelfLink = within(header).getByRole('link', { name: 'Add yourself as a Director' })
+    expect(addSelfLink).toHaveAttribute('href', '/teams/1#directors')
+    await user.click(addSelfLink)
+    const directors = screen.getByRole('region', { name: 'Directors' })
+    await user.click(await within(directors).findByRole('button', { name: 'Add yourself as a Director' }))
+    expect(fetchProviderLaunchOptions).toHaveBeenCalled()
+    const currentEdit = screen.getByRole('button', { name: 'Edit team' })
+    await waitFor(() => expect(currentEdit).not.toHaveAttribute('aria-disabled'))
+    await user.click(currentEdit)
+    expect(await screen.findByRole('region', { name: 'Edit team' })).toBeVisible()
+  })
+
+  it('test_aria_disabled_action_does_nothing', async () => {
+    const user = userEvent.setup()
+    signIn()
+    const edit = await screen.findByRole('button', { name: 'Edit team' })
+    await screen.findByText('You are not a Director of this team.', { selector: 'header p' })
+    await user.click(edit)
+    edit.focus()
+    await user.keyboard('{Enter} ')
+    fireEvent.click(edit)
+    expect(screen.queryByRole('region', { name: 'Edit team' })).not.toBeInTheDocument()
+    expect(updateAgentTeamPreset).not.toHaveBeenCalled()
   })
 })
 

@@ -12,6 +12,8 @@ import {
   ContinuationPolicyDialog, ScopeDialog,
   type PolicyDialogState, type ScopeDialogState,
 } from './ScopeSettingsDialogs'
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { useTeamAction } from './teamActionPermissions'
 import { DeliveryPolicyDialog } from './DeliveryPolicyDialog'
 import { RequiredChecksDialog } from './RequiredChecksDialog'
 import { useDeliveryRevisions } from './useDeliveryPolicy'
@@ -19,20 +21,29 @@ import { ScopeLimitsDialog } from './ScopeLimitsDialog'
 import { authStatus } from './scopeAuthStatus'
 import { useScopeSettings } from './useScopeSettings'
 
-function Section({ title, editLabel, onEdit, children }: {
+function Section({ title, editLabel, presetId, onEdit, onViewHistory, children }: {
   title: string
   editLabel: string
+  presetId: number
+  onViewHistory?: (element: HTMLButtonElement) => void
   onEdit: (element: HTMLButtonElement) => void
   children: React.ReactNode
 }) {
+  const director = useTeamAction('team_director', presetId)
   return (
     <section aria-label={title} className="space-y-3 rounded-lg border bg-card p-4">
       <div className="flex items-start justify-between gap-3">
         <h3 className="font-semibold">{title}</h3>
-        <Button variant="outline" size="sm" aria-label={editLabel} onClick={(event) => onEdit(event.currentTarget)}>
-          Edit
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" aria-label={editLabel} {...director.aria}
+            onClick={(event) => { if (director.isAllowed()) onEdit(event.currentTarget) }}>
+            Edit
+          </Button>
+          {!director.allowed && onViewHistory && <Button variant="outline" size="sm"
+            onClick={(event) => onViewHistory(event.currentTarget)}>View history</Button>}
+        </div>
       </div>
+      <ReadOnlyNotice {...director} />
       <dl className="space-y-2 text-sm">{children}</dl>
     </section>
   )
@@ -65,7 +76,8 @@ type SettingsProps = {
 }
 
 function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: SettingsProps) {
-  const { saveScope, savePolicy, removeScope, tokenDialog } = useScopeSettings({ refresh })
+  const director = useTeamAction('team_director', scope.preset_id)
+  const { saveScope, savePolicy, removeScope, tokenDialog } = useScopeSettings({ presetId: scope.preset_id, refresh })
   const [scopeDialog, setScopeDialog] = useState<ScopeDialogState>(null)
   const [policyDialog, setPolicyDialog] = useState<PolicyDialogState>(null)
   const [limitsOpen, setLimitsOpen] = useState(false)
@@ -79,6 +91,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
   const design = scope.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW
 
   const remove = async (target: TeamGithubScope) => {
+    if (!director.isAllowed()) return
     setRemovalPending(true)
     try {
       await removeScope(target)
@@ -94,6 +107,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
   return (
     <div className="space-y-4">
       <Section
+        presetId={scope.preset_id}
         title="Labels and routing"
         editLabel={`Edit labels and routing for ${scope.repo_owner}/${scope.repo_name}`}
         onEdit={(element) => { trigger.current = element; setScopeDialog({ mode: 'edit', scope }) }}
@@ -110,6 +124,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         </Row>
       </Section>
       <Section
+        presetId={scope.preset_id}
         title="Merging and limits"
         editLabel={`Edit merging and limits for ${scope.repo_owner}/${scope.repo_name}`}
         onEdit={(element) => { trigger.current = element; setScopeDialog({ mode: 'edit', scope }) }}
@@ -127,14 +142,17 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         )}
       </Section>
       <Section
+        presetId={scope.preset_id}
         title="Review hold and effort limit"
         editLabel={`Edit review hold and effort limit for ${scope.repo_owner}/${scope.repo_name}`}
         onEdit={(element) => { trigger.current = element; setLimitsOpen(true) }}
+        onViewHistory={(element) => { trigger.current = element; setLimitsOpen(true) }}
       >
         <Row label="Review hold label">{scope.review_hold_label ? <code>{scope.review_hold_label}</code> : 'No hold label'}</Row>
         <Row label="Effort ceiling per item">{scope.max_item_effort_minutes ?? 120} minutes</Row>
       </Section>
       <Section
+        presetId={scope.preset_id}
         title="Required checks"
         editLabel={`Edit required checks for ${scope.repo_owner}/${scope.repo_name}`}
         onEdit={(element) => { trigger.current = element; setChecksOpen(true) }}
@@ -155,6 +173,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         {scope.delivery_policy_revision !== undefined && <Row label="Policy revision">{scope.delivery_policy_revision}</Row>}
       </Section>
       <Section
+        presetId={scope.preset_id}
         title="Delivery policy"
         editLabel={`Edit delivery policy for ${scope.repo_owner}/${scope.repo_name}`}
         onEdit={(element) => { trigger.current = element; setDeliveryOpen(true) }}
@@ -170,6 +189,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         )}
       </Section>
       <Section
+        presetId={scope.preset_id}
         title="Recovery"
         editLabel={`Edit recovery policy for ${scope.repo_owner}/${scope.repo_name}`}
         onEdit={(element) => { trigger.current = element; setPolicyDialog({ scope }) }}
@@ -196,10 +216,12 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
           size="sm"
           className="mt-4"
           aria-label={`Remove ${scope.repo_owner}/${scope.repo_name}`}
-          onClick={(event) => { trigger.current = event.currentTarget; setScopeToRemove(scope) }}
+          {...director.aria}
+          onClick={(event) => { if (director.isAllowed()) { trigger.current = event.currentTarget; setScopeToRemove(scope) } }}
         >
           Remove repository
         </Button>
+        <ReadOnlyNotice {...director} />
       </details>
 
       <ScopeDialog
@@ -237,7 +259,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         onOpenChange={setPolicyDialog}
         onSave={(scopeId, input) => savePolicy(scopeId, input)}
       />
-      <AlertDialog open={scopeToRemove !== null} onOpenChange={(open) => { if (!open && !removalPending) setScopeToRemove(null) }}>
+      <AlertDialog open={scopeToRemove !== null && director.allowed} onOpenChange={(open) => { if (!open && !removalPending) setScopeToRemove(null) }}>
         <AlertDialogContent onCloseAutoFocus={(event) => { event.preventDefault(); trigger.current?.focus() }}>
           <AlertDialogHeader>
             <AlertDialogTitle>Remove watched repo?</AlertDialogTitle>

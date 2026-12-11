@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -15,9 +15,19 @@ const auth = vi.hoisted(() => ({
   role: 'member' as 'member' | 'admin' | null,
   userId: 2 as number | null,
   directs: true,
+  beforeWrite: null as (() => Promise<void>) | null,
 }))
 vi.mock('@/features/auth/usePermissions', () => ({
-  usePermissions: () => ({ mode: auth.mode, role: auth.role, canAct: () => auth.directs }),
+  usePermissions: () => ({
+    mode: auth.mode,
+    role: auth.role,
+    canAct: () => auth.directs,
+    whyNot: (holder: string) => {
+      if (holder === 'team_director' && !auth.directs) return 'You are not a Director of this team.'
+      if (holder === 'admin' && auth.role === 'member' && auth.mode === 'session') return 'Only an admin can do this.'
+      return null
+    },
+  }),
 }))
 vi.mock('@/features/auth/useSession', () => ({
   useAuthState: () => ({ me: auth.userId === null ? null : { user_id: auth.userId } }),
@@ -81,7 +91,8 @@ function serve(
   return calls
 }
 
-function withOperatorToken<T>(action: (credential: DirectorCredential) => Promise<T>) {
+async function withOperatorToken<T>(action: (credential: DirectorCredential) => Promise<T>) {
+  await auth.beforeWrite?.()
   return action(auth.mode === 'session'
     ? { kind: 'session', token: 'synthetic-director-session' }
     : { kind: 'key', token: 'synthetic-director-key' })
@@ -90,7 +101,7 @@ function withOperatorToken<T>(action: (credential: DirectorCredential) => Promis
 function Harness() {
   const read = useTeamDirectors(preset.id)
   return <>
-    <TeamHeader preset={preset} onEdit={() => {}} onPlan={() => {}} planDisabled onAutonomy={() => {}} directorRead={read} />
+    <TeamHeader preset={preset} onEdit={() => {}} onDuplicate={() => {}} onPlan={() => {}} planDisabled onAutonomy={() => {}} directorRead={read} />
     <TeamDirectorsPanel presetId={preset.id} read={read} withOperatorToken={withOperatorToken} />
   </>
 }
@@ -106,7 +117,7 @@ const panel = () => within(screen.getByRole('region', { name: 'Directors' }))
 const writes = (calls: Call[]) => calls.filter(({ method }) => method === 'POST' || method === 'DELETE')
 
 beforeEach(() => {
-  Object.assign(auth, { mode: 'session', role: 'member', userId: 2, directs: true })
+  Object.assign(auth, { mode: 'session', role: 'member', userId: 2, directs: true, beforeWrite: null })
   sessionStorage.clear()
   resetFactoryReads()
 })
@@ -270,4 +281,21 @@ it('test_aria_disabled_action_does_nothing before and after the role changes', a
   await actor.click(screen.getByRole('button', { name: 'Cancel' }))
   fireEvent.click(add)
   expect(writes(calls)).toEqual([])
+})
+
+it('rechecks directorship after the credential step before removing a Director', async () => {
+  let resumeWrite!: () => void
+  const awaitingCredential = new Promise<void>((resolve) => { resumeWrite = resolve })
+  auth.beforeWrite = () => awaitingCredential
+  const calls = serve()
+  const { actor, rerender } = show()
+  await actor.click(await panel().findByRole('button', { name: 'Remove jdirector as a Director' }))
+  const dialog = screen.getByRole('dialog')
+  await actor.click(within(dialog).getByRole('button', { name: 'Remove Director' }))
+  expect(within(dialog).getByRole('button', { name: 'Removing…' })).toBeDisabled()
+  auth.directs = false
+  rerender()
+  await act(async () => { resumeWrite(); await awaitingCredential })
+  expect(writes(calls)).toEqual([])
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent('You are not a Director of this team.')
 })
