@@ -56,16 +56,21 @@ export function TeamHeader({
   const created = creatorId == null ? null : directorDate(preset.created_at)
   return (
     <header className="space-y-2" aria-label={`Team: ${preset.name}`}>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <h2 className="text-2xl font-semibold">{preset.name}</h2>
-          <span
-            className={`rounded border px-2 text-xs font-medium ${preset.autonomy_enabled
-              ? 'border-success/60 text-success'
-              : 'border-border text-muted-foreground'}`}
-          >
-            {preset.autonomy_enabled ? 'Running' : 'Paused'}
-          </span>
+      <div className={`flex flex-wrap justify-between gap-3 ${director.reason ? 'items-start' : 'items-center'}`}>
+        {/* #2255: the reason and the add-yourself link sit under the title, in the same column. With a reason, the column
+            has a 20rem basis, so on a phone it takes the whole row and the actions wrap below it. */}
+        <div className={`min-w-0 space-y-2 ${director.reason ? 'flex-1 basis-80' : ''}`}>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-2xl font-semibold">{preset.name}</h2>
+            <span
+              className={`rounded border px-2 text-xs font-medium ${preset.autonomy_enabled
+                ? 'border-success/60 text-success'
+                : 'border-border text-muted-foreground'}`}
+            >
+              {preset.autonomy_enabled ? 'Running' : 'Paused'}
+            </span>
+          </div>
+          <ReadOnlyNotice {...director} />
         </div>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" {...director.aria} onClick={() => director.run(onAutonomy)}>
@@ -88,7 +93,6 @@ export function TeamHeader({
           )}
         </div>
       </div>
-      <ReadOnlyNotice {...director} />
       <DispatchPauseNotice pause={preset} />
       {preset.description && <p className="text-muted-foreground">{preset.description}</p>}
       <dl className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
