@@ -1039,6 +1039,12 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "ALTER TABLE agent_team_presets ADD COLUMN created_by_user_id INTEGER "
                 "REFERENCES factory_users (id) ON DELETE SET NULL"
             ))
+    # #2073 (IH-4b): the acknowledgements table, created through the compatibility pass like the step-1 tables above,
+    # so a pass run directly against a legacy database that has scopes creates it too.
+    if await _sqlite_columns(conn, "team_github_scopes"):
+        from app.models.database import InstallationAcknowledgement
+
+        await conn.run_sync(InstallationAcknowledgement.__table__.create, checkfirst=True)
     if preset_columns and "parent_issue_url" not in preset_columns:
         await conn.execute(text("ALTER TABLE agent_team_presets ADD COLUMN parent_issue_url VARCHAR"))
     if preset_columns and "backlog_milestone" not in preset_columns:

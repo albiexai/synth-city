@@ -1085,6 +1085,31 @@ class TeamDirector(Base):
     added_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id"), nullable=True)
 
 
+class InstallationAcknowledgement(Base):
+    """#2073 (IH-4b, plan H3): one Director's acknowledgement of a readiness warning for one scope.
+
+    It holds while the check's fingerprint is unchanged and lapses when it changes. The actor's credential and label
+    are kept as they were, so a later removal of the user never makes the row read as the emergency key.
+    """
+
+    __tablename__ = "installation_acknowledgements"
+    __table_args__ = (Index("ix_installation_acknowledgements_scope_code", "scope_id", "code"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scope_id: Mapped[int] = mapped_column(ForeignKey("team_github_scopes.id", ondelete="CASCADE"), nullable=False)
+    code: Mapped[str] = mapped_column(String, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    actor_kind: Mapped[str] = mapped_column(String, nullable=False)
+    actor_credential: Mapped[str] = mapped_column(String, nullable=False)
+    actor_label: Mapped[str] = mapped_column(String, nullable=False)
+    actor_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True,
+    )
+    acknowledged_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class ManagedSupervisorRun(Base):
     """Reservation survives process loss. Only a proven exit clears ended_at's unique slot."""
 

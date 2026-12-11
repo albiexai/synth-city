@@ -147,5 +147,7 @@ async def _backup(ctx: CheckContext) -> Reading:
 CHECKS = (
     MachineCheck("services.units_active", _units, frozenset({"controller_unit", "tmux_unit"}), modes=DEDICATED),
     MachineCheck("services.database_writable", _database),
-    MachineCheck("services.backup_age", _backup, frozenset({"backup_max_age_hours"}), required_modes=RECOMMENDED),
+    # #2073 (H3): an acknowledged backup warning lapses when a new backup is taken.
+    MachineCheck("services.backup_age", _backup, frozenset({"backup_max_age_hours"}), required_modes=RECOMMENDED,
+                 ack_fingerprint=lambda result: f"backup:{result.evidence.get('backup_id', '')}"),
 )

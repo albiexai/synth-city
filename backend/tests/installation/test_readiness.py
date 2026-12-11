@@ -10,7 +10,7 @@ from sqlalchemy import text
 from app.api.v1.agent_teams import read_activation_readiness
 from app.cli import doctor
 from app.models.database import AgentTeamSlot
-from app.services.installation import checks, engine, layout, readiness
+from app.services.installation import acknowledgements, checks, engine, layout, readiness
 from tests.agent_teams.test_agent_team_api import (
     _bind_owner,
     _readiness_team,
@@ -104,6 +104,37 @@ async def test_doctor_and_readiness_agree(monkeypatch, tmp_path):
     assert report["readiness"] == readiness.cached_readiness(11, now=now)
 
 
+@pytest.mark.asyncio
+async def test_doctor_and_readiness_agree_with_an_acknowledgement(monkeypatch, tmp_path):
+    # #2073 (H3): the doctor reads the same acknowledgements as activation readiness, so a held one shows in both.
+    monkeypatch.setattr(layout, "DEDICATED_LAYOUT_PATH", tmp_path / "absent.toml")
+    now = datetime.now(UTC)
+    results = [_result("resources.disk", "warn", now), _result("users.operator_key_present", "fail", now)]
+    held = {"resources.disk": acknowledgements.Acknowledgement(
+        code="resources.disk", fingerprint=acknowledgements.current_fingerprint(results[0]), reason="Accepted.",
+        acknowledged_at=now.replace(tzinfo=None), acknowledged_by="director")}
+
+    async def run(_ctx):
+        return results
+
+    async def load(_session, scope_id):
+        assert scope_id == 11
+        return held
+
+    definition = SimpleNamespace(
+        id="fixture", modes=frozenset({"quick_start", "dedicated"}), area="fixture",
+        depends_on_fields=frozenset(), severity=lambda _ctx: "required", run=run,
+    )
+    monkeypatch.setattr(checks, "EXPECTED_CHECK_IDS", frozenset())
+    monkeypatch.setattr(acknowledgements, "load_acknowledgements", load)
+    cache = engine.CheckCache(60, now)
+    cache.store(results, now)
+    monkeypatch.setattr(engine, "check_cache", cache)
+    report, _status = await doctor._run_doctor([definition], scope=11)
+    assert report["readiness"] == readiness.cached_readiness(11, now=now, acknowledgements=held)
+    assert {row["code"]: row for row in report["readiness"]["warnings"]}["resources.disk"]["acknowledged"] is True
+
+
 @pytest.mark.parametrize(("updated", "expected"), [(True, "stale"), (False, "never_stored")])
 def test_readiness_shows_unknown_when_cache_stale(monkeypatch, updated, expected):
     now = datetime.now(UTC)
@@ -132,7 +163,11 @@ def test_readiness_global_checks_and_unknown_fallback_never_borrow_another_scope
         _result("scope.usable_workspace", "fail", now),
     ]
     blocks = {row["code"]: row for row in readiness.would_block(11, rows)}
-    warnings = {row["code"]: row for row in readiness.readiness_warnings(11, rows, {"resources.disk"})}
+    disk = next(row for row in rows if row.id == "resources.disk")
+    held = {"resources.disk": acknowledgements.Acknowledgement(
+        code="resources.disk", fingerprint=acknowledgements.current_fingerprint(disk), reason="Accepted.",
+        acknowledged_at=now.replace(tzinfo=None), acknowledged_by="director")}
+    warnings = {row["code"]: row for row in readiness.readiness_warnings(11, rows, held)}
     assert "scope.ready_label" not in blocks
     assert blocks["scope.lane_labels"]["state"] == "unknown"
     assert blocks["scope.lane_labels"]["summary"] == "fixture scope.lane_labels"
