@@ -189,6 +189,35 @@ it.each(['add', 'claim'] as const)('requires a new preview after an identity cha
     .toMatchObject({ body: { github_user_id: 48213908 } }))
 })
 
+it.each(['add', 'claim'] as const)('discards the previous preview when the login is edited (%s)', async (flow) => {
+  auth.mode = flow === 'claim' ? 'emergency_key' : 'session'
+  const replacement = { ...account, github_user_id: 48213908, login: 'other-login', name: 'Other Account' }
+  const calls = serve((call) => {
+    if (call.path === 'users/github/kchen-dev') return json(account)
+    if (call.path === 'users/github/other-login') return json(replacement)
+  })
+  const actor = show()
+  if (flow === 'add') await actor.click(screen.getByRole('button', { name: 'Add user' }))
+  const form = within(flow === 'claim'
+    ? await screen.findByRole('region', { name: 'Claim your GitHub login' }) : screen.getByRole('dialog'))
+  const login = form.getByRole('textbox', { name: /GitHub login/i })
+  await actor.type(login, account.login)
+  await actor.click(form.getByRole('button', { name: 'Check account' }))
+  expect(await form.findByText(/GitHub account 48213907/)).toBeVisible()
+
+  await actor.clear(login)
+  await actor.type(login, replacement.login)
+  expect(form.queryByText(/GitHub account 48213907/)).not.toBeInTheDocument()
+  expect(form.queryByRole('button', { name: /(?:Add|Yes, claim) kchen-dev/ })).not.toBeInTheDocument()
+  await actor.click(form.getByRole('button', { name: 'Check account' }))
+  expect(await form.findByText(/GitHub account 48213908/)).toBeVisible()
+  expect(calls.filter(({ path }) => path.startsWith('users/github/'))).toMatchObject([
+    { method: 'GET', path: 'users/github/kchen-dev' },
+    { method: 'GET', path: 'users/github/other-login' },
+  ])
+  expect(calls.some(({ method }) => method === 'POST')).toBe(false)
+})
+
 it('keeps the first admin fixed and saves another user’s role', async () => {
   const calls = serve((call) => call.method === 'PATCH' ? json({ ...member, role: 'admin' }) : undefined)
   const actor = show()

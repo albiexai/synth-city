@@ -14,6 +14,9 @@ import { fixtureFetch, jsonResponse, settle } from './helpers/factory'
 import featureMap from '../e2e/feature-map.json'
 import catalogs from './fixtures/provider-operations/v1/catalog.json'
 
+const auth = vi.hoisted(() => ({ role: null as 'member' | 'admin' | null }))
+vi.mock('@/features/auth/usePermissions', () => ({ usePermissions: () => auth }))
+
 const viewer = { role: null }
 const providerIds = Object.keys(catalogs.providers) as AgentProviderId[]
 const providers = providerIds.map((id) => ({ id, display_name: id, installed: true, version: 'fixture', config_paths: {}, capabilities: {}, capability_matrix: {} }))
@@ -202,6 +205,22 @@ describe('quick switcher', () => {
     expect(optionsIn('Teams')).toEqual([])
     await type('b3')
     expect(optionsIn('Members')).toEqual(['B3 builderRelease crew'])
+  })
+
+  it.each([
+    ['admin', ['Users']],
+    ['member', []],
+  ] as const)('shows Users in the open switcher only for admins (%s)', async (role, expected) => {
+    auth.role = role
+    try {
+      serve()
+      show()
+      await open()
+      await type('users')
+      expect(optionsIn('Pages')).toEqual(expected)
+    } finally {
+      auth.role = null
+    }
   })
 
   it('hidden entries never shown', async () => {
