@@ -15,10 +15,13 @@ from app.models.database import (
 )
 from app.services import principal
 from app.services.installation import acknowledgements, engine, readiness
-from tests.users.test_users_api import OPERATOR, refusal, seed_user, user_store  # noqa: F401
+from tests.users import test_users_api
+from tests.users.test_users_api import OPERATOR, refusal, seed_user
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 SCOPES = "/api/v1/agent-teams/github-scopes"
+# The isolated users database fixture, shared with the step-1 user tests.
+user_store = test_users_api.user_store
 
 
 def acting(user_id, credential="session"):
@@ -26,7 +29,7 @@ def acting(user_id, credential="session"):
 
 
 @pytest_asyncio.fixture
-async def client(user_store, monkeypatch):  # noqa: F811
+async def client(user_store, monkeypatch):
     async def fixture_user(request, db):
         claimed = request.headers.get("X-Fixture-User")
         user = await db.get(FactoryUser, int(claimed)) if claimed else None
