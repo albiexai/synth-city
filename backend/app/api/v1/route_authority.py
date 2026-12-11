@@ -66,6 +66,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
 
     # installation
     ("POST", "/installation/checks/refresh"): _SETTINGS,
+    ("POST", "/installation/fixes/{action_id}"): Authority(
+        "admin", confirm="FIX", reason="Run an installation operation as a factory admin.",
+    ),
 
     # projects
     ("POST", "/projects"): _SETTINGS,

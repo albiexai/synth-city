@@ -3767,6 +3767,10 @@ async def read_activation_readiness(
     rows. No planner execution and no session synchronization run here. An
     incomplete observation blocks readiness and omits nothing silently.
     """
+    return await evaluate_activation_readiness(scope_id, db)
+
+
+async def evaluate_activation_readiness(scope_id: int, db: AsyncSession):
     from app.services.github_coordination_service import MCP_HEARTBEAT_TTL_SECONDS
     from app.services.installation.readiness import cached_readiness
 

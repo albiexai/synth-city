@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import pwd
 import re
@@ -439,9 +440,12 @@ async def _ci_on_base(ctx: CheckContext) -> list[Reading]:
             return Reading("unknown", "A workflow's pull request filter could not be evaluated",
                            {"branch": branch, "workflows": ", ".join(undecided)}, subject=item.subject)
         if not triggering:
+            # Quote the YAML scalar and escape GitHub's branch-pattern syntax.
+            pattern = re.sub(r"([\\*?+\[!])", r"\\\1", branch)
+            trigger = "on:\n  pull_request:\n    branches:\n      - " + json.dumps(pattern, ensure_ascii=False)
             return Reading("fail", "No CI workflow runs on pull requests into the base branch",
                            {"branch": branch, "workflows": str(len(workflows))},
-                           Fix(kind="info", text=f"Add {branch} to a workflow's pull_request branches."),
+                           Fix(kind="command", text=trigger),
                            item.subject)
         return Reading("pass", "A CI workflow runs on pull requests into the base branch",
                        {"branch": branch, "workflows": ", ".join(triggering)}, subject=item.subject)
