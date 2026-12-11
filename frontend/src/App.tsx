@@ -26,6 +26,7 @@ import { NotFoundPage } from './components/shared/NotFoundPage'
 import { SignInPage } from './features/auth/SignInPage'
 import { AuthCallbackPage } from './features/auth/AuthCallbackPage'
 import { useSessionGate } from './features/auth/useSession'
+import { PermissionsProvider } from './features/auth/usePermissions'
 
 function HarnessSummaryAlias() { const { providerId } = useParams(); const { search, hash } = useLocation(); return <Navigate replace to={`/harnesses/${encodeURIComponent(providerId ?? '')}${search}${hash}`} /> }
 function TeamsAlias() { const { search, hash } = useLocation(); return <Navigate replace to={`/teams${search}${hash}`} /> }
@@ -36,6 +37,8 @@ function SessionGate() { useSessionGate(); return null }
 function App() {
   return (
     <BrowserRouter>
+      {/* #2220 (R3): one place that says what this tab may do; it gates nothing yet. */}
+      <PermissionsProvider>
       <ProjectProvider>
         <ProviderProvider>
 
@@ -99,6 +102,7 @@ function App() {
 
         </ProviderProvider>
       </ProjectProvider>
+      </PermissionsProvider>
     </BrowserRouter>
   )
 }

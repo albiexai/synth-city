@@ -1,14 +1,31 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { clearUserSession, getUserSession, setSigninEnabled, SIGNIN_REQUIRED_EVENT } from '@/lib/api'
+import { ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, SIGNIN_REQUIRED_EVENT } from '@/lib/api'
+import { storedCredential } from '@/lib/authHeaders'
 import { fetchAuthStatus, fetchMe, sameOriginPath } from './api'
 import type { AuthStatus, UserIdentity } from './types'
 
 // #2088 (S2-d1): what the page knows about sign-in. With sign-in off nothing here changes a page or adds a header.
-type AuthState = { status: AuthStatus | null; me: UserIdentity | null; session: boolean; key: boolean }
+// #2220 (V1 review 1038): `credential` names the exact credential held, so replacing one of the same kind is a change;
+// `known` is whether the permissions read for that credential has finished and succeeded. Until then nothing is known.
+type AuthState = {
+  status: AuthStatus | null; me: UserIdentity | null; session: boolean; key: boolean; credential: string | null; known: boolean
+}
 
-let state: AuthState = { status: null, me: null, session: getUserSession() !== null, key: getOperatorToken() !== null }
+function heldCredential(): string | null {
+  const held = storedCredential()
+  return held ? `${held.kind}:${held.token}` : null
+}
+
+function initialState(): AuthState {
+  return {
+    status: null, me: null, session: getUserSession() !== null, key: getOperatorToken() !== null,
+    credential: heldCredential(), known: false,
+  }
+}
+
+let state: AuthState = initialState()
 const listeners = new Set<() => void>()
 
 function update(next: Partial<AuthState>): void {
@@ -19,7 +36,96 @@ function update(next: Partial<AuthState>): void {
 /** Re-read the stored credentials (after sign-in, sign-out, or a key entered or cleared elsewhere on the page). */
 export function refreshCredentials(): void {
   const session = getUserSession() !== null
-  update({ session, key: getOperatorToken() !== null, ...(session ? {} : { me: null }) })
+  const key = getOperatorToken() !== null
+  const credential = heldCredential()
+  // A different credential (even of the same kind) makes the identity unknown until it is read for that credential.
+  update({ session, key, credential, ...(credential !== state.credential ? { me: null, known: false } : {}) })
+}
+
+/** Take a fresh /auth/status: a session from when sign-in was on is never sent to a factory that has it off. */
+function applyStatus(next: AuthStatus): void {
+  if (!next.signin_enabled && getUserSession() !== null) clearUserSession()
+  setSigninEnabled(next.signin_enabled)
+  update({ status: next })
+  refreshCredentials()
+}
+
+const validStatus = (value: unknown): value is AuthStatus =>
+  typeof value === 'object' && value !== null && typeof (value as AuthStatus).signin_enabled === 'boolean'
+
+// #2220 (V1 review 1038): the one path that reads /auth/status and /auth/me, one round at a time. Each 403 sends one
+// PERMISSIONS_REFRESH_EVENT before it is answered (lib/api.ts), so a round counts the events it sees and the refusals
+// of its own reads: a refusal it did not cause asks for one more round, and its own refusal never repeats it.
+let running: Promise<void> | null = null
+let queued = false
+let refusalsSeen = 0
+let ownRefusals = 0
+// The credential the running round reads for; a credential change to it needs no further round.
+let roundCredential: string | null = null
+
+function countOwnRefusal(error: unknown): void {
+  if (error instanceof ApiHttpError && error.status === 403) ownRefusals++
+}
+
+/**
+ * One round (R3): /auth/status, then /auth/me when sign-in is on and a credential is held (with the emergency key the
+ * key goes on that read). While the round runs, after a failed or malformed answer, or if the credential changed
+ * meanwhile, the permissions stay unknown, which enables everything. A malformed status changes nothing.
+ */
+async function readAuth(withStatus: boolean): Promise<void> {
+  refreshCredentials()
+  roundCredential = state.credential
+  update({ known: false })
+  let signinEnabledNow: boolean
+  if (withStatus) {
+    let next: unknown
+    try { next = await fetchAuthStatus() } catch (error) { countOwnRefusal(error); return }
+    if (!validStatus(next)) return
+    // V1 review 1041: a reply read for a credential that has since changed is discarded before it can change anything
+    // (a sign-in-off status would clear the newer session); the round runs again for the credential held now.
+    if (heldCredential() !== roundCredential) { queued = true; return }
+    applyStatus(next)
+    roundCredential = state.credential
+    signinEnabledNow = next.signin_enabled
+  } else {
+    signinEnabledNow = state.status?.signin_enabled === true
+  }
+  if (!signinEnabledNow) { update({ known: true }); return }
+  const credential = state.credential
+  if (credential === null) { update({ me: null, known: true }); return }
+  try {
+    const me = await fetchMe()
+    if (state.credential === credential) update({ me, known: true })
+  } catch (error) {
+    countOwnRefusal(error)
+    if (state.credential === credential) update({ me: null })
+  }
+}
+
+/**
+ * Read the permissions again. A request made while a round runs is served by one more round afterwards: always for a
+ * change (focus, a users or Directors write, a new credential), and for a 403 only if that 403 was not the round's own.
+ */
+export function requestAuthRefresh(cause: 'change' | 'credential' | 'refusal' = 'change'): Promise<void> {
+  if (running) {
+    if (cause === 'refusal') refusalsSeen++
+    else if (cause === 'change' || heldCredential() !== roundCredential) queued = true
+    return running
+  }
+  queued = false
+  refusalsSeen = 0
+  ownRefusals = 0
+  // A new credential with the status already known needs only the identity; with no credential that is no request at all.
+  running = readAuth(cause !== 'credential' || state.status === null).finally(() => {
+    running = null
+    if (queued || refusalsSeen > ownRefusals) void requestAuthRefresh()
+  })
+  return running
+}
+
+/** #2220 (R3): read again whether sign-in is on and who this tab acts as. */
+export function refreshAuth(): Promise<void> {
+  return requestAuthRefresh()
 }
 
 function subscribe(listener: () => void): () => void {
@@ -34,7 +140,12 @@ export function useAuthState(): AuthState {
 
 /** Only for tests: forget what an earlier render learnt. */
 export function resetAuthState(): void {
-  state = { status: null, me: null, session: getUserSession() !== null, key: getOperatorToken() !== null }
+  state = initialState()
+  running = null
+  queued = false
+  refusalsSeen = 0
+  ownRefusals = 0
+  roundCredential = null
   for (const listener of listeners) listener()
 }
 
@@ -54,29 +165,13 @@ export function signInPath(returnTo: string, reason?: 'signed_out'): string {
 export function useSessionGate(): void {
   const navigate = useNavigate()
   const location = useLocation()
-  const { status, session, key } = useAuthState()
+  const { status, session, key, credential } = useAuthState()
   const here = `${location.pathname}${location.search}${location.hash}`
   const onSigninPage = SIGNIN_PATHS.includes(location.pathname)
 
-  useEffect(() => {
-    let current = true
-    fetchAuthStatus().then((next) => {
-      if (!current) return
-      // A session from when sign-in was on is never sent to a factory that has it off.
-      if (!next.signin_enabled && getUserSession() !== null) clearUserSession()
-      setSigninEnabled(next.signin_enabled)
-      update({ status: next })
-      refreshCredentials()
-    }, () => { /* An unknown status changes nothing: the reads behind it answer for themselves. */ })
-    return () => { current = false }
-  }, [])
-
-  useEffect(() => {
-    if (!status?.signin_enabled || !session) return
-    let current = true
-    fetchMe().then((me) => { if (current) update({ me }) }, () => { /* 401 arrives as SIGNIN_REQUIRED_EVENT. */ })
-    return () => { current = false }
-  }, [status?.signin_enabled, session])
+  // #2220 (V1 review 1038): the status and identity are read through the one coordinated path, on page load and again
+  // whenever the credential held changes. An unknown status changes nothing: the reads behind it answer for themselves.
+  useEffect(() => { void requestAuthRefresh('credential') }, [credential])
 
   // The page as it is now, for the handlers below. Only a page load (sign-in found on) redirects by itself; a session
   // or key that ends later redirects from where it ended (the event below, Sign out, Forget key).
