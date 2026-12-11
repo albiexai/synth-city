@@ -150,38 +150,45 @@ async def test_emitted_refresh_fix_rechecks_a_corrected_github_observation(
 
 
 @pytest.mark.parametrize(
-    ("status", "headers", "state", "evidence", "expected_fix"),
+    ("status", "headers", "message", "state", "evidence", "expected_fix"),
     [
         pytest.param(
             403, {"retry-after": "30", "x-ratelimit-remaining": "37"},
+            "You have exceeded a secondary rate limit.",
             "unknown", {"reason": "rate_limited"}, ("action", "refresh_checks"), id="secondary-limit",
         ),
         pytest.param(
-            401, {"x-ratelimit-remaining": "0"},
+            403, {"x-ratelimit-remaining": "37"}, "You have exceeded a secondary rate limit.",
+            "unknown", {"reason": "rate_limited"}, ("action", "refresh_checks"), id="secondary-limit-message-only",
+        ),
+        pytest.param(
+            401, {"x-ratelimit-remaining": "0"}, "You have exceeded a secondary rate limit.",
             "unknown", {"reason": "http_401"}, None, id="credential-refusal",
         ),
         pytest.param(
-            403, {}, "fail", {"repository": "test/classification", "status": "403"}, ("info", None),
+            403, {"x-ratelimit-remaining": "37"}, "Forbidden",
+            "fail", {"repository": "test/classification", "status": "403"}, ("info", None),
             id="ordinary-forbidden",
         ),
         pytest.param(
-            404, {}, "fail", {"repository": "test/classification", "status": "404"}, ("info", None),
+            404, {}, "You have exceeded a secondary rate limit.",
+            "fail", {"repository": "test/classification", "status": "404"}, ("info", None),
             id="ordinary-not-found",
         ),
         pytest.param(
-            429, {}, "unknown", {"reason": "rate_limited"}, ("action", "refresh_checks"), id="rate-limit",
+            429, {}, "Fixture response.", "unknown", {"reason": "rate_limited"}, ("action", "refresh_checks"),
+            id="rate-limit",
         ),
     ],
 )
 async def test_retry_action_uses_shared_github_rate_limit_classification(
-    status, headers, state, evidence, expected_fix, read_client, user_store, isolated_check_runner, monkeypatch,
+    status, headers, message, state, evidence, expected_fix, read_client, user_store, isolated_check_runner, monkeypatch,
 ):
     await check_scopes(user_store, classification={"github_auth_mode": "ambient"})
     _, _, admin = await issue_session(user_store, "classification-admin", role="admin")
 
     def observe(request):
         assert request.url.path == "/repos/test/classification"
-        message = "You have exceeded a secondary rate limit." if "retry-after" in headers else "Fixture response."
         return httpx.Response(status, headers=headers, json={"message": message})
 
     async with httpx.AsyncClient(
