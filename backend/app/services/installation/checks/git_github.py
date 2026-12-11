@@ -88,7 +88,8 @@ async def _scope_token(scope: TeamGithubScope, ctx: CheckContext) -> str | None:
 
 
 async def github_read(ctx: CheckContext, item: Scope,
-                      read: Callable[[GithubClient, str | None], Awaitable[object]],
+                      read: Callable[[GithubClient, str | None], Awaitable[object]], *,
+                      retry_fix: Fix | None = None,
                       ) -> tuple[object | None, Reading | None]:
     """One bounded GitHub read for a scope: its value, or the reading that explains why there is none."""
     try:
@@ -101,22 +102,24 @@ async def github_read(ctx: CheckContext, item: Scope,
         async with asyncio.timeout(GITHUB_TIMEOUT_SECONDS):
             return await read(github_client(token), token), None
     except httpx.HTTPStatusError as exc:
-        rate_limited = exc.response.status_code == 429 or exc.response.headers.get("x-ratelimit-remaining") == "0"
-        if exc.response.status_code in (403, 404) and not rate_limited:
+        status = exc.response.status_code
+        rate_limited = status == 429 or exc.response.headers.get("x-ratelimit-remaining") == "0"
+        if status in (403, 404) and not rate_limited:
             return None, Reading("fail", "GitHub refused the read for this repository",
-                                 {"repository": item.repository, "status": str(exc.response.status_code)},
+                                 {"repository": item.repository, "status": str(status)},
                                  Fix(kind="info", text="Give the configured GitHub credential read access to "
                                                        f"{item.repository}."), item.subject)
-        reason = "rate_limited" if rate_limited else f"http_{exc.response.status_code}"
-        return None, Reading("unknown", "GitHub could not be read", {"reason": reason}, subject=item.subject)
+        reason = "rate_limited" if rate_limited else f"http_{status}"
+        fix = retry_fix if rate_limited or status == 408 or 500 <= status < 600 else None
+        return None, Reading("unknown", "GitHub could not be read", {"reason": reason}, fix, item.subject)
     except (TimeoutError, httpx.HTTPError, GithubClientResponseError) as exc:
-        return None, Reading("unknown", "GitHub could not be read", {"error": type(exc).__name__},
-                             subject=item.subject)
+        fix = retry_fix if isinstance(exc, (TimeoutError, httpx.TransportError)) else None
+        return None, Reading("unknown", "GitHub could not be read", {"error": type(exc).__name__}, fix, item.subject)
 
 
-async def _repository(ctx: CheckContext, item: Scope) -> tuple[dict | None, Reading | None]:
+async def _repository(ctx: CheckContext, item: Scope, *, retry_fix: Fix | None = None) -> tuple[dict | None, Reading | None]:
     return await github_read(ctx, item, lambda client, token: client.get_repository(
-        item.scope.repo_owner, item.scope.repo_name, token=token))
+        item.scope.repo_owner, item.scope.repo_name, token=token), retry_fix=retry_fix)
 
 
 async def _base_branch_name(ctx: CheckContext, item: Scope) -> tuple[str | None, Reading | None]:
@@ -459,7 +462,10 @@ async def _agent_token_rights(ctx: CheckContext) -> list[Reading]:
         if ctx.layout.layout.mode == "dedicated" or item.scope.github_auth_mode == "app":
             return Reading("unknown", "The agents' GitHub credential cannot be measured from the controller",
                            {"mode": ctx.layout.layout.mode, "auth": item.scope.github_auth_mode}, subject=item.subject)
-        repository, problem = await _repository(ctx, item)
+        repository, problem = await _repository(ctx, item, retry_fix=Fix(
+            kind="action", action_id="refresh_checks",
+            text="Resolve the GitHub read problem, then refresh the installation checks.",
+        ))
         if problem is not None:
             return problem
         permissions = repository.get("permissions")
