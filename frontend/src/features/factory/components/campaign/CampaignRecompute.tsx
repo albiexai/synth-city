@@ -16,7 +16,7 @@ import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlo
 import { ApiHttpError, apiClient } from "@/lib/api";
 
 export function CampaignRecompute({ campaignId }: { campaignId: number }) {
-  const { requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to recompute a frozen campaign snapshot");
+  const { directorCredential, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to recompute a frozen campaign snapshot");
   const submitting = useRef(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
@@ -57,7 +57,9 @@ export function CampaignRecompute({ campaignId }: { campaignId: number }) {
           <AlertDialogHeader>
             <AlertDialogTitle>Recompute the frozen snapshot?</AlertDialogTitle>
             <AlertDialogDescription>
-              This requires the Director key and saves a new version alongside earlier versions.
+              {directorCredential?.kind === "session"
+                ? "This saves a new version alongside earlier versions."
+                : "This requires the Director key and saves a new version alongside earlier versions."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

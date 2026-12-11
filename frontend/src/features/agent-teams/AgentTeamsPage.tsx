@@ -92,7 +92,7 @@ import { MilestoneStates } from '@/features/factory/components/MilestoneStates'
 import { HumanActionSummary } from './HumanActionSummary'
 import { TeamSummaryCard } from './TeamSummaryCard'
 import { useAgentActivity } from './useAgentActivity'
-import { clearOperatorToken, getOperatorToken, setOperatorToken } from './operatorAuth'
+import { clearOperatorToken, setOperatorToken } from './operatorAuth'
 import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 
 type PresetDialogState = 'new' | 'from-mail' | 'from-bridge' | null
@@ -1384,7 +1384,7 @@ export function AgentTeamsPage() {
           {/* Initial team selection retires pending Director key prompts. */}
           <Button variant="outline" disabled={loading && !hasTeamParam && selectedPresetId === null} onClick={async () => {
             try {
-              if (!getOperatorToken()) {
+              if (!storedCredential()) {
                 const mode = await fetchAgentMailAuthenticationStatus()
                 if (!mode.director_key_configured) {
                   toast.info('Set a Director key to protect Director actions.')

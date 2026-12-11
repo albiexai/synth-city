@@ -5,7 +5,7 @@ import { AgentStatusBadges } from '@/components/shared/AgentStatusBadges'
 import { Button } from '@/components/ui/button'
 import { getTeamSlotColorClasses } from '@/lib/agentTeamColors'
 import { cn } from '@/lib/utils'
-import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
 import { fetchMailWakeAttempts, updateMailWakeParticipation } from './api'
 import type { CCSession } from './types'
 import type { InstanceIdentity } from '@/types/status'
@@ -31,7 +31,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
   const [wakeReason, setWakeReason] = useState('operator_participation_change')
   const [wakeSaving, setWakeSaving] = useState(false)
   const [wakeError, setWakeError] = useState<string | null>(null)
-  const [hasOperatorToken, setHasOperatorToken] = useState(() => Boolean(getOperatorToken()))
+  const hasDirectorCredential = useDirectorCredential() !== null
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const projectName = session.cwd.split('/').pop() || session.cwd
@@ -52,7 +52,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
     ? `Team: ${teamName}${showProject ? ` · Repo: ${projectName}` : ''}`
     : session.cwd
   const isMailBound = Boolean(session.mail_member_id && session.mail_mcp_session_id)
-  const canUpdateWake = hasOperatorToken && isMailBound
+  const canUpdateWake = hasDirectorCredential && isMailBound
 
   // The menu closes on Escape and on a click outside it.
   useEffect(() => {
@@ -71,9 +71,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
 
   async function openDetails() {
     setDetailsOpen((open) => !open)
-    const operatorTokenAvailable = Boolean(getOperatorToken())
-    setHasOperatorToken(operatorTokenAvailable)
-    if (!detailsOpen && operatorTokenAvailable && session.mail_member_id && attempts === null && !auditLoading) {
+    if (!detailsOpen && hasDirectorCredential && session.mail_member_id && attempts === null && !auditLoading) {
       setAuditLoading(true)
       setAuditError(null)
       try {
@@ -187,7 +185,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
             </Button>
             {!canUpdateWake && (
               <span className="text-xs text-muted-foreground">
-                {!hasOperatorToken ? 'Director key required · read-only' : 'Exact MCP binding required · read-only'}
+                {!hasDirectorCredential ? 'Director key required · read-only' : 'Exact MCP binding required · read-only'}
               </span>
             )}
           </div>
@@ -218,7 +216,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
               {wakeError && <p className="text-xs text-destructive">{wakeError}</p>}
               <div>
                 <p className="text-xs font-medium">Recent wake audit · member #{session.mail_member_id ?? '—'}</p>
-                {!hasOperatorToken && <p className="text-xs text-muted-foreground">Director key required to view audit.</p>}
+                {!hasDirectorCredential && <p className="text-xs text-muted-foreground">Director key required to view audit.</p>}
                 {!session.mail_member_id && <p className="text-xs text-muted-foreground">No member binding; audit is unavailable.</p>}
                 {auditLoading && <p className="text-xs text-muted-foreground">Loading audit…</p>}
                 {auditError && <p className="text-xs text-destructive">{auditError}</p>}

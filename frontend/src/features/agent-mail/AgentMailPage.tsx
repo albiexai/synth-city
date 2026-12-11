@@ -4,7 +4,7 @@ import { BookOpen, Inbox, KeyRound, Mail, MessageSquarePlus, Plug, Terminal, Use
 import { toast } from 'sonner'
 import { ApiHttpError, keyWasRefused } from '@/lib/api'
 import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
-import { clearOperatorToken, getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { useAgentMailAuthenticationStatus } from './useAgentMailSetup'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -71,11 +71,13 @@ function CountLink({ label, onClick, children }: { label: string; onClick: () =>
 
 export function AgentMailPage() {
   const { directorKeyConfigured, requiresDirectorKey, readAuthenticationStatus } = useAgentMailAuthenticationStatus()
-  const { requestToken, tokenDialog } = useOperatorTokenFlow('to see Agent Mail')
+  const { directorCredential, requestToken, tokenDialog } = useOperatorTokenFlow('to see Agent Mail')
   const protectedReadsBlocked = useRef(false)
   const pollingEnabled = useRef(false)
   // The installation requires the Director key and none is held, or the key was refused. Nothing is read until it is entered.
-  const [directorKeyNeeded, setDirectorKeyNeeded] = useState(false)
+  const [needsKey, setDirectorKeyNeeded] = useState(false)
+  const usesSession = directorCredential?.kind === 'session'
+  const directorKeyNeeded = !usesSession && needsKey
 
   // #2089 (R1): `sent` is the credential the refused reads carried (the session first). A refused session stops the
   // protected reads but keeps the stored key and asks for none; only the key's own refusal clears it.
@@ -118,7 +120,8 @@ export function AgentMailPage() {
   const [nudgingMemberId, setNudgingMemberId] = useState<number | null>(null)
 
   const loadOperationalData = useCallback(async (showLoading = true) => {
-    if (protectedReadsBlocked.current || (!getOperatorToken() && requiresDirectorKey())) {
+    const sent = storedCredential()
+    if (protectedReadsBlocked.current || (!sent && requiresDirectorKey())) {
       // A background poll returns here too. No read starts, so nothing is loading.
       setLoading(false)
       return
@@ -126,7 +129,6 @@ export function AgentMailPage() {
     if (showLoading) {
       setLoading(true)
     }
-    const sent = storedCredential()
     try {
       const [team, roots] = await Promise.all([
         fetchAgentMailTeam(true),
@@ -146,12 +148,12 @@ export function AgentMailPage() {
   }, [stopRefusedReads, requiresDirectorKey])
 
   const loadInstallData = useCallback(async () => {
-    if (protectedReadsBlocked.current || (!getOperatorToken() && requiresDirectorKey())) {
+    const sent = storedCredential()
+    if (protectedReadsBlocked.current || (!sent && requiresDirectorKey())) {
       setInstallLoading(false)
       return
     }
     setInstallLoading(true)
-    const sent = storedCredential()
     try {
       setInstallStatus(await fetchAgentMailInstallStatus())
     } catch (error) {
@@ -174,7 +176,7 @@ export function AgentMailPage() {
       return
     }
     // The key is asked for only when the person chooses to enter it, never on load.
-    const keyNeeded = configured && !getOperatorToken()
+    const keyNeeded = configured && !storedCredential()
     setDirectorKeyNeeded(keyNeeded)
     if (keyNeeded) {
       protectedReadsBlocked.current = true
@@ -308,7 +310,7 @@ export function AgentMailPage() {
   return (
     <div className="space-y-4">
       {tokenDialog}
-      {directorKeyConfigured === false && (
+      {!usesSession && directorKeyConfigured === false && (
         <Alert>
           <AlertTitle>Set a Director key</AlertTitle>
           <AlertDescription>Set a Director key to protect Director actions. Mail is available without it.</AlertDescription>

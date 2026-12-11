@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
 import type { AgentMailSnippets } from '@/types/agentMail'
 import type { AgentProviderId } from '@/types/providers'
 import {
@@ -56,6 +57,7 @@ interface HarnessMailSetupProps {
  */
 export function HarnessMailSetup({ providerId, harnessInstalled, setup }: HarnessMailSetupProps) {
   const { status, loading, run } = setup
+  const usesSession = useDirectorCredential()?.kind === 'session'
   const [confirming, setConfirming] = useState<MailActionMode | null>(null)
   const [running, setRunning] = useState(false)
 
@@ -73,7 +75,7 @@ export function HarnessMailSetup({ providerId, harnessInstalled, setup }: Harnes
         <span className="font-medium">Agent Mail:</span>{' '}
         {loading ? 'Checking the setup…' : 'The setup state is unavailable.'}
         {setup.recommendKey && <p>Set a Director key to protect Director actions.</p>}
-        {!loading && setup.enterKey && (
+        {!loading && !usesSession && setup.enterKey && (
           <>{' '}<Button size="sm" variant="outline" onClick={() => void setup.enterKey()}>{setup.recommendKey ? 'Retry' : 'Enter the Director key'}</Button></>
         )}
         {setup.tokenDialog}

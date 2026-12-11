@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { MODAL_SIZES } from '@/lib/constants'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
 import type { DeliveryRequiredCheck, TeamGithubScope } from '@/types/agentTeams'
 import { DeliveryPolicyHistory } from './DeliveryPolicyHistory'
 import { charCount, type DeliveryRevisions, MAX_REASON, useDeliveryPolicy } from './useDeliveryPolicy'
@@ -54,6 +55,7 @@ export function RequiredChecksDialog({ scope, revisions, open, onOpenChange, ref
   refresh: () => Promise<void>
   onReturnFocus: () => void
 }) {
+  const directorCredential = useDirectorCredential()
   const { policy, revision, locked, obsolete, isStale, reason, setReason, reasonTooLong, events, historyState, error, setError, saving, save, readAgain, tokenDialog } =
     useDeliveryPolicy({ scope, open, refresh, tokenReason: 'to read or change the required checks', revisions })
   // A list the user has not touched is undefined and follows the server, so a background refresh never erases a draft.
@@ -95,7 +97,8 @@ export function RequiredChecksDialog({ scope, revisions, open, onOpenChange, ref
         <DialogHeader>
           <DialogTitle>Required checks</DialogTitle>
           <DialogDescription>
-            {scope.repo_owner}/{scope.repo_name}. A pull request merges only when every check below succeeds on its exact head. The Director key is needed to read the history and to save.
+            {scope.repo_owner}/{scope.repo_name}. A pull request merges only when every check below succeeds on its exact head.
+            {directorCredential?.kind !== 'session' && ' The Director key is needed to read the history and to save.'}
           </DialogDescription>
         </DialogHeader>
         {error && <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
