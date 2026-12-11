@@ -48,6 +48,25 @@ async def test_fix_preview_then_confirm_writes_audit(read_client, user_store, mo
     assert not event.before_values and not event.after_values
 
 
+async def test_fix_audit_is_committed_before_unavailable_refresh(read_client, user_store, monkeypatch):
+    user_id, _, admin = await issue_session(user_store, "refresh-audit-admin", role="admin")
+
+    async def unavailable_refresh():
+        # A separate session can see the audit only after the handler commits.
+        events = await fix_events(user_store)
+        assert len(events) == 1
+        [event] = events
+        assert (event.action_outcome, event.source) == ("accepted", "installation.refresh_checks")
+        assert (event.actor_user_id, event.actor_credential) == (user_id, "session")
+        return None
+
+    monkeypatch.setattr(runner.installation_runner, "refresh", unavailable_refresh)
+    response = await read_client.post(REFRESH, headers=admin, json=CONFIRM)
+    assert refusal(response) == (503, "installation_checks_unknown")
+    [event] = await fix_events(user_store)
+    assert (event.action_outcome, event.actor_user_id) == ("accepted", user_id)
+
+
 async def test_rerun_checks_only_the_selected_scope(read_client, user_store, monkeypatch):
     async with user_store.begin() as db:
         team = AgentTeamPreset(name="Fixture team")
