@@ -2,7 +2,8 @@ import { useId, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { AgentStatusBadges } from '@/components/shared/AgentStatusBadges'
 import { Badge } from '@/components/ui/badge'
-import { usePermissions } from '@/features/auth/usePermissions'
+import { useDirectorCredential, usePermissions } from '@/features/auth/usePermissions'
+import { storedCredential } from '@/lib/authHeaders'
 import type { MailMemberResponse, MailMessageKind } from '@/types/agentMail'
 import { canAddressMember, MAIL_TEAM_REASON } from './api'
 import { RowMenu, type RowMenuItem } from './RowMenu'
@@ -104,6 +105,7 @@ export function RosterRow({ member, onEdit, onCompose, onQueueInboxCheck, nudgin
   const [open, setOpen] = useState(false)
   const detailId = useId()
   const permissions = usePermissions()
+  const credential = useDirectorCredential()
   const waiting = notAcknowledged(member)
   const canQueue = member.can_nudge && (member.unread_count > 0 || member.pending_count > 0)
   const presetId = member.team_preset_id ?? undefined
@@ -115,12 +117,16 @@ export function RosterRow({ member, onEdit, onCompose, onQueueInboxCheck, nudgin
     { label: 'Handoff', onSelect: () => onCompose('handoff', member), reason: composeReason },
   ]
   if (canQueue) {
+    const credentialReason = credential?.kind === 'session'
+      ? 'Queue inbox check is unavailable in a signed-in browser session.'
+      : credential ? null : 'A Director key is required to queue an inbox check.'
     items.push({
       label: nudging ? 'Queueing…' : 'Queue inbox check',
-      onSelect: () => onQueueInboxCheck(member),
+      onSelect: () => {
+        if (storedCredential()?.kind === 'key') onQueueInboxCheck(member)
+      },
       disabled: nudging,
-      reason: permissions.whyNot('team_director', presetId),
-      addSelfPresetId: permissions.role === 'admin' ? presetId : undefined,
+      reason: credentialReason ?? permissions.whyNot('team_director', presetId),
     })
   }
   return (

@@ -8,7 +8,6 @@ export interface RowMenuItem {
   onSelect: () => void
   disabled?: boolean
   reason?: string | null
-  addSelfPresetId?: number
 }
 
 const FOCUSABLE_ITEM = '[role="menuitem"]:not(:disabled)'
@@ -19,10 +18,10 @@ export function RowMenu({ label, items }: { label: string; items: RowMenuItem[] 
   const id = useId()
   const menu = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
-  const notices = new Map<string, { id: string; addSelfPresetId?: number }>()
-  for (const { reason, addSelfPresetId } of items) {
+  const notices = new Map<string, string>()
+  for (const { reason } of items) {
     if (reason && !notices.has(reason)) {
-      notices.set(reason, { id: `${id}-${notices.size}`, addSelfPresetId })
+      notices.set(reason, `${id}-${notices.size}`)
     }
   }
 
@@ -72,7 +71,7 @@ export function RowMenu({ label, items }: { label: string; items: RowMenuItem[] 
               role="menuitem"
               disabled={item.disabled}
               aria-disabled={item.reason ? true : undefined}
-              aria-describedby={item.reason ? notices.get(item.reason)?.id : undefined}
+              aria-describedby={item.reason ? notices.get(item.reason) : undefined}
               onClick={() => {
                 if (item.reason) return
                 setOpen(false)
@@ -86,7 +85,7 @@ export function RowMenu({ label, items }: { label: string; items: RowMenuItem[] 
         </div>
         {notices.size > 0 && (
           <div className="space-y-1.5 border-t px-2 py-2">
-            {[...notices].map(([reason, notice]) => <ReadOnlyNotice key={reason} reason={reason} {...notice} />)}
+            {[...notices].map(([reason, noticeId]) => <ReadOnlyNotice key={reason} id={noticeId} reason={reason} />)}
           </div>
         )}
       </PopoverContent>
