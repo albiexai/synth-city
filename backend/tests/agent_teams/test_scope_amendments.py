@@ -76,6 +76,7 @@ async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
     item, members, _tokens = await _dispatch_approval_fixture(db)
+    item.dispatch_base_ref = "origin/release/v4.1"
     scope = await db.get(TeamGithubScope, item.scope_id)
     preset = await db.get(AgentTeamPreset, scope.preset_id)
     preset.autonomy_enabled = scope.enabled = True
@@ -124,6 +125,13 @@ async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
     monkeypatch.setattr(github_client, "get_pull", AsyncMock(return_value=pull))
     monkeypatch.setattr(github_client, "get_commit_snapshot", AsyncMock(
         return_value=GithubCommitSnapshot(sha=head, tree_sha=tree)))
+
+    async def read_base_ref(endpoint, **_kwargs):
+        branch = item.dispatch_base_ref.removeprefix("origin/")
+        assert endpoint.endswith(f"/git/ref/heads/{branch}")
+        return {"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": head}}
+
+    monkeypatch.setattr(github_client, "read_test_evidence_object", read_base_ref)
     return SimpleNamespace(item=item, scope=scope, preset=preset, owner=members[1], leader=members[0],
         workspace=workspace, head=head, tree=tree, pull=pull, repo=repo, approval=approval)
 
@@ -534,6 +542,7 @@ async def test_initial_path_gate_holds_extra_file_until_approved_amendment(db, h
         dispatch_nonce=a.item.dispatch_nonce, lease_token=a.workspace.lease_token)
     assert "initial_paths_out_of_scope" not in _work_item_response(a.item, a.scope).status_note
     monkeypatch.setattr(client, "get_pull", AsyncMock(return_value=client.pull))
+    client.read_test_evidence_object = github_client.read_test_evidence_object
     await github_verification_service.submit_continuation_completion(
         db, a.item, a.scope, authenticated_owner_member_id=a.owner.id,
         authenticated_owner_slot_id=a.owner.team_slot_id, revision_number=revision.revision,
