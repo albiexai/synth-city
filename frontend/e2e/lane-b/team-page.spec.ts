@@ -55,6 +55,53 @@ for (const width of [1440, 390]) {
   }
 }
 
+// #2255: an admin who does not direct the team reads why the controls are off, and finds the add-yourself link, before
+// the controls on a phone. With room, the controls stay beside the title and the notice sits under it.
+for (const width of [1440, 390]) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`@active the admin self-add notice comes before the team actions at ${width}px in ${theme}`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 })
+      await useTheme(page, theme)
+      await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-admin-session'))
+      await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
+      await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
+        user_id: 25, github_login: 'fixture-admin', display_name: 'Fixture Admin', role: 'admin',
+        is_bootstrap: false, credential: 'session', directed_preset_ids: [],
+      } }))
+      await page.goto(TEAM)
+      const header = page.getByLabel('Team: Docs crew')
+      const link = header.getByRole('link', { name: 'Add yourself as a Director' })
+      await expect(link).toBeVisible()
+      const plan = header.getByRole('button', { name: 'Plan launch' })
+      const noticeId = await plan.getAttribute('aria-describedby')
+      expect(noticeId).toBeTruthy()
+      const notice = header.locator(`[id="${noticeId}"]`)
+      await expect(notice).toBeVisible()
+      for (const name of [/autonomy/, 'Plan launch', 'Edit team']) {
+        const control = header.getByRole('button', { name })
+        await expect(control).toBeVisible()
+        await expect(control).toHaveAttribute('aria-disabled', 'true')
+        await expect(control).toHaveAttribute('aria-describedby', noticeId!)
+      }
+      const box = async (locator: typeof link) => (await locator.boundingBox())!
+      const title = await box(header.getByRole('heading', { name: 'Docs crew' }))
+      const noticeBox = await box(notice)
+      const linkBox = await box(link)
+      const firstAction = await box(header.getByRole('button', { name: /autonomy/ }))
+      if (width <= 400) {
+        expect(noticeBox.y + noticeBox.height).toBeLessThanOrEqual(firstAction.y + 1)
+        expect(linkBox.y + linkBox.height).toBeLessThanOrEqual(firstAction.y + 1)
+        expect(noticeBox.y).toBeGreaterThanOrEqual(title.y + title.height - 1)
+      } else {
+        expect(firstAction.x).toBeGreaterThan(title.x + title.width - 1)
+        expect(firstAction.y).toBeLessThan(noticeBox.y + noticeBox.height)
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+      expect(await contrastFailures(header)).toEqual([])
+    })
+  }
+}
+
 for (const width of [1440, 390]) {
   for (const shared of [true, false]) {
     test(`@active the shared-user warning follows the install at ${width}px (shared: ${shared})`, async ({ page }) => {
