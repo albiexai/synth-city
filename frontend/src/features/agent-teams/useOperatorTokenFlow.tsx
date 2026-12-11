@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiHttpError } from '@/lib/api'
 import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
-import { clearOperatorToken, OperatorTokenRequiredError, setOperatorToken, useOperatorKeyStored } from './operatorAuth'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
+import { clearOperatorToken, OperatorTokenRequiredError, setOperatorToken } from './operatorAuth'
 import { OperatorTokenDialog } from './OperatorTokenDialog'
 
 /**
@@ -10,7 +11,7 @@ import { OperatorTokenDialog } from './OperatorTokenDialog'
  * key the prompt asks for, exactly as before sign-in existed.
  */
 export function useOperatorTokenFlow(reason: string) {
-  const operatorTokenStored = useOperatorKeyStored()
+  const directorCredential = useDirectorCredential()
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
   const [tokenInput, setTokenInput] = useState('')
   const [tokenError, setTokenError] = useState<string | null>(null)
@@ -87,5 +88,5 @@ export function useOperatorTokenFlow(reason: string) {
     />
   )
 
-  return { operatorTokenStored, requestToken, clearStoredToken, withOperatorToken, tokenDialog }
+  return { directorCredential, requestToken, clearStoredToken, withOperatorToken, tokenDialog }
 }

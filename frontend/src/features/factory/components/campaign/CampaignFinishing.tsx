@@ -61,10 +61,10 @@ function replies(views: CampaignFinishingView[] | null) {
   return `${waiting.length} ${waiting.length === 1 ? "request" : "requests"} unanswered: ${names(waiting)}.`;
 }
 
-// Freeze now is Director-only: without a stored Director key it is not shown, only the key entry.
+// Freeze now is Director-only: without a held credential it is not shown, only the key entry.
 // views is null when the reply status is not available (no finishing projection): the count stays unknown (review 559).
 export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number; views: CampaignFinishingView[] | null; onRefresh: () => void }) {
-  const { operatorTokenStored, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to freeze this campaign");
+  const { directorCredential, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to freeze this campaign");
   const working = useRef(false);
   const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
@@ -91,7 +91,7 @@ export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number
 
   return (
     <div className="space-y-2">
-      {operatorTokenStored
+      {directorCredential
         ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => setConfirming(true)}>Freeze now…</Button>
         : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
       <AlertDialog open={confirming} onOpenChange={setConfirming}>

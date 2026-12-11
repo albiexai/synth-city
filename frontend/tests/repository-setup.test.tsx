@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   updateAgentTeamPreset: vi.fn(),
   updateTeamGithubScope: vi.fn(),
   projects: [] as Array<{ name: string; path: string }>,
-  getOperatorToken: vi.fn(() => "synthetic-operator"),
+  getOperatorToken: vi.fn<() => string | null>(() => "synthetic-operator"),
   setOperatorToken: vi.fn(),
   clearOperatorToken: vi.fn(),
   ApiHttpError: class ApiHttpError extends Error {
@@ -27,9 +27,14 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/lib/api", () => ({ apiClient: mocks.apiClient, ApiHttpError: mocks.ApiHttpError }));
+vi.mock("@/lib/api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api")>(),
+  apiClient: mocks.apiClient,
+  ApiHttpError: mocks.ApiHttpError,
+}));
 vi.mock("@/contexts/ProjectContext", () => ({ useOptionalProjectContext: () => ({ projects: mocks.projects }) }));
-vi.mock("@/features/agent-teams/operatorAuth", () => ({
+vi.mock("@/features/agent-teams/operatorAuth", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/features/agent-teams/operatorAuth")>(),
   getOperatorToken: mocks.getOperatorToken,
   setOperatorToken: mocks.setOperatorToken,
   clearOperatorToken: mocks.clearOperatorToken,
@@ -872,14 +877,19 @@ describe("guided repository setup", () => {
 
   // #2089 (V2 review 274): the page holds the stored key, but while a session is stored it plans and launches with the
   // session, and a refused session is not a refused key.
-  it("plans and launches with the session while one is stored", async () => {
+  it("plans, launches and reconciles with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
     setUserSession("sess-1");
     try {
-      await runToUncertainLaunchSetupWithPlanConflict();
+      await runToUncertainLaunch();
       await waitFor(() => expect(mocks.launchAgentTeam).toHaveBeenCalledTimes(1));
       const session = { kind: "session", token: "sess-1" };
       expect(mocks.planAgentTeamLaunch.mock.calls[0][2]).toEqual(session);
       expect(mocks.launchAgentTeam.mock.calls[0][2]).toEqual(session);
+      expect(screen.queryByRole("button", { name: "Enter key" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Reconcile current sessions" }));
+      await waitFor(() => expect(mocks.planAgentTeamLaunch).toHaveBeenCalledTimes(2));
+      expect(mocks.planAgentTeamLaunch.mock.calls[1][2]).toEqual(session);
     } finally {
       clearUserSession();
     }
@@ -906,7 +916,8 @@ describe("guided repository setup", () => {
   const preflightPosts = () => mocks.apiClient.mock.calls.filter(([endpoint, options]) =>
     String(endpoint).startsWith("factory/setup-preflight") && (options as RequestInit | undefined)?.method === "POST");
 
-  it("enables team automation with the session while one is stored", async () => {
+  it("enables team automation with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
     setUserSession("sess-1");
     try {
       await runActivationWithSession(false);
@@ -922,7 +933,8 @@ describe("guided repository setup", () => {
     }
   });
 
-  it("enables the scope with the session while one is stored", async () => {
+  it("enables the scope with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
     setUserSession("sess-1");
     try {
       await runActivationWithSession(true);
@@ -2003,14 +2015,30 @@ describe("guided repository setup", () => {
       expect(screen.getByLabelText("Primary checkout path")).toHaveValue("");
     });
 
-    it("uses plain hints and marks required and optional steps with a progress bar", () => {
-      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-      expect(screen.getByText(/Synth City reads the checkout and checks that it can see the repository and its labels\. Nothing changes\./)).toBeInTheDocument();
-      expect(screen.queryByText(/checkout identity, repository access/)).not.toBeInTheDocument();
-      expect(screen.queryByText(/separate steps/)).not.toBeInTheDocument();
-      const steps = within(screen.getByRole("list", { name: "Setup steps" })).getAllByRole("listitem").map((item) => item.textContent);
-      expect(steps).toEqual(["1. Repositoryrequired", "2. Team and rolesrequired", "3. Routingoptional", "4. Policyoptional", "5. Reviewrequired", "6. Saved setup"]);
-      expect(screen.getByRole("progressbar", { name: "Setup progress" })).toHaveAttribute("aria-valuenow", "1");
+    it.each(["session", "key"])("uses plain access hints for a %s and marks the setup steps", (mode) => {
+      mocks.getOperatorToken.mockReturnValue(null);
+      if (mode === "session") setUserSession("session-fixture");
+      try {
+        render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+        const paragraph = screen.getByText(/Synth City reads the checkout and checks that it can see the repository and its labels\. Nothing changes\./);
+        expect(paragraph).toBeInTheDocument();
+        const keyAdvice = "The Director key is asked for only when you check access or save.";
+        const keyButton = screen.queryByRole("button", { name: "Enter key" });
+        if (mode === "session") {
+          expect(paragraph).not.toHaveTextContent(keyAdvice);
+          expect(keyButton).not.toBeInTheDocument();
+        } else {
+          expect(paragraph).toHaveTextContent(keyAdvice);
+          expect(keyButton).toBeInTheDocument();
+        }
+        expect(screen.queryByText(/checkout identity, repository access/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/separate steps/)).not.toBeInTheDocument();
+        const steps = within(screen.getByRole("list", { name: "Setup steps" })).getAllByRole("listitem").map((item) => item.textContent);
+        expect(steps).toEqual(["1. Repositoryrequired", "2. Team and rolesrequired", "3. Routingoptional", "4. Policyoptional", "5. Reviewrequired", "6. Saved setup"]);
+        expect(screen.getByRole("progressbar", { name: "Setup progress" })).toHaveAttribute("aria-valuenow", "1");
+      } finally {
+        clearUserSession();
+      }
     });
 
     // invariant

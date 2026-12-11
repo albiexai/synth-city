@@ -6,7 +6,7 @@ import { ImageAttachmentDialog } from './ImageAttachmentDialog'
 import { pasteBridgeAttachment, uploadBridgeAttachment } from './api'
 import { ApiHttpError, keyWasRefused } from '@/lib/api'
 import { credentialFor, storedCredential } from '@/lib/authHeaders'
-import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -150,17 +150,15 @@ export function TerminalView({
       setInteractiveTokenError('Enter the Director key to continue.')
       return
     }
-    const operatorToken = candidate?.trim() || getOperatorToken()
-    if (!operatorToken) {
+    const credential = candidate === undefined ? storedCredential() : credentialFor(candidate.trim())
+    if (!credential) {
       setInteractiveTokenOpen(true)
       return
     }
-    // #2089 (R1): the ticket is asked for with the session while one is stored (useTerminal maps the key through
-    // credentialFor). Only an outcome of the key itself may store or clear it.
-    const credential = credentialFor(operatorToken)
+    // The ticket API reads the held session when no key is passed.
     try {
-      await setReadOnly(false, operatorToken)
-      if (candidate && credential.kind === 'key') setOperatorToken(operatorToken)
+      await setReadOnly(false, credential.kind === 'key' ? credential.token : undefined)
+      if (candidate && credential.kind === 'key') setOperatorToken(credential.token)
       setInteractiveTokenInput('')
       setInteractiveTokenError(null)
       setInteractiveTokenOpen(false)
@@ -170,8 +168,11 @@ export function TerminalView({
         setInteractiveTokenInput('')
         setInteractiveTokenError('The Director key was rejected. Enter a valid key.')
         setInteractiveTokenOpen(true)
-      } else if (credential.kind === 'session' && error instanceof ApiHttpError && error.status === 401) {
-        toast.error('Your sign-in session was refused. Sign in again.')
+      } else if (credential.kind === 'session') {
+        toast.error(error instanceof ApiHttpError && error.status === 401
+          ? 'Your sign-in session was refused. Sign in again.'
+          : error instanceof Error ? error.message : 'Failed to enable interactive mode')
+        setInteractiveTokenOpen(false)
       } else {
         setInteractiveTokenError(error instanceof Error ? error.message : 'Failed to enable interactive mode')
         setInteractiveTokenOpen(true)

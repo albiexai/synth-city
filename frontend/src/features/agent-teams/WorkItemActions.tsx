@@ -131,7 +131,7 @@ export function WorkItemActions({
   onRetry,
   onFetchScopeRevisions,
   onFetchWorkspaces,
-  operatorTokenStored,
+  hasDirectorCredential,
   onRequestOperatorToken,
   slots,
   onOperate,
@@ -145,8 +145,8 @@ export function WorkItemActions({
   onRetry?: (item: GithubWorkItem) => void
   onFetchScopeRevisions: (itemId: number) => Promise<GithubScopeRevision[]>
   onFetchWorkspaces: (scopeId: number) => Promise<{ workspaces: GithubWorkspace[] }>
-  operatorTokenStored: boolean
-  onRequestOperatorToken: () => Promise<string | null>
+  hasDirectorCredential: boolean
+  onRequestOperatorToken: () => void
   slots: AgentTeamSlot[]
   // The Work item page shows status, owner and PR in its own header.
   hideSummary?: boolean
@@ -210,7 +210,7 @@ export function WorkItemActions({
   useEffect(() => {
     if (itemId === null) return
     const requestRef = revisionRequestIdRef
-    if (!operatorTokenStored) {
+    if (!hasDirectorCredential) {
       const requestId = ++revisionRequestIdRef.current
       queueMicrotask(() => {
         if (revisionRequestIdRef.current === requestId) {
@@ -222,12 +222,12 @@ export function WorkItemActions({
     }
     loadRevisions(itemId)
     return () => { requestRef.current++ }
-  }, [itemId, revisionVersion, operatorTokenStored, loadRevisions])
+  }, [itemId, revisionVersion, hasDirectorCredential, loadRevisions])
 
   const retryLoadRevisions = () => {
     if (itemId === null) return
-    if (!operatorTokenStored) {
-      // A key found in storage turns the stored flag on, and the effect above loads the history.
+    if (!hasDirectorCredential) {
+      // Once a credential is held, the effect above loads the history.
       void onRequestOperatorToken()
       return
     }
