@@ -152,7 +152,8 @@ function AdminUsers({ emergency }: { emergency: boolean }) {
       </div> : users === null ? <p role="status" className="text-sm text-muted-foreground">Loading users…</p>
         : users.length > 0 ? <UserList users={users} teamNames={teamNames} onEdit={setDialog} />
           : <p className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">No users yet.</p>}
-      {dialog === 'add' && <AddUserDialog onClose={() => setDialog(null)} onSaved={saved} />}
+      {dialog === 'add' && <AddUserDialog users={users ?? []} onClose={() => setDialog(null)}
+        onSaved={saved} onOpenExisting={setDialog} />}
       {dialog && dialog !== 'add' && <UserEditDialog user={dialog} teamNames={teamNames} onClose={() => setDialog(null)} onSaved={saved} />}
     </section>
   )
