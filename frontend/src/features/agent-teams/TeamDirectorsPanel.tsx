@@ -52,7 +52,8 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
   const collapsible = read.listing !== null && directors.length <= 1
   const expanded = expansion?.locationKey === key ? expansion.expanded : hash === '#directors'
   const collapsed = collapsible && !expanded
-  const selfRemoval = removing != null && mode === 'session' && removing.user_id === me?.user_id
+  const signedInUserId = mode === 'session' ? me?.user_id : undefined
+  const selfRemoval = removing != null && removing.user_id === signedInUserId
 
   function directorName(director: TeamDirector) {
     const user = read.users?.find(({ id }) => id === director.user_id)
@@ -131,6 +132,7 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
             <ul className="divide-y rounded-md border">
               {directors.map((director) => {
                 const name = directorName(director)
+                const isSelf = director.user_id === signedInUserId
                 const user = read.users?.find(({ id }) => id === director.user_id)
                 const date = directorDate(director.added_at)
                 return <li key={director.user_id} className="flex flex-wrap items-center justify-between gap-2 p-3">
@@ -144,10 +146,10 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
                       </p>
                     </div>
                   </div>
-                  <Button type="button" size="sm" variant="outline" aria-label={`Remove ${name} as a Director`}
+                  <Button type="button" size="sm" variant="outline" aria-label={isSelf ? undefined : `Remove ${name} as a Director`}
                     aria-disabled={!canRemove || undefined} aria-describedby={canRemove ? undefined : noticeId}
                     className="aria-disabled:cursor-not-allowed aria-disabled:opacity-60" disabled={pending}
-                    onClick={() => openRemoval(director)}>Remove</Button>
+                    onClick={() => openRemoval(director)}>{isSelf ? 'Remove yourself' : 'Remove'}</Button>
                 </li>
               })}
             </ul>
