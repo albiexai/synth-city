@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
+import yaml
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -87,14 +88,14 @@ def git(path, *args):
     subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
 
 
-def checkout_with_workflow(path: Path, branches: list[str] | str | None) -> str:
+def checkout_with_workflow(path: Path, branches: list[str] | str | None, branch="main") -> str:
     (path / ".github/workflows").mkdir(parents=True)
     (path / ("README" if branches is None else ".github/workflows/ci.yml")).write_text(
         "on:\n  pull_request:\n    branches: " + json.dumps(branches) + "\njobs: {}\n", encoding="utf-8")
     git(path, "init", "-q", "-b", "main")
     git(path, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "add", ".")
     git(path, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "ci")
-    git(path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(path, "update-ref", f"refs/remotes/origin/{branch}", "HEAD")
     return str(path)
 
 
@@ -102,8 +103,9 @@ def checkout_with_workflow(path: Path, branches: list[str] | str | None) -> str:
 async def test_ci_on_base_per_scope(database, tmp_path):
     passing = await team(database, base_ref="origin/main",
                          repo_path=checkout_with_workflow(tmp_path / "a", ["main", "release/**"]))
-    failing = await team(database, base_ref="origin/main",
-                         repo_path=checkout_with_workflow(tmp_path / "b", ["develop"]))
+    branch = "release/v4+hotfix"
+    failing = await team(database, base_ref=f"origin/{branch}",
+                         repo_path=checkout_with_workflow(tmp_path / "b", ["develop"], branch))
     no_workflows = await team(database, base_ref="origin/main", repo_path=checkout_with_workflow(tmp_path / "c", None))
     no_checkout = await team(database, base_ref="origin/main")
     scalar = await team(database, base_ref="origin/main", repo_path=checkout_with_workflow(tmp_path / "d", "main"))
@@ -112,7 +114,13 @@ async def test_ci_on_base_per_scope(database, tmp_path):
 
     assert [rows[f"scope:{scope}"].state for scope in (passing, failing, no_workflows, no_checkout, scalar)] == [
         "pass", "fail", "fail", "unknown", "pass"]
-    assert rows[f"scope:{failing}"].evidence["branch"] == "main"
+    assert rows[f"scope:{failing}"].evidence["branch"] == branch
+    fix = rows[f"scope:{failing}"].fix
+    assert fix.kind == "command"
+    assert fix.text.splitlines()[:3] == ["on:", "  pull_request:", "    branches:"]
+    trigger = yaml.safe_load(fix.text)
+    assert git_github.workflow_runs_on_pull_requests_into(trigger, branch) is True
+    assert git_github.workflow_runs_on_pull_requests_into(trigger, "release/v44hotfix") is False
 
 
 @pytest.mark.parametrize(("triggers", "branch", "runs"), [

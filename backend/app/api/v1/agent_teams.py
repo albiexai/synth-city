@@ -11,6 +11,7 @@ from typing import NamedTuple
 import httpx
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from app.models.api_model import format_utc_time
@@ -54,6 +55,8 @@ from app.models.database import (
     MailAgentSession,
     MailMessage,
     MailTeamMember,
+    FactoryUser,
+    InstallationAcknowledgement,
     TeamGithubScope,
 )
 from app.services.github_leader_recovery_service import (
@@ -3754,6 +3757,79 @@ def _require_safe_agent_launch(
         )
 
 
+class ReadinessAcknowledgementRequest(BaseModel):
+    reason: str
+
+
+@router.post("/github-scopes/{scope_id}/readiness-warnings/{code}/acknowledge")
+async def acknowledge_readiness_warning(
+    scope_id: int,
+    code: str,
+    request: ReadinessAcknowledgementRequest,
+    http_request: Request,
+    db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
+):
+    """#2073 (IH-4b, plan H3): a Director acknowledges one readiness warning for this scope, with a reason.
+
+    The acknowledgement holds for the check's current fingerprint and lapses when it changes. It is audited with the
+    reason. Who may do this is the route-authority table's team_director rule.
+    """
+    from app.services import factory_audit_service as _audit
+    from app.services.installation import acknowledgements as installation_acks
+    from app.services.installation import readiness as installation_readiness
+    from app.services.installation import runner as installation_runner
+    from app.services.user_bootstrap import bootstrap_user_id
+
+    reason = request.reason.strip()
+    if not 1 <= len(reason) <= 500:
+        raise HTTPException(status_code=422, detail={
+            "code": "acknowledgement_reason_invalid", "message": "Give a reason of 1 to 500 characters."})
+    if code not in installation_readiness.WARNING_CODES:
+        raise HTTPException(status_code=422, detail={
+            "code": "readiness_warning_unknown", "message": "This is not a readiness warning that can be acknowledged."})
+    # V1 review 1057: the reason is validated as typed, then kept, returned and audited only after the audit's own
+    # redaction, so a credential pasted into it is never stored or shown.
+    reason = _audit.sanitize_reason(reason)
+    scope = await db.get(TeamGithubScope, scope_id)
+    if scope is None:
+        raise HTTPException(status_code=404, detail="GitHub scope not found")
+    principal = route_principal(http_request)
+    user_id = await bootstrap_user_id(db) if principal.is_bootstrap_operator else principal.user_id
+    user = await db.get(FactoryUser, user_id) if user_id is not None else None
+    if principal.credential == "emergency_key":
+        label = installation_acks.EMERGENCY_KEY_LABEL
+    else:
+        label = (user.github_login or user.display_name) if user is not None else "a user who has since left"
+    _state, results = installation_runner.installation_runner.cached_checks()
+    result = installation_readiness.warning_result(scope.id, results, code)
+    now = datetime.now(timezone.utc)
+    row = InstallationAcknowledgement(
+        scope_id=scope.id, code=code, fingerprint=installation_acks.current_fingerprint(result), reason=reason,
+        evidence=dict(result.evidence) if result is not None else {}, actor_kind="operator",
+        actor_credential=principal.credential, actor_label=label, actor_user_id=user_id,
+        acknowledged_at=now.replace(tzinfo=None),
+    )
+    db.add(row)
+    await _audit.record_event(
+        db,
+        event_kind="installation.warning_acknowledged",
+        source="agent_teams.acknowledge_readiness_warning",
+        occurred_at=now,
+        actor=_write_actor(write_context),
+        scope_id=scope.id,
+        # The audit keeps allowlisted values only: the warning code as `kind`, the reason (sanitized) as the event's
+        # reason, and the fingerprint in the correlation id.
+        after_values={"kind": code, "status": "acknowledged"},
+        sanitized_reason=reason,
+        action_outcome="applied",
+        correlation_id=f"installation_ack:{scope.id}:{code}:{row.fingerprint}",
+    )
+    await db.commit()
+    return {"code": code, "acknowledged": True, "acknowledged_by": label,
+            "acknowledged_at": now.isoformat(), "reason": reason}
+
+
 @router.get("/github-scopes/{scope_id}/activation-readiness")
 async def read_activation_readiness(
     scope_id: int,
@@ -3767,7 +3843,12 @@ async def read_activation_readiness(
     rows. No planner execution and no session synchronization run here. An
     incomplete observation blocks readiness and omits nothing silently.
     """
+    return await evaluate_activation_readiness(scope_id, db)
+
+
+async def evaluate_activation_readiness(scope_id: int, db: AsyncSession):
     from app.services.github_coordination_service import MCP_HEARTBEAT_TTL_SECONDS
+    from app.services.installation.acknowledgements import load_acknowledgements
     from app.services.installation.readiness import cached_readiness
 
     scope = await db.get(TeamGithubScope, scope_id)
@@ -3802,7 +3883,7 @@ async def read_activation_readiness(
             "status": "blocked",
             "observed_at": observed_at,
             "blockers": blockers,
-            **cached_readiness(scope_id),
+            **cached_readiness(scope_id, acknowledgements=await load_acknowledgements(db, scope_id)),
         }
     heartbeat_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
         seconds=MCP_HEARTBEAT_TTL_SECONDS)
@@ -4193,7 +4274,7 @@ async def read_activation_readiness(
         "status": "blocked" if blockers else "ready",
         "observed_at": observed_at,
         "blockers": blockers,
-        **cached_readiness(scope_id),
+        **cached_readiness(scope_id, acknowledgements=await load_acknowledgements(db, scope_id)),
     }
 
 

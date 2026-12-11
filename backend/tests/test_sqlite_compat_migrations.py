@@ -2315,6 +2315,33 @@ async def test_the_normal_startup_order_keeps_every_team_and_gives_each_a_key(tm
 
 
 @pytest.mark.asyncio
+async def test_acknowledgements_table_from_the_compat_pass_alone():
+    # #2073 (IH-4b): a database from before acknowledgements existed gets the table, its index and its foreign keys
+    # from the compatibility pass itself, without another create_all; a second pass changes nothing.
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("PRAGMA foreign_keys=ON"))
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("DROP TABLE installation_acknowledgements"))
+            await _run_sqlite_compat_migrations(conn)
+            ddl = await conn.scalar(text(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='installation_acknowledgements'"))
+            assert ddl is not None
+            keys = {(row["table"], row["on_delete"]) for row in (await conn.execute(
+                text("PRAGMA foreign_key_list(installation_acknowledgements)"))).mappings().all()}
+            assert keys == {("team_github_scopes", "CASCADE"), ("factory_users", "SET NULL")}
+            indexes = {row["name"] for row in (await conn.execute(
+                text("PRAGMA index_list(installation_acknowledgements)"))).mappings().all()}
+            assert "ix_installation_acknowledgements_scope_code" in indexes
+            await _run_sqlite_compat_migrations(conn)
+            assert await conn.scalar(text(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='installation_acknowledgements'")) == ddl
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_users_and_directors_schema_on_a_pre_step_one_database():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
