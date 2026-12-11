@@ -1595,6 +1595,7 @@ async def report_dispatch_status(
             item.id,
             lease_token=report.lease_token,
             owner_slot_id=int(report.reporting_slot_id),
+            **({"owner_member_id": session.member_id} if report.status == "continuation_completed" else {}),
         )
 
     await db.refresh(item)

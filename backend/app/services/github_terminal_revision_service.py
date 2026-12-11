@@ -271,6 +271,7 @@ async def _read_review_head(scope, context, head_sha):
             or (head.get('repo') or {}).get('full_name') != f"{scope.repo_owner}/{scope.repo_name}"
             or not approval.base_ref_matches(base.get('ref'), context['dispatch_base_ref'])):
         raise GithubApprovalError('revision_review_head_changed')
+    return pull
 
 
 def _review_approval_exists(context):
@@ -504,6 +505,7 @@ async def settle_accepted_revision(db, item, *, review_id, leader_member_id, dis
     from app.services.github_ci_watch_service import check_matrix
     from app.services.github_check_observation import GithubCheckObservationError
     from app.services.github_client import github_client
+    from app.services.github_verification_service import github_verification_service
     fact = await db.get(GithubRevisionReview, review_id, populate_existing=True)
     if (not fact or fact.work_item_id != item.id or fact.dispatch_nonce != dispatch_nonce
             or fact.verdict != 'accepted' or not reason.strip()):
@@ -553,8 +555,11 @@ async def settle_accepted_revision(db, item, *, review_id, leader_member_id, dis
     if any(row['result'] != 'success' for row in check_matrix(policy, checks, fact.head_sha)):
         raise GithubApprovalError('required_checks_not_successful')
     # The check read awaited, so the head and the whole authority are read and claimed again before the write.
-    await _read_review_head(scope, context, fact.head_sha)
+    pull = await _read_review_head(scope, context, fact.head_sha)
     await _claim_review_context(db, context)
+    if await github_verification_service._submitted_base_note(db, scope, item, github_client, revision, pull):
+        await db.rollback()
+        raise GithubApprovalError('continuation_base_changed')
     consumed = await db.execute(update(GithubRevisionReview).where(*(
         _same(getattr(GithubRevisionReview, key), value) for key, value in fact_values.items()))
         .values(status='consumed', ended_at=datetime.utcnow(), settled_by_member_id=leader_member_id,

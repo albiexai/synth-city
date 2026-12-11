@@ -60,6 +60,7 @@ MAX_ATTRIBUTE_BYTES = 64 * 1024
 class GithubCommitSnapshot:
     sha: str
     tree_sha: str
+    parents: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -629,9 +630,13 @@ class GithubClient:
         tree = body.get("tree")
         if not isinstance(tree, dict):
             raise GithubClientResponseError("GitHub commit response did not contain tree metadata")
+        parents = body.get("parents", [])
+        if not isinstance(parents, list) or any(not isinstance(parent, dict) for parent in parents):
+            raise GithubClientResponseError("GitHub commit response contained malformed parents")
         return GithubCommitSnapshot(
             sha=response_sha,
             tree_sha=self._git_sha(tree.get("sha"), "commit tree"),
+            parents=tuple(self._git_sha(parent.get("sha"), "commit parent") for parent in parents),
         )
 
     async def is_commit_ancestor(

@@ -39,6 +39,7 @@ from app.services.github_approval_service import (
     GithubApprovalError,
     github_approval_service,
 )
+from app.services import github_head_acceptance_service
 from app.services.github_client import (
     GithubCommitSnapshot,
     GithubClientResponseError,
@@ -2496,22 +2497,30 @@ def _stub_base_merge_github(monkeypatch, case, db, item, scope):
         head["ci/shard.py"] = entry("ci/shard.py", "f")
     if case in {"hidden_deletion", "only_base_addition_removed", "manual_import_masks_base_addition"}:
         del head["ci/shard.py"]
-    if case in {"only_base_addition_removed", "unapproved_empty_tree", "retained_empty_tree"}:
+    no_visible_base_change = {"unapproved_empty_tree", "retained_empty_tree", "only_allowed", "populate_empty_tree"}
+    if case in no_visible_base_change | {"only_base_addition_removed"}:
         tip["docs/old.md"] = head["docs/old.md"] = fork["docs/old.md"]
-    if case in {"unapproved_empty_tree", "retained_empty_tree"}:
+    if case in no_visible_base_change:
         del tip["ci/shard.py"], head["ci/shard.py"]
-    if case in {"inherited_empty_tree", "unapproved_empty_tree", "retained_empty_tree"}:
+    if case in {"inherited_empty_tree", "unapproved_empty_tree", "retained_empty_tree", "populate_empty_tree"}:
         empty = GithubTreeEntry("empty", "040000", "tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
         head[empty.path] = empty
         if case == "inherited_empty_tree":
             tip[empty.path] = empty
         if case == "retained_empty_tree":
             baseline[empty.path] = fork[empty.path] = empty
-    if case in {"file_to_directory", "hidden_directory"}:
+        if case == "populate_empty_tree":
+            baseline[empty.path] = fork[empty.path] = tip[empty.path] = empty
+            head[empty.path] = GithubTreeEntry("empty", "040000", "tree", "6" * 40)
+            head["empty/file"] = entry("empty/file", "4")
+    if case in {"file_to_directory", "directory_with_allowed_child", "hidden_directory"}:
         head["docs/old.md"] = GithubTreeEntry("docs/old.md", "040000", "tree", "6" * 40)
         head["docs/old.md/new"] = entry("docs/old.md/new", "4")
-        if case == "file_to_directory":
+        if case in {"file_to_directory", "directory_with_allowed_child"}:
             tip.update({path: head[path] for path in ("docs/old.md", "docs/old.md/new")})
+        if case == "directory_with_allowed_child":
+            head["docs/old.md"] = GithubTreeEntry("docs/old.md", "040000", "tree", "a" * 40)
+            head["docs/old.md/new"] = entry("docs/old.md/new", "f")
     if case == "hidden_mode":
         head["ci/shard.py"] = entry("ci/shard.py", "3", "100755")
     if case == "revert_outside":
@@ -2525,9 +2534,13 @@ def _stub_base_merge_github(monkeypatch, case, db, item, scope):
     if case == "preserved_base_change":
         tip["README.md"] = entry("README.md", "f")
         baseline["README.md"] = head["README.md"] = entry("README.md", "f", "100755")
-    trees = {"b" * 40: baseline, "6" * 40: fork, "8" * 40: tip, "e" * 40: head}
+    if case == "preserved_baseline_mode":
+        baseline["README.md"] = entry("README.md", "0", "100755")
+        tip["README.md"] = head["README.md"] = entry("README.md", "f", "100755")
+    trees = {"b" * 40: baseline, "6" * 40: fork, "8" * 40: tip, "e" * 40: head,
+             "9" * 40: {**tip, "src/example.py": entry("src/example.py", "5")}}
     commits = {"a" * 40: ("6" if case == "foreign_baseline_tree" else "b") * 40,
-               "d" * 40: "e" * 40, "5" * 40: "6" * 40, "7" * 40: "8" * 40}
+               "d" * 40: "e" * 40, "5" * 40: "6" * 40, "7" * 40: "8" * 40, "2" * 40: "9" * 40}
     branch = "release/approved+hotfix"
     repository = {"full_name": f"{scope.repo_owner}/{scope.repo_name}"}
     head_ref = item.dispatch_head_ref
@@ -2536,6 +2549,10 @@ def _stub_base_merge_github(monkeypatch, case, db, item, scope):
     async def get_pull(*_args, **_kwargs):
         nonlocal pull_reads
         pull_reads += 1
+        if case == "late_replay_owner" and pull_reads == 3:
+            db.add(MailTeamMember(identity_key="replacement", repo_id="repo", repo_path=scope.repo_path,
+                                  repo_name=scope.repo_name, display_name="Replacement", team_slot_id=item.owner_slot_id))
+            await db.flush()
         retargeted = case in {"moving_base_ref", "legacy_replay"} and pull_reads > 1
         ref = "other" if case == "foreign_base" or retargeted else branch
         # The PR response's base SHA can lag the branch ref.
@@ -2563,7 +2580,7 @@ def _stub_base_merge_github(monkeypatch, case, db, item, scope):
         assert endpoint.endswith("/pulls")
         if "base" in params:
             assert params["base"] == branch
-        elif case in {"descendant", "foreign_merge"}:
+        elif case in {"descendant", "foreign_merge", "unrelated_merge"}:
             return []
         if case == "late_owner":
             db.add(MailTeamMember(identity_key="replacement", repo_id="repo", repo_path=scope.repo_path,
@@ -2577,7 +2594,7 @@ def _stub_base_merge_github(monkeypatch, case, db, item, scope):
             "number": 999, "base": {"ref": "other" if case == "merge_for_other_base" else branch,
                                     "repo": {"full_name": "other/repo"} if case == "foreign_merge_repo" else repository},
             "merge_commit_sha": (
-                ("5" if case in {"descendant", "foreign_merge"} else "7") * 40),
+                ({"descendant": "2", "foreign_merge": "2", "unrelated_merge": "5"}.get(case, "7")) * 40),
             "merged_at": None if case == "no_merge" else "2026-01-01T00:00:00Z",
         }
         if case != "missing_merge_state":
@@ -2599,8 +2616,8 @@ def _stub_base_merge_github(monkeypatch, case, db, item, scope):
         if second == "d" * 40:
             assert first in {"a" * 40, "5" * 40}
             return case != "orphan_baseline"
-        assert (first, second) == ("5" * 40, "7" * 40)
-        return case == "descendant"
+        assert first in {"2" * 40, "5" * 40} and second == "7" * 40
+        return case in {"descendant", "unrelated_merge"}
 
     async def get_recursive_tree(_owner, _repo, tree_sha, **_kwargs):
         return trees[tree_sha]
@@ -2620,9 +2637,13 @@ def _stub_base_merge_github(monkeypatch, case, db, item, scope):
     ("base_merge", None),
     ("descendant", None),
     ("file_to_directory", None),
+    ("directory_with_allowed_child", None),
+    ("populate_empty_tree", None),
     ("inherited_empty_tree", None),
     ("legacy_replay", None),
     ("preserved_base_change", None),
+    ("preserved_baseline_mode", None),
+    ("late_replay_owner", None),
     ("own_outside_edit", "continuation_paths_out_of_scope"),
     ("hidden_edit", "continuation_paths_out_of_scope"),
     ("stale_auto", "continuation_paths_out_of_scope"),
@@ -2648,6 +2669,7 @@ def _stub_base_merge_github(monkeypatch, case, db, item, scope):
     ("merge_for_other_base", "continuation_diff_inconclusive"),
     ("foreign_merge_repo", "continuation_diff_inconclusive"),
     ("foreign_merge", "continuation_diff_inconclusive"),
+    ("unrelated_merge", "continuation_diff_inconclusive"),
     ("unreadable_fork", "continuation_diff_inconclusive"),
     ("missing_base", "continuation_diff_inconclusive"),
     ("foreign_base", "continuation_diff_inconclusive"),
@@ -2675,8 +2697,10 @@ async def test_continuation_completion_auto_imports_base_changes(client, db, tmp
         revision.result_summary, revision.evidence = report["summary"], report["evidence"]
     if case == "missing_dispatch_base":
         scope.base_ref, item.dispatch_base_ref = item.dispatch_base_ref, None
-    if case == "hidden_directory":
+    if case in {"hidden_directory", "directory_with_allowed_child"}:
         revision.allowed_paths = [*revision.allowed_paths, "docs/old.md/new"]
+    if case == "populate_empty_tree":
+        revision.allowed_paths = [*revision.allowed_paths, "empty/file"]
     existing = {"capacity": 64, "stale_auto": 1, "file_to_directory": 1,
                 "manual_import_masks_base_addition": 1}.get(case, 0)
     if existing:
@@ -2714,24 +2738,37 @@ async def test_continuation_completion_auto_imports_base_changes(client, db, tmp
         return
     assert response.status_code == 200, response.text
     assert item.dispatch_status == "verifying" and revision.status == "submitted"
+    last_contact = workspace.lease_last_owner_contact_at
     replay = await client.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
     if case == "legacy_replay":
         assert replay.status_code == 409 and replay.json()["detail"] == "continuation_diff_inconclusive"
         assert await db.scalar(select(func.count(GithubAcceptedSourceImport.id))) == 0
         return
-    assert replay.status_code == 200, replay.text
+    assert revision.submitted_base_ref == "release/approved+hotfix" and revision.submitted_base_sha == "7" * 40
+    if case == "late_replay_owner":
+        assert replay.status_code == 409 and replay.json()["detail"] == "stale_continuation_context"
+        await db.refresh(workspace)
+        assert workspace.lease_last_owner_contact_at == last_contact
+    else:
+        assert replay.status_code == 200, replay.text
+    if case == "populate_empty_tree":
+        assert await db.scalar(select(func.count(GithubAcceptedSourceImport.id))) == 0
+        return
     record = (await db.scalars(select(GithubAcceptedSourceImport).where(
         GithubAcceptedSourceImport.operation_id.like("auto-inherited-%")))).one()
     assert record.operation_id.startswith("auto-inherited-")
     assert record.accepted_repository == f"{scope.repo_owner}/{scope.repo_name}"
     assert record.accepted_pull_number == 999
     assert record.accepted_source_sha == "7" * 40
-    assert record.accepted_merge_sha == ("5" if case == "descendant" else "7") * 40
+    assert record.accepted_merge_sha == ("2" if case == "descendant" else "7") * 40
     assert record.observed_head_sha == "d" * 40
     paths = {"ci/shard.py": ["100644", "blob", "3" * 40], "docs/old.md": None}
-    if case == "file_to_directory":
+    if case in {"file_to_directory", "directory_with_allowed_child"}:
         paths["docs/old.md"] = ["040000", "tree", "6" * 40]
+    if case == "file_to_directory":
         paths["docs/old.md/new"] = ["100644", "blob", "4" * 40]
+    if case == "preserved_baseline_mode":
+        paths["README.md"] = ["100755", "blob", "f" * 40]
     if case == "inherited_empty_tree":
         paths["empty"] = ["040000", "tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"]
     assert record.path_snapshots == paths
@@ -2739,17 +2776,42 @@ async def test_continuation_completion_auto_imports_base_changes(client, db, tmp
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("movement", ["rewind", "diverged", "fast_forward", "merged_after_rewind"])
-async def test_verification_rechecks_inherited_base_with_unchanged_head(client, db, tmp_path, monkeypatch, movement):
+@pytest.mark.parametrize(("case", "movement"), [
+    ("base_merge", "rewind"),
+    ("base_merge", "diverged"),
+    ("base_merge", "fast_forward"),
+    ("base_merge", "merged_after_rewind"),
+    ("base_merge", "merge_masks_rewind"),
+    ("base_merge", "clean_merge"),
+    ("base_merge", "escalated_merge"),
+    ("base_merge", "exhausted_merge"),
+    ("base_merge", "settled_promotion"),
+    ("only_allowed", "rewind"),
+    ("manual_only", "rewind"),
+])
+async def test_verification_rechecks_inherited_base_with_unchanged_head(client, db, tmp_path, monkeypatch, case, movement):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    scope, item, _workspace, revision, session = await _active_completion_context(db, tmp_path)
+    scope, item, workspace, revision, session = await _active_completion_context(db, tmp_path)
     item.dispatch_base_ref, item.dispatch_head_ref = "origin/release/approved+hotfix", "fix/dispatch"
+    if case == "manual_only":
+        from app.services.accepted_source_imports import source_import_context
+        db.add(GithubAcceptedSourceImport(
+            operation_id="manual-import", work_item_id=item.id, scope_revision_id=revision.id,
+            context_sha256=source_import_context(item, revision, workspace, scope), request_sha256="0" * 64,
+            accepted_pull_number=999, accepted_repository=f"{scope.repo_owner}/{scope.repo_name}",
+            accepted_source_sha="7" * 40, accepted_merge_sha="7" * 40, observed_head_sha="d" * 40,
+            path_snapshots={"ci/shard.py": ["100644", "blob", "3" * 40], "docs/old.md": None},
+        ))
     await db.commit()
-    _stub_base_merge_github(monkeypatch, "base_merge", db, item, scope)
+    _stub_base_merge_github(monkeypatch, case, db, item, scope)
     base_tip = "7" * 40
-    updated_tip = ("5" if movement in {"rewind", "merged_after_rewind"} else "f") * 40
-    commit, read_ref, get_pull, ancestor = (
-        db.commit, github_client.read_test_evidence_object, github_client.get_pull, github_client.is_commit_ancestor)
+    escalated_cases = {"escalated_merge", "exhausted_merge"}
+    merged_cases = {"merged_after_rewind", "merge_masks_rewind", "clean_merge"} | escalated_cases
+    updated_tip = ({"fast_forward": "f", "diverged": "f", "merge_masks_rewind": "3", "clean_merge": "3"}
+                   .get(movement, "5")) * 40
+    commit, read_ref, get_pull, ancestor, snapshot = (
+        db.commit, github_client.read_test_evidence_object, github_client.get_pull,
+        github_client.is_commit_ancestor, github_client.get_commit_snapshot)
 
     async def commit_after_base_moves():
         nonlocal base_tip
@@ -2764,19 +2826,28 @@ async def test_verification_rechecks_inherited_base_with_unchanged_head(client, 
     async def current_pull(*args, **kwargs):
         pull = await get_pull(*args, **kwargs)
         pull.update(draft=False, merged_at=None)
-        if base_tip == updated_tip and movement == "merged_after_rewind":
-            pull.update(state="closed", merged_at="2026-01-01T00:00:00Z", merge_commit_sha="e" * 40)
+        if base_tip == updated_tip and movement in merged_cases:
+            pull.update(state="closed", merged=True, merged_at="2026-01-01T00:00:00Z", merge_commit_sha="3" * 40)
         return pull
 
     async def is_ancestor(owner, repo, first, second, **kwargs):
         if (first, second) == ("7" * 40, updated_tip):
-            return movement == "fast_forward"
+            return movement in {"fast_forward", "merge_masks_rewind", "clean_merge"}
+        if (first, second) == ("7" * 40, "5" * 40):
+            return False
         return await ancestor(owner, repo, first, second, **kwargs)
+
+    async def get_snapshot(owner, repo, sha, **kwargs):
+        if sha == "3" * 40:
+            parent = ("7" if movement == "clean_merge" else "5") * 40
+            return GithubCommitSnapshot(sha, "e" * 40, parents=(parent, "d" * 40))
+        return await snapshot(owner, repo, sha, **kwargs)
 
     monkeypatch.setattr(db, "commit", commit_after_base_moves)
     monkeypatch.setattr(github_client, "read_test_evidence_object", read_current_ref)
     monkeypatch.setattr(github_client, "get_pull", current_pull)
     monkeypatch.setattr(github_client, "is_commit_ancestor", is_ancestor)
+    monkeypatch.setattr(github_client, "get_commit_snapshot", get_snapshot)
     monkeypatch.setattr(github_client, "list_check_runs_for_ref", AsyncMock(return_value=[
         {"head_sha": "d" * 40, "name": "Tests", "status": "completed", "conclusion": "success"},
     ]))
@@ -2790,16 +2861,42 @@ async def test_verification_rechecks_inherited_base_with_unchanged_head(client, 
     assert response.status_code == 200 and base_tip == updated_tip, response.text
     await db.refresh(revision)
     assert revision.status == "submitted" and revision.submitted_head_sha == "d" * 40
+    assert revision.submitted_base_ref == "release/approved+hotfix" and revision.submitted_base_sha == "7" * 40
+    if case != "base_merge":
+        assert await db.scalar(select(func.count(GithubAcceptedSourceImport.id)).where(
+            GithubAcceptedSourceImport.operation_id.like("auto-inherited-%"))) == 0
 
-    await github_verification_service._verify_item(db, scope, item, github_client, revision=revision)
+    if movement in escalated_cases:
+        preset = await db.get(AgentTeamPreset, scope.preset_id)
+        preset.autonomy_enabled = scope.enabled = True
+        item.dispatch_status = "escalated"
+        item.escalation_reason = "retry_count_exhausted"
+        if movement == "exhausted_merge":
+            revision.status = "exhausted"
+        await db.commit()
+        await github_verification_service._reconcile_escalated_merge(db, scope, item, github_client, notify=False)
+    elif movement == "settled_promotion":
+        revision.status = "completed"
+        revision.completed_at = datetime.utcnow()
+        await db.commit()
+        monkeypatch.setattr(github_head_acceptance_service, "gate_note", AsyncMock(return_value=None))
+        monkeypatch.setattr(github_client, "get_combined_status_for_ref", AsyncMock(return_value={"state": "success"}))
+        await github_verification_service._promote_settled_revision(
+            db, scope, item, github_client, revision, await current_pull())
+    else:
+        await github_verification_service._verify_item(db, scope, item, github_client, revision=revision)
     await db.refresh(item)
     await db.refresh(revision)
     if movement == "fast_forward":
         assert item.dispatch_status == "ready_for_review" and revision.status == "completed", item.status_note
+    elif movement == "clean_merge":
+        assert item.dispatch_status == "merged" and revision.status == "completed", item.status_note
     else:
-        assert item.dispatch_status == "verifying" and revision.status == "submitted", item.status_note
-        assert revision.completed_at is None and revision.submitted_head_sha == "d" * 40
-        assert "base history changed" in item.status_note
+        assert item.dispatch_status == ("escalated" if movement in escalated_cases else "verifying"), item.status_note
+        assert revision.status == {"settled_promotion": "completed", "exhausted_merge": "exhausted"}.get(movement, "submitted")
+        assert revision.submitted_head_sha == "d" * 40
+        reason = "rewritten base history" if movement == "merge_masks_rewind" else "base history changed"
+        assert reason in item.status_note
 
 
 @pytest.mark.invariant
@@ -3998,7 +4095,8 @@ async def _accepted_import_context(db, tmp_path, monkeypatch):
         if number == 999:
             return {"number": 999, "merged": True, "head": {"sha": "8" * 40},
                     "merge_commit_sha": "7" * 40, "base": base}
-        return {"number": item.pr_number, "state": "open", "head": {"sha": "d" * 40}, "base": base}
+        return {"number": item.pr_number, "state": "open", "merged_at": None, "draft": False, "base": base,
+                "head": {"sha": "d" * 40, "ref": item.dispatch_head_ref, "repo": base["repo"]}}
 
     async def snapshot(_owner, _repo, head, **_kwargs):
         return GithubCommitSnapshot(head, "b" * 40 if head == "a" * 40 else "e" * 40)
@@ -4058,6 +4156,7 @@ async def test_operator_import_preserves_authority_and_allows_normal_completion(
 
     monkeypatch.setattr(github_client, "_read_test_evidence_json", unexpected_merge_lookup)
     item.dispatch_base_ref = None  # Older items can still complete with a recorded manual import.
+    item.dispatch_head_ref = "fix/dispatch"
     await db.commit()
     async def authenticated_session(): return session
     app.dependency_overrides[mail_session] = authenticated_session
@@ -4073,6 +4172,15 @@ async def test_operator_import_preserves_authority_and_allows_normal_completion(
     assert item.dispatch_status == "verifying" and revision.status == "submitted"
     assert item.retry_count == 3 and revision.failed_head_count == 0
     assert await db.scalar(select(func.count(GithubAcceptedSourceImport.id))) == 1
+    assert item.dispatch_base_ref == revision.submitted_base_ref == scope.base_ref.removeprefix("origin/")
+    monkeypatch.setattr(github_client, "list_check_runs_for_ref", AsyncMock(return_value=[
+        {"head_sha": "d" * 40, "name": "Tests", "app": {"slug": "github-actions"},
+         "status": "completed", "conclusion": "success"},
+    ]))
+    monkeypatch.setattr(github_verification_service, "_process_review_item", AsyncMock())
+    await github_verification_service._verify_item(db, scope, item, github_client, revision=revision)
+    assert item.dispatch_status == "ready_for_review" and revision.status == "completed", item.status_note
+    assert item.retry_count == 3 and revision.failed_head_count == 0
 
 
 @pytest.mark.invariant

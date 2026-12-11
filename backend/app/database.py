@@ -1361,6 +1361,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("amendment_base_paths", "JSON NOT NULL DEFAULT '[]'"),
         ("amendment_added_paths", "JSON NOT NULL DEFAULT '[]'"),
         ("previous_scope_revision", "INTEGER NOT NULL DEFAULT 0"),
+        ("submitted_base_ref", "VARCHAR"),
+        ("submitted_base_sha", "VARCHAR"),
     ):
         if revision_columns and column not in revision_columns:
             await conn.execute(text(

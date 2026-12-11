@@ -3170,6 +3170,25 @@ async def test_settlement_still_completes_when_every_required_check_is_from_gith
     served.assert_awaited()
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_leader_cannot_settle_an_unchanged_head_after_base_rewind(db, submitted_attempt, monkeypatch):
+    a = submitted_attempt
+    a.revision.submitted_base_ref = "release/v4.1"
+    a.revision.submitted_base_sha = "7" * 40
+    await db.commit()
+    await require_jobs(db, a, monkeypatch)
+    fact = await record_accepted(db, a)
+    monkeypatch.setattr(github_client, "is_commit_ancestor", AsyncMock(return_value=False))
+
+    with pytest.raises(GithubApprovalError, match="continuation_base_changed"):
+        await settle_accepted(db, a, fact)
+
+    await db.refresh(fact)
+    await db.refresh(a.revision)
+    assert fact.status == "active" and a.revision.status == "submitted" and a.revision.completed_at is None
+
+
 # --- #906: only amendments the Leader approved count toward the limit of three ---------------------------------
 
 
