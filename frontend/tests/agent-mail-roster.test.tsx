@@ -1,9 +1,17 @@
-import { describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import type { PropsWithChildren } from 'react'
+import { MemoryRouter } from 'react-router-dom'
 import { TeamTab } from '@/features/agent-mail/TeamTab'
 import { OTHER_SESSIONS_LABEL, groupRoster, harnessLabel } from '@/features/agent-mail/roster'
+import { setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { PermissionsProvider } from '@/features/auth/usePermissions'
+import { refreshAuth, resetAuthState } from '@/features/auth/useSession'
+import { setUserSession } from '@/lib/authHeaders'
 import type { AgentStatus } from '@/types/agentStatus'
 import type { MailMemberResponse, MailSessionResponse } from '@/types/agentMail'
+import { fixtureFetch, jsonResponse } from './helpers/factory'
 
 const NOW = Date.now()
 
@@ -43,13 +51,17 @@ const MEMBERS = [
   member(5, 'galactus-ubuntu-upgrade', null, { participant_kind: 'repo', role: null, charter: null, sessions: [] }),
 ]
 
-function renderTab(members = MEMBERS, handlers: Partial<Record<string, unknown>> = {}) {
+function renderTab(members = MEMBERS, handlers: Partial<Record<string, unknown>> = {}, wrapper?: typeof RosterPermissions) {
   const props = {
     onEdit: vi.fn(), onCompose: vi.fn(), onQueueInboxCheck: vi.fn(), onRepoSearchChange: vi.fn(), onStatusFilterChange: vi.fn(),
     ...handlers,
   }
-  render(<TeamTab members={members} loading={false} repoSearch="" statusFilter="all" {...(props as object)} />)
+  render(<TeamTab members={members} loading={false} repoSearch="" statusFilter="all" {...(props as object)} />, { wrapper })
   return props as { onEdit: ReturnType<typeof vi.fn>; onCompose: ReturnType<typeof vi.fn>; onQueueInboxCheck: ReturnType<typeof vi.fn> }
+}
+
+function RosterPermissions({ children }: PropsWithChildren) {
+  return <MemoryRouter><PermissionsProvider>{children}</PermissionsProvider></MemoryRouter>
 }
 
 describe('groupRoster', () => { // invariant
@@ -162,5 +174,116 @@ describe('Team tab roster', () => {
     render(<TeamTab members={[]} loading={false} repoSearch="" statusFilter="all" onRepoSearchChange={vi.fn()}
       onStatusFilterChange={vi.fn()} onEdit={vi.fn()} onCompose={vi.fn()} onQueueInboxCheck={vi.fn()} />)
     expect(screen.getByText('No participants match the current filters.')).toBeInTheDocument()
+  })
+})
+
+describe('Roster role actions', () => {
+  const own = member(11, 'Own agent', 'team-one', { team_preset_id: 1, can_nudge: true, unread_count: 1 })
+  const other = member(12, 'Other agent', 'team-two', { team_preset_id: 2, can_nudge: true, unread_count: 1 })
+  const unbound = member(13, 'Unbound agent', null, { can_nudge: true, unread_count: 1 })
+  const adminOnly = 'Only an admin can do this.'
+  const mailTeam = 'You can address agents only on teams you direct.'
+  const directorsOnly = 'You are not a Director of this team.'
+
+  afterEach(() => {
+    cleanup()
+    sessionStorage.clear()
+    resetAuthState()
+    vi.unstubAllGlobals()
+  })
+
+  async function signIn(role: 'member' | 'admin', directed: number[] | null, emergency = false) {
+    let directedIds = directed
+    fixtureFetch(path => {
+      if (path === 'auth/status') return jsonResponse({ signin_enabled: true, device_flow_enabled: false })
+      if (path === 'auth/me') return jsonResponse({ role, directed_preset_ids: directedIds })
+    })
+    if (emergency) setOperatorToken('synthetic-roster-emergency')
+    else setUserSession('synthetic-roster-session')
+    await refreshAuth()
+    return (next: number[]) => act(async () => {
+      directedIds = next
+      await refreshAuth()
+    })
+  }
+
+  function openMenu(name: string) {
+    fireEvent.click(screen.getByRole('button', { name: `Actions for ${name}` }))
+    return within(screen.getByRole('menu', { name: `Actions for ${name}` }))
+  }
+
+  function expectBlocked(item: HTMLElement, reason: string) {
+    expect(item).toHaveAttribute('aria-disabled', 'true')
+    expect(item).toHaveAccessibleDescription(reason)
+    expect(document.getElementById(item.getAttribute('aria-describedby') ?? '')).toBeVisible()
+  }
+
+  it('lets a member Director contact and wake their team while keeping restricted actions visible', async () => {
+    await signIn('member', [1])
+    const handlers = renderTab([own, other], {}, RosterPermissions)
+    const edit = openMenu(own.display_name).getByRole('menuitem', { name: 'Edit' })
+    expectBlocked(edit, adminOnly)
+    fireEvent.click(edit)
+    expect(handlers.onEdit).not.toHaveBeenCalled()
+    const menu = within(screen.getByRole('menu', { name: `Actions for ${own.display_name}` }))
+    fireEvent.click(menu.getByRole('menuitem', { name: 'Queue inbox check' }))
+    expect(handlers.onQueueInboxCheck).toHaveBeenCalledExactlyOnceWith(own)
+    fireEvent.click(openMenu(own.display_name).getByRole('menuitem', { name: 'Message' }))
+    expect(handlers.onCompose).toHaveBeenCalledExactlyOnceWith('message', own)
+
+    const foreign = openMenu(other.display_name)
+    const message = foreign.getByRole('menuitem', { name: 'Message' })
+    await waitFor(() => expect(message).toHaveFocus())
+    await userEvent.keyboard('{Enter}')
+    expectBlocked(message, mailTeam)
+    for (const action of ['Request context', 'Handoff']) {
+      const item = foreign.getByRole('menuitem', { name: action })
+      expectBlocked(item, mailTeam)
+      fireEvent.click(item)
+    }
+    const queue = foreign.getByRole('menuitem', { name: 'Queue inbox check' })
+    expectBlocked(queue, directorsOnly)
+    fireEvent.click(queue)
+    expect(screen.getAllByText(mailTeam)).toHaveLength(1)
+    expect(handlers.onCompose).toHaveBeenCalledTimes(1)
+    expect(handlers.onQueueInboxCheck).toHaveBeenCalledTimes(1)
+    await userEvent.keyboard('{Escape}')
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Actions for Other agent' })).toHaveFocus()
+  })
+
+  it('lets an admin edit and address any agent and refreshes the team-only wake permission in place', async () => {
+    const changeTeams = await signIn('admin', [])
+    const handlers = renderTab([other, unbound], {}, RosterPermissions)
+    let menu = openMenu(other.display_name)
+    fireEvent.click(menu.getByRole('menuitem', { name: 'Edit' }))
+    expect(handlers.onEdit).toHaveBeenCalledExactlyOnceWith(other)
+    menu = openMenu(other.display_name)
+    fireEvent.click(menu.getByRole('menuitem', { name: 'Handoff' }))
+    expect(handlers.onCompose).toHaveBeenCalledExactlyOnceWith('handoff', other)
+    menu = openMenu(other.display_name)
+    const queue = menu.getByRole('menuitem', { name: 'Queue inbox check' })
+    expectBlocked(queue, directorsOnly)
+    expect(screen.getByRole('link', { name: 'Add yourself as a Director' })).toHaveAttribute('href', '/teams/2#directors')
+    fireEvent.click(queue)
+    expect(handlers.onQueueInboxCheck).not.toHaveBeenCalled()
+
+    await changeTeams([2])
+    expect(queue).not.toHaveAttribute('aria-disabled')
+    expect(screen.queryByRole('link', { name: 'Add yourself as a Director' })).not.toBeInTheDocument()
+    fireEvent.click(queue)
+    expect(handlers.onQueueInboxCheck).toHaveBeenCalledWith(other)
+    fireEvent.click(screen.getByRole('button', { name: 'Show', exact: true }))
+    fireEvent.click(openMenu(unbound.display_name).getByRole('menuitem', { name: 'Queue inbox check' }))
+    expect(handlers.onQueueInboxCheck).toHaveBeenLastCalledWith(unbound)
+  })
+
+  it.each([false, true])('leaves eligible actions enabled when permission checks allow it (emergency key %s)', async (emergency) => {
+    await signIn('member', emergency ? [] : null, emergency)
+    renderTab([other], {}, RosterPermissions)
+    for (const item of openMenu(other.display_name).getAllByRole('menuitem')) {
+      expect(item).toBeEnabled()
+      expect(item).not.toHaveAttribute('aria-disabled')
+    }
   })
 })

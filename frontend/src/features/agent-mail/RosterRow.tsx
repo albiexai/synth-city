@@ -2,7 +2,9 @@ import { useId, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { AgentStatusBadges } from '@/components/shared/AgentStatusBadges'
 import { Badge } from '@/components/ui/badge'
+import { usePermissions } from '@/features/auth/usePermissions'
 import type { MailMemberResponse, MailMessageKind } from '@/types/agentMail'
+import { canAddressMember, MAIL_TEAM_REASON } from './api'
 import { RowMenu, type RowMenuItem } from './RowMenu'
 import { displaySessions, harnessLabel, notAcknowledged } from './roster'
 import {
@@ -101,15 +103,26 @@ function Detail({ member }: { member: MailMemberResponse }) {
 export function RosterRow({ member, onEdit, onCompose, onQueueInboxCheck, nudging }: RosterRowProps) {
   const [open, setOpen] = useState(false)
   const detailId = useId()
+  const permissions = usePermissions()
   const waiting = notAcknowledged(member)
   const canQueue = member.can_nudge && (member.unread_count > 0 || member.pending_count > 0)
+  const presetId = member.team_preset_id ?? undefined
+  const composeReason = permissions.whyNot('any_user') ?? (canAddressMember(permissions, member) ? null : MAIL_TEAM_REASON)
   const items: RowMenuItem[] = [
-    { label: 'Message', onSelect: () => onCompose('message', member) },
-    { label: 'Edit', onSelect: () => onEdit(member) },
-    { label: 'Request context', onSelect: () => onCompose('context_request', member) },
-    { label: 'Handoff', onSelect: () => onCompose('handoff', member) },
-    ...(canQueue ? [{ label: nudging ? 'Queueing…' : 'Queue inbox check', onSelect: () => onQueueInboxCheck(member), disabled: nudging }] : []),
+    { label: 'Message', onSelect: () => onCompose('message', member), reason: composeReason },
+    { label: 'Edit', onSelect: () => onEdit(member), reason: permissions.whyNot('settings') },
+    { label: 'Request context', onSelect: () => onCompose('context_request', member), reason: composeReason },
+    { label: 'Handoff', onSelect: () => onCompose('handoff', member), reason: composeReason },
   ]
+  if (canQueue) {
+    items.push({
+      label: nudging ? 'Queueing…' : 'Queue inbox check',
+      onSelect: () => onQueueInboxCheck(member),
+      disabled: nudging,
+      reason: permissions.whyNot('team_director', presetId),
+      addSelfPresetId: permissions.role === 'admin' ? presetId : undefined,
+    })
+  }
   return (
     <li className="border-b last:border-b-0" data-testid="roster-row">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5 min-[1400px]:flex-nowrap">
