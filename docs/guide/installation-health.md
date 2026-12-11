@@ -11,6 +11,8 @@ Every check follows two core rules:
 1. **Unknown is never pass.** An unreadable file, missing command, timeout (30 seconds per check), unhandled exception, stale cache, or missing database never reports `pass`. When a check cannot run because a layout field it depends on has an error, it reports `unknown` with summary `Layout information is unavailable`. When a check times out or raises an exception, it reports `unknown` with summary `Check could not complete` and only the exception class name (`error: <ExceptionClassName>`), never the exception message.
 2. **No secret value appears in output.** Evidence, layout errors, settings reports, logs, and fixes report variable names, presence, owner, and file mode only.
 
+For an installation or readiness API refusal, see the [v4.5 refusal reference](/reference/v4.5-refusals#installation-and-readiness).
+
 ## Installation layout and modes
 
 Checks run against an `InstallationLayout` in one of two modes: `quick_start` (single OS user) or `dedicated` (separate controller and agent OS users sharing a group). Checks scoped to the other mode are skipped.

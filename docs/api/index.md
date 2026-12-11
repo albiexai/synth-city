@@ -12,7 +12,7 @@ In development, the Vite dev server proxies `/api` requests from port 5173 to th
 
 ## Authentication
 
-Authentication is endpoint-specific. The five observational [Factory GET routes](/api/factory) have no operator or session credential dependency. Protected recovery, policy and mutation routes require their documented operator or authenticated Mail-session principal, with state and actor checks on the server. An action eligibility observation does not authenticate its viewer.
+Authentication is endpoint-specific. When GitHub sign-in is configured, versioned Factory observations require user read authority. Protected actions use the relevant user, Agent Mail, external actor, or ticket authority and enforce their own state and subject checks. See the [v4.5 API authority inventory](/api/v4.5-authority) for the required authority by method and path.
 
 ## Request/Response Format
 
@@ -59,6 +59,8 @@ Error responses return JSON with a `detail` field:
 ```
 
 Provider-aware endpoints may also map failures into normalized states such as unsupported capability, missing binary, unavailable CLI command, CLI failure, parse failure, or validation failure. Sensitive CLI stdout/stderr and raw provider payloads should be redacted or omitted before they are returned.
+
+See the [v4.5 refusal reference](/reference/v4.5-refusals) for the status, trigger, and next step for a refusal.
 
 ### Factory read errors
 
