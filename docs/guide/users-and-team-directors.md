@@ -1,55 +1,115 @@
 # Users and team Directors
 
-Albiex Synth City records factory users and the Directors of each team. The operator key resolves to the first admin. That user cannot be demoted or removed, and the key has Director authority for every team. People sign in with GitHub once an admin configures sign-in; see [Signing in to the web UI](#signing-in-to-the-web-ui).
+Use this guide to decide who can sign in, what they can do, and how to recover when Synth City refuses an action. A factory admin manages the installation. A team Director manages work for a team they direct.
 
-## Roles
+## Upgrading or turning on sign-in
 
-| Role | Authority |
+**If you upgrade with sign-in off**, keep using your existing single-user setup and operator key for protected actions. The upgrade creates the first admin, called the bootstrap admin, and assigns it as a Director of the existing teams. The teams keep their existing creator records. You can continue working without linking a GitHub account. Opening `/sign-in` returns you to the requested page or the home page.
+
+**If an admin configures sign-in**, protected pages require a signed-in user or the emergency operator key. The server checks the current user's role and, for team actions, their Director assignment. The existing operator key still works with the bootstrap admin's authority. Agent Mail sessions and outside tools use their own authority.
+
+## Signing in and out
+
+### Browser
+
+1. Choose **Sign in with GitHub** and use the account your factory admin admitted on **Users**.
+2. Finish the sign-in in the tab that started it. Synth City checks the callback against that tab's sign-in and uses PKCE to protect the code exchange. It clears the callback code from the address bar and keeps the session in the tab's session storage without a cookie.
+3. If you open a new tab, sign in again there. Reloading the same tab can reuse its active session.
+
+If you see **This GitHub account is not admitted**, ask an admin to add the account on **Users**, then start again. Choose **Sign in with a different account** if you picked the wrong account.
+
+### Terminal app, devices and Android
+
+- **Device code.** If the factory's GitHub device flow is enabled and your client supports it, start sign-in in the client. Open its verification link in a browser, enter the displayed code, and approve with an admitted account. Leave the client open while it waits for approval. Start a fresh attempt if the code expires.
+- **Terminal app (TUI).** The v4.5 TUI currently reads using the configured operator credential. For a personal GitHub session, use the browser. The server's device-code support is available to clients that implement it.
+- **Android app.** The current read-only app supports controllers with sign-in off. If it receives a sign-in refusal, it clears the displayed factory data and shows **Sign-in required**. Use Synth City in a mobile browser for a factory that requires sign-in.
+
+### Session expiry and sign-out
+
+An idle session expires after 12 hours by default. The factory can change the idle limit with `USER_SESSION_IDLE_MINUTES`, with a minimum of 15 minutes. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes before the configured idle limit. The absolute limit runs from sign-in even while you are active. It defaults to seven days, can be changed with `USER_SESSION_MAX_HOURS`, and is capped at 24 hours for a device session.
+
+Select **Sign out** in the header to clear the tab and revoke the session on the server. If the server cannot be reached, the tab still signs out and the remaining server session expires under its normal limits. If Synth City detects that your session expired or was revoked while you were working, it sends you to sign-in and offers to return you to that page after sign-in.
+
+## Roles and the first admin
+
+- **Admin.** Manages factory settings and users, can add Directors to any team, and has interactive terminal authority. An admin using a personal session needs a Director assignment to edit or operate a specific team or remove one of its Directors. An admin can add themselves as a Director.
+- **Member.** Can view factory work and create a team. The creator becomes its first Director. On another team's page a member can view the team and its work, with the team actions unavailable.
+- **Team Director.** A user assigned to a specific team. They can operate that team and add or remove its Directors. The assignment applies to that team only.
+
+**Claim the first admin.** With sign-in configured, choose **Use the emergency key**, open **Users**, and select **Claim your GitHub login**. Enter your login, select **Check account**, verify the account shown, and confirm the claim. This links your account to the existing bootstrap admin and preserves its Director assignments. Use **Undo claim** from the emergency-key session if you linked the wrong account. Undoing the claim signs that account out everywhere.
+
+**Keep someone in charge.** The bootstrap admin cannot be removed or demoted. The last-admin guard protects the remaining admin, and the last-Director guard protects each team, including when a user is removed from the factory. Add another Director to every affected team before removing its sole Director. On your own row in the **Directors** panel, choose **Remove yourself** and read the confirmation before proceeding.
+
+## Who can do what with sign-in on
+
+In this table, the two member columns describe a person with the factory role **member**. A member of the team means a current Director of the target team. A member of another team can direct that other team. The admin column assumes a personal admin session. The emergency key has bootstrap admin and Director authority for every team.
+
+| Scenario | Admin | Member who directs this team | Member who directs another team | Anonymous |
+| --- | --- | --- | --- | --- |
+| View, create, or operate teams | View, create and delete teams. Direct the target team to edit, launch or pause it. | View and create teams. Edit, launch and pause this team. | View and create teams. This team's controls are read-only. | Sign in to view or act. |
+| View or operate a campaign | View campaign progress. Direct the campaign's team to start, change or finish the campaign. | View progress and operate this team's campaign. | View progress. A Director of the campaign's team must operate it. | Sign in to view or act. |
+| Watch a terminal or use it interactively | Watch a discovered session. Request an interactive ticket, paste or terminate a session on either bridge. | Use a read-only ticket for a discovered session bound to a current team slot. | Same read-only access to discovered sessions bound to current team slots. | Sign in to get a ticket. |
+| Read or change harness settings | Read and change settings. | Ask an admin to read or change settings. | Ask an admin to read or change settings. | Sign in as an admin. |
+| Read audit and revisions | Read factory-wide audit events and revision details. | Select a team for audit events. Read team or work-item revision history with sensitive details redacted. | Same team-filtered audit and redacted revision access. | Sign in to view. |
+| Open the Users page | Open **Users**, check accounts, add or remove users, and edit roles. The emergency key is required to claim or undo the bootstrap account. | **Users** is admin-only. | **Users** is admin-only. | Sign in as an admin. |
+| Open or change the Directors panel | View all panels. Add a Director to any team, including yourself. Direct that team to remove a Director. | View all panels. Add or remove Directors on this team, subject to the last-Director guard. | View all panels. Ask a Director of this team to remove a Director. | Sign in to view. |
+
+Members need a team filter for audit events, including for a team they direct. Member revision views hide commands, related scope and evidence details, and protected identifiers. Admins can read the stored revision details. Recorded user actions identify the acting user, and Director changes identify the affected user and team.
+
+A read-only terminal ticket lets you watch the session's current window. An interactive ticket requires admin authority. Pasting an image also requires an attachment ticket. Ask an admin to watch a discovered session that has no current team-slot binding. [Agent Bridge](/features/agent-bridge#which-sessions-a-terminal-can-open-and-what-it-shows)
+
+Members can read the shared harness directory and operation descriptions. The Users page is admin-only. The shared user directory used by features such as the Directors panel is available to signed-in members, with last sign-in times withheld. [Directors API](/api/agent-teams#team-directors)
+
+When a control is read-only, look for the reason near the control. If a role or Director assignment changed, the page refreshes its permissions on focus and after a refusal. The server checks the current authority when you use an action.
+
+## Agent Mail authority
+
+| Who is acting | What they can do |
 | --- | --- |
-| Admin | Manage factory settings and users. Add Directors to any team, including themselves. Issue interactive terminal tickets, paste into terminals and terminate sessions on either bridge. |
-| Member | Read factory data and create teams. The creator becomes the team's first Director. |
-| Team Director | Manage the team's roster, launches, campaign and work settings. Add and remove its Directors. |
+| Agent with a current Mail session | With sign-in on, the agent roster shows only its own team. The session can perform agent actions permitted for that session and team. Use a human session for human-only actions. |
+| Outside tool acting as a bound Supervisor | The roster contains members and sessions from its current bound teams. It can send only within those teams with sign-in on or off. If a repository broadcast would include an outside recipient, Synth City refuses the whole broadcast. Explicit team and work-item targets are checked even when nobody would receive the message. |
+| Signed-in browser tab | Compose and Reply use a tab actor provisioned from the verified signed-in user. An admin can send to any team. A member can send to teams they currently direct. A role or assignment change affects subsequent sends. A browser actor also bound as a Supervisor remains subject to that binding. |
 
-Team Directors and members can watch terminals read-only. With sign-in on, they can watch only discovered agent sessions bound to a current team slot; sessions started by hand are admin-only, and a terminal shows its tmux session's current window. See [Agent Bridge](/features/agent-bridge#which-sessions-a-terminal-can-open-and-what-it-shows). Image paste through Agent Bridge requires admin authorization as well as an attachment ticket. The attachment ticket also authorizes its scoped upload, list and delete operations.
+An unrecorded actor without a Supervisor binding is refused when it tries to send with sign-in on. Scope refusals for sends return a reason without recipient names or IDs. If a send is refused, check the selected team and the sender's current assignment or binding before trying again.
 
-A current Agent Mail session cannot supply human authority. Sending an operator key together with a current Mail session to a user-authority route returns `403 director_action_not_via_mail`. Routes that explicitly support agent actions retain their separate Mail authority.
+## The emergency operator key
 
-Authorized operator writes record the acting user's ID in new audit events, along with the existing actor kind, reference and access path. Director changes also identify the affected user and team.
+Use the emergency key for initial setup, the bootstrap claim, or when GitHub is unavailable and an authorized operator needs access. It acts as the bootstrap admin and is audited as emergency-key activity. The browser header indicates emergency-key mode. **Forget key** clears it from that tab. A successful GitHub sign-in also clears the key in the tab. Browser requests use the session or the key as their user credential.
 
-## Signing in to the web UI
+## Refusals and what to do
 
-Sign-in is off until an admin configures GitHub sign-in, and it is off on the live factory at 4.5. With sign-in off, the web UI works exactly as before: there is nothing to sign in to, and `/sign-in` returns to the page it names.
+### Sign-in and session
 
-With sign-in on, a page opened without a credential goes to the sign-in page.
-
-- **Sign in with GitHub** uses the GitHub account an admin added for you. GitHub sends the browser back to `/auth/callback`, which removes the code from the address bar before it does anything else. The tab keeps its own PKCE verifier and a random value for each sign-in, and it refuses a callback that it did not start.
-- The session is kept in this browser tab only (`sessionStorage`); there are no cookies. A new tab, including one a page opens for you, signs in again.
-- The header shows your login and role, with **Sign out**. Signing out ends the session on the server and in the tab. If the server cannot be reached, or does not answer within a few seconds, the tab is signed out anyway and the server ends the session at its idle limit (see below). When a session ends for another reason (it expired, or an admin removed you or ended it), the next page shows "You've been signed out", and signing in again returns you to that page.
-- **This GitHub account is not admitted** means no admin has added that account. Ask an admin to add you on the Users page. **Sign in with a different account** asks GitHub to let you pick another account.
-- **GitHub didn't answer:** try again in a minute, or use the emergency key. **Sign-in isn't set up correctly:** an admin checks the GitHub OAuth app settings; the Installation page shows what is wrong.
-
-**Use the emergency key** opens the key prompt. The emergency key is for setup and for when GitHub is unavailable, and every action taken with it is audited as the emergency key. While it is in use, the header says "Emergency key · actions audited as such", with **Forget key**. Forgetting the key clears it from this browser tab and has no audit event. Signing in with GitHub clears a key stored in that tab. Every request carries one credential: the session or the key, never both.
-
-Other clients on a factory with sign-in on:
-
-- The TUI needs the device flow, which arrives with its own step 3 work. Until then it reads with the emergency key.
-- The Android app does not work until its own sign-in milestone. It never holds the emergency key.
-
-Every page request carries the tab's one credential, including the plugin pages and the backup download, which is saved from the browser after a credentialed request. Three kinds of request carry a credential of their own instead and never the session: Agent Mail reads that act as the tab's Mail identity (its own Bearer), and terminal image attachments and live terminal connections (a short-lived terminal ticket).
-
-## Sign-in session idle limit
-
-Once human sign-in is enabled, `USER_SESSION_IDLE_MINUTES` sets the idle limit. It defaults to 720 minutes and accepts values of 15 minutes or more. The server records session activity at most once every five minutes. The idle rule keeps a session active when its actual inactivity is at most the limit minus five minutes and expires it when its actual inactivity exceeds the limit. Between those bounds, the session may expire up to five minutes early.
-
-## API refusals
-
-| Code | Meaning |
+| Code or message | What to do |
 | --- | --- |
-| `admin_required` | The operation requires an admin. |
-| `not_team_director` | The acting user lacks Director authority for the target team. |
-| `last_team_director` | The change would leave a team without a Director. |
-| `last_admin` | The change would leave the factory without an admin. |
-| `user_exists` | The GitHub login already has a user record. |
-| `bootstrap_user_fixed` | The bootstrap admin's role and membership are fixed. |
+| `signin_required`, `user_session_invalid` | Sign in in this tab. An expired or revoked session, or a removed account, needs a new session. If the account was removed, ask an admin about admission. |
+| `not_admitted` | Ask an admin to add your GitHub account on **Users**, or choose a different account that has been admitted. |
+| `github_state_invalid`, `github_code_invalid`, `signin_cancelled` | Start sign-in again and complete it in the tab or client that started it. |
+| `signin_not_configured`, `signin_misconfigured` | Ask an admin to check the factory sign-in setup on **Installation**. For device sign-in, also check whether the device flow is enabled. |
+| `github_unavailable` | Try again later. An authorized operator can use the emergency key if they need access during an outage. |
+| `too_many_signin_attempts`, `slow_down` | Wait before starting again. For a device client, follow the polling interval it returns. |
+| `expired_token`, `access_denied` | Start a new device-code attempt and approve it with an admitted account. |
+| `user_session_revoke_forbidden`, `user_session_not_found` | Members can revoke their own sessions. Refresh your sessions before selecting one, or ask an admin to revoke a different user's session. |
+| `operator_token_required`, `operator_token_invalid`, `operator_token_unconfigured` | Use a valid session where the action supports it. For key-only actions, ask the operator to check the setup or re-enter the correct key. |
 
-See the [Directors API](/api/agent-teams#team-directors) for the endpoints.
+### Teams, users, terminals and Mail
+
+| Code or message | What to do |
+| --- | --- |
+| `admin_required` | Ask an admin to act. For a member's audit read, select a team. For terminals, use **Watch** on a discovered session bound to a current team slot. |
+| `not_team_director` | Ask a Director of the target team to act, or ask for a Director assignment. An admin can add a Director from that team's panel. |
+| `director_confirmation_required` | Review the target and enter the confirmation requested by the action. |
+| `last_admin` | Add or promote another admin before demoting or removing the last admin. |
+| `bootstrap_user_fixed` | The bootstrap admin's role and membership are fixed. To unlink its login, use **Undo claim** with the emergency key. |
+| `last_team_director` | Add another Director on each affected team before retrying. |
+| `emergency_key_required`, `bootstrap_already_claimed` | Use the emergency key to manage the bootstrap claim. Check the existing claim before undoing it and linking another account. |
+| `user_exists`, `github_login_not_found`, `github_identity_changed`, `github_user_id_required`, `display_name_required` | Check the account and display name. Open the existing user for a duplicate, or check the account again and confirm the current identity. |
+| `User not found`, `Team not found`, `Director assignment not found` | Refresh the Users or Directors list and choose a current entry. |
+| `session_not_found`, `Invalid or expired token` | Refresh the terminal list and reopen the terminal to request a current ticket. |
+| `director_action_not_via_mail` | Perform the human action from the signed-in UI or authorized operator path. A Mail session supplies agent authority. |
+| `not_team_member`, `supervisor_actor_not_bound`, `external_actor_send_forbidden` | Check the active team, Director assignment, or Supervisor binding. Select a target in the sender's current scope. |
+| `session_token_required` | Use a current Agent Mail session for the agent action. |
+| `operator_global_forbidden` | Choose a broadcast audience within the sender's allowed scope. |
+| `Missing bearer token`, `Invalid bearer token`, `external_agent_mail_rate_limited` | Refresh the tab's Mail identity or ask the operator to check the tool credential. For a rate limit, wait for the requested interval. |
+
+The full v4.5 refusal reference is pending. [Follow the D3 refusal-code reference issue](https://github.com/albiexai/synth-city/issues/2210).
