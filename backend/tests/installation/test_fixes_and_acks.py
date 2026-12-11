@@ -70,9 +70,17 @@ async def check_scopes(store, **repositories):
 async def test_emitted_refresh_fix_rechecks_a_corrected_github_observation(
     read_client, user_store, isolated_check_runner, monkeypatch,
 ):
+    github_responses = {
+        "denied": (403, {"message": "synthetic access refusal"}),
+        "unauthorized": (401, {}),
+        "invalid_request": (422, {}),
+        "malformed": (200, []),
+        "unavailable": (503, {}),
+    }
     scopes = await check_scopes(
-        user_store, retry={"github_auth_mode": "ambient"}, denied={"github_auth_mode": "ambient"},
+        user_store, retry={"github_auth_mode": "ambient"},
         unmeasurable={"github_auth_mode": "app"},
+        **{name: {} for name in github_responses},
     )
     user_id, _, admin = await issue_session(user_store, "emitted-refresh-admin", role="admin")
     observation_available = False
@@ -80,13 +88,15 @@ async def test_emitted_refresh_fix_rechecks_a_corrected_github_observation(
 
     def observe(request):
         reads.append(request.url.path)
-        if request.url.path == "/repos/test/denied":
-            return httpx.Response(403, json={"message": "synthetic access refusal"})
-        assert request.url.path == "/repos/test/retry"
-        if not observation_available:
-            raise httpx.ReadTimeout("synthetic read timeout", request=request)
-        return httpx.Response(200, json={"permissions": {"admin": False}})
+        if request.url.path == "/repos/test/retry":
+            if not observation_available:
+                raise httpx.ReadTimeout("synthetic read timeout", request=request)
+            return httpx.Response(200, json={"permissions": {"admin": False}})
+        repository = request.url.path.removeprefix("/repos/test/")
+        status, body = github_responses[repository]
+        return httpx.Response(status, json=body)
 
+    expected_reads = sorted(f"/repos/test/{name}" for name in ("retry", *github_responses))
     async with httpx.AsyncClient(
         base_url="https://api.github.com", transport=httpx.MockTransport(observe),
     ) as github:
@@ -104,6 +114,16 @@ async def test_emitted_refresh_fix_rechecks_a_corrected_github_observation(
         assert (denied["fix"]["kind"], denied["fix"]["action_id"]) == ("info", None)
         assert "read access" in denied["fix"]["text"]
         assert unmeasurable["state"] == "unknown" and unmeasurable["fix"] is None
+        for repository, evidence in (
+            ("unauthorized", {"reason": "http_401"}),
+            ("invalid_request", {"reason": "http_422"}),
+            ("malformed", {"error": "GithubClientResponseError"}),
+        ):
+            row = rows[f"scope:{scopes[repository]}"]
+            assert (row["state"], row["evidence"], row["fix"]) == ("unknown", evidence, None)
+        unavailable = rows[f"scope:{scopes['unavailable']}"]
+        assert unavailable["state"] == "unknown" and unavailable["evidence"] == {"reason": "http_503"}
+        assert (unavailable["fix"]["kind"], unavailable["fix"]["action_id"]) == ("action", "refresh_checks")
         fix = retry["fix"]
         assert fix is not None
         assert (fix["kind"], fix["action_id"]) == ("action", "refresh_checks")
@@ -112,7 +132,7 @@ async def test_emitted_refresh_fix_rechecks_a_corrected_github_observation(
         preview = await read_client.get(url, params={"preview": "1"}, headers=admin)
         assert preview.status_code == 200
         assert preview.json()["action_id"] == fix["action_id"] and preview.json()["scope_id"] is None
-        assert sorted(reads) == ["/repos/test/denied", "/repos/test/retry"]
+        assert sorted(reads) == expected_reads
         assert not await fix_events(user_store)
 
         observation_available = True
@@ -124,20 +144,23 @@ async def test_emitted_refresh_fix_rechecks_a_corrected_github_observation(
         current = {row["subject"]: row for row in refreshed.json()["results"]}[retry["subject"]]
         assert (current["state"], current["fix"]) == ("pass", None)
         assert current in applied.json()["result"]["results"]
-        assert sorted(reads) == ["/repos/test/denied"] * 2 + ["/repos/test/retry"] * 2
+        assert sorted(reads) == sorted(expected_reads * 2)
         [event] = await fix_events(user_store)
         assert (event.source, event.scope_id, event.actor_user_id) == ("installation.refresh_checks", None, user_id)
 
 
-async def test_emitted_readiness_fix_previews_and_runs_for_its_failed_scope(
+async def test_emitted_workspace_fix_refreshes_after_a_repair(
     read_client, user_store, isolated_check_runner, monkeypatch, tmp_path,
 ):
     scopes = await check_scopes(user_store, sibling={}, selected={}, usable={})
-    user_id, _, admin = await issue_session(user_store, "emitted-readiness-admin", role="admin")
+    user_id, _, admin = await issue_session(user_store, "emitted-workspace-admin", role="admin")
     read_workspaces = github_workspace_readiness.read_workspace_readiness
+    workspace_reads = []
+    selected_repaired = False
 
     async def workspace_read(db, scope):
-        if scope.id == scopes["usable"]:
+        workspace_reads.append(scope.id)
+        if scope.id == scopes["usable"] or (scope.id == scopes["selected"] and selected_repaired):
             return GithubWorkspaceReadinessResponse(
                 scope_id=scope.id, workspaces=[
                     GithubWorkspaceReadiness(workspace_id=1, path=str(tmp_path), kind="worktree", state="free"),
@@ -147,8 +170,6 @@ async def test_emitted_readiness_fix_previews_and_runs_for_its_failed_scope(
 
     monkeypatch.setattr(github_workspace_readiness, "read_workspace_readiness", workspace_read)
     monkeypatch.setattr(runner, "run_checks", partial(engine.run_checks, ids={"scope.usable_workspace"}))
-    readiness = AsyncMock(wraps=agent_teams.evaluate_activation_readiness)
-    monkeypatch.setattr(agent_teams, "evaluate_activation_readiness", readiness)
     assert await isolated_check_runner.refresh() is not None
     response = await read_client.get(CHECKS, headers=admin)
     assert response.status_code == 200
@@ -161,28 +182,32 @@ async def test_emitted_readiness_fix_previews_and_runs_for_its_failed_scope(
     assert (usable["state"], usable["fix"]) == ("pass", None)
     fix = selected["fix"]
     assert fix is not None and sibling["fix"] is not None
-    assert (fix["kind"], fix["action_id"]) == ("action", f"rerun_activation_readiness:{selected_id}")
+    assert (fix["kind"], fix["action_id"]) == ("action", "refresh_checks")
     assert "Add or repair a dispatch workspace" in fix["text"]
-    assert sibling["fix"]["action_id"] == f"rerun_activation_readiness:{scopes['sibling']}"
+    assert sibling["fix"] == fix
     url = f"{FIXES}/{fix['action_id']}"
 
     preview = await read_client.get(url, params={"preview": "1"}, headers=admin)
     assert preview.status_code == 200
-    assert (preview.json()["action_id"], preview.json()["scope_id"]) == (fix["action_id"], selected_id)
-    readiness.assert_not_awaited()
+    assert (preview.json()["action_id"], preview.json()["scope_id"]) == (fix["action_id"], None)
+    assert sorted(workspace_reads) == sorted(scopes.values())
     assert not await fix_events(user_store)
 
+    selected_repaired = True
     applied = await read_client.post(url, headers=admin, json=CONFIRM)
     assert applied.status_code == 200
     assert applied.json()["action_id"] == fix["action_id"]
-    assert any(row["code"] == selected["id"] and row["state"] == "fail"
-               for row in applied.json()["result"]["would_block"])
-    readiness.assert_awaited_once()
-    assert readiness.await_args.args[0] == selected_id
+    refreshed = await read_client.get(CHECKS, headers=admin)
+    assert refreshed.status_code == 200
+    current = {row["subject"]: row for row in refreshed.json()["results"]}
+    repaired = current[selected["subject"]]
+    assert (repaired["state"], repaired["fix"]) == ("pass", None)
+    assert repaired in applied.json()["result"]["results"]
+    assert (current[sibling["subject"]]["state"], current[sibling["subject"]]["fix"]) == ("fail", fix)
+    assert (current[usable["subject"]]["state"], current[usable["subject"]]["fix"]) == ("pass", None)
+    assert sorted(workspace_reads) == sorted(list(scopes.values()) * 2)
     [event] = await fix_events(user_store)
-    assert (event.source, event.scope_id, event.actor_user_id) == (
-        "installation.rerun_activation_readiness", selected_id, user_id,
-    )
+    assert (event.source, event.scope_id, event.actor_user_id) == ("installation.refresh_checks", None, user_id)
 
 
 async def test_fix_preview_then_confirm_writes_audit(read_client, user_store, monkeypatch):
