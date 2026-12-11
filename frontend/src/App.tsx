@@ -27,6 +27,7 @@ import { SignInPage } from './features/auth/SignInPage'
 import { AuthCallbackPage } from './features/auth/AuthCallbackPage'
 import { useSessionGate } from './features/auth/useSession'
 import { PermissionsProvider } from './features/auth/usePermissions'
+import { UsersPage } from './features/users/UsersPage'
 
 function HarnessSummaryAlias() { const { providerId } = useParams(); const { search, hash } = useLocation(); return <Navigate replace to={`/harnesses/${encodeURIComponent(providerId ?? '')}${search}${hash}`} /> }
 function TeamsAlias() { const { search, hash } = useLocation(); return <Navigate replace to={`/teams${search}${hash}`} /> }
@@ -59,6 +60,7 @@ function App() {
                   <Route path="audit" element={<AuditMetricsPage />} />
                 </Route>
                 <Route path="installation" element={<InstallationPage />} />
+                <Route path="users" element={<UsersPage />} />
                 <Route path="work/:workItemId" element={<WorkDetailPage />} />
                 <Route path="repositories" element={<RepositoriesPage />} />
                 <Route path="repositories/new" element={<RepositorySetupPage />} />

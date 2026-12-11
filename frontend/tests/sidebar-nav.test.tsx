@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
-import { LayoutDashboard, ClipboardList, FolderGit2, UsersRound, MonitorPlay, Settings, Mail, ScrollText, ShieldCheck } from 'lucide-react'
+import { LayoutDashboard, ClipboardList, FolderGit2, Users, UsersRound, MonitorPlay, Settings, Mail, ScrollText, ShieldCheck } from 'lucide-react'
 import { Sidebar } from '../src/components/layout/Sidebar'
 import { flattenNav, navTable } from '../src/components/layout/navTable'
 import { SidebarContext } from '../src/contexts/SidebarContext'
@@ -87,6 +87,7 @@ describe('the sidebar navigation table', () => {
       ['Overview', '/', LayoutDashboard], ['Work', '/work', ClipboardList], ['Repositories', '/repositories', FolderGit2],
       ['Teams', '/teams', UsersRound], ['Live sessions', '/agent-bridge', MonitorPlay], ['Harnesses', '/harnesses', Settings],
       ['Agent Mail', '/agent-mail', Mail], ['Insights', '/insights', ScrollText], ['Installation', '/installation', ShieldCheck],
+      ['Users', '/users', Users],
     ])
   })
 
