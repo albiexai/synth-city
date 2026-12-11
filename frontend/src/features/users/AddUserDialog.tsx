@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -28,6 +28,9 @@ export function AddUserDialog({ users, onClose, onSaved, onOpenExisting }: {
   const [duplicate, setDuplicate] = useState(false)
   const { login, account, pending, error, changeLogin, check, save } = useAccountPreview()
   const existingUser = duplicate && account ? findEditableUser(users, account) : undefined
+  // #2240: the duplicate refusal describes the login field, as in the users-states mockup.
+  const duplicateId = useId()
+  const duplicateShown = !!(error && existingUser && account)
 
   async function addVerifiedUser(verified: GithubAccount) {
     setDuplicate(false)
@@ -58,7 +61,9 @@ export function AddUserDialog({ users, onClose, onSaved, onOpenExisting }: {
           <div className="grid gap-3 sm:grid-cols-[2fr_1fr]">
             <label className="space-y-1 text-sm font-medium">
               GitHub login
-              <Input value={login} required autoComplete="off" disabled={!!pending} onChange={(event) => {
+              <Input value={login} required autoComplete="off" disabled={!!pending}
+                aria-describedby={duplicateShown ? duplicateId : undefined} aria-invalid={duplicateShown || undefined}
+                className={duplicateShown ? 'border-destructive' : undefined} onChange={(event) => {
                 setDuplicate(false)
                 changeLogin(event.target.value)
               }} />
@@ -73,10 +78,10 @@ export function AddUserDialog({ users, onClose, onSaved, onOpenExisting }: {
             </label>
           </div>
           {account && <AccountPreview account={account} />}
-          {error && <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+          {error && <p role="alert" id={duplicateShown ? duplicateId : undefined} className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
             {existingUser && account ? <>
               {account.login} is already a user.{' '}
-              <Button type="button" variant="link" className="h-auto whitespace-normal break-words p-0 text-inherit underline"
+              <Button type="button" variant="link" className="h-auto whitespace-normal break-words p-0 underline"
                 onClick={() => onOpenExisting(existingUser)}>
                 Open {existingUser.github_login ?? existingUser.display_name}
               </Button>

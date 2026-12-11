@@ -1,4 +1,4 @@
-import { useTheme, type Theme } from '../support/contrast'
+import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 
 const admin = {
@@ -65,7 +65,12 @@ for (const width of [1440, 390]) {
       await expect(dialog.getByText(/GitHub account 48213907/)).toBeVisible()
       expect(writes).toHaveLength(1)
       await dialog.getByRole('button', { name: 'Add kchen-dev' }).click()
-      await dialog.getByRole('alert').getByRole('button', { name: 'Open kchen-dev' }).click()
+      // #2240: the refusal describes the login field, and the refusal with its Open link meets AA contrast.
+      const refusal = dialog.getByRole('alert')
+      await expect(dialog.getByRole('textbox', { name: 'GitHub login' })).toHaveAccessibleDescription('kchen-dev is already a user. Open kchen-dev')
+      await expect(dialog.getByRole('textbox', { name: 'GitHub login' })).toHaveAttribute('aria-invalid', 'true')
+      expect((await contrastFailures(refusal)).map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
+      await refusal.getByRole('button', { name: 'Open kchen-dev' }).click()
       await expect(page.getByRole('dialog', { name: 'Edit kchen-dev' })).toBeVisible()
       await expect(dialog).toBeHidden()
       expect(writes).toHaveLength(2)
