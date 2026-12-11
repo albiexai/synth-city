@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TerminalView } from '@/features/cc-bridge/TerminalView'
+import { ImageAttachmentDialog } from '@/features/cc-bridge/ImageAttachmentDialog'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { ApiHttpError } from '@/lib/api'
 import { clearUserSession, setUserSession } from '@/lib/authHeaders'
@@ -93,23 +94,59 @@ describe('the terminal keeps the key on outcomes that are not the key own', () =
     terminal.setReadOnly.mockRejectedValueOnce(refused('user_session_invalid'))
     render(<TerminalView target="deck:0.0" />)
     await user.click(screen.getByRole('button', { name: 'Interactive' }))
-    await waitFor(() => expect(terminal.setReadOnly).toHaveBeenCalledWith(false, 'stored-key'))
+    await waitFor(() => expect(terminal.setReadOnly).toHaveBeenCalledWith(false, undefined))
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
     expect(getOperatorToken()).toBe('stored-key')
     expect(screen.queryByLabelText('Director key')).not.toBeInTheDocument()
   })
 
-  it('a typed key is not stored when the interactive ticket went with the session', async () => {
+  it('shows a session permission refusal without offering a Director key', async () => {
+    const user = userEvent.setup()
+    clearOperatorToken()
+    setUserSession('sess-1')
+    terminal.setReadOnly.mockRejectedValueOnce(new ApiHttpError('Not a Director of this team', 403))
+    render(<TerminalView target="deck:0.0" />)
+    await user.click(screen.getByRole('button', { name: 'Interactive' }))
+    expect(terminal.setReadOnly).toHaveBeenCalledWith(false, undefined)
+    expect(screen.queryByLabelText('Director key')).not.toBeInTheDocument()
+  })
+
+  it('requests an interactive ticket with a session alone and no key prompt', async () => {
     const user = userEvent.setup()
     clearOperatorToken()
     setUserSession('sess-1')
     render(<TerminalView target="deck:0.0" />)
     await user.click(screen.getByRole('button', { name: 'Interactive' }))
-    await user.type(screen.getByLabelText('Director key'), 'typed-key')
-    await user.click(screen.getByRole('button', { name: 'Enable interactive' }))
-    await waitFor(() => expect(terminal.setReadOnly).toHaveBeenCalledWith(false, 'typed-key'))
+    expect(screen.queryByLabelText('Director key')).not.toBeInTheDocument()
+    expect(terminal.setReadOnly).toHaveBeenCalledWith(false, undefined)
     expect(getOperatorToken()).toBeNull()
   })
+})
+
+it.each(['session', 'key'])('explains read-only image attachment with %s credentials', (mode) => {
+  clearOperatorToken()
+  if (mode === 'session') setUserSession('session-fixture')
+  else setOperatorToken('key-fixture')
+  try {
+    const onSwitchInteractive = vi.fn()
+    render(<ImageAttachmentDialog open fileName="fixture.png" fileSize={8} previewUrl="blob:fixture"
+      targetLabel="fixture" uploading={false} pasting={false} readOnly error={null} attachment={null}
+      onOpenChange={vi.fn()} onPaste={vi.fn()} onSwitchInteractive={onSwitchInteractive} />)
+    const dialog = screen.getByRole('dialog', { name: 'Attach image to session' })
+    expect(dialog).toHaveTextContent('requires interactive mode')
+    expect(dialog).toHaveTextContent('This terminal is read-only.')
+    if (mode === 'session') {
+      expect(dialog).not.toHaveTextContent(/Director key/)
+      expect(dialog).toHaveTextContent('Switch to interactive mode before pasting into tmux.')
+    } else {
+      expect(dialog).toHaveTextContent('interactive mode and the Synth City Director key')
+      expect(dialog).toHaveTextContent('Enter the Synth City Director key to switch')
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to interactive' }))
+    expect(onSwitchInteractive).toHaveBeenCalledOnce()
+  } finally {
+    clearOperatorToken()
+  }
 })
 
 describe('the attachment paste keeps the key unless the key itself was refused', () => {

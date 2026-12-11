@@ -51,7 +51,7 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
   refresh: () => Promise<void>
   onReturnFocus: () => void
 }) {
-  const { withOperatorToken, tokenDialog } = useOperatorTokenFlow('to read or change repository limits')
+  const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow('to read or change repository limits')
   const [definitions, setDefinitions] = useState<Record<string, ScopeSettingDefinition>>({})
   const [history, setHistory] = useState<ScopeSettingsHistoryEntry[]>([])
   const [next, setNext] = useState<number | null>(null)
@@ -206,7 +206,10 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
       <DialogContent className={MODAL_SIZES.SM} onCloseAutoFocus={(event) => { event.preventDefault(); onReturnFocus() }}>
         <DialogHeader>
           <DialogTitle>Review hold and effort limit</DialogTitle>
-          <DialogDescription>{scope.repo_owner}/{scope.repo_name}. The Director key is needed to read the history and to save.</DialogDescription>
+          <DialogDescription>
+            {scope.repo_owner}/{scope.repo_name}.
+            {directorCredential?.kind !== 'session' && ' The Director key is needed to read the history and to save.'}
+          </DialogDescription>
         </DialogHeader>
         {error && <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
         <div className="grid gap-4">

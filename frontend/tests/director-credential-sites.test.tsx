@@ -1,5 +1,17 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { MemoryRouter } from 'react-router-dom'
+import { ExternalActorsPage } from '../src/features/agent-mail/ExternalActorsPage'
+import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
+import { DeliveryPolicyDialog } from '../src/features/agent-teams/DeliveryPolicyDialog'
+import { RequiredChecksDialog } from '../src/features/agent-teams/RequiredChecksDialog'
+import { ScopeLimitsDialog } from '../src/features/agent-teams/ScopeLimitsDialog'
+import { ContinuationPolicyDialog } from '../src/features/agent-teams/ScopeSettingsDialogs'
+import { SupervisorBindingDialog } from '../src/features/agent-teams/SupervisorBindingDialog'
+import { useDeliveryRevisions } from '../src/features/agent-teams/useDeliveryPolicy'
+import { NeedsALookPanel } from '../src/features/factory/NeedsALookPanel'
+import type { TeamGithubScope } from '../src/types/agentTeams'
+import { SessionCard } from '../src/features/cc-bridge/SessionCard'
 import { fetchAgentMailTeam, queueAgentMailInboxCheck } from '../src/features/agent-mail/api'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { fetchMailWakeAttempts, fetchTerminalToken, pasteBridgeAttachment, updateMailWakeParticipation } from '../src/features/cc-bridge/api'
@@ -85,6 +97,96 @@ afterEach(() => {
   vi.unstubAllGlobals()
   clearUserSession()
   clearOperatorToken()
+})
+
+describe('deferred credential displays', () => {
+  beforeEach(() => clearOperatorToken())
+
+  it('opens the external actors list with a session alone', async () => {
+    fakeFetch(() => ({ body: [] }))
+    render(<MemoryRouter><ExternalActorsPage /></MemoryRouter>)
+    await waitFor(() => sessionOnly(sent.find((request) => request.path === 'external/agent-mail/actors')))
+  })
+
+  it('opens From Mail with a session without discovering or prompting for a Director key', async () => {
+    fakeFetch((request) => request.path === 'agent-mail/authentication-status'
+      ? { status: 503 } : { body: { presets: [], members: [], sessions: [], providers: [], projects: [] } })
+    render(<MemoryRouter><AgentTeamsPage /></MemoryRouter>)
+    fireEvent.click(await screen.findByRole('button', { name: 'From Mail' }))
+    expect(await screen.findByRole('dialog', { name: 'Create From Agent Mail' })).toBeInTheDocument()
+    expect(sent.some((request) => request.path === 'agent-mail/authentication-status')).toBe(false)
+    expect(screen.queryByRole('dialog', { name: 'Director key' })).not.toBeInTheDocument()
+  })
+
+  it('reads wake audit with a session and leaves the bound wake controls available', async () => {
+    fakeFetch(() => ({ body: { attempts: [] } }))
+    const session = { cwd: '/fixture', session_name: 'fixture', mail_member_id: 3, mail_mcp_session_id: 5 }
+    render(<SessionCard session={session as never} gridPosition={null} onClick={vi.fn()} onRefresh={vi.fn()} onKill={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Wake details' }))
+    await waitFor(() => sessionOnly(sent.find((request) => request.path === 'agent-mail/wake-attempts')))
+    expect(screen.queryByText(/Director key required/)).not.toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: 'Enable wake participation for 5' })).toBeEnabled()
+  })
+})
+
+const copyScope = {
+  id: 2, repo_owner: 'fixture', repo_name: 'repository',
+  continuation_enabled: false, max_continuation_revisions: 3, max_continuation_failed_heads: 8,
+  max_failed_heads_per_revision: 1, max_scope_paths: 4, max_scope_commands: 8,
+} as TeamGithubScope
+
+type CopyDialog = 'scope limits' | 'supervisor binding' | 'required checks' | 'delivery policy' | 'recovery policy'
+
+function SettingsCopy({ kind }: { kind: CopyDialog }) {
+  const revisions = useDeliveryRevisions()
+  const common = { open: true, onOpenChange: vi.fn(), refresh: async () => {}, onReturnFocus: vi.fn() }
+  switch (kind) {
+    case 'scope limits': return <ScopeLimitsDialog {...common} scope={copyScope} />
+    case 'supervisor binding': return <SupervisorBindingDialog {...common} presetId={1} presetName="Fixture team" observation={null} />
+    case 'required checks': return <RequiredChecksDialog {...common} scope={copyScope} revisions={revisions} />
+    case 'delivery policy': return <DeliveryPolicyDialog {...common} scope={copyScope} revisions={revisions} />
+    case 'recovery policy': return <ContinuationPolicyDialog state={{ scope: copyScope }} autonomyEnabled={false}
+      onOpenChange={vi.fn()} onSave={async () => {}} />
+  }
+}
+
+describe('settings key advice', () => {
+  it.each([
+    { kind: 'scope limits', explanation: 'fixture/repository' },
+    { kind: 'supervisor binding', explanation: 'Fixture team' },
+    { kind: 'required checks', explanation: 'every check below succeeds on its exact head' },
+    { kind: 'delivery policy', explanation: 'These choices apply to the next attempt' },
+    { kind: 'recovery policy', explanation: 'These caps bound recovery' },
+  ] satisfies { kind: CopyDialog; explanation: string }[])('keeps the $kind explanation and limits key advice to key mode', async ({ kind, explanation }) => {
+    fakeFetch(() => ({ body: { definitions: {}, history: [], items: [], events: [], total: 0 } }))
+    const signedIn = render(<SettingsCopy kind={kind} />)
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent(explanation)
+    expect(dialog).not.toHaveTextContent(/Director key/)
+    signedIn.unmount()
+
+    clearUserSession()
+    render(<SettingsCopy kind={kind} />)
+    const keyDialog = await screen.findByRole('dialog')
+    expect(keyDialog).toHaveTextContent(explanation)
+    expect(keyDialog).toHaveTextContent(/Director key/)
+  })
+
+  it('keeps audit retry available with session-appropriate advice', () => {
+    const onUnlock = vi.fn()
+    const panel = <NeedsALookPanel state="locked" groups={[]} names={{}} truncated={false}
+      onShowEvents={vi.fn()} onUnlock={onUnlock} />
+    const signedIn = render(panel)
+    expect(screen.getByText('Refused requests could not be read.')).toBeInTheDocument()
+    expect(screen.queryByText(/Director key is needed/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
+    expect(onUnlock).toHaveBeenCalledOnce()
+    signedIn.unmount()
+
+    clearUserSession()
+    render(panel)
+    expect(screen.getByText('The Director key is needed to read refused requests.')).toBeInTheDocument()
+  })
 })
 
 describe('group 2: lib/api.ts merges a caller header over the tab header whatever its letter case', () => {
@@ -244,6 +346,15 @@ describe('group 1: the audit page keeps the key when the session is refused', ()
     return undefined
   }
 
+  it('loads protected audit events with a session alone', async () => {
+    clearOperatorToken()
+    fakeFetch(auditRoutes('refusals'))
+    render(<AuditMetricsPage />)
+    await waitFor(() => sessionOnly(sent.find((request) => request.path === 'factory/audit-events'
+      && request.query.get('event_kind') !== 'continuation_request')))
+    expect(screen.queryByRole('dialog', { name: 'Director key' })).not.toBeInTheDocument()
+  })
+
   // The session token equals the stored key here, so only the credential kind tells the refused session from the key:
   // a check on the token value alone would clear the key.
   it.each(['events', 'refusals'] as const)('the %s read, refused for the session, keeps the stored key', async (refuse) => {
@@ -299,11 +410,11 @@ describe('KillSessionDialog keeps the key on outcomes that are not the key own',
     expect(getOperatorToken()).toBe('stored-key')
   })
 
-  it('a typed key is not stored when the kill went with the session', async () => {
+  it('kills with a session alone and leaves the Director key prompt closed', async () => {
     clearOperatorToken()
     fakeFetch(() => ({ body: { success: true } }))
     const onKilled = renderKill()
-    fireEvent.change(screen.getByLabelText('Director key'), { target: { value: 'typed-key' } })
+    expect(screen.queryByLabelText('Director key')).not.toBeInTheDocument()
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Kill' })) })
     await waitFor(() => expect(onKilled).toHaveBeenCalled())
     sessionOnly(sent.find((request) => request.method === 'DELETE'))
@@ -320,13 +431,12 @@ describe('KillSessionDialog keeps the key on outcomes that are not the key own',
   })
 })
 
-describe('ProtectedRemedies stores a typed key only when the retry sends it', () => {
-  it('with a session, the typed key is not stored and the retry goes with the session', async () => {
+describe('ProtectedRemedies with a session as the only credential', () => {
+  it('retries with a session alone after confirmation and opens no key prompt', async () => {
     clearOperatorToken()
     fakeFetch(() => ({ body: { id: 7, dispatch_status: 'pending', status_note: null } }))
     await confirmRetry()
-    fireEvent.change(await screen.findByLabelText('Director key'), { target: { value: 'typed-key' } })
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Authorize retry' })) })
+    expect(screen.queryByLabelText('Director key')).not.toBeInTheDocument()
     await waitFor(() => expect(sent.some((request) => request.path.endsWith('/retry'))).toBe(true))
     sessionOnly(sent.find((request) => request.path === 'agent-teams/github-work-items/7/retry'))
     expect(getOperatorToken()).toBeNull()

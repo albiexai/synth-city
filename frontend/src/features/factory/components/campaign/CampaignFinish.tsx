@@ -78,9 +78,9 @@ export function directorFailure(error: unknown, { write, action, retry, clearSto
   return `The outcome of ${action} is unknown. The campaign state is refreshed; check it before ${retry} again.`;
 }
 
-// Finish is Director-only: without a stored Director key it is not shown, only the key entry.
+// Finish is Director-only: without a held credential it is not shown, only the key entry.
 export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; onRefresh: () => void }) {
-  const { operatorTokenStored, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to finish this campaign");
+  const { directorCredential, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to finish this campaign");
   const working = useRef(false);
   const [preview, setPreview] = useState<CampaignFinishState | null>(null);
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
@@ -172,7 +172,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
   const blockers = preview?.design_blockers ?? [];
   return (
     <div className="space-y-2">
-      {operatorTokenStored
+      {directorCredential
         ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => void open()}>Finish campaign…</Button>
         : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
       <AlertDialog open={preview !== null} onOpenChange={(next) => {

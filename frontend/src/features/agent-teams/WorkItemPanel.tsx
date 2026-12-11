@@ -60,7 +60,7 @@ export function WorkItemPanel({ presetId, workItemId }: { presetId: number; work
   const scopes = useObservation<TeamGithubScopeListResponse>(`agent-teams/presets/${presetId}/github-scopes`)
   const presets = useObservation<AgentTeamPresetListResponse>('agent-teams/presets')
   const activity = useAgentActivity(presetId)
-  const { operatorTokenStored, requestToken, withOperatorToken, tokenDialog } = useOperatorTokenFlow(
+  const { directorCredential, requestToken, withOperatorToken, tokenDialog } = useOperatorTokenFlow(
     'to change autonomy or recovery settings',
   )
   const refresh = async () => {
@@ -107,8 +107,8 @@ export function WorkItemPanel({ presetId, workItemId }: { presetId: number; work
           handoffTargetName={slotName(item.handoff_target_slot_id)}
           onFetchScopeRevisions={operations.fetchRevisions}
           onFetchWorkspaces={operations.fetchWorkspaces}
-          operatorTokenStored={operatorTokenStored}
-          onRequestOperatorToken={() => requestToken().then((credential) => credential?.kind === 'key' ? credential.token : null)}
+          hasDirectorCredential={directorCredential !== null}
+          onRequestOperatorToken={requestToken}
           slots={slots}
           onOperate={operations.operateItem}
           hideSummary

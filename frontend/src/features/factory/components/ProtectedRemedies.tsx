@@ -21,13 +21,12 @@ import { ApiHttpError } from "@/lib/api";
 import { retryGithubWorkItem } from "@/features/agent-teams/api";
 import {
   clearOperatorToken,
-  getOperatorToken,
   setOperatorToken,
 } from "@/features/agent-teams/operatorAuth";
 import type { WorkProjection } from "@/types/factory";
 import { markWorkListsDirty } from "../reads";
 import { panel } from "./styles";
-import { credentialFor } from "@/lib/authHeaders";
+import { credentialFor, type DirectorCredential, storedCredential } from "@/lib/authHeaders";
 
 export function ProtectedRemedies({
   work,
@@ -63,9 +62,7 @@ export function ProtectedRemedies({
     };
   }, []);
 
-  async function run(action: "retry", key: string, typed: boolean) {
-    // The key this page holds goes as the session instead while one is stored (#2089, R1).
-    const credential = credentialFor(key);
+  async function run(action: "retry", credential: DirectorCredential, typed: boolean) {
     // A typed key is used by one attempt only: dropped on any return or failure, stored only after it succeeded.
     typedKey.current = null;
     const target = context.current;
@@ -98,7 +95,7 @@ export function ProtectedRemedies({
         // A sent mutation may affect a paused list even after detail navigation.
         markWorkListsDirty();
         // The server accepted the typed key itself, so this tab keeps it (never when the session was sent instead).
-        if (typed && credential.kind === "key" && response.id === workItemId) setOperatorToken(key);
+        if (typed && credential.kind === "key" && response.id === workItemId) setOperatorToken(credential.token);
         if (!current()) return;
         if (response.id !== workItemId) {
           throw new Error(
@@ -137,9 +134,10 @@ export function ProtectedRemedies({
   }
   const begin = (action: "retry") => {
     if (!context.current.active || running.current) return;
-    const stored = getOperatorToken();
-    const key = stored ?? typedKey.current;
-    if (key) void run(action, key, !stored);
+    const stored = storedCredential();
+    const typed = typedKey.current;
+    const credential = stored ?? (typed ? credentialFor(typed) : null);
+    if (credential) void run(action, credential, !stored);
     else setOperation(action);
   };
   return (
@@ -242,7 +240,7 @@ export function ProtectedRemedies({
                   setToken("");
                   setConfirmRetry(true);
                 } else {
-                  void run(operation, token.trim(), true);
+                  void run(operation, credentialFor(token.trim()), true);
                 }
               }
             }}

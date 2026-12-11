@@ -20,6 +20,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { MODAL_SIZES } from '@/lib/constants'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
 import { invalidTestSuites, normalizeTestSuites, sameTestSuites, TestSuiteEditor } from './TestSuiteEditor'
 import { DEFAULT_REPOSITORY_DESIGN_REVIEW } from '@/types/agentTeams'
 import type {
@@ -537,6 +538,7 @@ export function ContinuationPolicyDialog({
   ) => Promise<void>
 }) {
   const scope = state?.scope ?? null
+  const directorCredential = useDirectorCredential()
   const [form, setForm] = useState<TeamGithubContinuationPolicyUpdate | null>(null)
   const [numberInputs, setNumberInputs] = useState<Record<PolicyNumberKey, string> | null>(null)
   const [saving, setSaving] = useState(false)
@@ -602,7 +604,8 @@ export function ContinuationPolicyDialog({
             {scope ? `${scope.repo_owner}/${scope.repo_name}` : 'Configure finite continuation limits.'}
           </DialogDescription>
         </DialogHeader>
-        <p className="text-sm text-muted-foreground">If an issue escalates with its PR still open, the owner can propose a scope revision: a plan with allowed files and commands. The Leader approves it, then the owner continues in the same workspace. A failed head is a pushed PR commit whose checks fail. These caps bound recovery. Saving requires the Director key.</p>
+        <p className="text-sm text-muted-foreground">If an issue escalates with its PR still open, the owner can propose a scope revision: a plan with allowed files and commands. The Leader approves it, then the owner continues in the same workspace. A failed head is a pushed PR commit whose checks fail. These caps bound recovery.
+          {directorCredential?.kind !== 'session' && ' Saving requires the Director key.'}</p>
         {errorMessage && (
           <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
             {errorMessage}

@@ -13,12 +13,13 @@ import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
 import { DOC_PATHS, MODAL_SIZES, docsUrl } from '@/lib/constants'
 import { ApiHttpError, keyWasRefused } from '@/lib/api'
-import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { SharedOperatorUserWarning } from '@/features/agent-teams/SharedOperatorUserWarning'
 import { killSession } from './api'
 import type { CCSession } from './types'
 import type { InstanceIdentity } from '@/types/status'
-import { credentialFor } from '@/lib/authHeaders'
+import { credentialFor, storedCredential } from '@/lib/authHeaders'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
 
 interface KillSessionDialogProps {
   open: boolean
@@ -41,11 +42,13 @@ export function KillSessionDialog({
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [operatorTokenInput, setOperatorTokenInput] = useState('')
+  const directorCredential = useDirectorCredential()
 
   async function handleKill() {
     if (!session) return
-    const operatorToken = getOperatorToken() ?? operatorTokenInput.trim()
-    if (!operatorToken) {
+    const typedKey = operatorTokenInput.trim()
+    const credential = storedCredential() ?? (typedKey ? credentialFor(typedKey) : null)
+    if (!credential) {
       setError('Enter the Albiex Synth City Director key to terminate a session.')
       return
     }
@@ -53,13 +56,12 @@ export function KillSessionDialog({
     setError(null)
     // #2089 (R1): the kill goes with the session while one is stored. Only an outcome of the key itself may store or
     // clear it: a key is stored after a kill that sent it, and cleared when that key was refused.
-    const credential = credentialFor(operatorToken)
     try {
       const result = await killSession(session.session_name, credential, cleanupWorktree)
       if (result.error) {
         setError(result.error)
       } else {
-        if (credential.kind === 'key') setOperatorToken(operatorToken)
+        if (credential.kind === 'key') setOperatorToken(credential.token)
         handleOpenChange(false)
         onKilled()
       }
@@ -117,7 +119,7 @@ export function KillSessionDialog({
           </div>
         )}
 
-        {!getOperatorToken() && (
+        {!directorCredential && (
           <div className="space-y-2">
             <Label htmlFor="kill-session-operator-token">Director key</Label>
             <Input
