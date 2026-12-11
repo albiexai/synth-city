@@ -183,7 +183,11 @@ async def matching_imported_paths(db: AsyncSession, item, revision, workspace, s
     for record in records:
         if record.context_sha256 != identity:
             continue
+        # Automatic records audit one completion. Each new submission establishes fresh tip evidence.
+        if record.operation_id == f"auto-inherited-{record.request_sha256}":
+            continue
         paths = {p for p in changed_paths if p in record.path_snapshots
+                 and (p not in current or current[p].object_type != "tree")
                  and file_identity(current, p) == record.path_snapshots[p]}
         if not paths:
             continue

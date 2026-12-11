@@ -15,7 +15,7 @@ import json
 from dataclasses import dataclass
 import re
 from time import monotonic
-from urllib.parse import parse_qs, quote, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 import httpx
 
@@ -797,10 +797,10 @@ class GithubClient:
 
     @staticmethod
     def _test_evidence_path(endpoint: str) -> None:
-        if (
-            re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", endpoint) is None
-            or any(part in {".", ".."} for part in endpoint.split("/"))
-        ):
+        repo = r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+        ordinary = re.fullmatch(repo + r"(?:/[A-Za-z0-9_.-]+)+", endpoint)
+        ref = re.fullmatch(repo + r"/git/ref/heads/(?:[A-Za-z0-9_./-]|%[0-9A-F]{2})+", endpoint)
+        if not (ordinary or ref) or any(part in {".", ".."} for part in unquote(endpoint).split("/")):
             raise GithubClientResponseError("Invalid GitHub test evidence endpoint")
 
     @staticmethod
