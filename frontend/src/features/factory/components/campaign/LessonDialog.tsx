@@ -6,10 +6,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { operatorHeaders } from "@/features/agent-teams/api";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
+import type { DirectorCredential } from "@/lib/authHeaders";
 import { MODAL_SIZES } from "@/lib/constants";
 import { formatCampaignTime } from "./campaignFormat";
 import type { CampaignAsk } from "@/types/factory";
 import { STALE_NOTICE } from "./campaignFormat";
+import type { CampaignAction } from "./CampaignFinish";
 
 // #1537 (#1475 part 4): the Director records an answered ask's diagnosis as a lesson, once (#1260). It stays with the
 // ask, and the finish lists it in the frozen page's lessons. The text starts as the reply, for the Director to edit.
@@ -17,6 +19,7 @@ const LIMIT = 2000;
 
 type Props = {
   campaignId: number;
+  access: CampaignAction;
   ask: CampaignAsk;
   frozen: boolean; // a fresh read froze the campaign while the dialog was open: the frozen page is read-only
   onClose: () => void;
@@ -33,7 +36,7 @@ function pinNote(ask: CampaignAsk) {
   return ask.stale ? `${STALE_NOTICE} ${pinned}` : pinned;
 }
 
-export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onReread }: Props) {
+export function LessonDialog({ campaignId, access, ask, frozen, onClose, onRecorded, onReread }: Props) {
   const { requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to record this lesson");
   const [text, setText] = useState(ask.reply?.body ?? "");
   const [sending, setSending] = useState(false);
@@ -49,14 +52,15 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
   // Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection does not establish whether the lesson
   // was recorded, so the dialog says so, the page reads the asks again, and Record stays off.
   async function record() {
-    if (working.current || locked || frozen || ask.lesson) return;
+    if (working.current || locked || frozen || ask.lesson || !access.isAllowed()) return;
     working.current = true;
     setSending(true);
     setResult(null);
+    let token: DirectorCredential | null = null;
     try {
-      const token = await requestToken();
+      token = await requestToken();
       const now = latest.current;
-      if (!token || now.frozen || now.ask.lesson || now.lesson === "" || now.lesson.length > LIMIT) return;
+      if (!token || !access.isAllowed() || now.frozen || now.ask.lesson || now.lesson === "" || now.lesson.length > LIMIT) return;
       // apiClient refreshes the shared reads, the asks among them, after a successful write.
       await apiClient(`agent-teams/campaigns/${campaignId}/asks/${ask.id}/lesson`, {
         method: "POST",
@@ -65,7 +69,7 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
       });
       onRecorded();
     } catch (error) {
-      if (error instanceof ApiHttpError && error.status === 401) {
+      if (error instanceof ApiHttpError && error.status === 401 && token?.kind === "key") {
         clearStoredToken();
         setResult("The Director key was rejected.");
       } else if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500) {
@@ -83,7 +87,7 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
   }
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !sending) onClose(); }}>
+    <Dialog open={access.allowed} onOpenChange={(open) => { if (!open && !sending) onClose(); }}>
       <DialogContent className={MODAL_SIZES.SM}>
         <DialogHeader>
           <DialogTitle>Record a lesson</DialogTitle>
@@ -109,7 +113,7 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
           <Button variant="outline" disabled={sending} onClick={onClose}>Cancel</Button>
           <Button disabled={sending || locked || frozen || ask.lesson !== null || lesson === "" || text.length > LIMIT} onClick={() => void record()}>Record</Button>
         </DialogFooter>
-        {tokenDialog}
+        {access.allowed && tokenDialog}
       </DialogContent>
     </Dialog>
   );

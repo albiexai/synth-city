@@ -12,6 +12,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { operatorHeaders } from "@/features/agent-teams/api";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
+import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
+import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import type { DirectorCredential } from "@/lib/authHeaders";
 import { MODAL_SIZES } from "@/lib/constants";
@@ -79,7 +81,13 @@ export function directorFailure(error: unknown, { write, action, retry, clearSto
 }
 
 // Finish is Director-only: without a held credential it is not shown, only the key entry.
-export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; onRefresh: () => void }) {
+export type CampaignAction = ReturnType<typeof useTeamAction>;
+
+export function CampaignFinish({ campaignId, teamId, onRefresh, action }: {
+  campaignId: number; teamId?: number; onRefresh: () => void; action?: CampaignAction;
+}) {
+  const localAccess = useTeamAction("team_director", teamId);
+  const access = action ?? localAccess;
   const { directorCredential, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to finish this campaign");
   const working = useRef(false);
   const [preview, setPreview] = useState<CampaignFinishState | null>(null);
@@ -94,14 +102,14 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
     directorFailure(error, { write, action: "Finish", retry: "finishing", clearStoredToken, onRefresh, credential: used.current });
 
   async function run(action: (token: DirectorCredential) => Promise<void>, write: boolean, onError?: (error: unknown) => void) {
-    if (working.current) return;
+    if (working.current || !access.isAllowed()) return;
     working.current = true;
     setResult(null);
     used.current = null;
     try {
       const token = await requestToken();
       used.current = token;
-      if (token) await action(token);
+      if (token && access.isAllowed()) await action(token);
     } catch (error) {
       if (onError) onError(error);
       else setResult({ kind: "error", message: failure(error, write) });
@@ -126,7 +134,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
 
   function acceptDesign() {
     const reason = acceptance?.reason.trim();
-    if (!acceptance || !reason) return;
+    if (!acceptance || !reason || !access.isAllowed()) return;
     setAcceptanceError(null);
     void run(async (token) => {
       await apiClient(acceptance.endpoint, {
@@ -136,6 +144,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
       });
       setAcceptance(null);
       try {
+        access.assertAllowed();
         const state = await readPreview(token);
         setPreview((current) => current && state.status === "active" ? state : null);
         if (state.status !== "active") onRefresh();
@@ -173,9 +182,10 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
   return (
     <div className="space-y-2">
       {directorCredential
-        ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => void open()}>Finish campaign…</Button>
-        : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
-      <AlertDialog open={preview !== null} onOpenChange={(next) => {
+        ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => void open()} {...access.aria}>Finish campaign…</Button>
+        : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => access.run(() => void requestToken())} {...access.aria}>Enter the Director key</Button>}
+      {!action && <ReadOnlyNotice id={access.id} reason={access.reason} addSelfPresetId={access.addSelfPresetId} />}
+      <AlertDialog open={preview !== null && access.allowed} onOpenChange={(next) => {
         if (!next) {
           setPreview(null);
           setAcceptance(null);
@@ -220,10 +230,10 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
                         {acceptanceError && <p role="alert">{acceptanceError}</p>}
                       </div>
                     ) : (
-                      <Button variant="outline" size="sm" onClick={() => {
+                      <Button variant="outline" size="sm" onClick={() => access.run(() => {
                         setAcceptance({ ...target, reason: "" });
                         setAcceptanceError(null);
-                      }}>{target.label}</Button>
+                      })}>{target.label}</Button>
                     ))}
                   </li>;
                 })}
@@ -250,7 +260,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      {tokenDialog}
+      {access.allowed && tokenDialog}
       {result && (
         <p role={result.kind === "error" ? "alert" : "status"} aria-label="Finish" className="text-sm wrap-anywhere">
           {result.message}

@@ -6,6 +6,8 @@ import { Button } from '@/components/ui/button'
 import { getTeamSlotColorClasses } from '@/lib/agentTeamColors'
 import { cn } from '@/lib/utils'
 import { useDirectorCredential } from '@/features/auth/usePermissions'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { fetchMailWakeAttempts, updateMailWakeParticipation } from './api'
 import type { CCSession } from './types'
 import type { InstanceIdentity } from '@/types/status'
@@ -24,6 +26,7 @@ function normalizeLabel(value: string | null | undefined) {
 }
 
 export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill, instance }: SessionCardProps) {
+  const wakeAccess = useTeamAction('admin')
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [attempts, setAttempts] = useState<Awaited<ReturnType<typeof fetchMailWakeAttempts>>['attempts'] | null>(null)
   const [auditLoading, setAuditLoading] = useState(false)
@@ -71,7 +74,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
 
   async function openDetails() {
     setDetailsOpen((open) => !open)
-    if (!detailsOpen && hasDirectorCredential && session.mail_member_id && attempts === null && !auditLoading) {
+    if (!detailsOpen && wakeAccess.isAllowed() && hasDirectorCredential && session.mail_member_id && attempts === null && !auditLoading) {
       setAuditLoading(true)
       setAuditError(null)
       try {
@@ -86,7 +89,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
   }
 
   async function handleWakeToggle() {
-    if (!session.mail_mcp_session_id || !/^[a-z][a-z0-9_]{2,63}$/.test(wakeReason.trim())) return
+    if (!wakeAccess.isAllowed() || !canUpdateWake || !session.mail_mcp_session_id || !/^[a-z][a-z0-9_]{2,63}$/.test(wakeReason.trim())) return
     setWakeSaving(true)
     setWakeError(null)
     try {
@@ -191,6 +194,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
           </div>
           {detailsOpen && (
             <div className="mt-2 space-y-2 border-t pt-2">
+              <ReadOnlyNotice id={wakeAccess.id} reason={wakeAccess.reason} />
               {canUpdateWake && (
                 <div className="flex flex-wrap items-center gap-2">
                   <label className="flex items-center gap-2 text-xs">
@@ -199,6 +203,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
                       checked={Boolean(session.mail_wake_enabled)}
                       disabled={wakeSaving || !/^[a-z][a-z0-9_]{2,63}$/.test(wakeReason.trim())}
                       onChange={handleWakeToggle}
+                      {...wakeAccess.aria}
                       aria-label={`Enable wake participation for ${session.mail_mcp_session_id}`}
                     />
                     Wake participation {session.mail_wake_enabled ? 'enabled' : 'disabled'}
@@ -214,7 +219,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
                 </div>
               )}
               {wakeError && <p className="text-xs text-destructive">{wakeError}</p>}
-              <div>
+              {wakeAccess.allowed && <div>
                 <p className="text-xs font-medium">Recent wake audit · member #{session.mail_member_id ?? '—'}</p>
                 {!hasDirectorCredential && <p className="text-xs text-muted-foreground">Director key required to view audit.</p>}
                 {!session.mail_member_id && <p className="text-xs text-muted-foreground">No member binding; audit is unavailable.</p>}
@@ -228,7 +233,7 @@ export function SessionCard({ session, gridPosition, onClick, onRefresh, onKill,
                     <p className="text-muted-foreground">{new Date(attempt.created_at).toLocaleString()}</p>
                   </div>
                 ))}
-              </div>
+              </div>}
             </div>
           )}
         </div>

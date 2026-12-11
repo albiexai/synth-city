@@ -1,4 +1,4 @@
-import { useRef, useCallback, useState, useEffect } from 'react'
+import { useRef, useCallback, useState, useEffect, useLayoutEffect } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
@@ -24,6 +24,7 @@ interface TerminalShortcutOptions {
   onLeaderNavigate?: (sourceTarget: string, direction: LeaderNavigationDirection) => void
   onLeaderStateChange?: (sourceTarget: string, active: boolean) => void
   onRequestModeChange?: () => void
+  canInteract?: () => boolean
 }
 
 function isLeaderPrefix(event: KeyboardEvent): boolean {
@@ -62,12 +63,17 @@ export function useTerminal(
   const onLeaderNavigateRef = useRef(shortcutOptions.onLeaderNavigate)
   const onLeaderStateChangeRef = useRef(shortcutOptions.onLeaderStateChange)
   const onRequestModeChangeRef = useRef(shortcutOptions.onRequestModeChange)
+  const canInteract = useRef(shortcutOptions.canInteract)
   const attachSequenceRef = useRef(0)
   const leaderArmedRef = useRef(false)
   const leaderTimeoutRef = useRef<number | null>(null)
   const [connected, setConnected] = useState(false)
   const [readOnly, setReadOnlyState] = useState(true)
   const readOnlyRef = useRef(true)
+
+  useLayoutEffect(() => {
+    canInteract.current = shortcutOptions.canInteract
+  }, [shortcutOptions.canInteract])
 
   useEffect(() => {
     sourceTargetRef.current = shortcutOptions.target ?? null
@@ -192,6 +198,7 @@ export function useTerminal(
     mode: 'readonly' | 'interactive' = 'readonly',
     credential?: DirectorCredential,
   ) => {
+    if (mode === 'interactive' && canInteract.current?.() === false) return
     const sequence = ++attachSequenceRef.current
     initTerminal()
     const term = termRef.current
@@ -202,6 +209,7 @@ export function useTerminal(
     // Guard against StrictMode race: if the terminal was disposed and replaced
     // during the async token fetch, this attach call is stale — bail out.
     if (termRef.current !== term || attachSequenceRef.current !== sequence) return
+    if (mode === 'interactive' && canInteract.current?.() === false) return
 
     if (wsRef.current) wsRef.current.close()
     term.clear()
@@ -249,7 +257,7 @@ export function useTerminal(
     }
 
     const onDataDisposable = term.onData((data) => {
-      if (!readOnlyRef.current && ws.readyState === WebSocket.OPEN) {
+      if (wsRef.current === ws && !readOnlyRef.current && canInteract.current?.() !== false && ws.readyState === WebSocket.OPEN) {
         ws.send(data)
       }
     })

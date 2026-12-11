@@ -3,6 +3,10 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CCBridgePage } from './CCBridgePage'
 import type { CCSession } from './types'
+import { PermissionsProvider } from '@/features/auth/usePermissions'
+import { refreshAuth, resetAuthState } from '@/features/auth/useSession'
+import { clearUserSession, setUserSession } from '@/lib/authHeaders'
+import { fixtureFetch, jsonResponse } from '../../../tests/helpers/factory'
 
 const mocks = vi.hoisted(() => ({ sessions: [] as unknown[] }))
 vi.mock('./useCCSessions', () => ({
@@ -17,7 +21,9 @@ vi.mock('./TerminalView', () => ({
   ),
 }))
 vi.mock('./TeamLanesView', () => ({ TeamLanesView: () => null }))
-vi.mock('./NewSessionDialog', () => ({ NewSessionDialog: () => null }))
+vi.mock('./NewSessionDialog', () => ({
+  NewSessionDialog: ({ open }: { open: boolean }) => open ? <p>New session dialog</p> : null,
+}))
 vi.mock('./KillSessionDialog', () => ({ KillSessionDialog: () => null }))
 vi.mock('@/hooks/useSystemStatus', () => ({ useSystemStatus: () => null }))
 vi.mock('@/contexts/ProviderContext', () => ({
@@ -48,5 +54,27 @@ describe('CCBridgePage Detach', () => {
     expect(screen.queryByText('Terminal t:0.1')).toBeNull()
     expect(screen.queryByText('Watching · 1')).toBeNull()
     expect(screen.getAllByRole('button', { name: /^Watch / })).toHaveLength(2)
+  })
+
+  it('keeps sessions readable and denies standalone launch to a member Director', async () => {
+    fixtureFetch(path => jsonResponse(path === 'auth/status' ? { signin_enabled: true, device_flow_enabled: false }
+      : { role: 'member', credential: 'session', directed_preset_ids: [1] }))
+    setUserSession('synthetic-bridge-member')
+    await refreshAuth()
+    mocks.sessions = [session(1)]
+    const view = render(<MemoryRouter><PermissionsProvider><CCBridgePage /></PermissionsProvider></MemoryRouter>)
+    try {
+      expect(screen.getByRole('region', { name: 'Bridge sessions' })).toHaveAccessibleDescription('Only an admin can do this.')
+      const launch = screen.getByTitle('Only an admin can do this.')
+      expect(launch).toBeDisabled()
+      fireEvent.click(launch)
+      expect(screen.queryByText('New session dialog')).toBeNull()
+      expect(screen.getByRole('button', { name: 'Watch Member 1' })).toBeVisible()
+    } finally {
+      view.unmount()
+      clearUserSession()
+      resetAuthState()
+      vi.unstubAllGlobals()
+    }
   })
 })

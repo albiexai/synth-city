@@ -17,6 +17,8 @@ import {
 import { clearOperatorToken, setOperatorToken } from "@/features/agent-teams/operatorAuth";
 import { credentialHeaders, type DirectorCredential, storedCredential } from "@/lib/authHeaders";
 import { useDirectorCredential, usePermissions } from "@/features/auth/usePermissions";
+import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
+import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { OperatorTokenDialog } from "@/features/agent-teams/AutonomyPanel";
 import { useOptionalProjectContext } from "@/contexts/ProjectContext";
 import type { AgentTeamPreset, AgentTeamPresetInput, AgentTeamLaunchPlan, AgentTeamSlotInput, RepositoryTestSuite, TeamGithubMergePolicy, TeamGithubScope } from "@/types/agentTeams";
@@ -281,6 +283,12 @@ export function RepositorySetupPage() {
   const [error, setError] = useState("");
   const directorCredential = useDirectorCredential();
   const permissions = usePermissions();
+  const adminAccess = useTeamAction("admin");
+  const saveAccess = useTeamAction("team_director", draft.teamMode === "existing" ? draft.teamId || undefined : undefined);
+  const launchAccess = useTeamAction("team_director", team?.id);
+  const savedScopeForReview = adminAccess.allowed && !saveAccess.allowed && draft.teamMode === "existing"
+    ? scopes.find((item) => item.preset_id === draft.teamId && scopeMatchesDraft(item, draft))
+    : undefined;
   const inputKey = useMemo(() => normalized(draft), [draft]);
   const currentPreflight = preflight?.key === inputKey ? preflight.value : null;
   const currentKey = useRef(inputKey);
@@ -391,6 +399,7 @@ export function RepositorySetupPage() {
 
   // #2089 (R1): the session first, then the stored key, read now; only with neither does the key prompt open.
   function requestOperatorToken(error: string | null = null, reason?: string): Promise<DirectorCredential | null> {
+    if (!adminAccess.isAllowed()) return Promise.resolve(null);
     const stored = storedCredential();
     if (stored) return Promise.resolve(stored);
     if (tokenPromiseRef.current) return tokenPromiseRef.current;
@@ -419,6 +428,7 @@ export function RepositorySetupPage() {
       // nothing. Recovery clears only when every attempted create was a
       // proven non-write; uncertain writes keep the latch.
       if (!value) throw new SaveIntentChangedError("The Director key is required for this action.");
+      adminAccess.assertAllowed();
       try { return await action(value, attempt); }
       catch (cause) {
         if (!(cause instanceof ApiHttpError) || cause.status !== 401 || attempt > 0) throw cause;
@@ -509,6 +519,7 @@ export function RepositorySetupPage() {
   ), [scopes, draft.owner, draft.repo, draft.dispatch]);
 
   async function checkPrerequisites() {
+    if (!adminAccess.isAllowed()) return;
     setBusy(true); setError(""); setPreflight(null); setActivationSnapshot(null); setScopeOverlaps([]); setTeamOverlaps([]); setScopeOverlapAcks([]); setTeamOverlapAcks([]); setActivationReadiness([]); setTeamActivationAck(false);
     readinessSequence.current++;
     setInstallationReadiness(null);
@@ -556,10 +567,35 @@ export function RepositorySetupPage() {
     finally { setBusy(false); }
   }
 
+  async function openSavedConfiguration(observed: TeamGithubScope) {
+    if (!adminAccess.isAllowed() || busy || recovery) return;
+    const intent = currentSaveIntent.current;
+    setBusy(true);
+    setError("");
+    try {
+      const current = await refreshConfiguration();
+      if (!adminAccess.isAllowed() || intent !== currentSaveIntent.current) return;
+      const confirmedTeam = current.presets.find((item) => item.id === observed.preset_id);
+      const confirmedScope = current.scopes.find((item) => item.id === observed.id && item.preset_id === observed.preset_id);
+      if (!confirmedTeam || !confirmedScope || !scopeMatchesDraft(confirmedScope, draft)) {
+        setError("The saved configuration changed. Review the current repository and team.");
+        return;
+      }
+      setTeam(confirmedTeam);
+      setScope(confirmedScope);
+      setStep(5);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not read the saved configuration.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function saveSetup() {
+    if (!adminAccess.isAllowed() || !saveAccess.isAllowed()) return;
     if (recovery || !confirmSave || invalidTestSuites(draft.testSuites) || (draft.teamMode === "existing" && !draft.teamId)) return;
     const requestedIntent = currentSaveIntent.current;
-    const intentChanged = () => currentSaveIntent.current !== requestedIntent;
+    const intentChanged = () => currentSaveIntent.current !== requestedIntent || !adminAccess.isAllowed() || !saveAccess.isAllowed();
     const saveToken = await requestOperatorToken(null, "to save this setup");
     if (!saveToken) { setKeyNeeded("save"); return; }
     setKeyNeeded(null);
@@ -754,6 +790,7 @@ export function RepositorySetupPage() {
         throw new Error("Inputs changed during the save. Review the saved records before continuing.");
       }
       setStep(5);
+      if (draft.teamMode === "new") void permissions.refresh();
     } catch (cause) {
       setError((existing) => existing || (cause instanceof Error ? cause.message : "Setup could not be saved. The draft remains available here."));
     } finally { setBusy(false); }
@@ -814,12 +851,14 @@ export function RepositorySetupPage() {
   }
 
   async function reviewActivation() {
+    if (!adminAccess.isAllowed()) return;
     if (!scope || !team || currentPreflight?.status !== "ready") { setError("Run a current ready access and label check before activation."); return; }
     readinessSequence.current++;
     setInstallationReadiness(null);
     setBusy(true); setError("");
     try {
       const fresh = await refreshConfiguration();
+      if (!adminAccess.isAllowed() || currentSaveIntent.current !== saveIntentKey) return;
       const freshTeam = fresh.presets.find((item) => item.id === team.id);
       const freshScope = fresh.scopes.find((item) => item.id === scope.id);
       if (!freshTeam) throw new Error("The selected team is no longer available.");
@@ -839,6 +878,7 @@ export function RepositorySetupPage() {
   }
 
   async function activateScope() {
+    if (!adminAccess.isAllowed() || !launchAccess.isAllowed()) return;
     const credential = storedCredential();
     if (!scope || !team || !credential || !activationSnapshot || currentPreflight?.status !== "ready") return;
     setBusy(true); setError("");
@@ -891,6 +931,8 @@ export function RepositorySetupPage() {
         throw new Error("Acknowledge each listed overlap, active collisions and prospective overlaps, before activation.");
       }
       if (!refreshedTeam.autonomy_enabled) throw new Error("Enable team automation as a separate reviewed action before enabling this scope.");
+      adminAccess.assertAllowed();
+      launchAccess.assertAllowed();
       const updatedScope = await updateTeamGithubScope(refreshedScope.id, { enabled: true }, credential);
       setScope(updatedScope); await refreshConfiguration();
       setActivationSnapshot(null); setError("Scope activated after current access, label, readiness, and overlap checks.");
@@ -899,6 +941,7 @@ export function RepositorySetupPage() {
   }
 
   async function reviewLaunch() {
+    if (!launchAccess.isAllowed()) return;
     const credential = storedCredential();
     if (!team || !credential || launchSlots.length === 0) return;
     const requestedSlots = [...launchSlots];
@@ -922,6 +965,7 @@ export function RepositorySetupPage() {
   }
 
   async function activateTeam() {
+    if (!adminAccess.isAllowed() || !launchAccess.isAllowed()) return;
     const credential = storedCredential();
     if (!scope || !team || !credential || !activationSnapshot || team.autonomy_enabled || currentPreflight?.status !== "ready") return;
     setBusy(true); setError("");
@@ -947,6 +991,8 @@ export function RepositorySetupPage() {
       } else {
         for (let start = 0; start < activationTargets.length; start += 4) {
           const batch = activationTargets.slice(start, start + 4);
+          adminAccess.assertAllowed();
+          launchAccess.assertAllowed();
           const results = await Promise.all(batch.map(async (item) => ({
             scopeId: item.id,
             result: await apiClient<Preflight>("factory/setup-preflight", {
@@ -989,6 +1035,8 @@ export function RepositorySetupPage() {
         throw new Error("Acknowledge each listed overlap, active collisions and prospective overlaps, before enabling team automation.");
       }
       if (!teamActivationAck) throw new Error("Confirm team activation and review every enabled sibling scope first.");
+      adminAccess.assertAllowed();
+      launchAccess.assertAllowed();
       const updatedTeam = await updateAgentTeamPreset(reviewedTeam.id, { autonomy_enabled: true }, credential);
       setTeam(updatedTeam); setActivationSnapshot(null); setTeamActivationAck(false);
       setError("Team automation enabled. Review scope activation separately before enabling this scope.");
@@ -998,6 +1046,7 @@ export function RepositorySetupPage() {
   }
 
   async function launchSelected() {
+    if (!launchAccess.isAllowed()) return;
     const credential = storedCredential();
     if (!team || !launchPlan || !credential) return;
     setBusy(true); setError("");
@@ -1026,6 +1075,7 @@ export function RepositorySetupPage() {
   }
 
   async function reconcileLaunch() {
+    if (!launchAccess.isAllowed()) return;
     const credential = storedCredential();
     if (!team || !credential || !uncertainLaunch || uncertainLaunch.slotIds.length === 0) return;
     setBusy(true); setError(""); setLaunchReconciliationReady(false);
@@ -1044,12 +1094,15 @@ export function RepositorySetupPage() {
   }
 
   return <section className="mx-auto max-w-3xl space-y-5">
+    <ReadOnlyNotice id={adminAccess.id} reason={adminAccess.reason} />
+    {step === 4 && !adminAccess.reason && <ReadOnlyNotice id={saveAccess.id} reason={saveAccess.reason} addSelfPresetId={saveAccess.addSelfPresetId} />}
+    {step === 5 && <ReadOnlyNotice id={launchAccess.id} reason={launchAccess.reason} addSelfPresetId={launchAccess.addSelfPresetId} />}
     <div><h2 className="text-2xl font-semibold">Set up a repository</h2><p className="text-muted-foreground">Add a repository in a few steps: pick it, choose a team, then review and save.</p></div>
     <ol className="flex flex-wrap gap-2 text-sm" aria-label="Setup steps">{([["Repository", "required"], ["Team and roles", "required"], ["Routing", "optional"], ["Policy", "optional"], ["Review", "required"], ["Saved setup", ""]] as const).map(([name, mark], index) => <li key={name} aria-current={step === index ? "step" : undefined} className={`rounded border px-3 py-1 ${step === index ? "bg-accent font-semibold" : ""}`}>{index + 1}. {name}{mark && <span className="ml-2 text-xs font-normal text-muted-foreground">{mark}</span>}</li>)}</ol>
     <div role="progressbar" aria-label="Setup progress" aria-valuemin={1} aria-valuemax={6} aria-valuenow={step + 1} className="h-1 overflow-hidden rounded bg-muted"><div className="h-full bg-primary" style={{ width: `${((step + 1) / 6) * 100}%` }} /></div>
     {error && <p role="alert" className="rounded border border-destructive p-3 text-sm">{error}</p>}
-    {directorCredential?.kind !== "session" && (keyNeeded || !directorCredential) && <p role="status" className="rounded border p-3 text-sm">{keyNeeded ? `The Director key is needed to ${keyNeeded}` : "Synth City asks for the Director key only when you check access or save"} · <button type="button" className="underline" onClick={() => void requestOperatorToken(null, keyNeeded === "save" ? "to save this setup" : "to check access to this repository").then((value) => { if (value) setKeyNeeded(null); })}>Enter key</button></p>}
-    {recovery && <div className={panelClass}><h3 className="font-semibold">Reconcile uncertain create</h3><p>Fresh reads found {recovery.candidates.length} matching record(s). Select one record to continue. Do not repeat the create request.</p>{recovery.candidates.length === 0 && <p role="status">No unique record is ready for selection. Keep this setup blocked and contact an operator.</p>}{recovery.candidates.map((item) => <Button key={item.id} variant="outline" disabled={busy} onClick={() => void resolveCandidate(item.id)}>Use {item.label}</Button>)}</div>}
+    {directorCredential?.kind !== "session" && (keyNeeded || !directorCredential) && <p role="status" className="rounded border p-3 text-sm">{keyNeeded ? `The Director key is needed to ${keyNeeded}` : "Synth City asks for the Director key only when you check access or save"} · <button type="button" className="underline" {...adminAccess.aria} onClick={() => void requestOperatorToken(null, keyNeeded === "save" ? "to save this setup" : "to check access to this repository").then((value) => { if (value) setKeyNeeded(null); })}>Enter key</button></p>}
+    {recovery && <div className={panelClass}><h3 className="font-semibold">Reconcile uncertain create</h3><p>Fresh reads found {recovery.candidates.length} matching record(s). Select one record to continue. Do not repeat the create request.</p>{recovery.candidates.length === 0 && <p role="status">No unique record is ready for selection. Keep this setup blocked and contact an operator.</p>}{recovery.candidates.map((item) => <Button key={item.id} variant="outline" disabled={busy} {...adminAccess.aria} onClick={() => void resolveCandidate(item.id)}>Use {item.label}</Button>)}</div>}
     {step === 0 && <div className={panelClass}>
       <label className={labelClass}>GitHub repository<input className={inputClass} placeholder="https://github.com/owner/name or owner/name" value={repoText} onChange={(e) => { const text = e.target.value; setRepoText(text); const parsed = parseRepository(text); update(parsed ? { owner: parsed.owner, repo: parsed.repo } : { owner: "", repo: "" }); }} /></label>
       {knownRepositories.length > 0 && <div className="flex flex-wrap items-center gap-2 text-sm" role="group" aria-label="Repositories Synth City already watches"><span className="text-muted-foreground">Already watched:</span>{knownRepositories.map((item) => <Button key={item} type="button" variant="outline" size="sm" onClick={() => { setRepoText(item); const parsed = parseRepository(item); if (parsed) update({ owner: parsed.owner, repo: parsed.repo }); }}>{item}</Button>)}</div>}
@@ -1070,7 +1123,7 @@ export function RepositorySetupPage() {
         Synth City reads the checkout and checks that it can see the repository and its labels. Nothing changes.
         {directorCredential?.kind !== "session" && " The Director key is asked for only when you check access or save."}
       </p>
-      <Button disabled={busy || !draft.owner || !draft.repo || !draft.path || !draft.dispatch || !draft.design || !draft.baseRef} onClick={() => void checkPrerequisites()}>{busy ? "Checking…" : "Check access and labels"}</Button>
+      <Button disabled={busy || !draft.owner || !draft.repo || !draft.path || !draft.dispatch || !draft.design || !draft.baseRef} {...(adminAccess.aria)} onClick={() => void checkPrerequisites()}>{busy ? "Checking…" : "Check access and labels"}</Button>
       {preflight && <div className="rounded border p-3" aria-live="polite"><p>{currentPreflight ? "Current result" : "Stale result"}: {preflight.value.status}; observed {new Date(preflight.value.observed_at ?? preflight.value.checked_at ?? "").toLocaleString()}.</p>{Object.entries(preflight.value.checks).map(([name, check]) => <p key={name}>{name}: {check.status} ({check.code}). Remedy: {check.remedy}</p>)}</div>}
       <Button variant="outline" disabled={busy || !draft.owner || !draft.repo || !draft.path || !draft.dispatch || !draft.design || !draft.baseRef} onClick={() => setStep(1)}>Continue to configuration</Button>
     </div>}
@@ -1101,8 +1154,23 @@ export function RepositorySetupPage() {
           ? `${draftTeamSlots(draft, slotRouting).find((slot) => slot.role === VERIFIER_ROLE)?.display_name} will be added as a separate verifier slot.`
           : AUTO_MERGE_VERIFIER_REQUIREMENT}</p>
       </> : <p>Human review and merge. {AUTO_MERGE_VERIFIER_REQUIREMENT}</p>}
-      <p>Labels: {draft.dispatch} / {draft.design}</p><p>Authentication: {draft.authMode}; credentials are not stored in this draft.</p><p>Preflight: {currentPreflight?.status ?? "not checked or stale"}. Saving remains disabled and does not need ready checks.</p>{currentPreflight && <p className="text-sm">Configuration presence, boolean only: {Object.entries(currentPreflight.configuration_presence ?? {}).map(([name, present]) => `${name}: ${present ? "present" : "missing"}`).join(", ") || "not reported"}.</p>}{(currentPreflight?.host_guidance ?? []).length > 0 && <div className="text-sm"><p className="font-medium">Host procedure</p><ol className="list-decimal pl-5">{(currentPreflight?.host_guidance ?? []).map((line) => <li key={line}>{line}</li>)}</ol></div>}<p className="text-sm">Runtime recovery-only restrictions are separate from credential readiness. Activation needs every required check ready in a fresh observation.</p><p>Team: {draft.teamMode === "existing" ? presets.find((item) => item.id === draft.teamId)?.name ?? "Select a team" : draft.teamName || "New team"}; Leader: {draft.teamMode === "new" ? draft.leaderName : "preserved"}; worker slots: {draft.teamMode === "new" ? draft.workerNames.split("\n").filter((name) => name.trim()).length : "preserved"}.</p><p>Potential overlap: {matchingOverlap.map((item) => `team ${item.preset_id}/scope ${item.id}`).join(", ") || "none found"}.</p>{unresolvedCharters.length > 0 && <p role="status" className="rounded border border-amber-500/60 p-2 text-sm">Save is blocked. Replace every placeholder, or clear the charter, in the Routing or Policy step: {unresolvedCharters.map((item) => `${item.member} (${item.names.map((name) => `{{${name}}}`).join(", ")})`).join("; ")}.</p>}<label className="flex gap-2 text-sm"><input type="checkbox" checked={confirmSave} onChange={(e) => setConfirmSave(e.target.checked)} />Save configuration only. Keep launch, team activation, scope activation, and merge decisions separate.</label><div className="flex flex-wrap gap-2"><Button disabled={busy || Boolean(recovery) || !confirmSave || invalidTestSuites(draft.testSuites) || unresolvedCharters.length > 0 || (draft.teamMode === "existing" && !draft.teamId)} onClick={() => void saveSetup()}>{busy ? "Saving…" : "Save configuration"}</Button><Link className="self-center underline" to="/teams">Manage teams</Link></div></div>}
-    {step === 5 && team && scope && <div className={panelClass}><h3 className="font-semibold">Saved configuration</h3><p>Team {team.name} (#{team.id}) is {team.autonomy_enabled ? "active" : "paused"}. Repository record #{scope.id} is {scope.enabled ? "enabled" : "disabled"}.</p><p>Saving did not launch workers or activate this scope.</p>
+      <p>Labels: {draft.dispatch} / {draft.design}</p><p>Authentication: {draft.authMode}; credentials are not stored in this draft.</p><p>Preflight: {currentPreflight?.status ?? "not checked or stale"}. Saving remains disabled and does not need ready checks.</p>{currentPreflight && <p className="text-sm">Configuration presence, boolean only: {Object.entries(currentPreflight.configuration_presence ?? {}).map(([name, present]) => `${name}: ${present ? "present" : "missing"}`).join(", ") || "not reported"}.</p>}{(currentPreflight?.host_guidance ?? []).length > 0 && <div className="text-sm"><p className="font-medium">Host procedure</p><ol className="list-decimal pl-5">{(currentPreflight?.host_guidance ?? []).map((line) => <li key={line}>{line}</li>)}</ol></div>}<p className="text-sm">Runtime recovery-only restrictions are separate from credential readiness. Activation needs every required check ready in a fresh observation.</p><p>Team: {draft.teamMode === "existing" ? presets.find((item) => item.id === draft.teamId)?.name ?? "Select a team" : draft.teamName || "New team"}; Leader: {draft.teamMode === "new" ? draft.leaderName : "preserved"}; worker slots: {draft.teamMode === "new" ? draft.workerNames.split("\n").filter((name) => name.trim()).length : "preserved"}.</p><p>Potential overlap: {matchingOverlap.map((item) => `team ${item.preset_id}/scope ${item.id}`).join(", ") || "none found"}.</p>{unresolvedCharters.length > 0 && <p role="status" className="rounded border border-amber-500/60 p-2 text-sm">Save is blocked. Replace every placeholder, or clear the charter, in the Routing or Policy step: {unresolvedCharters.map((item) => `${item.member} (${item.names.map((name) => `{{${name}}}`).join(", ")})`).join("; ")}.</p>}
+      {savedScopeForReview ? (
+        <Button disabled={busy || Boolean(recovery)} onClick={() => void openSavedConfiguration(savedScopeForReview)}>
+          {busy ? "Reading…" : "Open saved configuration"}
+        </Button>
+      ) : (
+        <>
+          <label className="flex gap-2 text-sm"><input type="checkbox" checked={confirmSave} onChange={(event) => setConfirmSave(event.target.checked)} />Save configuration only. Keep launch, team activation, scope activation, and merge decisions separate.</label>
+          <div className="flex flex-wrap gap-2">
+            <Button disabled={busy || Boolean(recovery) || !confirmSave || invalidTestSuites(draft.testSuites) || unresolvedCharters.length > 0 || (draft.teamMode === "existing" && !draft.teamId)}
+              {...(adminAccess.aria ?? saveAccess.aria)} onClick={() => void saveSetup()}>{busy ? "Saving…" : "Save configuration"}</Button>
+            <Link className="self-center underline" to="/teams">Manage teams</Link>
+          </div>
+        </>
+      )}
+    </div>}
+    {step === 5 && team && scope && <div className={panelClass}><h3 className="font-semibold">Saved configuration</h3><p>Team {team.name} (#{team.id}) is {team.autonomy_enabled ? "active" : "paused"}. Repository record #{scope.id} is {scope.enabled ? "enabled" : "disabled"}.</p><p>Worker launch and scope activation are separate actions.</p>
       <section className="space-y-2 rounded border p-3" aria-live="polite"><h4 className="font-semibold">Saved-stage preflight</h4>
         {preflight ? (<>
           <p className="text-sm">{currentPreflight ? "Current result" : "Stale result"}; observed {new Date(preflight.value.observed_at ?? preflight.value.checked_at ?? "").toLocaleString()}; status {preflight.value.status}.</p>
@@ -1112,8 +1180,8 @@ export function RepositorySetupPage() {
           )}
         </>) : (<p className="text-sm">No preflight result is saved for this stage. Run the access and label check to record one.</p>)}
       </section><p>Confirmed values bound to team #{team.id} and scope #{scope.id}: provider {team.slots.find((slot) => slot.id === team.leader_slot_id)?.provider ?? "unknown"}; Leader {team.slots.find((slot) => slot.id === team.leader_slot_id)?.display_name ?? "unassigned"}; slots {team.slots.length}. A cached fallback is not current evidence. Make a separately reviewed edit to change these saved values.</p>
-      <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate worker launch</h4>{team.slots.filter((slot) => slot.id === team.leader_slot_id && slot.enabled).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={includeLeader} onChange={(event) => { if (launchUncertain) return; setIncludeLeader(event.target.checked); setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />Include Leader {slot.display_name} in this reviewed launch plan</label>)}{team.slots.filter((slot) => slot.enabled && slot.id !== team.leader_slot_id).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={launchSlots.includes(slot.id)} onChange={(event) => { if (launchUncertain) return; setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />{slot.display_name} ({slot.provider})</label>)}<Button disabled={busy || launchUncertain || launchSlots.length === 0} onClick={() => void reviewLaunch()}>Review current launch plan</Button>{launchUncertain && <><p role="status">Launch outcome needs operator reconciliation. This flow will not repeat the launch request.</p><Button disabled={busy || !uncertainLaunch} onClick={() => void reconcileLaunch()}>Reconcile current sessions</Button>{launchReconciliationReady && <Button disabled={busy} onClick={() => { setLaunchUncertain(false); setUncertainLaunch(null); setLaunchReconciliationReady(false); setLaunchPlan(null); setError("Current sessions were reconciled. Review a new launch plan before any further launch action."); }}>Confirm reconciled sessions</Button>}</>}{launchPlan && <div className="rounded border p-3"><p>Plan {launchPlan.can_launch ? "ready" : "blocked"}: spawn {launchPlan.spawn_count}, reuse {launchPlan.reuse_count}, blocked {launchPlan.blocked_count}.</p>{launchPlan.items.map((item) => <p key={item.slot_id}>{item.slot_name}: {item.action}{item.reasons.length ? ` (${item.reasons.join(", ")})` : ""}</p>)}<Button disabled={busy || launchUncertain || !launchPlan.can_launch} onClick={() => void launchSelected()}>Launch reviewed slots</Button></div>}</section>
-      <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate activation</h4><p>Run a current ready access and label check before activation. Overlap detection is advisory. It is not an atomic cross-scope ownership guarantee.</p><Button disabled={busy} onClick={() => void checkPrerequisites()}>Refresh access and label check</Button><Button disabled={busy || currentPreflight?.status !== "ready"} onClick={() => void reviewActivation()}>Review current activation and overlap</Button>{activationSnapshot && <div className="space-y-2 rounded border p-3"><p>Scopes affected or overlapping: {activationScopes.map((item) => `team ${item.preset_id}/scope ${item.id} (${item.repo_owner}/${item.repo_name}, ${item.dispatch_label})`).join(", ") || "none"}.</p>
+      <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate worker launch</h4>{team.slots.filter((slot) => slot.id === team.leader_slot_id && slot.enabled).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={includeLeader} onChange={(event) => { if (launchUncertain) return; setIncludeLeader(event.target.checked); setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />Include Leader {slot.display_name} in this reviewed launch plan</label>)}{team.slots.filter((slot) => slot.enabled && slot.id !== team.leader_slot_id).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={launchSlots.includes(slot.id)} onChange={(event) => { if (launchUncertain) return; setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />{slot.display_name} ({slot.provider})</label>)}<Button disabled={busy || launchUncertain || launchSlots.length === 0} {...(launchAccess.aria)} onClick={() => void reviewLaunch()}>Review current launch plan</Button>{launchUncertain && <><p role="status">Launch outcome needs operator reconciliation. This flow will not repeat the launch request.</p><Button disabled={busy || !uncertainLaunch} {...(launchAccess.aria)} onClick={() => void reconcileLaunch()}>Reconcile current sessions</Button>{launchReconciliationReady && <Button disabled={busy} onClick={() => { setLaunchUncertain(false); setUncertainLaunch(null); setLaunchReconciliationReady(false); setLaunchPlan(null); setError("Current sessions were reconciled. Review a new launch plan before any further launch action."); }}>Confirm reconciled sessions</Button>}</>}{launchPlan && <div className="rounded border p-3"><p>Plan {launchPlan.can_launch ? "ready" : "blocked"}: spawn {launchPlan.spawn_count}, reuse {launchPlan.reuse_count}, blocked {launchPlan.blocked_count}.</p>{launchPlan.items.map((item) => <p key={item.slot_id}>{item.slot_name}: {item.action}{item.reasons.length ? ` (${item.reasons.join(", ")})` : ""}</p>)}<Button disabled={busy || launchUncertain || !launchPlan.can_launch} {...(launchAccess.aria)} onClick={() => void launchSelected()}>Launch reviewed slots</Button></div>}</section>
+      <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate activation</h4><p>Run a current ready access and label check before activation. Overlap detection is advisory. It is not an atomic cross-scope ownership guarantee.</p><Button disabled={busy} {...(adminAccess.aria)} onClick={() => void checkPrerequisites()}>Refresh access and label check</Button><Button disabled={busy || currentPreflight?.status !== "ready"} {...adminAccess.aria} onClick={() => void reviewActivation()}>Review current activation and overlap</Button>{activationSnapshot && <div className="space-y-2 rounded border p-3"><p>Scopes affected or overlapping: {activationScopes.map((item) => `team ${item.preset_id}/scope ${item.id} (${item.repo_owner}/${item.repo_name}, ${item.dispatch_label})`).join(", ") || "none"}.</p>
       {activationReadiness.length > 0 && <div className="rounded border p-2" role="status"><p className="font-medium">Shared readiness blockers</p>{activationReadiness.map((item) => <p key={item} className="text-sm">{item}</p>)}</div>}
       {currentAdvisories && <InstallationReadinessPanel
         key={currentAdvisories.sequence}
@@ -1124,11 +1192,11 @@ export function RepositorySetupPage() {
       />}
       {scopeOverlaps.length > 0 && <div className="space-y-1"><p className="font-medium">Scope activation overlaps</p>{scopeOverlaps.map((overlap) => <label key={overlap.key} className="flex gap-2 text-sm"><input type="checkbox" checked={scopeOverlapAcks.includes(overlap.key)} onChange={(e) => setScopeOverlapAcks((current) => e.target.checked ? [...current, overlap.key] : current.filter((key) => key !== overlap.key))} /><span>{overlap.active ? "Active collision" : "Prospective overlap"}: {overlapDescription(overlap)}. {overlapWarning}.</span></label>)}</div>}
       {teamOverlaps.length > 0 && <div className="space-y-1"><p className="font-medium">Team activation overlaps</p>{teamOverlaps.map((overlap) => <label key={overlap.key} className="flex gap-2 text-sm"><input type="checkbox" checked={teamOverlapAcks.includes(overlap.key)} onChange={(e) => setTeamOverlapAcks((current) => e.target.checked ? [...current, overlap.key] : current.filter((key) => key !== overlap.key))} /><span>{overlap.active ? "Active collision" : "Prospective overlap"}: {overlapDescription(overlap)}. {overlapWarning}.</span></label>)}</div>}
-      {!team.autonomy_enabled && <><label className="flex gap-2 text-sm"><input type="checkbox" checked={teamActivationAck} onChange={(e) => setTeamActivationAck(e.target.checked)} />Enable team automation. This also resumes each listed enabled sibling scope.</label><Button disabled={busy || !teamActivationAck || teamOverlaps.some((item) => !teamOverlapAcks.includes(item.key)) || activationReadiness.length > 0} onClick={() => void activateTeam()}>Enable team automation</Button></>}<Button disabled={busy || !team.autonomy_enabled || scopeOverlaps.some((item) => !scopeOverlapAcks.includes(item.key)) || activationReadiness.length > 0} onClick={() => void activateScope()}>Enable this scope</Button></div>}</section>
+      {!team.autonomy_enabled && <><label className="flex gap-2 text-sm"><input type="checkbox" checked={teamActivationAck} onChange={(e) => setTeamActivationAck(e.target.checked)} />Enable team automation. This also resumes each listed enabled sibling scope.</label><Button disabled={busy || !teamActivationAck || teamOverlaps.some((item) => !teamOverlapAcks.includes(item.key)) || activationReadiness.length > 0} {...(adminAccess.aria ?? launchAccess.aria)} onClick={() => void activateTeam()}>Enable team automation</Button></>}<Button disabled={busy || !team.autonomy_enabled || scopeOverlaps.some((item) => !scopeOverlapAcks.includes(item.key)) || activationReadiness.length > 0} {...(adminAccess.aria ?? launchAccess.aria)} onClick={() => void activateScope()}>Enable this scope</Button></div>}</section>
     </div>}
     {step > 0 && step < 5 && <Button variant="outline" onClick={() => setStep((value) => Math.max(0, value - 1))}>Back</Button>}
     <OperatorTokenDialog
-      open={tokenDialogOpen}
+      open={tokenDialogOpen && adminAccess.allowed}
       value={tokenInput}
       error={tokenError}
       reason={tokenReason}

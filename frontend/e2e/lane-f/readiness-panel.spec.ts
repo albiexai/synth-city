@@ -30,6 +30,13 @@ for (const { width, theme, directsTeam } of cases) {
     await page.setViewportSize({ width, height: 900 });
     await useTheme(page, theme);
     await page.addInitScript(() => sessionStorage.setItem("synthCityUserSession", "synthetic-h5-admin-session"));
+    const mutations: string[] = [];
+    page.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (pathname.startsWith("/api/v1/agent-teams/") && ["POST", "PUT", "PATCH", "DELETE"].includes(request.method())) {
+        mutations.push(pathname);
+      }
+    });
     await page.route("**/api/v1/auth/status", (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }));
     await page.route("**/api/v1/auth/me", (route) => route.fulfill({ json: {
       user_id: 25, github_login: "fixture-admin", display_name: "Fixture Admin", role: "admin",
@@ -74,8 +81,12 @@ for (const { width, theme, directsTeam } of cases) {
     await expect(page.getByLabel("Team setup")).toHaveValue("existing");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await page.getByRole("button", { name: "Skip optional steps" }).click();
-    await page.getByLabel(/Save configuration only/).check();
-    await page.getByRole("button", { name: "Save configuration" }).click();
+    if (directsTeam) {
+      await page.getByLabel(/Save configuration only/).check();
+      await page.getByRole("button", { name: "Save configuration" }).click();
+    } else {
+      await page.getByRole("button", { name: "Open saved configuration" }).click();
+    }
     await page.getByRole("button", { name: "Review current activation and overlap" }).click();
 
     const advisory = page.getByRole("region", { name: "Installation checks that would block" });
@@ -97,10 +108,11 @@ for (const { width, theme, directsTeam } of cases) {
       expect(linkBox.x).toBeGreaterThan(detailsBox.x + detailsBox.width - 1);
     }
     await expect(page.getByRole("region", { name: "Unknown checks" }).getByText("Ready label is unknown")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Enable this scope" })).toBeEnabled();
+    const enableScope = page.getByRole("button", { name: "Enable this scope" });
     const warnings = page.getByRole("region", { name: "Warnings" });
     const acknowledge = warnings.getByRole("button", { name: "Acknowledge Backup is overdue" });
     if (directsTeam) {
+      await expect(enableScope).toBeEnabled();
       await acknowledge.click();
       const form = warnings.getByRole("form", { name: "Acknowledge Backup is overdue" });
       await expect(form.getByRole("button", { name: "Acknowledge", exact: true })).toBeDisabled();
@@ -110,9 +122,14 @@ for (const { width, theme, directsTeam } of cases) {
       await expect(warnings.getByText(/Acknowledged by Fixture Admin/)).toBeVisible();
       expect(writes).toEqual([{ reason: "Backup retried successfully" }]);
     } else {
+      await expect(enableScope).toHaveAttribute("aria-disabled", "true");
+      await expect(enableScope).toHaveAccessibleDescription("You are not a Director of this team.");
+      await enableScope.press("Enter");
+      await enableScope.dispatchEvent("click");
       await expect(acknowledge).toBeDisabled();
       await expect(warnings.getByText("Only a Director of this team can acknowledge warnings.")).toHaveCount(1);
       expect(writes).toEqual([]);
+      expect(mutations).toEqual([]);
     }
 
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);

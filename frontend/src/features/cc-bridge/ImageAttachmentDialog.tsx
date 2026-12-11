@@ -9,6 +9,8 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { useDirectorCredential } from '@/features/auth/usePermissions'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import type { BridgeAttachment } from './types'
 
 interface ImageAttachmentDialogProps {
@@ -48,6 +50,7 @@ export function ImageAttachmentDialog({
   onPaste,
   onSwitchInteractive,
 }: ImageAttachmentDialogProps) {
+  const interact = useTeamAction('admin')
   const usesSession = useDirectorCredential()?.kind === 'session'
   const canPaste = Boolean(attachment) && !uploading && !pasting && !readOnly
 
@@ -108,19 +111,20 @@ export function ImageAttachmentDialog({
           </div>
         </div>
 
+        <ReadOnlyNotice id={interact.id} reason={interact.reason} />
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={pasting}>
             Cancel
           </Button>
           {readOnly && (
-            <Button variant="outline" onClick={onSwitchInteractive} disabled={uploading || pasting}>
+            <Button variant="outline" onClick={() => interact.run(onSwitchInteractive)} disabled={uploading || pasting} {...interact.aria}>
               Switch to interactive
             </Button>
           )}
-          <Button variant="outline" onClick={() => onPaste(false)} disabled={!canPaste}>
+          <Button variant="outline" onClick={() => interact.run(() => { if (canPaste) onPaste(false) })} disabled={interact.allowed && !canPaste} {...interact.aria}>
             {pasting ? 'Pasting...' : 'Paste reference'}
           </Button>
-          <Button onClick={() => onPaste(true)} disabled={!canPaste}>
+          <Button onClick={() => interact.run(() => { if (canPaste) onPaste(true) })} disabled={interact.allowed && !canPaste} {...interact.aria}>
             {pasting ? 'Pasting...' : 'Paste and submit'}
           </Button>
         </DialogFooter>

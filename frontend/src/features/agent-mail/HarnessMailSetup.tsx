@@ -13,6 +13,8 @@ import {
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { useDirectorCredential } from '@/features/auth/usePermissions'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import type { AgentMailSnippets } from '@/types/agentMail'
 import type { AgentProviderId } from '@/types/providers'
 import {
@@ -56,10 +58,17 @@ interface HarnessMailSetupProps {
  * "Technical details".
  */
 export function HarnessMailSetup({ providerId, harnessInstalled, setup }: HarnessMailSetupProps) {
+  const access = useTeamAction('settings')
   const { status, loading, run } = setup
   const usesSession = useDirectorCredential()?.kind === 'session'
   const [confirming, setConfirming] = useState<MailActionMode | null>(null)
   const [running, setRunning] = useState(false)
+
+  if (!access.allowed) return (
+    <section aria-label="Agent Mail" className="rounded-lg border bg-card p-3 text-sm">
+      <ReadOnlyNotice id={access.id} reason={access.reason} />
+    </section>
+  )
 
   const upgradeState = status?.provider_upgrades?.[providerId]?.state
   if (!harnessInstalled && upgradeState !== 'incomplete' && upgradeState !== 'needs_attention') {
@@ -89,7 +98,7 @@ export function HarnessMailSetup({ providerId, harnessInstalled, setup }: Harnes
   const confirm = managed && confirming ? mailConfirm(providerId, confirming, status) : null
 
   const runConfirmed = async () => {
-    if (!managed || !confirming) return
+    if (!managed || !confirming || !access.isAllowed()) return
     setRunning(true)
     try {
       await run(providerId, confirming)
@@ -117,10 +126,10 @@ export function HarnessMailSetup({ providerId, harnessInstalled, setup }: Harnes
         {managed && !setup.needsKey && (
           <div className="flex flex-wrap gap-2">
             {actions.setUp && (
-              <Button size="sm" onClick={() => setConfirming('setup')}>Set up</Button>
+              <Button size="sm" onClick={() => access.run(() => setConfirming('setup'))}>Set up</Button>
             )}
             {actions.remove && (
-              <Button size="sm" variant="outline" onClick={() => setConfirming('remove')}>Remove</Button>
+              <Button size="sm" variant="outline" onClick={() => access.run(() => setConfirming('remove'))}>Remove</Button>
             )}
           </div>
         )}

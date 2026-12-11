@@ -19,6 +19,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { ApiHttpError } from "@/lib/api";
 import { retryGithubWorkItem } from "@/features/agent-teams/api";
+import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
+import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import {
   clearOperatorToken,
   setOperatorToken,
@@ -35,6 +37,7 @@ export function ProtectedRemedies({
   work: WorkProjection;
   refresh: () => Promise<void>;
 }) {
+  const access = useTeamAction("team_director", work.team?.id);
   const [operation, setOperation] = useState<"retry" | null>(null);
   const [confirmRetry, setConfirmRetry] = useState(false);
   const [token, setToken] = useState("");
@@ -66,7 +69,7 @@ export function ProtectedRemedies({
     // A typed key is used by one attempt only: dropped on any return or failure, stored only after it succeeded.
     typedKey.current = null;
     const target = context.current;
-    if (!target.active || running.current) return;
+    if (!target.active || running.current || !access.isAllowed()) return;
     if (action === "retry") {
       if (!retryConfirmed.current) return;
       // Each confirmation permits exactly one mutation, including a denied one.
@@ -133,7 +136,7 @@ export function ProtectedRemedies({
     }
   }
   const begin = (action: "retry") => {
-    if (!context.current.active || running.current) return;
+    if (!context.current.active || running.current || !access.isAllowed()) return;
     const stored = storedCredential();
     const typed = typedKey.current;
     const credential = stored ?? (typed ? credentialFor(typed) : null);
@@ -151,7 +154,9 @@ export function ProtectedRemedies({
         <Button
           variant="outline"
           disabled={busy || retry?.state !== "eligible"}
+          {...access.aria}
           onClick={() => {
+            if (!access.isAllowed()) return;
             retryConfirmed.current = false;
             setError(null);
             setConfirmRetry(true);
@@ -160,6 +165,7 @@ export function ProtectedRemedies({
           Retry issue
         </Button>
       </div>
+      <ReadOnlyNotice id={access.id} reason={access.reason} addSelfPresetId={access.addSelfPresetId} />
       <p>
         Retry: {retry?.state ?? "unknown"} · required actor{" "}
         {retry?.required_actor ?? "unknown"} ·{" "}
@@ -169,7 +175,7 @@ export function ProtectedRemedies({
       {error && <p role="alert">{error}</p>}
       {result && <p role="status">{result}</p>}
       <AlertDialog
-        open={confirmRetry}
+        open={confirmRetry && access.allowed}
         onOpenChange={(open) => {
           setConfirmRetry(open);
           // A cancelled confirmation keeps a typed key in memory for this flow, never stored (#2089, revision 6).
@@ -194,7 +200,7 @@ export function ProtectedRemedies({
               disabled={busy || retry?.state !== "eligible"}
               onClick={(event) => {
                 event.preventDefault();
-                if (!context.current.active || running.current) return;
+                if (!context.current.active || running.current || !access.isAllowed()) return;
                 retryConfirmed.current = true;
                 setConfirmRetry(false);
                 begin("retry");
@@ -206,7 +212,7 @@ export function ProtectedRemedies({
         </AlertDialogContent>
       </AlertDialog>
       <Dialog
-        open={operation !== null}
+        open={operation !== null && access.allowed}
         onOpenChange={(open) => {
           if (!open) {
             setOperation(null);
@@ -228,7 +234,7 @@ export function ProtectedRemedies({
             onSubmit={(event) => {
               event.preventDefault();
               if (
-                operation && token.trim() && context.current.active &&
+                operation && token.trim() && context.current.active && access.isAllowed() &&
                 !running.current
               ) {
                 // #2089 (V1 review 1023): the typed key is not stored here. It is kept in memory through the

@@ -12,6 +12,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { operatorHeaders } from "@/features/agent-teams/api";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
+import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { apiClient } from "@/lib/api";
 import type { DirectorCredential } from "@/lib/authHeaders";
 import { MODAL_SIZES } from "@/lib/constants";
@@ -63,21 +64,26 @@ function replies(views: CampaignFinishingView[] | null) {
 
 // Freeze now is Director-only: without a held credential it is not shown, only the key entry.
 // views is null when the reply status is not available (no finishing projection): the count stays unknown (review 559).
-export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number; views: CampaignFinishingView[] | null; onRefresh: () => void }) {
+export function FreezeNow({ campaignId, views, onRefresh, action }: {
+  campaignId: number; views: CampaignFinishingView[] | null; onRefresh: () => void;
+  action?: ReturnType<typeof useTeamAction>;
+}) {
+  const localAccess = useTeamAction("team_director");
+  const access = action ?? localAccess;
   const { directorCredential, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to freeze this campaign");
   const working = useRef(false);
   const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
 
   async function freeze() {
-    if (working.current) return;
+    if (working.current || !access.isAllowed()) return;
     working.current = true;
     setConfirming(false);
     setResult(null);
     let token: DirectorCredential | null = null;
     try {
       token = await requestToken();
-      if (!token) return;
+      if (!token || !access.isAllowed()) return;
       // apiClient refreshes the campaign observation after a successful write.
       await apiClient(`agent-teams/campaigns/${campaignId}/finish/freeze-now`, { method: "POST", headers: operatorHeaders(token) });
       setResult({ kind: "success", message: "Frozen: the snapshot is final." });
@@ -92,9 +98,9 @@ export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number
   return (
     <div className="space-y-2">
       {directorCredential
-        ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => setConfirming(true)}>Freeze now…</Button>
-        : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+        ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => access.run(() => setConfirming(true))} {...access.aria}>Freeze now…</Button>
+        : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => access.run(() => void requestToken())} {...access.aria}>Enter the Director key</Button>}
+      <AlertDialog open={confirming && access.allowed} onOpenChange={setConfirming}>
         <AlertDialogContent className={MODAL_SIZES.SM}>
           <AlertDialogHeader>
             <AlertDialogTitle>Freeze now?</AlertDialogTitle>
@@ -108,7 +114,7 @@ export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      {tokenDialog}
+      {access.allowed && tokenDialog}
       {result && (
         <p role={result.kind === "error" ? "alert" : "status"} aria-label="Freeze now" className="text-sm wrap-anywhere">
           {result.message}

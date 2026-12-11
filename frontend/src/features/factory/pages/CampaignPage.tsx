@@ -33,6 +33,8 @@ import { CAMPAIGN_STATUS, formatCampaignTime, joinWithAnd } from "../components/
 import { reasonText } from "../components/campaign/campaignReasons";
 import { useObservation, type ReadState } from "../reads";
 import { useDirectorCredential } from "@/features/auth/usePermissions";
+import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
+import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
@@ -44,6 +46,7 @@ const promptsFinish = (data: CampaignPageResponse) =>
 
 function Header({ data, onRefresh, picker, finish }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode; finish: boolean }) {
   const { campaign, snapshot } = data;
+  const access = useTeamAction("team_director", campaign.team?.id);
   const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
   // #1502: Finish addresses the whole campaign, so it follows the view on screen: never while a repository is chosen,
   // resolving or failing, even though the header then describes the campaign-wide read.
@@ -81,15 +84,18 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
           {picker}
           <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
           {frozenSnapshot && campaign.status === "finished" && (
-            <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
+            <CampaignRecompute key={campaign.id} campaignId={campaign.id} action={access} />
           )}
           {campaign.status === "active" && campaign.team && (
-            <CampaignAdjustStart key={`adjust-${campaign.id}`} teamId={campaign.team.id} startedAt={campaign.started_at} onChanged={onRefresh} />
+            <CampaignAdjustStart key={`adjust-${campaign.id}`} teamId={campaign.team.id} startedAt={campaign.started_at} onChanged={onRefresh} action={access} />
           )}
-          {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} />}
-          {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} views={data.finishing?.views ?? null} />}
+          {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} action={access} />}
+          {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} views={data.finishing?.views ?? null} action={access} />}
         </div>
       </div>
+      {(frozenSnapshot || finishable || freezable || (campaign.status === "active" && campaign.team)) && (
+        <ReadOnlyNotice id={access.id} reason={access.reason} addSelfPresetId={access.addSelfPresetId} />
+      )}
     </header>
   );
 }
@@ -211,6 +217,7 @@ type Around = {
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
   const data = state.data;
+  const askAccess = useTeamAction("team_director", data?.campaign.team?.id);
   const [tabParams] = useSearchParams();
   const tab = tabFromValue(tabParams.get("tab"));
   // The header describes the response that supplied the figures on screen, so its snapshot time is theirs. Only while no
@@ -245,7 +252,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
   const finishing = (
     <>
       {promptsFinish(data) && (
-        <FinishPrompt><CampaignFinish key={data.campaign.id} campaignId={data.campaign.id} onRefresh={onRefresh} /></FinishPrompt>
+        <FinishPrompt><CampaignFinish key={data.campaign.id} campaignId={data.campaign.id} teamId={data.campaign.team?.id} onRefresh={onRefresh} /></FinishPrompt>
       )}
       {data.finishing && data.campaign.status === "finishing" && data.scope?.kind !== "repository" && <FinishingStatus finishing={data.finishing} />}
     </>
@@ -276,14 +283,14 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"}
             asks={Array.isArray(around.asks?.state.data) ? (around.asks.state.data as CampaignAsk[]) : undefined} />
           <SnapshotSections tab={tab} atTop={finishing} pace={around.pace} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id} version={data.snapshot_version}
-            asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
+            asks={around.asks && <AgentViews {...around.asks} access={askAccess} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} frozen={frozenLessons ? data.snapshot.lessons?.views ?? [] : []} finished={data.source === "frozen"} />}
             ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
             lessons={frozenLessons && <CampaignLessons lessons={data.snapshot.lessons} listed={Boolean(around.asks)} />}
             diagnosis={data.source === "frozen" ? null
               : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
                   repository={data.scope?.kind === "repository" ? data.scope.repository : null}
-                  onAsk={around.ask?.open} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
+                  onAsk={askAccess.allowed ? around.ask?.open : undefined} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
         </>
       )}
     </div>
@@ -441,6 +448,7 @@ function LiveCampaignPage() {
   const pace = useObservation<CampaignPaceRead>(valid && hasSnapshot && status === "finished"
     ? `agent-teams/campaigns/${campaignId}/pace-summary` : null);
   const teamId = read?.campaign.team?.id ?? null; // null when the team's lifetime is over: the page service omits it
+  const askAccess = useTeamAction("team_director", teamId ?? undefined);
   const canAsk = hasDirectorCredential && hasSnapshot && status !== undefined && status !== "finished";
   // Design section 6: Ask the Supervisor only for a team with a binding. The binding is the current team's own summary
   // saying so. No team, no summary, a failed read or another team's summary is unknown, and unknown is not a binding.
@@ -499,28 +507,28 @@ function LiveCampaignPage() {
     <>
       <CampaignView state={state} onRefresh={onRefresh} around={{
         picker, notes, header: wholeState.data, asks: { state: asksState, onRetry: () => void refreshAsks() }, repository: showRepository && repoState.data ? shown : null,
-        pace: status === "finished" && campaignNumber !== null && <CampaignPaceSummary key={campaignNumber} campaignId={campaignNumber}
+        pace: status === "finished" && campaignNumber !== null && <CampaignPaceSummary key={campaignNumber} campaignId={campaignNumber} teamId={teamId ?? undefined}
           data={pace.data} failed={Boolean(pace.error)} onRefresh={() => void pace.refresh()}
           canAsk={hasDirectorCredential} repositoryView={showRepository} />,
         waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null
-          ? { open: (role, evidence, verifier) => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, evidence, verifier }),
+          ? { open: (role, evidence, verifier) => askAccess.run(() => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, evidence, verifier })),
               supervisor: supervisorBound, verifiers } : undefined,
         // A frozen page stays read-only: a lesson recorded after the freeze would not reach its lessons.
-        lesson: canAsk && campaignNumber !== null ? (ask) => setRecording({ id: ++drafts.current, campaignId: campaignNumber, ask }) : undefined,
+        lesson: canAsk && campaignNumber !== null ? (ask) => askAccess.run(() => setRecording({ id: ++drafts.current, campaignId: campaignNumber, ask })) : undefined,
       }} />
       {recording && (
         // The dialog shows the ask as the latest read has it (stale, or a lesson recorded elsewhere). The ask captured at
         // open stands in only while no list has been read. The end of a save clears only the draft that started it.
-        <LessonDialog key={recording.id} campaignId={recording.campaignId} frozen={status === "finished"}
+        <LessonDialog key={recording.id} campaignId={recording.campaignId} access={askAccess} frozen={status === "finished"}
           ask={(Array.isArray(asksState.data) ? (asksState.data as CampaignAsk[]).find((ask) => ask.id === recording.ask.id) : undefined) ?? recording.ask}
           onClose={() => setRecording((now) => (now?.id === recording.id ? null : now))}
           onRecorded={() => setRecording((now) => (now?.id === recording.id ? null : now))} /* a successful write already refreshes the shared reads */
           onReread={() => void refreshAsks()} />
       )}
       {asking && (
-        <AskDialog key={asking.id} campaignId={asking.campaignId} role={asking.role} verifier={asking.verifier} selectedEvidence={asking.evidence}
+        <AskDialog key={asking.id} campaignId={asking.campaignId} access={askAccess} role={asking.role} verifier={asking.verifier} selectedEvidence={asking.evidence}
           repository={showRepository ? shown : null} frozen={status === "finished"}
           unavailable={asking.role === "supervisor" && canAsk && !supervisorBound ? UNKNOWN_SUPERVISOR
             : asking.role === "verifier" && canAsk && !verifiers.some((v) => v.memberId === asking.verifier?.memberId) ? UNKNOWN_VERIFIER : null}

@@ -20,6 +20,8 @@ import type { CCSession } from './types'
 import type { InstanceIdentity } from '@/types/status'
 import { credentialFor, storedCredential } from '@/lib/authHeaders'
 import { useDirectorCredential } from '@/features/auth/usePermissions'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 
 interface KillSessionDialogProps {
   open: boolean
@@ -38,6 +40,7 @@ export function KillSessionDialog({
   onKilled,
   instance,
 }: KillSessionDialogProps) {
+  const access = useTeamAction('any_user')
   const [cleanupWorktree, setCleanupWorktree] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -45,7 +48,7 @@ export function KillSessionDialog({
   const directorCredential = useDirectorCredential()
 
   async function handleKill() {
-    if (!session) return
+    if (!session || !access.isAllowed()) return
     const typedKey = operatorTokenInput.trim()
     const credential = storedCredential() ?? (typedKey ? credentialFor(typedKey) : null)
     if (!credential) {
@@ -138,6 +141,7 @@ export function KillSessionDialog({
           <p className="text-sm text-destructive">{error}</p>
         )}
 
+        <ReadOnlyNotice id={access.id} reason={access.reason} />
         <DialogFooter>
           <Button
             variant="outline"
@@ -150,6 +154,7 @@ export function KillSessionDialog({
             variant="destructive"
             onClick={handleKill}
             disabled={submitting}
+            {...access.aria}
           >
             {submitting ? 'Killing...' : 'Kill'}
           </Button>

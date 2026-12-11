@@ -111,7 +111,7 @@ function CampaignLine({ row, scopeId, onChanged }: { row: CampaignRow; scopeId: 
           {kind} · {live ? 'started' : 'finished'} {formatServerTime(live ? row.started_at : row.finished_at ?? row.started_at, { dateStyle: 'medium' })}
         </span>
         {row.status === 'active' && row.team && (
-          <span className="mt-1 block"><CampaignAdjustStart teamId={row.team.id} startedAt={row.started_at} onChanged={onChanged} /></span>
+          <div className="mt-1"><CampaignAdjustStart teamId={row.team.id} startedAt={row.started_at} onChanged={onChanged} /></div>
         )}
       </th>
       <td className={CELL} data-l="Status">
