@@ -10,9 +10,11 @@ import type { AuthStatus, UserIdentity } from './types'
 // #2220 (V1 review 1038): `credential` names the exact credential held, so replacing one of the same kind is a change;
 // `known` is whether the permissions read for that credential has finished and succeeded. Until then nothing is known.
 // #2221: `statusFailed` is whether the first /auth/status read ended with an error or a malformed reply. An answer sets `status`.
+// `identityReadFinished` also covers an error or unusable identity for the current credential.
 type AuthState = {
   status: AuthStatus | null; me: UserIdentity | null; session: boolean; key: boolean; credential: string | null; known: boolean
   statusFailed: boolean
+  identityReadFinished: boolean
 }
 
 function heldCredential(): string | null {
@@ -23,7 +25,7 @@ function heldCredential(): string | null {
 function initialState(): AuthState {
   return {
     status: null, me: null, session: getUserSession() !== null, key: getOperatorToken() !== null,
-    credential: heldCredential(), known: false, statusFailed: false,
+    credential: heldCredential(), known: false, statusFailed: false, identityReadFinished: false,
   }
 }
 
@@ -41,7 +43,7 @@ export function refreshCredentials(): void {
   const key = getOperatorToken() !== null
   const credential = heldCredential()
   // A different credential (even of the same kind) makes the identity unknown until it is read for that credential.
-  update({ session, key, credential, ...(credential !== state.credential ? { me: null, known: false } : {}) })
+  update({ session, key, credential, ...(credential !== state.credential ? { me: null, known: false, identityReadFinished: false } : {}) })
 }
 
 /** Take a fresh /auth/status: a session from when sign-in was on is never sent to a factory that has it off. */
@@ -97,10 +99,10 @@ async function readAuth(withStatus: boolean): Promise<void> {
   if (credential === null) { update({ me: null, known: true }); return }
   try {
     const me = await fetchMe()
-    if (state.credential === credential) update({ me, known: true })
+    if (state.credential === credential) update({ me, known: true, identityReadFinished: true })
   } catch (error) {
     countOwnRefusal(error)
-    if (state.credential === credential) update({ me: null })
+    if (state.credential === credential) update({ me: null, identityReadFinished: true })
   }
 }
 

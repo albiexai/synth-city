@@ -19,19 +19,19 @@ const READS = ['projects', 'agent-teams/presets', 'providers']
 let sent: string[] = []
 type Answer = { status?: number; body?: unknown } | Promise<{ status?: number; body?: unknown }>
 
-function fakeFetch(statusAnswer: () => Answer, role: 'admin' | 'member' = 'admin', identity?: Promise<void>) {
+function identity(role: 'admin' | 'member'): Answer {
+  return { body: { user_id: 1, github_login: 'fixture', display_name: 'Fixture',
+    role, credential: 'session', directed_preset_ids: [], github_avatar_url: null } }
+}
+
+function fakeFetch(statusAnswer: () => Answer, meAnswer: () => Answer = () => identity('admin')) {
   sent = []
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'http://fixture.test').pathname.replace(/^\/api\/v1\//, '')
     sent.push(path)
-    if (path === 'auth/status') {
-      const { status = 200, body = {} } = await statusAnswer()
+    if (path === 'auth/status' || path === 'auth/me') {
+      const { status = 200, body = {} } = await (path === 'auth/status' ? statusAnswer() : meAnswer())
       return jsonResponse(body, status)
-    }
-    if (path === 'auth/me') {
-      await identity
-      return jsonResponse({ user_id: 1, github_login: 'fixture', display_name: 'Fixture',
-        role, credential: 'session', directed_preset_ids: [], github_avatar_url: null })
     }
     return jsonResponse(path === 'projects' ? { projects: [] } : path === 'agent-teams/presets' ? { presets: [] } : { providers: [] })
   }))
@@ -84,9 +84,9 @@ describe('the app-wide reads and the first /auth/status', () => {
 
   it.each(['admin', 'member'] as const)('waits for the session role before reading projects (%s)', async (role) => {
     let finishIdentity!: () => void
-    const identity = new Promise<void>((resolve) => { finishIdentity = resolve })
+    const pendingIdentity = new Promise<void>((resolve) => { finishIdentity = resolve })
     setUserSession('sess-1')
-    fakeFetch(status(true), role, identity)
+    fakeFetch(status(true), async () => { await pendingIdentity; return identity(role) })
     renderProviders()
     await settle()
     expect(sent).toContain('auth/me')
@@ -94,6 +94,48 @@ describe('the app-wide reads and the first /auth/status', () => {
     finishIdentity()
     await settle()
     expect(reads()).toEqual(role === 'admin' ? [...READS].sort() : ['agent-teams/presets', 'providers'])
+  })
+
+  it.each([
+    ['fails', { status: 503, body: { detail: 'fixture unavailable' } }],
+    ['is malformed', { body: { role: 'member', directed_preset_ids: 'unknown' } }],
+  ])('reads projects when the completed session identity %s', async (_name, answer) => {
+    let finishIdentity!: (response: Awaited<Answer>) => void
+    const pendingIdentity = new Promise<Awaited<Answer>>((resolve) => { finishIdentity = resolve })
+    setUserSession('sess-1')
+    fakeFetch(status(true), () => pendingIdentity)
+    renderProviders()
+    await settle()
+    expect(sent).toContain('auth/me')
+    expect(reads()).toEqual(['agent-teams/presets', 'providers'])
+    finishIdentity(answer)
+    await settle()
+    expect(reads()).toEqual([...READS].sort())
+  })
+
+  it('holds a new session’s projects read while its own role is pending after an earlier identity failure', async () => {
+    let finishNext!: () => void
+    const nextIdentity = new Promise<void>((resolve) => { finishNext = resolve })
+    const me = vi.fn<() => Answer>()
+      .mockReturnValueOnce({ status: 503, body: { detail: 'fixture unavailable' } })
+      .mockImplementation(async () => { await nextIdentity; return identity('member') })
+    setUserSession('sess-1')
+    fakeFetch(status(true), me)
+    const first = renderProviders()
+    await settle()
+    expect(reads()).toContain('projects')
+    first.unmount()
+
+    sent = []
+    signedIn('sess-2')
+    refreshCredentials()
+    renderProviders()
+    await settle()
+    expect(sent).toContain('auth/me')
+    expect(reads()).not.toContain('projects')
+    finishNext()
+    await settle()
+    expect(reads()).not.toContain('projects')
   })
 
   it('no read starts before the first status ends, and with sign-in off they start when it does', async () => {

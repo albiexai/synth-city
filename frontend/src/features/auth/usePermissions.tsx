@@ -93,14 +93,16 @@ export function usePermissions(): Permissions {
 /** Background admin reads hold during sign-in discovery and for known members. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function useAdminReadAccess(): boolean {
-  const { status, statusFailed, session, key, me } = useAuthState()
+  const { status, statusFailed, session, key, me, identityReadFinished } = useAuthState()
   const needsStatus = status === null && !statusFailed
   useEffect(() => {
     if (needsStatus) void requestAuthRefresh('credential')
   }, [needsStatus])
   if (status === null) return statusFailed // #2221: let the reads answer when the first status is unavailable.
   if (!status.signin_enabled) return true
-  return session ? usable(me) && me.role === 'admin' : key
+  if (!session) return key
+  // Let the server answer after an identity read finishes without a usable role.
+  return usable(me) ? me.role === 'admin' : identityReadFinished
 }
 
 /** The credential this tab holds now, for UI logic: the session first, else the Director key, else none (R1). */

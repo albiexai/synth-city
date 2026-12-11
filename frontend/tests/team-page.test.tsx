@@ -205,6 +205,27 @@ describe('Teams action permissions', () => {
     await waitFor(() => expect(fetchProviderLaunchOptions).toHaveBeenCalled())
   })
 
+  it.each([
+    ['fails', () => jsonResponse({ detail: 'fixture unavailable' }, 503)],
+    ['is malformed', () => jsonResponse({ role: 'member', directed_preset_ids: 'unknown' })],
+  ])('reads Teams launch options when the completed session identity %s', async (_name, identityReply) => {
+    clearOperatorToken()
+    setUserSession('fixture-session')
+    resetAuthState()
+    let finishIdentity!: (answer: Response) => void
+    const pendingIdentity = new Promise<Response>((resolve) => { finishIdentity = resolve })
+    fixtureFetch((path) => {
+      if (path === 'auth/status') return jsonResponse({ signin_enabled: true, device_flow_enabled: false })
+      if (path === 'auth/me') return pendingIdentity
+      return jsonResponse({ detail: 'fixture' }, 404)
+    })
+    open('/teams/1?tab=roster', true)
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/auth/me'))).toBe(true))
+    expect(fetchProviderLaunchOptions).not.toHaveBeenCalled()
+    finishIdentity(identityReply())
+    await waitFor(() => expect(fetchProviderLaunchOptions).toHaveBeenCalled())
+  })
+
   it('lets a member Director edit this team but describes and blocks team deletion', async () => {
     const user = userEvent.setup()
     signIn('member', true)
