@@ -1,3 +1,5 @@
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { useTeamAction } from './teamActionPermissions'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertCircle, GitPullRequest, RotateCcw, XCircle } from 'lucide-react'
 import { formatServerTime } from '@/lib/serverTime'
@@ -124,6 +126,7 @@ function safeEvidenceLinks(evidence?: Record<string, unknown> | null) {
 /** The recovery and remedy actions for one work item. Moved from the Autonomy tab dialog. */
 export function WorkItemActions({
   item,
+  presetId,
   scope,
   ownerActivity,
   ownerName,
@@ -138,6 +141,7 @@ export function WorkItemActions({
   hideSummary = false,
 }: {
   item: GithubWorkItem
+  presetId?: number
   scope?: TeamGithubScope
   ownerActivity?: AgentActivityObservation
   ownerName?: string
@@ -157,6 +161,10 @@ export function WorkItemActions({
     reassignToSlotId?: number
   ) => Promise<string | undefined>
 }) {
+  const director = useTeamAction('team_director', presetId ?? scope?.preset_id)
+  // Reclaiming a lease needs the admin-only lease read as well as the team's write permission.
+  const workspaceRead = useTeamAction('admin')
+  const workspacePermission = director.allowed ? workspaceRead : director
   const [loadingRevisions, setLoadingRevisions] = useState(false)
   const [revisions, setRevisions] = useState<GithubScopeRevision[]>([])
   const [revisionError, setRevisionError] = useState<string | null>(null)
@@ -235,12 +243,13 @@ export function WorkItemActions({
   }
 
   const inspectWorkspace = async () => {
-    if (!item) return
+    if (!item || !director.isAllowed() || !workspaceRead.isAllowed()) return
     setWorkspaceLoading(true)
     setErrorMessage(null)
     try {
       const response = await onFetchWorkspaces(item.scope_id)
       const workspace = response.workspaces.find((candidate) => candidate.leased_item_id === item.id)
+      if (!director.isAllowed() || !workspaceRead.isAllowed()) return
       if (!workspace?.leased_at) throw new Error('No current lease was found for this work item.')
       setOperatorAction({ kind: 'force_release', workspace })
     } catch (error) {
@@ -251,7 +260,8 @@ export function WorkItemActions({
   }
 
   const submitOperatorAction = async () => {
-    if (!item || !operatorAction) return
+    if (!item || !operatorAction || !director.isAllowed()) return
+    if (operatorAction.kind === 'force_release' && !workspaceRead.isAllowed()) return
     if (['abandon', 'cancel_revision', 'force_release'].includes(operatorAction.kind) && !actionReason.trim()) {
       setErrorMessage('Enter a reason before continuing.')
       return
@@ -284,6 +294,7 @@ export function WorkItemActions({
 
   return (
     <div className="space-y-4 wrap-break-word [&_dd]:min-w-0 [&_dd]:wrap-anywhere" aria-label="Item actions">
+      <ReadOnlyNotice {...director} />
               {attention && (
                 <section className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-4" aria-label="Your action needed">
                   <h3 className="font-medium">{attention.label}</h3>
@@ -449,26 +460,27 @@ export function WorkItemActions({
                         <Button
                           variant="destructive"
                           size="sm"
-                          disabled={!sameAttempt || item.dispatch_status !== 'escalated'}
+                          disabled={director.allowed && (!sameAttempt || item.dispatch_status !== 'escalated')}
+                          {...director.aria}
                           title={!sameAttempt || item.dispatch_status !== 'escalated' ? 'This request is no longer current.' : undefined}
-                          onClick={() => setOperatorAction({ kind: 'cancel_request', revision })}
+                          onClick={() => director.run(() => setOperatorAction({ kind: 'cancel_request', revision }))}
                         >
                           <XCircle className="mr-2 h-4 w-4" />
                           Cancel request #{approval.id}
                         </Button>
                       )}
                       {revision.recovery_checkpoint_stage === 'decision_hold' && (
-                        <Button variant="outline" size="sm" disabled={!decisionReleaseEligible} title={decisionReleaseEligible ? 'Recovery is paused. Release opens a time-limited window for the Leader to decide.' : 'This decision hold is no longer releasable.'} onClick={() => setOperatorAction({ kind: 'release_decision', revision })}>
+                        <Button variant="outline" size="sm" disabled={director.allowed && !decisionReleaseEligible} title={decisionReleaseEligible ? 'Recovery is paused. Release opens a time-limited window for the Leader to decide.' : 'This decision hold is no longer releasable.'} {...director.aria} onClick={() => director.run(() => setOperatorAction({ kind: 'release_decision', revision }))}>
                           Release decision hold
                         </Button>
                       )}
                       {revision.recovery_checkpoint_stage === 'ack_hold' && (
-                        <Button variant="outline" size="sm" disabled={!acknowledgementReleaseEligible} title={acknowledgementReleaseEligible ? 'Recovery is paused. Release opens a time-limited window for the owner to acknowledge.' : 'This acknowledgement hold is no longer releasable.'} onClick={() => setOperatorAction({ kind: 'release_ack', revision })}>
+                        <Button variant="outline" size="sm" disabled={director.allowed && !acknowledgementReleaseEligible} title={acknowledgementReleaseEligible ? 'Recovery is paused. Release opens a time-limited window for the owner to acknowledge.' : 'This acknowledgement hold is no longer releasable.'} {...director.aria} onClick={() => director.run(() => setOperatorAction({ kind: 'release_ack', revision }))}>
                           Release acknowledgement hold
                         </Button>
                       )}
                       {revision.status === 'active' && (
-                        <Button variant="destructive" size="sm" disabled={!activeCancellationEligible} title={!activeCancellationEligible ? 'This revision is no longer the active dispatched attempt.' : undefined} onClick={() => setOperatorAction({ kind: 'cancel_revision', revision })}>
+                        <Button variant="destructive" size="sm" disabled={director.allowed && !activeCancellationEligible} title={!activeCancellationEligible ? 'This revision is no longer the active dispatched attempt.' : undefined} {...director.aria} onClick={() => director.run(() => setOperatorAction({ kind: 'cancel_revision', revision }))}>
                           Cancel active revision
                         </Button>
                       )}
@@ -479,33 +491,34 @@ export function WorkItemActions({
               <section className="space-y-3 rounded-lg border p-4" aria-labelledby="operator-actions-title">
                 <div>
                   <h3 id="operator-actions-title" className="font-semibold">Director remedies</h3>
+                  {item.workspace_path && director.allowed && <ReadOnlyNotice {...workspaceRead} />}
                   <p className="text-sm text-muted-foreground">Only remedies valid for this state appear. Synth City checks current authority before changing the issue.</p>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {item.escalation_reason === 'prepared_owner_unavailable' && (
-                    <Button variant="outline" size="sm" onClick={() => setOperatorAction({ kind: 'resume' })}>
+                    <Button variant="outline" size="sm" {...director.aria} onClick={() => director.run(() => setOperatorAction({ kind: 'resume' }))}>
                       Resume prepared attempt
                     </Button>
                   )}
                   {['ready_for_review', 'awaiting_human_review', 'dispatched', 'verifying'].includes(item.dispatch_status) && (
-                    <Button variant="outline" size="sm" onClick={() => setOperatorAction({ kind: 'abandon' })}>
+                    <Button variant="outline" size="sm" {...director.aria} onClick={() => director.run(() => setOperatorAction({ kind: 'abandon' }))}>
                       Abandon work item
                     </Button>
                   )}
                   {item.workspace_path && (
-                    <Button variant="destructive" size="sm" title="Reclaim the leased worktree if the owner is gone; this may discard unpushed work." disabled={workspaceLoading} onClick={() => void inspectWorkspace()}>
+                    <Button variant="destructive" size="sm" title="Reclaim the leased worktree if the owner is gone; this may discard unpushed work." disabled={workspaceLoading && workspacePermission.allowed} {...workspacePermission.aria} onClick={() => workspacePermission.run(() => void inspectWorkspace())}>
                       {workspaceLoading ? 'Checking lease…' : 'Force-release workspace…'}
                     </Button>
                   )}
                 </div>
               </section>
       {onRetry && item.retry_allowed && (
-        <Button onClick={() => onRetry(item)}>
+        <Button {...director.aria} onClick={() => director.run(() => onRetry(item))}>
           <RotateCcw className="mr-2 h-4 w-4" />
           Retry
         </Button>
       )}
-            <AlertDialog open={operatorAction !== null} onOpenChange={(next) => { if (!next) { setOperatorAction(null); setActionReason('') } }}>
+            <AlertDialog open={operatorAction !== null && director.allowed && (operatorAction.kind !== 'force_release' || workspaceRead.allowed)} onOpenChange={(next) => { if (!next) { setOperatorAction(null); setActionReason('') } }}>
               <AlertDialogContent>
                 <AlertDialogHeader>
                   <AlertDialogTitle>

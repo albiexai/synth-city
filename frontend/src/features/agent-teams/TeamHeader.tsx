@@ -1,12 +1,14 @@
 import { useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { Edit, Play, Zap } from 'lucide-react'
+import { Copy, Edit, Play, Zap } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { anchor } from '@/features/factory/components/styles'
 import { useObservation } from '@/features/factory/reads'
 import type { WorkListResponse } from '@/types/factory'
 import type { AgentTeamPreset, AgentTeamSummary, TeamGithubScopeListResponse } from '@/types/agentTeams'
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { useTeamAction } from './teamActionPermissions'
 import { DispatchPauseNotice } from './DispatchPauseNotice'
 import { autonomousLeaderSlotId } from './leaderSlot'
 import { SupervisorBindingDialog } from './SupervisorBindingDialog'
@@ -20,6 +22,7 @@ import { directorActorLabel, directorDate, type DirectorRead } from './useTeamDi
 export function TeamHeader({
   preset,
   onEdit,
+  onDuplicate,
   onPlan,
   planDisabled,
   onAutonomy,
@@ -27,12 +30,15 @@ export function TeamHeader({
 }: {
   preset: AgentTeamPreset
   onEdit: () => void
+  onDuplicate: () => void
   onPlan: () => void
   planDisabled: boolean
   // Opens the Autonomy tab at the existing switch. The switch itself stays there.
   onAutonomy: () => void
   directorRead?: Pick<DirectorRead, 'listing' | 'users'>
 }) {
+  const director = useTeamAction('team_director', preset.id)
+  const duplicate = useTeamAction('any_user')
   const { search } = useLocation()
   const summaryRead = useObservation<AgentTeamSummary>(`agent-teams/presets/${preset.id}/summary`)
   const summary = summaryRead.data
@@ -62,20 +68,27 @@ export function TeamHeader({
           </span>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" onClick={onAutonomy}>
+          <Button variant="outline" {...director.aria} onClick={() => director.run(onAutonomy)}>
             <Zap className="mr-2 h-4 w-4" />
             {preset.autonomy_enabled ? 'Turn off autonomy' : 'Turn on autonomy'}
           </Button>
-          <Button onClick={onPlan} disabled={planDisabled}>
+          <Button {...director.aria} onClick={() => director.run(onPlan)} disabled={planDisabled && director.allowed}>
             <Play className="mr-2 h-4 w-4" />
             Plan launch
           </Button>
-          <Button variant="outline" onClick={onEdit}>
+          <Button variant="outline" {...director.aria} onClick={() => director.run(onEdit)}>
             <Edit className="mr-2 h-4 w-4" />
             Edit team
           </Button>
+          {!director.allowed && duplicate.allowed && (
+            <Button variant="outline" onClick={() => duplicate.run(onDuplicate)}>
+              <Copy className="mr-2 h-4 w-4" />
+              Duplicate team
+            </Button>
+          )}
         </div>
       </div>
+      <ReadOnlyNotice {...director} />
       <DispatchPauseNotice pause={preset} />
       {preset.description && <p className="text-muted-foreground">{preset.description}</p>}
       <dl className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
@@ -93,10 +106,14 @@ export function TeamHeader({
               size="sm"
               className="h-auto p-0"
               aria-label={`Edit supervisor binding for ${preset.name}`}
-              onClick={() => setSupervisorOpen(true)}
+              {...director.aria}
+              onClick={() => director.run(() => setSupervisorOpen(true))}
             >
               Edit
             </Button>
+            {!director.allowed && <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setSupervisorOpen(true)}>
+              View supervisor history
+            </Button>}
             <SupervisorBindingDialog
               presetId={preset.id}
               presetName={preset.name}

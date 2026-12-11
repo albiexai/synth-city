@@ -39,8 +39,9 @@ const OFF = { body: { signin_enabled: false, device_flow_enabled: false } }
 const ME = { user_id: 7, github_login: 'mpatel', display_name: 'M Patel', role: 'member', credential: 'session', directed_preset_ids: [], github_avatar_url: null }
 const pending = 'synthCitySigninPending'
 
-function Where() {
+function Where({ onVisit }: { onVisit?: (path: string) => void } = {}) {
   const location = useLocation()
+  useEffect(() => { onVisit?.(`${location.pathname}${location.search}`) }, [location, onVisit])
   return <output data-testid="where">{`${location.pathname}${location.search}`}</output>
 }
 function Gate() { useSessionGate(); return null }
@@ -150,13 +151,13 @@ describe('the GitHub callback', () => {
   })
 })
 
-function renderAt(path: string, routes: React.ReactNode = <Route path="*" element={<Where />} />) {
+function renderAt(path: string, routes: React.ReactNode = <Route path="*" element={<Where />} />, onSignInVisit?: (path: string) => void) {
   return render(
     <MemoryRouter initialEntries={[path]}>
       <Gate />
       <SessionHeader />
       <Routes>
-        <Route path="/sign-in" element={<><SignInPage /><Where /></>} />
+        <Route path="/sign-in" element={<><SignInPage /><Where onVisit={onSignInVisit} /></>} />
         {routes}
       </Routes>
     </MemoryRouter>,
@@ -231,13 +232,15 @@ describe('the session gate and the header', () => {
     await waitFor(() => expect(where()).toBe('/work'))
   })
 
-  it('the emergency key: chosen on the sign-in page, sent on reads with sign-in on, shown in the header, forgettable', async () => {
+  it('test_forget_key_sends_no_key_afterwards', async () => {
     fakeBackend({
       'auth/status': ON,
+      'fixture/public': { body: {} },
       'auth/me': (call) => call.headers['x-synth-city-operator-token'] === 'good-key'
         ? { body: { ...ME, credential: 'emergency_key', role: 'admin' } } : { status: 401, body: { detail: 'operator_token_invalid' } },
     })
-    renderAt('/sign-in?returnTo=%2Fwork')
+    const visited: string[] = []
+    renderAt('/sign-in?returnTo=%2Fwork', undefined, (path) => visited.push(path))
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Use the emergency key' }))
     await user.type(keyField(), 'bad-key')
@@ -249,9 +252,27 @@ describe('the session gate and the header', () => {
     await user.click(screen.getByRole('button', { name: 'Use key' }))
     await waitFor(() => expect(where()).toBe('/work'))
     expect(screen.getByRole('group', { name: 'Using the emergency key' })).toHaveTextContent('Emergency key · actions audited as such')
+    const forgetAt = calls.length
+    visited.length = 0
     await user.click(screen.getByRole('button', { name: 'Forget key' }))
     await waitFor(() => expect(where()).toBe('/sign-in?returnTo=%2Fwork'))
     expect(getOperatorToken()).toBeNull()
+    await apiClient('fixture/public')
+    expect(calls.at(-1)?.path).toBe('fixture/public')
+    expect(calls.at(-1)?.headers['x-synth-city-operator-token']).toBeUndefined()
+    expect(calls.slice(forgetAt).every((call) => call.method === 'GET')).toBe(true)
+    expect(visited).toEqual(['/sign-in?returnTo=%2Fwork'])
+  })
+
+  it('test_forget_key_absent_when_signin_off', async () => {
+    setOperatorToken('stored-key')
+    resetAuthState()
+    fakeBackend({ 'auth/status': OFF })
+    renderAt('/work')
+    await waitFor(() => expect(calls.filter(({ path }) => path === 'auth/status')).toHaveLength(1))
+    expect(screen.queryByRole('button', { name: 'Forget key' })).not.toBeInTheDocument()
+    expect(getOperatorToken()).toBe('stored-key')
+    clearOperatorToken()
   })
 })
 

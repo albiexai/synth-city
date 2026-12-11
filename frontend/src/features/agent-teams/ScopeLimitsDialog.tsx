@@ -1,3 +1,5 @@
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { useTeamAction } from './teamActionPermissions'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -51,6 +53,7 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
   refresh: () => Promise<void>
   onReturnFocus: () => void
 }) {
+  const director = useTeamAction('team_director', scope.preset_id)
   const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow('to read or change repository limits')
   const [definitions, setDefinitions] = useState<Record<string, ScopeSettingDefinition>>({})
   const [history, setHistory] = useState<ScopeSettingsHistoryEntry[]>([])
@@ -139,6 +142,7 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
   const range = definitions.max_item_effort_minutes
   const min = range?.minimum, max = range?.maximum
   const submit = async () => {
+    if (!director.isAllowed()) return
     const update: TeamGithubScopeUpdate = {}
     const value = Number(minutes)
     setError(null)
@@ -188,7 +192,10 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
     const mine = session.current
     setSaving(true)
     try {
-      await withOperatorToken((token) => updateTeamGithubScope(scope.id, update, token))
+      await withOperatorToken((token) => {
+        director.assertAllowed()
+        return updateTeamGithubScope(scope.id, update, token)
+      })
       await refresh()
       if (mine !== session.current) return
       setDraft({ reason: '' })
@@ -217,18 +224,18 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
             <Label htmlFor="limits-label">Review hold label</Label>
             <Input id="limits-label" value={label} disabled={clear || saving} onChange={(event) => setDraft((current) => ({ ...current, label: event.target.value, clear: false }))} />
             <div className="flex items-center gap-2 text-sm">
-              <Checkbox id="limits-clear" checked={clear} disabled={saving} onCheckedChange={(checked) => setDraft((current) => ({ ...current, clear: checked === true }))} />
+              <Checkbox id="limits-clear" checked={clear} disabled={saving || !director.allowed} onCheckedChange={(checked) => setDraft((current) => ({ ...current, clear: checked === true }))} />
               <Label htmlFor="limits-clear" className="font-normal">No hold label (clear it)</Label>
             </div>
           </div>
           <div className="grid gap-2">
             <Label htmlFor="limits-minutes">Effort ceiling (minutes)</Label>
-            <Input id="limits-minutes" inputMode="numeric" value={minutes} disabled={saving} onChange={(event) => setDraft((current) => ({ ...current, minutes: event.target.value }))} />
+            <Input id="limits-minutes" inputMode="numeric" value={minutes} disabled={saving || !director.allowed} onChange={(event) => setDraft((current) => ({ ...current, minutes: event.target.value }))} />
             {range && <p className="text-xs text-muted-foreground">Whole minutes, {min} to {max} minutes{range.default !== undefined && `, default ${String(range.default)}`}.</p>}
           </div>
           {definitions.initial_paths_required?.type === 'boolean' && (
             <div className="flex items-center gap-2 text-sm">
-              <Checkbox id="limits-require-paths" checked={requirePaths} disabled={saving}
+              <Checkbox id="limits-require-paths" checked={requirePaths} disabled={saving || !director.allowed}
                 onCheckedChange={(checked) => setDraft((current) => ({ ...current, requirePaths: checked === true }))} />
               <Label htmlFor="limits-require-paths">Require paths in the first plan</Label>
             </div>
@@ -236,7 +243,7 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
           {bounds.map(({ key, value, definition }) => (
             <div key={key} className="grid gap-2">
               <Label htmlFor={`limits-${key}`}>{NAMES[key]}</Label>
-              <Input id={`limits-${key}`} inputMode="numeric" value={value} disabled={saving}
+              <Input id={`limits-${key}`} inputMode="numeric" value={value} disabled={saving || !director.allowed}
                 onChange={(event) => setDraft((current) => ({
                   ...current, bounds: { ...current.bounds, [key]: event.target.value }, confirm: '',
                 }))} />
@@ -248,7 +255,7 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
               <legend className="mb-2 text-sm font-medium">Continuation reasons</legend>
               {reasonChoices.map((choice) => (
                 <div className="flex items-center gap-2" key={choice}>
-                  <Checkbox id={`limits-reason-${choice}`} checked={selectedReasons.includes(choice)} disabled={saving}
+                  <Checkbox id={`limits-reason-${choice}`} checked={selectedReasons.includes(choice)} disabled={saving || !director.allowed}
                     onCheckedChange={(checked) => setDraft((current) => ({
                       ...current, confirm: '', continuationReasons: checked === true
                         ? [...selectedReasons, choice] : selectedReasons.filter((reason) => reason !== choice),
@@ -262,7 +269,7 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
             <fieldset className="grid gap-2">
               <legend className="mb-2 text-sm font-medium">Verifier eligibility</legend>
               <div className="flex items-center gap-2">
-                <Checkbox id="limits-default-roles" checked={roleText === null} disabled={saving}
+                <Checkbox id="limits-default-roles" checked={roleText === null} disabled={saving || !director.allowed}
                   onCheckedChange={(checked) => setDraft((current) => ({
                     ...current, confirm: '', roles: checked === true ? null : defaultHeadRoles.join(', '),
                   }))} />
@@ -273,7 +280,7 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
               ) : (
                 <div className="grid gap-2">
                   <Label htmlFor="limits-verifier-roles">Verifier roles</Label>
-                  <Input id="limits-verifier-roles" value={roleText} disabled={saving} aria-describedby="limits-role-description"
+                  <Input id="limits-verifier-roles" value={roleText} disabled={saving || !director.allowed} aria-describedby="limits-role-description"
                     onChange={(event) => setDraft((current) => ({ ...current, roles: event.target.value, confirm: '' }))} />
                   <p id="limits-role-description" className="text-xs text-muted-foreground">Separate roles with commas. Leave blank to disable both verdict paths.</p>
                 </div>
@@ -290,15 +297,16 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
                 {rolesWiden && <li>Allows more roles to record verdicts on at least one review path.</li>}
               </ul>
               <Label htmlFor="limits-confirm">Type {SAFETY_CONFIRMATION} to confirm</Label>
-              <Input id="limits-confirm" value={draft.confirm ?? ''} disabled={saving}
+              <Input id="limits-confirm" value={draft.confirm ?? ''} disabled={saving || !director.allowed}
                 onChange={(event) => setDraft((current) => ({ ...current, confirm: event.target.value }))} />
             </div>
           )}
           <div className="grid gap-2">
             <Label htmlFor="limits-reason">Reason (optional)</Label>
-            <Input id="limits-reason" maxLength={1000} value={reason} disabled={saving} onChange={(event) => setDraft((current) => ({ ...current, reason: event.target.value }))} />
+            <Input id="limits-reason" maxLength={1000} value={reason} disabled={saving || !director.allowed} onChange={(event) => setDraft((current) => ({ ...current, reason: event.target.value }))} />
           </div>
-          <Button onClick={() => void submit()} disabled={saving || !range}>Save</Button>
+          <ReadOnlyNotice {...director} />
+          <Button {...director.aria} onClick={() => director.run(() => void submit())} disabled={director.allowed && (saving || !range)}>Save</Button>
         </div>
         <section aria-label="History" className="space-y-2">
           <h4 className="text-sm font-semibold">History</h4>

@@ -10,12 +10,16 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AgentTeamsPage } from "../src/features/agent-teams/AgentTeamsPage";
+import { runTeamActionWithCredential } from "../src/features/agent-teams/teamActionPermissions";
+import * as permissionsModule from "../src/features/auth/usePermissions";
+import type { DirectorCredential } from "../src/lib/authHeaders";
 import {
   fetchAgentTeamPresets,
   fetchTeamGithubScopes,
   fetchGithubWorkItems,
   launchAgentTeam,
   planAgentTeamLaunch,
+  updateAgentTeamPreset,
 } from "../src/features/agent-teams/api";
 import {
   clearOperatorToken,
@@ -43,6 +47,7 @@ vi.mock("../src/features/agent-teams/api", async (importOriginal) => {
     fetchAgentTeamActivity: vi.fn().mockImplementation(async (presetId: number) => ({ preset_id: presetId, slots: [], valid_until: new Date(Date.now() + 15000).toISOString() })),
     planAgentTeamLaunch: vi.fn(),
     launchAgentTeam: vi.fn(),
+    updateAgentTeamPreset: vi.fn(),
   };
 });
 
@@ -253,6 +258,85 @@ describe("Autonomy refresh and recurring polling", () => { // invariant
     expect(panel().getByText(/^1 item ·/)).toBeInTheDocument();
     expect(freshness()).toBe(currentFreshness);
   });
+});
+
+describe("AgentTeamsPage credential permission checks", () => {
+  const credential = { kind: "key", token: "fixture-director-key" } as const;
+
+  it("denies permission before opening the credential prompt", async () => {
+    const request = vi.fn(async () => credential);
+    const assertCurrentTeam = vi.fn();
+    const refused = new Error("You are not a Director of this team.");
+    const permission = { assertAllowed: () => { throw refused; } };
+
+    const write = vi.fn();
+    await expect(runTeamActionWithCredential(request, write, assertCurrentTeam, permission)).rejects.toBe(refused);
+    expect(assertCurrentTeam).toHaveBeenCalledOnce();
+    expect(request).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("denies a write when directorship changes during the credential prompt", async () => {
+    let finishPrompt!: (value: DirectorCredential) => void;
+    const prompt = new Promise<DirectorCredential>((resolve) => { finishPrompt = resolve; });
+    const request = vi.fn(() => prompt);
+    const assertCurrentTeam = vi.fn();
+    const write = vi.fn();
+    const refused = new Error("You are not a Director of this team.");
+    let directs = true;
+    const permission = { assertAllowed: () => { if (!directs) throw refused; } };
+
+    const pending = runTeamActionWithCredential(request, write, assertCurrentTeam, permission);
+    expect(request).toHaveBeenCalledOnce();
+    directs = false;
+    finishPrompt(credential);
+    await expect(pending).rejects.toBe(refused);
+    expect(assertCurrentTeam).toHaveBeenCalledTimes(2);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("blocks saving a team when the page loses directorship while the key prompt is open", async () => {
+    let directs = true;
+    const refusal = "You are not a Director of this team.";
+    const usePermissions = permissionsModule.usePermissions;
+    const readPermissions = vi.spyOn(permissionsModule, "usePermissions").mockImplementation(() => {
+      const current = usePermissions();
+      const whyNot: typeof current.whyNot = (holder) => {
+        if (holder === "team_director") return directs ? null : refusal;
+        if (holder === "admin" || holder === "settings") return "Only an admin can do this.";
+        return null;
+      };
+      return { ...current, mode: "session", role: "member", whyNot, canAct: (holder, teamId) => whyNot(holder, teamId) === null };
+    });
+    vi.mocked(updateAgentTeamPreset).mockResolvedValue({ ...preset, name: "Renamed team" });
+    const page = () => <MemoryRouter><AgentTeamsPage /></MemoryRouter>;
+    const user = userEvent.setup();
+    const view = render(page());
+
+    try {
+      await user.click(await screen.findByRole("button", { name: "Edit team" }));
+      const name = screen.getByRole("textbox", { name: "Name", exact: true });
+      await user.clear(name);
+      await user.type(name, "Renamed team");
+      await user.click(screen.getByRole("button", { name: "Save", exact: true }));
+      const prompt = await screen.findByRole("dialog", { name: "Director key" });
+      expect(updateAgentTeamPreset).not.toHaveBeenCalled();
+
+      directs = false;
+      view.rerender(page());
+      await user.type(within(prompt).getByLabelText(/Director key/), "fixture-late-key");
+      await act(async () => { await user.click(within(prompt).getByRole("button", { name: "Use key" })); });
+
+      expect(getOperatorToken()).toBe("fixture-late-key");
+      expect(updateAgentTeamPreset).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog", { name: "Director key" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Edit team" })).toHaveAccessibleDescription(refusal);
+    } finally {
+      readPermissions.mockRestore();
+      clearOperatorToken();
+    }
+  });
+
 });
 
 describe("AgentTeamsPage launch authorization", () => { // invariant

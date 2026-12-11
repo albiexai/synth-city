@@ -4,10 +4,6 @@ import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import type { UserIdentity } from './types'
 import { refreshAuth, requestAuthRefresh, useAuthState } from './useSession'
 
-// #2220 (S3-b1b-3, step 3 plan R2, R3 and R5): one place that says what this tab may do. It gates nothing yet: S3-b2 and
-// S3-b3 ask it. While anything is unknown (loading, an error, an unparseable reply) everything is enabled, because the
-// backend decides and buttons never flash disabled.
-
 /**
  * Who may act (R5). `settings` is everyone with sign-in off and admins with sign-in on. A route's
  * `agent_or_team_director` is asked as `team_director`; with no team given that means admins only, as on the backend.
@@ -25,7 +21,7 @@ export interface Permissions {
 }
 
 const ADMIN_ONLY = 'Only an admin can do this.'
-const DIRECTORS_ONLY = 'Only a Director of this team can do this.'
+const DIRECTORS_ONLY = 'You are not a Director of this team.'
 const SIGN_IN = 'Sign in to do this.'
 
 /** An identity whose rules can be applied; anything else counts as unknown. */
@@ -92,6 +88,21 @@ export function PermissionsProvider({ children }: { children: ReactNode }) {
 // eslint-disable-next-line react-refresh/only-export-components
 export function usePermissions(): Permissions {
   return useContext(PermissionsContext)
+}
+
+/** Background admin reads hold during sign-in discovery and for known members. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function useAdminReadAccess(): boolean {
+  const { status, statusFailed, session, key, me, identityReadFinished } = useAuthState()
+  const needsStatus = status === null && !statusFailed
+  useEffect(() => {
+    if (needsStatus) void requestAuthRefresh('credential')
+  }, [needsStatus])
+  if (status === null) return statusFailed // #2221: let the reads answer when the first status is unavailable.
+  if (!status.signin_enabled) return true
+  if (!session) return key
+  // Let the server answer after an identity read finishes without a usable role.
+  return usable(me) ? me.role === 'admin' : identityReadFinished
 }
 
 /** The credential this tab holds now, for UI logic: the session first, else the Director key, else none (R1). */

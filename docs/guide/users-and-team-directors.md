@@ -28,7 +28,7 @@ With sign-in on, a page opened without a credential goes to the sign-in page.
 - **This GitHub account is not admitted** means no admin has added that account. Ask an admin to add you on the Users page. **Sign in with a different account** asks GitHub to let you pick another account.
 - **GitHub didn't answer:** try again in a minute, or use the emergency key. **Sign-in isn't set up correctly:** an admin checks the GitHub OAuth app settings; the Installation page shows what is wrong.
 
-**Use the emergency key** opens the key prompt. The emergency key is for setup and for when GitHub is unavailable, and every action taken with it is audited as the emergency key. While it is in use, the header says "Emergency key · actions audited as such", with **Forget key**. Signing in with GitHub clears a key stored in that tab. Every request carries one credential: the session or the key, never both.
+**Use the emergency key** opens the key prompt. The emergency key is for setup and for when GitHub is unavailable, and every action taken with it is audited as the emergency key. While it is in use, the header says "Emergency key · actions audited as such", with **Forget key**. Forgetting the key clears it from this browser tab and has no audit event. Signing in with GitHub clears a key stored in that tab. Every request carries one credential: the session or the key, never both.
 
 Other clients on a factory with sign-in on:
 

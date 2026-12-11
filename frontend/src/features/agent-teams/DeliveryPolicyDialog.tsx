@@ -1,3 +1,4 @@
+import { ReadOnlyNotice } from './ReadOnlyNotice'
 import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -94,7 +95,7 @@ export function DeliveryPolicyDialog({ scope, revisions, open, onOpenChange, ref
   onReturnFocus: () => void
 }) {
   const directorCredential = useDirectorCredential()
-  const { policy, revision, locked, obsolete, isStale, reason, setReason, reasonTooLong, events, historyState, error, setError, saving, save, readAgain, tokenDialog } =
+  const { director, admin, policy, revision, locked, obsolete, isStale, reason, setReason, reasonTooLong, events, historyState, error, setError, saving, save, readAgain, tokenDialog } =
     useDeliveryPolicy({ scope, open, refresh, tokenReason: 'to read or change the delivery policy', revisions })
   // Fields that the user has not touched follow the server, so a background refresh never erases a draft.
   const [draft, setDraft] = useState<{ base: number; values: Values } | null>(null)
@@ -112,6 +113,7 @@ export function DeliveryPolicyDialog({ scope, revisions, open, onOpenChange, ref
   }
 
   const submit = async () => {
+    if (!director.isAllowed()) return
     if (!policy || revision === undefined || !draft || !check) return
     setError(null)
     if (stale) { setError('The policy changed on the server after you started. Discard your changes to see the current policy.'); return }
@@ -177,10 +179,11 @@ export function DeliveryPolicyDialog({ scope, revisions, open, onOpenChange, ref
               <Input id="policy-reason" aria-invalid={reasonTooLong} value={reason} disabled={disabled} onChange={(event) => setReason(event.target.value)} />
               <p className={reasonTooLong ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}>{reasonTooLong ? `The reason has at most ${MAX_REASON} characters.` : 'The reason is required. It is kept in the history with the new values.'}</p>
             </div>
-            <Button onClick={() => void submit()} disabled={saving || !policy || !draft || stale}>Save</Button>
+            <ReadOnlyNotice {...director} />
+          <Button {...director.aria} onClick={() => director.run(() => void submit())} disabled={director.allowed && (saving || !policy || !draft || stale)}>Save</Button>
           </div>
         )}
-        <DeliveryPolicyHistory events={events} state={historyState} />
+        {admin.allowed ? <DeliveryPolicyHistory events={events} state={historyState} /> : <ReadOnlyNotice {...admin} />}
         {tokenDialog}
       </DialogContent>
     </Dialog>

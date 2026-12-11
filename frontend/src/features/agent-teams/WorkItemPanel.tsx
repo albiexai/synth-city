@@ -101,6 +101,7 @@ export function WorkItemPanel({ presetId, workItemId }: { presetId: number; work
       {item && (
         <WorkItemActions
           item={item}
+          presetId={presetId}
           scope={scopes.data?.scopes?.find((scope) => scope.id === item.scope_id)}
           ownerActivity={item.owner_slot_id ? activity.get(item.owner_slot_id) : undefined}
           ownerName={slotName(item.owner_slot_id)}

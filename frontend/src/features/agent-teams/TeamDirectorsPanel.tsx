@@ -10,6 +10,8 @@ import type { DirectorCredential } from '@/lib/authHeaders'
 import { MODAL_SIZES } from '@/lib/constants'
 import { cn } from '@/lib/utils'
 import type { TeamDirector } from '@/types/users'
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { useTeamAction } from './teamActionPermissions'
 import { addTeamDirector, removeTeamDirector } from './directorsApi'
 import { directorActorLabel, directorDate, type DirectorRead } from './useTeamDirectors'
 
@@ -19,11 +21,12 @@ interface TeamDirectorsPanelProps {
   withOperatorToken<T>(action: (credential: DirectorCredential) => Promise<T>, reason?: string): Promise<T>
 }
 
-const noticeId = 'team-directors-read-only'
 const listId = 'team-directors-list'
 
 export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDirectorsPanelProps) {
-  const { mode, role, canAct } = usePermissions()
+  const { mode, role } = usePermissions()
+  const directorPermission = useTeamAction('team_director', presetId)
+  const adminPermission = useTeamAction('admin')
   const { me } = useAuthState()
   const { hash, key } = useLocation()
   const section = useRef<HTMLElement>(null)
@@ -42,7 +45,8 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
   const assigned = new Set(directors.map(({ user_id }) => user_id))
   const candidates = read.users?.filter((user) => !user.removed_at && !assigned.has(user.id)) ?? []
   const selectedCandidate = candidates.find(({ id }) => id === candidate)
-  const canRemove = canAct('team_director', presetId)
+  const canRemove = directorPermission.allowed
+  const noticeId = directorPermission.id
   const canAdd = canRemove || role === 'admin'
   const showSelfAdd = mode === 'session' && role === 'admin' && me != null && !assigned.has(me.user_id)
   const collapsible = read.listing !== null && directors.length <= 1
@@ -76,7 +80,10 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
 
   function add(userId: number) {
     if (!canAdd || pending) return
-    void mutate((credential) => addTeamDirector(presetId, userId, credential), 'Add a team Director')
+    void mutate((credential) => {
+      if (!adminPermission.isAllowed()) directorPermission.assertAllowed()
+      return addTeamDirector(presetId, userId, credential)
+    }, 'Add a team Director')
   }
 
   function openRemoval(director: TeamDirector) {
@@ -88,7 +95,10 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
 
   function confirmRemoval() {
     if (!removing || !canRemove || pending) return
-    void mutate((credential) => removeTeamDirector(presetId, removing.user_id, credential), 'Remove a team Director')
+    void mutate((credential) => {
+      directorPermission.assertAllowed()
+      return removeTeamDirector(presetId, removing.user_id, credential)
+    }, 'Remove a team Director')
   }
 
   function closeRemoval() {
@@ -116,9 +126,7 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
         : collapsed ? <div id={listId} hidden /> : (
         <div id={listId} className="space-y-3">
           <p className="text-sm text-muted-foreground">Directors can launch, pause and stop this team, run its work and change its settings.</p>
-          {!canRemove && <p id={noticeId} className="rounded-md bg-muted p-2 text-sm text-muted-foreground">
-            You are not a Director of this team.
-          </p>}
+          <ReadOnlyNotice id={noticeId} reason={directorPermission.reason} />
           {directors.length === 0 ? <p className="text-sm text-muted-foreground">No Directors assigned.</p> : (
             <ul className="divide-y rounded-md border">
               {directors.map((director) => {

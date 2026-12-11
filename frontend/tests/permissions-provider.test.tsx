@@ -143,7 +143,7 @@ describe('R5 holder rules with a session', () => {
     expect(current.canAct('team_director')).toBe(true)
     expect(current.canAct('team_director', 7)).toBe(true)
     expect(current.canAct('team_director', 8)).toBe(false)
-    expect(current.whyNot('team_director', 8)).toBe('Only a Director of this team can do this.')
+    expect(current.whyNot('team_director', 8)).toBe('You are not a Director of this team.')
   })
 
   it('a member may act as any user and as a Director of a directed team only', async () => {

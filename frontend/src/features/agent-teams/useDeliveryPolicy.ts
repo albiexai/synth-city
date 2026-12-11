@@ -1,3 +1,4 @@
+import { useTeamAction } from './teamActionPermissions'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ApiHttpError } from '@/lib/api'
@@ -49,6 +50,9 @@ export function useDeliveryPolicy({ scope, open, refresh, tokenReason, revisions
   refresh: () => Promise<void>
   tokenReason: string
 }) {
+  const director = useTeamAction('team_director', scope.preset_id)
+  const admin = useTeamAction('admin')
+  const { allowed: canReadHistory, isAllowed: canStillReadHistory, assertAllowed: assertHistoryAccess } = admin
   const { withOperatorToken, tokenDialog } = useOperatorTokenFlow(tokenReason)
   // The policy that the last confirmed save returned, and the highest revision that a 409 proved obsolete. Both editors share them.
   const { confirmed, setConfirmed, obsolete, setObsolete } = revisions
@@ -70,18 +74,22 @@ export function useDeliveryPolicy({ scope, open, refresh, tokenReason, revisions
 
   const loadHistory = useCallback(async () => {
     generation.current += 1
+    if (!canStillReadHistory()) return
     const mine = generation.current
     try {
-      const page = await withOperatorToken((token) => fetchDeliveryPolicyHistory(scope.id, token))
-      if (mine !== generation.current) return
+      const page = await withOperatorToken((token) => {
+        assertHistoryAccess()
+        return fetchDeliveryPolicyHistory(scope.id, token)
+      })
+      if (mine !== generation.current || !canStillReadHistory()) return
       setEvents(page.events)
       setHistoryState('ready')
     } catch (failure) {
-      if (mine !== generation.current) return
+      if (mine !== generation.current || !canStillReadHistory()) return
       setHistoryState('failed')
       setError(`Could not read the history: ${failure instanceof Error ? failure.message : 'unknown error'}`)
     }
-  }, [scope.id, withOperatorToken])
+  }, [scope.id, withOperatorToken, canStillReadHistory, assertHistoryAccess])
 
   useEffect(() => {
     session.current += 1
@@ -96,17 +104,21 @@ export function useDeliveryPolicy({ scope, open, refresh, tokenReason, revisions
       setReason(''); setEvents([]); setHistoryState('loading'); setError(null); setSaving(false) // the confirmed policy and the obsolete revision stay: the repository read may still lag
       void loadHistory()
     })
-  }, [open, loadHistory])
+  }, [open, canReadHistory, loadHistory])
 
   /** Send the whole policy. `onSaved` clears the caller's draft, and only for the dialog opening that started the save. */
   const save = async ({ base, next, onSaved, success }: { base: number; next: DeliveryPolicy; onSaved: () => void; success: string }) => {
+    if (!director.isAllowed()) return
     setError(null)
     if (!reason.trim()) { setError('Enter a reason for the change.'); return }
     if (reasonTooLong) { setError(`The reason has at most ${MAX_REASON} characters.`); return }
     const mine = session.current
     setSaving(true)
     try {
-      const saved = await withOperatorToken((token) => updateTeamGithubDeliveryPolicy(scope.id, { expected_revision: base, policy: next, reason: reason.trim() }, token))
+      const saved = await withOperatorToken((token) => {
+        director.assertAllowed()
+        return updateTeamGithubDeliveryPolicy(scope.id, { expected_revision: base, policy: next, reason: reason.trim() }, token)
+      })
       // The confirmed policy and revision belong to the repository, so they count even when the dialog was reopened.
       // They stand in until the repository read shows them.
       setConfirmed((current) => (current && current.revision >= saved.revision ? current : { revision: saved.revision, policy: saved.policy }))
@@ -132,5 +144,5 @@ export function useDeliveryPolicy({ scope, open, refresh, tokenReason, revisions
   }
 
   const readAgain = () => { void refresh().catch(() => undefined) }
-  return { policy, revision, locked, obsolete, isStale, reason, setReason, reasonTooLong, events, historyState, error, setError, saving, save, readAgain, tokenDialog }
+  return { director, admin, policy, revision, locked, obsolete, isStale, reason, setReason, reasonTooLong, events, historyState, error, setError, saving, save, readAgain, tokenDialog }
 }

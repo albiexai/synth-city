@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Page, Request } from '@playwright/test'
+import { useTheme } from '../support/contrast'
 import { CREDENTIAL_HEADERS, expect, test } from '../support/guard'
 
 // #2202 (S2-d2): sign in with GitHub, see the Teams page and sign out, on a factory with sign-in on. GitHub is the
@@ -76,7 +77,7 @@ function recordCredentials(page: Page): string[][] {
   return seen
 }
 
-async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', login: string, role: string) {
+async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', login: string, role: string, checkTeams?: () => Promise<void>) {
   const credentials = recordCredentials(page)
   // #2221: the app-wide reads wait for a session, so nothing answers 401 before sign-in.
   const refused: string[] = []
@@ -93,6 +94,7 @@ async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', log
   await expect(page).toHaveURL(new RegExp(`^${origin}/teams$`))
   await expect(page.getByRole('heading', { name: 'Teams', exact: true })).toBeVisible()
   await expect(page.getByRole('group', { name: `Signed in as ${login}, ${role}` })).toBeVisible()
+  await checkTeams?.()
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page).toHaveURL(/\/sign-in$/)
   await expect(page.getByRole('heading', { name: 'Sign in to Albiex Synth City' })).toBeVisible()
@@ -107,14 +109,32 @@ test('@active sign in with GitHub, see the Teams page and sign out (an admin, de
   expect(credentials.some(names => names.includes('x-synth-city-user-session')), 'the session was sent').toBe(true)
 })
 
-test('@active sign in with GitHub, see the Teams page and sign out (a member, 390 px)', async ({ page, guard }) => {
-  // A member is refused the launch options and the projects list, which are admin reads that the Teams page and the
-  // app-wide reads ask for whoever signs in (the reads wait for the session, #2221). Which controls a member sees is
-  // step 3's work; the refusal is the server's answer here.
-  guard.expectStatus('GET', /\/api\/v1\/providers\/[a-z-]+\/launch-options$/, 403)
-  guard.expectStatus('GET', /\/api\/v1\/projects$/, 403)
-  await page.setViewportSize({ width: 390, height: 844 })
-  await signInAndOut(page, 'E2E Member', 'e2e-member', 'member')
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
-  expect(overflow).toBe(0)
-})
+for (const width of [1440, 390]) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`@active a member reads the Teams roster at ${width}px in ${theme} without admin requests`, async ({ page }) => {
+      const adminReads: string[] = []
+      page.on('request', (request) => {
+        const { pathname } = new URL(request.url())
+        if (request.method() === 'GET' &&
+          (pathname === '/api/v1/projects' || /^\/api\/v1\/providers\/[^/]+\/launch-options$/.test(pathname))) adminReads.push(pathname)
+      })
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
+      await useTheme(page, theme)
+      await signInAndOut(page, 'E2E Member', 'e2e-member', 'member', async () => {
+        await page.goto('/teams/5')
+        const header = page.getByLabel('Team: Docs crew', { exact: true })
+        const edit = header.getByRole('button', { name: 'Edit team' })
+        await expect(edit).toBeVisible()
+        await expect(edit).toHaveAttribute('aria-disabled', 'true')
+        await expect(edit).toHaveAccessibleDescription('You are not a Director of this team.')
+        await expect(header.getByRole('button', { name: 'Duplicate team' })).toBeEnabled()
+        await expect(page.getByRole('button', { name: 'Details for D2 Docs lead' })).toBeVisible()
+        await edit.press('Enter')
+        await edit.dispatchEvent('click')
+        await expect(page.getByRole('region', { name: 'Edit team' })).toHaveCount(0)
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+      })
+      expect(adminReads).toEqual([])
+    })
+  }
+}

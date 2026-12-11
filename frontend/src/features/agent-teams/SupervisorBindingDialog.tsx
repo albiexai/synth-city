@@ -1,3 +1,5 @@
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { useTeamAction } from './teamActionPermissions'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -53,6 +55,7 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
   refresh: () => Promise<void>
   onReturnFocus: () => void
 }) {
+  const director = useTeamAction('team_director', presetId)
   const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow('to read or change the supervisor of a team')
   const [history, setHistory] = useState<AuditEventRead[]>([])
   const [nextPage, setNextPage] = useState<number | null>(null)
@@ -123,10 +126,14 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
   }, [open, load])
 
   const send = async (update: SupervisorBindingUpdate) => {
+    if (!director.isAllowed()) return
     const mine = session.current
     setSaving(true)
     try {
-      await withOperatorToken((token) => updateTeamSupervisor(presetId, update, token))
+      await withOperatorToken((token) => {
+        director.assertAllowed()
+        return updateTeamSupervisor(presetId, update, token)
+      })
       await refresh()
       if (mine !== session.current) return
       setDraft({}); setConfirmKey(null)
@@ -197,24 +204,25 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
         <div className="grid gap-4">
           <div className="grid gap-2">
             <Label htmlFor="supervisor-actor">Supervisor actor id</Label>
-            <Input id="supervisor-actor" inputMode="numeric" value={actorText} disabled={locked} onChange={(event) => edit({ actor: event.target.value })} />
+            <Input id="supervisor-actor" inputMode="numeric" value={actorText} disabled={locked || !director.allowed} onChange={(event) => edit({ actor: event.target.value })} />
           </div>
           <div className="grid gap-2">
             <Label htmlFor="supervisor-grace">Grace (seconds)</Label>
-            <Input id="supervisor-grace" inputMode="numeric" value={graceText} placeholder="default" disabled={useDefault || locked} onChange={(event) => edit({ grace: event.target.value })} />
+            <Input id="supervisor-grace" inputMode="numeric" value={graceText} placeholder="default" disabled={useDefault || locked || !director.allowed} onChange={(event) => edit({ grace: event.target.value })} />
             <div className="flex items-center gap-2 text-sm">
-              <Checkbox id="supervisor-default" checked={useDefault} disabled={locked} onCheckedChange={(checked) => edit({ useDefault: checked === true })} />
+              <Checkbox id="supervisor-default" checked={useDefault} disabled={locked || !director.allowed} onCheckedChange={(checked) => edit({ useDefault: checked === true })} />
               <Label htmlFor="supervisor-default" className="font-normal">Use the default grace</Label>
             </div>
           </div>
-          <Button onClick={submit} disabled={locked || stale}>Save</Button>
-          {boundId !== null && !confirmOpen && <Button variant="outline" onClick={() => setConfirmKey(current ?? null)} disabled={locked}>Remove the supervisor</Button>}
+          <ReadOnlyNotice {...director} />
+          <Button {...director.aria} onClick={() => director.run(submit)} disabled={director.allowed && (locked || stale)}>Save</Button>
+          {boundId !== null && !confirmOpen && <Button variant="outline" {...director.aria} onClick={() => director.run(() => setConfirmKey(current ?? null))} disabled={locked && director.allowed}>Remove the supervisor</Button>}
           {confirmLost && !confirmOpen && <p className="text-sm text-muted-foreground">The binding changed, so the removal was not confirmed.</p>}
           {confirmOpen && (
             <div className="grid gap-2 rounded-md border p-3 text-sm">
               <p>Remove this supervisor? Its grace setting is cleared.</p>
               <div className="flex gap-2">
-                <Button variant="destructive" size="sm" onClick={() => { if (confirmKey !== null) void send({ actor_id: null, expected_binding_version: confirmKey.version, expected_team_context_key: confirmKey.key }) }} disabled={saving}>Remove</Button>
+                <Button variant="destructive" size="sm" {...director.aria} onClick={() => director.run(() => { if (confirmKey !== null) void send({ actor_id: null, expected_binding_version: confirmKey.version, expected_team_context_key: confirmKey.key }) })} disabled={saving && director.allowed}>Remove</Button>
                 <Button variant="outline" size="sm" onClick={() => setConfirmKey(null)} disabled={saving}>Keep the supervisor</Button>
               </div>
             </div>
