@@ -91,6 +91,14 @@ describe('the sidebar navigation table', () => {
     ])
   })
 
+  it.each([
+    [null, true], ['admin', true], ['member', false],
+  ] as const)('the Installation entry shows for role %s: %s (H8, #2229)', (role, shown) => {
+    const installation = navTable.find((entry) => entry.href === '/installation')!
+    expect(installation.visible?.({ role }) ?? true).toBe(shown)
+    expect(flattenNav({ role }).some((item) => item.href === '/installation')).toBe(shown)
+  })
+
   it('flattenNav filters by visible', async () => {
     const hidden = { label: 'Hidden', href: '/hidden', icon: Settings, visible: () => false }
     const shown = { label: 'Shown', href: '/shown', icon: Settings, children: [{ label: 'Secret', href: '/shown/secret', visible: () => false }, { label: 'Open', href: '/shown/open' }] }

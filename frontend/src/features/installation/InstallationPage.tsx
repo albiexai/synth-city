@@ -5,11 +5,16 @@ import { Button } from '@/components/ui/button'
 import { ApiHttpError } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useObservation } from '@/features/factory/reads'
-import { ChecksByArea } from './components/ChecksByArea'
+import { useDirectorCredential, usePermissions } from '@/features/auth/usePermissions'
+import { useAuthState } from '@/features/auth/useSession'
+import { ChecksByArea, type FixActions } from './components/ChecksByArea'
+import { FixPreviewDialog } from './components/FixPreviewDialog'
 import { SettingsInForce } from './components/SettingsInForce'
 import { StateBanners } from './components/StateBanners'
 import { ageText, DOCTOR_COMMAND, minutesSince, refreshChecks } from './api'
-import type { InstallationChecks, InstallationSettings } from './types'
+import type { CheckFix, InstallationChecks, InstallationSettings } from './types'
+
+const KEYLESS = 'Set an operator key in backend/.env to enable one-click fixes. Printed commands still work.'
 
 const TABS = [['checks', 'Checks'], ['settings', 'Settings in force']] as const
 const MODES = { quick_start: 'Quick start', dedicated: 'Dedicated' } as const
@@ -53,9 +58,17 @@ function withoutPasses(data: InstallationChecks): InstallationChecks {
 export function InstallationPage() {
   const [params, setParams] = useSearchParams()
   const tab = params.get('tab') === 'settings' ? 'settings' : 'checks'
-  const checks = useObservation<InstallationChecks>('installation/checks')
-  const settings = useObservation<InstallationSettings>(tab === 'settings' ? 'installation/settings' : null)
+  const permissions = usePermissions()
+  const credential = useDirectorCredential()
+  // H8: with sign-in on, the page is for admins. A known member sees one line and the page reads nothing. Only a
+  // stored session can be a member, so with one the page waits until who it is is known before it reads.
+  const member = permissions.mode === 'session' && permissions.role === 'member'
+  const { session, known } = useAuthState()
+  const reading = !member && !(session && !known)
+  const checks = useObservation<InstallationChecks>(reading ? 'installation/checks' : null)
+  const settings = useObservation<InstallationSettings>(reading && tab === 'settings' ? 'installation/settings' : null)
   const [busy, setBusy] = useState(false)
+  const [fixing, setFixing] = useState<CheckFix | null>(null)
   const now = useNow()
 
   async function checkNow() {
@@ -78,6 +91,19 @@ export function InstallationPage() {
   const unverified = checks.error !== null || expired
   const data = checks.data && !refused(checks.error) ? (unverified ? withoutPasses(checks.data) : checks.data) : null
   const where = data?.layout.source === 'file' ? `layout file ${data.layout.path}` : 'derived layout'
+  // Keyless Quick start: with sign-in off a configured key guards every checks read, so a read that succeeded with no
+  // stored key means no key is configured, and a one-click fix would be refused. An admin session needs no key.
+  const keyless = data !== null && !checks.error && permissions.mode === 'signin_off' && credential === null
+  const actions: FixActions = { open: setFixing, blocked: keyless ? KEYLESS : permissions.whyNot('admin') }
+
+  if (member) {
+    return (
+      <section className="space-y-4">
+        <h2 className="text-2xl font-semibold">Installation</h2>
+        <p role="status" className="text-muted-foreground">Only admins can view the installation.</p>
+      </section>
+    )
+  }
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -124,6 +150,12 @@ export function InstallationPage() {
                     />
                   )}
                   <StateBanners checks={data} onCheck={checkNow} busy={busy} />
+                  {keyless && (
+                    <div role="note" aria-label="Fixes need a key" className="rounded-md border bg-muted/50 p-3 text-sm">
+                      <p className="font-semibold">Keyless Quick start: fixes need a key</p>
+                      <p className="text-muted-foreground">{KEYLESS}</p>
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                     <Count label="Required failing" value={data.counts.required_failing} tone={data.counts.required_failing > 0 ? 'text-destructive' : undefined} />
                     <Count label="Unknown" value={data.counts.unknown} />
@@ -131,7 +163,10 @@ export function InstallationPage() {
                     <Count label="Warnings" value={data.counts.warn} />
                     <Count label="Passing" value={data.counts.pass} tone={data.counts.pass > 0 ? 'text-success' : undefined} />
                   </div>
-                  <ChecksByArea results={data.results} onCheck={checkNow} busy={busy} />
+                  <ChecksByArea results={data.results} onCheck={checkNow} busy={busy} actions={actions} />
+                  {fixing?.action_id && (
+                    <FixPreviewDialog actionId={fixing.action_id} label={fixing.text} onClose={() => setFixing(null)} onDone={checks.refresh} />
+                  )}
                 </>
               )
         )}

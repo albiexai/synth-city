@@ -93,6 +93,67 @@ it('test_unknown_login_message', async () => {
   expect(calls.some(({ method }) => method === 'POST')).toBe(false)
 })
 
+it.each([
+  { scenario: 'verified ID after a rename', row: { ...member, github_user_id: account.github_user_id }, open: 'mpatel' },
+  { scenario: 'case-insensitive legacy login', row: { ...member, github_user_id: null, github_login: 'KCHEN-DEV' }, open: 'KCHEN-DEV' },
+  { scenario: 'no row available', row: null, open: null },
+  { scenario: 'same login with a different verified ID', row: { ...member, github_login: account.login }, open: null },
+  { scenario: 'fixed first admin', row: { ...bootstrap, github_user_id: account.github_user_id }, open: null },
+])('opens only the resolved editable user from a duplicate refusal ($scenario)', async ({ row, open }) => {
+  const calls = serve((call) => {
+    if (call.path === `users/github/${account.login}`) return json(account)
+    if (call.path === 'users') {
+      return call.method === 'POST' ? json({ detail: { code: 'user_exists' } }, 409) : json(row ? [row] : [])
+    }
+  })
+  const actor = show()
+  await actor.click(screen.getByRole('button', { name: 'Add user' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Add user' }))
+  await actor.type(dialog.getByRole('textbox', { name: 'GitHub login' }), account.login)
+  await actor.click(dialog.getByRole('button', { name: 'Check account' }))
+  const add = await dialog.findByRole('button', { name: `Add ${account.login}` })
+  expect(dialog.queryByRole('button', { name: /^Open / })).not.toBeInTheDocument()
+  await actor.click(add)
+  const alert = await dialog.findByRole('alert')
+
+  if (open) {
+    await actor.click(within(alert).getByRole('button', { name: `Open ${open}` }))
+    expect(await screen.findByRole('dialog', { name: `Edit ${open}` })).toBeVisible()
+    expect(screen.queryByRole('dialog', { name: 'Add user' })).not.toBeInTheDocument()
+  } else {
+    expect(alert).toHaveTextContent('A user with that GitHub login already exists.')
+    expect(within(alert).queryByRole('button', { name: /^Open / })).not.toBeInTheDocument()
+  }
+  expect(calls.filter(({ method }) => method === 'POST')).toEqual([
+    { method: 'POST', path: 'users', body: { github_login: account.login, github_user_id: account.github_user_id, role: 'member' } },
+  ])
+  expect(calls.some(({ method }) => method === 'PATCH' || method === 'DELETE')).toBe(false)
+})
+
+it('clears the duplicate action when the GitHub login changes', async () => {
+  serve((call) => {
+    if (call.path === `users/github/${account.login}`) return json(account)
+    if (call.path === 'users') {
+      return call.method === 'POST' ? json({ detail: { code: 'user_exists' } }, 409)
+        : json([{ ...member, github_user_id: account.github_user_id }])
+    }
+  })
+  const actor = show()
+  await actor.click(screen.getByRole('button', { name: 'Add user' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Add user' }))
+  const login = dialog.getByRole('textbox', { name: 'GitHub login' })
+  await actor.type(login, account.login)
+  await actor.click(dialog.getByRole('button', { name: 'Check account' }))
+  await actor.click(await dialog.findByRole('button', { name: `Add ${account.login}` }))
+  expect(await dialog.findByRole('button', { name: 'Open mpatel' })).toBeVisible()
+
+  await actor.clear(login)
+  await actor.type(login, 'different-login')
+  expect(dialog.queryByRole('button', { name: 'Open mpatel' })).not.toBeInTheDocument()
+  expect(dialog.queryByRole('alert')).not.toBeInTheDocument()
+  expect(dialog.getByRole('button', { name: 'Check account' })).toBeEnabled()
+})
+
 it('test_remove_last_director_lists_teams_with_links', async () => {
   serve((call) => call.method === 'DELETE' && call.path === 'users/2'
     ? json({ detail: { code: 'last_team_director', team_ids: [7, 11] } }, 409) : undefined)
