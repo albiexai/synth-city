@@ -189,6 +189,43 @@ async def test_secondary_rate_limit_message_pauses_only_the_affected_credential(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("buffered", "body", "headers", "error_type"), [
+    pytest.param(False, None, {}, httpx.HTTPStatusError, id="unavailable-error-stream"),
+    pytest.param(False, b'{"message":"You have exceeded a secondary rate limit.","detail":"' + b"x" * 8192 + b'"}',
+                 {}, httpx.HTTPStatusError, id="oversized-error-stream"),
+    pytest.param(False, None, {"retry-after": "30"}, GithubRateLimited, id="header-based-limit"),
+    pytest.param(True, None, {}, httpx.ReadTimeout, id="unavailable-buffered-body"),
+])
+async def test_forbidden_preserves_buffered_and_streaming_error_behavior(monkeypatch, buffered, body, headers, error_type):
+    service = GithubRateLimitService()
+    monkeypatch.setattr("app.services.github_client.github_rate_limit_service", service)
+    read = False
+
+    class ErrorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal read
+            read = True
+            if body is None:
+                raise httpx.ReadTimeout("fixture error body unavailable")
+            yield body
+
+    def handler(request):
+        return httpx.Response(403, headers=headers, stream=ErrorBody())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="quota-test-stream-status")
+        with pytest.raises(error_type) as error:
+            if buffered:
+                await client.get_pull("o", "r", 1)
+            else:
+                await client.get_attribute_blob("o", "r", BLOB_SHA)
+        assert type(error.value) is error_type
+        assert read is buffered
+        if not buffered:
+            assert error.value.response.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_resumes_at_the_later_deadline():
     status_rows = (403, 429)
     for status in status_rows:

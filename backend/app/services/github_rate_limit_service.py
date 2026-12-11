@@ -57,12 +57,17 @@ def _is_rest_request(request: httpx.Request) -> bool:
             and request.url.port in (None, 443) and request.url.path != "/graphql")
 
 
-async def _has_secondary_limit_message(response: httpx.Response) -> bool:
-    length = _unsigned(response.headers.get("content-length"))
-    if length is not None and length > _MAX_ERROR_JSON_BYTES:
+def _is_core_rest_response(response: httpx.Response) -> bool:
+    return (_is_rest_request(response.request)
+            and response.headers.get("x-ratelimit-resource", "core") == "core")
+
+
+def _has_secondary_limit_message(response: httpx.Response) -> bool:
+    # Inspect bytes HTTPX already read. Streaming callers own their response body.
+    try:
+        body = response.content
+    except httpx.ResponseNotRead:
         return False
-    # Response hooks run before HTTPX reads the body. aread() caches it for callers.
-    body = await response.aread()
     if len(body) > _MAX_ERROR_JSON_BYTES:
         return False
     try:
@@ -118,18 +123,23 @@ class GithubRateLimitService:
             self.require_available(request.headers.get("authorization"), request)
 
     async def _after_response(self, response: httpx.Response) -> None:
+        if _is_core_rest_response(response):
+            self._observe_response(response)
+
+    def raise_for_status(self, response: httpx.Response) -> None:
+        if (response.status_code == 403 and _is_core_rest_response(response)
+                and _has_secondary_limit_message(response)):
+            self._observe_response(response, message_rate_error=True)
+        response.raise_for_status()
+
+    def _observe_response(self, response: httpx.Response, *, message_rate_error: bool = False) -> None:
         request = response.request
-        if not _is_rest_request(request) or response.headers.get("x-ratelimit-resource", "core") != "core":
-            return
         now = self._now()
         remaining = _unsigned(response.headers.get("x-ratelimit-remaining"))
         reset_at = _reset_time(response.headers.get("x-ratelimit-reset"))
         retry_after = _retry_time(response.headers.get("retry-after"), now)
-        rate_error = response.status_code == 429 or (
+        rate_error = message_rate_error or response.status_code == 429 or (
             response.status_code == 403 and (remaining == 0 or retry_after is not None))
-        if response.status_code == 403 and not rate_error and await _has_secondary_limit_message(response):
-            rate_error = True
-            now = self._now()
         exhausted = remaining == 0 and (rate_error or response.is_success)
         if remaining is None and not rate_error:
             return
