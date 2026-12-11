@@ -269,6 +269,10 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "team_director", (("scope", "scope_id"),),
     ),
     ("DELETE", "/agent-teams/github-scopes/{scope_id}"): Authority("team_director", (("scope", "scope_id"),)),
+    # #2073 (IH-4b): only this team's Directors acknowledge its readiness warnings; admins add themselves first.
+    ("POST", "/agent-teams/github-scopes/{scope_id}/readiness-warnings/{code}/acknowledge"): Authority(
+        "team_director", (("scope", "scope_id"),),
+    ),
     ("POST", "/agent-teams/github-scopes/{scope_id}/workspaces"): Authority(
         "team_director", (("scope", "scope_id"),),
     ),

@@ -70,11 +70,21 @@ async def _run_doctor(registry: Sequence[Check] | None, scope: int | None) -> tu
                 await session.execute(text("SET TRANSACTION READ ONLY"))
             yield session
 
+    acknowledgements = None
     try:
         rows = await _run_checks(
             CheckContext(layout, settings, datetime.now(UTC), read_only_session, dotenv_readable),
             available,
         )
+        if scope is not None:
+            # #2073 (H3): the doctor reads the same acknowledgements as activation readiness, so the two agree.
+            from app.services.installation.acknowledgements import load_acknowledgements
+
+            try:
+                async with read_only_session() as session:
+                    acknowledgements = await load_acknowledgements(session, scope)
+            except Exception:
+                acknowledgements = None
     finally:
         await engine.dispose()
 
@@ -100,7 +110,7 @@ async def _run_doctor(registry: Sequence[Check] | None, scope: int | None) -> tu
         "missing_check_ids": missing_ids,
     }
     if scope is not None:
-        report["readiness"] = readiness_section(scope, rows, "fresh")
+        report["readiness"] = readiness_section(scope, rows, "fresh", acknowledgements)
     return report, exit_code
 
 

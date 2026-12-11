@@ -76,6 +76,8 @@ class MachineCheck:
     depends_on_fields: frozenset[str] = frozenset()
     modes: frozenset[Mode] = ALL_MODES
     required_modes: frozenset[Mode] = ALL_MODES
+    # #2073 (H3): what an acknowledgement of this check's warning holds for; None uses the default (state and evidence).
+    ack_fingerprint: Callable[[CheckResult], str] | None = None
 
     @property
     def area(self) -> str:
