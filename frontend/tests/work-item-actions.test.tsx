@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { ApiHttpError } from '../src/lib/api'
+import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
 import { WorkItemActions } from '../src/features/agent-teams/WorkItemActions'
 import { WorkItemPanel } from '../src/features/agent-teams/WorkItemPanel'
 import { useOperatorTokenFlow } from '../src/features/agent-teams/useOperatorTokenFlow'
@@ -33,6 +34,7 @@ afterAll(() => {
 })
 afterEach(() => {
   cleanup()
+  clearUserSession()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -101,7 +103,7 @@ function Harness({ item = workItem, onFetchScopeRevisions }: {
         scope={scope}
         onFetchScopeRevisions={operations.fetchRevisions}
         onFetchWorkspaces={operations.fetchWorkspaces}
-        operatorTokenStored={flow.operatorTokenStored}
+        hasDirectorCredential={flow.directorCredential !== null}
         onRequestOperatorToken={() => flow.requestToken()}
         slots={[]}
         onOperate={operations.operateItem}
@@ -291,7 +293,31 @@ describe('WorkItemPanel on the Work item page', () => { // invariant
     expect(JSON.parse(abandon.body ?? '{}')).toEqual({ reason: 'Stopped by test' })
   })
 
-  it('loads recovery history only with the key, and prompts for it', async () => {
+  it('loads recovery history with a session alone', async () => {
+    clearOperatorToken()
+    setUserSession('session-fixture')
+    const calls = requestsFor(workItem)
+    render(<WorkItemPanel presetId={1} workItemId={23} />)
+    await waitFor(() => expect(calls.some((call) => call.path.endsWith('/scope-revisions'))).toBe(true))
+    const history = calls.find((call) => call.path.endsWith('/scope-revisions'))
+    expect(history?.headers.get('X-Synth-City-User-Session')).toBe('session-fixture')
+    expect(history?.headers.get('X-Synth-City-Operator-Token')).toBeNull()
+    expect(screen.queryByText('Enter the Director key to load recovery history.')).not.toBeInTheDocument()
+  })
+
+  it('retries recovery history with a session after a server error', async () => {
+    clearOperatorToken()
+    setUserSession('session-fixture')
+    let attempt = 0
+    const calls = requestsFor(workItem, (path) => path.endsWith('/scope-revisions') && ++attempt === 1
+      ? jsonResponse({ detail: 'History unavailable' }, 503) : undefined)
+    render(<WorkItemPanel presetId={1} workItemId={23} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry loading history' }))
+    await waitFor(() => expect(calls.filter((call) => call.path.endsWith('/scope-revisions'))).toHaveLength(2))
+    expect(screen.queryByRole('dialog', { name: 'Director key' })).not.toBeInTheDocument()
+  })
+
+  it('leaves recovery history locked when neither credential is held', async () => {
     clearOperatorToken()
     const calls = requestsFor(workItem)
     render(<WorkItemPanel presetId={1} workItemId={23} />)

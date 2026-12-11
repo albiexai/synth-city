@@ -103,7 +103,8 @@ export function AutonomyPanel({
     void checkGateStatus()
     return () => { gateRequestIdRef.current++ }
   }, [checkGateStatus, preset.id])
-  const { operatorTokenStored, requestToken, clearStoredToken, withOperatorToken, tokenDialog } = useOperatorTokenFlow('to change autonomy or recovery settings')
+  const { directorCredential, requestToken, clearStoredToken, withOperatorToken, tokenDialog } = useOperatorTokenFlow('to change autonomy or recovery settings')
+  const keyStored = directorCredential?.kind === 'key'
   const scopeCount = scopes.length
   const scopeById = useMemo(() => new Map(scopes.map((scope) => [scope.id, scope])), [scopes])
   const actionCount = useMemo(() => workItems.filter((item) => workItemAttention(item, scopeById.get(item.scope_id))).length, [scopeById, workItems])
@@ -261,16 +262,20 @@ export function AutonomyPanel({
         </div>
         <div className="flex flex-wrap gap-2">
           {gateStatus === 'active' && <Button variant="outline" disabled={gateLoading} onClick={() => void inspectGate()}>{gateLoading ? 'Checking gate…' : 'Recovery-only mode'}</Button>}
-          <Button
-            variant="outline"
-            onClick={() => { if (operatorTokenStored) clearStoredToken(); else void requestToken() }}
-          >
-            <KeyRound className="mr-2 h-4 w-4" />
-            {operatorTokenStored ? 'Clear Director key' : 'Set Director key'}
-          </Button>
-          <span className="self-center text-xs text-muted-foreground">
-            {operatorTokenStored ? 'Director key set for this tab' : 'Protects settings, launch, autonomy and recovery'}
-          </span>
+          {directorCredential?.kind !== 'session' && (
+            <>
+              <Button
+                variant="outline"
+                onClick={() => { if (keyStored) clearStoredToken(); else void requestToken() }}
+              >
+                <KeyRound className="mr-2 h-4 w-4" />
+                {keyStored ? 'Clear Director key' : 'Set Director key'}
+              </Button>
+              <span className="self-center text-xs text-muted-foreground">
+                {keyStored ? 'Director key set for this tab' : 'Protects settings, launch, autonomy and recovery'}
+              </span>
+            </>
+          )}
           <Button variant="outline" onClick={() => { void onRefresh(); void checkGateStatus() }} disabled={refreshing}>
             <RefreshCw className={cn('mr-2 h-4 w-4', refreshing && 'animate-spin')} />
             Refresh

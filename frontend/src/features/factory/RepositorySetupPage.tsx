@@ -14,8 +14,9 @@ import {
   updateAgentTeamPreset,
   updateTeamGithubScope,
 } from "@/features/agent-teams/api";
-import { clearOperatorToken, getOperatorToken, setOperatorToken } from "@/features/agent-teams/operatorAuth";
-import { credentialFor, credentialHeaders, type DirectorCredential, storedCredential } from "@/lib/authHeaders";
+import { clearOperatorToken, setOperatorToken } from "@/features/agent-teams/operatorAuth";
+import { credentialHeaders, type DirectorCredential, storedCredential } from "@/lib/authHeaders";
+import { useDirectorCredential } from "@/features/auth/usePermissions";
 import { OperatorTokenDialog } from "@/features/agent-teams/AutonomyPanel";
 import { useOptionalProjectContext } from "@/contexts/ProjectContext";
 import type { AgentTeamPreset, AgentTeamPresetInput, AgentTeamLaunchPlan, AgentTeamSlotInput, RepositoryTestSuite, TeamGithubMergePolicy, TeamGithubScope } from "@/types/agentTeams";
@@ -263,7 +264,7 @@ export function RepositorySetupPage() {
   const [confirmSave, setConfirmSave] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const token = getOperatorToken();
+  const directorCredential = useDirectorCredential();
   const inputKey = useMemo(() => normalized(draft), [draft]);
   const currentPreflight = preflight?.key === inputKey ? preflight.value : null;
   const currentKey = useRef(inputKey);
@@ -775,12 +776,13 @@ export function RepositorySetupPage() {
   }
 
   async function activateScope() {
-    if (!scope || !team || !token || !activationSnapshot || currentPreflight?.status !== "ready") return;
+    const credential = storedCredential();
+    if (!scope || !team || !credential || !activationSnapshot || currentPreflight?.status !== "ready") return;
     setBusy(true); setError("");
     try {
       const checkedKey = inputKey;
       const check = await apiClient<Preflight>("factory/setup-preflight", {
-        method: "POST", headers: credentialHeaders(credentialFor(token)),
+        method: "POST", headers: credentialHeaders(credential),
         body: JSON.stringify(scopePreflightInput(scope)),
       });
       if (checkedKey !== currentKey.current || check.status !== "ready") { setPreflight({ key: checkedKey, value: check }); setActivationSnapshot(null); setError("Inputs changed or current checks are not ready. Review the new result before activation."); return; }
@@ -826,7 +828,7 @@ export function RepositorySetupPage() {
         throw new Error("Acknowledge each listed overlap, active collisions and prospective overlaps, before activation.");
       }
       if (!refreshedTeam.autonomy_enabled) throw new Error("Enable team automation as a separate reviewed action before enabling this scope.");
-      const updatedScope = await updateTeamGithubScope(refreshedScope.id, { enabled: true }, credentialFor(token));
+      const updatedScope = await updateTeamGithubScope(refreshedScope.id, { enabled: true }, credential);
       setScope(updatedScope); await refreshConfiguration();
       setActivationSnapshot(null); setError("Scope activated after current access, label, readiness, and overlap checks.");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Activation could not be completed."); }
@@ -834,12 +836,13 @@ export function RepositorySetupPage() {
   }
 
   async function reviewLaunch() {
-    if (!team || !token || launchSlots.length === 0) return;
+    const credential = storedCredential();
+    if (!team || !credential || launchSlots.length === 0) return;
     const requestedSlots = [...launchSlots];
     const requestedKey = currentKey.current;
     setBusy(true); setError("");
     try {
-      const planned = await planAgentTeamLaunch(team.id, { slot_ids: requestedSlots, reuse_existing: true }, credentialFor(token));
+      const planned = await planAgentTeamLaunch(team.id, { slot_ids: requestedSlots, reuse_existing: true }, credential);
       // A late plan response for stale inputs or a changed selection is
       // discarded (R2 family).
       const live = liveLaunchSlots.current;
@@ -856,7 +859,8 @@ export function RepositorySetupPage() {
   }
 
   async function activateTeam() {
-    if (!scope || !team || !token || !activationSnapshot || team.autonomy_enabled || currentPreflight?.status !== "ready") return;
+    const credential = storedCredential();
+    if (!scope || !team || !credential || !activationSnapshot || team.autonomy_enabled || currentPreflight?.status !== "ready") return;
     setBusy(true); setError("");
     try {
       const fresh = await refreshConfiguration();
@@ -883,7 +887,7 @@ export function RepositorySetupPage() {
           const results = await Promise.all(batch.map(async (item) => ({
             scopeId: item.id,
             result: await apiClient<Preflight>("factory/setup-preflight", {
-              method: "POST", headers: credentialHeaders(credentialFor(token)),
+              method: "POST", headers: credentialHeaders(credential),
               body: JSON.stringify(scopePreflightInput(item)),
             }),
           })));
@@ -922,7 +926,7 @@ export function RepositorySetupPage() {
         throw new Error("Acknowledge each listed overlap, active collisions and prospective overlaps, before enabling team automation.");
       }
       if (!teamActivationAck) throw new Error("Confirm team activation and review every enabled sibling scope first.");
-      const updatedTeam = await updateAgentTeamPreset(reviewedTeam.id, { autonomy_enabled: true }, credentialFor(token));
+      const updatedTeam = await updateAgentTeamPreset(reviewedTeam.id, { autonomy_enabled: true }, credential);
       setTeam(updatedTeam); setActivationSnapshot(null); setTeamActivationAck(false);
       setError("Team automation enabled. Review scope activation separately before enabling this scope.");
       await refreshConfiguration();
@@ -931,10 +935,11 @@ export function RepositorySetupPage() {
   }
 
   async function launchSelected() {
-    if (!team || !launchPlan || !token) return;
+    const credential = storedCredential();
+    if (!team || !launchPlan || !credential) return;
     setBusy(true); setError("");
     try {
-      const result = await launchAgentTeam(team.id, { slot_ids: launchSlots, reuse_existing: true, confirm_plan_hash: launchPlan.plan_hash }, credentialFor(token));
+      const result = await launchAgentTeam(team.id, { slot_ids: launchSlots, reuse_existing: true, confirm_plan_hash: launchPlan.plan_hash }, credential);
       setError(`Launch completed with status: ${result.status}. Review its result before a separate activation decision.`);
       setLaunchPlan(null);
       setLaunchUncertain(false);
@@ -958,10 +963,11 @@ export function RepositorySetupPage() {
   }
 
   async function reconcileLaunch() {
-    if (!team || !token || !uncertainLaunch || uncertainLaunch.slotIds.length === 0) return;
+    const credential = storedCredential();
+    if (!team || !credential || !uncertainLaunch || uncertainLaunch.slotIds.length === 0) return;
     setBusy(true); setError(""); setLaunchReconciliationReady(false);
     try {
-      const current = await planAgentTeamLaunch(team.id, { slot_ids: uncertainLaunch.slotIds, reuse_existing: true }, credentialFor(token));
+      const current = await planAgentTeamLaunch(team.id, { slot_ids: uncertainLaunch.slotIds, reuse_existing: true }, credential);
       setLaunchPlan(current);
       const selectedItems = current.items.filter((item) => uncertainLaunch.slotIds.includes(item.slot_id));
       const confirmed = selectedItems.length === uncertainLaunch.slotIds.length && selectedItems.every((item) => item.action === "reuse" && Boolean(item.matching_session));
@@ -979,7 +985,7 @@ export function RepositorySetupPage() {
     <ol className="flex flex-wrap gap-2 text-sm" aria-label="Setup steps">{([["Repository", "required"], ["Team and roles", "required"], ["Routing", "optional"], ["Policy", "optional"], ["Review", "required"], ["Saved setup", ""]] as const).map(([name, mark], index) => <li key={name} aria-current={step === index ? "step" : undefined} className={`rounded border px-3 py-1 ${step === index ? "bg-accent font-semibold" : ""}`}>{index + 1}. {name}{mark && <span className="ml-2 text-xs font-normal text-muted-foreground">{mark}</span>}</li>)}</ol>
     <div role="progressbar" aria-label="Setup progress" aria-valuemin={1} aria-valuemax={6} aria-valuenow={step + 1} className="h-1 overflow-hidden rounded bg-muted"><div className="h-full bg-primary" style={{ width: `${((step + 1) / 6) * 100}%` }} /></div>
     {error && <p role="alert" className="rounded border border-destructive p-3 text-sm">{error}</p>}
-    {(keyNeeded || !token) && <p role="status" className="rounded border p-3 text-sm">{keyNeeded ? `The Director key is needed to ${keyNeeded}` : "Synth City asks for the Director key only when you check access or save"} · <button type="button" className="underline" onClick={() => void requestOperatorToken(null, keyNeeded === "save" ? "to save this setup" : "to check access to this repository").then((value) => { if (value) setKeyNeeded(null); })}>Enter key</button></p>}
+    {directorCredential?.kind !== "session" && (keyNeeded || !directorCredential) && <p role="status" className="rounded border p-3 text-sm">{keyNeeded ? `The Director key is needed to ${keyNeeded}` : "Synth City asks for the Director key only when you check access or save"} · <button type="button" className="underline" onClick={() => void requestOperatorToken(null, keyNeeded === "save" ? "to save this setup" : "to check access to this repository").then((value) => { if (value) setKeyNeeded(null); })}>Enter key</button></p>}
     {recovery && <div className={panelClass}><h3 className="font-semibold">Reconcile uncertain create</h3><p>Fresh reads found {recovery.candidates.length} matching record(s). Select one record to continue. Do not repeat the create request.</p>{recovery.candidates.length === 0 && <p role="status">No unique record is ready for selection. Keep this setup blocked and contact an operator.</p>}{recovery.candidates.map((item) => <Button key={item.id} variant="outline" disabled={busy} onClick={() => void resolveCandidate(item.id)}>Use {item.label}</Button>)}</div>}
     {step === 0 && <div className={panelClass}>
       <label className={labelClass}>GitHub repository<input className={inputClass} placeholder="https://github.com/owner/name or owner/name" value={repoText} onChange={(e) => { const text = e.target.value; setRepoText(text); const parsed = parseRepository(text); update(parsed ? { owner: parsed.owner, repo: parsed.repo } : { owner: "", repo: "" }); }} /></label>

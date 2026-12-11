@@ -5,6 +5,8 @@ import { render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentTeamPreset, GithubWorkItem, TeamGithubScope } from '@/types/agentTeams'
 import { AutonomyPanel } from './AutonomyPanel'
+import { clearOperatorToken, setOperatorToken } from './operatorAuth'
+import { clearUserSession, setUserSession } from '@/lib/authHeaders'
 
 vi.mock('./BacklogCoordination', () => ({ BacklogCoordination: () => null }))
 vi.mock('./WorkPublicationPanel', () => ({ WorkPublicationPanel: () => null }))
@@ -99,6 +101,19 @@ function renderPanel(overrides: Partial<PanelProps> = {}) {
     </MemoryRouter>
   )
 }
+
+it('hides the Director key control and hint while the session is active, even with a stored key', () => {
+  setOperatorToken('key-fixture')
+  setUserSession('session-fixture')
+  try {
+    renderPanel()
+    expect(screen.queryByRole('button', { name: /Director key/ })).not.toBeInTheDocument()
+    expect(screen.queryByText('Director key set for this tab')).not.toBeInTheDocument()
+  } finally {
+    clearUserSession()
+    clearOperatorToken()
+  }
+})
 
 describe('AutonomyPanel item count', () => { // invariant
   it('words the count by total (truncated, complete, unknown never zero, empty) and links each watched scope to its workspaces', () => {

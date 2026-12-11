@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   updateAgentTeamPreset: vi.fn(),
   updateTeamGithubScope: vi.fn(),
   projects: [] as Array<{ name: string; path: string }>,
-  getOperatorToken: vi.fn(() => "synthetic-operator"),
+  getOperatorToken: vi.fn<() => string | null>(() => "synthetic-operator"),
   setOperatorToken: vi.fn(),
   clearOperatorToken: vi.fn(),
   ApiHttpError: class ApiHttpError extends Error {
@@ -27,9 +27,14 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/lib/api", () => ({ apiClient: mocks.apiClient, ApiHttpError: mocks.ApiHttpError }));
+vi.mock("@/lib/api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api")>(),
+  apiClient: mocks.apiClient,
+  ApiHttpError: mocks.ApiHttpError,
+}));
 vi.mock("@/contexts/ProjectContext", () => ({ useOptionalProjectContext: () => ({ projects: mocks.projects }) }));
-vi.mock("@/features/agent-teams/operatorAuth", () => ({
+vi.mock("@/features/agent-teams/operatorAuth", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/features/agent-teams/operatorAuth")>(),
   getOperatorToken: mocks.getOperatorToken,
   setOperatorToken: mocks.setOperatorToken,
   clearOperatorToken: mocks.clearOperatorToken,
@@ -872,14 +877,19 @@ describe("guided repository setup", () => {
 
   // #2089 (V2 review 274): the page holds the stored key, but while a session is stored it plans and launches with the
   // session, and a refused session is not a refused key.
-  it("plans and launches with the session while one is stored", async () => {
+  it("plans, launches and reconciles with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
     setUserSession("sess-1");
     try {
-      await runToUncertainLaunchSetupWithPlanConflict();
+      await runToUncertainLaunch();
       await waitFor(() => expect(mocks.launchAgentTeam).toHaveBeenCalledTimes(1));
       const session = { kind: "session", token: "sess-1" };
       expect(mocks.planAgentTeamLaunch.mock.calls[0][2]).toEqual(session);
       expect(mocks.launchAgentTeam.mock.calls[0][2]).toEqual(session);
+      expect(screen.queryByRole("button", { name: "Enter key" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Reconcile current sessions" }));
+      await waitFor(() => expect(mocks.planAgentTeamLaunch).toHaveBeenCalledTimes(2));
+      expect(mocks.planAgentTeamLaunch.mock.calls[1][2]).toEqual(session);
     } finally {
       clearUserSession();
     }
@@ -906,7 +916,8 @@ describe("guided repository setup", () => {
   const preflightPosts = () => mocks.apiClient.mock.calls.filter(([endpoint, options]) =>
     String(endpoint).startsWith("factory/setup-preflight") && (options as RequestInit | undefined)?.method === "POST");
 
-  it("enables team automation with the session while one is stored", async () => {
+  it("enables team automation with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
     setUserSession("sess-1");
     try {
       await runActivationWithSession(false);
@@ -922,7 +933,8 @@ describe("guided repository setup", () => {
     }
   });
 
-  it("enables the scope with the session while one is stored", async () => {
+  it("enables the scope with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
     setUserSession("sess-1");
     try {
       await runActivationWithSession(true);

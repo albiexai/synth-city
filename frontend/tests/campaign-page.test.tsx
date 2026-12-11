@@ -6,6 +6,7 @@ import { resetFactoryReads } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
 import askListRoute from "./fixtures/factory/campaign-asks-route.json";
 import { formatServerTime } from "../src/lib/serverTime";
+import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 
 vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: () => <h2>Audit page stub</h2> }));
 
@@ -74,6 +75,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  clearUserSession()
   clearOperatorToken()
   resetFactoryReads()
   vi.unstubAllGlobals()
@@ -1176,6 +1178,14 @@ describe("finishing the campaign", () => {
     expect(fixture.requests.filter((r) => r.path === FINISH)).toHaveLength(0)
   })
 
+  it("offers Finish with a session alone", async () => {
+    setUserSession("session-fixture");
+    finishing(() => preview(), page({ ready_to_finish: true }));
+    mount();
+    expect((await screen.findAllByRole("button", { name: "Finish campaign…" })).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Enter the Director key" })).not.toBeInTheDocument();
+  });
+
   it("confirms an early finish listing the open issues, frozen as open", async () => { // invariant
     setOperatorToken("synthetic-finish-key")
     let sent: { key: string | null; body: unknown } | null = null
@@ -1372,6 +1382,14 @@ describe("the finishing campaign", () => {
     expect(dialog).toHaveTextContent("The snapshot freezes at once. The reply status is not available. Any view not received yet is shown as not received.")
     expect(dialog).not.toHaveTextContent(/Every view is received/)
   })
+
+  it("offers Freeze now with a session alone", async () => {
+    setUserSession("session-fixture");
+    freezing(() => frozen());
+    mount();
+    expect(await screen.findByRole("button", { name: "Freeze now…" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enter the Director key" })).not.toBeInTheDocument();
+  });
 
   it("Freeze now confirms, posts with the Director key and reports Frozen", async () => { // invariant
     const fixture = freezing(() => frozen())

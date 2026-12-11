@@ -4,7 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { operatorHeaders } from "@/features/agent-teams/api";
-import { getOperatorToken } from "@/features/agent-teams/operatorAuth";
+import { storedCredential } from "@/lib/authHeaders";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
@@ -61,7 +61,7 @@ export function AskDialog({ campaignId, role, verifier, selectedEvidence, reposi
     setSending(true);
     setResult(null);
     try {
-      const prompted = getOperatorToken() === null;
+      const prompted = storedCredential() === null;
       const token = await requestToken();
       if (!token || current.current === null) return;
       // Role reads can be absent or stale while the key prompt is open. Confirm with fresh reads before the write.

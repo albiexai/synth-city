@@ -14,7 +14,7 @@ import {
   mailSetupState,
   mailTechnicalLines,
 } from '@/features/agent-mail/mailSetup'
-import { getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { clearUserSession, setUserSession } from '@/lib/authHeaders'
 import { useAgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
 import type { AgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
@@ -28,9 +28,10 @@ vi.mock('@/features/agent-mail/api', async (importOriginal) => {
     fetchAgentMailTeam: vi.fn(),
     fetchAgentMailMessages: vi.fn(),
     fetchAgentMailInstallStatus: vi.fn(),
+    fetchAgentMailSnippets: vi.fn(),
   }
 })
-import { fetchAgentMailAuthenticationStatus, fetchAgentMailInstallStatus, fetchAgentMailMessages, fetchAgentMailTeam } from '@/features/agent-mail/api'
+import { fetchAgentMailAuthenticationStatus, fetchAgentMailInstallStatus, fetchAgentMailMessages, fetchAgentMailSnippets, fetchAgentMailTeam } from '@/features/agent-mail/api'
 
 beforeEach(() => {
   setOperatorToken('test-director-key')
@@ -318,6 +319,51 @@ describe('Agent Mail page', () => {
 // the stored key; a refused session never does.
 describe('Agent Mail setup reads keep the key unless the key itself was refused', () => {
   const refused = (detail: string) => new ApiHttpError(detail, 401, undefined, undefined, undefined, detail)
+
+  it('loads setup status and fallback snippets with a session alone', async () => {
+    clearOperatorToken()
+    vi.mocked(fetchAgentMailInstallStatus).mockResolvedValue(status())
+    vi.mocked(fetchAgentMailSnippets).mockResolvedValue({} as AgentMailSnippets)
+    setUserSession('sess-1')
+    try {
+      const { result } = renderHook(() => useAgentMailSetup())
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      expect(fetchAgentMailInstallStatus).toHaveBeenCalled()
+      expect(result.current.needsKey).toBe(false)
+      await act(async () => { await result.current.loadSnippets() })
+      expect(fetchAgentMailSnippets).toHaveBeenCalled()
+    } finally {
+      clearUserSession()
+    }
+  })
+
+  it('keeps the key prompt closed when a signed-in setup read is forbidden', async () => {
+    clearOperatorToken()
+    setUserSession('sess-1')
+    try {
+      vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(new ApiHttpError('Forbidden', 403))
+      const { result } = renderHook(() => useAgentMailSetup())
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      expect(fetchAgentMailInstallStatus).toHaveBeenCalled()
+      expect(result.current.needsKey).toBe(false)
+    } finally {
+      clearUserSession()
+    }
+  })
+
+  it('does not recommend a Director key for a session when no key is configured', async () => {
+    clearOperatorToken()
+    setUserSession('sess-1')
+    try {
+      vi.mocked(fetchAgentMailAuthenticationStatus).mockResolvedValue({ director_key_configured: false })
+      vi.mocked(fetchAgentMailInstallStatus).mockResolvedValue(status())
+      const { result } = renderHook(() => useAgentMailSetup())
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      expect(result.current.recommendKey).toBe(false)
+    } finally {
+      clearUserSession()
+    }
+  })
 
   it('a refused session keeps the stored key', async () => {
     setOperatorToken('stored-key')

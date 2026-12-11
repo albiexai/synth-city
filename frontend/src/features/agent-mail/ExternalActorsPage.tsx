@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button'
 import {
   Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog'
-import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { storedCredential } from '@/lib/authHeaders'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { changeExternalActor, fetchExternalActors, type ExternalActor, type ExternalActorAction } from './api'
 import { formatDateTime } from './utils'
@@ -42,7 +42,7 @@ export function ExternalActorsPage() {
   }, [withOperatorToken])
 
   useEffect(() => {
-    if (!getOperatorToken()) return
+    if (!storedCredential()) return
     let cancelled = false
     queueMicrotask(() => { if (!cancelled) void loadActors() })
     return () => { cancelled = true }

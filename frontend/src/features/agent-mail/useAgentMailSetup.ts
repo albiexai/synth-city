@@ -76,13 +76,14 @@ export function useAgentMailAuthenticationStatus() {
 /** The Agent Mail install status, the fallback snippets on demand, and the Set up and Remove actions. */
 export function useAgentMailSetup() {
   const { directorKeyConfigured, requiresDirectorKey, readAuthenticationStatus } = useAgentMailAuthenticationStatus()
-  const { requestToken, tokenDialog } = useOperatorTokenFlow('to set up Agent Mail')
+  const { directorCredential, requestToken, tokenDialog } = useOperatorTokenFlow('to set up Agent Mail')
+  const usesSession = directorCredential?.kind === 'session'
   const protectedReadsBlocked = useRef(false)
   const refusedKey = useRef<string | null>(null)
   // #2089 (R1): whether the refused read showed the stored key itself was refused. A refused session never clears the key.
   const refusedKeyRejected = useRef(false)
   const loadPromise = useRef<Promise<void> | null>(null)
-  const [needsKey, setNeedsKey] = useState(() => !getOperatorToken())
+  const [needsKey, setNeedsKey] = useState(() => !storedCredential())
   const [status, setStatus] = useState<AgentMailInstallStatus | null>(null)
   const [snippets, setSnippets] = useState<AgentMailSnippets | null>(null)
   const [loading, setLoading] = useState(true)
@@ -121,12 +122,12 @@ export function useAgentMailSetup() {
       try {
         const configured = await readAuthenticationStatus()
         key = getOperatorToken()
-        if ((configured && !key) || (protectedReadsBlocked.current && key === refusedKey.current && (configured || !deliberate))) {
+        sent = storedCredential()
+        if ((configured && !sent) || (protectedReadsBlocked.current && key === refusedKey.current && (configured || !deliberate))) {
           setNeedsKey(configured)
           return
         }
         protectedReadsBlocked.current = false
-        sent = storedCredential()
         const next = await fetchAgentMailInstallStatus()
         setStatus(isCompleteInstallStatus(next) ? next : null)
         setNeedsKey(false)
@@ -163,8 +164,8 @@ export function useAgentMailSetup() {
 
   const loadSnippets = useCallback(async () => {
     const key = getOperatorToken()
-    if (snippets || (!key && requiresDirectorKey()) || needsKey || protectedReadsBlocked.current) return
     const sent = storedCredential()
+    if (snippets || (!sent && requiresDirectorKey()) || needsKey || protectedReadsBlocked.current) return
     try {
       setSnippets(await fetchAgentMailSnippets())
     } catch (error) {
@@ -191,7 +192,10 @@ export function useAgentMailSetup() {
     }
   }, [load, stopRefusedReads])
 
-  return { status, snippets, loading, needsKey, recommendKey: directorKeyConfigured === false, enterKey, tokenDialog, reload: load, loadSnippets, run }
+  return {
+    status, snippets, loading, needsKey: needsKey && !usesSession, recommendKey: !usesSession && directorKeyConfigured === false,
+    enterKey, tokenDialog, reload: load, loadSnippets, run,
+  }
 }
 
 export type AgentMailSetup = ReturnType<typeof useAgentMailSetup>
