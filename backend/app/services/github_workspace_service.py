@@ -18,7 +18,7 @@ from sqlalchemy import exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
+from app.models.database import GithubWorkItem, GithubWorkspace, MailTeamMember, TeamGithubScope
 from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.agent_mail_install_service import synth_city_base_url
 from app.services.github_app_auth_service import (
@@ -1185,6 +1185,7 @@ class GithubWorkspaceService:
         *,
         lease_token: str | None,
         owner_slot_id: int,
+        owner_member_id: int | None = None,
     ) -> None:
         """Conditionally stamp contact for the current owner and acquisition."""
         if lease_token is None:
@@ -1194,6 +1195,11 @@ class GithubWorkspaceService:
             GithubWorkItem.id == item_id,
             GithubWorkItem.owner_slot_id == owner_slot_id,
         )
+        if owner_member_id is not None:
+            latest = (select(MailTeamMember.id).where(MailTeamMember.team_slot_id == owner_slot_id)
+                      .order_by(MailTeamMember.updated_at.desc(), MailTeamMember.id.desc())
+                      .limit(1).scalar_subquery())
+            owner_still_current = owner_still_current & (latest == owner_member_id)
         result = await db.execute(
             update(GithubWorkspace)
             .where(

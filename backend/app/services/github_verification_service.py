@@ -9,6 +9,8 @@ import subprocess
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from hashlib import sha256
+from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 from sqlalchemy import JSON, Select, and_, exists, func, inspect, or_, select, update
@@ -19,6 +21,7 @@ from app.config import settings
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
+    GithubAcceptedSourceImport,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubHeadReview,
@@ -32,7 +35,9 @@ from app.models.database import (
 from app.models.schemas import InitialPathComparison
 from app.services.github_app_auth_service import GithubAppAuthError, github_app_auth_service
 from app.services.agent_mail_service import agent_mail_service
-from app.services.accepted_source_imports import matching_imported_paths, source_import_claim_conditions
+from app.services.accepted_source_imports import (
+    digest, import_record_values, matching_imported_paths, source_import_claim_conditions,
+)
 from app.services.github_approval_service import (
     GithubApprovalError,
     IMPLEMENTATION_COMPLETION_ACTIONS,
@@ -149,78 +154,150 @@ class GithubVerificationService:
         # The items verification skipped in the current poll: read by the scheduler for #941's skipped-item detector.
         self.skipped_item_ids: set[int] = set()
 
-    @staticmethod
-    def _same_tree_entry(
-        left: Mapping[str, GithubTreeEntry], right: Mapping[str, GithubTreeEntry], path: str,
-    ) -> bool:
-        a, b = left.get(path), right.get(path)
-        if a is None or b is None:
-            return a is None and b is None
-        return (a.mode, a.object_type, a.sha) == (b.mode, b.object_type, b.sha)
-
-    async def _base_side_paths(
-        self,
-        scope: TeamGithubScope,
-        item: GithubWorkItem,
-        revision: GithubAttemptScopeRevision,
-        client: GithubClient,
-        token: str,
-        pull: dict,
-        head_sha: str,
-        baseline_tree: Mapping[str, GithubTreeEntry],
-        current_tree: Mapping[str, GithubTreeEntry],
-        paths: set[str],
-    ) -> set[str]:
-        """The given paths that only a base update changed, so they are not scope growth (#1030).
-
-        A path is base-side when the PR's own diff leaves it untouched both at the revision's baseline and at the
-        head: each matches its merge base with the PR's current base tip. An edit of that path in the PR, before or
-        after the baseline, is still the PR's own change. Any missing, foreign or unreadable evidence is inconclusive.
-        """
+    async def _completion_base_ref(self, scope, client, token, pull, dispatch_base_ref):
         base = pull.get("base")
-        base_ref = base.get("ref") if isinstance(base, dict) else None
-        base_sha = base.get("sha") if isinstance(base, dict) else None
+        if not isinstance(base, dict):
+            raise ContinuationCompletionError("continuation_diff_inconclusive")
         try:
-            expected_ref = await self.normalize_base_ref(scope, client, token=token, base_ref=item.dispatch_base_ref)
-            if base_ref != expected_ref:
-                raise ValueError("the PR base is not the item's dispatch base")
-            merge_trees = []
-            for commit_sha in (revision.baseline_head_sha, head_sha):
-                merge_base = await client.get_merge_base(
-                    scope.repo_owner, scope.repo_name, base_sha, commit_sha, token=token)
-                snapshot = await client.get_commit_snapshot(
-                    scope.repo_owner, scope.repo_name, merge_base, token=token)
-                merge_trees.append(await client.get_recursive_tree(
-                    scope.repo_owner, scope.repo_name, snapshot.tree_sha, token=token))
+            expected_ref = await self.normalize_base_ref(scope, client, token=token, base_ref=dispatch_base_ref)
         except (ValueError, GithubClientResponseError, httpx.HTTPError) as exc:
             raise ContinuationCompletionError("continuation_diff_inconclusive") from exc
-        at_baseline, at_head = merge_trees
-        return {
-            path for path in paths
-            if self._same_tree_entry(baseline_tree, at_baseline, path)
-            and self._same_tree_entry(current_tree, at_head, path)
-        }
+        if base.get("ref") != expected_ref:
+            raise ContinuationCompletionError("continuation_diff_inconclusive")
+        return expected_ref
 
     @staticmethod
+    async def _completion_base_tip(scope, client, token, base_ref):
+        ref = await client.read_test_evidence_object(
+            f"/repos/{scope.repo_owner}/{scope.repo_name}/git/ref/heads/{quote(base_ref, safe='/')}", token=token)
+        obj = ref.get("object")
+        sha = obj.get("sha") if isinstance(obj, dict) and obj.get("type") == "commit" else None
+        if (ref.get("ref") != f"refs/heads/{base_ref}"
+                or not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{40}", sha) is None):
+            raise GithubClientResponseError("GitHub did not return the dispatch base tip")
+        return sha
+
+    async def _audit_continuation_base(self, scope, revision, client, token, base_ref,
+                                       baseline, current, paths):
+        owner, repo = scope.repo_owner, scope.repo_name
+        tip = await self._completion_base_tip(scope, client, token, base_ref)
+        tip_commit = await client.get_commit_snapshot(owner, repo, tip, token=token, max_response_bytes=2**21)
+        if tip == revision.baseline_head_sha:
+            if tip_commit.tree_sha != revision.baseline_tree_sha:
+                raise ContinuationCompletionError("continuation_diff_inconclusive")
+            if paths:
+                raise ContinuationCompletionError("continuation_paths_out_of_scope")
+            return tip, {}
+        tip_tree = await client.get_recursive_tree(owner, repo, tip_commit.tree_sha, token=token,
+                                                   max_response_bytes=2**23)
+        baseline_commit = await client.get_commit_snapshot(
+            owner, repo, revision.baseline_head_sha, token=token, max_response_bytes=2**21)
+        if baseline_commit.tree_sha != revision.baseline_tree_sha:
+            raise ContinuationCompletionError("continuation_diff_inconclusive")
+
+        fork = await client.get_merge_base(owner, repo, tip, revision.baseline_head_sha, token=token)
+        fork_commit = await client.get_commit_snapshot(owner, repo, fork, token=token, max_response_bytes=2**21)
+        fork_tree = await client.get_recursive_tree(owner, repo, fork_commit.tree_sha, token=token,
+                                                    max_response_bytes=2**23)
+        # A merge can undo a base change and leave no baseline-to-head difference.
+        base_changes = self._changed_tree_paths(fork_tree, tip_tree)
+        base_changes |= self._empty_tree_paths(current) & (fork_tree.keys() - tip_tree.keys())
+        if not paths <= base_changes:
+            raise ContinuationCompletionError("continuation_paths_out_of_scope")
+        for path in base_changes:
+            if github_approval_service.path_is_allowed(path, revision.allowed_paths):
+                continue
+            fork_entry, baseline_entry, accepted, observed = (
+                self._tree_path_identity(tree.get(path)) for tree in (fork_tree, baseline, tip_tree, current)
+            )
+            if accepted == observed:
+                continue
+            # An untouched baseline file may have independent changes to components the base left alone.
+            if observed == baseline_entry and self._preserves_tree_change(fork_entry, accepted, observed):
+                continue
+            raise ContinuationCompletionError("continuation_paths_out_of_scope")
+
+        snapshots = {}
+        for path in sorted(paths):
+            fork_entry, baseline_entry, accepted, observed = (
+                self._tree_path_identity(tree.get(path)) for tree in (fork_tree, baseline, tip_tree, current)
+            )
+            if accepted != observed or not self._preserves_tree_change(fork_entry, baseline_entry, observed):
+                raise ContinuationCompletionError("continuation_paths_out_of_scope")
+            snapshots[path] = self._tree_path_identity(tip_tree.get(path), include_tree_sha=True)
+        return tip, snapshots
+
+    async def _inherited_import(self, scope, revision, client, token, base_ref, head_sha, tip, snapshots):
+        owner, repo = scope.repo_owner, scope.repo_name
+        for ancestor in (tip, revision.baseline_head_sha):
+            if not await client.is_commit_ancestor(owner, repo, ancestor, head_sha, token=token):
+                raise ContinuationCompletionError("continuation_diff_inconclusive")
+
+        # Look up the tip's own PR first, then search a bounded history for a merged ancestor.
+        endpoint = f"/repos/{owner}/{repo}"
+        for page in (0, 1, 2):
+            path = f"/commits/{tip}/pulls" if page == 0 else "/pulls"
+            params: dict[str, int | str] = {"per_page": 20}
+            if page:
+                params.update(state="closed", base=base_ref, sort="updated", direction="desc", page=page)
+            pulls = await client._read_test_evidence_json(endpoint + path, token, 2**21, params)
+            if not isinstance(pulls, list) or len(pulls) > 20 or any(not isinstance(pull, dict) for pull in pulls):
+                raise GithubClientResponseError("GitHub returned an invalid pull list")
+            for pull in pulls:
+                base, merge_sha, number = pull.get("base"), pull.get("merge_commit_sha"), pull.get("number")
+                repository = base.get("repo") if isinstance(base, dict) else None
+                merged_at = pull.get("merged_at")
+                if (pull.get("state") != "closed" or not isinstance(merged_at, str) or not merged_at
+                        or pull.get("merged", True) is not True
+                        or not isinstance(repository, dict) or base.get("ref") != base_ref
+                        or str(repository.get("full_name")).lower() != f"{owner}/{repo}".lower()
+                        or type(number) is not int or number < 1):
+                    continue
+                if merge_sha == tip:
+                    return number, merge_sha
+                if not await client.is_commit_ancestor(owner, repo, merge_sha, tip, token=token):
+                    continue
+                merged = await client.get_commit_snapshot(owner, repo, merge_sha, token=token,
+                                                           max_response_bytes=2**21)
+                merged_tree = await client.get_recursive_tree(owner, repo, merged.tree_sha, token=token,
+                                                               max_response_bytes=2**23)
+                if all(self._tree_path_identity(merged_tree.get(path), include_tree_sha=True) == identity
+                       for path, identity in snapshots.items()):
+                    return number, merge_sha
+            if page and len(pulls) < 20:
+                break
+        raise ContinuationCompletionError("continuation_diff_inconclusive")
+
+    @staticmethod
+    def _tree_path_identity(entry: GithubTreeEntry | None, *, include_tree_sha: bool = False) -> list | None:
+        if entry is None:
+            return None
+        return [entry.mode, entry.object_type, entry.sha if entry.object_type != "tree" or include_tree_sha else None]
+
+    @staticmethod
+    def _preserves_tree_change(before, changed, observed) -> bool:
+        return (before == changed or changed == observed or (
+            None not in (before, changed, observed)
+            and all(old == new or new == head for old, new, head in zip(before, changed, observed, strict=True))))
+
+    @staticmethod
+    def _empty_tree_paths(entries: Mapping[str, GithubTreeEntry]) -> set[str]:
+        parents = {path.rpartition("/")[0] for path in entries}
+        return {path for path, entry in entries.items() if entry.object_type == "tree" and path not in parents}
+
+    @classmethod
     def _changed_tree_paths(
+        cls,
         baseline: Mapping[str, GithubTreeEntry],
         current: Mapping[str, GithubTreeEntry],
     ) -> set[str]:
-        def snapshot(
-            entries: Mapping[str, GithubTreeEntry],
-        ) -> dict[str, tuple[str, str, str]]:
-            return {
-                entry.path: (entry.mode, entry.object_type, entry.sha)
-                for entry in entries.values()
-                if entry.object_type != "tree"
-            }
-
-        baseline_paths = snapshot(baseline)
-        current_paths = snapshot(current)
+        # Track the existence of empty trees without charging edits to their children against the parent path.
+        candidates = cls._empty_tree_paths(baseline) | cls._empty_tree_paths(current)
+        candidates.update(path for tree in (baseline, current) for path, entry in tree.items()
+                          if entry.object_type != "tree")
         return {
-            path
-            for path in baseline_paths.keys() | current_paths.keys()
-            if baseline_paths.get(path) != current_paths.get(path)
+            path for path in candidates
+            if cls._tree_path_identity(baseline.get(path)) != cls._tree_path_identity(current.get(path))
         }
 
     @staticmethod
@@ -457,14 +534,26 @@ class GithubVerificationService:
             path for path in changed_paths
             if not github_approval_service.path_is_allowed(path, revision.allowed_paths)
         }
+        inherited = None
+        dispatch_base_ref, dispatch_head_ref = item.dispatch_base_ref, item.dispatch_head_ref
+        base_ref = await self._completion_base_ref(scope, client, token, pull, dispatch_base_ref)
+        if (
+            revision.status == "submitted"
+            and item.dispatch_status == "verifying"
+            and revision.submitted_head_sha == current_head_sha
+            and revision.result_summary == result_summary
+            and revision.evidence == evidence
+        ):
+            if await db.scalar(select(_latest_member(authenticated_owner_slot_id))) != authenticated_owner_member_id:
+                raise ContinuationCompletionError("stale_continuation_context")
+            return False
+        import_conditions = source_import_claim_conditions(item, revision, workspace, scope)
+        import_conditions.extend((
+            GithubWorkItem.dispatch_base_ref == dispatch_base_ref,
+            GithubWorkItem.dispatch_head_ref == dispatch_head_ref,
+            _latest_member(GithubWorkItem.owner_slot_id) == authenticated_owner_member_id,
+        ))
         if outside_paths:
-            outside_paths -= await self._base_side_paths(
-                scope, item, revision, client, token, pull, current_head_sha,
-                baseline_tree, current_tree, outside_paths,
-            )
-        import_conditions = []
-        if outside_paths:
-            import_conditions = source_import_claim_conditions(item, revision, workspace, scope)
             try:
                 async with asyncio.timeout(45):
                     imported = await matching_imported_paths(
@@ -474,16 +563,36 @@ class GithubVerificationService:
             except (ValueError, TimeoutError, GithubClientResponseError, httpx.HTTPError) as exc:
                 raise ContinuationCompletionError("continuation_import_inconclusive") from exc
             outside_paths -= imported
+        if outside_paths and dispatch_base_ref is None:
+            raise ContinuationCompletionError("continuation_diff_inconclusive")
+        try:
+            async with asyncio.timeout(45):
+                tip, snapshots = await self._audit_continuation_base(
+                    scope, revision, client, token, base_ref, baseline_tree, current_tree, outside_paths)
+                if outside_paths or dispatch_head_ref is not None:
+                    if pull.get("number") != pr_number:
+                        raise ContinuationCompletionError("continuation_diff_inconclusive")
+                    self._verify_pull_identity(pull, scope, item, expected_base=base_ref)
+                if outside_paths:
+                    merged_pull, merge_sha = await self._inherited_import(
+                        scope, revision, client, token, base_ref, current_head_sha, tip, snapshots)
+        except ContinuationCompletionError:
+            raise
+        except (AttributeError, ValueError, TimeoutError, GithubClientResponseError, httpx.HTTPError) as exc:
+            raise ContinuationCompletionError("continuation_diff_inconclusive") from exc
         if outside_paths:
-            raise ContinuationCompletionError("continuation_paths_out_of_scope")
-        if (
-            revision.status == "submitted"
-            and item.dispatch_status == "verifying"
-            and revision.submitted_head_sha == current_head_sha
-            and revision.result_summary == result_summary
-            and revision.evidence == evidence
-        ):
-            return False
+            request_hash = digest([uuid4().hex, tip, merged_pull, merge_sha, current_head_sha, snapshots])
+            inherited = import_record_values(
+                item, revision, workspace, scope, operation_id=f"auto-inherited-{request_hash}",
+                request_sha256=request_hash, accepted_pull_number=merged_pull, accepted_source_sha=tip,
+                accepted_merge_sha=merge_sha, observed_head_sha=current_head_sha, path_snapshots=snapshots)
+            import_conditions.append(
+                select(func.count(GithubAcceptedSourceImport.id)).where(
+                    GithubAcceptedSourceImport.work_item_id == item.id,
+                    GithubAcceptedSourceImport.scope_revision_id == revision.id,
+                    GithubAcceptedSourceImport.context_sha256 == inherited["context_sha256"],
+                ).scalar_subquery() < 64
+            )
         if revision.status != "active" or item.dispatch_status != "dispatched":
             raise ContinuationCompletionError("stale_continuation_context")
 
@@ -507,7 +616,8 @@ class GithubVerificationService:
                 ),
             )
             .values(dispatch_status="verifying", verification_head_sha=current_head_sha,
-                    verification_started_at=now, updated_at=now)
+                    verification_started_at=now, updated_at=now,
+                    dispatch_base_ref=dispatch_base_ref or base_ref)
             .execution_options(synchronize_session=False)
         )
         revision_result = await db.execute(
@@ -527,6 +637,8 @@ class GithubVerificationService:
                 result_summary=result_summary,
                 evidence=evidence,
                 submitted_head_sha=current_head_sha,
+                submitted_base_ref=base_ref,
+                submitted_base_sha=tip,
                 submitted_at=now,
             )
             .execution_options(synchronize_session=False)
@@ -534,6 +646,28 @@ class GithubVerificationService:
         if item_result.rowcount != 1 or revision_result.rowcount != 1:
             await db.rollback()
             raise ContinuationCompletionError("stale_continuation_context")
+        try:
+            # Check the mutable refs after claiming the local context, just before commit.
+            async with asyncio.timeout(10):
+                confirmed = await client.get_pull(scope.repo_owner, scope.repo_name, pr_number, token=token)
+                head = confirmed.get("head")
+                if confirmed.get("state") != "open":
+                    raise ContinuationCompletionError("continuation_pr_not_open")
+                if (not isinstance(head, dict) or head.get("sha") != current_head_sha
+                        or confirmed.get("number", pr_number if dispatch_head_ref is None else None) != pr_number):
+                    raise ContinuationCompletionError("continuation_head_changed")
+                if dispatch_head_ref is not None:
+                    self._verify_pull_identity(confirmed, scope, item, expected_base=base_ref)
+                if (await self._completion_base_ref(scope, client, token, confirmed, dispatch_base_ref) != base_ref
+                        or await self._completion_base_tip(scope, client, token, base_ref) != tip):
+                    raise ContinuationCompletionError("continuation_diff_inconclusive")
+        except (AttributeError, ValueError, TimeoutError, GithubClientResponseError, httpx.HTTPError) as exc:
+            await db.rollback()
+            if isinstance(exc, ContinuationCompletionError):
+                raise
+            raise ContinuationCompletionError("continuation_diff_inconclusive") from exc
+        if inherited is not None:
+            db.add(GithubAcceptedSourceImport(**inherited, created_at=now))
         await db.commit()
         await db.refresh(item)
         return True
@@ -1632,6 +1766,11 @@ class GithubVerificationService:
             await db.refresh(scope)
             await db.refresh(item)
             return
+        if revision is not None:
+            base_note = await self._submitted_base_note(db, scope, item, client, revision, pull)
+            if base_note is not None:
+                await self._record_readiness_hold(db, item, base_note)
+                return
         await self._mark_merged_with_fact(
             db, item, pull, source="github_verification_service._reconcile_escalated_merge")
         if revision is not None and revision_snapshot["status"] in ("active", "submitted"):
@@ -2147,6 +2286,10 @@ class GithubVerificationService:
                 db, scope, item, revision, context, readiness_note, head=head, checks_readable=True,
                 last_verified=head)
             return
+        base_note = await self._submitted_base_note(db, scope, item, client, revision, fresh)
+        if base_note is not None:
+            await self._record_settled_note(db, scope, item, revision, context, base_note, head=head)
+            return
         # No network call from here to the commit: the writer is held only for the compare and the write.
         watched_head = item.verification_head_sha
         await self._fence_settled_context(db, scope, item, revision, context)
@@ -2423,6 +2566,7 @@ class GithubVerificationService:
             logger.warning("Merged PR #%s for work item %s failed the identity check on its final read (%s); "
                            "nothing was settled", pr_number, item_id, exc)
             return
+        base_note = await self._submitted_base_note(db, scope, item, client, revision, current)
         # The terminal writer first: it claims the loaded item identity, and nothing else can commit until this
         # transaction ends. Then the context the decision was made on must be unchanged.
         if before_write is not None:
@@ -2436,6 +2580,9 @@ class GithubVerificationService:
                 or {column.name: getattr(revision, column.name) for column in revision.__table__.columns} != revision_before
                 or revision.status not in ("active", "submitted", "completed")):
             raise TerminalRevisionContextChanged("terminal_revision_context_changed")
+        if base_note is not None:
+            await self._record_readiness_hold(db, item, base_note)
+            return
         settled = revision.status == "completed"
         authorized = head == revision.submitted_head_sha or bool(await db.scalar(select(exists().where(
             GithubHeadReview.work_item_id == item_id, GithubHeadReview.dispatch_nonce == nonce,
@@ -3245,6 +3392,12 @@ class GithubVerificationService:
             )
             return
         if verdict == "merged":
+            settled = await self._settled_revision(db, item) if settled_began is not None else None
+            if settled is not None:
+                base_note = await self._submitted_base_note(db, scope, item, client, settled, pull)
+                if base_note is not None:
+                    await self._record_readiness_hold(db, item, base_note)
+                    return
             await self._mark_merged_with_fact(
                 db, item, pull, source="github_verification_service._process_review_item")
             await db.commit()
@@ -3492,6 +3645,12 @@ class GithubVerificationService:
         if hold_note is not None:
             await self._record_readiness_hold(db, item, hold_note)
             return
+        settled = await self._settled_revision(db, item) if settled_began is not None else None
+        if settled is not None:
+            base_note = await self._submitted_base_note(db, scope, item, client, settled, fresh_pull)
+            if base_note is not None:
+                await self._record_readiness_hold(db, item, base_note)
+                return
         approval_fence = initial_fence if initial_paths is not None else None
         if await self._ordinary_final_checks_stop(
                 db, scope, item, fresh_pull, acceptance_identity, current_head, settled_began,
@@ -4227,12 +4386,9 @@ class GithubVerificationService:
             await self._record_readiness_hold(db, item, readiness_note + advisory)
             return
         if revision is not None:
-            if not await self._submitted_head_is_current(
-                db,
-                item,
-                revision,
-                self._head_sha(pull),
-            ):
+            base_note = await self._submitted_base_note(db, scope, item, client, revision, pull)
+            if base_note is not None:
+                await self._record_readiness_hold(db, item, base_note)
                 return
             revision.status = "completed"
             revision.completed_at = datetime.utcnow()
@@ -4247,6 +4403,51 @@ class GithubVerificationService:
             await self._notify_code_pr_ready_for_review(db, item)
         await db.commit()
         await self._process_review_item(db, scope, item, client, pull=pull)
+
+    async def _submitted_base_note(self, db, scope, item, client, revision, pull) -> str | None:
+        """Recheck the base evidence attached to this submission before completing it."""
+        if (revision.status not in {"submitted", "completed", "exhausted"} or revision.submitted_at is None
+                or revision.submitted_head_sha != self._head_sha(pull)):
+            return None
+        tip = revision.submitted_base_sha
+        unavailable = "The dispatch base evidence could not be verified before continuation completion."
+        if (tip is None) != (revision.submitted_base_ref is None):
+            return unavailable
+        if tip is None:
+            # Submissions from before the base fields were added may have an automatic import record.
+            record = GithubAcceptedSourceImport
+            tip = await db.scalar(select(record.accepted_source_sha).where(
+                record.work_item_id == item.id,
+                record.scope_revision_id == revision.id,
+                record.observed_head_sha == revision.submitted_head_sha,
+                record.created_at >= revision.submitted_at,
+                record.accepted_repository == f"{scope.repo_owner}/{scope.repo_name}",
+                record.operation_id == "auto-inherited-" + record.request_sha256,
+            ).order_by(record.id.desc()).limit(1))
+            if tip is None:
+                return None
+        owner, repo = scope.repo_owner, scope.repo_name
+        try:
+            async with asyncio.timeout(10):
+                token = await github_approval_service.github_read_token(scope)
+                base_ref = await self._completion_base_ref(scope, client, token, pull, item.dispatch_base_ref)
+                if revision.submitted_base_ref is not None and revision.submitted_base_ref != base_ref:
+                    raise ContinuationCompletionError("continuation_diff_inconclusive")
+                current = await self._completion_base_tip(scope, client, token, base_ref)
+                if tip != current and not await client.is_commit_ancestor(owner, repo, tip, current, token=token):
+                    return "The dispatch base history changed after continuation submission. Update the PR head and resubmit."
+                if self._classify_pull(pull) == "merged":
+                    merged = await client.get_commit_snapshot(owner, repo, pull.get("merge_commit_sha"),
+                                                               token=token, max_response_bytes=2**21)
+                    if not merged.parents:
+                        raise ContinuationCompletionError("continuation_diff_inconclusive")
+                    parent = merged.parents[0]
+                    if tip != parent and not await client.is_commit_ancestor(owner, repo, tip, parent, token=token):
+                        return "The PR merged into rewritten base history after continuation submission. Operator review is required."
+                return None
+        except (GithubApprovalError, GithubAppAuthError, ValueError, TimeoutError,
+                GithubClientResponseError, httpx.HTTPError):
+            return unavailable
 
     async def _submitted_head_is_current(
         self,
@@ -4265,6 +4466,8 @@ class GithubVerificationService:
         now = datetime.utcnow()
         revision.status = "active"
         revision.submitted_head_sha = None
+        revision.submitted_base_ref = None
+        revision.submitted_base_sha = None
         revision.submitted_at = None
         item.dispatch_status = "dispatched"
         item.continuation_activated_at = now
@@ -4577,6 +4780,8 @@ class GithubVerificationService:
                 item.updated_at = now
                 revision.status = "active"
                 revision.submitted_head_sha = None
+                revision.submitted_base_ref = None
+                revision.submitted_base_sha = None
                 revision.submitted_at = None
                 self._set_failure_note(item, note)
                 await db.commit()
@@ -4631,6 +4836,8 @@ class GithubVerificationService:
             now = datetime.utcnow()
             revision.status = "active"
             revision.submitted_head_sha = None
+            revision.submitted_base_ref = None
+            revision.submitted_base_sha = None
             revision.submitted_at = None
             item.dispatch_status = retry_status
             item.continuation_activated_at = now

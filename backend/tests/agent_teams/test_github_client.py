@@ -778,6 +778,7 @@ async def test_commit_snapshot_rejects_inconclusive_payloads():
         ({'sha': COMMIT_SHA}, 'tree metadata'),
         ({'sha': COMMIT_SHA, 'tree': {'sha': 'short'}}, 'SHA'),
         ({'sha': 'd' * 40, 'tree': {'sha': TREE_SHA}}, 'requested SHA'),
+        ({'sha': COMMIT_SHA, 'tree': {'sha': TREE_SHA}, 'parents': [None]}, 'malformed parents'),
     )
     for body, match in rows:
         try:

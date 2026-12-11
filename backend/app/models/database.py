@@ -1263,6 +1263,8 @@ class GithubAttemptScopeRevision(Base):
     result_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     submitted_head_sha: Mapped[str | None] = mapped_column(String, nullable=True)
+    submitted_base_ref: Mapped[str | None] = mapped_column(String, nullable=True)
+    submitted_base_sha: Mapped[str | None] = mapped_column(String, nullable=True)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

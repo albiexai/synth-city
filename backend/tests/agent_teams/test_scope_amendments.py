@@ -76,6 +76,7 @@ async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
     item, members, _tokens = await _dispatch_approval_fixture(db)
+    item.dispatch_base_ref = "origin/release/v4.1"
     scope = await db.get(TeamGithubScope, item.scope_id)
     preset = await db.get(AgentTeamPreset, scope.preset_id)
     preset.autonomy_enabled = scope.enabled = True
@@ -124,6 +125,13 @@ async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
     monkeypatch.setattr(github_client, "get_pull", AsyncMock(return_value=pull))
     monkeypatch.setattr(github_client, "get_commit_snapshot", AsyncMock(
         return_value=GithubCommitSnapshot(sha=head, tree_sha=tree)))
+
+    async def read_base_ref(endpoint, **_kwargs):
+        branch = item.dispatch_base_ref.removeprefix("origin/")
+        assert endpoint.endswith(f"/git/ref/heads/{branch}")
+        return {"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": head}}
+
+    monkeypatch.setattr(github_client, "read_test_evidence_object", read_base_ref)
     return SimpleNamespace(item=item, scope=scope, preset=preset, owner=members[1], leader=members[0],
         workspace=workspace, head=head, tree=tree, pull=pull, repo=repo, approval=approval)
 
@@ -534,6 +542,7 @@ async def test_initial_path_gate_holds_extra_file_until_approved_amendment(db, h
         dispatch_nonce=a.item.dispatch_nonce, lease_token=a.workspace.lease_token)
     assert "initial_paths_out_of_scope" not in _work_item_response(a.item, a.scope).status_note
     monkeypatch.setattr(client, "get_pull", AsyncMock(return_value=client.pull))
+    client.read_test_evidence_object = github_client.read_test_evidence_object
     await github_verification_service.submit_continuation_completion(
         db, a.item, a.scope, authenticated_owner_member_id=a.owner.id,
         authenticated_owner_slot_id=a.owner.team_slot_id, revision_number=revision.revision,
@@ -3159,6 +3168,25 @@ async def test_settlement_still_completes_when_every_required_check_is_from_gith
     revision = await settle_accepted(db, a, fact)
     assert revision.status == "completed" and revision.completed_at is not None
     served.assert_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_leader_cannot_settle_an_unchanged_head_after_base_rewind(db, submitted_attempt, monkeypatch):
+    a = submitted_attempt
+    a.revision.submitted_base_ref = "release/v4.1"
+    a.revision.submitted_base_sha = "7" * 40
+    await db.commit()
+    await require_jobs(db, a, monkeypatch)
+    fact = await record_accepted(db, a)
+    monkeypatch.setattr(github_client, "is_commit_ancestor", AsyncMock(return_value=False))
+
+    with pytest.raises(GithubApprovalError, match="continuation_base_changed"):
+        await settle_accepted(db, a, fact)
+
+    await db.refresh(fact)
+    await db.refresh(a.revision)
+    assert fact.status == "active" and a.revision.status == "submitted" and a.revision.completed_at is None
 
 
 # --- #906: only amendments the Leader approved count toward the limit of three ---------------------------------
