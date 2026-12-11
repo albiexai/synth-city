@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from app.config import settings
+from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_client import (
     GithubClient,
     GithubClientResponseError,
@@ -186,6 +187,40 @@ async def test_secondary_rate_limit_message_pauses_only_the_affected_credential(
         now = start + timedelta(minutes=1)
         assert await same_credential.get_pull("o", "two", 4) == {}
     assert seen == ["/repos/o/one/pulls/1", "/repos/o/two/pulls/3", "/repos/o/two/pulls/4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("message", "error_type"), [
+    pytest.param("You have exceeded a secondary rate limit.", GithubRateLimited, id="secondary-limit"),
+    pytest.param("Resource not accessible by integration", GithubCheckObservationError, id="ordinary-denial"),
+])
+async def test_check_runs_preserve_message_only_rate_limit_and_ordinary_denial(monkeypatch, message, error_type):
+    start = now = datetime(2026, 11, 18, tzinfo=timezone.utc)
+    service = GithubRateLimitService(now=lambda: now)
+    monkeypatch.setattr("app.services.github_client.github_rate_limit_service", service)
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        if len(seen) == 1:
+            return httpx.Response(403, headers={"x-ratelimit-remaining": "37"}, json={"message": message})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="quota-test-check-runs")
+        with pytest.raises(error_type) as error:
+            await client.list_check_runs_for_ref("o", "r", COMMIT_SHA)
+        if error_type is GithubRateLimited:
+            assert error.value.retry_at == start + timedelta(minutes=1)
+            with pytest.raises(GithubRateLimited):
+                await client.get_pull("o", "other", 1)
+            assert seen == [f"/repos/o/r/commits/{COMMIT_SHA}/check-runs"]
+            now = error.value.retry_at
+        else:
+            assert str(error.value) == "github_checks_unavailable"
+            assert error.value.__cause__.response.status_code == 403
+        assert await client.get_pull("o", "other", 2) == {}
+    assert seen == [f"/repos/o/r/commits/{COMMIT_SHA}/check-runs", "/repos/o/other/pulls/2"]
 
 
 @pytest.mark.asyncio

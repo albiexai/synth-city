@@ -1119,7 +1119,10 @@ class GithubClient:
                                     *, token: str | None = None) -> list[dict]:
         client = self._client()
         try:
-            return await observe_checks(client, self._headers(token), owner, repo, ref)
+            return await observe_checks(
+                client, self._headers(token), owner, repo, ref,
+                status_check=github_rate_limit_service.raise_for_status,
+            )
         finally:
             if self._http is None:
                 await client.aclose()
