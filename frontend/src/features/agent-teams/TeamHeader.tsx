@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { Edit, Play, Zap } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
@@ -11,6 +11,7 @@ import { DispatchPauseNotice } from './DispatchPauseNotice'
 import { autonomousLeaderSlotId } from './leaderSlot'
 import { SupervisorBindingDialog } from './SupervisorBindingDialog'
 import { SupervisorStatus } from './SupervisorStatus'
+import { directorActorLabel, directorDate, type DirectorRead } from './useTeamDirectors'
 
 /**
  * The first thing on a team page: what the team is, whether it runs, who leads
@@ -22,6 +23,7 @@ export function TeamHeader({
   onPlan,
   planDisabled,
   onAutonomy,
+  directorRead,
 }: {
   preset: AgentTeamPreset
   onEdit: () => void
@@ -29,7 +31,9 @@ export function TeamHeader({
   planDisabled: boolean
   // Opens the Autonomy tab at the existing switch. The switch itself stays there.
   onAutonomy: () => void
+  directorRead?: Pick<DirectorRead, 'listing' | 'users'>
 }) {
+  const { search } = useLocation()
   const summaryRead = useObservation<AgentTeamSummary>(`agent-teams/presets/${preset.id}/summary`)
   const summary = summaryRead.data
   const [supervisorOpen, setSupervisorOpen] = useState(false)
@@ -39,6 +43,11 @@ export function TeamHeader({
   const leaderId = autonomousLeaderSlotId(preset.leader_slot_id ?? null, preset.slots)
   const leader = preset.slots.find((slot) => slot.id === leaderId)
   const items = work?.counts.total
+  const directorListing = directorRead?.listing
+  const creatorId = directorListing?.created_by_user_id
+  const creator = creatorId === null ? 'before users existed'
+    : creatorId === undefined ? null : directorActorLabel(directorRead?.users ?? null, creatorId)
+  const created = creatorId == null ? null : directorDate(preset.created_at)
   return (
     <header className="space-y-2" aria-label={`Team: ${preset.name}`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -115,6 +124,33 @@ export function TeamHeader({
               {items} {items === 1 ? 'item' : 'items'}, {work.counts.active} active{' '}
               <Link className={anchor} to={`/work?team_id=${preset.id}`}>View in Work ›</Link>
             </dd>
+          </div>
+        )}
+        {directorListing && (
+          <div className="flex items-center gap-1">
+            <dt className="text-muted-foreground">Directors:</dt>
+            <dd>
+              <Link className={`${anchor} inline-flex items-center gap-1`}
+                to={{ pathname: `/teams/${preset.id}`, search, hash: '#directors' }} aria-label="View Directors">
+                {directorListing.directors.length === 0 ? 'None assigned' : directorListing.directors.slice(0, 3).map((director) => {
+                  const user = directorRead?.users?.find(({ id }) => id === director.user_id)
+                  const name = user?.github_login ?? director.display_name
+                  return <span key={director.user_id} title={name} aria-hidden="true"
+                    className="inline-flex size-6 items-center justify-center overflow-hidden rounded-full bg-primary/15 text-[10px] font-semibold text-primary">
+                    {user?.github_avatar_url
+                      ? <img alt="" src={user.github_avatar_url} referrerPolicy="no-referrer" className="size-full object-cover" />
+                      : name.trim().split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase()).join('')}
+                  </span>
+                })}
+                {directorListing.directors.length > 3 && <span>+{directorListing.directors.length - 3}</span>}
+              </Link>
+            </dd>
+          </div>
+        )}
+        {creator !== null && (
+          <div className="flex flex-wrap items-baseline gap-1">
+            <dt className="text-muted-foreground">Created by:</dt>
+            <dd>{creator}{created && <span className="text-muted-foreground"> · {created}</span>}</dd>
           </div>
         )}
       </dl>

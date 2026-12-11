@@ -17,6 +17,45 @@ const MEMBERS = ['D2 Docs lead', 'D3 Writer', 'D4 Editor', 'D5 Reviewer']
 test.use({ viewport: { width: 1440, height: 900 } })
 
 for (const width of [1440, 390]) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`@active the Directors link opens actual assignments at ${width}px in ${theme}`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 })
+      await useTheme(page, theme)
+      const directory = [
+        { id: 1, github_login: null, display_name: 'Director', is_bootstrap: true },
+        { id: 2, github_login: 'fixture-member', display_name: 'Fixture Member', is_bootstrap: false },
+        { id: 3, github_login: 'another-member', display_name: 'Another Member', is_bootstrap: false },
+      ]
+      const addedAt = '2026-12-01T10:00:00Z'
+      await page.route('**/api/v1/users', (route) => route.fulfill({ json: directory }))
+      await page.route('**/api/v1/agent-teams/presets/5/directors', (route) => route.fulfill({ json: {
+        created_by_user_id: 47,
+        directors: [
+          { user_id: 1, display_name: 'Director', added_at: addedAt, added_by_user_id: null },
+          { user_id: 2, display_name: 'Fixture Member', added_at: addedAt, added_by_user_id: 47 },
+        ],
+      } }))
+
+      await page.goto(`${TEAM}#directors`)
+      const panel = page.getByRole('region', { name: 'Directors' })
+      await expect(panel).toHaveAttribute('id', 'directors')
+      await expect(panel.getByText('fixture-member', { exact: true })).toBeVisible()
+      await expect(panel.getByText('Added at upgrade to 4.5')).toBeVisible()
+      await expect(panel.getByText(/Added by removed user/)).toBeVisible()
+      await expect(page.getByLabel('Team: Docs crew').getByText('removed user', { exact: false })).toBeAttached()
+      await expect(page.getByRole('link', { name: 'View Directors' })).toHaveAttribute('href', `${TEAM}#directors`)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+
+      await panel.getByRole('combobox', { name: 'Add a Director' }).selectOption('3')
+      await panel.getByRole('button', { name: 'Add', exact: true }).click()
+      const prompt = page.getByRole('dialog', { name: 'Director key' })
+      await expect(prompt.getByLabel('Director key')).toBeVisible()
+      await prompt.getByRole('button', { name: 'Cancel' }).click()
+    })
+  }
+}
+
+for (const width of [1440, 390]) {
   for (const shared of [true, false]) {
     test(`@active the shared-user warning follows the install at ${width}px (shared: ${shared})`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 })

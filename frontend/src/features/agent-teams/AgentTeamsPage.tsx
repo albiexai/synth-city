@@ -43,6 +43,8 @@ import { fetchCCSessions } from '@/features/cc-bridge/api'
 import type { AgentSession } from '@/features/cc-bridge/types'
 import { TeamMemberPicker } from './TeamMemberPicker'
 import { TeamHeader } from './TeamHeader'
+import { TeamDirectorsPanel } from './TeamDirectorsPanel'
+import { useTeamDirectors } from './useTeamDirectors'
 import { EditTeamPanel, TeamWorkSettingsEditor } from './EditTeamPanel'
 import { TeamMemberRow } from './TeamMemberRow'
 import { TeamProgress } from './TeamProgress'
@@ -946,6 +948,7 @@ export function AgentTeamsPage() {
     () => presets.find((preset) => preset.id === selectedPresetId),
     [presets, selectedPresetId]
   )
+  const directorRead = useTeamDirectors(selectedPreset?.id)
   const { name, setName, description, setDescription } = usePresetForm(selectedPreset)
   // Per-team reads start only for a team in the loaded list.
   const knownPresetId = selectedPreset ? selectedPresetId : null
@@ -1453,14 +1456,19 @@ export function AgentTeamsPage() {
             <div className="space-y-6 p-5">
               {contextParams.get('review_launch') === '1' && <section className="space-y-2 rounded border p-3"><h3 className="font-semibold">Review selected slot launch</h3><p>{selectedPreset.slots.find(slot => slot.id === requestedSlotId)?.display_name ?? 'Selected slot not found'} · slot {requestedSlotId ?? 'unknown'}. Opening this page does not launch or approve work.</p><Button className="h-auto whitespace-normal text-left" variant="outline" disabled={!selectedPreset.slots.some(slot => slot.id === requestedSlotId)} onClick={() => void openPlan(requestedSlotId ? [requestedSlotId] : null)}>Review current authenticated launch plan</Button></section>}
 
-              <TeamHeader
-                key={`header-${selectedPreset.id}`}
-                preset={selectedPreset}
-                onEdit={() => setEditTeamOpen(true)}
-                onPlan={() => void openPlan(null)}
-                planDisabled={selectedPreset.slots.every((slot) => !slot.enabled) || planLoading}
-                onAutonomy={openAutonomySwitch}
-              />
+              <div className="space-y-2">
+                <TeamHeader
+                  key={`header-${selectedPreset.id}`}
+                  preset={selectedPreset}
+                  onEdit={() => setEditTeamOpen(true)}
+                  onPlan={() => void openPlan(null)}
+                  planDisabled={selectedPreset.slots.every((slot) => !slot.enabled) || planLoading}
+                  onAutonomy={openAutonomySwitch}
+                  directorRead={directorRead}
+                />
+                <TeamDirectorsPanel key={`directors-${selectedPreset.id}`} presetId={selectedPreset.id}
+                  read={directorRead} withOperatorToken={withOperatorToken} />
+              </div>
               <EditTeamPanel
                 open={editTeamOpen}
                 onOpenChange={setEditTeamOpen}
