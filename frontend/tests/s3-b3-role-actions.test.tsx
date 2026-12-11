@@ -4,6 +4,7 @@ import type { ReactNode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentMailPage } from '@/features/agent-mail/AgentMailPage'
+import { actorFetch, resetActorToken } from '@/features/agent-mail/actorAuth'
 import { ExternalActorsPage } from '@/features/agent-mail/ExternalActorsPage'
 import { ThreadDialog } from '@/features/agent-mail/ThreadDialog'
 import { HarnessMailSetup } from '@/features/agent-mail/HarnessMailSetup'
@@ -24,8 +25,9 @@ import { CampaignFinish } from '@/features/factory/components/campaign/CampaignF
 import { FreezeNow } from '@/features/factory/components/campaign/CampaignFinishing'
 import { CampaignPaceSummary } from '@/features/factory/components/campaign/CampaignPaceSummary'
 import { CampaignRecompute } from '@/features/factory/components/campaign/CampaignRecompute'
-import { resetRequestTracking } from '@/lib/api'
-import { setUserSession } from '@/lib/authHeaders'
+import { endSession, resetRequestTracking } from '@/lib/api'
+import { CREDENTIAL_HEADERS, setUserSession } from '@/lib/authHeaders'
+import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import type { MailMemberResponse, MailMessageResponse } from '@/types/agentMail'
 import type { WorkProjection } from '@/types/factory'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
@@ -57,6 +59,7 @@ const thread = (recipient: number): MailMessageResponse => ({
 
 beforeEach(() => {
   sessionStorage.clear()
+  resetActorToken()
   resetAuthState()
   resetRequestTracking()
   Object.defineProperty(HTMLElement.prototype, 'hasPointerCapture', { configurable: true, value: () => false })
@@ -286,6 +289,72 @@ describe('S3-b3 role actions', () => {
 })
 
 describe('S3-b3 Mail recipients and credentials', () => {
+  const actorEndpoint = 'external/agent-mail/actors'
+  const mailEndpoint = 'external/agent-mail/messages'
+  const nextSession = 'synthetic-second-session'
+
+  it('provisions separately after sign-out and keeps only the tab key across identities', async () => {
+    const sent: { path: string; credentials: string[]; key?: string }[] = []
+    fixtureFetch((path, _query, init) => {
+      const headers = new Headers(init?.headers)
+      const credentials = CREDENTIAL_HEADERS.flatMap(name => {
+        const value = headers.get(name)
+        return value ? [value] : []
+      })
+      if (path === actorEndpoint) {
+        const key = JSON.parse(String(init?.body)).actor_key as string
+        sent.push({ path, credentials, key })
+        return jsonResponse({ token: credentials[0] === SESSION ? 'actor-first' : 'actor-second' })
+      }
+      sent.push({ path, credentials })
+      return jsonResponse({})
+    })
+    sessionStorage.setItem(PRODUCT_STORAGE_KEYS.actorToken, 'synthetic-persisted-bearer')
+    setOperatorToken('synthetic-stored-key')
+    setUserSession(SESSION)
+    await actorFetch(mailEndpoint, { method: 'POST' })
+    await actorFetch(mailEndpoint, { method: 'POST' })
+    await endSession(async () => new Response(null, { status: 204 }))
+    setUserSession(nextSession)
+    await actorFetch(mailEndpoint, { method: 'POST' })
+
+    expect(sent.map(({ path, credentials }) => [path, credentials])).toEqual([
+      [actorEndpoint, [SESSION]],
+      [mailEndpoint, ['Bearer actor-first']],
+      [mailEndpoint, ['Bearer actor-first']],
+      [actorEndpoint, [nextSession]],
+      [mailEndpoint, ['Bearer actor-second']],
+    ])
+    expect(sent[0].key).toBeTruthy()
+    expect(sent[3].key).toBe(sent[0].key)
+    expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.actorToken)).toBeNull()
+  })
+
+  it('discards late provisioning after the browser account changes', async () => {
+    let finish!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { finish = resolve })
+    const { fetch, requests } = fixtureFetch((path, _query, init) => {
+      if (path !== actorEndpoint) return jsonResponse({})
+      const session = new Headers(init?.headers).get('X-Synth-City-User-Session')
+      return session === SESSION ? pending : jsonResponse({ token: 'actor-current' })
+    })
+    setUserSession(SESSION)
+    const old = expect(actorFetch(mailEndpoint, { method: 'POST' })).rejects.toThrow('The signed-in session changed.')
+    await waitFor(() => expect(requests.some(r => r.path === actorEndpoint)).toBe(true))
+    setUserSession(nextSession)
+    await actorFetch(mailEndpoint, { method: 'POST' })
+    finish(jsonResponse({ token: 'actor-obsolete' }))
+    await old
+    await actorFetch(mailEndpoint, { method: 'POST' })
+
+    const deliveries = fetch.mock.calls.filter(([url]) => String(url).endsWith(mailEndpoint))
+    expect(deliveries.map(([, init]) => new Headers(init?.headers).get('Authorization'))).toEqual([
+      'Bearer actor-current', 'Bearer actor-current',
+    ])
+    expect(requests.filter(r => r.path === actorEndpoint)).toHaveLength(2)
+    expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.actorToken)).toBeNull()
+  })
+
   it('keeps both teams readable but filters Compose targets and blocks a stale actor send after provisioning', async () => {
     let releaseActor!: () => void
     const provision = new Promise<Response>((resolve) => {
