@@ -81,6 +81,21 @@ for (const { width, theme, directsTeam } of cases) {
     const advisory = page.getByRole("region", { name: "Installation checks that would block" });
     await expect(advisory.getByText("CI misses the base branch")).toBeVisible();
     await expect(advisory.getByRole("link", { name: "Open fix on Installation" })).toHaveAttribute("href", "/installation");
+    // #2249: on a phone the details take the whole row and the link sits below them; with room the link stays beside them.
+    const row = advisory.getByRole("listitem").first();
+    const rowBox = (await row.boundingBox())!;
+    const detailsBox = (await row.locator("xpath=./div").boundingBox())!;
+    const linkBox = (await advisory.getByRole("link", { name: "Open fix on Installation" }).boundingBox())!;
+    if (width <= 400) {
+      expect(linkBox.y).toBeGreaterThanOrEqual(detailsBox.y + detailsBox.height - 1);
+      expect(detailsBox.width).toBeGreaterThanOrEqual(rowBox.width * 0.9);
+      const summaryLines = await advisory.getByText("CI misses the base branch").evaluate((element) =>
+        Math.round(element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight)));
+      expect(summaryLines).toBeLessThanOrEqual(3);
+    } else {
+      expect(linkBox.y).toBeLessThan(detailsBox.y + detailsBox.height);
+      expect(linkBox.x).toBeGreaterThan(detailsBox.x + detailsBox.width - 1);
+    }
     await expect(page.getByRole("region", { name: "Unknown checks" }).getByText("Ready label is unknown")).toBeVisible();
     await expect(page.getByRole("button", { name: "Enable this scope" })).toBeEnabled();
     const warnings = page.getByRole("region", { name: "Warnings" });
