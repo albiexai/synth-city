@@ -37,7 +37,9 @@ const cacheNotice: Partial<Record<CacheState, string>> = {
 const rowClass = "flex flex-wrap items-start justify-between gap-2 p-3";
 
 function CheckDetails({ entry, label }: { entry: ReadinessEntry; label: "Would block" | "Unknown" | "Warning" }) {
-  return <div className="min-w-0 flex-1 space-y-1">
+  // #2249: a 20rem basis makes the row wrap when the details and the link do not fit together, so on a phone the
+  // details take the full row and the link sits below them.
+  return <div className="min-w-0 flex-1 basis-80 space-y-1">
     <div className="flex flex-wrap items-baseline gap-2">
       <Badge variant="outline" className={label === "Would block" ? "border-destructive/40 text-destructive"
         : label === "Warning" ? "border-warning bg-warning/20 text-foreground" : "text-muted-foreground"}>{label}</Badge>
