@@ -5,6 +5,7 @@ import { apiClient } from '@/lib/api'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { useOptionalProviderContext } from '@/contexts/ProviderContext'
 import { fetchAgentTeamPresets } from '@/features/agent-teams/api'
+import { usePermissions } from '@/features/auth/usePermissions'
 import type { AgentTeamPreset } from '@/types/agentTeams'
 import type { CampaignListResponse, CampaignRow, WorkListResponse, WorkProjection } from '@/types/factory'
 import type { NavViewer } from './navTable'
@@ -13,8 +14,6 @@ import {
   OPEN_SWITCHER_EVENT, campaignEntries, isMacPlatform, groupResults, issueNumberOf, pageEntries, recentEntries, teamEntries, workEntries,
 } from './quickSwitcherSearch'
 
-// N3 sets no viewer role; the sign-in items give one.
-const viewer: NavViewer = { role: null }
 const REUSE_MS = 60_000
 const ISSUE_DEBOUNCE_MS = 200
 
@@ -68,6 +67,7 @@ function useIssueNumberRead(query: string, open: boolean) {
 /** The quick switcher: a dialog to type a few letters of a page, team, member, campaign or work item, and go there. */
 export function QuickSwitcher() {
   const navigate = useNavigate()
+  const { role } = usePermissions()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
@@ -106,6 +106,7 @@ export function QuickSwitcher() {
   const { teams, campaigns, work } = useSwitcherData(open)
   const byIssue = useIssueNumberRead(query, open)
   const sections = useMemo(() => {
+    const viewer: NavViewer = { role }
     const issueItems = byIssue?.data ?? []
     const workRows = [...issueItems, ...(work.data ?? []).filter((row) => !issueItems.some((item) => item.item.id === row.item.id))]
     return groupResults(query, [
@@ -115,7 +116,7 @@ export function QuickSwitcher() {
       ...campaignEntries(viewer, campaigns.data ?? []),
       ...workEntries(viewer, workRows),
     ])
-  }, [query, open, providerIds, teams.data, campaigns.data, work.data, byIssue])
+  }, [role, query, open, providerIds, teams.data, campaigns.data, work.data, byIssue])
   const options = sections.flatMap((section) => section.entries)
   // The position of each section's first option in the flat list.
   const starts = sections.map((_, at) => sections.slice(0, at).reduce((total, section) => total + section.entries.length, 0))

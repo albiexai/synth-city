@@ -1,0 +1,231 @@
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { Sidebar } from '@/components/layout/Sidebar'
+import { flattenNav } from '@/components/layout/navTable'
+import { SidebarContext } from '@/contexts/SidebarContext'
+import type { Permissions } from '@/features/auth/usePermissions'
+import { UsersPage } from './UsersPage'
+import type { FactoryUser, GithubAccount } from './api'
+
+const auth = vi.hoisted(() => ({ mode: 'session' as Permissions['mode'], role: 'admin' as Permissions['role'] }))
+vi.mock('@/features/auth/usePermissions', () => ({ usePermissions: () => auth }))
+
+const bootstrap: FactoryUser = {
+  id: 1, github_login: null, github_user_id: null, github_avatar_url: null, display_name: 'Director',
+  role: 'admin', is_bootstrap: true, directed_preset_ids: [7], last_signed_in_at: null,
+}
+const member: FactoryUser = {
+  id: 2, github_login: 'mpatel', github_user_id: 51, github_avatar_url: null, display_name: 'M Patel',
+  role: 'member', is_bootstrap: false, directed_preset_ids: [7, 11], last_signed_in_at: null,
+}
+const account: GithubAccount = {
+  github_user_id: 48213907, login: 'kchen-dev', name: 'Kai Chen', avatar_url: null, created_at: '2019-01-02T03:04:05Z',
+}
+const teams = [{ id: 7, name: 'Synth City core team' }, { id: 11, name: 'Docs team' }]
+type Call = { method: string; path: string; body: unknown }
+const json = (body: unknown, status = 200) => Response.json(body, { status })
+
+function serve(handler: (call: Call) => Response | undefined = () => undefined) {
+  const calls: Call[] = []
+  vi.stubGlobal('fetch', vi.fn(async (resource: string, options?: RequestInit) => {
+    const url = new URL(resource, 'http://localhost')
+    const call = {
+      method: options?.method ?? 'GET',
+      path: url.pathname.replace(/^\/api\/v1\//, ''),
+      body: typeof options?.body === 'string' ? JSON.parse(options.body) : undefined,
+    }
+    calls.push(call)
+    return handler(call) ?? json(call.path === 'users' ? [bootstrap, member]
+      : call.path === 'agent-teams/presets' ? { presets: teams } : {})
+  }))
+  return calls
+}
+
+function show() {
+  const actor = userEvent.setup()
+  render(<MemoryRouter initialEntries={['/users']}>
+    <SidebarContext.Provider value={{ collapsed: false, setCollapsed: () => {} }}>
+      <Sidebar />
+    </SidebarContext.Provider>
+    <UsersPage />
+  </MemoryRouter>)
+  return actor
+}
+
+beforeEach(() => {
+  auth.mode = 'session'
+  auth.role = 'admin'
+  localStorage.clear()
+})
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+it('test_add_user_shows_resolved_account before submitting its numeric identity', async () => {
+  const calls = serve((call) => call.path === 'users/github/kchen-dev' ? json(account)
+    : call.method === 'POST' && call.path === 'users' ? json(member, 201) : undefined)
+  const actor = show()
+  await actor.click(screen.getByRole('button', { name: 'Add user' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await actor.type(dialog.getByRole('textbox', { name: 'GitHub login' }), 'kchen-dev')
+  expect(calls.filter(({ method }) => method === 'POST')).toEqual([])
+  await actor.click(dialog.getByRole('button', { name: 'Check account' }))
+  expect(await dialog.findByText(/GitHub account 48213907/)).toBeInTheDocument()
+  expect(calls.filter(({ method }) => method === 'POST')).toEqual([])
+  await actor.click(dialog.getByRole('button', { name: 'Add kchen-dev' }))
+  await waitFor(() => expect(calls.find(({ method }) => method === 'POST')).toMatchObject({
+    path: 'users', body: { github_login: 'kchen-dev', github_user_id: 48213907, role: 'member' },
+  }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+})
+
+it('test_unknown_login_message', async () => {
+  const calls = serve((call) => call.path === 'users/github/unknown' ? json({ detail: 'github_login_not_found' }, 404) : undefined)
+  const actor = show()
+  await actor.click(screen.getByRole('button', { name: 'Add user' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await actor.type(dialog.getByRole('textbox', { name: 'GitHub login' }), 'unknown')
+  await actor.click(dialog.getByRole('button', { name: 'Check account' }))
+  expect(await dialog.findByRole('alert')).toHaveTextContent('GitHub account “unknown” was not found.')
+  expect(calls.some(({ method }) => method === 'POST')).toBe(false)
+})
+
+it('test_remove_last_director_lists_teams_with_links', async () => {
+  serve((call) => call.method === 'DELETE' && call.path === 'users/2'
+    ? json({ detail: { code: 'last_team_director', team_ids: [7, 11] } }, 409) : undefined)
+  const actor = show()
+  await actor.click((await screen.findAllByRole('button', { name: 'Edit mpatel' }))[0])
+  const dialog = within(screen.getByRole('dialog'))
+  await actor.click(dialog.getByRole('button', { name: 'Remove user' }))
+  expect(dialog.getByRole('heading', { name: 'Remove mpatel?' })).toBeVisible()
+  await actor.click(dialog.getByRole('button', { name: 'Remove user' }))
+  const alert = within(await dialog.findByRole('alert'))
+  expect(alert.getByRole('link', { name: 'Synth City core team' })).toHaveAttribute('href', '/teams/7#directors')
+  expect(alert.getByRole('link', { name: 'Docs team' })).toHaveAttribute('href', '/teams/11#directors')
+  expect(dialog.queryByRole('button', { name: 'Remove user' })).not.toBeInTheDocument()
+})
+
+it.each(['session', 'emergency_key'] as const)('test_bootstrap_claim_only_with_emergency_key (%s)', async (mode) => {
+  auth.mode = mode
+  serve()
+  show()
+  await screen.findAllByText('First admin', { exact: false })
+  expect(screen.queryByRole('heading', { name: 'Claim your GitHub login' }) !== null).toBe(mode === 'emergency_key')
+  expect(screen.getByRole('link', { name: 'Users' })).toHaveAttribute('href', '/users')
+})
+
+it('test_claim_shows_account_before_confirm and can undo the completed claim', async () => {
+  auth.mode = 'emergency_key'
+  let first = bootstrap
+  const calls = serve((call) => {
+    if (call.path === 'users') return json([first, member])
+    if (call.path === 'users/github/kchen-dev') return json(account)
+    if (call.path === 'users/bootstrap/claim') {
+      first = call.method === 'POST' ? { ...bootstrap, github_login: account.login, github_user_id: account.github_user_id } : bootstrap
+      return json({})
+    }
+  })
+  const actor = show()
+  const claim = within(await screen.findByRole('region', { name: 'Claim your GitHub login' }))
+  await actor.type(claim.getByRole('textbox', { name: 'Your GitHub login' }), 'kchen-dev')
+  await actor.click(claim.getByRole('button', { name: 'Check account' }))
+  expect(await claim.findByText(/Is this you\?/)).toBeVisible()
+  expect(calls.filter(({ method }) => method === 'POST')).toEqual([])
+  await actor.click(claim.getByRole('button', { name: 'Yes, claim kchen-dev' }))
+  const completed = within(await screen.findByRole('region', { name: 'Bootstrap claim' }))
+  expect(completed.getByText('Claimed kchen-dev')).toBeVisible()
+  expect(completed.getByText('(account 48213907)')).toBeVisible()
+  expect(calls.find(({ method }) => method === 'POST')).toMatchObject({
+    path: 'users/bootstrap/claim', body: { github_login: 'kchen-dev', github_user_id: 48213907 },
+  })
+  await actor.click(completed.getByRole('button', { name: 'Undo claim' }))
+  await screen.findByRole('region', { name: 'Claim your GitHub login' })
+  expect(calls.some(({ method, path }) => method === 'DELETE' && path === 'users/bootstrap/claim')).toBe(true)
+})
+
+it.each([
+  { mode: 'session', role: 'member' },
+  { mode: 'signin_off', role: null },
+] as const)('test_users_nav_hidden_from_members and direct access stops before reads ($mode)', (permissions) => {
+  Object.assign(auth, permissions)
+  const calls = serve()
+  show()
+  expect(screen.getByText('Only admins can view Users.')).toBeVisible()
+  expect(screen.queryByRole('link', { name: 'Users' })).not.toBeInTheDocument()
+  expect(flattenNav({ role: permissions.role }).some(({ href }) => href === '/users')).toBe(false)
+  expect(screen.queryByRole('button', { name: 'Add user' })).not.toBeInTheDocument()
+  expect(calls.some(({ path }) => path === 'users')).toBe(false)
+})
+
+it.each(['add', 'claim'] as const)('requires a new preview after an identity change (%s)', async (flow) => {
+  auth.mode = flow === 'claim' ? 'emergency_key' : 'session'
+  let previews = 0
+  let writes = 0
+  const endpoint = flow === 'claim' ? 'users/bootstrap/claim' : 'users'
+  const calls = serve((call) => {
+    if (call.path === 'users/github/kchen-dev') return json({ ...account, github_user_id: account.github_user_id + previews++ })
+    if (call.path === endpoint && call.method === 'POST') {
+      return ++writes === 1 ? json({ detail: 'github_identity_changed' }, 409) : json({}, 201)
+    }
+  })
+  const actor = show()
+  if (flow === 'add') await actor.click(screen.getByRole('button', { name: 'Add user' }))
+  const form = within(flow === 'claim'
+    ? await screen.findByRole('region', { name: 'Claim your GitHub login' }) : screen.getByRole('dialog'))
+  await actor.type(form.getByRole('textbox', { name: /GitHub login/i }), 'kchen-dev')
+  await actor.click(form.getByRole('button', { name: 'Check account' }))
+  const save = flow === 'add' ? 'Add kchen-dev' : 'Yes, claim kchen-dev'
+  await actor.click(await form.findByRole('button', { name: save }))
+  expect(await form.findByRole('alert')).toHaveTextContent('changed since you checked it')
+  expect(form.queryByRole('button', { name: save })).not.toBeInTheDocument()
+  expect(writes).toBe(1)
+  await actor.click(form.getByRole('button', { name: 'Check again' }))
+  expect(await form.findByText(/GitHub account 48213908/)).toBeVisible()
+  await actor.click(form.getByRole('button', { name: save }))
+  await waitFor(() => expect(calls.filter(({ method }) => method === 'POST').at(-1))
+    .toMatchObject({ body: { github_user_id: 48213908 } }))
+})
+
+it.each(['add', 'claim'] as const)('discards the previous preview when the login is edited (%s)', async (flow) => {
+  auth.mode = flow === 'claim' ? 'emergency_key' : 'session'
+  const replacement = { ...account, github_user_id: 48213908, login: 'other-login', name: 'Other Account' }
+  const calls = serve((call) => {
+    if (call.path === 'users/github/kchen-dev') return json(account)
+    if (call.path === 'users/github/other-login') return json(replacement)
+  })
+  const actor = show()
+  if (flow === 'add') await actor.click(screen.getByRole('button', { name: 'Add user' }))
+  const form = within(flow === 'claim'
+    ? await screen.findByRole('region', { name: 'Claim your GitHub login' }) : screen.getByRole('dialog'))
+  const login = form.getByRole('textbox', { name: /GitHub login/i })
+  await actor.type(login, account.login)
+  await actor.click(form.getByRole('button', { name: 'Check account' }))
+  expect(await form.findByText(/GitHub account 48213907/)).toBeVisible()
+
+  await actor.clear(login)
+  await actor.type(login, replacement.login)
+  expect(form.queryByText(/GitHub account 48213907/)).not.toBeInTheDocument()
+  expect(form.queryByRole('button', { name: /(?:Add|Yes, claim) kchen-dev/ })).not.toBeInTheDocument()
+  await actor.click(form.getByRole('button', { name: 'Check account' }))
+  expect(await form.findByText(/GitHub account 48213908/)).toBeVisible()
+  expect(calls.filter(({ path }) => path.startsWith('users/github/'))).toMatchObject([
+    { method: 'GET', path: 'users/github/kchen-dev' },
+    { method: 'GET', path: 'users/github/other-login' },
+  ])
+  expect(calls.some(({ method }) => method === 'POST')).toBe(false)
+})
+
+it('keeps the first admin fixed and saves another user’s role', async () => {
+  const calls = serve((call) => call.method === 'PATCH' ? json({ ...member, role: 'admin' }) : undefined)
+  const actor = show()
+  await screen.findAllByText('Fixed')
+  expect(screen.queryByRole('button', { name: 'Edit Director' })).not.toBeInTheDocument()
+  await actor.click(screen.getAllByRole('button', { name: 'Edit mpatel' })[0])
+  const dialog = within(screen.getByRole('dialog'))
+  await actor.selectOptions(dialog.getByRole('combobox', { name: 'Role' }), 'admin')
+  await actor.click(dialog.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(calls.find(({ method }) => method === 'PATCH')).toMatchObject({ path: 'users/2', body: { role: 'admin' } }))
+})

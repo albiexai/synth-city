@@ -1,4 +1,4 @@
-import { LayoutDashboard, ClipboardList, FolderGit2, UsersRound, MonitorPlay, Settings, Mail, ScrollText, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { LayoutDashboard, ClipboardList, FolderGit2, Users, UsersRound, MonitorPlay, Settings, Mail, ScrollText, ShieldCheck, type LucideIcon } from 'lucide-react'
 import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import { cn } from '@/lib/utils'
 import type { AgentTeamPreset } from '@/types/agentTeams'
@@ -40,6 +40,7 @@ export const navTable: NavEntry[] = [
   ] },
   { label: 'Insights', href: '/insights', icon: ScrollText, children: 'insights' },
   { label: 'Installation', href: '/installation', icon: ShieldCheck },
+  { label: 'Users', href: '/users', icon: Users, visible: (viewer) => viewer.role === 'admin' },
   { label: 'Add repository', href: '/repositories/new', icon: FolderGit2, switcherOnly: true },
 ]
 
