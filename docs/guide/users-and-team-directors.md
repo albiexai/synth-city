@@ -62,6 +62,19 @@ Members can read the shared harness directory and operation descriptions. The Us
 
 When a control is read-only, look for the reason near the control. If a role or Director assignment changed, the page refreshes its permissions on focus and after a refusal. The server checks the current authority when you use an action.
 
+## Using the web UI
+
+1. As an admin, open **Users** and select **Add user**. Enter the GitHub login and choose a role. Select **Check account**, verify the account shown, and confirm the addition. The person can now sign in with that GitHub account.
+2. To give that person authority on a team, open the team in **Teams** and select **View Directors**. In the **Directors** panel, choose the person under **Add a Director** and select **Add**. Repeat on each team they should direct.
+
+![Add user dialog showing the verified synthetic GitHub account before confirmation](/images/users-and-team-directors/add-user.png)
+
+As a team Director, use this panel to review and change the team’s assignments. If you have **Remove yourself** on your own row, read the confirmation before removing your assignment. When you are the sole Director, add another person first.
+
+![Directors panel showing the current assignments and the controls for managing them](/images/users-and-team-directors/team-directors.png)
+
+To start a campaign, open **Retrospectives**, select your team under **Team to start**, and choose **Start a campaign**. Enter the GitHub label or milestone and the start time, then type `START` and submit. A signed-in Director uses their session for this action. An admin who lacks the team assignment can follow **Add yourself as a Director** and return to start the campaign.
+
 ## Agent Mail authority
 
 | Who is acting | What they can do |
@@ -74,7 +87,7 @@ An unrecorded actor without a Supervisor binding is refused when it tries to sen
 
 ## The emergency operator key
 
-Use the emergency key for initial setup, the bootstrap claim, or when GitHub is unavailable and an authorized operator needs access. It acts as the bootstrap admin and is audited as emergency-key activity. The browser header indicates emergency-key mode. **Forget key** clears it from that tab. A successful GitHub sign-in also clears the key in the tab. Browser requests use the session or the key as their user credential.
+Use the emergency key for initial setup, the bootstrap claim, or when GitHub is unavailable and an authorized operator needs access. It acts as the bootstrap admin and is audited as emergency-key activity. The browser header indicates emergency-key mode. **Forget key** clears it from that tab. Forgetting the key is a browser-only operation with no audit event. A successful GitHub sign-in also clears the key in the tab. Browser requests use the session or the key as their user credential.
 
 ## Refusals and what to do
 
