@@ -39,7 +39,8 @@ export const navTable: NavEntry[] = [
     { label: 'External actors', href: '/agent-mail/external-actors' },
   ] },
   { label: 'Insights', href: '/insights', icon: ScrollText, children: 'insights' },
-  { label: 'Installation', href: '/installation', icon: ShieldCheck },
+  // H8: with sign-in on, admins only. With sign-in off, or while the role is unknown, it shows like other pages.
+  { label: 'Installation', href: '/installation', icon: ShieldCheck, visible: (viewer) => viewer.role !== 'member' },
   { label: 'Users', href: '/users', icon: Users, visible: (viewer) => viewer.role === 'admin' },
   { label: 'Add repository', href: '/repositories/new', icon: FolderGit2, switcherOnly: true },
 ]

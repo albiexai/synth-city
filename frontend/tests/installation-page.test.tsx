@@ -6,6 +6,28 @@ import { InstallationPage } from "../src/features/installation/InstallationPage"
 import type { CheckResult, InstallationChecks, InstallationSettings } from "../src/features/installation/types";
 import { fixtureFetch, jsonResponse, renderRoute, settle } from "./helpers/factory";
 
+// #2229 (IH-4b-4): who is looking. The page reads mode and role; whyNot says why a fix cannot run.
+const auth = vi.hoisted(() => ({
+  mode: "signin_off" as "signin_off" | "emergency_key" | "session" | "signed_out",
+  role: null as "admin" | "member" | null,
+  blocked: null as string | null,
+  session: false,
+  known: true,
+}));
+vi.mock("@/features/auth/useSession", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/features/auth/useSession")>();
+  return { ...actual, useAuthState: () => ({ status: null, me: null, session: auth.session, key: false, credential: null, known: auth.known }) };
+});
+vi.mock("@/features/auth/usePermissions", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/features/auth/usePermissions")>();
+  return {
+    ...actual,
+    usePermissions: () => ({
+      mode: auth.mode, role: auth.role, canAct: () => auth.blocked === null, whyNot: () => auth.blocked, refresh: async () => undefined,
+    }),
+  };
+});
+
 // IH-4a: the Installation page shows the stored checks by area and the settings in force. Secrets show
 // as set or not set only. Unknown is never shown as passing.
 const NOW = new Date().toISOString();
@@ -37,13 +59,25 @@ const SETTINGS: InstallationSettings = {
   ],
 };
 
-type Read = { checks?: InstallationChecks; settings?: InstallationSettings; status?: number; readStatus?: number };
+type Read = {
+  checks?: InstallationChecks; settings?: InstallationSettings; status?: number; readStatus?: number;
+  previewStatus?: number; runStatus?: number;
+};
+const DESCRIPTION = "Refresh the installation checks and update their cached results.";
 function open(read: Read, path = "/installation") {
   const clipboard = vi.fn(() => Promise.resolve());
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: clipboard } });
   const fetched = fixtureFetch((route, _query, options) => {
     if (read.status) return jsonResponse({ detail: "operator_token_required" }, read.status);
     if (route === "installation/checks/refresh") return jsonResponse({ results: [] });
+    if (route.startsWith("installation/fixes/")) {
+      if (options?.method === "POST") {
+        return read.runStatus ? jsonResponse({ detail: "installation_checks_unknown" }, read.runStatus) : jsonResponse({ result: {} });
+      }
+      return read.previewStatus
+        ? jsonResponse({ detail: { code: "admin_required" } }, read.previewStatus)
+        : jsonResponse({ action_id: decodeURIComponent(route.slice("installation/fixes/".length)), description: DESCRIPTION, scope_id: null });
+    }
     // A later read that fails or is refused, after earlier reads succeeded.
     if (read.readStatus) return jsonResponse({ detail: read.readStatus === 401 ? "operator_token_required" : "installation_checks_unknown" }, read.readStatus);
     if (route === "installation/checks") return jsonResponse(read.checks ?? checks());
@@ -54,7 +88,10 @@ function open(read: Read, path = "/installation") {
   return { ...fetched, clipboard };
 }
 
-beforeEach(() => resetFactoryReads());
+beforeEach(() => {
+  resetFactoryReads();
+  Object.assign(auth, { mode: "signin_off", role: null, blocked: null, session: false, known: true });
+});
 afterEach(() => { vi.useRealTimers(); cleanup(); resetFactoryReads(); clearOperatorToken(); vi.unstubAllGlobals(); });
 
 describe("the Installation checks", () => { // invariant
@@ -69,13 +106,13 @@ describe("the Installation checks", () => { // invariant
     expect(within(secrets).getByText(/agent-tmux set-environment/).textContent).toBe("agent-tmux set-environment -u -t synth-team-9\nOPERATOR_TOKEN");
     fireEvent.click(within(secrets).getByRole("button", { name: "Copy fix command" }));
     await waitFor(() => expect(clipboard).toHaveBeenCalledWith("agent-tmux set-environment -u -t synth-team-9\nOPERATOR_TOKEN"));
-    // An info fix and a one-click action fix show text and no button.
+    // An info fix shows text and no button. A one-click action fix shows its text and a preview button (#2229).
     const services = screen.getByRole("region", { name: "Services" });
     expect(within(services).getByText("Create a fresh backup from the operator interface.")).toBeInTheDocument();
     expect(within(services).queryByRole("button")).not.toBeInTheDocument();
     const teams = screen.getByRole("region", { name: "Teams" });
     expect(within(teams).getByText("Re-register the member")).toBeInTheDocument();
-    expect(within(teams).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(teams).getByRole("button", { name: "Preview fix" })).toBeInTheDocument();
     // Unknown is not passing, and can be checked again.
     const github = screen.getByRole("region", { name: "Repositories and GitHub" });
     expect(within(github).getByText("Unknown")).toBeInTheDocument();
@@ -257,4 +294,124 @@ describe("Check now on a phone", () => {
     expect(grid.className).toMatch(/md:hidden/);
     expect(grid.className).not.toMatch(/max-md:hidden/);
   });
+});
+
+const ACTION = result({ id: "teams.members_registered", area: "teams", state: "warn", summary: "A member is not registered",
+  fix: { kind: "action", text: "Run the checks again", action_id: "refresh_checks" } });
+const KEYLESS_TEXT = "Set an operator key in backend/.env to enable one-click fixes. Printed commands still work.";
+const teamsRegion = () => screen.getByRole("region", { name: "Teams" });
+const previewButton = () => within(teamsRegion()).getByRole("button", { name: "Preview fix" });
+
+describe("one-click fixes (#2229)", () => { // invariant
+  it("keyless with sign-in off: the notice shows and the fix cannot be previewed", async () => {
+    const { requests } = open({ checks: checks({ results: [ACTION] }) });
+    expect(await screen.findByRole("note", { name: "Fixes need a key" })).toHaveTextContent("Keyless Quick start: fixes need a key");
+    expect(screen.getByRole("note", { name: "Fixes need a key" })).toHaveTextContent(KEYLESS_TEXT);
+    expect(previewButton()).toBeDisabled();
+    expect(within(teamsRegion()).getByText(KEYLESS_TEXT)).toBeInTheDocument();
+    fireEvent.click(previewButton());
+    expect(requests.some(request => request.path.startsWith("installation/fixes/"))).toBe(false);
+  });
+
+  it("with a stored key, previews then runs the fix with the typed confirmation, and reads the checks again", async () => {
+    setOperatorToken("fixture-key");
+    const { requests, fetch } = open({ checks: checks({ results: [ACTION] }) });
+    await screen.findByRole("region", { name: "Teams" });
+    expect(screen.queryByRole("note", { name: "Fixes need a key" })).not.toBeInTheDocument();
+    fireEvent.click(previewButton());
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(DESCRIPTION)).toBeInTheDocument();
+    const preview = requests.find(request => request.path === "installation/fixes/refresh_checks" && request.method === "GET");
+    expect(preview?.query.get("preview")).toBe("1");
+    const reads = requests.filter(request => request.path === "installation/checks").length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Run fix" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    const post = fetch.mock.calls.find(([url, options]) => String(url).includes("installation/fixes/refresh_checks") && options?.method === "POST");
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ confirm: "FIX" });
+    await waitFor(() => expect(requests.filter(request => request.path === "installation/checks").length).toBeGreaterThan(reads));
+  });
+
+  it("a signed-in admin needs no key: no notice even when the key is not configured, and the fix runs", async () => {
+    Object.assign(auth, { mode: "session", role: "admin" });
+    const { fetch } = open({ checks: checks({ results: [ACTION], operator_key_configured: false }) });
+    await screen.findByRole("region", { name: "Teams" });
+    expect(screen.queryByRole("note", { name: "Fixes need a key" })).not.toBeInTheDocument();
+    expect(previewButton()).toBeEnabled();
+    fireEvent.click(previewButton());
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText(DESCRIPTION);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Run fix" }));
+    await waitFor(() => expect(fetch.mock.calls.some(([url, options]) => String(url).includes("installation/fixes/") && options?.method === "POST")).toBe(true));
+  });
+
+  it("encodes the action id in the preview path", async () => {
+    setOperatorToken("fixture-key");
+    const scoped = result({ ...ACTION, fix: { kind: "action", text: "Re-evaluate readiness", action_id: "rerun_activation_readiness:7" } });
+    const { fetch } = open({ checks: checks({ results: [scoped] }) });
+    await screen.findByRole("region", { name: "Teams" });
+    fireEvent.click(previewButton());
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).includes("installation/fixes/rerun_activation_readiness%3A7?preview=1"))).toBe(true));
+  });
+
+  it("a refused preview shows why and never runs the fix", async () => {
+    setOperatorToken("fixture-key");
+    const { fetch } = open({ checks: checks({ results: [ACTION] }), previewStatus: 403 });
+    await screen.findByRole("region", { name: "Teams" });
+    fireEvent.click(previewButton());
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByRole("alert")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Run fix" })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Run fix" }));
+    await settle();
+    expect(fetch.mock.calls.some(([, options]) => options?.method === "POST")).toBe(false);
+  });
+
+  it("a failed run keeps the dialog open with the error", async () => {
+    setOperatorToken("fixture-key");
+    open({ checks: checks({ results: [ACTION] }), runStatus: 503 });
+    await screen.findByRole("region", { name: "Teams" });
+    fireEvent.click(previewButton());
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText(DESCRIPTION);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Run fix" }));
+    expect(await within(dialog).findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("a viewer who may not act sees the reason on a disabled button", async () => {
+    setOperatorToken("fixture-key");
+    Object.assign(auth, { mode: "session", role: "admin", blocked: "Only an admin can do this." });
+    open({ checks: checks({ results: [ACTION] }) });
+    await screen.findByRole("region", { name: "Teams" });
+    expect(previewButton()).toBeDisabled();
+    expect(within(teamsRegion()).getByText("Only an admin can do this.")).toBeInTheDocument();
+  });
+});
+
+describe("the Installation page with sign-in on (H8)", () => { // invariant
+  it("a signed-in member sees one line and the page reads nothing", async () => {
+    Object.assign(auth, { mode: "session", role: "member" });
+    const { requests } = open({});
+    expect(await screen.findByRole("status")).toHaveTextContent("Only admins can view the installation.");
+    await settle();
+    expect(requests.some(request => request.path.startsWith("installation/"))).toBe(false);
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+  });
+
+  it("with a stored session, reads nothing until who is signed in is known", async () => {
+    Object.assign(auth, { mode: "signin_off", role: null, session: true, known: false });
+    const { requests } = open({});
+    expect(await screen.findByText("Loading the installation checks…")).toBeInTheDocument();
+    await settle();
+    expect(requests.some(request => request.path.startsWith("installation/"))).toBe(false);
+  });
+
+  it.each([["session", "admin"], ["signin_off", null], ["session", null]] as const)(
+    "%s with role %s sees the page", async (mode, role) => {
+      Object.assign(auth, { mode, role });
+      open({});
+      expect(await screen.findByRole("region", { name: "Secrets" })).toBeInTheDocument();
+      expect(screen.queryByText("Only admins can view the installation.")).not.toBeInTheDocument();
+    });
 });

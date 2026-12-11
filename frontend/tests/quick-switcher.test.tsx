@@ -223,6 +223,23 @@ describe('quick switcher', () => {
     }
   })
 
+  it.each([
+    ['admin', ['Installation']],
+    [null, ['Installation']],
+    ['member', []],
+  ] as const)('shows Installation in the open switcher except to a signed-in member (%s, H8)', async (role, expected) => {
+    auth.role = role
+    try {
+      serve()
+      show()
+      await open()
+      await type('installation')
+      expect(optionsIn('Pages')).toEqual(expected)
+    } finally {
+      auth.role = null
+    }
+  })
+
   it('hidden entries never shown', async () => {
     const hidden = { label: 'Secret area', href: '/secret', icon: Settings, visible: () => false }
     navTable.push(hidden)
