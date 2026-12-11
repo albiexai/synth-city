@@ -32,7 +32,7 @@ import { anchor } from "../components/styles";
 import { CAMPAIGN_STATUS, formatCampaignTime, joinWithAnd } from "../components/campaign/campaignFormat";
 import { reasonText } from "../components/campaign/campaignReasons";
 import { useObservation, type ReadState } from "../reads";
-import { useOperatorKeyStored } from "@/features/agent-teams/operatorAuth";
+import { useDirectorCredential } from "@/features/auth/usePermissions";
 import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
@@ -424,7 +424,7 @@ function LiveCampaignPage() {
   const hasSnapshot = Boolean((whole.data ?? repo.data)?.snapshot);
   const asks = useObservation<unknown>(valid && hasSnapshot ? `agent-teams/campaigns/${campaignId}/asks` : null);
   // #1535: Ask is a Director action on a live or finishing campaign; a frozen page shows its asks read only.
-  const keyStored = useOperatorKeyStored();
+  const hasDirectorCredential = useDirectorCredential() !== null;
   const campaignNumber = valid ? Number(campaignId) : null;
   // Each draft has an identity, so the end of a send clears only the draft that started it (a late answer of an earlier
   // campaign must not close the dialog that is open now).
@@ -441,7 +441,7 @@ function LiveCampaignPage() {
   const pace = useObservation<CampaignPaceRead>(valid && hasSnapshot && status === "finished"
     ? `agent-teams/campaigns/${campaignId}/pace-summary` : null);
   const teamId = read?.campaign.team?.id ?? null; // null when the team's lifetime is over: the page service omits it
-  const canAsk = keyStored && hasSnapshot && status !== undefined && status !== "finished";
+  const canAsk = hasDirectorCredential && hasSnapshot && status !== undefined && status !== "finished";
   // Design section 6: Ask the Supervisor only for a team with a binding. The binding is the current team's own summary
   // saying so. No team, no summary, a failed read or another team's summary is unknown, and unknown is not a binding.
   const summary = useObservation<AgentTeamSummary>(canAsk && teamId !== null ? teamSummaryPath(teamId) : null);
@@ -501,7 +501,7 @@ function LiveCampaignPage() {
         picker, notes, header: wholeState.data, asks: { state: asksState, onRetry: () => void refreshAsks() }, repository: showRepository && repoState.data ? shown : null,
         pace: status === "finished" && campaignNumber !== null && <CampaignPaceSummary key={campaignNumber} campaignId={campaignNumber}
           data={pace.data} failed={Boolean(pace.error)} onRefresh={() => void pace.refresh()}
-          canAsk={keyStored} repositoryView={showRepository} />,
+          canAsk={hasDirectorCredential} repositoryView={showRepository} />,
         waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null

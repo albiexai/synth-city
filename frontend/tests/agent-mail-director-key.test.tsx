@@ -5,6 +5,7 @@ import { AgentMailPage } from '@/features/agent-mail/AgentMailPage'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { ApiHttpError } from '@/lib/api'
 import { setUserSession } from '@/lib/authHeaders'
+import { refreshCredentials } from '@/features/auth/useSession'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import type { AgentMailInstallStatus, MailMemberResponse } from '@/types/agentMail'
 
@@ -44,13 +45,14 @@ const participant = {
 // A token flow whose key vanishes after it is given: the key is stored when refreshAll checks it,
 // and gone when the protected reads start. Only the early returns can then clear loading.
 const flowThatLosesTheKey = {
-  operatorTokenStored: true,
+  directorCredential: { kind: 'key' as const, token: 'key-that-just-vanished' },
   requestToken: async () => {
     clearOperatorToken()
-    return 'key-that-just-vanished'
+    return { kind: 'key' as const, token: 'key-that-just-vanished' }
   },
   clearStoredToken: () => undefined,
-  withOperatorToken: async <Result,>(action: (token: string) => Promise<Result>) => action('key-that-just-vanished'),
+  withOperatorToken: async <Result,>(action: (token: { kind: 'key'; token: string }) => Promise<Result>) =>
+    action({ kind: 'key', token: 'key-that-just-vanished' }),
   tokenDialog: null,
 }
 
@@ -157,6 +159,30 @@ describe('Agent Mail loading state after an early return', () => { // invariant
 // clears the stored key; a refused session stops the reads but keeps the key and asks for none.
 describe('Agent Mail protected reads keep the key unless the key itself was refused', () => {
   const refused = (detail: string) => new ApiHttpError(detail, 401, undefined, undefined, undefined, detail)
+
+  it('loads participants, messages and install status with a session alone', async () => {
+    setUserSession('sess-1')
+    renderPage()
+    await waitFor(() => expect(fetchAgentMailTeam).toHaveBeenCalled())
+    expect(fetchAgentMailMessages).toHaveBeenCalled()
+    expect(fetchAgentMailInstallStatus).toHaveBeenCalled()
+    expect(screen.queryByText(KEY_MESSAGE)).not.toBeInTheDocument()
+  })
+
+  it('dismisses the stale key message when the tab gains a session', async () => {
+    renderPage()
+    expect(await screen.findByText(KEY_MESSAGE)).toBeInTheDocument()
+    act(() => { setUserSession('sess-1'); refreshCredentials() })
+    expect(screen.queryByText(KEY_MESSAGE)).not.toBeInTheDocument()
+  })
+
+  it('hides the configure-key notice for a session in an installation with no key configured', async () => {
+    setUserSession('sess-1')
+    vi.mocked(fetchAgentMailAuthenticationStatus).mockResolvedValue({ director_key_configured: false })
+    renderPage()
+    await waitFor(() => expect(fetchAgentMailInstallStatus).toHaveBeenCalled())
+    expect(screen.queryByText(/Set a Director key to protect/)).not.toBeInTheDocument()
+  })
 
   it('a refused session keeps the stored key and asks for no key', async () => {
     setOperatorToken('stored-key')

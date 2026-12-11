@@ -278,9 +278,9 @@ export function AuditMetricsPage() {
     const epoch = ++auditEpochRef.current;
     const current = () => epoch === auditEpochRef.current && applyId === applyEpochRef.current;
     // #515: the key dialog opens only when the Director chooses Unlock events.
-    if (!ask && !getOperatorToken()) {
+    if (!ask && !storedCredential()) {
       setUnlocking(false);
-      // #659: no key, so no protected rows, labels or counts stay on the page.
+      // #659: without a credential, no protected rows, labels or counts stay on the page.
       setEventsResult(null);
       setEventsState("locked");
       setEventsError("");
