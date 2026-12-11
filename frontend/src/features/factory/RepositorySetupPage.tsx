@@ -815,6 +815,8 @@ export function RepositorySetupPage() {
 
   async function reviewActivation() {
     if (!scope || !team || currentPreflight?.status !== "ready") { setError("Run a current ready access and label check before activation."); return; }
+    readinessSequence.current++;
+    setInstallationReadiness(null);
     setBusy(true); setError("");
     try {
       const fresh = await refreshConfiguration();

@@ -656,6 +656,49 @@ describe("guided repository setup", () => {
     },
   );
 
+  it.each(["changed saved scope", "configuration read refused"] as const)(
+    "clears stale installation advisories when renewed activation review fails (%s)", async (failure) => {
+      const observedAt = "2026-12-10T18:02:00Z";
+      const originalScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
+      let savedScope = originalScope;
+      mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [teamFixture(true)] });
+      mocks.fetchTeamGithubScopes.mockImplementation(async () => ({ scopes: [savedScope] }));
+      mocks.apiClient.mockImplementation((endpoint: string) => {
+        if (endpoint === "factory/setup-preflight") return Promise.resolve({ status: "ready", observed_at: observedAt, checks: {} });
+        if (endpoint === "agent-teams/github-scopes/55/activation-readiness") return Promise.resolve({
+          status: "ready", observed_at: observedAt, blockers: [], cache_state: "fresh", would_block: [],
+          warnings: [{
+            code: "services.backup_age", summary: "Backup is overdue", state: "warn", checked_at: null,
+            acknowledged: false, acknowledged_by: null, acknowledged_at: null, reason: null,
+          }],
+        });
+        throw new Error(`Unexpected fixture endpoint: ${endpoint}`);
+      });
+      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+      await runDraftToSavedSetupWithExistingTeam(12);
+
+      const review = screen.getByRole("button", { name: "Review current activation and overlap" });
+      fireEvent.click(review);
+      fireEvent.click(await screen.findByRole("button", { name: "Acknowledge Backup is overdue" }));
+      expect(screen.getByRole("form", { name: "Acknowledge Backup is overdue" })).toBeVisible();
+      if (failure === "changed saved scope") {
+        savedScope = { ...originalScope, repo_name: "a-different-repository" };
+      } else {
+        mocks.fetchConfigurationObservation.mockRejectedValueOnce(new Error("Configuration could not be refreshed."));
+      }
+
+      fireEvent.click(review);
+      expect(await screen.findByRole("alert")).toHaveTextContent(failure === "changed saved scope"
+        ? "The selected scope changed or no longer matches this draft."
+        : "Configuration could not be refreshed.");
+      expect(screen.queryByRole("region", { name: "Warnings" })).not.toBeInTheDocument();
+      expect(screen.queryByText("Backup is overdue")).not.toBeInTheDocument();
+      expect(screen.queryByRole("form", { name: "Acknowledge Backup is overdue" })).not.toBeInTheDocument();
+      expect(mocks.apiClient.mock.calls.filter(([endpoint]) => endpoint.endsWith("/activation-readiness"))).toHaveLength(1);
+      expect(mocks.apiClient.mock.calls.some(([endpoint]) => endpoint.includes("/readiness-warnings/"))).toBe(false);
+    },
+  );
+
   // invariant
   it("shows an external collision for a scope resumed by team activation and requires acknowledgement", async () => {
     const team = teamFixture(false);
@@ -734,7 +777,9 @@ describe("guided repository setup", () => {
     fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
     fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
     fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+    const continueButton = screen.getByRole("button", { name: "Continue to configuration" });
+    await waitFor(() => expect(continueButton).toBeEnabled());
+    fireEvent.click(continueButton);
     fireEvent.change(screen.getByLabelText("Team setup"), { target: { value: "existing" } });
     fireEvent.change(screen.getByLabelText("Team"), { target: { value: String(teamId) } });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
