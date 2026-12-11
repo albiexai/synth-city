@@ -11,7 +11,7 @@ const candidate = {
 
 for (const width of [1440, 390]) {
   for (const theme of ['light', 'dark'] as const satisfies readonly Theme[]) {
-    test(`@active Users fits ${width} px in ${theme} and verifies an account before adding it`, async ({ page }) => {
+    test(`@active Users fits ${width} px in ${theme} and opens a verified duplicate`, async ({ page, guard }) => {
       await page.setViewportSize({ width, height: 900 })
       await useTheme(page, theme)
       await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-users-fixture-session'))
@@ -20,9 +20,14 @@ for (const width of [1440, 390]) {
       await page.route('**/api/v1/users/github/kchen-dev', (route) => route.fulfill({ json: candidate }))
       const users = [admin]
       const writes: unknown[] = []
+      guard.expectStatus('POST', /\/api\/v1\/users$/, 409)
       await page.route('**/api/v1/users', async (route) => {
         if (route.request().method() === 'POST') {
           writes.push(route.request().postDataJSON())
+          if (users.length > 1) {
+            await route.fulfill({ status: 409, json: { detail: { code: 'user_exists' } } })
+            return
+          }
           users.push({
             ...admin, id: 22, github_login: candidate.login, github_user_id: candidate.github_user_id,
             display_name: candidate.name, is_bootstrap: false, role: 'member', directed_preset_ids: [],
@@ -53,6 +58,17 @@ for (const width of [1440, 390]) {
       await expect(dialog).toBeHidden()
       await expect(directory.getByText('kchen-dev', { exact: true })).toBeVisible()
       expect(writes).toEqual([{ github_login: candidate.login, github_user_id: candidate.github_user_id, role: 'member' }])
+
+      await page.getByRole('button', { name: 'Add user' }).click()
+      await dialog.getByRole('textbox', { name: 'GitHub login' }).fill(candidate.login)
+      await dialog.getByRole('button', { name: 'Check account' }).click()
+      await expect(dialog.getByText(/GitHub account 48213907/)).toBeVisible()
+      expect(writes).toHaveLength(1)
+      await dialog.getByRole('button', { name: 'Add kchen-dev' }).click()
+      await dialog.getByRole('alert').getByRole('button', { name: 'Open kchen-dev' }).click()
+      await expect(page.getByRole('dialog', { name: 'Edit kchen-dev' })).toBeVisible()
+      await expect(dialog).toBeHidden()
+      expect(writes).toHaveLength(2)
     })
   }
 }
