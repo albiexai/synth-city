@@ -192,7 +192,17 @@ describe('Teams action permissions', () => {
     expect(edit).toHaveAccessibleDescription('You are not a Director of this team.')
     expect(within(header).getByText('You are not a Director of this team.')).toBeVisible()
     expect(within(header).getByRole('button', { name: 'Duplicate team' })).toBeEnabled()
+    expect(within(header).queryByRole('link', { name: 'Add yourself as a Director' })).not.toBeInTheDocument()
     expect(fetchProviderLaunchOptions).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['failed', () => jsonResponse({ detail: 'fixture unavailable' }, 503)],
+    ['malformed', () => jsonResponse({ signin_enabled: 'unknown' })],
+  ])('keeps launch options available after a %s auth-status response', async (_name, statusReply) => {
+    fixtureFetch((path) => path === 'auth/status' ? statusReply() : jsonResponse({ detail: 'fixture' }, 404))
+    open()
+    await waitFor(() => expect(fetchProviderLaunchOptions).toHaveBeenCalled())
   })
 
   it('lets a member Director edit this team but describes and blocks team deletion', async () => {

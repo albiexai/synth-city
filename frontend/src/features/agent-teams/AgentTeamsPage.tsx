@@ -37,14 +37,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { TEAM_SLOT_COLOR_OPTIONS } from '@/lib/agentTeamColors'
 import { cn } from '@/lib/utils'
-import { ApiHttpError } from '@/lib/api'
 import { autonomousLeaderSlotId } from './leaderSlot'
 import { fetchCCSessions } from '@/features/cc-bridge/api'
 import type { AgentSession } from '@/features/cc-bridge/types'
 import { TeamMemberPicker } from './TeamMemberPicker'
 import { useAdminReadAccess } from '@/features/auth/usePermissions'
 import { ReadOnlyNotice } from './ReadOnlyNotice'
-import { useTeamAction } from './teamActionPermissions'
+import { runTeamActionWithCredential, useTeamAction } from './teamActionPermissions'
 import { TeamHeader } from './TeamHeader'
 import { TeamDirectorsPanel } from './TeamDirectorsPanel'
 import { useTeamDirectors } from './useTeamDirectors'
@@ -95,7 +94,7 @@ import { MilestoneStates } from '@/features/factory/components/MilestoneStates'
 import { HumanActionSummary } from './HumanActionSummary'
 import { TeamSummaryCard } from './TeamSummaryCard'
 import { useAgentActivity } from './useAgentActivity'
-import { clearOperatorToken, setOperatorToken } from './operatorAuth'
+import { setOperatorToken } from './operatorAuth'
 import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 
 type PresetDialogState = 'new' | 'from-mail' | 'from-bridge' | null
@@ -923,7 +922,7 @@ export function AgentTeamsPage() {
   const admin = useTeamAction('admin')
   const anyUser = useTeamAction('any_user')
 
-  const withOperatorToken = async <Result,>(action: (credential: DirectorCredential) => Promise<Result>, reason = DEFAULT_TOKEN_REASON, permission?: ReturnType<typeof useTeamAction>): Promise<Result> => {
+  const withOperatorToken = async <Result,>(action: (credential: DirectorCredential) => Promise<Result>, reason = DEFAULT_TOKEN_REASON, permission?: Pick<ReturnType<typeof useTeamAction>, 'assertAllowed'>): Promise<Result> => {
     const generation = teamContextGenerationRef.current
     const targetId = currentTeamIdRef.current
     const assertCurrentContext = () => {
@@ -931,28 +930,14 @@ export function AgentTeamsPage() {
         throw new Error('Team context changed. Review the current team again.')
       }
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
-      assertCurrentContext()
-      permission?.assertAllowed()
-      const credential = await requestOperatorToken(attempt ? 'The Director key was rejected. Enter a valid key to retry.' : null, reason)
-      assertCurrentContext()
-      if (!credential) throw new Error('The Director key is required for this action.')
-      permission?.assertAllowed()
-      try {
-        const result = await action(credential)
-        assertCurrentContext()
-        return result
-      } catch (error) {
-        assertCurrentContext()
-        if (!(error instanceof ApiHttpError) || error.status !== 401) throw error
-        // A refused session is not a refused key: the stored key stays, and no key prompt opens (R1).
-        if (credential.kind === 'session') throw error
-        clearOperatorToken()
-        if (attempt === 1) throw error
-      }
-    }
-    throw new Error('The Director key was rejected.')
+    return runTeamActionWithCredential(
+      (retry) => requestOperatorToken(retry ? 'The Director key was rejected. Enter a valid key to retry.' : null, reason),
+      action,
+      assertCurrentContext,
+      permission,
+    )
   }
+
 
   const selectedPreset = useMemo(
     () => presets.find((preset) => preset.id === selectedPresetId),

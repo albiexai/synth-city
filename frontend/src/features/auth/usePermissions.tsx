@@ -90,7 +90,7 @@ export function usePermissions(): Permissions {
   return useContext(PermissionsContext)
 }
 
-/** Background admin reads wait for confirmed access before sending a request. */
+/** Background admin reads hold during sign-in discovery and for known members. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function useAdminReadAccess(): boolean {
   const { status, statusFailed, session, key, me } = useAuthState()
@@ -98,7 +98,7 @@ export function useAdminReadAccess(): boolean {
   useEffect(() => {
     if (needsStatus) void requestAuthRefresh('credential')
   }, [needsStatus])
-  if (status === null) return false
+  if (status === null) return statusFailed // #2221: let the reads answer when the first status is unavailable.
   if (!status.signin_enabled) return true
   return session ? usable(me) && me.role === 'admin' : key
 }

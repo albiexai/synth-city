@@ -68,8 +68,7 @@ describe('the app-wide reads and the first /auth/status', () => {
     renderProviders()
     await settle()
     expect(sent.filter((path) => path === 'auth/status')).toHaveLength(1)
-    const expected = runs ? READS.filter((path) => path !== 'projects' || _name === 'sign-in is off') : []
-    expect(reads()).toEqual(expected.sort())
+    expect(reads()).toEqual(runs ? [...READS].sort() : [])
   })
 
   it.each([

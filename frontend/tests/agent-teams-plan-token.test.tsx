@@ -10,6 +10,8 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AgentTeamsPage } from "../src/features/agent-teams/AgentTeamsPage";
+import { runTeamActionWithCredential } from "../src/features/agent-teams/teamActionPermissions";
+import type { DirectorCredential } from "../src/lib/authHeaders";
 import {
   fetchAgentTeamPresets,
   fetchTeamGithubScopes,
@@ -252,6 +254,42 @@ describe("Autonomy refresh and recurring polling", () => { // invariant
     expect(panel().queryByText(/^2 items ·/)).not.toBeInTheDocument();
     expect(panel().getByText(/^1 item ·/)).toBeInTheDocument();
     expect(freshness()).toBe(currentFreshness);
+  });
+});
+
+describe("AgentTeamsPage credential permission checks", () => {
+  const credential = { kind: "key", token: "fixture-director-key" } as const;
+
+  it("denies permission before opening the credential prompt", async () => {
+    const request = vi.fn(async () => credential);
+    const assertCurrentTeam = vi.fn();
+    const refused = new Error("You are not a Director of this team.");
+    const permission = { assertAllowed: () => { throw refused; } };
+
+    const write = vi.fn();
+    await expect(runTeamActionWithCredential(request, write, assertCurrentTeam, permission)).rejects.toBe(refused);
+    expect(assertCurrentTeam).toHaveBeenCalledOnce();
+    expect(request).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("denies a write when directorship changes during the credential prompt", async () => {
+    let finishPrompt!: (value: DirectorCredential) => void;
+    const prompt = new Promise<DirectorCredential>((resolve) => { finishPrompt = resolve; });
+    const request = vi.fn(() => prompt);
+    const assertCurrentTeam = vi.fn();
+    const write = vi.fn();
+    const refused = new Error("You are not a Director of this team.");
+    let directs = true;
+    const permission = { assertAllowed: () => { if (!directs) throw refused; } };
+
+    const pending = runTeamActionWithCredential(request, write, assertCurrentTeam, permission);
+    expect(request).toHaveBeenCalledOnce();
+    directs = false;
+    finishPrompt(credential);
+    await expect(pending).rejects.toBe(refused);
+    expect(assertCurrentTeam).toHaveBeenCalledTimes(2);
+    expect(write).not.toHaveBeenCalled();
   });
 });
 

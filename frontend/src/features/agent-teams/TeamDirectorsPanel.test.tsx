@@ -299,3 +299,11 @@ it('rechecks directorship after the credential step before removing a Director',
   expect(writes(calls)).toEqual([])
   expect(await within(dialog).findByRole('alert')).toHaveTextContent('You are not a Director of this team.')
 })
+
+it('reserves the Add yourself shortcut for admins even when the member directs the team', async () => {
+  Object.assign(auth, { role: 'member', userId: 3, directs: true })
+  serve()
+  show()
+  await panel().findByRole('combobox', { name: 'Add a Director' })
+  expect(panel().queryByRole('button', { name: 'Add yourself as a Director' })).not.toBeInTheDocument()
+})
