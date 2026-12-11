@@ -122,21 +122,70 @@ async def test_rate_limit_stops_other_repositories_and_check_reads():
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_permission_403_does_not_pause_the_client():
+@pytest.mark.parametrize("body", [
+    pytest.param(b'{"message":"Forbidden"}', id="ordinary-denial"),
+    pytest.param(b'{"message":"You have exceeded a secondary rate limit."', id="malformed-json"),
+    pytest.param(b'{"detail":{"message":"You have exceeded a secondary rate limit."}}', id="nested-message"),
+    pytest.param(b'{"message":"See the secondary rate limit documentation."}', id="incidental-reference"),
+    pytest.param(b'{"message":"You have exceeded a secondary rate limit.","detail":"' + b"x" * 8192 + b'"}',
+                 id="oversized-json"),
+])
+async def test_permission_403_does_not_pause_the_client(body):
     seen = []
 
     def handler(request):
         seen.append(request.url.path)
         if len(seen) == 1:
-            return httpx.Response(403, headers={"x-ratelimit-remaining": "120"}, json={"message": "Forbidden"})
+            return httpx.Response(403, headers={"x-ratelimit-remaining": "120", "content-type": "application/json"},
+                                  content=body)
         return httpx.Response(200, json={})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
         client = GithubClient(http=http, token="quota-test-permission")
-        with pytest.raises(httpx.HTTPStatusError, match="403 Forbidden"):
+        with pytest.raises(httpx.HTTPStatusError, match="403 Forbidden") as error:
             await client.get_pull("o", "one", 1)
+        assert error.value.response.content == body
         assert await client.get_pull("o", "one", 2) == {}
     assert seen == ["/repos/o/one/pulls/1", "/repos/o/one/pulls/2"]
+
+
+@pytest.mark.asyncio
+async def test_secondary_rate_limit_message_pauses_only_the_affected_credential(monkeypatch):
+    start = now = datetime(2026, 11, 18, tzinfo=timezone.utc)
+    service = GithubRateLimitService(now=lambda: now)
+    monkeypatch.setattr("app.services.github_client.github_rate_limit_service", service)
+    seen = []
+
+    class ErrorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"message":"You have exceeded a secondary rate limit. Please wait before retrying."}'
+
+    def handler(request):
+        seen.append(request.url.path)
+        if len(seen) == 1:
+            return httpx.Response(403, headers={"x-ratelimit-remaining": "37", "content-type": "application/json"},
+                                  stream=ErrorBody())
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="quota-test-message")
+        same_credential = GithubClient(http=http, token="quota-test-message")
+        other_credential = GithubClient(http=http, token="quota-test-message-other")
+        with pytest.raises(GithubRateLimited) as error:
+            await client.get_pull("o", "one", 1)
+        assert error.value.retry_at == start + timedelta(minutes=1)
+        assert error.value.response.status_code == 403
+        assert "secondary rate limit" in error.value.response.json()["message"]
+        assert "Please wait" not in str(error.value)
+
+        with pytest.raises(GithubRateLimited):
+            await same_credential.get_pull("o", "two", 2)
+        assert seen == ["/repos/o/one/pulls/1"]
+        assert await other_credential.get_pull("o", "two", 3) == {}
+
+        now = start + timedelta(minutes=1)
+        assert await same_credential.get_pull("o", "two", 4) == {}
+    assert seen == ["/repos/o/one/pulls/1", "/repos/o/two/pulls/3", "/repos/o/two/pulls/4"]
 
 
 @pytest.mark.asyncio
