@@ -81,6 +81,9 @@ async function readAuth(withStatus: boolean): Promise<void> {
     let next: unknown
     try { next = await fetchAuthStatus() } catch (error) { countOwnRefusal(error); return }
     if (!validStatus(next)) return
+    // V1 review 1041: a reply read for a credential that has since changed is discarded before it can change anything
+    // (a sign-in-off status would clear the newer session); the round runs again for the credential held now.
+    if (heldCredential() !== roundCredential) { queued = true; return }
     applyStatus(next)
     roundCredential = state.credential
     signinEnabledNow = next.signin_enabled

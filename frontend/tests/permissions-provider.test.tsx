@@ -365,6 +365,36 @@ describe('only the current permission result is published (V1 review 1038)', () 
     await waitFor(() => expect(current.role).toBe('admin'))
   })
 
+  it('a status reply read for a replaced session is discarded before it can clear the newer one (V1 review 1041)', async () => {
+    let next: Promise<{ body: unknown }> | null = null
+    setUserSession('sess-a')
+    fakeFetch(() => next ?? on(), identity('member', [7]))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('member'))
+    const pending = held<{ body: unknown }>()
+    next = pending.promise
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    // A newer sign-in completes while the status read is still out; that read then answers "sign-in off".
+    signedIn('sess-b')
+    act(() => { refreshCredentials() })
+    next = null
+    pending.release(off())
+    await waitFor(() => expect(statusReads()).toHaveLength(3))
+    expect(getUserSessionNow()).toBe('sess-b')
+  })
+
+  it('with no credential change in flight, a sign-in-off status still drops the old session', async () => {
+    let signinOn = true
+    setUserSession('sess-a')
+    fakeFetch(() => (signinOn ? on() : off()), identity('member', [7]))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('member'))
+    signinOn = false
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    await waitFor(() => expect(current.mode).toBe('signin_off'))
+    expect(getUserSessionNow()).toBeNull()
+  })
+
   it('replacing the key with another key reads the identity again for the new key', async () => {
     setOperatorToken('key-1')
     fakeFetch(on, identity('admin', 'all', 'emergency_key'))
