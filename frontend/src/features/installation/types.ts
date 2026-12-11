@@ -27,6 +27,15 @@ export interface InstallationChecks {
   interval_seconds: number
   counts: { required_failing: number; unknown: number; warn: number; pass: number }
   results: CheckResult[]
+  /** Only on an admin's read: whether an operator key is configured. Never a value. */
+  operator_key_configured?: boolean
+}
+
+/** What a one-click fix will do, read before it runs. */
+export interface FixPreview {
+  action_id: string
+  description: string
+  scope_id: number | null
 }
 
 export interface SettingRow {
