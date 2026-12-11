@@ -1,13 +1,21 @@
 """Installation fixes through the mounted guards and an isolated audit store."""
+from datetime import UTC, datetime
+from functools import partial
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from app.api.v1 import agent_teams
 from app.config import settings
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, TeamGithubScope
-from app.services.installation import runner
+from app.models.schemas import GithubWorkspaceReadiness, GithubWorkspaceReadinessResponse
+from app.services import github_workspace_readiness
+from app.services.github_client import GithubClient
+from app.services.installation import engine, runner
+from app.services.installation.checks import git_github
+from app.services.installation.layout import InstallationLayout, LayoutResult
 from tests.users.test_read_authority import read_client  # noqa: F401
 from tests.users.test_user_sessions import issue_session, signin_config  # noqa: F401
 from tests.users.test_users_api import OPERATOR, refusal, user_store  # noqa: F401
@@ -24,6 +32,234 @@ async def fix_events(store):
         return (await db.scalars(select(FactoryAuditEvent).where(
             FactoryAuditEvent.event_kind == "installation_fix"
         ))).all()
+
+
+@pytest.fixture
+def isolated_check_runner(user_store, monkeypatch, tmp_path):
+    layout = InstallationLayout(
+        mode="quick_start", controller_user="controller", agent_user="controller", shared_group=None,
+        install_root=tmp_path, state_dir=tmp_path, work_root=tmp_path,
+        controller_unit=None, tmux_unit=None, wsl=False,
+    )
+    instance = runner.InstallationRunner()
+    monkeypatch.setattr(settings, "test_instance", True)
+    monkeypatch.setattr(engine, "check_cache", engine.CheckCache(60, datetime.now(UTC)))
+    monkeypatch.setattr(runner, "installation_runner", instance)
+    monkeypatch.setattr(runner, "load_layout", lambda: LayoutResult(layout, "derived", None, []))
+    monkeypatch.setattr(runner, "AsyncSessionLocal", user_store)
+    return instance
+
+
+async def check_scopes(store, **repositories):
+    async with store.begin() as db:
+        team = AgentTeamPreset(name="Installation fix fixture")
+        db.add(team)
+        await db.flush()
+        scopes = {
+            name: TeamGithubScope(
+                preset_id=team.id, repo_owner="test", repo_name=name, repo_path=f"/fixture/{name}",
+                enabled=True, **options,
+            )
+            for name, options in repositories.items()
+        }
+        db.add_all(scopes.values())
+        await db.flush()
+        return {name: scope.id for name, scope in scopes.items()}
+
+
+async def test_emitted_refresh_fix_rechecks_a_corrected_github_observation(
+    read_client, user_store, isolated_check_runner, monkeypatch,
+):
+    github_responses = {
+        "denied": (403, {"message": "synthetic access refusal"}),
+        "unauthorized": (401, {}),
+        "invalid_request": (422, {}),
+        "malformed": (200, []),
+        "unavailable": (503, {}),
+    }
+    scopes = await check_scopes(
+        user_store, retry={"github_auth_mode": "ambient"},
+        unmeasurable={"github_auth_mode": "app"},
+        **{name: {} for name in github_responses},
+    )
+    user_id, _, admin = await issue_session(user_store, "emitted-refresh-admin", role="admin")
+    observation_available = False
+    reads = []
+
+    def observe(request):
+        reads.append(request.url.path)
+        if request.url.path == "/repos/test/retry":
+            if not observation_available:
+                raise httpx.ReadTimeout("synthetic read timeout", request=request)
+            return httpx.Response(200, json={"permissions": {"admin": False}})
+        repository = request.url.path.removeprefix("/repos/test/")
+        status, body = github_responses[repository]
+        return httpx.Response(status, json=body)
+
+    expected_reads = sorted(f"/repos/test/{name}" for name in ("retry", *github_responses))
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(observe),
+    ) as github:
+        monkeypatch.setattr(git_github, "github_client", lambda _token: GithubClient(http=github, token="fixture"))
+        monkeypatch.setattr(runner, "run_checks", partial(engine.run_checks, ids={"github.agent_token_rights"}))
+        assert await isolated_check_runner.refresh() is not None
+        response = await read_client.get(CHECKS, headers=admin)
+        assert response.status_code == 200
+        rows = {row["subject"]: row for row in response.json()["results"]}
+        retry = rows[f"scope:{scopes['retry']}"]
+        denied = rows[f"scope:{scopes['denied']}"]
+        unmeasurable = rows[f"scope:{scopes['unmeasurable']}"]
+        assert retry["state"] == "unknown"
+        assert denied["state"] == "fail"
+        assert (denied["fix"]["kind"], denied["fix"]["action_id"]) == ("info", None)
+        assert "read access" in denied["fix"]["text"]
+        assert unmeasurable["state"] == "unknown" and unmeasurable["fix"] is None
+        for repository, evidence in (
+            ("unauthorized", {"reason": "http_401"}),
+            ("invalid_request", {"reason": "http_422"}),
+            ("malformed", {"error": "GithubClientResponseError"}),
+        ):
+            row = rows[f"scope:{scopes[repository]}"]
+            assert (row["state"], row["evidence"], row["fix"]) == ("unknown", evidence, None)
+        unavailable = rows[f"scope:{scopes['unavailable']}"]
+        assert unavailable["state"] == "unknown" and unavailable["evidence"] == {"reason": "http_503"}
+        assert (unavailable["fix"]["kind"], unavailable["fix"]["action_id"]) == ("action", "refresh_checks")
+        fix = retry["fix"]
+        assert fix is not None
+        assert (fix["kind"], fix["action_id"]) == ("action", "refresh_checks")
+        url = f"{FIXES}/{fix['action_id']}"
+
+        preview = await read_client.get(url, params={"preview": "1"}, headers=admin)
+        assert preview.status_code == 200
+        assert preview.json()["action_id"] == fix["action_id"] and preview.json()["scope_id"] is None
+        assert sorted(reads) == expected_reads
+        assert not await fix_events(user_store)
+
+        observation_available = True
+        applied = await read_client.post(url, headers=admin, json=CONFIRM)
+        assert applied.status_code == 200
+        assert applied.json()["action_id"] == fix["action_id"]
+        refreshed = await read_client.get(CHECKS, headers=admin)
+        assert refreshed.status_code == 200
+        current = {row["subject"]: row for row in refreshed.json()["results"]}[retry["subject"]]
+        assert (current["state"], current["fix"]) == ("pass", None)
+        assert current in applied.json()["result"]["results"]
+        assert sorted(reads) == sorted(expected_reads * 2)
+        [event] = await fix_events(user_store)
+        assert (event.source, event.scope_id, event.actor_user_id) == ("installation.refresh_checks", None, user_id)
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "state", "evidence", "expected_fix"),
+    [
+        pytest.param(
+            403, {"retry-after": "30", "x-ratelimit-remaining": "37"},
+            "unknown", {"reason": "rate_limited"}, ("action", "refresh_checks"), id="secondary-limit",
+        ),
+        pytest.param(
+            401, {"x-ratelimit-remaining": "0"},
+            "unknown", {"reason": "http_401"}, None, id="credential-refusal",
+        ),
+        pytest.param(
+            403, {}, "fail", {"repository": "test/classification", "status": "403"}, ("info", None),
+            id="ordinary-forbidden",
+        ),
+        pytest.param(
+            404, {}, "fail", {"repository": "test/classification", "status": "404"}, ("info", None),
+            id="ordinary-not-found",
+        ),
+        pytest.param(
+            429, {}, "unknown", {"reason": "rate_limited"}, ("action", "refresh_checks"), id="rate-limit",
+        ),
+    ],
+)
+async def test_retry_action_uses_shared_github_rate_limit_classification(
+    status, headers, state, evidence, expected_fix, read_client, user_store, isolated_check_runner, monkeypatch,
+):
+    await check_scopes(user_store, classification={"github_auth_mode": "ambient"})
+    _, _, admin = await issue_session(user_store, "classification-admin", role="admin")
+
+    def observe(request):
+        assert request.url.path == "/repos/test/classification"
+        message = "You have exceeded a secondary rate limit." if "retry-after" in headers else "Fixture response."
+        return httpx.Response(status, headers=headers, json={"message": message})
+
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(observe),
+    ) as github:
+        monkeypatch.setattr(git_github, "github_client", lambda _token: GithubClient(http=github, token="fixture"))
+        monkeypatch.setattr(runner, "run_checks", partial(engine.run_checks, ids={"github.agent_token_rights"}))
+        assert await isolated_check_runner.refresh() is not None
+        response = await read_client.get(CHECKS, headers=admin)
+
+    assert response.status_code == 200
+    [row] = response.json()["results"]
+    assert (row["state"], row["evidence"]) == (state, evidence)
+    fix = row["fix"]
+    assert ((fix["kind"], fix["action_id"]) if fix else None) == expected_fix
+    if state == "fail":
+        assert "read access" in fix["text"]
+
+
+async def test_emitted_workspace_fix_refreshes_after_a_repair(
+    read_client, user_store, isolated_check_runner, monkeypatch, tmp_path,
+):
+    scopes = await check_scopes(user_store, sibling={}, selected={}, usable={})
+    user_id, _, admin = await issue_session(user_store, "emitted-workspace-admin", role="admin")
+    read_workspaces = github_workspace_readiness.read_workspace_readiness
+    workspace_reads = []
+    selected_repaired = False
+
+    async def workspace_read(db, scope):
+        workspace_reads.append(scope.id)
+        if scope.id == scopes["usable"] or (scope.id == scopes["selected"] and selected_repaired):
+            return GithubWorkspaceReadinessResponse(
+                scope_id=scope.id, workspaces=[
+                    GithubWorkspaceReadiness(workspace_id=1, path=str(tmp_path), kind="worktree", state="free"),
+                ], waiting_items=[],
+            )
+        return await read_workspaces(db, scope)
+
+    monkeypatch.setattr(github_workspace_readiness, "read_workspace_readiness", workspace_read)
+    monkeypatch.setattr(runner, "run_checks", partial(engine.run_checks, ids={"scope.usable_workspace"}))
+    assert await isolated_check_runner.refresh() is not None
+    response = await read_client.get(CHECKS, headers=admin)
+    assert response.status_code == 200
+    rows = {row["subject"]: row for row in response.json()["results"]}
+    selected_id = scopes["selected"]
+    selected = rows[f"scope:{selected_id}"]
+    sibling = rows[f"scope:{scopes['sibling']}"]
+    usable = rows[f"scope:{scopes['usable']}"]
+    assert selected["state"] == sibling["state"] == "fail"
+    assert (usable["state"], usable["fix"]) == ("pass", None)
+    fix = selected["fix"]
+    assert fix is not None and sibling["fix"] is not None
+    assert (fix["kind"], fix["action_id"]) == ("action", "refresh_checks")
+    assert "Add or repair a dispatch workspace" in fix["text"]
+    assert sibling["fix"] == fix
+    url = f"{FIXES}/{fix['action_id']}"
+
+    preview = await read_client.get(url, params={"preview": "1"}, headers=admin)
+    assert preview.status_code == 200
+    assert (preview.json()["action_id"], preview.json()["scope_id"]) == (fix["action_id"], None)
+    assert sorted(workspace_reads) == sorted(scopes.values())
+    assert not await fix_events(user_store)
+
+    selected_repaired = True
+    applied = await read_client.post(url, headers=admin, json=CONFIRM)
+    assert applied.status_code == 200
+    assert applied.json()["action_id"] == fix["action_id"]
+    refreshed = await read_client.get(CHECKS, headers=admin)
+    assert refreshed.status_code == 200
+    current = {row["subject"]: row for row in refreshed.json()["results"]}
+    repaired = current[selected["subject"]]
+    assert (repaired["state"], repaired["fix"]) == ("pass", None)
+    assert repaired in applied.json()["result"]["results"]
+    assert (current[sibling["subject"]]["state"], current[sibling["subject"]]["fix"]) == ("fail", fix)
+    assert (current[usable["subject"]]["state"], current[usable["subject"]]["fix"]) == ("pass", None)
+    assert sorted(workspace_reads) == sorted(list(scopes.values()) * 2)
+    [event] = await fix_events(user_store)
+    assert (event.source, event.scope_id, event.actor_user_id) == ("installation.refresh_checks", None, user_id)
 
 
 async def test_fix_preview_then_confirm_writes_audit(read_client, user_store, monkeypatch):

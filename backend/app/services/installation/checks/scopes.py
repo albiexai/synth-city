@@ -131,7 +131,9 @@ async def _usable_workspace(ctx: CheckContext) -> list[Reading]:
         if not usable:
             reasons = sorted({reason for _state, reason in rows if reason}) or ["no_workspace"]
             return Reading("fail", "The scope has no usable dispatch workspace", {"reasons": ", ".join(reasons)},
-                           Fix(kind="info", text="Add or repair a dispatch workspace for the scope."), item.subject)
+                           Fix(kind="action", action_id="refresh_checks",
+                               text="Add or repair a dispatch workspace for the scope, then refresh installation checks."),
+                           item.subject)
         return Reading("pass", "The scope has a usable dispatch workspace", {"usable": str(usable)},
                        subject=item.subject)
     return await per_scope(ctx, judge)
