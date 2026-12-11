@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkspace, TeamGithubScope
 from app.services.github_client import GithubClient, GithubClientResponseError
+from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.installation.engine import CheckContext, Fix
 
 from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, effective_agent_user, read_command, \
@@ -101,17 +102,17 @@ async def github_read(ctx: CheckContext, item: Scope,
     try:
         async with asyncio.timeout(GITHUB_TIMEOUT_SECONDS):
             return await read(github_client(token), token), None
+    except GithubRateLimited:
+        return None, Reading("unknown", "GitHub could not be read", {"reason": "rate_limited"}, retry_fix, item.subject)
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
-        rate_limited = status == 429 or exc.response.headers.get("x-ratelimit-remaining") == "0"
-        if status in (403, 404) and not rate_limited:
+        if status in (403, 404):
             return None, Reading("fail", "GitHub refused the read for this repository",
                                  {"repository": item.repository, "status": str(status)},
                                  Fix(kind="info", text="Give the configured GitHub credential read access to "
                                                        f"{item.repository}."), item.subject)
-        reason = "rate_limited" if rate_limited else f"http_{status}"
-        fix = retry_fix if rate_limited or status == 408 or 500 <= status < 600 else None
-        return None, Reading("unknown", "GitHub could not be read", {"reason": reason}, fix, item.subject)
+        fix = retry_fix if status in (408, 429) or 500 <= status < 600 else None
+        return None, Reading("unknown", "GitHub could not be read", {"reason": f"http_{status}"}, fix, item.subject)
     except (TimeoutError, httpx.HTTPError, GithubClientResponseError) as exc:
         fix = retry_fix if isinstance(exc, (TimeoutError, httpx.TransportError)) else None
         return None, Reading("unknown", "GitHub could not be read", {"error": type(exc).__name__}, fix, item.subject)

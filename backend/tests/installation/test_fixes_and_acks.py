@@ -149,6 +149,58 @@ async def test_emitted_refresh_fix_rechecks_a_corrected_github_observation(
         assert (event.source, event.scope_id, event.actor_user_id) == ("installation.refresh_checks", None, user_id)
 
 
+@pytest.mark.parametrize(
+    ("status", "headers", "state", "evidence", "expected_fix"),
+    [
+        pytest.param(
+            403, {"retry-after": "30", "x-ratelimit-remaining": "37"},
+            "unknown", {"reason": "rate_limited"}, ("action", "refresh_checks"), id="secondary-limit",
+        ),
+        pytest.param(
+            401, {"x-ratelimit-remaining": "0"},
+            "unknown", {"reason": "http_401"}, None, id="credential-refusal",
+        ),
+        pytest.param(
+            403, {}, "fail", {"repository": "test/classification", "status": "403"}, ("info", None),
+            id="ordinary-forbidden",
+        ),
+        pytest.param(
+            404, {}, "fail", {"repository": "test/classification", "status": "404"}, ("info", None),
+            id="ordinary-not-found",
+        ),
+        pytest.param(
+            429, {}, "unknown", {"reason": "rate_limited"}, ("action", "refresh_checks"), id="rate-limit",
+        ),
+    ],
+)
+async def test_retry_action_uses_shared_github_rate_limit_classification(
+    status, headers, state, evidence, expected_fix, read_client, user_store, isolated_check_runner, monkeypatch,
+):
+    await check_scopes(user_store, classification={"github_auth_mode": "ambient"})
+    _, _, admin = await issue_session(user_store, "classification-admin", role="admin")
+
+    def observe(request):
+        assert request.url.path == "/repos/test/classification"
+        message = "You have exceeded a secondary rate limit." if "retry-after" in headers else "Fixture response."
+        return httpx.Response(status, headers=headers, json={"message": message})
+
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(observe),
+    ) as github:
+        monkeypatch.setattr(git_github, "github_client", lambda _token: GithubClient(http=github, token="fixture"))
+        monkeypatch.setattr(runner, "run_checks", partial(engine.run_checks, ids={"github.agent_token_rights"}))
+        assert await isolated_check_runner.refresh() is not None
+        response = await read_client.get(CHECKS, headers=admin)
+
+    assert response.status_code == 200
+    [row] = response.json()["results"]
+    assert (row["state"], row["evidence"]) == (state, evidence)
+    fix = row["fix"]
+    assert ((fix["kind"], fix["action_id"]) if fix else None) == expected_fix
+    if state == "fail":
+        assert "read access" in fix["text"]
+
+
 async def test_emitted_workspace_fix_refreshes_after_a_repair(
     read_client, user_store, isolated_check_runner, monkeypatch, tmp_path,
 ):
