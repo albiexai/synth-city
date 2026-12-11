@@ -38,8 +38,20 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-function FixView({ fix }: { fix: CheckFix }) {
-  // A one-click action needs a Director key and a preview. That arrives later, so its text shows as plain text.
+/** How the page lets a one-click fix run: `blocked` says why it cannot, or is null. */
+export type FixActions = { open: (fix: CheckFix) => void; blocked: string | null }
+
+function FixView({ fix, actions }: { fix: CheckFix; actions: FixActions }) {
+  // #2229: a one-click fix opens its preview first. Without an action id it stays as plain text, like an info fix.
+  if (fix.kind === 'action' && fix.action_id) {
+    return (
+      <div className="space-y-1">
+        <p className="text-sm text-muted-foreground">{fix.text}</p>
+        <Button size="sm" variant="outline" onClick={() => actions.open(fix)} disabled={actions.blocked !== null}>Preview fix</Button>
+        {actions.blocked && <p className="text-xs text-muted-foreground">{actions.blocked}</p>}
+      </div>
+    )
+  }
   if (fix.kind !== 'command') return <p className="text-sm text-muted-foreground">{fix.text}</p>
   return (
     <div className="flex items-start gap-2 rounded border bg-muted/50 p-2">
@@ -49,7 +61,7 @@ function FixView({ fix }: { fix: CheckFix }) {
   )
 }
 
-function CheckRow({ row, onCheck, busy }: { row: CheckResult; onCheck: () => void; busy: boolean }) {
+function CheckRow({ row, onCheck, busy, actions }: { row: CheckResult; onCheck: () => void; busy: boolean; actions: FixActions }) {
   const evidence = Object.entries(row.evidence)
   return (
     <li className="grid gap-3 border-t p-4 first:border-t-0 md:grid-cols-[9rem_minmax(0,1fr)_minmax(0,1fr)]">
@@ -64,14 +76,14 @@ function CheckRow({ row, onCheck, busy }: { row: CheckResult; onCheck: () => voi
         )}
       </div>
       <div className="min-w-0 space-y-2">
-        {row.fix && <FixView fix={row.fix} />}
+        {row.fix && <FixView fix={row.fix} actions={actions} />}
         {row.state === 'unknown' && <Button size="sm" variant="outline" onClick={onCheck} disabled={busy}>Check again</Button>}
       </div>
     </li>
   )
 }
 
-export function ChecksByArea({ results, onCheck, busy }: { results: CheckResult[]; onCheck: () => void; busy: boolean }) {
+export function ChecksByArea({ results, onCheck, busy, actions }: { results: CheckResult[]; onCheck: () => void; busy: boolean; actions: FixActions }) {
   const [showAll, setShowAll] = useState(false)
   const groups = new Map<string, CheckResult[]>()
   for (const row of results) groups.set(groupOf(row.area), [...(groups.get(groupOf(row.area)) ?? []), row])
@@ -87,7 +99,7 @@ export function ChecksByArea({ results, onCheck, busy }: { results: CheckResult[
             <h3 className="font-semibold">{name}</h3>
             <span className="text-xs text-muted-foreground">{rows.length} {rows.length === 1 ? 'check' : 'checks'}</span>
           </header>
-          <ul>{[...rows].sort((a, b) => RANK[a.state] - RANK[b.state]).map(row => <CheckRow key={`${row.id}@${row.subject ?? ''}`} row={row} onCheck={onCheck} busy={busy} />)}</ul>
+          <ul>{[...rows].sort((a, b) => RANK[a.state] - RANK[b.state]).map(row => <CheckRow key={`${row.id}@${row.subject ?? ''}`} row={row} onCheck={onCheck} busy={busy} actions={actions} />)}</ul>
         </section>
       ))}
       {quiet.length > 0 && !showAll && (

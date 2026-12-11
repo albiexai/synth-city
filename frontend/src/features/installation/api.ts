@@ -1,8 +1,21 @@
 import { apiClient } from '@/lib/api'
+import type { FixPreview } from './types'
 
 /** Run every check now. The page then reads the stored results again. */
 export function refreshChecks(): Promise<unknown> {
   return apiClient('installation/checks/refresh', { method: 'POST' })
+}
+
+const fixPath = (actionId: string) => `installation/fixes/${encodeURIComponent(actionId)}`
+
+/** What a one-click fix will do. Nothing runs. */
+export function previewFix(actionId: string): Promise<FixPreview> {
+  return apiClient(`${fixPath(actionId)}?preview=1`)
+}
+
+/** Run a one-click fix. The server requires the typed confirmation FIX. */
+export function applyFix(actionId: string): Promise<unknown> {
+  return apiClient(fixPath(actionId), { method: 'POST', body: JSON.stringify({ confirm: 'FIX' }) })
 }
 
 /** The command that prints the same checks in a terminal. */
