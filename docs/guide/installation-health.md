@@ -128,7 +128,7 @@ Open **Installation** (`/installation`) in the web UI to view cached check resul
 - `GET /api/v1/installation/checks` adds the boolean `operator_key_configured` (never the key itself) only on an authenticated `admin` session or a read with a valid operator key. Anonymous reads omit it.
 - With sign-in on, the sidebar and Quick Switcher hide **Installation** from signed-in `member` users. With sign-in off, or while the role is unknown, it appears like other pages. A signed-in `member` who opens `/installation` directly sees `Only admins can view the installation.`, no tabs, and the page makes no `/installation/*` requests. While a stored session's identity is still loading, the page waits before it reads anything.
 - Guarded fixes use two more routes (see [Guarded one-click fixes](#guarded-one-click-fixes)):
-  - `GET /api/v1/installation/fixes/{action_id}?preview=1` requires the operator key with sign-in off (`503 operator_token_unconfigured` if none is configured, `401 operator_token_required` if missing or wrong) or a signed-in `admin` with sign-in on (`403 admin_required` otherwise).
+  - `GET /api/v1/installation/fixes/{action_id}?preview=1` requires the operator key with sign-in off (`503 operator_token_unconfigured` if none is configured, `401 operator_token_required` if the key is missing or empty, `401 operator_token_invalid` if it is wrong). With sign-in on it accepts a signed-in `admin` session or a valid emergency operator key (`401 signin_required` if unauthenticated, `403 admin_required` for a signed-in non-admin).
   - `POST /api/v1/installation/fixes/{action_id}` requires `admin` (or the operator key) and the body `{"confirm": "FIX"}` (`400 director_confirmation_required` if missing, `403 admin_required` for non-admins, `503 operator_token_unconfigured` with sign-in off and no key).
 - If a background reread is refused (`401` or `403`), the page immediately clears the previously shown checks, layout header, and settings instead of leaving guarded data on screen.
 
@@ -258,7 +258,7 @@ Missing vs. stale results behave differently:
 
 ### Readiness panel and acknowledging a warning
 
-**Separate activation** on the repository setup page (`/repositories/new`) shows the installation readiness panel after **Review current activation and overlap**. It appears while the viewer can read activation readiness (an `admin` when sign-in is on, or anyone when sign-in is off). It is advisory only.
+**Separate activation** on the repository setup page (`/repositories/new`) shows the installation readiness panel after **Review current activation and overlap**. It appears after a successful authenticated read of activation readiness: with sign-in off that read needs the operator key, and with sign-in on it needs a signed-in `admin` session or the emergency operator key (see the endpoint rules above). It is advisory only.
 
 When `cache_state` is not `fresh`, a status line appears: `Installation check results are stale.`, `Installation checks are warming up.`, or `Installation checks have no saved results yet.` The panel then shows up to three sections, in this order, and omits empty ones:
 
