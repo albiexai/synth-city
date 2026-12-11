@@ -2015,14 +2015,30 @@ describe("guided repository setup", () => {
       expect(screen.getByLabelText("Primary checkout path")).toHaveValue("");
     });
 
-    it("uses plain hints and marks required and optional steps with a progress bar", () => {
-      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-      expect(screen.getByText(/Synth City reads the checkout and checks that it can see the repository and its labels\. Nothing changes\./)).toBeInTheDocument();
-      expect(screen.queryByText(/checkout identity, repository access/)).not.toBeInTheDocument();
-      expect(screen.queryByText(/separate steps/)).not.toBeInTheDocument();
-      const steps = within(screen.getByRole("list", { name: "Setup steps" })).getAllByRole("listitem").map((item) => item.textContent);
-      expect(steps).toEqual(["1. Repositoryrequired", "2. Team and rolesrequired", "3. Routingoptional", "4. Policyoptional", "5. Reviewrequired", "6. Saved setup"]);
-      expect(screen.getByRole("progressbar", { name: "Setup progress" })).toHaveAttribute("aria-valuenow", "1");
+    it.each(["session", "key"])("uses plain access hints for a %s and marks the setup steps", (mode) => {
+      mocks.getOperatorToken.mockReturnValue(null);
+      if (mode === "session") setUserSession("session-fixture");
+      try {
+        render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+        const paragraph = screen.getByText(/Synth City reads the checkout and checks that it can see the repository and its labels\. Nothing changes\./);
+        expect(paragraph).toBeInTheDocument();
+        const keyAdvice = "The Director key is asked for only when you check access or save.";
+        const keyButton = screen.queryByRole("button", { name: "Enter key" });
+        if (mode === "session") {
+          expect(paragraph).not.toHaveTextContent(keyAdvice);
+          expect(keyButton).not.toBeInTheDocument();
+        } else {
+          expect(paragraph).toHaveTextContent(keyAdvice);
+          expect(keyButton).toBeInTheDocument();
+        }
+        expect(screen.queryByText(/checkout identity, repository access/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/separate steps/)).not.toBeInTheDocument();
+        const steps = within(screen.getByRole("list", { name: "Setup steps" })).getAllByRole("listitem").map((item) => item.textContent);
+        expect(steps).toEqual(["1. Repositoryrequired", "2. Team and rolesrequired", "3. Routingoptional", "4. Policyoptional", "5. Reviewrequired", "6. Saved setup"]);
+        expect(screen.getByRole("progressbar", { name: "Setup progress" })).toHaveAttribute("aria-valuenow", "1");
+      } finally {
+        clearUserSession();
+      }
     });
 
     // invariant

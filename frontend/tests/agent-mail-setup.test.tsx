@@ -158,6 +158,33 @@ describe('mailSetupState', () => { // invariant
 })
 
 describe('HarnessMailSetup', () => {
+  it.each([
+    { mode: 'session', httpStatus: 403, detail: 'admin_required' },
+    { mode: 'session', httpStatus: 401, detail: 'operator_token_required' },
+    { mode: 'session', httpStatus: 503, detail: 'setup_unavailable' },
+    { mode: 'key', httpStatus: 403, detail: 'admin_required' },
+  ])('renders unavailable setup after a $mode status read fails with $httpStatus', async ({ mode, httpStatus, detail }) => {
+    if (mode === 'session') {
+      clearOperatorToken()
+      setUserSession('session-fixture')
+    }
+    vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(new ApiHttpError(detail, httpStatus, undefined, undefined, undefined, detail))
+    function Harness() {
+      const current = useAgentMailSetup()
+      return <HarnessMailSetup providerId="codex-cli" harnessInstalled setup={current} />
+    }
+    try {
+      render(<Harness />)
+      expect(await screen.findByText(/The setup state is unavailable/)).toBeInTheDocument()
+      expect(fetchAgentMailInstallStatus).toHaveBeenCalled()
+      const keyAction = screen.queryByRole('button', { name: 'Enter the Director key' })
+      if (mode === 'session') expect(keyAction).not.toBeInTheDocument()
+      else expect(keyAction).toBeInTheDocument()
+    } finally {
+      clearUserSession()
+    }
+  })
+
   it('shows the plain line and the buttons for each state', () => {
     const connected = render(<HarnessMailSetup providerId="claude-code" harnessInstalled setup={setup(status())} />)
     const section = screen.getByRole('region', { name: 'Agent Mail' })
