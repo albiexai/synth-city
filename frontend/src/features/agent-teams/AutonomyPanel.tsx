@@ -303,7 +303,9 @@ export function AutonomyPanel({
               <li>On GitHub, label an issue for dispatch; add an area label to route it to a particular owner.</li>
               <li>Enable autonomy. Synth City polls GitHub every 60 seconds by default and shows progress here.</li>
             </ol>
-            <p className="mt-2">The Director key protects roster and watched-repo settings, team launch, autonomy, recovery policy, and Director remedies. It is separate from the GitHub polling token and stays in this browser tab.</p>
+            {directorCredential?.kind !== 'session' && (
+              <p className="mt-2">The Director key protects roster and watched-repo settings, team launch, autonomy, recovery policy, and Director remedies. It is separate from the GitHub polling token and stays in this browser tab.</p>
+            )}
           </div>
         )}
         {scopes.map((scope) => (

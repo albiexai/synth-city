@@ -6,6 +6,7 @@ import { resetFactoryReads } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
 import askListRoute from "./fixtures/factory/campaign-asks-route.json";
 import { formatServerTime } from "../src/lib/serverTime";
+import { CampaignRecompute } from "../src/features/factory/components/campaign/CampaignRecompute";
 import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 
 vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: () => <h2>Audit page stub</h2> }));
@@ -1087,6 +1088,17 @@ describe("the frozen campaign page", () => {
     expect(await screen.findByText(/Snapshot version 3/)).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Lessons" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Recompute…" })).toBeInTheDocument();
+  });
+
+  it.each(["session", "key"])("explains snapshot recompute with a %s", (mode) => {
+    if (mode === "session") setUserSession("session-fixture");
+    else setOperatorToken("key-fixture");
+    render(<CampaignRecompute campaignId={41} />);
+    fireEvent.click(screen.getByRole("button", { name: "Recompute…" }));
+    const dialog = screen.getByRole("alertdialog", { name: "Recompute the frozen snapshot?" });
+    expect(dialog).toHaveTextContent("a new version alongside earlier versions");
+    if (mode === "session") expect(dialog).not.toHaveTextContent(/Director key/);
+    else expect(dialog).toHaveTextContent(/Director key/);
   });
 
   it("confirms recompute, requires the Director key and refreshes to the new version", async () => { // invariant

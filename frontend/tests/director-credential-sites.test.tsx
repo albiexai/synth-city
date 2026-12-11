@@ -3,6 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import { ExternalActorsPage } from '../src/features/agent-mail/ExternalActorsPage'
 import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
+import { DeliveryPolicyDialog } from '../src/features/agent-teams/DeliveryPolicyDialog'
+import { RequiredChecksDialog } from '../src/features/agent-teams/RequiredChecksDialog'
+import { ScopeLimitsDialog } from '../src/features/agent-teams/ScopeLimitsDialog'
+import { ContinuationPolicyDialog } from '../src/features/agent-teams/ScopeSettingsDialogs'
+import { SupervisorBindingDialog } from '../src/features/agent-teams/SupervisorBindingDialog'
+import { useDeliveryRevisions } from '../src/features/agent-teams/useDeliveryPolicy'
+import { NeedsALookPanel } from '../src/features/factory/NeedsALookPanel'
+import type { TeamGithubScope } from '../src/types/agentTeams'
 import { SessionCard } from '../src/features/cc-bridge/SessionCard'
 import { fetchAgentMailTeam, queueAgentMailInboxCheck } from '../src/features/agent-mail/api'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
@@ -118,6 +126,66 @@ describe('deferred credential displays', () => {
     await waitFor(() => sessionOnly(sent.find((request) => request.path === 'agent-mail/wake-attempts')))
     expect(screen.queryByText(/Director key required/)).not.toBeInTheDocument()
     expect(screen.getByRole('checkbox', { name: 'Enable wake participation for 5' })).toBeEnabled()
+  })
+})
+
+const copyScope = {
+  id: 2, repo_owner: 'fixture', repo_name: 'repository',
+  continuation_enabled: false, max_continuation_revisions: 3, max_continuation_failed_heads: 8,
+  max_failed_heads_per_revision: 1, max_scope_paths: 4, max_scope_commands: 8,
+} as TeamGithubScope
+
+type CopyDialog = 'scope limits' | 'supervisor binding' | 'required checks' | 'delivery policy' | 'recovery policy'
+
+function SettingsCopy({ kind }: { kind: CopyDialog }) {
+  const revisions = useDeliveryRevisions()
+  const common = { open: true, onOpenChange: vi.fn(), refresh: async () => {}, onReturnFocus: vi.fn() }
+  switch (kind) {
+    case 'scope limits': return <ScopeLimitsDialog {...common} scope={copyScope} />
+    case 'supervisor binding': return <SupervisorBindingDialog {...common} presetId={1} presetName="Fixture team" observation={null} />
+    case 'required checks': return <RequiredChecksDialog {...common} scope={copyScope} revisions={revisions} />
+    case 'delivery policy': return <DeliveryPolicyDialog {...common} scope={copyScope} revisions={revisions} />
+    case 'recovery policy': return <ContinuationPolicyDialog state={{ scope: copyScope }} autonomyEnabled={false}
+      onOpenChange={vi.fn()} onSave={async () => {}} />
+  }
+}
+
+describe('settings key advice', () => {
+  it.each([
+    { kind: 'scope limits', explanation: 'fixture/repository' },
+    { kind: 'supervisor binding', explanation: 'Fixture team' },
+    { kind: 'required checks', explanation: 'every check below succeeds on its exact head' },
+    { kind: 'delivery policy', explanation: 'These choices apply to the next attempt' },
+    { kind: 'recovery policy', explanation: 'These caps bound recovery' },
+  ] satisfies { kind: CopyDialog; explanation: string }[])('keeps the $kind explanation and limits key advice to key mode', async ({ kind, explanation }) => {
+    fakeFetch(() => ({ body: { definitions: {}, history: [], items: [], events: [], total: 0 } }))
+    const signedIn = render(<SettingsCopy kind={kind} />)
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent(explanation)
+    expect(dialog).not.toHaveTextContent(/Director key/)
+    signedIn.unmount()
+
+    clearUserSession()
+    render(<SettingsCopy kind={kind} />)
+    const keyDialog = await screen.findByRole('dialog')
+    expect(keyDialog).toHaveTextContent(explanation)
+    expect(keyDialog).toHaveTextContent(/Director key/)
+  })
+
+  it('keeps audit retry available with session-appropriate advice', () => {
+    const onUnlock = vi.fn()
+    const panel = <NeedsALookPanel state="locked" groups={[]} names={{}} truncated={false}
+      onShowEvents={vi.fn()} onUnlock={onUnlock} />
+    const signedIn = render(panel)
+    expect(screen.getByText('Refused requests could not be read.')).toBeInTheDocument()
+    expect(screen.queryByText(/Director key is needed/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
+    expect(onUnlock).toHaveBeenCalledOnce()
+    signedIn.unmount()
+
+    clearUserSession()
+    render(panel)
+    expect(screen.getByText('The Director key is needed to read refused requests.')).toBeInTheDocument()
   })
 })
 

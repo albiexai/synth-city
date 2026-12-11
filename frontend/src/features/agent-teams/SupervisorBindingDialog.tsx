@@ -53,7 +53,7 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
   refresh: () => Promise<void>
   onReturnFocus: () => void
 }) {
-  const { withOperatorToken, tokenDialog } = useOperatorTokenFlow('to read or change the supervisor of a team')
+  const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow('to read or change the supervisor of a team')
   const [history, setHistory] = useState<AuditEventRead[]>([])
   const [nextPage, setNextPage] = useState<number | null>(null)
   const [historyState, setHistoryState] = useState<'loading' | 'ready' | 'failed'>('loading')
@@ -176,7 +176,10 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
       <DialogContent className={MODAL_SIZES.SM} onCloseAutoFocus={(event) => { event.preventDefault(); onReturnFocus() }}>
         <DialogHeader>
           <DialogTitle>Supervisor binding</DialogTitle>
-          <DialogDescription>{presetName}. The Director key is needed to read the history and to save.</DialogDescription>
+          <DialogDescription>
+            {presetName}.
+            {directorCredential?.kind !== 'session' && ' The Director key is needed to read the history and to save.'}
+          </DialogDescription>
         </DialogHeader>
         {error && <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
         <p className="text-sm">
