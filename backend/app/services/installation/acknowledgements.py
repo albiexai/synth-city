@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import FactoryUser, InstallationAcknowledgement
+from app.services.factory_audit_service import sanitize_reason
 from app.services.installation.engine import CheckResult
 
 # A warning with no check result. It never equals a fingerprint of a known or unknown result, so an acknowledgement
@@ -68,7 +69,7 @@ async def load_acknowledgements(db: AsyncSession, scope_id: int) -> dict[str, Ac
     latest: dict[str, Acknowledgement] = {}
     for row, user in rows:
         latest[row.code] = Acknowledgement(
-            code=row.code, fingerprint=row.fingerprint, reason=row.reason,
+            code=row.code, fingerprint=row.fingerprint, reason=sanitize_reason(row.reason),
             acknowledged_at=row.acknowledged_at, acknowledged_by=acknowledged_by(row, user),
         )
     return latest

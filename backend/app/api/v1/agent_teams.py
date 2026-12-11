@@ -3788,6 +3788,9 @@ async def acknowledge_readiness_warning(
     if code not in installation_readiness.WARNING_CODES:
         raise HTTPException(status_code=422, detail={
             "code": "readiness_warning_unknown", "message": "This is not a readiness warning that can be acknowledged."})
+    # V1 review 1057: the reason is validated as typed, then kept, returned and audited only after the audit's own
+    # redaction, so a credential pasted into it is never stored or shown.
+    reason = _audit.sanitize_reason(reason)
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
         raise HTTPException(status_code=404, detail="GitHub scope not found")

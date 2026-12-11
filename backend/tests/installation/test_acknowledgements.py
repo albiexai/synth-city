@@ -1,5 +1,6 @@
 """#2073 (IH-4b-1, plan H3): readiness-warning acknowledgements through the mounted API and an isolated database."""
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -8,13 +9,14 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from app.api.v1.router import router
+from app.cli import doctor
 from app.config import settings
 from app.database import get_db
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, FactoryUser, InstallationAcknowledgement, TeamDirector, TeamGithubScope,
 )
 from app.services import principal
-from app.services.installation import acknowledgements, engine, readiness
+from app.services.installation import acknowledgements, checks, engine, layout, readiness
 from tests.users import test_users_api
 from tests.users.test_users_api import OPERATOR, refusal, seed_user
 
@@ -247,6 +249,75 @@ async def test_an_unknown_backup_check_never_holds_for_a_known_backup_warning(cl
                               json={"reason": "History unreadable for now."})).status_code == 200
     cache_with(monkeypatch, lambda now: result("services.backup_age", "warn", now))  # "No backup is recorded"
     assert (await warnings(user_store, scope.id))["services.backup_age"]["acknowledged"] is False
+
+
+def fake_credential_reason():
+    """A reason holding a credential-shaped value built from obviously fake parts; never a real value."""
+    marker = "".join(("FAKE", "ack", "marker")) + "0" * 16
+    return marker, f"Accepted after rotation; token={marker} was pasted by mistake."
+
+
+async def doctor_warnings(store, monkeypatch, tmp_path, scope_id, row):
+    # The doctor reads acknowledgements through the same loader as activation readiness; bind it to the test store.
+    real = acknowledgements.load_acknowledgements
+
+    async def load(_session, wanted):
+        async with store() as db:
+            return await real(db, wanted)
+
+    async def run(_ctx):
+        return [row]
+
+    monkeypatch.setattr(acknowledgements, "load_acknowledgements", load)
+    monkeypatch.setattr(layout, "DEDICATED_LAYOUT_PATH", tmp_path / "absent.toml")
+    monkeypatch.setattr(checks, "EXPECTED_CHECK_IDS", frozenset())
+    definition = SimpleNamespace(
+        id="fixture", modes=frozenset({"quick_start", "dedicated"}), area="fixture",
+        depends_on_fields=frozenset(), severity=lambda _ctx: "required", run=run,
+    )
+    report, _status = await doctor._run_doctor([definition], scope=scope_id)
+    return {entry["code"]: entry for entry in report["readiness"]["warnings"]}
+
+
+async def test_a_credential_in_a_reason_is_never_stored_returned_audited_or_shown(
+        client, user_store, monkeypatch, tmp_path):
+    # V1 review 1057: the reason is validated as typed, then redacted before it is stored, returned or audited.
+    director, scope = await seed_scope(user_store)
+    marker, typed = fake_credential_reason()
+    now = datetime.now(UTC)
+    row = result("resources.disk", "warn", now)
+    cache_with(monkeypatch, row)
+    response = await client.post(ack_path(scope.id, "resources.disk"), headers=acting(director.id),
+                                 json={"reason": typed})
+    assert response.status_code == 200
+    async with user_store() as db:
+        stored = (await db.scalars(select(InstallationAcknowledgement))).one().reason
+        audited = (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "installation.warning_acknowledged"))).one().sanitized_reason
+    shown = (await warnings(user_store, scope.id))["resources.disk"]["reason"]
+    doctored = (await doctor_warnings(user_store, monkeypatch, tmp_path, scope.id, row))["resources.disk"]["reason"]
+    for text in (stored, response.json()["reason"], audited, shown, doctored):
+        assert marker not in text
+        assert "[redacted]" in text and text.startswith("Accepted after rotation;")
+
+
+async def test_a_stored_raw_reason_is_redacted_when_shown(client, user_store, monkeypatch, tmp_path):
+    # A row written another way (or before the write path redacted) still never shows the credential.
+    _director, scope = await seed_scope(user_store)
+    marker, typed = fake_credential_reason()
+    now = datetime.now(UTC)
+    row = result("resources.disk", "warn", now)
+    cache_with(monkeypatch, row)
+    async with user_store.begin() as db:
+        db.add(InstallationAcknowledgement(
+            scope_id=scope.id, code="resources.disk", fingerprint=acknowledgements.current_fingerprint(row),
+            reason=typed, evidence={}, actor_kind="operator", actor_credential="session", actor_label="director",
+            acknowledged_at=now.replace(tzinfo=None)))
+    shown = (await warnings(user_store, scope.id))["resources.disk"]
+    doctored = (await doctor_warnings(user_store, monkeypatch, tmp_path, scope.id, row))["resources.disk"]
+    for entry in (shown, doctored):
+        assert entry["acknowledged"] is True
+        assert marker not in entry["reason"] and "[redacted]" in entry["reason"]
 
 
 async def test_a_deleted_or_removed_actor_is_never_shown_as_the_emergency_key(client, user_store, monkeypatch):
