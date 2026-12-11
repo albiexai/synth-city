@@ -16,13 +16,14 @@ import {
 } from "@/features/agent-teams/api";
 import { clearOperatorToken, setOperatorToken } from "@/features/agent-teams/operatorAuth";
 import { credentialHeaders, type DirectorCredential, storedCredential } from "@/lib/authHeaders";
-import { useDirectorCredential } from "@/features/auth/usePermissions";
+import { useDirectorCredential, usePermissions } from "@/features/auth/usePermissions";
 import { OperatorTokenDialog } from "@/features/agent-teams/AutonomyPanel";
 import { useOptionalProjectContext } from "@/contexts/ProjectContext";
 import type { AgentTeamPreset, AgentTeamPresetInput, AgentTeamLaunchPlan, AgentTeamSlotInput, RepositoryTestSuite, TeamGithubMergePolicy, TeamGithubScope } from "@/types/agentTeams";
 import { invalidTestSuites, normalizeTestSuites, sameTestSuites, TestSuiteEditor } from "../agent-teams/TestSuiteEditor";
 import { CharterField } from "./CharterField";
 import { charterTemplateValues, findUnresolved, type CharterRole } from "./charterTemplates";
+import { InstallationReadinessPanel, type InstallationAdvisories, type WarningAcknowledgement } from "./InstallationReadinessPanel";
 import { AUTO_MERGE_OWNER_REQUIREMENT, AUTO_MERGE_VERIFIER_REQUIREMENT, autoMergeSetupBlocker, VERIFIER_ROLE } from "./autoMergeReadiness";
 
 // A slot key maps to its route and, since #1309, its charter text. The Leader and verifier keys hold only a charter.
@@ -53,6 +54,14 @@ type Recovery = {
 } | null;
 type ScopeOverlap = { key: string; first: TeamGithubScope; second: TeamGithubScope; active: boolean };
 type UncertainLaunch = { slotIds: number[]; planHash: string } | null;
+type ReadinessObservation = {
+  sequence: number;
+  scopeId: number;
+  presetId: number;
+  intent: string;
+  credential: DirectorCredential;
+  advisories: InstallationAdvisories;
+};
 const initial: Draft = {
   owner: "", repo: "", path: "", dispatch: "albiex-synth-city-ready", design: "albiex-synth-city-design", baseRef: "origin/HEAD",
   authMode: "token", teamMode: "new", teamId: "", teamName: "", leaderName: "Leader", workerNames: "Worker",
@@ -212,6 +221,10 @@ function teamMatchesDraft(
 
 class SaveIntentChangedError extends Error {}
 
+function sameCredential(current: DirectorCredential | null, observed: DirectorCredential) {
+  return current?.kind === observed.kind && current.token === observed.token;
+}
+
 function isDefiniteCreateNonWrite(cause: unknown) {
   // Scoped to create requests only. The create-route transaction contract is
   // proven by test_create_route_400_after_partial_work_persists_nothing: a 400
@@ -247,6 +260,8 @@ export function RepositorySetupPage() {
   const [scopeOverlapAcks, setScopeOverlapAcks] = useState<string[]>([]);
   const [teamOverlapAcks, setTeamOverlapAcks] = useState<string[]>([]);
   const [activationReadiness, setActivationReadiness] = useState<string[]>([]);
+  const [installationReadiness, setInstallationReadiness] = useState<ReadinessObservation | null>(null);
+  const readinessSequence = useRef(0);
   const [teamActivationAck, setTeamActivationAck] = useState(false);
   const [slotRouting, setSlotRouting] = useState<Record<string, SlotRoute>>({});
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false);
@@ -265,6 +280,7 @@ export function RepositorySetupPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const directorCredential = useDirectorCredential();
+  const permissions = usePermissions();
   const inputKey = useMemo(() => normalized(draft), [draft]);
   const currentPreflight = preflight?.key === inputKey ? preflight.value : null;
   const currentKey = useRef(inputKey);
@@ -298,6 +314,12 @@ export function RepositorySetupPage() {
     onChange={(charter) => { setConfirmSave(false); setSlotRouting((current) => ({ ...current, [key]: { areaLabels: current[key]?.areaLabels ?? "", expertise: current[key]?.expertise ?? "", charter } })); }} />;
   const currentSaveIntent = useRef(saveIntentKey);
   currentSaveIntent.current = saveIntentKey;
+  const canReadAdvisories = permissions.mode !== "signed_out"
+    && (permissions.mode !== "session" || permissions.role === "admin");
+  const currentAdvisories = installationReadiness && installationReadiness.scopeId === scope?.id
+    && installationReadiness.presetId === team?.id && installationReadiness.intent === saveIntentKey
+    && canReadAdvisories && sameCredential(directorCredential, installationReadiness.credential)
+    ? installationReadiness : null;
   const liveLaunchSlots = useRef<number[]>([]);
   liveLaunchSlots.current = launchSlots;
 
@@ -305,13 +327,48 @@ export function RepositorySetupPage() {
     // Server-derived authenticated bindings. Hook sessions and spawn-only
     // plans are not readiness. The route names stale, ambiguous,
     // unauthenticated and wrong-member bindings as blockers.
-    const readiness = await apiClient<{
+    const sequence = ++readinessSequence.current;
+    setInstallationReadiness(null);
+    const readiness = await apiClient<Partial<InstallationAdvisories> & {
       status: string;
       blockers: Array<{ code: string; message: string }>;
     }>(`agent-teams/github-scopes/${currentScope.id}/activation-readiness`, {
       headers: credentialHeaders(credential),
     });
+    const { cache_state, would_block, warnings } = readiness;
+    if (cache_state && would_block && warnings && sequence === readinessSequence.current
+        && currentSaveIntent.current === saveIntentKey && sameCredential(storedCredential(), credential)) {
+      setInstallationReadiness({
+        sequence, scopeId: currentScope.id, presetId: currentScope.preset_id, intent: saveIntentKey,
+        credential, advisories: { cache_state, would_block, warnings },
+      });
+    }
     return readiness.blockers.map((blocker) => `${blocker.message} (${blocker.code})`);
+  }
+
+  async function acknowledgeInstallationWarning(observation: ReadinessObservation, code: string, reason: string) {
+    const isCurrent = () => observation.sequence === readinessSequence.current
+      && observation.intent === currentSaveIntent.current
+      && sameCredential(storedCredential(), observation.credential);
+    if (!isCurrent() || currentAdvisories !== observation || busy
+        || !permissions.canAct("team_director", observation.presetId)) {
+      throw new Error("Review the current activation before acknowledging a warning.");
+    }
+    const result = await apiClient<WarningAcknowledgement>(
+      `agent-teams/github-scopes/${observation.scopeId}/readiness-warnings/${encodeURIComponent(code)}/acknowledge`,
+      { method: "POST", headers: credentialHeaders(observation.credential), body: JSON.stringify({ reason }) },
+    );
+    if (result.code !== code || !result.acknowledged) {
+      throw new Error("The acknowledgement could not be confirmed. Review the current activation.");
+    }
+    if (!isCurrent()) return;
+    setInstallationReadiness((current) => current?.sequence === observation.sequence ? {
+      ...current,
+      advisories: {
+        ...current.advisories,
+        warnings: current.advisories.warnings.map((warning) => warning.code === code ? { ...warning, ...result } : warning),
+      },
+    } : current);
   }
 
   function applyActivationReview(fresh: { presets: AgentTeamPreset[]; scopes: TeamGithubScope[] }, freshTeam: AgentTeamPreset, freshScope: TeamGithubScope) {
@@ -442,6 +499,8 @@ export function RepositorySetupPage() {
     setScopeOverlapAcks([]);
     setTeamOverlapAcks([]);
     setActivationReadiness([]);
+    readinessSequence.current++;
+    setInstallationReadiness(null);
     setConfirmSave(false);
   };
   const matchingOverlap = useMemo(() => scopes.filter((item) =>
@@ -451,6 +510,8 @@ export function RepositorySetupPage() {
 
   async function checkPrerequisites() {
     setBusy(true); setError(""); setPreflight(null); setActivationSnapshot(null); setScopeOverlaps([]); setTeamOverlaps([]); setScopeOverlapAcks([]); setTeamOverlapAcks([]); setActivationReadiness([]); setTeamActivationAck(false);
+    readinessSequence.current++;
+    setInstallationReadiness(null);
     const checkedKey = inputKey;
     try {
       const value = await withOperatorToken((operatorToken) => apiClient<Preflight>("factory/setup-preflight", {
@@ -1052,6 +1113,13 @@ export function RepositorySetupPage() {
       <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate worker launch</h4>{team.slots.filter((slot) => slot.id === team.leader_slot_id && slot.enabled).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={includeLeader} onChange={(event) => { if (launchUncertain) return; setIncludeLeader(event.target.checked); setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />Include Leader {slot.display_name} in this reviewed launch plan</label>)}{team.slots.filter((slot) => slot.enabled && slot.id !== team.leader_slot_id).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={launchSlots.includes(slot.id)} onChange={(event) => { if (launchUncertain) return; setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />{slot.display_name} ({slot.provider})</label>)}<Button disabled={busy || launchUncertain || launchSlots.length === 0} onClick={() => void reviewLaunch()}>Review current launch plan</Button>{launchUncertain && <><p role="status">Launch outcome needs operator reconciliation. This flow will not repeat the launch request.</p><Button disabled={busy || !uncertainLaunch} onClick={() => void reconcileLaunch()}>Reconcile current sessions</Button>{launchReconciliationReady && <Button disabled={busy} onClick={() => { setLaunchUncertain(false); setUncertainLaunch(null); setLaunchReconciliationReady(false); setLaunchPlan(null); setError("Current sessions were reconciled. Review a new launch plan before any further launch action."); }}>Confirm reconciled sessions</Button>}</>}{launchPlan && <div className="rounded border p-3"><p>Plan {launchPlan.can_launch ? "ready" : "blocked"}: spawn {launchPlan.spawn_count}, reuse {launchPlan.reuse_count}, blocked {launchPlan.blocked_count}.</p>{launchPlan.items.map((item) => <p key={item.slot_id}>{item.slot_name}: {item.action}{item.reasons.length ? ` (${item.reasons.join(", ")})` : ""}</p>)}<Button disabled={busy || launchUncertain || !launchPlan.can_launch} onClick={() => void launchSelected()}>Launch reviewed slots</Button></div>}</section>
       <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate activation</h4><p>Run a current ready access and label check before activation. Overlap detection is advisory. It is not an atomic cross-scope ownership guarantee.</p><Button disabled={busy} onClick={() => void checkPrerequisites()}>Refresh access and label check</Button><Button disabled={busy || currentPreflight?.status !== "ready"} onClick={() => void reviewActivation()}>Review current activation and overlap</Button>{activationSnapshot && <div className="space-y-2 rounded border p-3"><p>Scopes affected or overlapping: {activationScopes.map((item) => `team ${item.preset_id}/scope ${item.id} (${item.repo_owner}/${item.repo_name}, ${item.dispatch_label})`).join(", ") || "none"}.</p>
       {activationReadiness.length > 0 && <div className="rounded border p-2" role="status"><p className="font-medium">Shared readiness blockers</p>{activationReadiness.map((item) => <p key={item} className="text-sm">{item}</p>)}</div>}
+      {currentAdvisories && <InstallationReadinessPanel
+        key={currentAdvisories.sequence}
+        advisories={currentAdvisories.advisories}
+        canAcknowledge={permissions.canAct("team_director", currentAdvisories.presetId)}
+        busy={busy}
+        onAcknowledge={(code, reason) => acknowledgeInstallationWarning(currentAdvisories, code, reason)}
+      />}
       {scopeOverlaps.length > 0 && <div className="space-y-1"><p className="font-medium">Scope activation overlaps</p>{scopeOverlaps.map((overlap) => <label key={overlap.key} className="flex gap-2 text-sm"><input type="checkbox" checked={scopeOverlapAcks.includes(overlap.key)} onChange={(e) => setScopeOverlapAcks((current) => e.target.checked ? [...current, overlap.key] : current.filter((key) => key !== overlap.key))} /><span>{overlap.active ? "Active collision" : "Prospective overlap"}: {overlapDescription(overlap)}. {overlapWarning}.</span></label>)}</div>}
       {teamOverlaps.length > 0 && <div className="space-y-1"><p className="font-medium">Team activation overlaps</p>{teamOverlaps.map((overlap) => <label key={overlap.key} className="flex gap-2 text-sm"><input type="checkbox" checked={teamOverlapAcks.includes(overlap.key)} onChange={(e) => setTeamOverlapAcks((current) => e.target.checked ? [...current, overlap.key] : current.filter((key) => key !== overlap.key))} /><span>{overlap.active ? "Active collision" : "Prospective overlap"}: {overlapDescription(overlap)}. {overlapWarning}.</span></label>)}</div>}
       {!team.autonomy_enabled && <><label className="flex gap-2 text-sm"><input type="checkbox" checked={teamActivationAck} onChange={(e) => setTeamActivationAck(e.target.checked)} />Enable team automation. This also resumes each listed enabled sibling scope.</label><Button disabled={busy || !teamActivationAck || teamOverlaps.some((item) => !teamOverlapAcks.includes(item.key)) || activationReadiness.length > 0} onClick={() => void activateTeam()}>Enable team automation</Button></>}<Button disabled={busy || !team.autonomy_enabled || scopeOverlaps.some((item) => !scopeOverlapAcks.includes(item.key)) || activationReadiness.length > 0} onClick={() => void activateScope()}>Enable this scope</Button></div>}</section>
