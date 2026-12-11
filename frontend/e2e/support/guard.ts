@@ -8,23 +8,18 @@ import { verifyInstance } from './instance-identity'
  * - a request to any origin other than the isolated instance;
  * - a repeated request (same method and URL) after a 4xx response.
  * A journey declares an expected status with `guard.expectStatus()`.
- * A sign-in journey alone may declare, with `guard.expectSigninRequired()`, the reads that answer 401 before anyone
- * has signed in; `guard.signedIn()` ends that phase (#2202).
  */
 
 type ExpectedStatus = { method: string; url: RegExp; status: number }
-type SigninRequired = { method: string; path: RegExp }
 
-// Each of these is a credential on its own (as in src/lib/api.ts). A request that carried one is never exempt as "not
-// signed in yet", and lane-f/signin.spec.ts counts them to check that a request carries at most one.
+// Each of these is a credential on its own (as in src/lib/api.ts). lane-f/signin.spec.ts counts them to check that a
+// request carries at most one.
 export const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-token', 'x-synth-city-session-token',
   'authorization', 'x-synth-city-terminal-token']
 
 export class Guard {
   readonly violations: string[] = []
   private readonly expected: ExpectedStatus[] = []
-  private readonly signinRequired: SigninRequired[] = []
-  private beforeSignin = true
   private readonly clientErrors = new Map<string, number>()
   private readonly origin: string
 
@@ -35,31 +30,6 @@ export class Guard {
   /** Declare that `method url` may answer `status`. A repeat after a 4xx still fails. */
   expectStatus(method: string, url: RegExp, status: number): void {
     this.expected.push({ method: method.toUpperCase(), url, status })
-  }
-
-  /**
-   * #2202, sign-in journeys only: until `signedIn()`, a 401 to `method` on a path (with its query) matching `path`, from
-   * a request that carried no credential, is how a factory with sign-in on answers a page that has not signed in yet.
-   * It is neither reported nor counted as a 4xx before a repeat. Any other status, route, method or credentialed
-   * request, and everything after `signedIn()`, is judged as usual.
-   */
-  expectSigninRequired(method: string, path: RegExp): void {
-    this.signinRequired.push({ method: method.toUpperCase(), path })
-  }
-
-  /** The journey has signed in: from now on every response is judged as usual. */
-  signedIn(): void {
-    this.beforeSignin = false
-  }
-
-  /** Whether a response is a declared "not signed in yet" 401 (see `expectSigninRequired`). */
-  private isSigninRequired(request: Request, status: number): boolean {
-    if (!this.beforeSignin || status !== 401) return false
-    const headers = request.headers()
-    if (CREDENTIAL_HEADERS.some(name => name in headers)) return false
-    const url = new URL(request.url())
-    const method = request.method().toUpperCase()
-    return this.signinRequired.some(e => e.method === method && e.path.test(`${url.pathname}${url.search}`))
   }
 
   /** Requests that answered 4xx, keyed by `METHOD path?query`. */
@@ -91,7 +61,6 @@ export class Guard {
     const request = response.request()
     const status = response.status()
     if (status < 400 || !this.isLocal(request.url())) return
-    if (this.isSigninRequired(request, status)) return
     const key = this.key(request)
     if (status < 500) this.clientErrors.set(key, status)
     if (!this.isExpected(request.method(), request.url(), status)) {

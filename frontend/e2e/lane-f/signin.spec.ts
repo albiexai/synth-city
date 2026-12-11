@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Page, Request } from '@playwright/test'
-import { CREDENTIAL_HEADERS, expect, test, type Guard } from '../support/guard'
+import { CREDENTIAL_HEADERS, expect, test } from '../support/guard'
 
 // #2202 (S2-d2): sign in with GitHub, see the Teams page and sign out, on a factory with sign-in on. GitHub is the
 // same-origin fake from #2200 (scripts/e2e/fake_github.py), so nothing leaves the instance.
@@ -76,25 +76,23 @@ function recordCredentials(page: Page): string[][] {
   return seen
 }
 
-// The app-wide reads (ProjectContext: projects and presets; ProviderContext: providers) start before anyone has
-// signed in, so a factory with sign-in on answers them 401 and they are read again after sign-in. A follow-up decides
-// whether they should wait; until then only these, credential-less and before sign-in, are declared (#2202).
-const READS_BEFORE_SIGNIN = /^\/api\/v1\/(projects|providers|agent-teams\/presets)$/
-
-async function signInAndOut(page: Page, guard: Guard, account: 'E2E Admin' | 'E2E Member', login: string, role: string) {
+async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', login: string, role: string) {
   const credentials = recordCredentials(page)
-  guard.expectSigninRequired('GET', READS_BEFORE_SIGNIN)
+  // #2221: the app-wide reads wait for a session, so nothing answers 401 before sign-in.
+  const refused: string[] = []
+  page.on('response', response => { if (response.status() === 401) refused.push(`${response.request().method()} ${new URL(response.url()).pathname}`) })
   // The sign-in page itself, as a page without a credential reaches it. (That redirect is covered in
   // tests/auth.test.tsx: an anonymous /teams load also sends page reads that this guard would refuse.)
   await page.goto('/sign-in?returnTo=%2Fteams')
+  await expect(page.getByRole('button', { name: 'Sign in with GitHub' })).toBeVisible()
+  await page.waitForLoadState('networkidle')
+  expect(refused, 'a request answered 401 before sign-in').toEqual([])
   await page.getByRole('button', { name: 'Sign in with GitHub' }).click()
   // The fake GitHub's account page, on the instance's own origin.
   await page.getByRole('link', { name: account }).click()
   await expect(page).toHaveURL(new RegExp(`^${origin}/teams$`))
   await expect(page.getByRole('heading', { name: 'Teams', exact: true })).toBeVisible()
   await expect(page.getByRole('group', { name: `Signed in as ${login}, ${role}` })).toBeVisible()
-  // Signed in: from here every response, sign-out included, is judged as usual.
-  guard.signedIn()
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page).toHaveURL(/\/sign-in$/)
   await expect(page.getByRole('heading', { name: 'Sign in to Albiex Synth City' })).toBeVisible()
@@ -103,18 +101,20 @@ async function signInAndOut(page: Page, guard: Guard, account: 'E2E Admin' | 'E2
   return credentials
 }
 
-test('@active sign in with GitHub, see the Teams page and sign out (an admin, desktop)', async ({ page, guard }) => {
+test('@active sign in with GitHub, see the Teams page and sign out (an admin, desktop)', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  const credentials = await signInAndOut(page, guard, 'E2E Admin', 'e2e-admin', 'admin')
+  const credentials = await signInAndOut(page, 'E2E Admin', 'e2e-admin', 'admin')
   expect(credentials.some(names => names.includes('x-synth-city-user-session')), 'the session was sent').toBe(true)
 })
 
 test('@active sign in with GitHub, see the Teams page and sign out (a member, 390 px)', async ({ page, guard }) => {
-  // A member is refused the launch options, an admin read, which the Teams page asks for whoever signs in. Which
-  // controls a member sees is step 3's work; the refusal is the server's answer here.
+  // A member is refused the launch options and the projects list, which are admin reads that the Teams page and the
+  // app-wide reads ask for whoever signs in (the reads wait for the session, #2221). Which controls a member sees is
+  // step 3's work; the refusal is the server's answer here.
   guard.expectStatus('GET', /\/api\/v1\/providers\/[a-z-]+\/launch-options$/, 403)
+  guard.expectStatus('GET', /\/api\/v1\/projects$/, 403)
   await page.setViewportSize({ width: 390, height: 844 })
-  await signInAndOut(page, guard, 'E2E Member', 'e2e-member', 'member')
+  await signInAndOut(page, 'E2E Member', 'e2e-member', 'member')
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
   expect(overflow).toBe(0)
 })
