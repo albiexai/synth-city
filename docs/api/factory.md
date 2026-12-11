@@ -1,22 +1,20 @@
 # Factory API
 
-These five observational routes return versioned Albiex Synth City factory work and repository observations. Availability depends on the installed version. Two more routes read the audit ledger and the delivery metrics, and one protected route records review acceptance declarations; see [Audit events and delivery metrics](#audit-events-and-delivery-metrics). One protected route checks repository setup prerequisites without writing; see [Setup preflight](#setup-preflight).
+The observational routes return versioned Albiex Synth City factory work and repository observations. Availability depends on the installed version. Two more routes read the audit ledger and the delivery metrics, and one protected route records review acceptance declarations. See [Audit events and delivery metrics](#audit-events-and-delivery-metrics). One protected route checks repository setup prerequisites without writing. See [Setup preflight](#setup-preflight).
 
 ## Route classification
 
-The classes below describe behavior and access, not the HTTP method. "Operator token" means the `X-Synth-City-Operator-Token` header. "Mail session" means an authenticated `X-Synth-City-Session-Token`.
-
-A route with **Operator token** access accepts only the operator token; a session token never opens it. A route that accepts both principals authenticates a non-empty session header first, also when both headers are sent. With no session header, or an empty one, it requires the operator token.
+The access column describes v4.5. With sign-in configured, send the user session for user, admin, or assigned Team Director authority. The emergency operator key is accepted where the bootstrap admin can act. An eligible Mail session uses its separate session header. For credentials, exceptions, and the complete route list, see the [v4.5 API authority inventory](/api/v4.5-authority).
 
 | Class | Route | Access | Behavior |
 | --- | --- | --- | --- |
-| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns` | None | Reads local records and a bounded scheduler observation |
-| Safe observation | GET `/api/v1/factory/metrics` | None | Reads ledger aggregates |
-| Protected observation | GET `/api/v1/factory/audit-events` | Operator token | Reads ledger history |
-| Protected observation | POST `/api/v1/factory/setup-preflight` | Operator token | Checks the checkout, GitHub access, labels, base branch and selected authentication presence; creates or changes no records |
-| Protected observation | GET `/api/v1/agent-teams/github-work-items/{item_id}/scope-revisions` | Operator token, or a Mail session of the same team | Reads revision history; private commands only for the operator or the matched current owner |
-| Protected declaration | POST `/api/v1/factory/review-acceptances` | Operator token | Records one audit declaration; never changes work state, approvals, merges, retries, leases or counters |
-| Protected mutation | POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Operator token, or the Mail session of the current Leader under the conditions below | Resets the item for retry after current state and eligibility checks |
+| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns` | User read authority with sign-in on | Reads local records and a bounded scheduler observation |
+| Safe observation | GET `/api/v1/factory/metrics` | User read authority with sign-in on | Reads ledger aggregates |
+| Protected observation | GET `/api/v1/factory/audit-events` | User read authority with sign-in on. Members supply a team filter. Operator key with sign-in off. | Reads ledger history |
+| Protected observation | POST `/api/v1/factory/setup-preflight` | Admin | Checks the checkout, GitHub access, labels, base branch and selected authentication presence. It creates or changes no records |
+| Protected observation | GET `/api/v1/agent-teams/github-work-items/{item_id}/scope-revisions` | User, eligible same-team Mail session, or an eligible bound external actor with sign-in on. Operator key or eligible same-team Mail session with sign-in off. | Reads revision history. Private fields are redacted for members and external actors. Private commands require admin, operator, or the matching current Mail owner. |
+| Protected declaration | POST `/api/v1/factory/review-acceptances` | Admin | Records one audit declaration; never changes work state, approvals, merges, retries, leases or counters |
+| Protected mutation | POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Assigned Team Director, operator key, or the Mail session of the current Leader under the conditions below | Resets the item for retry after current state and eligibility checks |
 
 A Mail session for retry qualifies only when all of these are true:
 
@@ -26,7 +24,7 @@ A Mail session for retry qualifies only when all of these are true:
 
 Otherwise the route returns 403 `current_leader_required`. Other team and recovery routes are in the [Agent Teams API](/api/agent-teams).
 
-All paths below begin with `/api/v1/factory`. These GET routes read local factory records and a bounded scheduler observation. They do not dispatch, claim a lease, send or acknowledge Mail, launch a provider, change the active project, or fetch GitHub issues. They have no operator/session authentication dependency in this source. Protected recovery reads and mutations have their own authentication and state checks.
+All paths below begin with `/api/v1/factory`. These GET routes read local factory records and a bounded scheduler observation. They do not dispatch, claim a lease, send or acknowledge Mail, launch a provider, change the active project, or fetch GitHub issues. With sign-in on, these observations require user read authority. With sign-in off, the listed observations and metrics have no credential requirement. Recovery reads and mutations apply the authority and state checks in the table above.
 
 | Method and path | Response |
 | --- | --- |
@@ -92,7 +90,7 @@ Work detail includes `initial_path_comparison` when a complete first-plan compar
 
 Finished counts describe tracking state, not measured delivery success or human acceptance. Operator-requested escalation remains attention and does not prove that the operating-system process stopped or that a terminal delivery outcome occurred. Authoritative manual and issue-update retry rules remain intact.
 
-An action has `name`, `state`, `block_code`, `reason` and `required_actor`. Retry uses the existing retry predicate; it can be blocked by active continuation authority, pending approval or a preserved PR. The other five remedies report unknown eligibility in this API. A configured continuation flag is not permission to resume a prepared attempt. No action observation authorizes its viewer: protected mutations check the current principal and state again. Retry accepts the configured operator or an eligible authenticated current-Leader MCP session. Protected revision history also checks its caller and limits private commands by principal. Agent decisions and human PR review remain separate.
+An action has `name`, `state`, `block_code`, `reason` and `required_actor`. Retry can be blocked by active continuation authority, pending approval or a preserved PR. The other five remedies report unknown eligibility in this API. A configured continuation flag is not permission to resume a prepared attempt. Protected mutations check the current principal and state again. Retry accepts an assigned Team Director, the configured operator key, or an eligible current-Leader MCP session. Protected revision history also checks its caller and limits private commands by principal. Agent decisions and human PR review remain separate.
 
 Session state can be bound, offline, ambiguous or unknown. Only a verified association provides a concrete team/slot/member/MCP-session target. Nullable Mail or offline launch hints identify context, not an instruction to send, claim or launch.
 
@@ -245,10 +243,10 @@ These two GET routes read the observation ledger. They never fetch GitHub facts 
 
 | Method and path | Authentication | Parameters |
 | --- | --- | --- |
-| GET `/audit-events` | Operator token header `X-Synth-City-Operator-Token` | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id` |
-| GET `/metrics` | None | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
+| GET `/audit-events` | User read authority with sign-in on. Members supply a team filter. Operator key with sign-in off. | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id` |
+| GET `/metrics` | User read authority with sign-in on | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
 
-Audit events accept pagination and context filters, without a time window. Metrics accept a time window and context filters, without pagination. Agent session tokens do not authorize audit reads. A missing backend operator token returns 503; a missing or invalid header returns 401.
+Audit events accept pagination and context filters, without a time window. Metrics accept a time window and context filters, without pagination. Agent session tokens do not authorize audit reads. With sign-in on, audit reads return 401 for a missing or invalid credential and 403 if a member omits the team filter. With sign-in off, an unconfigured operator key returns 503 and a missing or invalid operator header returns 401.
 
 An audit page has `items`, `total`, `page`, `page_size`, the applied keys and `snapshot_labels` (the observed snapshot keys in the page). Each item has its kind, source, record kind, fact source and fact time, actor kind and reference, live links and context keys, a typed safe `context_snapshot`, a sanitized reason, allowlisted before and after values, and the action, delivery and completion outcomes. Member and session IDs, operation identities and replay keys are not returned. `live_links_available` is false when every live link was removed by deletion.
 
@@ -258,7 +256,7 @@ A metrics window has `window_start`, `window_end`, `filter_scope`, `counting_uni
 
 ### Review acceptance declarations
 
-POST `/review-acceptances` records one review acceptance from a trusted source. It needs the operator token header `X-Synth-City-Operator-Token`. It is observational: it never changes work state, approvals, merges, retries, leases or counters.
+POST `/review-acceptances` records one review acceptance from a trusted source. It requires admin authority through an admin session or the emergency operator key. It is observational: it never changes work state, approvals, merges, retries, leases or counters.
 
 | Field | Rule |
 | --- | --- |
@@ -279,13 +277,13 @@ Responses:
 - 201 with `event_id`, `operation_id`, `counted` and `delivery_established` when the declaration is recorded.
 - 200 with the stored result for an exact replay.
 - 409 with `refusal` when the declaration does not bind: `attempt_unrelated`, `artifact_unrelated`, `version_changed`, `version_unrelated`, `work_item_not_found` or `replay_conflict`. The refusal is recorded as a rejected event.
-- 422 for a field that breaks the contract, and 401 or 503 for the operator token, with no write.
+- 422 for a field that breaks the contract. Authority refusals return 401, 403, or 503, with no write.
 
 An accepted, independent, human declaration for a design item also records delivery of that exact version. The recording credential is stored as the recording actor, separate from the reviewer.
 
 ## Setup preflight
 
-POST `/api/v1/factory/setup-preflight` checks repository setup prerequisites for guided configuration. It needs the operator token header `X-Synth-City-Operator-Token`. It is an observation: it creates or changes no records, creates no labels and starts no issue intake. It reads the local checkout and GitHub.
+POST `/api/v1/factory/setup-preflight` checks repository setup prerequisites for guided configuration. It requires admin authority through an admin session or the emergency operator key. It is an observation: it creates or changes no records, creates no labels and starts no issue intake. It reads the local checkout and GitHub.
 
 | Request field | Rule |
 | --- | --- |
@@ -303,4 +301,4 @@ The response has:
 - `configuration_presence`: allowlisted setting names mapped to `true` or `false` only. It never contains values, key-file paths, hashes or raw environment output.
 - `host_guidance`: static host-procedure steps.
 
-A `ready` result describes this observation only. It does not verify model access or credential validity for later work. Activation in the guided flow needs a fresh `ready` result. A missing or invalid operator token is refused before any check runs.
+A `ready` result describes this observation only. It does not verify model access or credential validity for later work. Activation in the guided flow needs a fresh `ready` result. The route checks admin authority before running its observations.

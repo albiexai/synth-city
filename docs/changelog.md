@@ -9,9 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [4.5.0]
 
-- **Factory users and team Directors.** The operator key resolves to the bootstrap admin, and new operator audit events record the acting user. Terminal writes on both bridges require an admin, including interactive tickets, paste and session termination. Team Directors and members can watch terminals read-only. Human sign-in follows in a later step (#1961, #2082).
+### Multi-user
+
+- Admins can admit GitHub accounts, manage admins and members, and assign team Directors. The team page identifies the creator and Directors. Guards protect the bootstrap admin, the last admin and the last Director of each team. [#2081](https://github.com/albiexai/synth-city/issues/2081), [#2090](https://github.com/albiexai/synth-city/issues/2090), [#2093](https://github.com/albiexai/synth-city/issues/2093)
+- GitHub browser and device sign-in use revocable sessions and pin the account by GitHub user ID. The emergency operator key can claim or unlink the bootstrap admin. [#2083](https://github.com/albiexai/synth-city/issues/2083), [#2084](https://github.com/albiexai/synth-city/issues/2084), [#2085](https://github.com/albiexai/synth-city/issues/2085), [#2088](https://github.com/albiexai/synth-city/issues/2088)
+- Reads and actions use the current user, role and team assignment. The web app waits for sign-in before protected reads and updates its session and permissions after relevant refusals. Terminal viewing uses discovered sessions and scoped tickets. [#2086](https://github.com/albiexai/synth-city/issues/2086), [#2087](https://github.com/albiexai/synth-city/issues/2087), [#2191](https://github.com/albiexai/synth-city/issues/2191), [#2214](https://github.com/albiexai/synth-city/issues/2214), [#2219](https://github.com/albiexai/synth-city/issues/2219), [#2221](https://github.com/albiexai/synth-city/issues/2221), [#2258](https://github.com/albiexai/synth-city/issues/2258)
+- The docs cover [users and Directors](https://github.com/albiexai/synth-city/blob/release/v4.5/docs/guide/users-and-team-directors.md), [API authority](https://github.com/albiexai/synth-city/blob/release/v4.5/docs/api/v4.5-authority.md), and [refusal codes](https://github.com/albiexai/synth-city/blob/release/v4.5/docs/reference/v4.5-refusals.md). [#2208](https://github.com/albiexai/synth-city/issues/2208), [#2210](https://github.com/albiexai/synth-city/issues/2210)
+
+### Installation health
+
+- Use `synth-city doctor` or the [Installation page guide](https://github.com/albiexai/synth-city/blob/release/v4.5/docs/guide/installation-health.md) to check the machine, repository, harnesses, team, and sign-in setup. Settings in force shows effective settings and flags those that require a restart. [#2068](https://github.com/albiexai/synth-city/issues/2068), [#2069](https://github.com/albiexai/synth-city/issues/2069), [#2070](https://github.com/albiexai/synth-city/issues/2070), [#2072](https://github.com/albiexai/synth-city/issues/2072), [#2074](https://github.com/albiexai/synth-city/issues/2074), [#2075](https://github.com/albiexai/synth-city/issues/2075), [#2209](https://github.com/albiexai/synth-city/issues/2209)
+- Health and activation readiness surface required findings and warnings. Directors can acknowledge eligible warnings with a reason. Admins can preview and run registered fixes, including refreshing checks and rechecking scope readiness. [#2071](https://github.com/albiexai/synth-city/issues/2071), [#2073](https://github.com/albiexai/synth-city/issues/2073), [#2227](https://github.com/albiexai/synth-city/issues/2227), [#2228](https://github.com/albiexai/synth-city/issues/2228), [#2229](https://github.com/albiexai/synth-city/issues/2229), [#2242](https://github.com/albiexai/synth-city/issues/2242)
+
+### Navigation
+
+- The sidebar groups Teams, Insights, Harnesses and Agent Mail, keeps recent pages, and offers a collapsed menu. Press Ctrl+K to switch pages. [#2169](https://github.com/albiexai/synth-city/issues/2169), [#2170](https://github.com/albiexai/synth-city/issues/2170), [#2171](https://github.com/albiexai/synth-city/issues/2171)
+- The sign-in and readiness interfaces fit narrow screens, and the Directors panel keeps assignment actions in a predictable order. [#2206](https://github.com/albiexai/synth-city/issues/2206), [#2249](https://github.com/albiexai/synth-city/issues/2249), [#2255](https://github.com/albiexai/synth-city/issues/2255)
+
+### Agent Mail
+
+- Browser Mail acts within the signed-in user's authority. A bound Supervisor's external actor sees its current teams and can send within that binding. Refusals for out-of-scope sends omit recipient details. [#2194](https://github.com/albiexai/synth-city/issues/2194), [#2201](https://github.com/albiexai/synth-city/issues/2201), [#2212](https://github.com/albiexai/synth-city/issues/2212)
+- Native wake observations refresh from live, bound sessions. Installation checks report harness-specific Mail setup, and the CLI can install the Mail integration for supported harnesses. [#2070](https://github.com/albiexai/synth-city/issues/2070), [#2108](https://github.com/albiexai/synth-city/issues/2108), [#2154](https://github.com/albiexai/synth-city/issues/2154)
+
+### Fixes
+
+- GitHub secondary rate limits without a Retry-After header still enter the rate-limit path. Rejected browser verification codes report a sign-in code the UI can act on. [#2253](https://github.com/albiexai/synth-city/issues/2253), [#2185](https://github.com/albiexai/synth-city/issues/2185)
+- The Users page can open the account that already owns a login, and the Directors panel labels a Director's self-removal action. [#2235](https://github.com/albiexai/synth-city/issues/2235), [#2238](https://github.com/albiexai/synth-city/issues/2238), [#2240](https://github.com/albiexai/synth-city/issues/2240)
+- Campaign retrospectives retain incomplete check evidence and correctly aggregate check time and file-change values. [#1581](https://github.com/albiexai/synth-city/issues/1581), [#2113](https://github.com/albiexai/synth-city/issues/2113), [#2114](https://github.com/albiexai/synth-city/issues/2114), [#2115](https://github.com/albiexai/synth-city/issues/2115)
+- A recovery merge's work-remaining block points to the landed source head. [#2024](https://github.com/albiexai/synth-city/issues/2024)
 
 ## [4.4.4] - 2026-12-05
 

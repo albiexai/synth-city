@@ -125,4 +125,4 @@ Use the emergency key for initial setup, the bootstrap claim, or when GitHub is 
 | `operator_global_forbidden` | Choose a broadcast audience within the sender's allowed scope. |
 | `Missing bearer token`, `Invalid bearer token`, `external_agent_mail_rate_limited` | Refresh the tab's Mail identity or ask the operator to check the tool credential. For a rate limit, wait for the requested interval. |
 
-The full v4.5 refusal reference is pending. [Follow the D3 refusal-code reference issue](https://github.com/albiexai/synth-city/issues/2210).
+For the HTTP status, cause, and next step for each changed refusal, see the [v4.5 refusal reference](/reference/v4.5-refusals). The [API authority inventory](/api/v4.5-authority) lists the required credentials by method and path.
