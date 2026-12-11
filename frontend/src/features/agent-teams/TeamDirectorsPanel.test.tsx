@@ -195,15 +195,15 @@ it('test_remove_director_confirms_then_calls_api', async () => {
 })
 
 it.each([
-  ['session', 2, 'Remove yourself', 'Remove yourself'],
-  ['session', null, 'Remove mpatel as a Director', 'Remove'],
-  ['emergency_key', 2, 'Remove mpatel as a Director', 'Remove'],
-  ['signin_off', 2, 'Remove mpatel as a Director', 'Remove'],
+  ['session', 2, /^Remove yourself$/, 'Remove yourself'],
+  ['session', null, /^Remove mpatel as a Director$/, 'Remove'],
+  ['emergency_key', 2, /^Remove mpatel as a Director$/, 'Remove'],
+  ['signin_off', 2, /^Remove mpatel as a Director$/, 'Remove'],
 ] as const)('labels the matching row only for a signed-in identity (%s, %s)', async (mode, userId, name, label) => {
   Object.assign(auth, { mode, userId })
   serve()
   show()
-  const button = await panel().findByRole('button', { name, exact: true })
+  const button = await panel().findByRole('button', { name })
   expect(button.textContent).toBe(label)
 })
 
@@ -211,7 +211,7 @@ it('test_last_director_refusal_shown and keeps the assignment', async () => {
   const calls = serve({ created_by_user_id: 2, directors: [director(2, 'M Patel')] }, (call) =>
     call.method === 'DELETE' ? json({ detail: { code: 'last_team_director' } }, 409) : undefined)
   const { actor } = show()
-  await actor.click(await panel().findByRole('button', { name: 'Remove yourself', exact: true }))
+  await actor.click(await panel().findByRole('button', { name: /^Remove yourself$/ }))
   const dialog = within(screen.getByRole('dialog', { name: 'Remove yourself as a Director?' }))
   expect(writes(calls)).toHaveLength(0)
   await actor.click(dialog.getByRole('button', { name: 'Remove myself' }))
