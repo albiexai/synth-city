@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Permissions } from "@/features/auth/usePermissions";
 
 const mocks = vi.hoisted(() => ({
   apiClient: vi.fn(),
@@ -18,6 +19,9 @@ const mocks = vi.hoisted(() => ({
   getOperatorToken: vi.fn<() => string | null>(() => "synthetic-operator"),
   setOperatorToken: vi.fn(),
   clearOperatorToken: vi.fn(),
+  permissions: {
+    mode: "signin_off", role: null, canAct: vi.fn(() => true), whyNot: () => null, refresh: async () => {},
+  } as Permissions,
   ApiHttpError: class ApiHttpError extends Error {
     status: number;
     constructor(message: string, status: number) {
@@ -33,6 +37,10 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   ApiHttpError: mocks.ApiHttpError,
 }));
 vi.mock("@/contexts/ProjectContext", () => ({ useOptionalProjectContext: () => ({ projects: mocks.projects }) }));
+vi.mock("@/features/auth/usePermissions", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/features/auth/usePermissions")>(),
+  usePermissions: () => mocks.permissions,
+}));
 vi.mock("@/features/agent-teams/operatorAuth", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/features/agent-teams/operatorAuth")>(),
   getOperatorToken: mocks.getOperatorToken,
@@ -61,6 +69,9 @@ describe("guided repository setup", () => {
     sessionStorage.clear();
     vi.clearAllMocks();
     mocks.projects = [];
+    mocks.permissions.mode = "signin_off";
+    mocks.permissions.role = null;
+    vi.mocked(mocks.permissions.canAct).mockReturnValue(true);
     mocks.getOperatorToken.mockReturnValue("synthetic-operator");
     mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
     mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
@@ -561,6 +572,133 @@ describe("guided repository setup", () => {
     await screen.findByText(/Saved configuration/);
   }
 
+  it.each(["Director", "new observation", "changed credential", "admin without directorship", "member Director"] as const)(
+    "binds installation warning acknowledgement to the authorized current review (%s)", async (variant) => {
+      const observedAt = "2026-12-10T18:02:00Z";
+      const warningCode = "services.backup_age";
+      const savedScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
+      const acknowledgement = {
+        code: warningCode, acknowledged: true, acknowledged_by: "Fixture Director",
+        acknowledged_at: observedAt, reason: "<b>Server-returned reason</b>",
+      };
+      let finish!: (value: typeof acknowledgement) => void;
+      const pending = new Promise<typeof acknowledgement>((resolve) => { finish = resolve; });
+      let reads = 0;
+      setUserSession("synthetic-readiness-admin");
+      mocks.permissions.mode = "session";
+      mocks.permissions.role = variant === "member Director" ? "member" : "admin";
+      vi.mocked(mocks.permissions.canAct).mockImplementation((holder, presetId) =>
+        holder === "team_director" && presetId === 12 && variant !== "admin without directorship");
+      mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [teamFixture(true)] });
+      mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [savedScope] });
+      mocks.apiClient.mockImplementation((endpoint: string) => {
+        if (endpoint === "factory/setup-preflight") return Promise.resolve({ status: "ready", observed_at: observedAt, checks: {} });
+        if (endpoint === "agent-teams/github-scopes/55/activation-readiness") return Promise.resolve({
+          status: "ready", observed_at: observedAt, blockers: [], cache_state: "fresh",
+          would_block: [{ code: "github.ci_on_base", state: "fail", summary: "CI should run on the base", checked_at: null }],
+          warnings: [{
+            ...acknowledgement, state: "warn", checked_at: null, acknowledged: false, reason: null,
+            summary: reads++ === 0 ? "Backup is overdue" : "Backup needs another check",
+          }],
+        });
+        if (endpoint === `agent-teams/github-scopes/55/readiness-warnings/${warningCode}/acknowledge`) return pending;
+        throw new Error(`Unexpected fixture endpoint: ${endpoint}`);
+      });
+      const app = <MemoryRouter><RepositorySetupPage /></MemoryRouter>;
+      const view = render(app);
+      await runDraftToSavedSetupWithExistingTeam(12);
+      fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+      await waitFor(() => expect(mocks.apiClient).toHaveBeenCalledWith(
+        "agent-teams/github-scopes/55/activation-readiness",
+        expect.objectContaining({ headers: { "X-Synth-City-User-Session": "synthetic-readiness-admin" } }),
+      ));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Enable this scope" })).toBeEnabled());
+      if (variant === "member Director") {
+        expect(screen.queryByText("Backup is overdue")).not.toBeInTheDocument();
+        return;
+      }
+
+      expect(await screen.findByText("CI should run on the base")).toBeVisible();
+      const open = screen.getByRole("button", { name: "Acknowledge Backup is overdue" });
+      if (variant === "admin without directorship") {
+        expect(open).toBeDisabled();
+        expect(screen.getAllByText(/Only a Director of this team/)).toHaveLength(1);
+        fireEvent.click(open);
+        expect(screen.queryByRole("textbox", { name: /Why is this acceptable/ })).not.toBeInTheDocument();
+        return;
+      }
+
+      fireEvent.click(open);
+      const form = screen.getByRole("form", { name: "Acknowledge Backup is overdue" });
+      fireEvent.change(within(form).getByRole("textbox"), { target: { value: "  An operator reason  " } });
+      fireEvent.click(within(form).getByRole("button", { name: "Acknowledge" }));
+      expect(mocks.apiClient).toHaveBeenCalledWith(
+        `agent-teams/github-scopes/55/readiness-warnings/${warningCode}/acknowledge`,
+        { method: "POST", headers: { "X-Synth-City-User-Session": "synthetic-readiness-admin" }, body: JSON.stringify({ reason: "An operator reason" }) },
+      );
+      if (variant === "new observation") {
+        fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+        expect(await screen.findByText("Backup needs another check")).toBeVisible();
+      } else if (variant === "changed credential") {
+        setUserSession("another-synthetic-readiness-admin");
+        view.rerender(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+        expect(screen.queryByText("Backup is overdue")).not.toBeInTheDocument();
+      }
+      await act(async () => { finish(acknowledgement); await pending; });
+      if (variant === "Director") {
+        expect(await screen.findByText(acknowledgement.reason)).toBeVisible();
+        expect(screen.getByText(/Acknowledged by Fixture Director/)).toBeVisible();
+      } else {
+        expect(screen.queryByText(acknowledgement.reason)).not.toBeInTheDocument();
+      }
+      expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
+      expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["changed saved scope", "configuration read refused"] as const)(
+    "clears stale installation advisories when renewed activation review fails (%s)", async (failure) => {
+      const observedAt = "2026-12-10T18:02:00Z";
+      const originalScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
+      let savedScope = originalScope;
+      mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [teamFixture(true)] });
+      mocks.fetchTeamGithubScopes.mockImplementation(async () => ({ scopes: [savedScope] }));
+      mocks.apiClient.mockImplementation((endpoint: string) => {
+        if (endpoint === "factory/setup-preflight") return Promise.resolve({ status: "ready", observed_at: observedAt, checks: {} });
+        if (endpoint === "agent-teams/github-scopes/55/activation-readiness") return Promise.resolve({
+          status: "ready", observed_at: observedAt, blockers: [], cache_state: "fresh", would_block: [],
+          warnings: [{
+            code: "services.backup_age", summary: "Backup is overdue", state: "warn", checked_at: null,
+            acknowledged: false, acknowledged_by: null, acknowledged_at: null, reason: null,
+          }],
+        });
+        throw new Error(`Unexpected fixture endpoint: ${endpoint}`);
+      });
+      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+      await runDraftToSavedSetupWithExistingTeam(12);
+
+      const review = screen.getByRole("button", { name: "Review current activation and overlap" });
+      fireEvent.click(review);
+      fireEvent.click(await screen.findByRole("button", { name: "Acknowledge Backup is overdue" }));
+      expect(screen.getByRole("form", { name: "Acknowledge Backup is overdue" })).toBeVisible();
+      if (failure === "changed saved scope") {
+        savedScope = { ...originalScope, repo_name: "a-different-repository" };
+      } else {
+        mocks.fetchConfigurationObservation.mockRejectedValueOnce(new Error("Configuration could not be refreshed."));
+      }
+
+      fireEvent.click(review);
+      expect(await screen.findByRole("alert")).toHaveTextContent(failure === "changed saved scope"
+        ? "The selected scope changed or no longer matches this draft."
+        : "Configuration could not be refreshed.");
+      expect(screen.queryByRole("region", { name: "Warnings" })).not.toBeInTheDocument();
+      expect(screen.queryByText("Backup is overdue")).not.toBeInTheDocument();
+      expect(screen.queryByRole("form", { name: "Acknowledge Backup is overdue" })).not.toBeInTheDocument();
+      expect(mocks.apiClient.mock.calls.filter(([endpoint]) => endpoint.endsWith("/activation-readiness"))).toHaveLength(1);
+      expect(mocks.apiClient.mock.calls.some(([endpoint]) => endpoint.includes("/readiness-warnings/"))).toBe(false);
+    },
+  );
+
   // invariant
   it("shows an external collision for a scope resumed by team activation and requires acknowledgement", async () => {
     const team = teamFixture(false);
@@ -639,7 +777,9 @@ describe("guided repository setup", () => {
     fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
     fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
     fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+    const continueButton = screen.getByRole("button", { name: "Continue to configuration" });
+    await waitFor(() => expect(continueButton).toBeEnabled());
+    fireEvent.click(continueButton);
     fireEvent.change(screen.getByLabelText("Team setup"), { target: { value: "existing" } });
     fireEvent.change(screen.getByLabelText("Team"), { target: { value: String(teamId) } });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
