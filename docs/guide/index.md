@@ -45,6 +45,7 @@ Repository setup uses a guided, observation-only access and label check. Leader 
 - [Supervised factory playbook](./supervised-factory-playbook.md) — delegate a backlog, provision a team, supervise delivery, review fixes and maintain the factory.
 - [Supervisor guide](./supervisor-guide.md) — run a check-in and a merge audit, split an issue, upgrade the factory and recover an item, with the supported scripts.
 - [Installation](/guide/installation)
+- [Installation health](/guide/installation-health) — run `synth-city doctor`, inspect the Installation page and Settings in force, and resolve check findings.
 - [Quick Start](/guide/quick-start)
 - [Users and team Directors](/guide/users-and-team-directors) — sign in, check who can act, and resolve refusals.
 - [Factory API](/api/factory)
