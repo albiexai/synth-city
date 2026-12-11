@@ -8,7 +8,7 @@ import {
 } from '../src/features/auth/usePermissions'
 import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import {
-  apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, setSigninEnabled,
+  apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, setSigninEnabled, signedIn,
 } from '../src/lib/api'
 import { clearUserSession, getUserSession as getUserSessionNow, setUserSession } from '../src/lib/authHeaders'
 
@@ -350,6 +350,21 @@ describe('only the current permission result is published (V1 review 1038)', () 
     expect(meReads().map((request) => request.headers[sessionHeader])).toEqual(['sess-1', 'sess-2'])
   })
 
+  it('replacing a session whose identity has loaded makes it unknown until the new read answers (V2 review 1039)', async () => {
+    const newAnswer = held<{ body: unknown }>()
+    setUserSession('sess-a')
+    fakeFetch(on, (headers) => (headers[sessionHeader] === 'sess-a' ? identity('member', [7])() : newAnswer.promise))
+    renderProvider()
+    await waitFor(() => expect(current.role).toBe('member'))
+    expect(current.canAct('admin')).toBe(false)
+    signedIn('sess-b')
+    act(() => { refreshCredentials() })
+    expect(current.role).toBeNull()
+    expect(allAllowed()).toBe(true)
+    newAnswer.release(identity('admin', [7])())
+    await waitFor(() => expect(current.role).toBe('admin'))
+  })
+
   it('replacing the key with another key reads the identity again for the new key', async () => {
     setOperatorToken('key-1')
     fakeFetch(on, identity('admin', 'all', 'emergency_key'))
@@ -370,6 +385,16 @@ describe('a refresh never repeats its own 403 (V1 review 1038)', () => {
     await settle()
     expect(meReads()).toHaveLength(1)
     expect(current.canAct('admin')).toBe(true)
+  })
+
+  it('a 403 on the refresh\'s own status read ends after that round (V2 review 1039)', async () => {
+    setUserSession('sess-1')
+    fakeFetch(() => ({ status: 403, body: { detail: { code: 'admin_required' } } }), identity('member', [7]))
+    renderProvider()
+    await waitFor(() => expect(statusReads()).toHaveLength(1))
+    await settle()
+    expect(statusReads()).toHaveLength(1)
+    expect(allAllowed()).toBe(true)
   })
 
   it('an unrelated 403 during a refresh is still answered by one more refresh', async () => {
