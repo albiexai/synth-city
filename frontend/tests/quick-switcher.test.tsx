@@ -56,8 +56,9 @@ afterEach(() => { cleanup(); resetFactoryReads(); vi.restoreAllMocks(); vi.unstu
 
 describe('quick switcher', () => {
   it('every route is reachable or excluded with a reason', () => {
+    const adminViewer = { role: 'admin' as const }
     const entries = [
-      ...pageEntries(viewer, providerIds), ...teamEntries(viewer, TEAMS), ...campaignEntries(viewer, CAMPAIGNS), ...workEntries(viewer, WORK),
+      ...pageEntries(adminViewer, providerIds), ...teamEntries(viewer, TEAMS), ...campaignEntries(viewer, CAMPAIGNS), ...workEntries(viewer, WORK),
     ].map((entry) => entry.href.split('?')[0])
     const excluded = new Map(SWITCHER_EXCLUDED_ROUTES.map(({ route, reason }) => [route, reason]))
     const missing = featureMap.routes.map((route) => route.key).filter((route) => {
