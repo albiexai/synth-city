@@ -7,6 +7,7 @@ import { ProviderProvider } from '@/contexts/ProviderContext'
 import { resetProviderOperations } from '@/hooks/useProviders'
 import type { AgentProviderId, AgentProviderStatus, ProviderOperations } from '@/types/providers'
 import { providerOperationKeys } from '@/types/providers'
+import { answeringAuthStatus } from '../../../tests/helpers/authStatus'
 import { HarnessesPage } from './HarnessesPage'
 
 const providerIds: AgentProviderId[] = ['claude-code', 'codex-cli', 'copilot-cli', 'pi-cli', 'muse-cli']
@@ -59,14 +60,14 @@ function json(body: unknown, status = 200) {
 
 function stubApi(catalogs: Partial<Record<AgentProviderId, ProviderOperations>>) {
   const providers = providerIds.map(providerStatus)
-  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+  vi.stubGlobal('fetch', answeringAuthStatus(vi.fn(async (input: string) => {
     const { pathname } = new URL(input, 'http://localhost')
     if (pathname.endsWith('/providers')) return json({ providers, count: providers.length })
     const match = /\/providers\/([^/]+)\/operations$/.exec(pathname)
     const catalog = match ? catalogs[match[1] as AgentProviderId] : undefined
     if (catalog) return json(catalog)
     return json({ detail: 'not stubbed' }, 404)
-  }))
+  })))
 }
 
 const statusWords = ['Not found', 'Needs setup', 'Not checked yet', 'Ready'] as const
@@ -151,14 +152,14 @@ describe('harness status on the list and on each page', () => {
     try {
       let observed = false
       const providers = providerIds.map(providerStatus)
-      vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      vi.stubGlobal('fetch', answeringAuthStatus(vi.fn(async (input: string) => {
         const { pathname } = new URL(input, 'http://localhost')
         if (pathname.endsWith('/providers')) return json({ providers, count: providers.length })
         if (pathname.endsWith('/claude-code/operations')) {
           return json(observed ? operatingCatalog('claude-code', 'ready') : operatingCatalog('claude-code', 'unknown', 'pending'))
         }
         return json({ detail: 'not stubbed' }, 404)
-      }))
+      })))
       renderAt('/harnesses')
       await waitFor(() => expect(statusIn(screen.getByRole('heading', { level: 3, name: /^Claude Code/ }).textContent)).toBe('Not checked yet'))
 
@@ -176,12 +177,12 @@ describe('harness status on the list and on each page', () => {
     try {
       const providers = providerIds.map(providerStatus)
       const operationCalls = vi.fn(async () => json(operatingCatalog('claude-code', 'unknown', 'pending')))
-      vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      vi.stubGlobal('fetch', answeringAuthStatus(vi.fn(async (input: string) => {
         const { pathname } = new URL(input, 'http://localhost')
         if (pathname.endsWith('/providers')) return json({ providers, count: providers.length })
         if (pathname.endsWith('/claude-code/operations')) return operationCalls()
         return json({ detail: 'not stubbed' }, 404)
-      }))
+      })))
       const view = renderAt('/harnesses')
       await waitFor(() => expect(operationCalls).toHaveBeenCalledTimes(1))
 

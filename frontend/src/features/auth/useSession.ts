@@ -9,8 +9,10 @@ import type { AuthStatus, UserIdentity } from './types'
 // #2088 (S2-d1): what the page knows about sign-in. With sign-in off nothing here changes a page or adds a header.
 // #2220 (V1 review 1038): `credential` names the exact credential held, so replacing one of the same kind is a change;
 // `known` is whether the permissions read for that credential has finished and succeeded. Until then nothing is known.
+// #2221: `statusFailed` is whether the first /auth/status read ended with an error or a malformed reply. An answer sets `status`.
 type AuthState = {
   status: AuthStatus | null; me: UserIdentity | null; session: boolean; key: boolean; credential: string | null; known: boolean
+  statusFailed: boolean
 }
 
 function heldCredential(): string | null {
@@ -21,7 +23,7 @@ function heldCredential(): string | null {
 function initialState(): AuthState {
   return {
     status: null, me: null, session: getUserSession() !== null, key: getOperatorToken() !== null,
-    credential: heldCredential(), known: false,
+    credential: heldCredential(), known: false, statusFailed: false,
   }
 }
 
@@ -79,8 +81,8 @@ async function readAuth(withStatus: boolean): Promise<void> {
   let signinEnabledNow: boolean
   if (withStatus) {
     let next: unknown
-    try { next = await fetchAuthStatus() } catch (error) { countOwnRefusal(error); return }
-    if (!validStatus(next)) return
+    try { next = await fetchAuthStatus() } catch (error) { countOwnRefusal(error); update({ statusFailed: true }); return }
+    if (!validStatus(next)) { update({ statusFailed: true }); return }
     // V1 review 1041: a reply read for a credential that has since changed is discarded before it can change anything
     // (a sign-in-off status would clear the newer session); the round runs again for the credential held now.
     if (heldCredential() !== roundCredential) { queued = true; return }
@@ -136,6 +138,18 @@ function subscribe(listener: () => void): () => void {
 
 export function useAuthState(): AuthState {
   return useSyncExternalStore(subscribe, () => state, () => state)
+}
+
+/**
+ * #2221: whether the app-wide reads (projects, presets, providers) wait. With no credential they wait for the first
+ * /auth/status, and after it only while sign-in is on. A status read that fails or is malformed holds nothing, and a
+ * session or a key held ends the wait. This also starts that first read, which joins any read already running.
+ */
+export function useReadsHeld(): boolean {
+  const { status, credential, statusFailed } = useAuthState()
+  const unknown = credential === null && status === null && !statusFailed
+  useEffect(() => { if (unknown) void requestAuthRefresh('credential') }, [unknown])
+  return credential === null && (status === null ? !statusFailed : status.signin_enabled)
 }
 
 /** Only for tests: forget what an earlier render learnt. */

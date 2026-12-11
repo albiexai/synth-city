@@ -26,6 +26,7 @@ import { verifiedBridgeSession } from "../src/features/factory/contextLinks";
 import type { AgentProviderStatus } from "../src/types/providers";
 import type { CCSession } from "../src/features/cc-bridge/types";
 import adapters from "./fixtures/factory/native-adapters.json";
+import { answeringAuthStatus } from "./helpers/authStatus";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import {
   fixtureFetch,
@@ -111,6 +112,7 @@ describe("native adapters", () => { // invariant
   localStorage.setItem('albiex-synth-city:selected-provider', 'codex-cli')
   const readOnly = statuses.map(p => p.id === 'codex-cli' ? { ...p, capability_matrix: { config: { state: 'write_capable' }, mcp: { state: 'read_only' }, plugins: { state: 'read_only' } } } : p)
   const { requests } = fixtureFetch(() => jsonResponse({providers:readOnly}))
+  vi.stubGlobal('fetch', answeringAuthStatus(globalThis.fetch)) // the status read is not one of the counted requests
   renderRoute(<ProviderProvider><CodexInventoryCard mcp={null} plugins={null} mcpError={null} pluginError={null} loading={false} onRefresh={() => undefined} /></ProviderProvider>); await settle()
   expect(screen.getByRole('button', {name:'Add Server'})).toBeDisabled()
   expect(screen.getByRole('button', {name:'Install Plugin'})).toBeDisabled()

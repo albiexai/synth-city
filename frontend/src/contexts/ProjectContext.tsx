@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { apiClient } from '@/lib/api';
+import { useReadsHeld } from '@/features/auth/useSession';
 import { fetchAgentTeamPresets } from '@/features/agent-teams/api';
 import { projectScopedSurface } from '@/features/native-settings/projectScope';
 import type {
@@ -97,6 +98,8 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const [teamSlots, setTeamSlots] = useState<TeamSlot[] | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
   const { pathname } = useLocation();
+  // #2221: with sign-in on and no credential, the reads below wait until a session or key exists.
+  const held = useReadsHeld();
   const harness = pageHarness(pathname);
   const [rosterHarness, setRosterHarness] = useState(harness);
   if (rosterHarness !== harness) {
@@ -264,6 +267,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 
   // Membership is read again on each harness page entry, so a member folder moved since the last visit is not stale.
   useEffect(() => {
+    if (held) return;
     let cancelled = false;
     fetchAgentTeamPresets()
       .then((response) => {
@@ -283,12 +287,12 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [harness]);
+  }, [harness, held]);
 
   // Fetch projects on mount
   useEffect(() => {
-    fetchProjects();
-  }, [fetchProjects]);
+    if (!held) fetchProjects();
+  }, [fetchProjects, held]);
 
   return (
     <ProjectContext.Provider
