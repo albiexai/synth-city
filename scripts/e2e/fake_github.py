@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import secrets
+from contextlib import asynccontextmanager
 from html import escape
 from urllib.parse import parse_qs, urlencode
 
@@ -11,14 +12,15 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Mount
 
 from app.config import settings
-from app.services.github_offline import is_test_github_base
+from app.services.github_offline import github_signin_http_client, is_test_github_base
 
 PREFIX = "/_e2e_github"
 CLIENT_ID = "e2e-github-client"
 CLIENT_SECRET = "e2e-github-secret"
 ADMIN = "e2e-admin"
 MEMBER = "e2e-member"
-ACCOUNTS = {ADMIN: (4101, "E2E Admin"), MEMBER: (4102, "E2E Member")}
+ACCOUNTS = {ADMIN: (4101, "E2E Admin"), MEMBER: (4102, "E2E Member"),
+            "e2e-new-director": (4103, "E2E New Director")}
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 
@@ -28,6 +30,11 @@ def account_choices(params: dict[str, str]) -> HTMLResponse:
         for login, (_, name) in ACCOUNTS.items()
     ]
     return HTMLResponse("<h1>Choose a test account</h1><ul>" + "".join(links) + "</ul>")
+
+
+def account_profile(login: str) -> dict:
+    user_id, name = ACCOUNTS[login]
+    return {"id": user_id, "login": login, "name": name}
 
 
 async def form_fields(request: Request) -> dict[str, str]:
@@ -46,6 +53,25 @@ def create_app() -> FastAPI:
         raise RuntimeError("The fake GitHub app requires the isolated e2e sign-in settings")
 
     from app.main import app
+    from app.services import github_signin
+    from app.services.github_client import GithubClient
+
+    original_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def fixture_lifespan(application):
+        # Only this loopback sign-in fixture resolves directory profiles locally.
+        # The application's shared GitHub client keeps its usual test-instance transport.
+        async with github_signin_http_client(fixture_url, settings) as http:
+            original_client = github_signin.github_client
+            github_signin.github_client = GithubClient(http=http, token="")
+            try:
+                async with original_lifespan(application) as state:
+                    yield state
+            finally:
+                github_signin.github_client = original_client
+
+    app.router.lifespan_context = fixture_lifespan
 
     provider = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     callback = settings.synth_city_public_url.rstrip("/") + "/auth/callback"
@@ -126,9 +152,14 @@ def create_app() -> FastAPI:
         authorization = request.headers.get("authorization")
         for login, access_token in tokens.items():
             if authorization == f"Bearer {access_token}":
-                user_id, name = ACCOUNTS[login]
-                return {"id": user_id, "login": login, "name": name}
+                return account_profile(login)
         raise HTTPException(401, "Unknown test access token")
+
+    @provider.get("/users/{login}")
+    async def directory_user(login: str):
+        if login not in ACCOUNTS:
+            raise HTTPException(404, "Unknown test account")
+        return account_profile(login)
 
     app.router.routes.insert(0, Mount(PREFIX, app=provider))
     return app
