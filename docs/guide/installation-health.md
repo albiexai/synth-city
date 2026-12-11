@@ -71,7 +71,7 @@ bash scripts/synth-city doctor --scope N
 - `scripts/synth-city doctor` switches into `<install_root>/backend` and runs `backend/venv/bin/python -m app.cli.doctor`, so `backend/.env` is loaded even when you invoke the script from another working directory.
 - It opens its own **read-only** database connection from `database_url` (SQLite URI `mode=ro` plus `PRAGMA query_only = ON`, or `SET TRANSACTION READ ONLY` on non-SQLite databases). It never creates or modifies the database file.
 - It checks that every expected check ID in `EXPECTED_CHECK_IDS` (42 checks) is registered, runs all checks applicable to the active layout mode concurrently, and prints every result.
-- `--scope N` (integer `>= 1`) keeps all shared/unscoped checks and filters scope-bound checks (`subject` starting with `scope:`) to `scope:N`. It also appends an `Activation readiness (display only)` section listing `Would block` and `Warnings`.
+- `--scope N` (integer `>= 1`) keeps all shared/unscoped checks and filters scope-bound checks (`subject` starting with `scope:`) to `scope:N`. It also appends an `Activation readiness (display only)` section listing `Would block` and `Warnings`, and loads that scope's saved warning acknowledgements from the same read-only connection (if they cannot be read, warnings show as not acknowledged), so `readiness.warnings[]` agrees with `activation-readiness`.
 
 ### Output format
 
@@ -91,7 +91,7 @@ With `--json`, output is a single JSON object containing:
 - `layout` (`source`, `path`, `errors`);
 - `results` (array of `{id, subject, area, severity, state, summary, evidence, fix, checked_at}`);
 - `missing_check_ids` (sorted list of any unregistered expected check IDs);
-- `readiness` (included only with `--scope N`: `{would_block, warnings, cache_state}`).
+- `readiness` (included only with `--scope N`: `{would_block, warnings, cache_state}`; each `warnings[]` entry has `code`, `state`, `summary`, `checked_at`, `acknowledged`, `acknowledged_by`, `acknowledged_at`, and `reason`, as in `activation-readiness`).
 
 On an unhandled top-level error, `--json` prints `{"error": "<ExceptionClassName>", "results": []}`.
 
@@ -125,6 +125,11 @@ Open **Installation** (`/installation`) in the web UI to view cached check resul
   - when sign-in is off and `operator_token` is configured, both require `X-Synth-City-Operator-Token` (`401 operator_token_required` if missing/empty, `401 operator_token_invalid` if wrong);
   - when human sign-in is on, both enforce `admin` read authority, accepting either a signed-in `admin` session (no operator key header needed) or the emergency operator key (`401 signin_required` if unauthenticated, `403 admin_required` for non-admins).
 - `POST /api/v1/installation/checks/refresh` uses the `settings` write authority: open when `operator_token` is unset, and admin-only (signed-in `admin` or the operator key; `403 admin_required` for non-admins) when `operator_token` is configured. If the refresh cannot complete, it returns `503 installation_checks_unknown`.
+- `GET /api/v1/installation/checks` adds the boolean `operator_key_configured` (never the key itself) only on an authenticated `admin` session or a read with a valid operator key. Anonymous reads omit it.
+- With sign-in on, the sidebar and Quick Switcher hide **Installation** from signed-in `member` users. With sign-in off, or while the role is unknown, it appears like other pages. A signed-in `member` who opens `/installation` directly sees `Only admins can view the installation.`, no tabs, and the page makes no `/installation/*` requests. While a stored session's identity is still loading, the page waits before it reads anything.
+- Guarded fixes use two more routes (see [Guarded one-click fixes](#guarded-one-click-fixes)):
+  - `GET /api/v1/installation/fixes/{action_id}?preview=1` requires the operator key with sign-in off (`503 operator_token_unconfigured` if none is configured, `401 operator_token_required` if missing or wrong) or a signed-in `admin` with sign-in on (`403 admin_required` otherwise).
+  - `POST /api/v1/installation/fixes/{action_id}` requires `admin` (or the operator key) and the body `{"confirm": "FIX"}` (`400 director_confirmation_required` if missing, `403 admin_required` for non-admins, `503 operator_token_unconfigured` with sign-in off and no key).
 - If a background reread is refused (`401` or `403`), the page immediately clears the previously shown checks, layout header, and settings instead of leaving guarded data on screen.
 
 ### Checks tab
@@ -139,7 +144,7 @@ The **Checks** tab (default) shows:
   - **Warnings** — `state == "warn"`, plus any `state == "fail"` whose severity is `recommended`.
   - **Passing** — `state == "pass"`.
 - **Area cards:** checks are grouped into cards (**Repositories and GitHub**, **Harnesses**, **Layout**, **Permissions**, **Services**, **Secrets**, **Resources**, **Network**, **Platform**, **Teams**, **Users and sign-in**), sorted worst-state first (`fail`, `unknown`, `warn`, `pass`). Areas where every check passes stay folded at the bottom (`<N> more area(s) pass: ...`) until you click **Show all**.
-- **Row details:** state badge (`Fail · required`, `Fail · recommended`, `Warn`, `Unknown`, `Pass`), summary, check ID and subject (`<id> · <subject>`), evidence key/value pairs, and any fix (`command` fixes render in a monospace block with a **Copy** button; `info` fixes render as text). Every `Unknown` row also includes a **Check again** button.
+- **Row details:** state badge (`Fail · required`, `Fail · recommended`, `Warn`, `Unknown`, `Pass`), summary, check ID and subject (`<id> · <subject>`), evidence key/value pairs, and any fix (`command` fixes render in a monospace block with a **Copy** button; `info` fixes render as text; `action` fixes with an `action_id` render their text plus a **Preview fix** button, and render as plain text without one). Every `Unknown` row also includes a **Check again** button.
 
 #### Cache, freshness, and layout banners
 
@@ -156,6 +161,23 @@ The controller's background runner refreshes checks every `installation_check_in
 When the backend cache expires past `2 × interval_seconds`, `CheckCache` rewrites every stored result to `state: "unknown"`, `summary: "stale"`, and `fix: null` (retaining `evidence` and `checked_at`). When the layout changes on disk, while a refresh is in flight or after a refresh fails, the backend marks cached results `stale` with `state: "unknown"`, `summary: "Layout changed since checks completed"`, empty `evidence`, and `fix: null` (retaining `checked_at`).
 
 If a reread fails in the browser, or the browser clock observes `checked_at` older than `2 × interval_seconds`, the page displays an alert (`Results shown may be out of date, so none of them counts as passing.` or `These results are older than two check intervals, so none of them counts as passing.`), rewrites every displayed `pass` check to `unknown` with `(last result out of date)` appended to its summary, and sets **Passing** to `0`.
+
+#### Guarded one-click fixes
+
+With sign-in off and no operator key stored in the browser (after a successful checks read), the **Checks** tab shows the note `Keyless Quick start: fixes need a key` with `Set an operator key in backend/.env to enable one-click fixes. Printed commands still work.` and disables **Preview fix** with that same message. A signed-in `admin` needs no operator key.
+
+1. Click **Preview fix**. The **Preview fix** dialog calls `GET /api/v1/installation/fixes/{action_id}?preview=1` and shows the description under **What will happen**.
+2. **Run fix** is enabled only once the preview succeeds. It sends `POST /api/v1/installation/fixes/{action_id}` with `{"confirm": "FIX"}`, shows `The fix ran.`, closes the dialog, and rereads the checks.
+3. A refused preview or a failed run shows an alert in the dialog, which stays open.
+
+The controller owns two actions:
+
+| `action_id` | Description shown in the preview | What it does |
+| --- | --- | --- |
+| `refresh_checks` | `Refresh the installation checks and update their cached results.` | Refreshes the checks (`503 installation_checks_unknown` if the refresh cannot complete). |
+| `rerun_activation_readiness:<scope_id>` | `Re-evaluate activation readiness for the selected repository scope.` | Re-evaluates activation readiness for an existing GitHub scope (`<scope_id>` is a positive integer). |
+
+An unknown or malformed `action_id` returns `404 installation_fix_not_found`; a missing scope returns `404 GitHub scope not found`. Before it runs an action, the controller records an `installation_fix` audit event (`source` `installation.<action_name>`, `action_outcome` `accepted`), so the attribution exists even if the action then returns `503`. Anything that writes into the agent user's files or changes the host security boundary stays a printed command.
 
 ### Settings in force tab
 
@@ -201,7 +223,7 @@ When file-backed installation checks are active:
 `GET /api/v1/agent-teams/github-scopes/{scope_id}/activation-readiness` (guarded by the operator key — `503 operator_token_unconfigured` if unset, `401` if missing or invalid — or by a signed-in `admin` session or emergency operator key when sign-in is on) and `synth-city doctor --scope N` share the same readiness classifier (`backend/app/services/installation/readiness.py`). Both read from the check results (the API route reads the cache only, never running probes inline) and return:
 
 - `would_block` — entries from the 7 mapped checks below whose state is `fail` or `unknown`;
-- `warnings` — entries from the 6 mapped checks below whose state is `warn`, `fail`, or `unknown` (each with `acknowledged`);
+- `warnings` — entries from the 6 mapped checks below whose state is `warn`, `fail`, or `unknown` (each with `code`, `state`, `summary`, `checked_at`, `acknowledged`, `acknowledged_by`, `acknowledged_at`, and `reason`);
 - `cache_state` — `"fresh"`, `"stale"`, `"warming_up"`, or `"never_stored"`.
 
 Missing vs. stale results behave differently:
@@ -234,18 +256,32 @@ Missing vs. stale results behave differently:
 | `resources.memory` | Global | `warn`, `fail`, `unknown` |
 | `resources.disk` | Global | `warn`, `fail`, `unknown` |
 
-### Acknowledging a readiness warning and one-click fixes
+### Readiness panel and acknowledging a warning
 
-> **Draft note (pending IH-4b, #2073):** The acknowledgement storage, readiness panel UI, one-click fix preview/execution routes, and sign-in-on Installation navigation gating land in IH-4b (#2073). On `release/v4.5` prior to #2073, `warnings[]` returns `acknowledged: false` for every warning and non-command fixes render as plain text. Verify exact route paths, field names, error codes, and UI copy in this subsection against #2073 once it merges.
+**Separate activation** on the repository setup page (`/repositories/new`) shows the installation readiness panel after **Review current activation and overlap**. It appears while the viewer can read activation readiness (an `admin` when sign-in is on, or anyone when sign-in is off). It is advisory only.
 
-When IH-4b lands:
+When `cache_state` is not `fresh`, a status line appears: `Installation check results are stale.`, `Installation checks are warming up.`, or `Installation checks have no saved results yet.` The panel then shows up to three sections, in this order, and omits empty ones:
 
-- **Who can acknowledge:** only a **Team Director** of the scope's team (with the operator key or signed-in Team Director authority; a non-Director sees the warnings with the acknowledge control disabled and a notice, and `POST .../acknowledge` refuses non-Directors with `403`).
-- **Required reason:** acknowledging a warning requires a plain-text `reason` of 1–500 characters (omitting it returns `422`). The reason is stored and displayed as plain text, visible to signed-in users.
-- **How it is recorded:** the controller stores a row in `installation_acknowledgements` with the scope ID, warning code, `actor_user_id` (from the acting user when signed in), `reason`, timestamp, and a `fingerprint` of the warning, and writes an audit event recording the reason. `warnings[]` exposes `{code, acknowledged, acknowledged_by, acknowledged_at, reason}`.
-- **Automatic lapsing:** each check's acknowledgement is tied to its `fingerprint` (by default, its state plus a hash of its evidence; `services.backup_age` uses the latest backup ID). When the underlying state or evidence changes, the fingerprint no longer matches and the acknowledgement lapses automatically.
-- **One-click fixes vs. printed commands:** only controller-owned actions (such as refreshing cached checks or re-running activation readiness) offer a preview-and-confirm action with an audit record (requiring an operator key; returning `503` without one). Anything that writes into the agent user's files or changes the host security boundary stays a printed command.
-- **Navigation when sign-in is on:** the **Installation** menu item and `/installation` page are admin-only; non-admins opening `/installation` see `"Only admins can view the installation"`. Readiness hides links to the Installation page from non-admins.
+1. **Installation checks that would block** (`Shown only. These checks are advisory in 4.5.`): `would_block` entries with state `fail`, badge `Would block`, and an **Open fix on Installation** link (`/installation`).
+2. **Unknown checks**: `unknown` entries from `would_block` and `warnings`, badge `Unknown`. They cannot be acknowledged.
+3. **Warnings**: entries with a state other than `unknown`, badge `Warning`, each with an **Acknowledge…** button.
+
+**Who can acknowledge.** `POST /api/v1/agent-teams/github-scopes/{scope_id}/readiness-warnings/{code}/acknowledge` with `{"reason": "..."}` requires a Director of that scope's team, or the emergency operator key. Any other user, including an admin who is not a Director of that team, gets `403 not_team_director`. With sign-in off and no operator key, it returns `503 operator_token_unconfigured`. When the viewer cannot acknowledge, the panel shows `Only a Director of this team can acknowledge warnings.` and disables **Acknowledge…**.
+
+**Reason.** The form asks `Why is this acceptable? The reason is kept in the audit log.` with the hint `Enter 1 to 500 characters.` and the buttons **Cancel** and **Acknowledge**.
+- The trimmed reason must be 1 to 500 characters, otherwise `422 acknowledgement_reason_invalid` (`Give a reason of 1 to 500 characters.`).
+- `code` must be one of `scope.supervisor_bound`, `services.backup_age`, `scope.first_campaign_caution`, `github.agent_token_rights`, `resources.memory`, `resources.disk`, otherwise `422 readiness_warning_unknown` (`This is not a readiness warning that can be acknowledged.`). A missing scope returns `404 GitHub scope not found`.
+- Credential-shaped text in the reason is replaced with `[redacted]` before it is stored, returned, or audited. The panel shows the reason as plain text.
+
+**What is recorded.** The controller stores a row in `installation_acknowledgements` for the scope: `code`, `fingerprint`, `reason`, `evidence`, who acknowledged, and `acknowledged_at`. Acknowledgements are per scope, even for global checks, and the latest one wins. Deleting the scope deletes its acknowledgements. It also writes an `installation.warning_acknowledged` audit event with the reason. The response is `{code, acknowledged: true, acknowledged_by, acknowledged_at, reason}`.
+
+`acknowledged_by` is `the emergency key` when the operator key was used, otherwise the user's GitHub login or display name, falling back to the stored label if the user was later deleted (`a user who has since left` if no user row existed when it was written). The panel shows `Acknowledged by <acknowledged_by> · <HH:MM> UTC` and the reason.
+
+**Lapsing.** Acknowledging never changes a warning's `state` or `summary`. Each acknowledgement is tied to a fingerprint, and once the fingerprint differs, `warnings[]` reports `acknowledged: false` with `null` for `acknowledged_by`, `acknowledged_at`, and `reason`.
+- Default: the state plus a hash of the evidence.
+- `services.backup_age` (any state except `unknown`): the latest backup ID, so it lapses when a new backup is taken. The panel notes `Lapses when a new backup is taken.` Other warnings note `Lapses when the check changes.`
+- No stored result: `absent`, which lapses when any result arrives.
+- `unknown` always uses the default fingerprint, so an acknowledged `unknown` warning lapses once a known state arrives.
 
 ## Check catalogue
 
@@ -278,7 +314,7 @@ All 42 checks registered in `EXPECTED_CHECK_IDS` are listed below with their exa
 | --- | --- | --- | --- | --- |
 | `services.units_active` | `dedicated` · `required` | Runs `systemctl show --property=LoadState,ActiveState` for both `controller_unit` and `tmux_unit` and requires both to be `loaded` and `active`. Depends on `controller_unit`, `tmux_unit`. | `pass`: `The configured services are active` (`controller`, `tmux`)<br>`fail`: `A configured service is inactive or unavailable` (`controller`, `tmux`)<br>`unknown`: `A Dedicated service name is unavailable`<br>`unknown`: `A configured service state could not be confirmed` (`controller`, `tmux`) | Start or repair the inactive/unavailable systemd unit, or correct `controller_unit` / `tmux_unit` in `layout.toml`. |
 | `services.database_writable` | Both · `required` | Opens the configured SQLite database file directly with `mode=rw` (refusing to create a missing file) and runs `BEGIN IMMEDIATE` followed by `ROLLBACK` within a 1-second timeout. Rejects `mode=ro` or `immutable` connections; reports `unknown` for non-SQLite, `:memory:`, `nolock`, custom `vfs`, or lock contention. | `pass`: `A write transaction began and rolled back on the configured database`<br>`fail`: `The configured SQLite database is read-only`<br>`fail`: `The configured database refused a write transaction`<br>`unknown`: `SQLite connection restrictions prevent a safe write-lock probe`<br>`unknown`: `The write-lock probe needs a configured SQLite file`<br>`unknown`: `The configured SQLite database is not a regular file`<br>`unknown`: `The configured database write lock could not be confirmed`<br>`unknown`: `The configured SQLite database could not be accessed` | Ensure the SQLite database file and its parent directory are writable by the controller user and remove read-only/immutable URI options from `DATABASE_URL`. |
-| `services.backup_age` | Both · `recommended` | Queries the latest row in the `backups` table and checks that its `created_at` timestamp is not in the future and is within `layout.backup_max_age_hours` (default 24 hours). Mapped to readiness `warnings`. Depends on `backup_max_age_hours`. | `pass`: `The latest backup is within the configured threshold` (`backup_id`, `created_at`)<br>`warn`: `No backup is recorded`<br>`warn`: `The latest backup is older than the configured threshold` (`backup_id`, `created_at`)<br>`unknown`: `Backup history could not be read`<br>`unknown`: `The latest backup timestamp is in the future` | `info` (none): `Create a backup from the operator interface.`<br>`info` (old): `Create a fresh backup from the operator interface.` |
+| `services.backup_age` | Both · `recommended` | Queries the latest row in the `backups` table and checks that its `created_at` timestamp is not in the future and is within `layout.backup_max_age_hours` (default 24 hours). Mapped to readiness `warnings`; its acknowledgement lapses when a new backup is taken. Depends on `backup_max_age_hours`. | `pass`: `The latest backup is within the configured threshold` (`backup_id`, `created_at`)<br>`warn`: `No backup is recorded`<br>`warn`: `The latest backup is older than the configured threshold` (`backup_id`, `created_at`)<br>`unknown`: `Backup history could not be read`<br>`unknown`: `The latest backup timestamp is in the future` | `info` (none): `Create a backup from the operator interface.`<br>`info` (old): `Create a fresh backup from the operator interface.` |
 
 #### Secrets (card: **Secrets**)
 
@@ -315,7 +351,8 @@ Common GitHub read outcomes shared by `github.repo_fetchable`, `github.base_bran
 
 - Missing/unusable scope credential → `unknown`: `The scope's GitHub credential is not available` (`error`).
 - HTTP `403` or `404` (not rate-limited) → `fail`: `GitHub refused the read for this repository` (`repository`, `status`), `info` fix: `Give the configured GitHub credential read access to <owner/repo>.`
-- Rate limit (`429` or `x-ratelimit-remaining: 0`), other HTTP error, or network/timeout error (10-second bound) → `unknown`: `GitHub could not be read` (`reason` or `error`).
+- Any shared GitHub rate limit (primary limit, `429`, an active cooldown, or a secondary limit, including a `403` secondary-limit response without `Retry-After`) → `unknown`: `GitHub could not be read` (`reason: rate_limited`).
+- Other HTTP error, or network/timeout error (10-second bound) → `unknown`: `GitHub could not be read` (`reason: http_<status>` or `error: <ExceptionClassName>`).
 
 | Check ID | Modes / Severity / Subject | What it checks & why it matters | Exact messages (`state`: message) & evidence | Fix |
 | --- | --- | --- | --- | --- |
@@ -323,8 +360,8 @@ Common GitHub read outcomes shared by `github.repo_fetchable`, `github.base_bran
 | `github.auth` | Both · `required` · unscoped | Verifies that every enabled scope has its required GitHub credentials configured (`GITHUB_TOKEN` for `ambient` mode; full GitHub App settings plus `github_app_installation_id` for `app` mode; or either complete configuration without partial App settings). | `pass`: `GitHub credentials are configured for every enabled scope` (`scopes`)<br>`fail`: `GitHub credentials are missing for a scope` (`scopes`) | `info`: `Set GITHUB_TOKEN, or complete the GitHub App settings, in backend/.env.` |
 | `github.repo_fetchable` | Both · `required` · `scope:<id>` | Fetches repository metadata from GitHub for each enabled scope. Mapped to readiness `would_block`. | `pass`: `GitHub can read the repository` (`repository`)<br>Plus the shared GitHub read `fail`/`unknown` outcomes above. | Grant read access to the repository for the scope's GitHub token or GitHub App installation. |
 | `github.base_branch` | Both · `required` · `scope:<id>` | Resolves the scope's `base_ref` (either `origin/<branch>` or `origin/HEAD` via GitHub's `default_branch`) and confirms the branch ref exists on GitHub. | `pass`: `The base branch exists` (`branch`)<br>`fail`: `The base branch is not an origin branch` (`base_ref`)<br>`fail`: `The base branch does not exist on GitHub` (`branch`)<br>`unknown`: `GitHub did not report a default branch`<br>Plus shared GitHub read outcomes. | `info` (missing on GitHub): `Create <branch> on GitHub, or change the scope's base branch.` |
-| `github.ci_on_base` | Both · `recommended` · `scope:<id>` | Reads `.github/workflows/*.yml` and `*.yaml` at `refs/remotes/origin/<branch>` in the local checkout and checks whether at least one workflow triggers on `pull_request` or `pull_request_target` (default update activity types `opened`, `synchronize`, `reopened`) for that base branch. Workflows with `paths`/`paths-ignore`, malformed YAML, or undecidable filters are treated as undecided (never falsely passing). Mapped to readiness `would_block`. | `pass`: `A CI workflow runs on pull requests into the base branch` (`branch`, `workflows`)<br>`fail`: `No CI workflow runs on pull requests into the base branch` (`branch`, `workflows`)<br>`fail`: `The base branch is not an origin branch` (`base_ref`)<br>`unknown`: `GitHub did not report a default branch` (when `base_ref` is `origin/HEAD`)<br>`unknown`: `The base branch's workflows could not be read from the checkout` (`branch`)<br>`unknown`: `A workflow's pull request filter could not be evaluated` (`branch`, `workflows`)<br>Plus shared GitHub read outcomes when `base_ref` is `origin/HEAD`. | `info`: `Add <branch> to a workflow's pull_request branches.` If workflows could not be read, fetch the remote base branch in the checkout. |
-| `github.agent_token_rights` | Both · `recommended` · `scope:<id>` | In Quick start with token auth, checks whether GitHub reports `permissions.admin: true` on the repository so agents are not given unnecessary admin rights. In Dedicated mode or `app` auth mode, the controller does not hold the agents' credential and reports `unknown`. Mapped to readiness `warnings`. | `pass`: `The agents' GitHub credential has no admin rights`<br>`warn`: `The agents' GitHub credential has admin rights on the repository` (`repository`)<br>`unknown`: `The agents' GitHub credential cannot be measured from the controller` (`mode`, `auth`)<br>`unknown`: `GitHub did not report the credential's admin right` | `info`: `Use a credential limited to write access for the agents.` |
+| `github.ci_on_base` | Both · `recommended` · `scope:<id>` | Reads `.github/workflows/*.yml` and `*.yaml` at `refs/remotes/origin/<branch>` in the local checkout and checks whether at least one workflow triggers on `pull_request` or `pull_request_target` (default update activity types `opened`, `synchronize`, `reopened`) for that base branch. Workflows with `paths`/`paths-ignore`, malformed YAML, or undecidable filters are treated as undecided (never falsely passing). Mapped to readiness `would_block`. | `pass`: `A CI workflow runs on pull requests into the base branch` (`branch`, `workflows`)<br>`fail`: `No CI workflow runs on pull requests into the base branch` (`branch`, `workflows`)<br>`fail`: `The base branch is not an origin branch` (`base_ref`)<br>`unknown`: `GitHub did not report a default branch` (when `base_ref` is `origin/HEAD`)<br>`unknown`: `The base branch's workflows could not be read from the checkout` (`branch`)<br>`unknown`: `A workflow's pull request filter could not be evaluated` (`branch`, `workflows`)<br>Plus shared GitHub read outcomes when `base_ref` is `origin/HEAD`. | `command`: a copyable snippet `on:` / `  pull_request:` / `    branches:` / `      - "<branch>"` (special characters in the branch name are escaped and the value is JSON-quoted). If workflows could not be read, fetch the remote base branch in the checkout. |
+| `github.agent_token_rights` | Both · `recommended` · `scope:<id>` | In Quick start with token auth, checks whether GitHub reports `permissions.admin: true` on the repository so agents are not given unnecessary admin rights. In Dedicated mode or `app` auth mode, the controller does not hold the agents' credential and reports `unknown`. Mapped to readiness `warnings`. | `pass`: `The agents' GitHub credential has no admin rights`<br>`warn`: `The agents' GitHub credential has admin rights on the repository` (`repository`)<br>`unknown`: `The agents' GitHub credential cannot be measured from the controller` (`mode`, `auth`)<br>`unknown`: `GitHub did not report the credential's admin right` | `info`: `Use a credential limited to write access for the agents.`<br>`action` (`refresh_checks`) when GitHub could not be read for a transient reason (rate limit, HTTP `408`, `429`, `5xx`, timeout, or transport error): `Resolve the GitHub read problem, then refresh the installation checks.` Other read failures have no fix, and a `403` or `404` shows the shared `info` fix. |
 
 #### Harnesses (card: **Harnesses**)
 
@@ -355,7 +392,7 @@ Runs once per enabled `TeamGithubScope` (`subject`: `scope:<id>`).
 | `scope.auto_merge_requirements` | Both · `required` | When `merge_policy == "auto"`, verifies the team has at least one enabled verifier slot (not the Leader, matching configured `verifier_roles` or default verifier roles) and at least one required check in the delivery policy. Mapped to readiness `would_block`. | `pass`: `Auto merge is off`<br>`pass`: `Auto merge has a verifier and required checks`<br>`fail`: `Auto merge is on without an enabled verifier` / `Auto merge is on without required checks` / `Auto merge is on without an enabled verifier and required checks` (`missing`) | `info`: `Enable a verifier and set the required checks, or turn auto merge off.` |
 | `scope.supervisor_bound` | Both · `recommended` | Warns if the scope's team has `autonomy_enabled = true` with no Supervisor bound (`supervisor_actor_id` is `null`). Mapped to readiness `warnings`. | `pass`: `A Supervisor is bound, or autonomy is off`<br>`warn`: `No Supervisor is bound to a team with autonomy on` | `info`: `Bind a Supervisor to the team on the Teams page.` |
 | `scope.first_campaign_caution` | Both · `recommended` | Warns if the scope has no previously merged work item yet and either `merge_policy == "auto"` or `max_auto_merges_per_day > 10`. Mapped to readiness `warnings`. | `pass`: `No first-campaign merge risk`<br>`warn`: `Auto merge or a high daily cap on the team's first campaign` (`merge_policy`, `max_auto_merges_per_day`) | `info`: `Start with human merges and a daily cap of 10 or less.` |
-| `scope.usable_workspace` | Both · `required` | Reads workspace readiness for the scope and requires at least one workspace in state `free` or `leased`. Mapped to readiness `would_block`. | `pass`: `The scope has a usable dispatch workspace` (`usable`)<br>`fail`: `The scope has no usable dispatch workspace` (`reasons`, defaulting to `no_workspace`) | `info`: `Add or repair a dispatch workspace for the scope.` |
+| `scope.usable_workspace` | Both · `required` | Reads workspace readiness for the scope and requires at least one workspace in state `free` or `leased`. Mapped to readiness `would_block`. | `pass`: `The scope has a usable dispatch workspace` (`usable`)<br>`fail`: `The scope has no usable dispatch workspace` (`reasons`, defaulting to `no_workspace`) | `action` (`refresh_checks`): `Add or repair a dispatch workspace for the scope, then refresh installation checks.` |
 
 #### Teams (card: **Teams**)
 
