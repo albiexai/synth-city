@@ -154,6 +154,35 @@ async def test_ack_lapses_when_fingerprint_changes(client, user_store, monkeypat
         False, None, None, None)
 
 
+async def test_an_acknowledgement_never_holds_for_another_scope(client, user_store, monkeypatch):
+    # V2 review 1049: the same global warning with the same evidence, acknowledged in one scope only.
+    director, scope_a = await seed_scope(user_store)
+    async with user_store.begin() as db:
+        team = AgentTeamPreset(name="Second team", created_by_user_id=director.id)
+        db.add(team)
+        await db.flush()
+        db.add(TeamDirector(preset_id=team.id, user_id=director.id, added_by_user_id=director.id))
+        scope_b = TeamGithubScope(preset_id=team.id, repo_owner="fixture", repo_name="other", repo_path="/tmp/fixture-other")
+        db.add(scope_b)
+        await db.flush()
+    cache_with(monkeypatch, lambda now: result("services.backup_age", "warn", now, {"backup_id": "5"}))
+    assert (await client.post(ack_path(scope_a.id, "services.backup_age"), headers=acting(director.id),
+                              json={"reason": "Accepted for this repository."})).status_code == 200
+    assert (await warnings(user_store, scope_a.id))["services.backup_age"]["acknowledged"] is True
+    other = (await warnings(user_store, scope_b.id))["services.backup_age"]
+    assert (other["acknowledged"], other["acknowledged_by"], other["acknowledged_at"], other["reason"]) == (
+        False, None, None, None)
+
+
+async def test_the_latest_acknowledgement_wins(client, user_store, monkeypatch):
+    director, scope = await seed_scope(user_store)
+    cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now))
+    for reason in ("First reason.", "Second reason."):
+        assert (await client.post(ack_path(scope.id, "resources.disk"), headers=acting(director.id),
+                                  json={"reason": reason})).status_code == 200
+    assert (await warnings(user_store, scope.id))["resources.disk"]["reason"] == "Second reason."
+
+
 async def test_ack_lapses_when_the_evidence_changes(client, user_store, monkeypatch):
     director, scope = await seed_scope(user_store)
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now, {"free_percent": "9"}))
