@@ -115,14 +115,24 @@ it.each([
   expect(dialog.queryByRole('button', { name: /^Open / })).not.toBeInTheDocument()
   await actor.click(add)
   const alert = await dialog.findByRole('alert')
+  const loginField = dialog.getByRole('textbox', { name: 'GitHub login' })
 
   if (open) {
+    // #2240: the refusal describes the login field, which shows as invalid; Open keeps the link's primary color.
+    expect(loginField).toHaveAccessibleDescription(`${account.login} is already a user. Open ${open}`)
+    expect(loginField).toHaveAttribute('aria-invalid', 'true')
+    expect(loginField).toHaveClass('border-destructive')
+    expect(within(alert).getByRole('button', { name: `Open ${open}` })).not.toHaveClass('text-inherit')
     await actor.click(within(alert).getByRole('button', { name: `Open ${open}` }))
     expect(await screen.findByRole('dialog', { name: `Edit ${open}` })).toBeVisible()
     expect(screen.queryByRole('dialog', { name: 'Add user' })).not.toBeInTheDocument()
   } else {
     expect(alert).toHaveTextContent('A user with that GitHub login already exists.')
     expect(within(alert).queryByRole('button', { name: /^Open / })).not.toBeInTheDocument()
+    // A refusal with nothing to open keeps the field neutral and undescribed.
+    expect(loginField).not.toHaveAttribute('aria-describedby')
+    expect(loginField).not.toHaveAttribute('aria-invalid')
+    expect(loginField).not.toHaveClass('border-destructive')
   }
   expect(calls.filter(({ method }) => method === 'POST')).toEqual([
     { method: 'POST', path: 'users', body: { github_login: account.login, github_user_id: account.github_user_id, role: 'member' } },
@@ -147,9 +157,13 @@ it('clears the duplicate action when the GitHub login changes', async () => {
   await actor.click(await dialog.findByRole('button', { name: `Add ${account.login}` }))
   expect(await dialog.findByRole('button', { name: 'Open mpatel' })).toBeVisible()
 
+  expect(login).toHaveAttribute('aria-invalid', 'true')
   await actor.clear(login)
   await actor.type(login, 'different-login')
   expect(dialog.queryByRole('button', { name: 'Open mpatel' })).not.toBeInTheDocument()
+  expect(login).not.toHaveAttribute('aria-describedby')
+  expect(login).not.toHaveAttribute('aria-invalid')
+  expect(login).not.toHaveClass('border-destructive')
   expect(dialog.queryByRole('alert')).not.toBeInTheDocument()
   expect(dialog.getByRole('button', { name: 'Check account' })).toBeEnabled()
 })
