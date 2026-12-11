@@ -34,6 +34,11 @@ function refusal(id: number, code: string, hoursAgo: number, overrides: Partial<
 }
 
 describe("plain reasons for refused requests", () => { // invariant
+  it("explains refusals from the Director assignment routes", () => {
+    expect(apiErrorMessage({ detail: { code: "not_team_director" } })).toBe("Only a Director of this team can do this.");
+    expect(apiErrorMessage({ detail: { code: "admin_required" } })).toBe("Only an admin can do this.");
+  });
+
   it("maps session refusals to plain language", () => {
     expect(apiErrorMessage({ detail: "signin_required" })).toBe("Sign in to continue.");
     expect(apiErrorMessage({ detail: "signin_not_configured" })).toBe("Sign-in is unavailable on this factory.");

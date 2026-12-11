@@ -79,6 +79,11 @@ beforeEach(() => {
   vi.mocked(updateAgentTeamLeader).mockResolvedValue(team)
   fixtureFetch((path) => {
     if (path === 'agent-teams/presets/1/summary') return jsonResponse(summary)
+    if (path === 'agent-teams/presets/1/directors') return jsonResponse({
+      created_by_user_id: null,
+      directors: [{ user_id: 1, display_name: 'Director', added_at: stamp, added_by_user_id: null }],
+    })
+    if (path === 'users') return jsonResponse([{ id: 1, github_login: null, display_name: 'Director', is_bootstrap: true }])
     if (path === 'agent-teams/presets/1/github-scopes') return jsonResponse({ scopes: [{ id: 1 }, { id: 2 }] })
     if (path === 'factory/work-items') return jsonResponse({ counts: { total: 2, active: 0, attention: 0, finished: 0, queued: 0, review: 0, unknown: 0 }, items: [], total: 2, has_more: false, next_cursor: null, generated_at: stamp, filters: {}, schema_version: 1 })
     return jsonResponse({ detail: 'x' }, 404)

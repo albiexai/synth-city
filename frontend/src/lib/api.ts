@@ -186,6 +186,8 @@ const operatorErrorMessages: Record<string, string> = {
 }
 
 const userPolicyMessages: Record<string, string> = {
+  admin_required: 'Only an admin can do this.',
+  not_team_director: 'Only a Director of this team can do this.',
   user_exists: 'A user with that GitHub login already exists.',
   last_admin: 'The factory must have at least one admin.',
   bootstrap_user_fixed: 'The bootstrap admin cannot be demoted or removed.',
