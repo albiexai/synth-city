@@ -7,7 +7,7 @@ import binascii
 import json
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
@@ -23,6 +23,7 @@ from app.models import factory_schemas as wire
 from app.services import campaign_progress_service as campaign_progress
 from app.services import campaign_record_service as campaigns
 from app.services.factory_audit_service import current_context_key
+from app.services.factory_verifying_wait import SUMMARIES as VERIFYING_SUMMARIES, explain_verifying, load_verifying_facts
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.github_client import github_client
@@ -58,7 +59,7 @@ REASON_SUMMARIES = {
     "runtime_not_observed": "Runtime availability has not been observed.",
     "job_not_scheduled": "Repository intake is not scheduled.",
     "intake_eligible": "Configured intake is available; work eligibility still applies.",
-    "work_queued": "Waiting for dispatch.", "checks_running": "Checks are being verified.",
+    "work_queued": "Waiting for dispatch.", **VERIFYING_SUMMARIES,
     "owner_ack_required": "Waiting for the assigned owner to acknowledge the plan.",
     "work_assigned": "Work is assigned to the owner.", "human_review": "Ready for human review.",
     "abandoned_by_operator": "Operator requested stop. Retry may remain available.",
@@ -362,7 +363,7 @@ def association(slot, member, sessions, bindings, retired, now):
                                        member_id=member.id, session_id=current.id))
 
 
-def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None):
+def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, verifying=None, now=None):
     status = item.dispatch_status
     if display_state is not None:
         if display_state.kind == "split" and display_state.ready_to_end:
@@ -387,7 +388,7 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
     elif status == "pending":
         actor, code = "unknown", "work_queued"
     elif status == "verifying":
-        actor, code = "unknown", "checks_running"
+        return explain_verifying(verifying, now or datetime.utcnow())
     elif status == "dispatched":
         actor, code = "owner", "owner_ack_required" if item.ack_received_at is None else "work_assigned"
     elif status in ("ready_for_review", "awaiting_human_review"):
@@ -476,6 +477,7 @@ async def work_projections(db, rows, now, owner_positions=None):
     result = []
     hold, recovery_attempt = stopped_attempt_policy(hold_code())
     routing_time = naive_utc(utc_now())
+    verifying = await load_verifying_facts(db, rows, routing_time)
     for item, scope, team in rows:
         auth = authority[item.id]
         workspace, refusal = bindings_by_item.get(item.id, (None, None))
@@ -493,6 +495,7 @@ async def work_projections(db, rows, now, owner_positions=None):
         owner_members = members_by_slot.get(slot.id, []) if slot is not None else []
         member = owner_members[0] if len(owner_members) == 1 else None
         leader_slot = leaders.get(team.id)
+        team_leader_slot = leader_slot  # the current enabled Leader slot, before the approver override below
         leader_members = members_by_slot.get(leader_slot.id, []) if leader_slot else []
         leader_member = leader_members[0] if len(leader_members) == 1 else None
         designated_id = auth.pending_approval.leader_member_id if auth.pending_approval else item.ack_approver_member_id
@@ -537,7 +540,10 @@ async def work_projections(db, rows, now, owner_positions=None):
                 name=slot.display_name, configured_provider=slot.provider, provider_label=providers.get(slot.provider)) if slot else None,
             approver=wire.ApproverReference(slot_id=leader_slot.id, member_id=leader_member.id if leader_member else None,
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
-            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state),
+            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state,
+                            verifying=replace(verifying[item.id], owner_name=slot.display_name if slot else None,
+                                             leader_name=team_leader_slot.display_name if team_leader_slot else None)
+                            if item.id in verifying else None, now=routing_time),
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
                                   max_approval_rounds=scope.max_approval_rounds, continuation_enabled=scope.continuation_enabled),

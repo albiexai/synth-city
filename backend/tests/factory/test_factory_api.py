@@ -671,15 +671,17 @@ async def test_projection_failure_is_not_zero_data(factory_client, monkeypatch):
 
 async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_client, factory_store, record_property):
     measured = []
-    for limit in (1, 100):
+    for limit in (1, 20, 100):
         factory_store.statements.clear()
         response = await get_ok(factory_client, "work-items", limit=limit)
         assert len(response["items"]) == limit
         measured.append(len(factory_store.statements))
-    # Only the hundred-row fixture page has pending items with owner queues (one read) and cancelled items,
-    # whose deferral is read in one query (#1937). Neither read grows with the number of rows.
-    assert measured[1] == measured[0] + 2
-    assert measured[1] <= 14
+    # Pages with pending items (owner queues, one read), cancelled items (deferral, one read, #1937) and verifying
+    # items (check watches and reviews, two reads, #2140) cost a fixed number more than a one-row page. A twenty-row
+    # page already has all three kinds, so growing from twenty to a hundred rows adds no read: a per-row read would.
+    assert measured[1] == measured[0] + 4
+    assert measured[2] == measured[1]
+    assert measured[2] <= 16
     record_property("query_counts_one_hundred", measured)
 
 

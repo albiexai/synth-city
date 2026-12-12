@@ -134,9 +134,11 @@ class LinkHints(FactoryModel):
 
 
 class WaitingActor(FactoryModel):
-    actor: Literal["owner", "leader", "operator", "human", "unknown"]
+    actor: Literal["owner", "leader", "operator", "human", "ci", "verifier", "unknown"]
     reason_code: str
     summary: str
+    # The slot name of the owner or the verifier, only when stored facts name them (#2140).
+    name: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FactoryAction(FactoryModel):
