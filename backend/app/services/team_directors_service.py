@@ -4,15 +4,20 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import delete, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-from app.models.database import AgentTeamPreset, FactoryUser, TeamDirector
+from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor, TeamDirector
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
 from app.services.user_sessions import revoke_user_sessions
 
 if TYPE_CHECKING:
     from app.services.principal import Principal
+
+
+BROWSER_ACTOR_LIVE_LIMIT = 8
+BROWSER_ACTOR_CAPACITY_RETIREMENT = "system:browser_actor_capacity"
+_BROWSER_ACTOR_ADMISSION_RETIREMENT = "system:browser_actor_admission"
 
 
 class UserPolicyError(ValueError):
@@ -34,6 +39,48 @@ async def serialize_policy_write(db: AsyncSession) -> None:
         )
     else:
         await db.execute(anchor.with_for_update())
+
+
+def browser_actor_admission_is_current():
+    actor = MailExternalActor
+    return select(FactoryUser.id).where(
+        FactoryUser.id == actor.browser_user_id, FactoryUser.removed_at.is_(None),
+        FactoryUser.browser_actor_admission == actor.browser_admission,
+    ).correlate(actor).exists()
+
+
+async def reconcile_browser_actors_on_upgrade(conn: AsyncConnection) -> None:
+    """Apply the live actor policy to rows created by earlier releases."""
+    actor = MailExternalActor
+    now = datetime.utcnow()
+    await conn.execute(update(actor).where(
+        or_(actor.browser_user_id.is_not(None), actor.browser_admission.is_not(None)),
+        actor.revoked_at.is_(None), ~browser_actor_admission_is_current(),
+    ).values(revoked_at=now, revoked_by=_BROWSER_ACTOR_ADMISSION_RETIREMENT))
+    ranked = select(actor.id, func.row_number().over(
+        partition_by=(actor.browser_user_id, actor.browser_admission),
+        order_by=(actor.created_at.desc(), actor.id.desc()),
+    ).label("position")).where(
+        actor.browser_user_id.is_not(None), actor.revoked_at.is_(None),
+    ).subquery()
+    await conn.execute(update(actor).where(
+        actor.id.in_(select(ranked.c.id).where(ranked.c.position > BROWSER_ACTOR_LIVE_LIMIT)),
+    ).values(revoked_at=now, revoked_by=BROWSER_ACTOR_CAPACITY_RETIREMENT))
+
+
+async def retire_stale_browser_actors(
+    db: AsyncSession, user_id: int, now: datetime, *, current_admission: int | None = None,
+) -> None:
+    """Retire old browser credentials inside the serialized user-policy transaction."""
+    actor = MailExternalActor
+    statement = update(actor).where(actor.browser_user_id == user_id, actor.revoked_at.is_(None))
+    if current_admission is not None:
+        statement = statement.where(or_(
+            actor.browser_admission.is_(None), actor.browser_admission != current_admission,
+        ))
+    await db.execute(statement.values(
+        revoked_at=now, revoked_by=_BROWSER_ACTOR_ADMISSION_RETIREMENT,
+    ).execution_options(synchronize_session=False))
 
 
 async def _active_user(db: AsyncSession, user_id: int) -> FactoryUser:
@@ -189,6 +236,7 @@ async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
     user.github_avatar_url = None
     user.browser_actor_admission += 1
     await revoke_user_sessions(db, user.id, reason="bootstrap_unclaimed")
+    await retire_stale_browser_actors(db, user.id, datetime.utcnow())
     await _record_change(db, principal, "Unclaimed bootstrap", user.id)
 
 
@@ -242,6 +290,7 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
         raise UserPolicyError(409, "last_team_director", team_ids=list(team_ids))
 
     await revoke_user_sessions(db, user_id, reason="user_removed")
+    await retire_stale_browser_actors(db, user_id, datetime.utcnow())
     team_ids = (await db.scalars(
         delete(TeamDirector).where(TeamDirector.user_id == user_id).returning(TeamDirector.preset_id)
     )).all()
