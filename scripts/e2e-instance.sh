@@ -24,6 +24,7 @@
 #   E2E_ROOT        Temporary root (default: mktemp). It must be new, empty, or
 #                   marked with a .deck-e2e-root file. It is removed on exit.
 #   E2E_SKIP_BUILD  Set to 1 to reuse an existing frontend/dist.
+#   E2E_SIGNIN      Set to 1 for sign-in with the same-origin fake GitHub.
 #   E2E_KEEP_ROOT   Set to 1 to keep the temporary root after exit.
 #   E2E_TMUX        The tmux executable (default: the first tmux on PATH).
 #   E2E_NO_TMUX     Set to 1 to run without a tmux server. Albiex Synth City then sees no
@@ -42,6 +43,7 @@ BACKEND_LOG="${E2E_BACKEND_LOG:-}"
 if [[ -n "$BACKEND_LOG" && "$BACKEND_LOG" != /* ]]; then BACKEND_LOG="$PWD/$BACKEND_LOG"; fi
 INSTANCE_URL="http://127.0.0.1:$PORT"
 NO_TMUX="${E2E_NO_TMUX:-0}"
+SIGNIN="${E2E_SIGNIN:-0}"
 ROOT_MARKER=".deck-e2e-root"
 
 refuse() {
@@ -50,6 +52,8 @@ refuse() {
 }
 
 # --- Refusals that need no process -------------------------------------------
+
+[[ "$SIGNIN" == 0 || "$SIGNIN" == 1 ]] || refuse "E2E_SIGNIN must be 0 or 1"
 
 # Another Albiex Synth City (for example production Agent Mail) must not be reachable
 # through the caller's environment.
@@ -238,7 +242,25 @@ CLEAN_ENV+=(
 )
 
 cd "$RUN_DIR"
-run_clean "$PYTHON" "$REPO_ROOT/scripts/e2e/seed.py" --database "$DB_PATH" --root "$ROOT" >&2
+SEED_ARGS=(--database "$DB_PATH" --root "$ROOT")
+if [[ "$SIGNIN" == 1 ]]; then
+  SEED_ARGS+=(--signin-users)
+fi
+run_clean "$PYTHON" "$REPO_ROOT/scripts/e2e/seed.py" "${SEED_ARGS[@]}" >&2
+
+APP_ARGS=(app.main:app --app-dir "$REPO_ROOT/backend")
+if [[ "$SIGNIN" == 1 ]]; then
+  APP_ARGS=(fake_github:create_app --factory --app-dir "$REPO_ROOT/scripts/e2e")
+  CLEAN_ENV+=(
+    "SYNTH_CITY_PUBLIC_URL=$INSTANCE_URL"
+    "MAIL_CAPABILITY_TOKENS_REQUIRED=1"
+    "GITHUB_OAUTH_CLIENT_ID=e2e-github-client"
+    "GITHUB_OAUTH_CLIENT_SECRET=e2e-github-secret"
+    "GITHUB_OAUTH_BASE_URL=$INSTANCE_URL/_e2e_github"
+    "GITHUB_API_BASE_URL=$INSTANCE_URL/_e2e_github"
+    "GITHUB_DEVICE_FLOW_ENABLED=1"
+  )
+fi
 
 # Not through run_clean: a backgrounded function is a subshell, and its PID
 # would not be the server's. env execs Python, so $! is the server itself.
@@ -252,10 +274,10 @@ LOG_LEVEL=warning
 SERVER_ARGS=(--host 127.0.0.1 --port "$PORT" --timeout-keep-alive 150 --log-level "$LOG_LEVEL")
 if [[ -n "$BACKEND_LOG" ]]; then
   mkdir -p "$(dirname "$BACKEND_LOG")"
-  env -i "${CLEAN_ENV[@]}" "$PYTHON" -m uvicorn app.main:app --app-dir "$REPO_ROOT/backend" \
+  env -i "${CLEAN_ENV[@]}" "$PYTHON" -m uvicorn "${APP_ARGS[@]}" \
     "${SERVER_ARGS[@]}" >> "$BACKEND_LOG" 2>&1 &
 else
-  env -i "${CLEAN_ENV[@]}" "$PYTHON" -m uvicorn app.main:app --app-dir "$REPO_ROOT/backend" \
+  env -i "${CLEAN_ENV[@]}" "$PYTHON" -m uvicorn "${APP_ARGS[@]}" \
     "${SERVER_ARGS[@]}" &
 fi
 backend_pid=$!

@@ -22,13 +22,36 @@ command -v curl >/dev/null || { echo "curl is required" >&2; exit 69; }
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 69; }
 
 MCP_SESSION_FRESHNESS_SECONDS=3600
+preflight_operator_token=${SYNTH_CITY_OPERATOR_TOKEN:-}
+
+if [[ -n $preflight_operator_token ]]; then
+  if [[ $preflight_operator_token == *$'\r'* || $preflight_operator_token == *$'\n'* ]]; then
+    echo "invalid operator token" >&2
+    exit 64
+  fi
+  if [[ $synth_city_base_url != https://* &&
+        ! $synth_city_base_url =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/|$) ]]; then
+    echo "operator token requires HTTPS or loopback HTTP" >&2
+    exit 64
+  fi
+fi
 
 get_json() {
-  curl --silent --show-error --fail --request GET \
-    --header 'Accept: application/json' "$1"
+  local -a options=(--silent --show-error --fail --request GET
+    --header 'Accept: application/json')
+  if [[ -n $preflight_operator_token ]]; then
+    curl --disable "${options[@]}" --header @- "$1" <<<"X-Synth-City-Operator-Token: $preflight_operator_token"
+  else
+    curl "${options[@]}" "$1"
+  fi
 }
 
 health=$(get_json "$synth_city_base_url/health")
+if [[ -n $preflight_operator_token && $(jq -r '.version // empty' <<<"$health") == "" ]]; then
+  authenticated_health=$(get_json "$synth_city_base_url/api/v1/health")
+  health=$(jq --arg version "$(jq -r '.version // "unknown"' <<<"$authenticated_health")" \
+    '.version = $version' <<<"$health")
+fi
 preset=$(get_json "$synth_city_base_url/api/v1/agent-teams/presets/$preset_id")
 scopes=$(get_json "$synth_city_base_url/api/v1/agent-teams/presets/$preset_id/github-scopes")
 items=$(get_json "$synth_city_base_url/api/v1/agent-teams/presets/$preset_id/github-work-items?limit=200")
