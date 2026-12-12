@@ -1,6 +1,12 @@
 import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRegistry'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import {
+  carriesBothCredentials, clearUserSession, CREDENTIAL_HEADERS, credentialHeaders, type DirectorCredential, getUserSession,
+  sentCredential, setUserSession,
+} from './authHeaders'
 import { API_BASE_URL } from './constants'
+
+export { clearUserSession, getUserSession, setUserSession } from './authHeaders'
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
@@ -20,7 +26,7 @@ export function notifyApiWrite(method?: string, endpoint?: string) {
 
 // Codebase audit 2026-11-30 (WS-3 CRIT-1): these reads return the content of a file the caller names, so the backend
 // asks for the Director key on them too when one is configured.
-const FILE_CONTENT_READS = ['config/raw', 'codex-config/file', 'codex-config/raw', 'memory/file', 'memory/imports']
+const FILE_CONTENT_READS = ['config/raw', 'codex-config/file', 'codex-config/raw', 'memory/file', 'memory/imports', 'installation/checks', 'installation/settings']
 
 function isFileContentRead(endpoint?: string): boolean {
   if (!endpoint) return false
@@ -35,7 +41,79 @@ function isFileContentRead(endpoint?: string): boolean {
 export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<string, string> {
   if (READ_METHODS.has(method.toUpperCase()) && !isFileContentRead(endpoint)) return {}
   const token = getOperatorToken()
-  return token ? { 'X-Synth-City-Operator-Token': token } : {}
+  return token ? credentialHeaders({ kind: 'key', token }) : {}
+}
+
+/** Sent on this window when a request needs sign-in: the session (if any) has already been cleared. */
+export const SIGNIN_REQUIRED_EVENT = 'synth-city:signin-required'
+const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid'])
+/** Sent on this window on a 403: the person's permissions may have changed, so whoever holds them reads them again (R4). */
+export const PERMISSIONS_REFRESH_EVENT = 'synth-city:permissions-refresh'
+
+// R4: the sign-in redirect goes out once. Set when SIGNIN_REQUIRED_EVENT is sent; reset at sign-in (signedIn), and when a
+// request carrying the credential this tab still holds succeeds (a person who went on with the emergency key).
+let signinRedirectSent = false
+
+/** Store the session a sign-in returned, and allow the next sign-in redirect (R4). */
+export function signedIn(session: string): void {
+  setUserSession(session)
+  signinRedirectSent = false
+}
+
+/**
+ * Whether the credential a request carried is still the one this tab holds (R4): an older answer never acts on a newer
+ * one. A request that carried nothing matches only while nothing is held (V1 review 1033): its refusal never evaluated a
+ * key stored since.
+ */
+function stillStored(sent: DirectorCredential | null): boolean {
+  const session = getUserSession()
+  if (sent?.kind === 'session') return session === sent.token
+  return session === null && getOperatorToken() === (sent?.token ?? null)
+}
+
+// Whether this factory has sign-in on, from /auth/status: null until it is known. Until then requests go as with
+// sign-in off.
+let signinEnabled: boolean | null = null
+export function setSigninEnabled(enabled: boolean | null): void {
+  signinEnabled = enabled
+}
+
+/**
+ * The one credential a request carries. A stored session goes on every request; the Director key then never does,
+ * so a request never carries both. With sign-in on, a person who chose the emergency key sends it on every request,
+ * because reads need a credential too. With sign-in off the key goes exactly as before sign-in existed.
+ */
+function storedCredentialHeaders(method = 'GET', endpoint?: string): Record<string, string> {
+  const session = getUserSession()
+  if (session) return credentialHeaders({ kind: 'session', token: session })
+  const key = signinEnabled ? getOperatorToken() : null
+  return key ? credentialHeaders({ kind: 'key', token: key }) : operatorWriteHeaders(method, endpoint)
+}
+
+/**
+ * The headers a request is sent with: this tab's own (content type, stored credential, scope user), then the caller's.
+ * A caller's header replaces this tab's header of the same name, whatever its letter case, so a name is never sent
+ * twice.
+ */
+function mergeHeaders(own: Record<string, string>, callers: HeadersInit | undefined): Record<string, string> {
+  const given = callers instanceof Headers || Array.isArray(callers) ? Object.fromEntries(new Headers(callers).entries()) : callers ?? {}
+  const merged = { ...own }
+  for (const name of Object.keys(given)) {
+    for (const ownName of Object.keys(merged)) if (ownName.toLowerCase() === name.toLowerCase()) delete merged[ownName]
+  }
+  return { ...merged, ...given }
+}
+
+/**
+ * A request that would carry both the session and the Director key (#2089, step 3 plan R1). The session is the
+ * credential while one is stored, and every Director action asks for it first, so this only stops a caller that still
+ * hands in a key it got before sign-in. The request never reaches the network.
+ */
+export class CredentialConflictError extends Error {
+  constructor() {
+    super('A request may carry the session or the Director key, never both.')
+    this.name = 'CredentialConflictError'
+  }
 }
 
 /**
@@ -70,16 +148,50 @@ export function buildEndpoint(
   return queryString ? `${endpoint}?${queryString}` : endpoint;
 }
 
+interface StructuredApiErrorDetail {
+  message?: string
+  block_code?: string
+  code?: string
+  msg?: string
+  proven_non_write?: boolean
+  [key: string]: unknown
+}
+
 export interface ApiError {
   message?: string
-  detail?: string | { message?: string; block_code?: string; code?: string; msg?: string; proven_non_write?: boolean } | Array<{ msg?: string }>
+  detail?: string | StructuredApiErrorDetail | Array<{ msg?: string }>
 }
 
 const operatorErrorMessages: Record<string, string> = {
   operator_token_required: 'Enter the Director key to continue.',
   operator_token_invalid: 'The Director key was rejected. Clear it and enter a valid key.',
   operator_token_unconfigured: 'The Director key is not configured on the backend.',
+  signin_required: 'Sign in to continue.',
+  signin_not_configured: 'Sign-in is unavailable on this factory.',
+  signin_misconfigured: 'GitHub sign-in is misconfigured on this factory.',
+  github_state_invalid: 'This sign-in is no longer valid. Start again.',
+  github_code_invalid: 'GitHub rejected the sign-in code. Start again.',
+  github_unavailable: 'GitHub sign-in is temporarily unavailable.',
+  expired_token: 'The GitHub device code expired. Start again.',
+  access_denied: 'GitHub device sign-in was denied.',
+  slow_down: 'Wait before checking GitHub sign-in again.',
+  too_many_signin_attempts: 'Too many device sign-in attempts. Try again later.',
+  user_session_invalid: 'Your session has ended. Sign in again.',
+  user_session_not_found: 'That session could not be found.',
+  user_session_revoke_forbidden: 'You can only end your own sessions.',
+  supervisor_actor_not_bound: 'This Supervisor is not bound to the target team.',
+  external_actor_send_forbidden: 'This Agent Mail credential cannot send to that destination.',
+  installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
+}
+
+const userPolicyMessages: Record<string, string> = {
+  admin_required: 'Only an admin can do this.',
+  not_team_director: 'Only a Director of this team can do this.',
+  user_exists: 'A user with that GitHub login already exists.',
+  last_admin: 'The factory must have at least one admin.',
+  bootstrap_user_fixed: 'The bootstrap admin cannot be demoted or removed.',
+  last_team_director: 'Each team must have at least one Director.',
 }
 
 export function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {
@@ -91,6 +203,8 @@ export function apiErrorMessage(error: ApiError, fallback = 'An error occurred')
   if (error.detail && !Array.isArray(error.detail) && typeof error.detail === 'object') {
     if (error.detail.message) return error.detail.message
     if (error.detail.msg) return error.detail.msg
+    const code = error.detail.code
+    if (code && Object.hasOwn(userPolicyMessages, code)) return userPolicyMessages[code]
   }
   return error.message || fallback
 }
@@ -100,24 +214,53 @@ export class ApiHttpError extends Error {
   readonly blockCode?: string
   readonly code?: string
   readonly provenNonWrite?: boolean
+  /** A plain string `detail`, such as `not_admitted`: the refusal code itself, before it becomes a message. */
+  readonly detailCode?: string
+  readonly detail?: ApiError['detail']
 
-  constructor(message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean) {
+  constructor(
+    message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean,
+    detailCode?: string, detail?: ApiError['detail'],
+  ) {
     super(message)
     this.name = 'ApiHttpError'
     this.status = status
     this.blockCode = blockCode
     this.code = code
     this.provenNonWrite = provenNonWrite
+    this.detailCode = detailCode
+    this.detail = detail
   }
+}
+
+/**
+ * Whether an error shows that the stored Director key itself was refused (#2089, R1): the request sent the key, and
+ * the answer is 401 operator_token_invalid. A refused session (user_session_invalid) or a refused terminal ticket is
+ * not a refused key, so only this outcome may clear the stored key.
+ */
+export function keyWasRefused(error: unknown, sent: DirectorCredential | null | undefined): boolean {
+  return sent?.kind === 'key' && error instanceof ApiHttpError && error.status === 401
+    && error.detailCode === 'operator_token_invalid'
 }
 
 function httpError(response: Response, body: ApiError): ApiHttpError {
   const detail = body.detail
-  const blockCode = detail && !Array.isArray(detail) && typeof detail === 'object'
-    ? detail.block_code
-    : undefined
-  return new ApiHttpError(apiErrorMessage(body), response.status, blockCode, detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.code : undefined,
-    detail && !Array.isArray(detail) && typeof detail === 'object' ? detail.proven_non_write : undefined)
+  const structured = detail && !Array.isArray(detail) && typeof detail === 'object' ? detail : undefined
+  return new ApiHttpError(
+    apiErrorMessage(body), response.status, structured?.block_code, structured?.code, structured?.proven_non_write,
+    typeof detail === 'string' ? detail : undefined, detail,
+  )
+}
+
+/**
+ * The error for a failed response, read the one way every request reads it: the JSON body, else the status line. A
+ * string detail is kept as detailCode, so keyWasRefused sees it on every path, the allow-listed raw fetches too.
+ */
+export async function errorFromResponse(response: Response): Promise<ApiHttpError> {
+  const body: ApiError = await response.json().catch(() => ({
+    message: `HTTP ${response.status}: ${response.statusText}`,
+  }))
+  return httpError(response, body)
 }
 
 export class ApiClient {
@@ -153,21 +296,230 @@ export class ApiClient {
 
 export const api = new ApiClient()
 
-// Helper function for simpler API calls
-export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
-    const url = `${API_BASE_URL}${endpoint}`
+// #2088: a request that sent a credential of its own (CREDENTIAL_HEADERS) is never retried with the key.
+const KEY_RETRY_METHODS = new Set(['GET', 'HEAD'])
 
+/** The error body of a response, read from a copy so the caller can still read it; null when it cannot be read. */
+async function peekError(response: Response): Promise<ApiError | null> {
   try {
-    const response = await fetch(url, {
-      ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...operatorWriteHeaders(options?.method, endpoint),
-          ...scopeUserHeaders(),
-        ...options?.headers,
-      },
-    })
+    return await response.clone().json()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * A read sent before /auth/status said sign-in is on carries no key, so a factory with sign-in on refuses it with
+ * 401 signin_required although the person chose the emergency key. Such a read is a candidate for one retry with the
+ * key: a GET or HEAD (the backend's read gate refuses it before any handler runs) that sent no credential and was
+ * refused with signin_required. Whether it is retried is decided by the state at the retry site (see apiClient).
+ */
+async function signinRequiredRead(response: Response, method: string, sent: Record<string, string>): Promise<boolean> {
+  if (response.status !== 401 || !KEY_RETRY_METHODS.has(method)) return false
+  const names = new Set(Object.keys(sent).map((name) => name.toLowerCase()))
+  if (CREDENTIAL_HEADERS.some((name) => names.has(name))) return false
+  const body = await peekError(response)
+  return body?.detail === 'signin_required'
+}
+
+/**
+ * One request with this tab's credential, shared by apiClient and apiFetch so both behave the same (#2202): the
+ * session, or the key only when no session is stored; the one stored-key retry of a read sent before sign-in was known
+ * (#2205); and, on a final 401 that needs sign-in, the session cleared and SIGNIN_REQUIRED_EVENT sent.
+ */
+async function sendWithCredentials(endpoint: string, options?: RequestInit): Promise<Response> {
+  // No request starts while this tab signs out (#2202): not with the old session, and not without one.
+  if (signingOut) throw new SignedOutError()
+  const work = sendOnce(endpoint, options, sessionGeneration)
+  inFlight.add(work)
+  try {
+    return await work
+  } finally {
+    inFlight.delete(work)
+  }
+}
+
+async function sendOnce(endpoint: string, options: RequestInit | undefined, generation: number): Promise<Response> {
+  // A request sent before a sign-out began belongs to an ended session: its answer no longer acts on this tab's
+  // credentials (no stored-key retry, no clearing, no sign-in redirect), whenever it arrives.
+  const ended = () => generation !== sessionGeneration
+  assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
+  const url = `${API_BASE_URL}${endpoint}`
+  const method = (options?.method ?? 'GET').toUpperCase()
+  const sent = mergeHeaders({
+    'Content-Type': 'application/json',
+    ...storedCredentialHeaders(options?.method, endpoint),
+    ...scopeUserHeaders(),
+  }, options?.headers)
+  // The one-credential rule, checked on what would be sent (R1): never both the session and the key.
+  if (carriesBothCredentials(sent)) throw new CredentialConflictError()
+  let response = await fetch(url, { ...options, headers: sent })
+  const candidate = await signinRequiredRead(response, method, sent)
+  // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
+  // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
+  const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
+  // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
+  // user too, even if the page has moved since), which carried no credential, and adds the key alone.
+  let used = sent
+  if (key !== null && !ended()) {
+    if (signinEnabled === null) setSigninEnabled(true)
+    used = { ...sent, ...credentialHeaders({ kind: 'key', token: key }) }
+    response = await fetch(url, { ...options, headers: used })
+  }
+  const carried = sentCredential(used)
+  if (response.status === 401) {
+    const body = await peekError(response)
+    // R4: only for the credential this request carried, while this tab still holds it (none for none), and only once
+    // until the next sign-in. A newer sign-in is never cleared or redirected by an older request's answer.
+    if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail) && !ended() && stillStored(carried)
+      && !signinRedirectSent) {
+      signinRedirectSent = true
+      clearUserSession()
+      window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
+    }
+  } else if (response.status === 403) {
+    // R4: a refusal may mean the permissions changed; the error itself reaches the caller as before.
+    if (!ended()) window.dispatchEvent(new Event(PERMISSIONS_REFRESH_EVENT))
+  } else if (response.ok && carried !== null && stillStored(carried)) {
+    signinRedirectSent = false
+  }
+  return response
+}
+
+// #2202: signing out. The order is guaranteed here, in the one request path, not by when React unmounts a page.
+/** A request refused because this tab is signing out. It never reached the network. */
+export class SignedOutError extends Error {
+  constructor() {
+    super('Signing out.')
+    this.name = 'SignedOutError'
+  }
+}
+/** Sent on this window when a sign-out starts and when it ends. */
+export const SIGNING_OUT_EVENT = 'synth-city:signing-out'
+const SIGNOUT_WAIT_MS = 5_000
+const REVOKE_RETRY_MS = 1_000
+const REVOKE_TIMEOUT_MS = 5_000
+let signingOut = false
+let sessionGeneration = 0
+const inFlight = new Set<Promise<Response>>()
+
+export function isSigningOut(): boolean {
+  return signingOut
+}
+
+/** Only for tests: forget requests an earlier test left pending, and any sign-out it left running. */
+export function resetRequestTracking(): void {
+  inFlight.clear()
+  signingOut = false
+  signinRedirectSent = false
+}
+
+/** POST /auth/sign-out with the session being ended. It is the one request a sign-out sends past its own barrier. */
+export function revokeSession(session: string, signal?: AbortSignal): Promise<Response> {
+  return fetch(`${API_BASE_URL}auth/sign-out`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) },
+    signal,
+  })
+}
+
+/** One revoke try, given five seconds. A try that has not answered by then is cancelled and counts as a network failure;
+ * whatever it answers later is never read, so it cannot change the barrier, the stored session or a later session. */
+async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => Promise<Response>, session: string): Promise<Response> {
+  const controller = new AbortController()
+  const sent = revoke(session, controller.signal)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new DOMException('The sign-out request did not answer in time.', 'TimeoutError'))
+    }, REVOKE_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([sent, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
+ * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
+ * revocation; one still pending then is answered as an ended session's request (see sendOnce). (4) The session is
+ * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error, a 5xx or a try
+ * that does not answer within five seconds is tried once more after a second. When both tries fail, the tab is still
+ * signed out and the server ends the session at its idle limit. (5) Whatever happens, requests may start again at the
+ * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
+ */
+export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
+  const session = getUserSession()
+  if (session === null) return
+  signingOut = true
+  sessionGeneration++
+  window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
+  clearUserSession()
+  try {
+    let waited: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      Promise.allSettled([...inFlight]),
+      new Promise<void>((resolve) => { waited = setTimeout(resolve, SIGNOUT_WAIT_MS) }),
+    ])
+    clearTimeout(waited)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const response = await revokeAttempt(revoke, session)
+        if (response.status < 500) return
+      } catch { /* The network failed, or the try did not answer in time: try once more. */ }
+      if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
+    }
+  } finally {
+    signingOut = false
+    window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
+  }
+}
+
+/** The file name a download response gives (Content-Disposition), or the fallback. */
+function downloadName(disposition: string | null, fallback: string): string {
+  const encoded = disposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded)
+    } catch {
+      return fallback
+    }
+  }
+  return disposition?.match(/filename="?([^";]+)"?/i)?.[1] ?? fallback
+}
+
+/**
+ * #2202: download a file through the same credentialed request as every other read (a plain link would carry no
+ * credential, so with sign-in on it would be refused), and save it from a blob under the server's file name.
+ */
+export async function apiDownload(endpoint: string, fallbackName: string): Promise<void> {
+  const response = await apiFetch(endpoint)
+  if (!response.ok) {
+    const error: ApiError = (await peekError(response)) ?? { message: `HTTP ${response.status}` }
+    throw new Error(apiErrorMessage(error, 'The download failed'))
+  }
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = downloadName(response.headers.get('Content-Disposition'), fallbackName)
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  // Revoked once the click has handed the blob to the download.
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
+/** The raw Response of an API request made with this tab's credential, for a caller that reads a status or a blob. */
+export function apiFetch(endpoint: string, options?: RequestInit): Promise<Response> {
+  return sendWithCredentials(endpoint, options)
+}
+
+export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  try {
+    const response = await sendWithCredentials(endpoint, options)
 
     if (response.ok) notifyApiWrite(options?.method, endpoint)
 
@@ -177,10 +529,7 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
     }
 
     if (!response.ok) {
-      const error: ApiError = await response.json().catch(() => ({
-        message: `HTTP ${response.status}: ${response.statusText}`,
-      }))
-      throw httpError(response, error)
+      throw await errorFromResponse(response)
     }
 
     return response.json()

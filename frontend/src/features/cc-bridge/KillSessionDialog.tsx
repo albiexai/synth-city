@@ -12,12 +12,16 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
 import { DOC_PATHS, MODAL_SIZES, docsUrl } from '@/lib/constants'
-import { ApiHttpError } from '@/lib/api'
-import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { ApiHttpError, keyWasRefused } from '@/lib/api'
+import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { SharedOperatorUserWarning } from '@/features/agent-teams/SharedOperatorUserWarning'
 import { killSession } from './api'
 import type { CCSession } from './types'
 import type { InstanceIdentity } from '@/types/status'
+import { credentialFor, storedCredential } from '@/lib/authHeaders'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 
 interface KillSessionDialogProps {
   open: boolean
@@ -36,34 +40,41 @@ export function KillSessionDialog({
   onKilled,
   instance,
 }: KillSessionDialogProps) {
+  const access = useTeamAction('any_user')
   const [cleanupWorktree, setCleanupWorktree] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [operatorTokenInput, setOperatorTokenInput] = useState('')
+  const directorCredential = useDirectorCredential()
 
   async function handleKill() {
-    if (!session) return
-    const operatorToken = getOperatorToken() ?? operatorTokenInput.trim()
-    if (!operatorToken) {
+    if (!session || !access.isAllowed()) return
+    const typedKey = operatorTokenInput.trim()
+    const credential = storedCredential() ?? (typedKey ? credentialFor(typedKey) : null)
+    if (!credential) {
       setError('Enter the Albiex Synth City Director key to terminate a session.')
       return
     }
     setSubmitting(true)
     setError(null)
+    // #2089 (R1): the kill goes with the session while one is stored. Only an outcome of the key itself may store or
+    // clear it: a key is stored after a kill that sent it, and cleared when that key was refused.
     try {
-      const result = await killSession(session.session_name, operatorToken, cleanupWorktree)
+      const result = await killSession(session.session_name, credential, cleanupWorktree)
       if (result.error) {
         setError(result.error)
       } else {
-        setOperatorToken(operatorToken)
+        if (credential.kind === 'key') setOperatorToken(credential.token)
         handleOpenChange(false)
         onKilled()
       }
     } catch (err) {
-      if (err instanceof ApiHttpError && err.status === 401) {
+      if (keyWasRefused(err, credential)) {
         clearOperatorToken()
         setOperatorTokenInput('')
         setError('The Albiex Synth City Director key was rejected. Enter a valid key and retry.')
+      } else if (credential.kind === 'session' && err instanceof ApiHttpError && err.status === 401) {
+        setError('Your sign-in session was refused. Sign in again.')
       } else {
         setError(err instanceof Error ? err.message : 'Failed to kill session')
       }
@@ -111,7 +122,7 @@ export function KillSessionDialog({
           </div>
         )}
 
-        {!getOperatorToken() && (
+        {!directorCredential && (
           <div className="space-y-2">
             <Label htmlFor="kill-session-operator-token">Director key</Label>
             <Input
@@ -130,6 +141,7 @@ export function KillSessionDialog({
           <p className="text-sm text-destructive">{error}</p>
         )}
 
+        <ReadOnlyNotice id={access.id} reason={access.reason} />
         <DialogFooter>
           <Button
             variant="outline"
@@ -142,6 +154,7 @@ export function KillSessionDialog({
             variant="destructive"
             onClick={handleKill}
             disabled={submitting}
+            {...access.aria}
           >
             {submitting ? 'Killing...' : 'Kill'}
           </Button>

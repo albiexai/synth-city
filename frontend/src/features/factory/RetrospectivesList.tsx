@@ -38,8 +38,9 @@ function Choice({ label, value, options, onChange }: {
 
 const pairs = (options: FilterOption[]) => options.map((option) => [option.value, option.label] as const)
 
-/** The campaign's selector as a name and a kind, for example ``label:release:v4.4``. */
-function nameOf(selector: string) {
+/** The campaign's selector as a name and a kind, for example ``label:release:v4.4``. The sidebar labels campaigns with it. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function nameOf(selector: string) {
   const at = selector.indexOf(':')
   return at < 0 ? { kind: 'selector', name: selector } : { kind: selector.slice(0, at), name: selector.slice(at + 1) }
 }
@@ -110,7 +111,7 @@ function CampaignLine({ row, scopeId, onChanged }: { row: CampaignRow; scopeId: 
           {kind} · {live ? 'started' : 'finished'} {formatServerTime(live ? row.started_at : row.finished_at ?? row.started_at, { dateStyle: 'medium' })}
         </span>
         {row.status === 'active' && row.team && (
-          <span className="mt-1 block"><CampaignAdjustStart teamId={row.team.id} startedAt={row.started_at} onChanged={onChanged} /></span>
+          <div className="mt-1"><CampaignAdjustStart teamId={row.team.id} startedAt={row.started_at} onChanged={onChanged} /></div>
         )}
       </th>
       <td className={CELL} data-l="Status">

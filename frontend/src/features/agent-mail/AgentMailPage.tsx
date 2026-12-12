@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { BookOpen, Inbox, KeyRound, Mail, MessageSquarePlus, Plug, Terminal, Users } from 'lucide-react'
 import { toast } from 'sonner'
-import { ApiHttpError } from '@/lib/api'
-import { clearOperatorToken, getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { ApiHttpError, keyWasRefused } from '@/lib/api'
+import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
+import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { useAgentMailAuthenticationStatus } from './useAgentMailSetup'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
+import { useAdminReadAccess, usePermissions } from '@/features/auth/usePermissions'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { RefreshButton } from '@/components/shared/RefreshButton'
 import { Badge } from '@/components/ui/badge'
@@ -27,9 +31,12 @@ import type {
   MailMessageResponse,
 } from '@/types/agentMail'
 import {
+  canAddressAudience,
+  canAddressMember,
   fetchAgentMailInstallStatus,
   fetchAgentMailMessages,
   fetchAgentMailTeam,
+  MAIL_TEAM_REASON,
   queueAgentMailInboxCheck,
   sendAgentMailMessage,
   updateAgentMailMember,
@@ -69,30 +76,48 @@ function CountLink({ label, onClick, children }: { label: string; onClick: () =>
 }
 
 export function AgentMailPage() {
+  const permissions = usePermissions()
+  const manage = useTeamAction('settings')
+  const compose = useTeamAction('any_user')
+  const composeNoticeId = useId()
+  const canReadInstall = useAdminReadAccess()
   const { directorKeyConfigured, requiresDirectorKey, readAuthenticationStatus } = useAgentMailAuthenticationStatus()
-  const { requestToken, tokenDialog } = useOperatorTokenFlow('to see Agent Mail')
+  const { directorCredential, requestToken, tokenDialog } = useOperatorTokenFlow('to see Agent Mail')
   const protectedReadsBlocked = useRef(false)
   const pollingEnabled = useRef(false)
   // The installation requires the Director key and none is held, or the key was refused. Nothing is read until it is entered.
-  const [directorKeyNeeded, setDirectorKeyNeeded] = useState(false)
+  const [needsKey, setDirectorKeyNeeded] = useState(false)
+  const usesSession = directorCredential?.kind === 'session'
+  const directorKeyNeeded = !usesSession && needsKey
 
-  const stopRefusedReads = useCallback(async (error: unknown) => {
+  // #2089 (R1): `sent` is the credential the refused reads carried (the session first). A refused session stops the
+  // protected reads but keeps the stored key and asks for none; only the key's own refusal clears it.
+  const stopRefusedReads = useCallback(async (error: unknown, sent: DirectorCredential | null) => {
     if (error instanceof ApiHttpError && (error.status === 503 || (error.status >= 400 && error.status < 500))) {
       protectedReadsBlocked.current = true
       pollingEnabled.current = false
-      if (error.status === 401) {
-        clearOperatorToken()
+      if (error.status === 401 && sent?.kind !== 'session') {
+        if (keyWasRefused(error, sent)) clearOperatorToken()
         setDirectorKeyNeeded(true)
         try { await readAuthenticationStatus(true) } catch { /* Keep protected reads stopped. */ }
       }
     }
   }, [readAuthenticationStatus])
   const [members, setMembers] = useState<MailMemberResponse[]>([])
+  const latest = useRef({ permissions, members, canReadInstall })
+  useLayoutEffect(() => { latest.current = { permissions, members, canReadInstall } }, [permissions, members, canReadInstall])
   const [messages, setMessages] = useState<MailMessageResponse[]>([])
   const [installStatus, setInstallStatus] = useState<AgentMailInstallStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [installLoading, setInstallLoading] = useState(true)
-  const [activeTab, setActiveTab] = useState('team')
+  // The tab lives in the URL, so the sidebar can link to it. Other query parameters stay.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeTab = searchParams.get('tab') === 'conversations' ? 'conversations' : 'team'
+  const setActiveTab = useCallback((tab: string) => setSearchParams((current) => {
+    const next = new URLSearchParams(current)
+    next.set('tab', tab)
+    return next
+  }, { replace: true }), [setSearchParams])
   const [teamSearch, setTeamSearch] = useState('')
   const [teamStatus, setTeamStatus] = useState<TeamStatusFilter>('all')
   const [conversationSearch, setConversationSearch] = useState('')
@@ -108,7 +133,8 @@ export function AgentMailPage() {
   const [nudgingMemberId, setNudgingMemberId] = useState<number | null>(null)
 
   const loadOperationalData = useCallback(async (showLoading = true) => {
-    if (protectedReadsBlocked.current || (!getOperatorToken() && requiresDirectorKey())) {
+    const sent = storedCredential()
+    if (protectedReadsBlocked.current || (!sent && requiresDirectorKey())) {
       // A background poll returns here too. No read starts, so nothing is loading.
       setLoading(false)
       return
@@ -125,7 +151,7 @@ export function AgentMailPage() {
       setMessages(roots)
       pollingEnabled.current = true
     } catch (error) {
-      await stopRefusedReads(error)
+      await stopRefusedReads(error, sent)
       toast.error(error instanceof Error ? error.message : 'Failed to load Agent Mail')
     } finally {
       if (showLoading) {
@@ -135,20 +161,22 @@ export function AgentMailPage() {
   }, [stopRefusedReads, requiresDirectorKey])
 
   const loadInstallData = useCallback(async () => {
-    if (protectedReadsBlocked.current || (!getOperatorToken() && requiresDirectorKey())) {
+    const sent = storedCredential()
+    if (!latest.current.canReadInstall || protectedReadsBlocked.current || (!sent && requiresDirectorKey())) {
       setInstallLoading(false)
       return
     }
     setInstallLoading(true)
     try {
-      setInstallStatus(await fetchAgentMailInstallStatus())
+      const result = await fetchAgentMailInstallStatus()
+      if (latest.current.canReadInstall) setInstallStatus(result)
     } catch (error) {
-      await stopRefusedReads(error)
+      if (sent?.kind !== 'session') await stopRefusedReads(error, sent)
       toast.error(error instanceof Error ? error.message : 'Failed to load install status')
     } finally {
       setInstallLoading(false)
     }
-  }, [stopRefusedReads, requiresDirectorKey])
+  }, [requiresDirectorKey, stopRefusedReads])
 
   const refreshAll = useCallback(async () => {
     pollingEnabled.current = false
@@ -162,7 +190,7 @@ export function AgentMailPage() {
       return
     }
     // The key is asked for only when the person chooses to enter it, never on load.
-    const keyNeeded = configured && !getOperatorToken()
+    const keyNeeded = configured && !storedCredential()
     setDirectorKeyNeeded(keyNeeded)
     if (keyNeeded) {
       protectedReadsBlocked.current = true
@@ -188,6 +216,10 @@ export function AgentMailPage() {
       cancelled = true
     }
   }, [refreshAll])
+
+  useEffect(() => {
+    if (canReadInstall && pollingEnabled.current) void loadInstallData()
+  }, [canReadInstall, loadInstallData])
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -226,29 +258,33 @@ export function AgentMailPage() {
     return { connected, observed, unread, pending, unseenPending, stalePending }
   }, [teamMembers])
 
+  const visibleInstallStatus = canReadInstall ? installStatus : null
   const claudeReady = Boolean(
-    installStatus
-    && installStatus.claude_code_hooks_missing.length === 0
-    && installStatus.claude_code_mcp_installed
+    visibleInstallStatus
+    && visibleInstallStatus.claude_code_hooks_missing.length === 0
+    && visibleInstallStatus.claude_code_mcp_installed
   )
-  const codexReady = Boolean(installStatus?.codex_mcp_installed)
+  const codexReady = Boolean(visibleInstallStatus?.codex_mcp_installed)
   const copilotReady = Boolean(
-    installStatus?.copilot_mcp_installed && installStatus.copilot_hooks_missing.length === 0
+    visibleInstallStatus?.copilot_mcp_installed && visibleInstallStatus.copilot_hooks_missing.length === 0
   )
   const opencodeReady = Boolean(
-    installStatus?.opencode_mcp_installed && installStatus.opencode_plugin_events_missing.length === 0
+    visibleInstallStatus?.opencode_mcp_installed && visibleInstallStatus.opencode_plugin_events_missing.length === 0
   )
   const hasConfiguredIntegration = claudeReady || codexReady || copilotReady || opencodeReady
-  const setUpNames = connectedHarnessNames(installStatus)
-  const showSetupNotice = !installLoading && !directorKeyNeeded && installStatus !== null
+  const setUpNames = connectedHarnessNames(visibleInstallStatus)
+  const showSetupNotice = !installLoading && !directorKeyNeeded && visibleInstallStatus !== null
     && (!hasConfiguredIntegration || members.length === 0)
   const showCodexRegistrationNotice = !installLoading && codexReady
     && !members.some((member) => member.status === 'connected') && members.some((member) => member.status === 'observed')
 
+  const composeReason = compose.reason ?? (permissions.role === 'member' &&
+    !members.some(member => canAddressMember(permissions, member)) ? MAIL_TEAM_REASON : null)
   const openCompose = (
     kind: Exclude<MailMessageKind, 'answer'> = 'message',
     member?: MailMemberResponse
   ) => {
+    if (!compose.isAllowed() || (member ? !canAddressMember(permissions, member) : composeReason)) return
     setComposePreset({
       kind,
       recipient_member_id: member?.id ?? null,
@@ -259,6 +295,7 @@ export function AgentMailPage() {
 
   const handleUpdateMember = async (memberId: number, update: MailMemberUpdate) => {
     try {
+      manage.assertAllowed()
       await updateAgentMailMember(memberId, update)
       await loadOperationalData()
       toast.success('Participant updated')
@@ -269,8 +306,16 @@ export function AgentMailPage() {
   }
 
   const handleSendMessage = async (message: MailMessageCreate) => {
+    const assertCanSend = () => {
+      const { permissions, members } = latest.current
+      const allowed = message.kind === 'broadcast'
+        ? canAddressAudience(permissions, message.audience_type ?? '', message.audience_id ?? '', members)
+        : canAddressMember(permissions, members.find(member => member.id === message.recipient_member_id))
+      if (!allowed) throw new Error(MAIL_TEAM_REASON)
+    }
     try {
-      await sendAgentMailMessage(message)
+      assertCanSend()
+      await sendAgentMailMessage(message, assertCanSend)
       await loadOperationalData()
       toast.success('Message sent')
     } catch (error) {
@@ -280,6 +325,8 @@ export function AgentMailPage() {
   }
 
   const handleQueueInboxCheck = async (member: MailMemberResponse) => {
+    const current = latest.current.members.find(candidate => candidate.id === member.id)
+    if (!current || !latest.current.permissions.canAct('team_director', current.team_preset_id ?? undefined)) return
     setNudgingMemberId(member.id)
     try {
       const result = await queueAgentMailInboxCheck(member.id)
@@ -296,13 +343,13 @@ export function AgentMailPage() {
   return (
     <div className="space-y-4">
       {tokenDialog}
-      {directorKeyConfigured === false && (
+      {!usesSession && directorKeyConfigured === false && (
         <Alert>
           <AlertTitle>Set a Director key</AlertTitle>
           <AlertDescription>Set a Director key to protect Director actions. Mail is available without it.</AlertDescription>
         </Alert>
       )}
-      {installStatus?.mail_capability_tokens_required === false && (
+      {visibleInstallStatus?.mail_capability_tokens_required === false && (
         <Alert variant="destructive">
           <AlertTitle>Agent Mail uses legacy authentication.</AlertTitle>
           <AlertDescription>The opt-out allows unauthenticated reads and legacy registration.
@@ -340,12 +387,14 @@ export function AgentMailPage() {
             <BookOpen className="mr-2 h-4 w-4" />
             How it works
           </Button>
-          <Button onClick={() => openCompose('message')}>
+          <Button onClick={() => openCompose('message')} aria-disabled={composeReason ? true : undefined}
+            aria-describedby={composeReason ? composeNoticeId : undefined}>
             <MessageSquarePlus className="mr-2 h-4 w-4" />
             Write a message
           </Button>
         </div>
       </div>
+      <ReadOnlyNotice id={composeNoticeId} reason={composeReason} />
 
       {directorKeyNeeded && (
         <Alert className="border-amber-300 bg-amber-50/60 dark:bg-amber-950/20">
@@ -465,7 +514,7 @@ export function AgentMailPage() {
             statusFilter={teamStatus}
             onRepoSearchChange={setTeamSearch}
             onStatusFilterChange={setTeamStatus}
-            onEdit={setEditingMember}
+            onEdit={(member) => manage.run(() => setEditingMember(member))}
             onCompose={openCompose}
             onQueueInboxCheck={handleQueueInboxCheck}
             nudgingMemberId={nudgingMemberId}

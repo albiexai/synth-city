@@ -1,3 +1,4 @@
+import { useTeamAction } from './teamActionPermissions'
 import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -20,6 +21,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { MODAL_SIZES } from '@/lib/constants'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
 import { invalidTestSuites, normalizeTestSuites, sameTestSuites, TestSuiteEditor } from './TestSuiteEditor'
 import { DEFAULT_REPOSITORY_DESIGN_REVIEW } from '@/types/agentTeams'
 import type {
@@ -157,6 +159,7 @@ export function ScopeDialog({
   onSave: (scope: TeamGithubScopeInput | TeamGithubScopeUpdate) => Promise<void>
   onReturnFocus: () => void
 }) {
+  const director = useTeamAction('team_director', state?.scope?.preset_id)
   const [form, setForm] = useState<TeamGithubScopeInput>(emptyScope)
   const [viewportInput, setViewportInput] = useState(DEFAULT_REPOSITORY_DESIGN_REVIEW.viewports.join(', '))
   const design = form.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW
@@ -169,7 +172,7 @@ export function ScopeDialog({
   })
   const [saving, setSaving] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const open = state !== null
+  const open = state !== null && director.allowed
 
   useEffect(() => {
     if (!state) return
@@ -194,6 +197,7 @@ export function ScopeDialog({
   }
 
   const submit = async () => {
+    if (!director.isAllowed()) return
     setSaving(true)
     setErrorMessage(null)
     try {
@@ -537,6 +541,8 @@ export function ContinuationPolicyDialog({
   ) => Promise<void>
 }) {
   const scope = state?.scope ?? null
+  const director = useTeamAction('team_director', scope?.preset_id)
+  const directorCredential = useDirectorCredential()
   const [form, setForm] = useState<TeamGithubContinuationPolicyUpdate | null>(null)
   const [numberInputs, setNumberInputs] = useState<Record<PolicyNumberKey, string> | null>(null)
   const [saving, setSaving] = useState(false)
@@ -562,7 +568,7 @@ export function ContinuationPolicyDialog({
   }, [scope])
 
   const submit = async () => {
-    if (!scope || !form || !numberInputs) return
+    if (!scope || !form || !numberInputs || !director.isAllowed()) return
     if (form.continuation_enabled && !scope.continuation_enabled && autonomyEnabled && !confirmLiveEnable) {
       setErrorMessage('Confirm the live recovery effect before saving this policy.')
       return
@@ -594,7 +600,7 @@ export function ContinuationPolicyDialog({
   }
 
   return (
-    <Dialog open={state !== null} onOpenChange={(open) => onOpenChange(open ? state : null)}>
+    <Dialog open={state !== null && director.allowed} onOpenChange={(open) => onOpenChange(open ? state : null)}>
       <DialogContent className={MODAL_SIZES.SM}>
         <DialogHeader>
           <DialogTitle>Attempt recovery policy</DialogTitle>
@@ -602,7 +608,8 @@ export function ContinuationPolicyDialog({
             {scope ? `${scope.repo_owner}/${scope.repo_name}` : 'Configure finite continuation limits.'}
           </DialogDescription>
         </DialogHeader>
-        <p className="text-sm text-muted-foreground">If an issue escalates with its PR still open, the owner can propose a scope revision: a plan with allowed files and commands. The Leader approves it, then the owner continues in the same workspace. A failed head is a pushed PR commit whose checks fail. These caps bound recovery. Saving requires the Director key.</p>
+        <p className="text-sm text-muted-foreground">If an issue escalates with its PR still open, the owner can propose a scope revision: a plan with allowed files and commands. The Leader approves it, then the owner continues in the same workspace. A failed head is a pushed PR commit whose checks fail. These caps bound recovery.
+          {directorCredential?.kind !== 'session' && ' Saving requires the Director key.'}</p>
         {errorMessage && (
           <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
             {errorMessage}

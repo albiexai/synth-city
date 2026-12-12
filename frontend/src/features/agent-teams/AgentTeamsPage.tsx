@@ -37,12 +37,16 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { TEAM_SLOT_COLOR_OPTIONS } from '@/lib/agentTeamColors'
 import { cn } from '@/lib/utils'
-import { ApiHttpError } from '@/lib/api'
 import { autonomousLeaderSlotId } from './leaderSlot'
 import { fetchCCSessions } from '@/features/cc-bridge/api'
 import type { AgentSession } from '@/features/cc-bridge/types'
 import { TeamMemberPicker } from './TeamMemberPicker'
+import { useAdminReadAccess } from '@/features/auth/usePermissions'
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { runTeamActionWithCredential, useTeamAction } from './teamActionPermissions'
 import { TeamHeader } from './TeamHeader'
+import { TeamDirectorsPanel } from './TeamDirectorsPanel'
+import { useTeamDirectors } from './useTeamDirectors'
 import { EditTeamPanel, TeamWorkSettingsEditor } from './EditTeamPanel'
 import { TeamMemberRow } from './TeamMemberRow'
 import { TeamProgress } from './TeamProgress'
@@ -90,7 +94,8 @@ import { MilestoneStates } from '@/features/factory/components/MilestoneStates'
 import { HumanActionSummary } from './HumanActionSummary'
 import { TeamSummaryCard } from './TeamSummaryCard'
 import { useAgentActivity } from './useAgentActivity'
-import { clearOperatorToken, getOperatorToken, setOperatorToken } from './operatorAuth'
+import { setOperatorToken } from './operatorAuth'
+import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 
 type PresetDialogState = 'new' | 'from-mail' | 'from-bridge' | null
 type SlotDialogState = { mode: 'add' | 'edit'; slot?: AgentTeamSlot } | null
@@ -868,8 +873,8 @@ export function AgentTeamsPage() {
   const [tokenInput, setTokenInput] = useState('')
   const [tokenError, setTokenError] = useState<string | null>(null)
   const [tokenReason, setTokenReason] = useState(DEFAULT_TOKEN_REASON)
-  const tokenResolverRef = useRef<((token: string | null) => void) | null>(null)
-  const tokenPromiseRef = useRef<Promise<string | null> | null>(null)
+  const tokenResolverRef = useRef<((credential: DirectorCredential | null) => void) | null>(null)
+  const tokenPromiseRef = useRef<Promise<DirectorCredential | null> | null>(null)
   const teamContextGenerationRef = useRef(0)
   const currentTeamIdRef = useRef(selectedPresetId)
 
@@ -890,20 +895,21 @@ export function AgentTeamsPage() {
     tokenPromiseRef.current = null
   }, [])
 
-  const requestOperatorToken = (error: string | null = null, reason = DEFAULT_TOKEN_REASON): Promise<string | null> => {
-    const stored = getOperatorToken()
+  // #2089 (R1): the session first, then the stored key, read now; only with neither does the key prompt open.
+  const requestOperatorToken = (error: string | null = null, reason = DEFAULT_TOKEN_REASON): Promise<DirectorCredential | null> => {
+    const stored = storedCredential()
     if (stored) return Promise.resolve(stored)
     if (tokenPromiseRef.current) return tokenPromiseRef.current
     setTokenError(error)
     setTokenReason(reason)
     setTokenDialogOpen(true)
-    const pending = new Promise<string | null>((resolve) => { tokenResolverRef.current = resolve })
+    const pending = new Promise<DirectorCredential | null>((resolve) => { tokenResolverRef.current = resolve })
     tokenPromiseRef.current = pending
     return pending
   }
 
-  const settleOperatorToken = (token: string | null) => {
-    tokenResolverRef.current?.(token)
+  const settleOperatorToken = (credential: DirectorCredential | null) => {
+    tokenResolverRef.current?.(credential)
     tokenResolverRef.current = null
     tokenPromiseRef.current = null
     setTokenDialogOpen(false)
@@ -911,7 +917,12 @@ export function AgentTeamsPage() {
     setTokenError(null)
   }
 
-  const withOperatorToken = async <Result,>(action: (token: string) => Promise<Result>, reason = DEFAULT_TOKEN_REASON): Promise<Result> => {
+  const director = useTeamAction('team_director', selectedPresetId ?? undefined)
+  const directLaunch = useTeamAction('team_director', selectedPresetId ?? undefined)
+  const admin = useTeamAction('admin')
+  const anyUser = useTeamAction('any_user')
+
+  const withOperatorToken = async <Result,>(action: (credential: DirectorCredential) => Promise<Result>, reason = DEFAULT_TOKEN_REASON, permission?: Pick<ReturnType<typeof useTeamAction>, 'assertAllowed'>): Promise<Result> => {
     const generation = teamContextGenerationRef.current
     const targetId = currentTeamIdRef.current
     const assertCurrentContext = () => {
@@ -919,29 +930,20 @@ export function AgentTeamsPage() {
         throw new Error('Team context changed. Review the current team again.')
       }
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
-      assertCurrentContext()
-      const token = await requestOperatorToken(attempt ? 'The Director key was rejected. Enter a valid key to retry.' : null, reason)
-      assertCurrentContext()
-      if (!token) throw new Error('The Director key is required for this action.')
-      try {
-        const result = await action(token)
-        assertCurrentContext()
-        return result
-      } catch (error) {
-        assertCurrentContext()
-        if (!(error instanceof ApiHttpError) || error.status !== 401) throw error
-        clearOperatorToken()
-        if (attempt === 1) throw error
-      }
-    }
-    throw new Error('The Director key was rejected.')
+    return runTeamActionWithCredential(
+      (retry) => requestOperatorToken(retry ? 'The Director key was rejected. Enter a valid key to retry.' : null, reason),
+      action,
+      assertCurrentContext,
+      permission,
+    )
   }
+
 
   const selectedPreset = useMemo(
     () => presets.find((preset) => preset.id === selectedPresetId),
     [presets, selectedPresetId]
   )
+  const directorRead = useTeamDirectors(selectedPreset?.id)
   const { name, setName, description, setDescription } = usePresetForm(selectedPreset)
   // Per-team reads start only for a team in the loaded list.
   const knownPresetId = selectedPreset ? selectedPresetId : null
@@ -983,20 +985,24 @@ export function AgentTeamsPage() {
     }
   }, [hasTeamParam, requestedTeamId, requestedTab, contextParams])
 
-  const loadProviderLaunchOptions = useCallback(async () => {
-    try {
-      const descriptors = await Promise.all(
-        PROVIDER_IDS.map((providerId) => fetchProviderLaunchOptions(providerId))
-      )
-      setLaunchOptionsByProvider(
-        Object.fromEntries(
-          descriptors.map((descriptor) => [descriptor.provider, descriptor])
-        ) as LaunchOptionsByProvider
-      )
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Failed to load provider launch options')
+  const canReadLaunchOptions = useAdminReadAccess()
+  useEffect(() => {
+    let current = true
+    if (!canReadLaunchOptions) {
+      queueMicrotask(() => { if (current) setLaunchOptionsByProvider({}) })
+      return () => { current = false }
     }
-  }, [])
+    void Promise.all(PROVIDER_IDS.map((providerId) => fetchProviderLaunchOptions(providerId)))
+      .then((descriptors) => {
+        if (current) setLaunchOptionsByProvider(Object.fromEntries(
+          descriptors.map((descriptor) => [descriptor.provider, descriptor])
+        ) as LaunchOptionsByProvider)
+      })
+      .catch((error: unknown) => {
+        if (current) toast.error(error instanceof Error ? error.message : 'Failed to load provider launch options')
+      })
+    return () => { current = false }
+  }, [canReadLaunchOptions])
 
   const loadAutonomy = useCallback(async (presetId: number, showLoading = false, manual = false) => {
     const requestId = autonomyRequestIdRef.current + 1
@@ -1061,7 +1067,6 @@ export function AgentTeamsPage() {
         setTokenInput('')
         setTokenError(null)
         void loadPresets()
-        void loadProviderLaunchOptions()
       }
     })
     return () => {
@@ -1069,7 +1074,7 @@ export function AgentTeamsPage() {
       presetRequestIdRef.current += 1
       autonomyRequestIdRef.current += 1
     }
-  }, [loadPresets, loadProviderLaunchOptions])
+  }, [loadPresets])
 
   useEffect(() => {
     if (!knownPresetId) {
@@ -1107,13 +1112,13 @@ export function AgentTeamsPage() {
   }
 
   const savePreset = async (): Promise<boolean> => {
-    if (!selectedPreset) return false
+    if (!selectedPreset || !director.isAllowed()) return false
     setSaving(true)
     try {
       const updated = await withOperatorToken((token) => updateAgentTeamPreset(selectedPreset.id, {
         name,
         description,
-      }, token))
+      }, token), undefined, director)
       replacePreset(updated)
       toast.success('Team saved')
       return true
@@ -1132,6 +1137,7 @@ export function AgentTeamsPage() {
     memberIds?: number[]
     sessions?: AgentSession[]
   }) => {
+    if (!anyUser.isAllowed()) return
     try {
       const created = await withOperatorToken((token) => presetDialog === 'from-mail'
         ? createAgentTeamFromMail({
@@ -1153,7 +1159,7 @@ export function AgentTeamsPage() {
             description: input.description,
             created_by: 'deck-ui',
             slots: [],
-          }, token))
+          }, token), undefined, anyUser)
       setPresets((current) => [created, ...current])
       setSelectedPresetId(created.id)
       toast.success('Team created')
@@ -1164,11 +1170,11 @@ export function AgentTeamsPage() {
   }
 
   const duplicatePreset = async (): Promise<boolean> => {
-    if (!selectedPreset) return false
+    if (!selectedPreset || !anyUser.isAllowed()) return false
     try {
       const created = await withOperatorToken((token) => duplicateAgentTeamPreset(selectedPreset.id, {
         name: `${selectedPreset.name} copy`,
-      }, token))
+      }, token), undefined, anyUser)
       setPresets((current) => [created, ...current])
       setSelectedPresetId(created.id)
       toast.success('Team duplicated')
@@ -1180,9 +1186,9 @@ export function AgentTeamsPage() {
   }
 
   const removePreset = async (): Promise<boolean> => {
-    if (!selectedPreset) return false
+    if (!selectedPreset || !admin.isAllowed()) return false
     try {
-      await withOperatorToken((token) => deleteAgentTeamPreset(selectedPreset.id, token))
+      await withOperatorToken((token) => deleteAgentTeamPreset(selectedPreset.id, token), undefined, admin)
       setPresets((current) => current.filter((preset) => preset.id !== selectedPreset.id))
       setSelectedPresetId((current) => {
         const remaining = presets.filter((preset) => preset.id !== current)
@@ -1197,14 +1203,14 @@ export function AgentTeamsPage() {
   }
 
   const saveSlot = async (input: AgentTeamSlotInput) => {
-    if (!selectedPreset || !slotDialog) return
+    if (!selectedPreset || !slotDialog || !director.isAllowed()) return
     const normalizedInput = {
       ...input,
       position: input.position ?? undefined,
     }
     const saved = await withOperatorToken((token) => slotDialog.mode === 'edit' && slotDialog.slot
       ? updateAgentTeamSlot(slotDialog.slot.id, normalizedInput, token)
-      : addAgentTeamSlot(selectedPreset.id, normalizedInput, token))
+      : addAgentTeamSlot(selectedPreset.id, normalizedInput, token), undefined, director)
     replacePreset(saved)
     toast.success('Slot saved')
   }
@@ -1220,12 +1226,12 @@ export function AgentTeamsPage() {
     await loadAutonomy(selectedPreset.id, false, true)
   }
 
-  const toggleAutonomy = async (enabled: boolean, operatorToken: string) => {
-    if (!selectedPreset) return
+  const toggleAutonomy = async (enabled: boolean, credential: DirectorCredential) => {
+    if (!selectedPreset || !director.isAllowed()) return
     try {
       const updated = await updateAgentTeamPreset(selectedPreset.id, {
         autonomy_enabled: enabled,
-      }, operatorToken)
+      }, credential)
       replacePreset(updated)
       toast.success(enabled ? 'Autonomy enabled' : 'Autonomy disabled')
     } catch (error) {
@@ -1234,10 +1240,10 @@ export function AgentTeamsPage() {
     }
   }
 
-  const setDispatchPause = async (paused: boolean, reason: string, operatorToken: string) => {
-    if (!selectedPreset) return
+  const setDispatchPause = async (paused: boolean, reason: string, credential: DirectorCredential) => {
+    if (!selectedPreset || !director.isAllowed()) return
     try {
-      const updated = await setTeamDispatchPause(selectedPreset.id, paused, reason, operatorToken)
+      const updated = await setTeamDispatchPause(selectedPreset.id, paused, reason, credential)
       replacePreset(updated)
       toast.success(paused ? 'Dispatch paused' : 'Dispatch resumed')
     } catch (error) {
@@ -1247,8 +1253,9 @@ export function AgentTeamsPage() {
   }
 
   const removeSlot = async (slot: AgentTeamSlot) => {
+    if (!director.isAllowed()) return
     try {
-      const updated = await withOperatorToken((token) => deleteAgentTeamSlot(slot.id, token))
+      const updated = await withOperatorToken((token) => deleteAgentTeamSlot(slot.id, token), undefined, director)
       replacePreset(updated)
       toast.success('Slot deleted')
     } catch (error) {
@@ -1257,7 +1264,7 @@ export function AgentTeamsPage() {
   }
 
   const moveSlot = async (slot: AgentTeamSlot, direction: -1 | 1) => {
-    if (!selectedPreset) return
+    if (!selectedPreset || !director.isAllowed()) return
     const currentIndex = selectedPreset.slots.findIndex((item) => item.id === slot.id)
     const nextIndex = currentIndex + direction
     if (currentIndex < 0 || nextIndex < 0 || nextIndex >= selectedPreset.slots.length) return
@@ -1269,7 +1276,7 @@ export function AgentTeamsPage() {
         selectedPreset.id,
         nextSlots.map((item) => item.id),
         token
-      ))
+      ), undefined, director)
       replacePreset(updated)
       toast.success('Slot reordered')
     } catch (error) {
@@ -1278,14 +1285,14 @@ export function AgentTeamsPage() {
   }
 
   const assignLeader = async (slot: AgentTeamSlot) => {
-    if (!selectedPreset || !slot.enabled || selectedPreset.autonomy_enabled) return
+    if (!selectedPreset || !slot.enabled || selectedPreset.autonomy_enabled || !director.isAllowed()) return
     try {
       const updated = await withOperatorToken((token) => updateAgentTeamLeader(selectedPreset.id, {
         leader_slot_id: slot.id,
         expected_leader_slot_id: selectedPreset.leader_slot_id ?? null,
         expected_updated_at: selectedPreset.updated_at,
         reason: 'Director selected the Leader in the team roster.',
-      }, token))
+      }, token), undefined, director)
       replacePreset(updated)
       toast.success('Leader assignment saved')
     } catch (error) {
@@ -1298,7 +1305,7 @@ export function AgentTeamsPage() {
     adoptUnbound: boolean = false,
     reuseExisting: boolean = true
   ) => {
-    if (!selectedPreset) return
+    if (!selectedPreset || !director.isAllowed()) return
     const requestId = presetRequestIdRef.current
     setPlanLoading(true)
     setPlan(null)
@@ -1315,7 +1322,7 @@ export function AgentTeamsPage() {
       const nextPlan = await withOperatorToken((token) => {
         if (requestId !== presetRequestIdRef.current) throw new Error('Team context changed. Review the current team again.')
         return planAgentTeamLaunch(selectedPreset.id, request, token)
-      }, 'to plan a launch')
+      }, 'to plan a launch', director)
       if (requestId === presetRequestIdRef.current) setPlan(nextPlan)
     } catch (error) {
       if (requestId === presetRequestIdRef.current) toast.error(error instanceof Error ? error.message : 'Failed to plan launch')
@@ -1325,7 +1332,7 @@ export function AgentTeamsPage() {
   }
 
   const runLaunch = async () => {
-    if (!selectedPreset || !plan || plan.preset_id !== selectedPreset.id) return
+    if (!selectedPreset || !plan || plan.preset_id !== selectedPreset.id || !director.isAllowed()) return
     const generation = teamContextGenerationRef.current
     const targetId = selectedPreset.id
     const isCurrentTarget = () => generation === teamContextGenerationRef.current && targetId === currentTeamIdRef.current
@@ -1341,7 +1348,7 @@ export function AgentTeamsPage() {
       const result = await withOperatorToken((token) => {
         if (!isCurrentTarget()) throw new Error('Team context changed. Review the current team again.')
         return launchAgentTeam(targetId, request, token)
-      })
+      }, undefined, director)
       if (!isCurrentTarget()) return
       setLaunchResult(result)
       await loadPresets()
@@ -1375,10 +1382,11 @@ export function AgentTeamsPage() {
             How it works
           </Button>
           {/* Initial team selection retires pending Director key prompts. */}
-          <Button variant="outline" disabled={loading && !hasTeamParam && selectedPresetId === null} onClick={async () => {
+          <Button variant="outline" disabled={loading && !hasTeamParam && selectedPresetId === null} {...anyUser.aria} onClick={() => anyUser.run(async () => {
             try {
-              if (!getOperatorToken()) {
+              if (!storedCredential()) {
                 const mode = await fetchAgentMailAuthenticationStatus()
+                if (!anyUser.isAllowed()) return
                 if (!mode.director_key_configured) {
                   toast.info('Set a Director key to protect Director actions.')
                   setPresetDialog('from-mail')
@@ -1386,25 +1394,26 @@ export function AgentTeamsPage() {
                 }
               }
               const token = await requestOperatorToken()
-              if (token) setPresetDialog('from-mail')
+              if (token && anyUser.isAllowed()) setPresetDialog('from-mail')
             } catch (error) {
               toast.error(error instanceof Error ? error.message : 'Mail authentication status is unavailable.')
             }
-          }}>
+          })}>
             <GitBranch className="mr-2 h-4 w-4" />
             From Mail
           </Button>
-          <Button variant="outline" onClick={() => setPresetDialog('from-bridge')}>
+          <Button variant="outline" {...anyUser.aria} onClick={() => anyUser.run(() => setPresetDialog('from-bridge'))}>
             <MonitorPlay className="mr-2 h-4 w-4" />
             From Bridge
           </Button>
-          <Button onClick={() => setPresetDialog('new')}>
+          <Button {...anyUser.aria} onClick={() => anyUser.run(() => setPresetDialog('new'))}>
             <Plus className="mr-2 h-4 w-4" />
             New team
           </Button>
         </div>
       </div>
 
+      <ReadOnlyNotice {...anyUser} />
       <SharedOperatorUserWarning />
       <div className="space-y-4">
         {loadError && (
@@ -1447,18 +1456,25 @@ export function AgentTeamsPage() {
             </div>
           ) : (
             <div className="space-y-6 p-5">
-              {contextParams.get('review_launch') === '1' && <section className="space-y-2 rounded border p-3"><h3 className="font-semibold">Review selected slot launch</h3><p>{selectedPreset.slots.find(slot => slot.id === requestedSlotId)?.display_name ?? 'Selected slot not found'} · slot {requestedSlotId ?? 'unknown'}. Opening this page does not launch or approve work.</p><Button className="h-auto whitespace-normal text-left" variant="outline" disabled={!selectedPreset.slots.some(slot => slot.id === requestedSlotId)} onClick={() => void openPlan(requestedSlotId ? [requestedSlotId] : null)}>Review current authenticated launch plan</Button></section>}
+              {contextParams.get('review_launch') === '1' && <section className="space-y-2 rounded border p-3"><h3 className="font-semibold">Review selected slot launch</h3><p>{selectedPreset.slots.find(slot => slot.id === requestedSlotId)?.display_name ?? 'Selected slot not found'} · slot {requestedSlotId ?? 'unknown'}. Opening this page does not launch or approve work.</p><Button className="h-auto whitespace-normal text-left" variant="outline" {...directLaunch.aria} disabled={directLaunch.allowed && !selectedPreset.slots.some(slot => slot.id === requestedSlotId)} onClick={() => directLaunch.run(() => void openPlan(requestedSlotId ? [requestedSlotId] : null))}>Review current authenticated launch plan</Button><ReadOnlyNotice {...directLaunch} /></section>}
 
-              <TeamHeader
-                key={`header-${selectedPreset.id}`}
-                preset={selectedPreset}
-                onEdit={() => setEditTeamOpen(true)}
-                onPlan={() => void openPlan(null)}
-                planDisabled={selectedPreset.slots.every((slot) => !slot.enabled) || planLoading}
-                onAutonomy={openAutonomySwitch}
-              />
+              <div className="space-y-2">
+                <TeamHeader
+                  key={`header-${selectedPreset.id}`}
+                  preset={selectedPreset}
+                  onEdit={() => setEditTeamOpen(true)}
+                  onDuplicate={() => void duplicatePreset()}
+                  onPlan={() => void openPlan(null)}
+                  planDisabled={selectedPreset.slots.every((slot) => !slot.enabled) || planLoading}
+                  onAutonomy={openAutonomySwitch}
+                  directorRead={directorRead}
+                />
+                <TeamDirectorsPanel key={`directors-${selectedPreset.id}`} presetId={selectedPreset.id}
+                  read={directorRead} withOperatorToken={withOperatorToken} />
+              </div>
               <EditTeamPanel
                 open={editTeamOpen}
+                presetId={selectedPreset.id}
                 onOpenChange={setEditTeamOpen}
                 name={name}
                 onNameChange={setName}
@@ -1470,11 +1486,11 @@ export function AgentTeamsPage() {
                 onDelete={removePreset}
                 workSettings={<TeamWorkSettingsEditor
                   key={selectedPreset.id}
-                  load={(beforeId) => withOperatorToken((token) => fetchTeamWorkSettings(selectedPreset.id, token, beforeId))}
+                  load={(beforeId) => withOperatorToken((token) => fetchTeamWorkSettings(selectedPreset.id, token, beforeId), undefined, admin)}
                   save={(input) => withOperatorToken(async (token) => {
                     await updateAgentTeamPreset(selectedPreset.id, input, token)
                     return fetchTeamWorkSettings(selectedPreset.id, token)
-                  })}
+                  }, undefined, director)}
                 />}
               />
 
@@ -1489,11 +1505,12 @@ export function AgentTeamsPage() {
                     <h3 className="text-lg font-semibold">
                       Members <span className="text-sm font-normal text-muted-foreground">{selectedPreset.slots.length}</span>
                     </h3>
-                    <Button variant="outline" onClick={() => setSlotDialog({ mode: 'add' })}>
+                    <Button variant="outline" {...director.aria} onClick={() => director.run(() => setSlotDialog({ mode: 'add' }))}>
                       <Plus className="mr-2 h-4 w-4" />
                       Add member
                     </Button>
                   </div>
+                  <ReadOnlyNotice {...director} />
                   <p className="text-xs text-muted-foreground">
                     For a planner and a reviewer in the same repository, add separate members with different names. Each gets its own Agent Mail inbox.
                   </p>
@@ -1510,6 +1527,7 @@ export function AgentTeamsPage() {
                           isLeader={isLeader}
                           first={index === 0}
                           last={index === selectedPreset.slots.length - 1}
+                          permission={director}
                           status={agentActivity.get(slot.id)?.agent_status}
                           actions={{
                             onLaunch: () => void openPlan([slot.id]),
@@ -1557,12 +1575,12 @@ export function AgentTeamsPage() {
         </div>
       </div>
 
-      <NewPresetDialog mode={presetDialog} onOpenChange={setPresetDialog} onCreate={createPreset} />
+      <NewPresetDialog mode={anyUser.allowed ? presetDialog : null} onOpenChange={setPresetDialog} onCreate={createPreset} />
       <SlotDialog
-        state={slotDialog}
+        state={director.allowed ? slotDialog : null}
         onOpenChange={setSlotDialog}
         onSave={saveSlot}
-        launchOptionsByProvider={launchOptionsByProvider}
+        launchOptionsByProvider={canReadLaunchOptions ? launchOptionsByProvider : {}}
       />
       <AgentTeamsHelpDialog open={helpOpen} onOpenChange={setHelpOpen} />
       <OperatorTokenDialog
@@ -1575,11 +1593,11 @@ export function AgentTeamsPage() {
           const token = tokenInput.trim()
           if (!token) return
           setOperatorToken(token)
-          settleOperatorToken(token)
+          settleOperatorToken({ kind: 'key', token })
         }}
         onCancel={() => settleOperatorToken(null)}
       />
-      {!tokenDialogOpen && (
+      {!tokenDialogOpen && director.allowed && (
         <LaunchPlanDialog
           plan={plan?.preset_id === selectedPreset?.id ? plan : null}
           result={launchResult?.preset_id === selectedPreset?.id ? launchResult : null}

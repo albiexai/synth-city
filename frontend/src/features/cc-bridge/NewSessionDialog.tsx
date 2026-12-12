@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/select'
 import { MODAL_SIZES } from '@/lib/constants'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { claudeProjectFolderFromPath, cn } from '@/lib/utils'
 import { formatTimestamp } from '@/features/usage/utils'
 import { spawnSession } from './api'
@@ -121,6 +122,9 @@ function withDefaultLaunchOptions(options: SlotLaunchOptions = {}) {
 }
 
 export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvider }: NewSessionDialogProps) {
+  const access = useTeamAction('admin')
+  const { isAllowed } = access
+  const canOpen = open && access.allowed
   const { providers, selectedProviderId } = useProviderContext()
   const defaultProvider = initialProvider ?? selectedProviderId
   const [provider, setProvider] = useState<AgentProviderId>(defaultProvider)
@@ -186,7 +190,7 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
 
   // Prefill the remembered platform selection when the dialog opens.
   useEffect(() => {
-    if (!open) return
+    if (!canOpen) return
     if (provider === 'pi-cli') {
       setLaunchOptions({ platform: 'openrouter' })
       setMode('plain')
@@ -215,10 +219,10 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
       aws_profile: remembered.aws_profile,
       bedrock_model: remembered.bedrock_model,
     }))
-  }, [open, provider])
+  }, [canOpen, provider])
 
   useEffect(() => {
-    if (!open) return
+    if (!canOpen || !isAllowed()) return
     let cancelled = false
     setLaunchDescriptor(null)
     setLaunchDescriptorError(null)
@@ -236,11 +240,11 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
         }
       })
     return () => { cancelled = true }
-  }, [open, provider])
+  }, [canOpen, provider, isAllowed])
 
   // Fetch sessions when switching to resume mode
   useEffect(() => {
-    if (mode !== 'resume' || !isClaude) return
+    if (!canOpen || !isAllowed() || mode !== 'resume' || !isClaude) return
     let cancelled = false
     setSelectedSession(null)
     setRecentSessions([])
@@ -259,7 +263,7 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
       .catch(() => { if (!cancelled) setRecentSessions([]) })
       .finally(() => { if (!cancelled) setLoadingSessions(false) })
     return () => { cancelled = true }
-  }, [mode, isClaude, listSessions, resumeProjectFolder])
+  }, [canOpen, isAllowed, mode, isClaude, listSessions, resumeProjectFolder])
 
   // Reset state when dialog closes
   useEffect(() => {
@@ -309,6 +313,7 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
   })()
 
   async function handleLaunch() {
+    if (!open || !canLaunch || !access.isAllowed()) return
     setError(null)
     setSubmitting(true)
 
@@ -393,7 +398,10 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
         ...(isBedrock && (isClaude || isCodex) && optionBedrockModel && { bedrock_model: optionBedrockModel }),
       }
 
-      const response = await withOperatorToken((token) => spawnSession(request, token))
+      const response = await withOperatorToken((token) => {
+        access.assertAllowed()
+        return spawnSession(request, token)
+      })
       onSpawned(response.tmux_target)
       onOpenChange(false)
     } catch (err) {
@@ -404,7 +412,7 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={canOpen} onOpenChange={onOpenChange}>
       <DialogContent className={cn(MODAL_SIZES.MD, 'overflow-y-auto')}>
         <DialogHeader>
           <DialogTitle>New session</DialogTitle>
@@ -683,7 +691,7 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
             {submitting ? 'Starting...' : 'Start session'}
           </Button>
         </DialogFooter>
-        {tokenDialog}
+        {canOpen && tokenDialog}
       </DialogContent>
     </Dialog>
   )

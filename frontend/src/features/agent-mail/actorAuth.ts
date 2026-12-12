@@ -1,10 +1,27 @@
 import { API_BASE_URL } from '@/lib/constants'
-import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, notifyApiWrite } from '@/lib/api'
+import { ApiHttpError, apiFetch, isSigningOut, notifyApiWrite, SIGNING_OUT_EVENT, SIGNIN_REQUIRED_EVENT } from '@/lib/api'
+import { getUserSession } from '@/lib/authHeaders'
 import { clearSessionStorageValue, migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 
 const KEY_STORAGE_KEY = PRODUCT_STORAGE_KEYS.actorKey
 const TOKEN_STORAGE_KEY = PRODUCT_STORAGE_KEYS.actorToken
+
+type BrowserActor = {
+  session: string
+  bearer?: string
+  provisioning?: Promise<string>
+}
+
+let browserActor: BrowserActor | null = null
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(SIGNING_OUT_EVENT, () => {
+    if (isSigningOut()) resetActorToken()
+  })
+  window.addEventListener(SIGNIN_REQUIRED_EVENT, () => {
+    if (browserActor) resetActorToken()
+  })
+}
 
 /**
  * One external-actor row per browser tab.
@@ -18,9 +35,9 @@ const TOKEN_STORAGE_KEY = PRODUCT_STORAGE_KEYS.actorToken
  * abandons it -- along with every thread this tab created, because the
  * ownership guard then sees a different actor and refuses with 400.
  *
- * sessionStorage, not localStorage: both values die with the tab, and per-tab
- * keys mean two tabs cannot rotate each other's credential. The cost is one
- * actor row per tab, which is why the key is random rather than fixed.
+ * The durable key lives in sessionStorage. Per-tab keys let each tab keep
+ * its threads when credentials rotate. A signed-in bearer stays in memory
+ * with the session that provisioned it.
  */
 function actorKey(): string {
   const migration = migrateBrowserStorage()
@@ -35,12 +52,9 @@ function actorKey(): string {
 }
 
 async function provision(): Promise<string> {
-  const directorKey = getOperatorToken()
-  const response = await fetch(`${API_BASE_URL}external/agent-mail/actors`, {
+  // #2202: a person's own credential (their session, or the emergency key) creates the actor row.
+  const response = await apiFetch('external/agent-mail/actors', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json',
-      ...(directorKey ? { 'X-Synth-City-Operator-Token': directorKey } : {}),
-    },
     body: JSON.stringify({
       actor_key: actorKey(),
       display_name: 'Synth City UI',
@@ -51,14 +65,7 @@ async function provision(): Promise<string> {
   if (!response.ok) {
     throw new ApiHttpError(`Could not provision an Agent Mail credential (HTTP ${response.status})`, response.status)
   }
-  const token = (await response.json()).token as string
-  sessionStorage.setItem(TOKEN_STORAGE_KEY, token)
-  return token
-}
-
-async function token(): Promise<string> {
-  migrateBrowserStorage()
-  return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? (await provision())
+  return (await response.json()).token as string
 }
 
 /**
@@ -66,6 +73,7 @@ async function token(): Promise<string> {
  * authentication recovery may call.
  */
 export function resetActorToken(): void {
+  browserActor = null
   clearSessionStorageValue('actorToken')
 }
 
@@ -78,7 +86,7 @@ export function resetActorToken(): void {
  */
 export function resetActorIdentity(): void {
   clearSessionStorageValue('actorKey')
-  clearSessionStorageValue('actorToken')
+  resetActorToken()
 }
 
 /**
@@ -90,10 +98,49 @@ export function resetActorIdentity(): void {
  * also why these calls do not go through apiClient -- it throws
  * `new Error(message)` and discards response.status (lib/api.ts:117-122), so
  * 401 could not be told apart from 403.
+ *
+ * #2202: these calls carry the actor's Bearer only, never the person's session or key. The Bearer is a credential
+ * of its own (an agent_or_user read), and a request carries one credential.
  */
-export async function actorFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const send = async (bearer: string) =>
-    fetch(`${API_BASE_URL}${path}`, {
+export async function actorFetch<T>(path: string, init?: RequestInit, assertCanSend?: () => void): Promise<T> {
+  const session = getUserSession()
+  migrateBrowserStorage()
+  if (browserActor?.session !== session) {
+    browserActor = session ? { session } : null
+    // A persisted bearer has no association with the current web session.
+    if (session) clearSessionStorageValue('actorToken')
+  }
+  const actor = browserActor
+  const assertCurrent = () => {
+    if (getUserSession() !== session || browserActor !== actor || isSigningOut()) {
+      throw new Error('The signed-in session changed. Reopen Agent Mail and try again.')
+    }
+  }
+
+  const bearerForCurrentSession = async () => {
+    assertCurrent()
+    if (actor) {
+      if (actor.bearer) return actor.bearer
+      actor.provisioning ??= provision().then((bearer) => {
+        assertCurrent()
+        actor.bearer = bearer
+        return bearer
+      }).finally(() => { actor.provisioning = undefined })
+      return actor.provisioning
+    }
+
+    const stored = sessionStorage.getItem(TOKEN_STORAGE_KEY)
+    if (stored) return stored
+    const bearer = await provision()
+    assertCurrent()
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, bearer)
+    return bearer
+  }
+
+  const send = async (bearer: string) => {
+    assertCurrent()
+    assertCanSend?.()
+    return fetch(`${API_BASE_URL}${path}`, {
       ...init,
       headers: {
         'Content-Type': 'application/json',
@@ -101,13 +148,23 @@ export async function actorFetch<T>(path: string, init?: RequestInit): Promise<T
         Authorization: `Bearer ${bearer}`,
       },
     })
+  }
 
-  let response = await send(await token())
+  assertCanSend?.()
+  const bearer = await bearerForCurrentSession()
+  let response = await send(bearer)
+  assertCurrent()
   if (response.status === 401) {
     // The token is gone; the key is not. provision() re-POSTs the stored key,
     // so this rotates the credential on the tab's existing actor row.
-    resetActorToken()
-    response = await send(await provision())
+    assertCanSend?.()
+    if (actor) {
+      if (actor.bearer === bearer) actor.bearer = undefined
+    } else {
+      resetActorToken()
+    }
+    response = await send(await bearerForCurrentSession())
+    assertCurrent()
   }
   if (!response.ok) {
     const detail = await response.json().catch(() => null)
@@ -115,6 +172,8 @@ export async function actorFetch<T>(path: string, init?: RequestInit): Promise<T
       typeof detail?.detail === 'string' ? detail.detail : `HTTP ${response.status}`
     throw new Error(response.status === 429 ? `Sending too fast — ${message}` : message)
   }
+  const result = await response.json() as T
+  assertCurrent()
   notifyApiWrite(init?.method)
-  return response.json() as Promise<T>
+  return result
 }
