@@ -24,11 +24,14 @@ def isolate_default_layout(tmp_path, monkeypatch):
     monkeypatch.setattr(checks, "EXPECTED_CHECK_IDS", frozenset())
 
 
-def fixture_check(state, *, severity="required", subject=None, run=None):
+def fixture_check(state, *, severity="required", subject=None, run=None, observation=None):
     async def report(ctx):
+        evidence = {"kind": "synthetic"}
+        if observation is not None:
+            evidence["observation"] = observation
         return [CheckResult(
             id="fixture", subject=subject, area="layout", state=state, severity=severity,
-            summary="fixture result", evidence={"kind": "synthetic"}, fix=None, checked_at=ctx.now,
+            summary="fixture result", evidence=evidence, fix=None, checked_at=ctx.now,
         )]
 
     return SimpleNamespace(
@@ -47,6 +50,15 @@ def test_exit_0_on_recommended_warn_only():
 
 def test_exit_2_on_required_unknown():
     assert doctor.main([], registry=[fixture_check("unknown")]) == 2
+
+
+@pytest.mark.parametrize(("other_state", "exit_code"), [("pass", 0), ("fail", 1), ("unknown", 2)])
+def test_not_measurable_observation_does_not_change_doctor_exit(other_state, exit_code, capsys):
+    registry = [fixture_check("unknown", observation="not_measurable"), fixture_check(other_state)]
+    assert doctor.main(["--json"], registry=registry) == exit_code
+    report = json.loads(capsys.readouterr().out)
+    assert any(row["state"] == "unknown" and row["evidence"].get("observation") == "not_measurable"
+               for row in report["results"])
 
 
 def test_exit_2_when_expected_id_missing(monkeypatch, capsys):

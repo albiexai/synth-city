@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamPreset, AgentTeamSlot
-from app.services.installation.engine import CheckContext, Fix
+from app.services.installation.engine import NOT_MEASURABLE, CheckContext, Fix
 
 from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, effective_agent_user, read_database
 
@@ -135,7 +135,8 @@ async def _per_provider(ctx: CheckContext, judge, *, providers: frozenset[str] |
         subject = f"provider:{provider}"
         if dedicated and provider not in AGENT_HOME_PROVIDERS:
             readings.append(Reading("unknown", "This harness cannot be read in the agent user's home yet",
-                                    {"reason": NOT_IN_SCOPE_CONTEXT}, SCOPE_CONTEXT_FIX, subject))
+                                    {"reason": NOT_IN_SCOPE_CONTEXT, "observation": NOT_MEASURABLE},
+                                    SCOPE_CONTEXT_FIX, subject))
             continue
         try:
             reading = await judge(provider, home)
@@ -151,7 +152,7 @@ async def _binary(ctx: CheckContext) -> list[Reading]:
     async def judge(provider: str, home: Path | None) -> Reading:
         if home is not None:
             return Reading("unknown", "The harness version cannot be read from the controller",
-                           {"reason": "requires running as the agent user"})
+                           {"reason": "requires running as the agent user", "observation": NOT_MEASURABLE})
         status = await asyncio.to_thread(get_provider(provider).get_status)
         if not status.get("installed"):
             return Reading("fail", "The harness is not installed", {"binary": str(status.get("binary_name"))},
@@ -188,11 +189,13 @@ async def _login(ctx: CheckContext) -> list[Reading]:
                            fix=Fix(kind="info", text="Run agy once as the agent user and finish onboarding."))
         path = await asyncio.to_thread(_in_home, home, lambda: _login_file(provider))
         if path is None:
-            return Reading("unknown", "Login detection is not available for this harness")
+            return Reading("unknown", "Login detection is not available for this harness",
+                           {"observation": NOT_MEASURABLE})
         if await asyncio.to_thread(path.is_file):
             return Reading("pass", "A harness login is present", {"file": path.name})
         return Reading("unknown", "No harness login file was found; the login may use another method",
-                       {"file": path.name}, Fix(kind="info", text="Log in to the harness as the agent user."))
+                       {"file": path.name, "observation": NOT_MEASURABLE},
+                       Fix(kind="info", text="Log in to the harness as the agent user."))
     return await _per_provider(ctx, judge)
 
 
@@ -295,7 +298,8 @@ async def _agent_mail(ctx: CheckContext) -> list[Reading]:
     async def judge(provider: str, home: Path | None) -> Reading:
         if home is not None and provider not in FILE_AGENT_MAIL_PROVIDERS:
             return Reading("unknown", "Agent Mail readiness for this harness runs it as the controller",
-                           {"reason": "requires running as the agent user"}, _agent_mail_fix(ctx, provider))
+                           {"reason": "requires running as the agent user", "observation": NOT_MEASURABLE},
+                           _agent_mail_fix(ctx, provider))
         if (unreadable := await _unreadable_evidence(home, provider, "agent_mail")) is not None:
             return unreadable
         if provider == "claude-code" and home is None:

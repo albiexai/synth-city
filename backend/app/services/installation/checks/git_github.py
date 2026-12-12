@@ -9,7 +9,7 @@ import re
 import shlex
 import subprocess
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -91,36 +91,54 @@ async def _scope_token(scope: TeamGithubScope, ctx: CheckContext) -> str | None:
 async def github_read(ctx: CheckContext, item: Scope,
                       read: Callable[[GithubClient, str | None], Awaitable[object]], *,
                       retry_fix: Fix | None = None,
+                      operation: str | None = None,
                       ) -> tuple[object | None, Reading | None]:
     """One bounded GitHub read for a scope: its value, or the reading that explains why there is none."""
-    try:
-        async with asyncio.timeout(GITHUB_TIMEOUT_SECONDS):
-            token = await _scope_token(item.scope, ctx)
-    except Exception as exc:
-        return None, Reading("unknown", "The scope's GitHub credential is not available",
-                             {"error": type(exc).__name__}, subject=item.subject)
-    try:
-        async with asyncio.timeout(GITHUB_TIMEOUT_SECONDS):
-            return await read(github_client(token), token), None
-    except GithubRateLimited:
-        return None, Reading("unknown", "GitHub could not be read", {"reason": "rate_limited"}, retry_fix, item.subject)
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
-        if status in (403, 404):
-            return None, Reading("fail", "GitHub refused the read for this repository",
-                                 {"repository": item.repository, "status": str(status)},
-                                 Fix(kind="info", text="Give the configured GitHub credential read access to "
-                                                       f"{item.repository}."), item.subject)
-        fix = retry_fix if status in (408, 429) or 500 <= status < 600 else None
-        return None, Reading("unknown", "GitHub could not be read", {"reason": f"http_{status}"}, fix, item.subject)
-    except (TimeoutError, httpx.HTTPError, GithubClientResponseError) as exc:
-        fix = retry_fix if isinstance(exc, (TimeoutError, httpx.TransportError)) else None
-        return None, Reading("unknown", "GitHub could not be read", {"error": type(exc).__name__}, fix, item.subject)
+    async def credential() -> tuple[str | None, Reading | None]:
+        try:
+            async with asyncio.timeout(GITHUB_TIMEOUT_SECONDS):
+                return await _scope_token(item.scope, ctx), None
+        except Exception as exc:
+            return None, Reading("unknown", "The scope's GitHub credential is not available",
+                                 {"error": type(exc).__name__}, subject=item.subject)
+
+    token, problem = await ctx.read_once(item.scope.id, "github.credential", credential)
+    if problem is not None:
+        return None, problem
+
+    async def observe() -> tuple[object | None, Reading | None, bool]:
+        try:
+            async with asyncio.timeout(GITHUB_TIMEOUT_SECONDS):
+                return await read(github_client(token), token), None, False
+        except GithubRateLimited:
+            return None, Reading("unknown", "GitHub could not be read", {"reason": "rate_limited"},
+                                 subject=item.subject), True
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in (403, 404):
+                return None, Reading("fail", "GitHub refused the read for this repository",
+                                     {"repository": item.repository, "status": str(status)},
+                                     Fix(kind="info", text="Give the configured GitHub credential read access to "
+                                                           f"{item.repository}."), item.subject), False
+            return None, Reading("unknown", "GitHub could not be read", {"reason": f"http_{status}"},
+                                 subject=item.subject), status in (408, 429) or 500 <= status < 600
+        except (TimeoutError, httpx.HTTPError, GithubClientResponseError) as exc:
+            return None, Reading("unknown", "GitHub could not be read", {"error": type(exc).__name__},
+                                 subject=item.subject), isinstance(exc, (TimeoutError, httpx.TransportError))
+
+    # A cached observation is shared, but retry guidance belongs to its caller.
+    if operation is None:
+        value, problem, retryable = await observe()
+    else:
+        value, problem, retryable = await ctx.read_once(item.scope.id, operation, observe)
+    if retryable and problem is not None and retry_fix is not None:
+        problem = replace(problem, fix=retry_fix)
+    return value, problem
 
 
 async def _repository(ctx: CheckContext, item: Scope, *, retry_fix: Fix | None = None) -> tuple[dict | None, Reading | None]:
     return await github_read(ctx, item, lambda client, token: client.get_repository(
-        item.scope.repo_owner, item.scope.repo_name, token=token), retry_fix=retry_fix)
+        item.scope.repo_owner, item.scope.repo_name, token=token), retry_fix=retry_fix, operation="github.repository")
 
 
 async def _base_branch_name(ctx: CheckContext, item: Scope) -> tuple[str | None, Reading | None]:

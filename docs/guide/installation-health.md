@@ -101,9 +101,9 @@ On an unhandled top-level error, `--json` prints `{"error": "<ExceptionClassName
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | No required check failed or is unknown, the layout is usable, and no expected check ID is missing. Recommended `warn` or `fail` findings still exit `0`. |
+| `0` | No required check failed and no required observation failed. The layout is usable and all expected check IDs are present. Recommended findings and results marked `not_measurable` still allow exit `0`. |
 | `1` | At least one `required` check has state `fail` (and no condition for exit `2` applies). |
-| `2` | At least one `required` check is `unknown`, a `layout:` or `mode:` layout error occurred, any expected check ID is missing from the registry, or an unhandled error occurred. Exit `2` takes precedence over `1`. |
+| `2` | A required observation failed, a `layout:` or `mode:` layout error occurred, an expected check ID is missing from the registry, or an unhandled error occurred. Exit `2` takes precedence over `1`. |
 | `3` | Invalid CLI arguments (for example `--scope 0`, a non-integer `--scope`, or an unknown `scripts/synth-city` subcommand). Invalid argument values are never echoed (`argparse` errors print `synth-city doctor: invalid arguments`; `--scope < 1` and unknown wrapper subcommands print usage only). |
 
 ### Repairing Agent Mail as the agent user (`synth-city agent-mail apply`)
@@ -208,8 +208,8 @@ Installations using a **derived layout** (such as local development or Quick sta
 When file-backed installation checks are active:
 
 - Any `required` check with state `fail` adds reason `installation_check_failed` and opens an unscoped `#941` `OperationsFinding` (`kind = "installation_check_failed"`, `subject = "<id>"` or `"<id>@<subject>"`, `scope_id = None`, detail `Required installation check <id> failed.`). Installation findings send **no Agent Mail notice**.
-- A finding stays open across `warn` or `unknown` results and resolves only when that check/subject returns `pass` — or when the subject disappears and the check did not return an unscoped `unknown`.
-- If any `required` check is `unknown`, or the cache state is `stale` or `never_stored`, health adds reason `installation_checks_unknown` (this does not create a finding row).
+- A finding resolves when the observed subject is no longer a required failure, or when the subject disappears from a complete observation. A failed observation of a required subject keeps its last confirmed finding open.
+- A failed required observation or a `stale` or `never_stored` cache adds `installation_checks_unknown` without opening a finding. When the controller cannot meaningfully measure a harness check, the result stays `unknown` and carries `evidence.observation: not_measurable`. That fresh result alone leaves health and the doctor exit code clear.
 - Any reason sets `health: "degraded"` while keeping `status` unchanged (`"running"` on `/health`, `"ok"` on `/api/v1/health`).
 
 ### Sign-in off vs. sign-in on
@@ -282,6 +282,7 @@ When `cache_state` is not `fresh`, a status line appears: `Installation check re
 **Lapsing.** Acknowledging never changes a warning's `state` or `summary`. Each acknowledgement is tied to a fingerprint, and once the fingerprint differs, `warnings[]` reports `acknowledged: false` with `null` for `acknowledged_by`, `acknowledged_at`, and `reason`.
 - Default: the state plus a hash of the evidence.
 - `services.backup_age` (any state except `unknown`): the latest backup ID, so it lapses when a new backup is taken. The panel notes `Lapses when a new backup is taken.` Other warnings note `Lapses when the check changes.`
+- For `resources.memory` and `resources.disk`, the fingerprint uses the state and the configured threshold. It holds as the available amount changes within the same state and threshold. Existing resource acknowledgements follow the same rule when the saved evidence contains the threshold.
 - No stored result: `absent`, which lapses when any result arrives.
 - `unknown` always uses the default fingerprint, so an acknowledged `unknown` warning lapses once a known state arrives.
 
@@ -348,6 +349,8 @@ All database-backed checks in this section (`git.safe_directory`, `github.*`, `h
 #### Git and GitHub (card: **Repositories and GitHub**)
 
 Unless noted, per-scope checks run once per enabled `TeamGithubScope` (`subject`: `scope:<id>`). An isolated exception on one scope yields `unknown` (`This scope could not be checked`, `error: <ExceptionClassName>`) without hiding sibling scopes.
+
+Checks in the same run share each scope's credential lookup, repository result, and paginated label result. Each new run reads them afresh.
 
 Common GitHub read outcomes shared by `github.repo_fetchable`, `github.base_branch`, `github.ci_on_base` (when `base_ref` is `origin/HEAD`), `github.agent_token_rights`, `scope.ready_label`, and `scope.lane_labels`:
 
