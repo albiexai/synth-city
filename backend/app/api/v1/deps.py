@@ -346,7 +346,7 @@ async def _authorize_user_route(
     if holder == "settings" and not settings.operator_token:
         return None
     session_token = request.headers.get("x-synth-city-session-token")
-    if holder == "agent_or_team_director" and session_token:
+    if session_token and (holder == "agent_or_team_director" or authority.allow_mail_session):
         session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
         if session_supplied:
             await validate_supplied_operator_key(request.headers.get("x-synth-city-operator-token"))

@@ -1058,7 +1058,7 @@ class AgentMailService:
         return context
 
     async def list_team(
-        self, db: AsyncSession, *, team_preset_id: int | None = None, supervisor_actor_id: int | None = None,
+        self, db: AsyncSession, *, team_preset_id: int | None = None, external_actor_id: int | None = None,
     ) -> List[MailMemberResponse]:
         from app.services.agent_status_service import agent_status_service
 
@@ -1068,9 +1068,16 @@ class AgentMailService:
         team_filters = []
         if team_preset_id is not None:
             team_filters.append(MailTeamMember.team_preset_id == team_preset_id)
-        if supervisor_actor_id is not None:
-            bound_teams = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == supervisor_actor_id)
-            team_filters.append(MailTeamMember.team_preset_id.in_(bound_teams))
+        if external_actor_id is not None:
+            bound_teams = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == external_actor_id)
+            roster_scope = MailTeamMember.team_preset_id.in_(bound_teams)
+            if not signin_enabled():
+                never_bound = select(MailExternalActor.id).where(
+                    MailExternalActor.id == external_actor_id,
+                    MailExternalActor.was_bound_as_supervisor.is_(False),
+                ).exists() & ~bound_teams.exists()
+                roster_scope = or_(roster_scope, never_bound)
+            team_filters.append(roster_scope)
         if team_filters:
             member_query = member_query.where(*team_filters)
             session_query = session_query.where(

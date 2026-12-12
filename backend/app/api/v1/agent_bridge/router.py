@@ -1,6 +1,7 @@
 """Agent Bridge endpoints: mixed provider session discovery and terminal access."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -449,9 +450,33 @@ async def paste_session_attachment(
     paste_request: BridgeAttachmentPasteRequest,
     request: Request,
     token: str = Header(default="", alias="X-Synth-City-Terminal-Token"),
+    principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
 ):
     _require_attachment_access(request, token, target)
+    send_target = None
+    if principal is not None:
+        if (
+            principal.source != "mcp"
+            or principal.mailbox_status == "offline"
+            or principal.tmux_target != target
+            or not principal.pane_id
+            or principal.bound_pane_pid is None
+            or not principal.bound_pane_proc_start
+            or principal.pid != principal.bound_pane_pid
+        ):
+            raise HTTPException(status_code=403, detail="attachment_target_not_owned")
+        pane = await asyncio.to_thread(discovered_pane, target)
+        if (
+            pane is None
+            or pane.pane_id != principal.pane_id
+            or pane.pid != principal.bound_pane_pid
+            or await asyncio.to_thread(
+                peer_process.pane_is_alive, principal.bound_pane_pid, principal.bound_pane_proc_start,
+            ) is not True
+        ):
+            raise HTTPException(status_code=403, detail="attachment_target_not_owned")
+        send_target = pane.pane_id
     if paste_request.require_interactive_relay and not is_target_interactive(target):
         raise HTTPException(status_code=409, detail="Terminal relay is read-only or not attached")
     try:
@@ -460,6 +485,7 @@ async def paste_session_attachment(
             target=target,
             attachment_id=attachment_id,
             request=paste_request,
+            send_target=send_target,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
