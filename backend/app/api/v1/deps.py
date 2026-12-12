@@ -1,19 +1,28 @@
 """Shared route dependencies for capability-token enforcement."""
 
 import hmac
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import AsyncIterator, Optional
+from typing import TYPE_CHECKING, AsyncIterator, Optional
 
 from fastapi import Depends, Header, HTTPException, Query, Request
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import HTTPConnection
 
+from app.api.v1.route_authority import ROUTE_AUTHORITY, Authority, TargetKind
 from app.config import settings
 from app.database import get_db
-from app.models.database import AgentTeamPreset, MailAgentSession
+from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
+from app.services.team_targets import team_for_route
+from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 from app.utils import peer_process
 from app.utils.path_utils import resolve_scope_user, set_scope_home, _scope_home
+
+if TYPE_CHECKING:
+    from app.services.principal import Principal
 
 
 def resolve_request_pane_detailed(
@@ -119,6 +128,7 @@ def require_session_slot(session: MailAgentSession) -> int:
 
 async def require_operator(
     x_synth_city_operator_token: str | None = Header(default=None),
+    request: Request = None,
 ) -> None:
     """Authenticate the operator by a secret no agent is given.
 
@@ -154,6 +164,13 @@ async def require_operator(
     from knowing a URL to deliberately reading a 600 file. Do not describe it
     as authenticating a human.
     """
+    # Only an authenticated HTTP read can use an admin session here. Calls
+    # that verify the emergency key itself continue to pass no request.
+    if x_synth_city_operator_token is None and request is not None and request.method in _READ_METHODS:
+        from app.api.v1.read_authority import is_admin_read_session
+
+        if is_admin_read_session(request):
+            return
     expected = settings.operator_token
     if not expected:
         raise HTTPException(status_code=503, detail="operator_token_unconfigured")
@@ -166,14 +183,31 @@ async def require_operator(
 
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_PRESET_PATH_ID = TypeAdapter(int)
 
 
 async def factory_read_visibility(
     x_synth_city_operator_token: str | None = Header(default=None),
     x_synth_city_session_token: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
 ) -> tuple:
     """Partition shared reads by verified visibility without changing public read access."""
+    if request is not None and signin_enabled():
+        from app.api.v1.read_authority import ActorReadIdentity, read_identity
+        from app.services.principal import Principal
+
+        identity = read_identity(request)
+        if identity == "emergency_key":
+            return ("operator",)
+        if isinstance(identity, Principal):
+            if identity.role == "admin":
+                return ("operator",)
+            return ("user", identity.user_id, identity.role)
+        if isinstance(identity, ActorReadIdentity):
+            return ("actor", identity.actor_id, tuple(sorted(identity.team_ids)))
+        if isinstance(identity, MailAgentSession):
+            return ("member", identity.id, identity.member_id, identity.team_preset_id, identity.team_slot_id)
     if x_synth_city_operator_token:
         try:
             await require_operator(x_synth_city_operator_token)
@@ -212,9 +246,9 @@ async def operator_write_context(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """How an operator-key write reached the server, for the audit trail (#945).
+    """How a user-authority write reached the server, for the audit trail (#945).
 
-    The key remains the authority for an operator write. This context never grants or refuses anything. A usable Mail
+    The principal determines the write authority. A usable Mail
     session token is the one server-derived fact (``mail_tool``, with the session id read from the session row, never
     from the request). The other paths are labels from the browser's Origin header: a configured origin reads ``ui``,
     anything else ``api``. Neither proves who called. A token that is unknown, closed or stale does not refuse the
@@ -247,7 +281,7 @@ def operator_audit_actor(context: dict | None) -> dict:
 
 async def enforce_director_access_path(
     db: AsyncSession, context: dict, *, operator_token: str | None, source: str,
-    preset_id: int | None = None,
+    preset_id: int | None = None, session_user: "Principal | None" = None,
 ) -> None:
     """Refuse a current Mail session and attribute the refusal to verified authority."""
     if context["via"] != "mail_tool":
@@ -256,13 +290,18 @@ async def enforce_director_access_path(
 
     code = "director_action_not_via_mail"
     session_id = context["session_id"]
-    try:
-        await require_operator(operator_token)
-    except HTTPException:
-        actor = audit.derive_actor(actor_kind="member", member_id=context["member_id"],
-                                   via="mail_tool", session_id=session_id)
+    if session_user is not None:
+        with _audit_principal(session_user):
+            actor = audit.derive_actor(actor_kind="operator", via="mail_tool", session_id=session_id)
     else:
-        actor = audit.derive_actor(actor_kind="operator", via="mail_tool", session_id=session_id)
+        try:
+            await require_operator(operator_token)
+        except HTTPException:
+            actor = audit.derive_actor(actor_kind="member", member_id=context["member_id"],
+                                       via="mail_tool", session_id=session_id)
+        else:
+            actor = audit.derive_actor(actor_kind="operator", via="mail_tool", session_id=session_id)
+            actor["actor_credential"] = "emergency_key"
     preset = await db.get(AgentTeamPreset, preset_id) if preset_id is not None and 0 < preset_id < 2**63 else None
     await audit.record_observation(
         db, event_kind="policy_change", source=source, occurred_at=datetime.now(timezone.utc),
@@ -276,36 +315,185 @@ async def enforce_director_access_path(
     })
 
 
-def require_director_action(confirm: str | None = None):
-    """Require operator authority, a direct access path and optional typed confirmation."""
-    async def refuse_mail(
-        request: Request,
-        x_synth_city_operator_token: str | None = Header(default=None),
-        context: dict = Depends(operator_write_context),
-        db: AsyncSession = Depends(get_db),
-    ) -> None:
-        await enforce_director_access_path(
-            db, context, operator_token=x_synth_city_operator_token,
-            source=f"director_action.{request.scope['route'].name}",
-        )
+async def _uses_operator_key(request: Request, principal: "Principal") -> bool:
+    if principal.role != "admin" or principal.credential != "emergency_key":
+        return False
+    try:
+        await require_operator(request.headers.get("x-synth-city-operator-token"))
+    except HTTPException:
+        return False
+    return True
 
-    async def dependency(
-        request: Request,
-        _mail: None = Depends(refuse_mail),
-        _operator: None = Depends(require_operator),
-    ) -> None:
-        if confirm is None:
-            return
+
+async def _is_team_director(
+    request: Request, db: AsyncSession, principal: "Principal", team_id: int | None,
+) -> bool:
+    if team_id is None:
+        return principal.role == "admin"
+    if await _uses_operator_key(request, principal):
+        return True
+    return await db.get(TeamDirector, (team_id, principal.user_id)) is not None
+
+
+async def _authorize_user_route(
+    request: Request, db: AsyncSession, authority: Authority, context: dict | None = None,
+) -> "Principal | MailAgentSession | None":
+    from app.services.principal import resolve_principal, validate_supplied_operator_key
+
+    holder = authority.holder
+    if authority.allow_user_session and signin_enabled() and USER_SESSION_HEADER in request.headers:
+        holder = "any_user"
+    if holder == "settings" and not settings.operator_token:
+        return None
+    session_token = request.headers.get("x-synth-city-session-token")
+    if holder == "agent_or_team_director" and session_token:
+        session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
+        if session_supplied:
+            await validate_supplied_operator_key(request.headers.get("x-synth-city-operator-token"))
+        mail_identity = await mail_session(session_token, db)
+        if not session_supplied:
+            return mail_identity
+
+    if context is None:
+        context = await operator_write_context(origin=request.headers.get("origin"),
+                                               x_synth_city_session_token=session_token, db=db)
+    route_name = request.scope["route"].name
+    preset_id = None
+    # Preserve the team attribution of the preset patch's existing Mail refusal.
+    if route_name == "update_preset" and context["via"] == "mail_tool":
+        try:
+            preset_id = _PRESET_PATH_ID.validate_python(request.path_params.get("preset_id"))
+        except ValidationError:
+            pass
+    principal = await resolve_principal(request, db, context, source=f"director_action.{route_name}", preset_id=preset_id)
+    if holder in {"admin", "settings"} and principal.role != "admin":
+        raise HTTPException(403, detail={"code": "admin_required"})
+
+    if holder in {"team_director", "agent_or_team_director"}:
+        parameters = dict(request.query_params)
+        parameters.update((name, str(value)) for name, value in request.path_params.items())
+        if authority.targets == (("pane", "target"),) and await _uses_operator_key(request, principal):
+            # Existing operator calls do not depend on the native pane inventory.
+            pass
+        else:
+            team_id = await team_for_route(db, authority.targets, parameters)
+            admin_override = authority.allow_admin_without_directorship and principal.role == "admin"
+            if not admin_override and not await _is_team_director(request, db, principal, team_id):
+                raise HTTPException(403, detail={"code": "not_team_director"})
+
+    if authority.confirm is not None:
         try:
             payload = await request.json()
         except ValueError:
             payload = None
-        if not isinstance(payload, dict) or payload.get("confirm") != confirm:
-            raise HTTPException(status_code=400, detail={
-                "code": "director_confirmation_required", "confirm": confirm,
-            })
+        if not isinstance(payload, dict) or payload.get("confirm") != authority.confirm:
+            raise HTTPException(400, detail={"code": "director_confirmation_required", "confirm": authority.confirm})
+    return principal
+
+
+def _user_authority_dependency(authority: Authority):
+    async def dependency(
+        request: Request,
+        context: dict = Depends(operator_write_context),
+        db: AsyncSession = Depends(get_db),
+    ) -> "AsyncIterator[Principal | MailAgentSession | None]":
+        identity = await _authorize_user_route(request, db, authority, context)
+        with _audit_principal(identity):
+            yield identity
 
     return dependency
+
+
+def require_admin(confirm: str | None = None):
+    return _user_authority_dependency(Authority("admin", confirm=confirm))
+
+
+async def authorize_admin(request: Request, db: AsyncSession) -> None:
+    """Apply admin authority inside handlers that gate only a specific operation."""
+    await _authorize_user_route(request, db, Authority("admin"))
+
+
+def require_director_action(confirm: str | None = None):
+    """Keep the existing dependency factory available to standalone callers."""
+    return require_admin(confirm)
+
+
+def require_team_director(targets: tuple[tuple[TargetKind, str], ...], confirm: str | None = None):
+    return _user_authority_dependency(Authority("team_director", targets, confirm))
+
+
+def require_any_user(confirm: str | None = None):
+    return _user_authority_dependency(Authority("any_user", confirm=confirm))
+
+
+def require_settings_admin():
+    return _user_authority_dependency(Authority("settings"))
+
+
+def require_mail_session_or_team_director(targets: tuple[tuple[TargetKind, str], ...]):
+    return _user_authority_dependency(Authority("agent_or_team_director", targets))
+
+
+@contextmanager
+def _audit_principal(identity: "Principal | MailAgentSession | None"):
+    from app.services.principal import Principal, current_principal
+
+    token = current_principal.set(identity if isinstance(identity, Principal) else None)
+    try:
+        yield
+    finally:
+        current_principal.reset(token)
+
+
+async def _table_authority(request: HTTPConnection, db: AsyncSession) -> "Principal | MailAgentSession | None":
+    if not isinstance(request, Request):
+        # Terminal WebSockets enforce their tickets inline.
+        return None
+    # FastAPI keeps the original APIRoute in the scope for included routers.
+    # Use its matched context when available so the table key includes the mount prefix.
+    route = request.scope.get("fastapi", {}).get("effective_route_context") or request.scope["route"]
+    authority = ROUTE_AUTHORITY.get((request.method, route.path_format))
+    if authority is None:
+        if request.method in _READ_METHODS:
+            return None
+        raise HTTPException(500, detail="Route authority is not configured")
+    if authority.inline or authority.holder in {"agent", "open"}:
+        return None
+    identity = await _authorize_user_route(request, db, authority)
+    request.state.route_authority_identity = identity
+    return identity
+
+
+async def require_route_authority(
+    request: HTTPConnection,
+    db: AsyncSession = Depends(get_db),
+) -> "AsyncIterator[Principal | MailAgentSession | None]":
+    """Apply the table guard and attribute audit events during the request."""
+    identity = await _table_authority(request, db)
+    with _audit_principal(identity):
+        yield identity
+
+
+def route_authority_identity(request: Request) -> "Principal | MailAgentSession | None":
+    """Read the result of the router's authority check without authenticating again."""
+    return getattr(request.state, "route_authority_identity", None)
+
+
+def route_principal(request: Request) -> "Principal":
+    from app.services.principal import Principal
+
+    identity = route_authority_identity(request)
+    if not isinstance(identity, Principal):
+        raise HTTPException(500, detail="Route user authority is not configured")
+    return identity
+
+
+def route_mail_session(request: Request) -> MailAgentSession | None:
+    """Project the Mail branch of a mixed-authority route for its handler."""
+    identity = route_authority_identity(request)
+    if identity is None:
+        raise HTTPException(500, detail="Route authority is not configured")
+    return identity if isinstance(identity, MailAgentSession) else None
 
 
 async def require_operator_for_writes(
@@ -330,6 +518,7 @@ async def require_operator_for_writes(
 
 async def require_operator_for_file_access(
     x_synth_city_operator_token: str | None = Header(default=None),
+    request: Request = None,
 ) -> None:
     """Guard the routes that return or change the content of a file the caller names (config viewer, memory editor).
 
@@ -340,7 +529,7 @@ async def require_operator_for_file_access(
     """
     if not settings.operator_token:
         return
-    await require_operator(x_synth_city_operator_token)
+    await require_operator(x_synth_city_operator_token, request=request)
 
 
 async def registered_project_paths(db: AsyncSession) -> list[str]:

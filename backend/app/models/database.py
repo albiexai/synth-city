@@ -14,6 +14,8 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     event,
+    false,
+    func,
     literal,
     text,
 )
@@ -157,6 +159,9 @@ class AgentTeamPreset(Base):
     name: Mapped[str] = mapped_column(String, nullable=False, index=True)
     description: Mapped[str | None] = mapped_column(String, nullable=True)
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     autonomy_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -862,7 +867,7 @@ class AgentPaneBinding(Base):
     # after a clear, and whether the current wait's report order could not be proven.
     opencode_wait_generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     opencode_wait_uncertain: Mapped[bool | None] = mapped_column(
-        Boolean, default=False, server_default=text("0"), nullable=True
+        Boolean, default=False, server_default=false(), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
@@ -998,6 +1003,111 @@ class MailExternalActor(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    was_bound_as_supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    browser_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
+    browser_admission: Mapped[int | None] = mapped_column(Integer)
+
+
+class FactoryUser(Base):
+    """A factory user and their installation-wide role."""
+
+    __tablename__ = "factory_users"
+    __table_args__ = (CheckConstraint("role IN ('admin', 'member')", name="ck_factory_users_role"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    github_login: Mapped[str | None] = mapped_column(String, nullable=True)
+    github_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    github_avatar_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    display_name: Mapped[str] = mapped_column(String, nullable=False)
+    role: Mapped[str] = mapped_column(String, nullable=False)
+    is_bootstrap: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_signed_in_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    browser_actor_admission: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+
+
+FACTORY_BOOTSTRAP_INDEX = Index(
+    "uix_factory_users_bootstrap", FactoryUser.is_bootstrap, unique=True,
+    sqlite_where=FactoryUser.is_bootstrap.is_(True), postgresql_where=FactoryUser.is_bootstrap.is_(True),
+)
+
+Index("uix_factory_users_github_user_id", FactoryUser.github_user_id, unique=True)
+Index(
+    "uix_factory_users_active_login", func.lower(FactoryUser.github_login), unique=True,
+    sqlite_where=FactoryUser.removed_at.is_(None), postgresql_where=FactoryUser.removed_at.is_(None),
+)
+
+
+class UserSession(Base):
+    """A revocable user credential stored by token digest."""
+
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        CheckConstraint("client IN ('browser', 'device')", name="ck_user_sessions_client"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id", ondelete="CASCADE"), index=True)
+    token_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    client: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    last_used_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    user_agent: Mapped[str | None] = mapped_column(String(200))
+
+
+class SigninAttempt(Base):
+    """A short-lived GitHub device authorization keyed by a handle digest."""
+
+    __tablename__ = "signin_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    handle_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    flow: Mapped[str] = mapped_column(String)
+    device_code: Mapped[str | None] = mapped_column(String)
+    interval_seconds: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class TeamDirector(Base):
+    """A user's Director assignment for one team."""
+
+    __tablename__ = "team_directors"
+
+    preset_id: Mapped[int] = mapped_column(ForeignKey("agent_team_presets.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id"), primary_key=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    added_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id"), nullable=True)
+
+
+class InstallationAcknowledgement(Base):
+    """#2073 (IH-4b, plan H3): one Director's acknowledgement of a readiness warning for one scope.
+
+    It holds while the check's fingerprint is unchanged and lapses when it changes. The actor's credential and label
+    are kept as they were, so a later removal of the user never makes the row read as the emergency key.
+    """
+
+    __tablename__ = "installation_acknowledgements"
+    __table_args__ = (Index("ix_installation_acknowledgements_scope_code", "scope_id", "code"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scope_id: Mapped[int] = mapped_column(ForeignKey("team_github_scopes.id", ondelete="CASCADE"), nullable=False)
+    code: Mapped[str] = mapped_column(String, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    actor_kind: Mapped[str] = mapped_column(String, nullable=False)
+    actor_credential: Mapped[str] = mapped_column(String, nullable=False)
+    actor_label: Mapped[str] = mapped_column(String, nullable=False)
+    actor_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True,
+    )
+    acknowledged_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
 
 class ManagedSupervisorRun(Base):
@@ -1616,6 +1726,9 @@ class FactoryAuditEvent(Base):
     actor_member_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     actor_session_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     actor_reference: Mapped[str | None] = mapped_column(String, nullable=True)
+    actor_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True)
+    actor_credential: Mapped[str | None] = mapped_column(String, nullable=True)
     # #945: how an operator-key write reached the server (ui, mail_tool or api); empty for older events.
     via: Mapped[str | None] = mapped_column(String, nullable=True)
 

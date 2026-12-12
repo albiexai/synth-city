@@ -21,9 +21,12 @@ from app.models.schemas import (
     BridgeAttachmentResponse,
 )
 from app.config import settings
-from app.api.v1.deps import require_mail_session_or_operator, require_operator
+from app.api.v1.deps import authorize_admin, route_mail_session
+from app.api.v1.read_authority import authorize_attachment_ticket
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
-from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
+from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions, discovered_pane_id
+from app.services.agent_bridge.terminal_access import attach_binding_ok, authorize_terminal_ticket, discovered_pane
+from app.services.user_sessions import signin_enabled
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
 from app.services.agent_bridge.spawn import kill_session, spawn_session
 from app.services.bridge_terminal_tokens import (
@@ -305,7 +308,10 @@ async def list_sessions(
 
 @router.get("/sessions/{target:path}/preview")
 def get_session_preview(target: str):
-    content = capture_pane_preview(target)
+    pane_id = discovered_pane_id(target)
+    if pane_id is None:
+        raise HTTPException(status_code=404, detail="session_not_found")
+    content = capture_pane_preview(pane_id)
     if not content:
         raise HTTPException(status_code=404, detail="Could not capture pane")
     return {"target": target, "content": content}
@@ -313,15 +319,22 @@ def get_session_preview(target: str):
 
 @router.get("/token")
 async def get_terminal_token(
+    request: Request,
     response: Response,
     target: str = Query(min_length=1),
     purpose: TerminalPurpose = "readonly",
-    x_synth_city_operator_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
 ):
     if purpose == "interactive":
-        await require_operator(x_synth_city_operator_token)
+        await authorize_admin(request, db)
+    binding_required = False
+    if signin_enabled():
+        if purpose == "attachment":
+            await authorize_attachment_ticket(request)
+        else:
+            binding_required = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
-    return {"token": _terminal_tokens.issue(target, purpose)}
+    return {"token": _terminal_tokens.issue(target, purpose, binding_required=binding_required)}
 
 
 def _is_same_origin_host(origin: str, request_host: str) -> bool:
@@ -365,11 +378,24 @@ async def session_terminal(
         return
 
     token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
-    if mode not in ("readonly", "interactive") or not _terminal_tokens.consume(token, target, mode):
+    grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
+    if grant is None:
         await websocket.close(code=4401, reason="Invalid or expired token")
         return
 
-    relay = PtyRelay(target=target, read_only=mode != "interactive")
+    attach_target = None
+    if signin_enabled():
+        # #2191: with sign-in on, every attach re-checks discovery and, for a member's ticket, the team-slot binding,
+        # then attaches by the discovered pane id.
+        pane = discovered_pane(target)
+        if pane is None:
+            await websocket.close(code=4404, reason="Session not found")
+            return
+        if grant.binding_required and not await attach_binding_ok(pane):
+            await websocket.close(code=4403, reason="Admin required")
+            return
+        attach_target = pane.pane_id
+    relay = PtyRelay(target=target, read_only=mode != "interactive", attach_target=attach_target)
     await relay.run(websocket, subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
 
 
@@ -422,30 +448,9 @@ async def paste_session_attachment(
     paste_request: BridgeAttachmentPasteRequest,
     request: Request,
     token: str = Header(default="", alias="X-Synth-City-Terminal-Token"),
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
     db: AsyncSession = Depends(get_db),
 ):
     _require_attachment_access(request, token, target)
-    if principal is not None:
-        matches = (
-            principal.source == "mcp"
-            and principal.tmux_target == target
-            and principal.pane_id is not None
-            and principal.bound_pane_pid is not None
-            and principal.bound_pane_proc_start is not None
-            and principal.pid == principal.bound_pane_pid
-            and peer_process.pane_is_alive(
-                principal.bound_pane_pid, principal.bound_pane_proc_start
-            ) is True
-            and any(
-                pane.get("tmux_target") == target
-                and pane.get("pane_id") == principal.pane_id
-                and str(pane.get("pid")) == str(principal.pid)
-                for pane in discover_agent_sessions()
-            )
-        )
-        if not matches:
-            raise HTTPException(status_code=403, detail="attachment_target_not_owned")
     if paste_request.require_interactive_relay and not is_target_interactive(target):
         raise HTTPException(status_code=409, detail="Terminal relay is read-only or not attached")
     try:
@@ -454,7 +459,6 @@ async def paste_session_attachment(
             target=target,
             attachment_id=attachment_id,
             request=paste_request,
-            send_target=principal.pane_id if principal is not None else None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -485,7 +489,7 @@ async def delete_session_attachment(
 @router.post("/sessions")
 def spawn_session_endpoint(
     request: SpawnRequest,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: MailAgentSession | None = Depends(route_mail_session),
 ):
     if principal is not None:
         if (
@@ -556,6 +560,5 @@ def spawn_session_endpoint(
 def kill_session_endpoint(
     target: str,
     cleanup_worktree: bool = False,
-    _operator: None = Depends(require_operator),
 ):
     return kill_session(session_name=target, cleanup_worktree=cleanup_worktree)

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from app.services.providers.base import AgentProvider, ProviderLaunchError, SpawnCommandOptions, argv0_name
 from app.services.providers.launch_contract import MUSE_REASONING_EFFORTS
+from app.utils.path_utils import scoped_user_home
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _BINARY = re.compile(r"muse-bin-[0-9][0-9A-Za-z.\-]*")
@@ -55,6 +56,9 @@ def muse_data_dir_for_process(pid: int) -> Path:
 
 
 def muse_config_dir() -> Path:
+    scoped = scoped_user_home()  # a scoped user's home wins over the controller's MUSE_CONFIG_DIR
+    if scoped is not None:
+        return scoped / ".config" / "muse"
     return Path(os.environ.get("MUSE_CONFIG_DIR", "~/.config/muse")).expanduser()
 
 

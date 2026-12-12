@@ -3,10 +3,15 @@ import logging
 from typing import Literal, Optional
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import require_operator
+from app.api.v1.deps import authorize_admin
+from app.database import get_db
+from app.services.agent_bridge.discovery import discovered_pane_id
+from app.services.agent_bridge.terminal_access import attach_binding_ok, authorize_terminal_ticket, discovered_pane
+from app.services.user_sessions import signin_enabled
 from app.services.cc_bridge.discovery import discover_cc_sessions, capture_pane_preview
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import (
@@ -40,8 +45,11 @@ def list_sessions():
 
 @router.get("/sessions/{target:path}/preview")
 def get_session_preview(target: str):
-    """Get a capture-pane text snapshot of a tmux session."""
-    content = capture_pane_preview(target)
+    """Get a capture-pane text snapshot of a discovered agent session."""
+    pane_id = discovered_pane_id(target)
+    if pane_id is None:
+        raise HTTPException(status_code=404, detail="session_not_found")
+    content = capture_pane_preview(pane_id)
     if not content:
         raise HTTPException(status_code=404, detail="Could not capture pane")
     return {"target": target, "content": content}
@@ -49,15 +57,20 @@ def get_session_preview(target: str):
 
 @router.get("/token")
 async def get_terminal_token(
+    request: Request,
     response: Response,
     target: str = Query(min_length=1),
     purpose: Literal["readonly", "interactive"] = "readonly",
-    x_synth_city_operator_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
 ):
     if purpose == "interactive":
-        await require_operator(x_synth_city_operator_token)
+        await authorize_admin(request, db)
+    binding_required = False
+    if purpose in ("readonly", "interactive") and signin_enabled():
+        # #2191: an authenticated caller and a discovered session; a member also needs a current team-slot binding.
+        binding_required = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
-    return {"token": _terminal_tokens.issue(target, purpose)}
+    return {"token": _terminal_tokens.issue(target, purpose, binding_required=binding_required)}
 
 
 def _is_same_origin(origin: str, websocket: WebSocket) -> bool:
@@ -101,17 +114,30 @@ async def session_terminal(
         return
 
     token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
-    if mode not in ("readonly", "interactive") or not _terminal_tokens.consume(token, target, mode):
+    grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
+    if grant is None:
         await websocket.close(code=4401, reason="Invalid or expired token")
         return
 
     read_only = mode != "interactive"
-    relay = PtyRelay(target=target, read_only=read_only)
+    attach_target = None
+    if signin_enabled():
+        # #2191: with sign-in on, every attach re-checks discovery and, for a member's ticket, the team-slot binding,
+        # then attaches by the discovered pane id.
+        pane = discovered_pane(target)
+        if pane is None:
+            await websocket.close(code=4404, reason="Session not found")
+            return
+        if grant.binding_required and not await attach_binding_ok(pane):
+            await websocket.close(code=4403, reason="Admin required")
+            return
+        attach_target = pane.pane_id
+    relay = PtyRelay(target=target, read_only=read_only, attach_target=attach_target)
     await relay.run(websocket, subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
 
 
 @router.post("/sessions")
-def spawn_session_endpoint(request: SpawnRequest, _operator: None = Depends(require_operator)):
+def spawn_session_endpoint(request: SpawnRequest):
     """Spawn a new Claude Code session in tmux."""
     from app.services.cc_bridge.spawn import spawn_session as do_spawn
     try:
@@ -132,7 +158,6 @@ def spawn_session_endpoint(request: SpawnRequest, _operator: None = Depends(requ
 def kill_session_endpoint(
     target: str,
     cleanup_worktree: bool = False,
-    _operator: None = Depends(require_operator),
 ):
     """Kill a tmux session and optionally clean up its worktree."""
     from app.services.cc_bridge.spawn import kill_session

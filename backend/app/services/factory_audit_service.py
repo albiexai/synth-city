@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.database import SLOT_CHANGE_COVERAGE
 from app.models.database import FactoryAuditEvent, FactoryContextKey
+from app.services.user_bootstrap import bootstrap_user_id
 
 if TYPE_CHECKING:
     from app.models.database import AgentTeamSlot
@@ -278,12 +279,12 @@ def derive_actor(
 ) -> dict[str, Any]:
     """Derive the recorded actor from actual authentication context.
 
-    ``operator`` records the shared operator credential with no invented
-    personal identity. ``member`` records an authenticated member reference.
+    ``operator`` records the acting user and credential when a request guard
+    resolved one. ``member`` records an authenticated member reference.
     ``scheduler`` records the scheduler identity used by scheduled work.
     ``external_actor`` records an external actor (such as a Supervisor) by its actor id.
-    ``via`` records the access path of an operator-key write (#945). The operator key is still the authority; ``via``
-    is attribution. An operator write may carry a session id only through ``mail_tool``, where the server derived it.
+    ``via`` records the access path (#945). An operator write may carry a Mail
+    session id only through ``mail_tool``, where the server derived it.
     """
     if actor_kind not in {"operator", "member", "scheduler", "system", "external_actor"}:
         raise ValueError(f"unsupported actor kind: {actor_kind}")
@@ -313,6 +314,15 @@ def derive_actor(
     }
     if via is not None:
         actor["via"] = via
+    if actor_kind == "operator":
+        from app.services.principal import current_principal
+
+        principal = current_principal.get()
+        if principal is not None:
+            actor["actor_user_id"] = principal.user_id
+            if principal.credential == "session":
+                actor["actor_credential"] = "session"
+                actor["actor_reference"] = f"user:{principal.user_id}"
     return actor
 
 
@@ -1054,6 +1064,17 @@ async def record_event(
                     human_review_evidence=existing.human_review_evidence):
                 raise ReplayConflictError(f"replay conflict for {event_kind}")
             return existing
+    actor_user_id = actor.get("actor_user_id")
+    actor_credential = actor.get("actor_credential")
+    if actor["actor_kind"] == "operator" and actor_user_id is not None:
+        from app.services.principal import current_principal
+
+        if actor_credential is None and actor.get("actor_reference") == "shared-operator-credential":
+            actor_credential = "emergency_key"
+        principal = current_principal.get()
+        if principal is not None and principal.is_bootstrap_operator and principal.user_id == actor_user_id:
+            # A handler rollback can discard the bootstrap row created by the guard.
+            actor_user_id = await bootstrap_user_id(db)
     event = FactoryAuditEvent(
         occurred_at=occurred_at,
         event_kind=event_kind,
@@ -1065,6 +1086,8 @@ async def record_event(
         actor_member_id=actor.get("actor_member_id"),
         actor_session_id=actor.get("actor_session_id"),
         actor_reference=actor.get("actor_reference"),
+        actor_user_id=actor_user_id,
+        actor_credential=actor_credential,
         via=actor.get("via"),
         team_preset_id=team_preset_id,
         team_slot_id=team_slot_id,

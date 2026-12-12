@@ -186,6 +186,13 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
     if actor_id is not None and actor is None:
         raise ValueError("supervisor_actor_missing")
     old_actor, old_grace = team.supervisor_actor_id, team.supervisor_grace_seconds
+    expected_binding = _current_binding(team)
+    # Mail sends lock the actor before reading its bound teams. Keep that lock order here.
+    actor_ids = {bound_id for bound_id in (old_actor, actor_id) if bound_id is not None}
+    for bound_id in sorted(actor_ids):
+        await db.execute(
+            update(MailExternalActor).where(MailExternalActor.id == bound_id).values(was_bound_as_supervisor=True)
+        )
     values = {"supervisor_actor_id": actor_id, "updated_at": current.replace(tzinfo=None),
               "supervisor_last_run_id": None,
               "supervisor_binding_version": AgentTeamPreset.supervisor_binding_version + 1}
@@ -197,7 +204,7 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
     key_still_active = (exists().where(FactoryContextKey.key_kind == "team", FactoryContextKey.numeric_id == preset_id,
                                        FactoryContextKey.context_key == expected_team_context_key,
                                        FactoryContextKey.retired_at.is_(None)),) if protected else ()
-    result = await db.execute(update(AgentTeamPreset).where(*_current_binding(team), *key_still_active)
+    result = await db.execute(update(AgentTeamPreset).where(*expected_binding, *key_still_active)
         .values(**values).execution_options(synchronize_session=False))
     if result.rowcount != 1:
         await db.rollback()

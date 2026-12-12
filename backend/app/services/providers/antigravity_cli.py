@@ -14,13 +14,14 @@ from pathlib import Path
 
 from app.services.providers.base import AgentProvider, ProviderLaunchError, SpawnCommandOptions, argv0_name
 from app.services.providers.launch_contract import ANTIGRAVITY_EFFORTS
+from app.utils.path_utils import scoped_user_home
 
 # Conversation ids are UUIDs (`conversations/<uuid>.db`; observed live on agy 1.5.9, #952).
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 def antigravity_home() -> Path:
-    return Path("~/.gemini").expanduser()
+    return (scoped_user_home() or Path.home()) / ".gemini"
 
 
 # The Director's human trial on #995 recorded that completing onboarding writes this file with
@@ -33,23 +34,26 @@ def antigravity_onboarding_signal_path() -> Path:
     return antigravity_home() / "antigravity-cli" / "cache" / "onboarding.json"
 
 
-def antigravity_onboarding_complete() -> bool:
-    """True only for a regular file holding a JSON object whose onboardingComplete is exactly true.
-
-    Anything else (missing, unreadable, a symlink, too large, malformed, false) means onboarding is not
-    completed: the signal lives under cache/, so its absence is never an error.
-    """
+def antigravity_onboarding_state() -> bool | None:
+    """Whether the onboarding signal says complete: True only for a regular file holding a JSON object whose
+    onboardingComplete is exactly true; False when it is missing (the signal lives under cache/, so its absence is never
+    an error) or when a readable file is too large, malformed or not true; None when it exists but cannot be read as a
+    regular file (denied, a symlink, a folder, a read error), which proves nothing either way."""
     try:
         fd = os.open(antigravity_onboarding_signal_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _ONBOARDING_SIGNAL_MAX_BYTES:
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if info.st_size > _ONBOARDING_SIGNAL_MAX_BYTES:
             return False
         data = os.read(fd, _ONBOARDING_SIGNAL_MAX_BYTES + 1)
     except OSError:
-        return False
+        return None
     finally:
         os.close(fd)
     if len(data) > _ONBOARDING_SIGNAL_MAX_BYTES:
@@ -59,6 +63,11 @@ def antigravity_onboarding_complete() -> bool:
     except (ValueError, RecursionError):  # a deeply nested document under the size cap recurses
         return False
     return isinstance(document, dict) and document.get("onboardingComplete") is True
+
+
+def antigravity_onboarding_complete() -> bool:
+    """True only when the onboarding signal says complete; anything else, unreadable included, means not completed."""
+    return antigravity_onboarding_state() is True
 
 
 def is_antigravity_command(command: str) -> bool:
