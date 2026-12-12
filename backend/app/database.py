@@ -849,6 +849,12 @@ async def _sqlite_migrate_snapshot_versions(conn) -> None:
 async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
     """#1717: index the existing Mail, check-history and lifetime-key lookups."""
     indexes = {
+        "mail_external_actors": (
+            ("ix_mail_external_actors_token_hash", {"token_hash"}, "token_hash"),
+            ("ix_mail_external_actors_browser_pool",
+             {"browser_user_id", "browser_admission", "revoked_at", "created_at", "id"},
+             "browser_user_id, browser_admission, revoked_at, created_at, id"),
+        ),
         "mail_agent_sessions": (
             ("ix_mail_agent_sessions_capability_token_hash", {"capability_token_hash"}, "capability_token_hash"),
         ),
@@ -1584,6 +1590,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     if check_columns and "workflow_run_id" not in check_columns:
         await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
     await _sqlite_migrate_hot_lookup_indexes(conn)
+    if user_columns and {"id", "created_at"} <= external_actor_columns:
+        from app.services.team_directors_service import reconcile_browser_actors_on_upgrade
+
+        await reconcile_browser_actors_on_upgrade(conn)
     if preset_columns:
         from app.services.user_bootstrap import ensure_bootstrap_admin
 
@@ -1621,6 +1631,13 @@ async def init_db() -> None:
                 await conn.execute(text(
                     "ALTER TABLE factory_users ADD COLUMN IF NOT EXISTS browser_actor_admission INTEGER NOT NULL DEFAULT 0"
                 ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_mail_external_actors_token_hash ON mail_external_actors (token_hash)"
+                ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_mail_external_actors_browser_pool ON mail_external_actors "
+                    "(browser_user_id, browser_admission, revoked_at, created_at, id)"
+                ))
                 await _backfill_supervisor_mail_actor_provenance(conn)
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
@@ -1650,6 +1667,9 @@ async def init_db() -> None:
                 await conn.execute(text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
                 ))
+                from app.services.team_directors_service import reconcile_browser_actors_on_upgrade
+
+                await reconcile_browser_actors_on_upgrade(conn)
                 await ensure_bootstrap_admin(conn)
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)

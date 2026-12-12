@@ -12,6 +12,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.models.database import FactoryUser, MailExternalActor, MailMessage, MailTeamMember, UserSession
 from app.models.schemas import (
     ExternalAgentMailContextRequest,
@@ -31,6 +32,13 @@ from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service
 from app.services.sqlite_busy_retry import retry_when_busy
+from app.services.team_directors_service import (
+    BROWSER_ACTOR_CAPACITY_RETIREMENT,
+    BROWSER_ACTOR_LIVE_LIMIT,
+    browser_actor_admission_is_current,
+    retire_stale_browser_actors,
+    serialize_policy_write,
+)
 from app.services.user_sessions import signin_enabled
 
 ACTOR_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{2,80}$")
@@ -99,16 +107,14 @@ class ExternalAgentMailService:
         return await db.scalar(select(MailExternalActor.id).where(MailExternalActor.actor_key == key.strip()))
 
     async def create_actor(
-        self, db: AsyncSession, request: MailExternalActorCreate, *, browser_user_id: int | None = None,
-        browser_admission: int | None = None,
+        self, db: AsyncSession, request: MailExternalActorCreate,
     ) -> MailExternalActorCreateResponse:
         """Insert a fresh identity. A competing insert never grants rotation authority."""
         profile = self._actor_profile(request)
         token = secrets.token_urlsafe(32)
 
         async def insert_actor():
-            actor = MailExternalActor(**profile, token_hash=self._hash_token(token), browser_user_id=browser_user_id,
-                                      browser_admission=browser_admission)
+            actor = MailExternalActor(**profile, token_hash=self._hash_token(token))
             db.add(actor)
             await db.flush()
             return actor
@@ -124,36 +130,106 @@ class ExternalAgentMailService:
         await db.commit()
         return response
 
+    @staticmethod
+    def _active_admission():
+        actor = MailExternalActor
+        return or_(
+            and_(actor.browser_user_id.is_(None), actor.browser_admission.is_(None)),
+            browser_actor_admission_is_current(),
+        )
+
+    @staticmethod
+    async def _bound_browser_pool(
+        db: AsyncSession, user_id: int, admission: int, retained_id: int, now: datetime,
+    ) -> None:
+        await retire_stale_browser_actors(db, user_id, now, current_admission=admission)
+        actor = MailExternalActor
+        overflow = select(actor.id).where(
+            actor.browser_user_id == user_id, actor.browser_admission == admission,
+            actor.revoked_at.is_(None), actor.id != retained_id,
+        ).order_by(actor.created_at.desc(), actor.id.desc()).offset(BROWSER_ACTOR_LIVE_LIMIT - 1)
+        await db.execute(update(actor).where(actor.id.in_(overflow)).values(
+            revoked_at=now, revoked_by=BROWSER_ACTOR_CAPACITY_RETIREMENT,
+        ).execution_options(synchronize_session=False))
+
+    @staticmethod
+    async def _audit_credential_change(
+        db: AsyncSession, actor: MailExternalActor, action: str, acting_user: dict, now: datetime,
+    ) -> None:
+        await audit.record_event(
+            db, event_kind="policy_change", source=f"external_agent_mail.{action}_actor",
+            occurred_at=now, actor=acting_user, context_snapshot={"external_actor_id": actor.id},
+            before_values={"status": "revoked" if action == "restore" else "active"},
+            after_values={"status": "revoked" if action == "revoke" else "active"},
+            action_outcome="applied",
+        )
+
     async def provision_browser_actor(
         self, db: AsyncSession, request: MailExternalActorCreate,
         user_id: int, session_id: int | None, acting_user: dict,
     ) -> MailExternalActorCreateResponse:
-        # Read the session and admission together. A verified principal from
-        # before a removal or unclaim cannot mint a credential for a later admission.
-        admission = await db.scalar(
-            select(FactoryUser.browser_actor_admission)
-            .join(UserSession, UserSession.user_id == FactoryUser.id)
-            .where(FactoryUser.id == user_id, FactoryUser.removed_at.is_(None), UserSession.id == session_id,
-                   UserSession.revoked_at.is_(None), UserSession.expires_at > datetime.utcnow())
-        )
-        if admission is None:
-            raise ExternalAgentMailCredentialError("user_session_invalid", 401)
-        tab_key = self._actor_profile(request)["actor_key"]
-        actor_key = f"browser-{hashlib.sha256(f'{user_id}:{admission}:{tab_key}'.encode()).hexdigest()}"
-        profile = request.model_copy(update={"actor_key": actor_key})
-        actor_id = await self.actor_id_for_key(db, actor_key)
-        if actor_id is None:
-            try:
-                return await self.create_actor(db, profile, browser_user_id=user_id, browser_admission=admission)
-            except ExternalAgentMailCredentialError as exc:
-                if exc.code != "external_actor_key_exists":
+        profile = self._actor_profile(request)
+        tab_key = profile.pop("actor_key")
+        token = secrets.token_urlsafe(32)
+        token_hash = self._hash_token(token)
+
+        async def provision() -> MailExternalActorResponse:
+            # One transaction serializes admission changes, reuse and capacity.
+            await serialize_policy_write(db)
+            now = datetime.utcnow()
+            admission = await db.scalar(
+                select(FactoryUser.browser_actor_admission)
+                .join(UserSession, UserSession.user_id == FactoryUser.id)
+                .where(
+                    FactoryUser.id == user_id, FactoryUser.removed_at.is_(None),
+                    UserSession.id == session_id, UserSession.revoked_at.is_(None), UserSession.expires_at > now,
+                    UserSession.last_used_at >= now - timedelta(minutes=settings.user_session_idle_minutes),
+                ).with_for_update(of=UserSession)
+            )
+            if admission is None:
+                raise ExternalAgentMailCredentialError("user_session_invalid", 401)
+            actor_key = f"browser-{hashlib.sha256(f'{user_id}:{admission}:{tab_key}'.encode()).hexdigest()}"
+            actor = await db.scalar(select(MailExternalActor).where(
+                MailExternalActor.actor_key == actor_key,
+            ).with_for_update())
+            if actor is None:
+                actor = MailExternalActor(
+                    **profile, actor_key=actor_key, token_hash=token_hash,
+                    browser_user_id=user_id, browser_admission=admission,
+                )
+                try:
+                    async with db.begin_nested():
+                        db.add(actor)
+                        await db.flush()
+                except IntegrityError:
+                    # A concurrent legacy registration might claim the key.
+                    if await self.actor_id_for_key(db, actor_key) is not None:
+                        raise ExternalAgentMailCredentialError("external_actor_state_conflict", 409) from None
                     raise
-                actor_id = await self.actor_id_for_key(db, actor_key)
-                if actor_id is None:
-                    raise
-        return await self.change_actor_credential(
-            db, actor_id, "rotate", acting_user, profile, browser_user_id=user_id, browser_admission=admission,
-        )
+            else:
+                if (
+                    actor.browser_user_id != user_id or actor.browser_admission != admission
+                    or (actor.revoked_at is not None and actor.revoked_by != BROWSER_ACTOR_CAPACITY_RETIREMENT)
+                ):
+                    raise ExternalAgentMailCredentialError("external_actor_state_conflict", 409)
+                action = "restore" if actor.revoked_at is not None else "rotate"
+                for name, value in profile.items():
+                    setattr(actor, name, value)
+                actor.token_hash = token_hash
+                actor.revoked_at = None
+                actor.revoked_by = None
+                await db.flush()
+                await self._audit_credential_change(db, actor, action, acting_user, now)
+            await self._bound_browser_pool(db, user_id, admission, actor.id, now)
+            return self.actor_response(actor)
+
+        try:
+            response = await retry_when_busy(db, provision, route="external_browser_actor_provision")
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+        return MailExternalActorCreateResponse(actor=response, token=token)
 
     async def change_actor_credential(
         self, db: AsyncSession, actor_id: int, action: Literal["revoke", "rotate", "restore"],
@@ -169,6 +245,8 @@ class ExternalAgentMailService:
             conditions.append(MailExternalActor.browser_user_id == browser_user_id)
         if browser_admission is not None:
             conditions.append(MailExternalActor.browser_admission == browser_admission)
+        if restore:
+            conditions.append(self._active_admission())
         values = self._actor_profile(profile_request) if profile_request is not None else {}
         if profile_request is not None:
             conditions.append(MailExternalActor.actor_key == values.pop("actor_key"))
@@ -180,18 +258,23 @@ class ExternalAgentMailService:
 
         statement = (update(MailExternalActor).where(*conditions).values(**values)
             .returning(MailExternalActor).execution_options(populate_existing=True))
-        # The decision and audit insert share the credential writer's transaction.
-        try:
-            actor = await retry_when_busy(db, lambda: db.scalar(statement), route="external_actor_credential")
+
+        async def change() -> MailExternalActorResponse:
+            if restore:
+                await serialize_policy_write(db)
+            actor = await db.scalar(statement)
             if actor is None:
                 if await db.get(MailExternalActor, actor_id) is None:
                     raise ExternalAgentMailCredentialError("external_actor_not_found", 404)
                 raise ExternalAgentMailCredentialError("external_actor_state_conflict", 409)
-            await audit.record_event(db, event_kind="policy_change", source=f"external_agent_mail.{action}_actor",
-                occurred_at=now, actor=director, context_snapshot={"external_actor_id": actor.id},
-                before_values={"status": "revoked" if restore else "active"},
-                after_values={"status": "revoked" if revoke else "active"}, action_outcome="applied")
-            response = self.actor_response(actor)
+            if restore and actor.browser_user_id is not None and actor.browser_admission is not None:
+                await self._bound_browser_pool(db, actor.browser_user_id, actor.browser_admission, actor.id, now)
+            await self._audit_credential_change(db, actor, action, director, now)
+            return self.actor_response(actor)
+
+        # Allocation, revocation and the audit record commit together.
+        try:
+            response = await retry_when_busy(db, change, route="external_actor_credential")
             await db.commit()
         except Exception:
             await db.rollback()
@@ -202,22 +285,15 @@ class ExternalAgentMailService:
         if not token:
             raise ExternalAgentMailAuthError("Missing bearer token")
         hashed = self._hash_token(token)
-        current_admission = select(FactoryUser.id).where(
-            FactoryUser.id == MailExternalActor.browser_user_id, FactoryUser.removed_at.is_(None),
-            FactoryUser.browser_actor_admission == MailExternalActor.browser_admission,
-        ).correlate(MailExternalActor).exists()
-        active_actor = or_(
-            and_(MailExternalActor.browser_user_id.is_(None), MailExternalActor.browser_admission.is_(None)),
-            current_admission,
-        )
-        result = await db.execute(select(MailExternalActor.id, MailExternalActor.token_hash)
-            .where(MailExternalActor.revoked_at.is_(None)))
-        actor_id = next((row.id for row in result if hmac.compare_digest(row.token_hash, hashed)), None)
-        if actor_id is not None:
+        result = await db.execute(select(MailExternalActor.id, MailExternalActor.token_hash).where(
+            MailExternalActor.token_hash == hashed, MailExternalActor.revoked_at.is_(None),
+        ).limit(1))
+        match = result.first()
+        if match is not None and hmac.compare_digest(match.token_hash, hashed):
             # The last-use write must see the same live credential after any concurrent change.
             statement = update(MailExternalActor).where(
-                MailExternalActor.id == actor_id, MailExternalActor.token_hash == hashed,
-                MailExternalActor.revoked_at.is_(None), active_actor,
+                MailExternalActor.id == match.id, MailExternalActor.token_hash == hashed,
+                MailExternalActor.revoked_at.is_(None), self._active_admission(),
             ).values(last_used_at=datetime.utcnow()).returning(MailExternalActor).execution_options(populate_existing=True)
             actor = await retry_when_busy(db, lambda: db.scalar(statement), route="external_actor_authenticate")
             if actor is not None:
