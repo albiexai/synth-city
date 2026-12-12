@@ -613,6 +613,63 @@ class AgentMailService:
             session.mailbox_status = "offline"
             await db.commit()
 
+    @staticmethod
+    def _native_hook_slots(pane: peer_process.PeerPane):
+        retired = select(MailPaneLifecycle.pane_pid).where(
+            MailPaneLifecycle.pane_pid == pane.pane_pid,
+            MailPaneLifecycle.pane_proc_start == pane.pane_proc_start,
+            MailPaneLifecycle.retired_at.is_not(None),
+        ).exists()
+        return select(AgentTeamSlot).join(AgentPaneBinding, AgentPaneBinding.slot_id == AgentTeamSlot.id).where(
+            AgentPaneBinding.pane_pid == pane.pane_pid,
+            AgentPaneBinding.pane_proc_start == pane.pane_proc_start,
+            AgentPaneBinding.preset_id == AgentTeamSlot.preset_id,
+            AgentTeamSlot.enabled.is_(True),
+            ~retired,
+        )
+
+    async def native_hook_slot(self, db: AsyncSession, pane: peer_process.PeerPane) -> AgentTeamSlot | None:
+        return (await db.scalars(self._native_hook_slots(pane))).one_or_none()
+
+    async def update_native_hook_session(
+        self, db: AsyncSession, pane: peer_process.PeerPane, slot: AgentTeamSlot,
+        session_key: str, legacy_key: str, *, ended: bool, activity: str | None = None,
+    ) -> None:
+        """Update an owned hook row, or register a new activity row without rebinding a key."""
+        scope = self._native_hook_slots(pane).where(
+            AgentTeamSlot.id == slot.id,
+            AgentTeamSlot.preset_id == slot.preset_id,
+            AgentTeamSlot.provider == slot.provider,
+        )
+        values: dict[str, str | datetime] = {"mailbox_status": "offline" if ended else "connected"}
+        if not ended:
+            values["last_seen_at"] = datetime.utcnow()
+            if activity:
+                values["activity"] = activity[:200]
+        updated = await db.execute(update(MailAgentSession).where(
+            MailAgentSession.session_key.in_((session_key, legacy_key)),
+            MailAgentSession.source == "hook",
+            MailAgentSession.capability_token_hash.is_(None),
+            MailAgentSession.closed_at.is_(None),
+            MailAgentSession.provider == slot.provider,
+            MailAgentSession.team_preset_id == slot.preset_id,
+            MailAgentSession.team_slot_id == slot.id,
+            MailAgentSession.bound_pane_pid == pane.pane_pid,
+            MailAgentSession.bound_pane_proc_start == pane.pane_proc_start,
+            scope.exists(),
+        ).values(**values))
+        if not ended and updated.rowcount == 0:
+            existing = await db.scalar(select(MailAgentSession.id).where(MailAgentSession.session_key == session_key))
+            if existing is None and await db.scalar(scope) is not None:
+                member = await self.get_or_create_slot_member(db, slot)
+                await db.execute(sqlite_insert(MailAgentSession).values(
+                    member_id=member.id, source="hook", session_key=session_key, provider=slot.provider,
+                    cwd=slot.repo_path, pid=pane.pane_pid, team_preset_id=slot.preset_id, team_slot_id=slot.id,
+                    bound_pane_pid=pane.pane_pid, bound_pane_proc_start=pane.pane_proc_start,
+                    **values,
+                ).on_conflict_do_nothing(index_elements=["session_key"]))
+        await db.commit()
+
     async def heartbeat_member_mcp_session(self, db: AsyncSession, member_id: int) -> None:
         """Refresh the newest MCP session for a member when an MCP tool calls in."""
         result = await db.execute(
