@@ -12,6 +12,7 @@ import secrets
 import subprocess
 import time
 from uuid import uuid4
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, List, Optional
 
@@ -24,6 +25,7 @@ from app.models.database import (
     AgentPaneBinding,
     AgentTeamPreset,
     AgentTeamSlot,
+    FactoryUser,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubWorkItem,
@@ -34,6 +36,7 @@ from app.models.database import (
     MailReceipt,
     MailTeamMember,
     MailWakeAttempt,
+    TeamDirector,
     TeamGithubScope,
 )
 from app.models.schemas import (
@@ -49,6 +52,7 @@ from app.models.schemas import (
 )
 from app.services import decision_wait_service as decision_waits
 from app.services.agent_bridge.discovery import discover_agent_sessions
+from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
 from app.services.team_communication_policy import team_communication_guidance
@@ -104,6 +108,16 @@ class MailAuthorityError(ValueError):
         super().__init__(detail)
 
 
+class ActorSendScopeError(PermissionError):
+    """A public send refusal with no recipient information."""
+
+
+@dataclass(frozen=True)
+class ActorSendScope:
+    team_ids: set[int] | None
+    refusal_code: str
+
+
 # A thread is resolved and read within fixed bounds (#752).
 MAX_THREAD_ANCESTRY_HOPS = 32
 THREAD_REPLY_LIMIT = 500
@@ -121,9 +135,16 @@ class MailDeliveryIntegrityError(RuntimeError):
 
 
 class MailWakeError(ValueError):
-    def __init__(self, code: str, *, status_code: int = 409):
+    def __init__(
+        self, code: str, *, status_code: int = 409, wake_attempted: bool | None = None
+    ):
         self.code = code
         self.status_code = status_code
+        self.wake_attempted = (
+            code not in {"wake_target_unbound", "inbox_empty"}
+            if wake_attempted is None
+            else wake_attempted
+        )
         super().__init__(code)
 
 
@@ -1036,13 +1057,28 @@ class AgentMailService:
             }
         return context
 
-    async def list_team(self, db: AsyncSession) -> List[MailMemberResponse]:
+    async def list_team(
+        self, db: AsyncSession, *, team_preset_id: int | None = None, supervisor_actor_id: int | None = None,
+    ) -> List[MailMemberResponse]:
         from app.services.agent_status_service import agent_status_service
 
         now = datetime.utcnow()
-        members = (await db.execute(select(MailTeamMember))).scalars().all()
+        member_query = select(MailTeamMember)
+        session_query = select(MailAgentSession)
+        team_filters = []
+        if team_preset_id is not None:
+            team_filters.append(MailTeamMember.team_preset_id == team_preset_id)
+        if supervisor_actor_id is not None:
+            bound_teams = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == supervisor_actor_id)
+            team_filters.append(MailTeamMember.team_preset_id.in_(bound_teams))
+        if team_filters:
+            member_query = member_query.where(*team_filters)
+            session_query = session_query.where(
+                MailAgentSession.member_id.in_(member_query.with_only_columns(MailTeamMember.id))
+            )
+        members = (await db.execute(member_query)).scalars().all()
         display_statuses = await agent_status_service.for_members(db, members)
-        sessions = (await db.execute(select(MailAgentSession))).scalars().all()
+        sessions = (await db.execute(session_query)).scalars().all()
         team_context = await self._team_context_by_session(db, sessions)
         member_team_context = await self._team_context_by_member(db, members)
         by_member: dict[int, list[MailAgentSession]] = {}
@@ -1439,6 +1475,8 @@ class AgentMailService:
                 member_id = request.recipient_member_id
                 resolved_audience_id = str(member_id)
                 if await db.get(MailTeamMember, member_id) is None:
+                    if sender_actor_id is not None:
+                        raise ValueError(f"Recipient member {member_id} not found")
                     raise ValueError("recipient_member_id must reference an existing member")
             if audience_type == "member" and audience_id != resolved_audience_id:
                 raise ValueError("member audience_id must match the direct recipient or thread")
@@ -1487,6 +1525,8 @@ class AgentMailService:
         audience_type: str,
         audience_id: str,
         sender_member_id: int | None,
+        *,
+        work_item_scope: TeamGithubScope | None = None,
     ) -> set[int]:
         if audience_type == "member":
             recipients = {int(audience_id)}
@@ -1503,8 +1543,10 @@ class AgentMailService:
             )
             recipients = set(result.scalars().all())
         elif audience_type == "work_item":
-            item = await db.get(GithubWorkItem, int(audience_id))
-            scope = await db.get(TeamGithubScope, item.scope_id) if item else None
+            scope = work_item_scope
+            if scope is None:
+                item = await db.get(GithubWorkItem, int(audience_id))
+                scope = await db.get(TeamGithubScope, item.scope_id) if item else None
             if scope is None:
                 raise ValueError("work_item audience has no valid GitHub scope")
             configured_repo_ids = set(
@@ -1537,6 +1579,76 @@ class AgentMailService:
             recipients.discard(sender_member_id)
         return recipients
 
+    async def lock_actor_send_scope(self, db: AsyncSession, actor_id: int) -> ActorSendScope | None:
+        """Lock the send authority through receipt creation. None preserves legacy sends."""
+        # An update takes a SQLite write lock and also serializes PostgreSQL sends
+        # with changes to this actor's bindings until the receipts are committed.
+        actor = (await db.execute(
+            update(MailExternalActor)
+            .where(MailExternalActor.id == actor_id)
+            .values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
+            .returning(MailExternalActor.was_bound_as_supervisor, MailExternalActor.browser_user_id,
+                       MailExternalActor.browser_admission)
+        )).one_or_none()
+        supervisor_refusal = "supervisor_actor_not_bound"
+        browser_refusal = "external_actor_send_forbidden"
+        if actor is None:
+            return ActorSendScope(set(), supervisor_refusal)
+        bound_teams = set(await db.scalars(
+            select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
+            .order_by(AgentTeamPreset.id).with_for_update()
+        ))
+        tool_scope = ActorSendScope(bound_teams, supervisor_refusal) if actor.was_bound_as_supervisor or bound_teams else None
+        if not signin_enabled():
+            return tool_scope
+        if actor.browser_user_id is None:
+            return tool_scope or ActorSendScope(set(), browser_refusal)
+        role = await db.scalar(select(FactoryUser.role).where(
+            FactoryUser.id == actor.browser_user_id, FactoryUser.removed_at.is_(None),
+            FactoryUser.browser_actor_admission == actor.browser_admission,
+        ).with_for_update())
+        if role == "admin":
+            return tool_scope or ActorSendScope(None, browser_refusal)
+        if role != "member":
+            return ActorSendScope(set(), browser_refusal)
+        directed_teams = set(await db.scalars(
+            select(TeamDirector.preset_id).where(TeamDirector.user_id == actor.browser_user_id)
+            .order_by(TeamDirector.preset_id).with_for_update()
+        ))
+        if tool_scope is not None:
+            directed_teams &= bound_teams
+        return ActorSendScope(directed_teams, browser_refusal)
+
+    async def _check_actor_audience_target(
+        self, db: AsyncSession, send_scope: ActorSendScope, audience_type: str, audience_id: str,
+    ) -> TeamGithubScope | None:
+        team_ids = send_scope.team_ids
+        if team_ids is None:
+            return None
+        if audience_type == "team_preset" and int(audience_id) not in team_ids:
+            raise ActorSendScopeError(send_scope.refusal_code)
+        if audience_type != "work_item":
+            return None
+        scope = await db.scalar(
+            select(TeamGithubScope).join(GithubWorkItem, GithubWorkItem.scope_id == TeamGithubScope.id)
+            .where(GithubWorkItem.id == int(audience_id)).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if scope is None or scope.preset_id not in team_ids:
+            raise ActorSendScopeError(send_scope.refusal_code)
+        return scope
+
+    async def _check_actor_recipients(self, db: AsyncSession, send_scope: ActorSendScope, recipients: set[int]) -> None:
+        team_ids = send_scope.team_ids
+        if team_ids is None:
+            return
+        rows = (await db.execute(
+            select(MailTeamMember.id, MailTeamMember.team_preset_id)
+            .where(MailTeamMember.id.in_(recipients)).order_by(MailTeamMember.id).with_for_update()
+        )).all()
+        if not team_ids or len(rows) != len(recipients) or any(row.team_preset_id not in team_ids for row in rows):
+            raise ActorSendScopeError(send_scope.refusal_code)
+
     async def _create_message_row(
         self,
         db: AsyncSession,
@@ -1555,21 +1667,42 @@ class AgentMailService:
             raise ValueError(f"Invalid message kind: {request.kind}")
         if request.sender_member_id is not None and sender_actor_id is not None:
             raise ValueError("messages cannot have both sender_member_id and sender_actor_id")
-        audience_type, audience_id = await self._message_audience(
-            db, request, operator_authorized=operator_authorized, sender_actor_id=sender_actor_id,
-        )
         is_broadcast = request.recipient_member_id is None and request.thread_root_id is None
-        if request.kind == "broadcast" and not is_broadcast:
-            raise ValueError("broadcast messages cannot have a recipient or thread")
-        if is_broadcast and request.kind != "broadcast":
-            raise ValueError("messages without a recipient or thread must be broadcasts")
-        recipients = (
-            await self._broadcast_recipient_ids(
-                db, audience_type, audience_id, request.sender_member_id
-            )
-            if is_broadcast
-            else set()
+        send_scope = (
+            await self.lock_actor_send_scope(db, sender_actor_id) if sender_actor_id is not None else None
         )
+        try:
+            if send_scope is not None and send_scope.team_ids is not None and request.thread_root_id is not None:
+                root = await db.get(MailMessage, request.thread_root_id, populate_existing=True, with_for_update=True)
+                if root is not None and root.audience_type is not None and root.audience_id is not None:
+                    await self._check_actor_audience_target(db, send_scope, root.audience_type, root.audience_id)
+            audience_type, audience_id = await self._message_audience(
+                db, request, operator_authorized=operator_authorized, sender_actor_id=sender_actor_id,
+            )
+            if request.kind == "broadcast" and not is_broadcast:
+                raise ValueError("broadcast messages cannot have a recipient or thread")
+            if is_broadcast and request.kind != "broadcast":
+                raise ValueError("messages without a recipient or thread must be broadcasts")
+            if is_broadcast:
+                scope = None
+                if send_scope is not None:
+                    scope = await self._check_actor_audience_target(db, send_scope, audience_type, audience_id)
+                recipients = await self._broadcast_recipient_ids(
+                    db, audience_type, audience_id, request.sender_member_id, work_item_scope=scope,
+                )
+            elif request.thread_root_id is not None:
+                recipients = await self._thread_participants(db, request, sender_actor_id)
+            else:
+                assert request.recipient_member_id is not None
+                recipients = {request.recipient_member_id}
+        except MailAuthorityError:
+            raise
+        except (ValueError, OverflowError):
+            if send_scope is not None:
+                raise ActorSendScopeError(send_scope.refusal_code) from None
+            raise
+        if send_scope is not None:
+            await self._check_actor_recipients(db, send_scope, recipients)
         if request.kind == "answer" and request.thread_root_id is None:
             raise ValueError("answer messages require thread_root_id")
         if request.kind == "answer":
@@ -1639,13 +1772,6 @@ class AgentMailService:
         await db.flush()
         # #1240: a pending request waits on its recipient, in this message's transaction.
         await decision_waits.record_mail_wait_started(db, message, source="agent_mail_service._send_message")
-
-        if request.thread_root_id is not None:
-            # Already validated before the row existed: never empty, and any explicit recipient is
-            # one of these participants.
-            recipients |= await self._thread_participants(db, request, sender_actor_id)
-        elif request.recipient_member_id is not None:
-            recipients.add(request.recipient_member_id)
 
         for member_id in recipients:
             db.add(MailReceipt(message_id=message.id, member_id=member_id))
@@ -2157,14 +2283,15 @@ class AgentMailService:
         return self._nudge_from_sessions(observed, registered, member, now)
 
     def _nudge_from_sessions(self, observed, registered, member, now):
-        """Apply the unchanged wake rules to an already loaded read snapshot."""
+        """Resolve a wake target from an already loaded read snapshot."""
         member_id = member.id
+        observation_cutoff = now - timedelta(seconds=OBSERVED_TTL_SECONDS)
+
         def matching_bindings(pane: MailAgentSession) -> list[MailAgentSession]:
             if (
                 pane.mailbox_status != "observed"
                 or pane.pid is None
                 or not pane.pane_id
-                or pane.last_seen_at < now - timedelta(seconds=OBSERVED_TTL_SECONDS)
             ):
                 return []
             matches = []
@@ -2202,17 +2329,34 @@ class AgentMailService:
                     matches.append(binding)
             return matches
 
-        matched = [(pane, matching_bindings(pane)) for pane in observed]
+        matched = [
+            (pane, matching_bindings(pane))
+            for pane in observed
+            if pane.last_seen_at >= observation_cutoff
+        ]
         if any(len(bindings) > 1 for _, bindings in matched):
             raise MailWakeError("wake_target_ambiguous")
         candidates = [pane for pane, bindings in matched if bindings and bindings[0].wake_enabled]
-        if len(candidates) != 1:
-            if not candidates and any(bindings for _, bindings in matched):
-                raise MailWakeError("wake_opted_out")
-            raise MailWakeError(
-                "wake_target_ambiguous" if candidates else "wake_target_unbound"
-            )
-        return candidates[0]
+        if len(candidates) > 1:
+            raise MailWakeError("wake_target_ambiguous")
+        if candidates:
+            return candidates[0]
+        if any(bindings for _, bindings in matched):
+            raise MailWakeError("wake_opted_out")
+
+        # Expired observations can explain a refusal after fresh targets have been considered.
+        expired_matches = [
+            bindings
+            for pane in observed
+            if pane.last_seen_at < observation_cutoff
+            if (bindings := matching_bindings(pane))
+        ]
+        if (
+            all(len(bindings) == 1 for bindings in expired_matches)
+            and sum(bindings[0].wake_enabled for bindings in expired_matches) == 1
+        ):
+            raise MailWakeError("wake_target_stale", wake_attempted=False)
+        raise MailWakeError("wake_target_unbound")
 
     async def set_wake_enabled(
         self,
@@ -2660,7 +2804,7 @@ class AgentMailService:
                 result = await self._wake_member(db, member_id, now, source="external_delivery")
             except MailWakeError as exc:
                 results[member_id] = {
-                    "wake_attempted": exc.code not in {"wake_target_unbound", "inbox_empty"},
+                    "wake_attempted": exc.wake_attempted,
                     "wake_succeeded": False,
                     "wake_error": exc.code,
                 }
@@ -2946,12 +3090,14 @@ class AgentMailService:
         db: AsyncSession,
         member_id: int,
         session_key: str | None = None,
+        *,
+        team_preset_id: int | None = None,
     ) -> str:
         member = await db.get(MailTeamMember, member_id)
         if member is None:
             return ""
         preset, slot = await self._session_team_context(db, member_id, session_key)
-        team = await self.list_team(db)
+        team = await self.list_team(db, team_preset_id=team_preset_id)
         me = next((candidate for candidate in team if candidate.id == member_id), None)
         others = [candidate for candidate in team if candidate.id != member_id]
 

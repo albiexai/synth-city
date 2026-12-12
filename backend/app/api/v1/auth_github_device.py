@@ -1,0 +1,63 @@
+"""Anonymous entry points for the configured GitHub device flow."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.v1.auth_sessions import UserIdentity, read_user_identity
+from app.database import get_db
+from app.services.github_device_signin import DeviceProgress, poll_device_signin, start_device_signin
+from app.services.github_signin import SigninError
+from app.services.user_sessions import device_flow_enabled
+
+_NO_STORE = {"Cache-Control": "no-store"}
+Database = Annotated[AsyncSession, Depends(get_db)]
+
+
+def _require_device_flow(response: Response) -> None:
+    if not device_flow_enabled():
+        raise HTTPException(404, detail="signin_not_configured", headers=_NO_STORE)
+    response.headers.update(_NO_STORE)
+
+
+router = APIRouter(prefix="/auth/github/device", dependencies=[Depends(_require_device_flow)])
+
+
+class DeviceSession(BaseModel):
+    session_token: str
+    user: UserIdentity
+
+
+@router.post("/start")
+async def start(request: Request, db: Database) -> dict[str, str | int]:
+    try:
+        address = request.client.host if request.client is not None else ""
+        return await start_device_signin(db, address)
+    except SigninError as error:
+        raise HTTPException(error.status, detail=error.code, headers=_NO_STORE) from None
+
+
+@router.post("/poll", responses={202: {"description": "GitHub authorization is still pending"}})
+async def poll(request: Request, response: Response, db: Database) -> DeviceSession | dict[str, str | int]:
+    # Parse without FastAPI's input-echoing validation response.
+    try:
+        payload = await request.json()
+    except ValueError:
+        payload = None
+    handle = payload.get("handle") if isinstance(payload, dict) else None
+    if not isinstance(handle, str):
+        raise HTTPException(400, detail="github_state_invalid", headers=_NO_STORE)
+    try:
+        result = await poll_device_signin(db, handle, request.headers.get("user-agent"))
+    except SigninError as error:
+        raise HTTPException(error.status, detail=error.code, headers=_NO_STORE) from None
+    if isinstance(result, DeviceProgress):
+        response.status_code = 202
+        if result.interval_seconds is not None:
+            return {"status": result.status, "interval_seconds": result.interval_seconds}
+        return {"status": result.status}
+
+    session_token, user = result
+    return DeviceSession(session_token=session_token, user=await read_user_identity(db, user))

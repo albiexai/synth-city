@@ -4,36 +4,61 @@ import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from sqlalchemy.exc import OperationalError
+from starlette.routing import Route
 from mcp_shim.environment_warning import warn_legacy_environment
 
+from app.api.v1.read_authority import (
+    API_DOCUMENTATION_PATHS, protect_api_documentation, require_read_authority,
+)
 from app.api.v1.router import router as api_v1_router
 from app.config import settings
 from app.database import AsyncSessionLocal, engine, init_db
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
+from app.services.github_offline import warn_ignored_github_api_base
 from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.heavy_read_admission import heavy_read_admission
+from app.services.installation.runner import installation_runner_lifespan
 from app.services.memory_diagnostics import memory_diagnostics
 from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
+from app.services.user_sessions import missing_signin_settings, signin_enabled
 
 logger = logging.getLogger(__name__)
+
+
+class CallbackAccessLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            path, _, _ = args[2].partition("?")
+            if path == "/auth/callback":
+                record.args = (*args[:2], path, *args[3:])
+        return True
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     warn_legacy_environment()
+    warn_ignored_github_api_base(settings)
     history = GithubRateLimitHistory(AsyncSessionLocal)
     async with AsyncExitStack() as cleanup:
+        missing = missing_signin_settings()
+        if missing:
+            logger.warning("GitHub sign-in is off. Missing or disabled settings: %s", ", ".join(missing))
+        access_log = logging.getLogger("uvicorn.access")
+        callback_filter = CallbackAccessLogFilter()
+        access_log.addFilter(callback_filter)
+        cleanup.callback(access_log.removeFilter, callback_filter)
         await cleanup.enter_async_context(memory_diagnostics(
             enabled=settings.memory_diagnostics_enabled,
             interval_seconds=settings.memory_diagnostics_interval_seconds,
@@ -72,6 +97,7 @@ async def lifespan(app: FastAPI):
             # Clean up any orphaned relay processes from previous runs
             from app.services.cc_bridge.pty_relay import cleanup_orphaned_relays
             cleanup_orphaned_relays()
+            await cleanup.enter_async_context(installation_runner_lifespan())
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 
@@ -82,6 +108,11 @@ app = FastAPI(
     version=settings.app_version,
     lifespan=lifespan,
 )
+app.router.routes[:] = [
+    protect_api_documentation(route)
+    if isinstance(route, Route) and route.path in API_DOCUMENTATION_PATHS else route
+    for route in app.router.routes
+]
 
 # Configure CORS
 app.add_middleware(
@@ -93,23 +124,20 @@ app.add_middleware(
 )
 
 # Include API routers
-app.include_router(api_v1_router, prefix=settings.api_v1_prefix)
+app.include_router(api_v1_router, prefix=settings.api_v1_prefix, dependencies=[Depends(require_read_authority)])
 
 
-@app.get("/health")
+@app.get("/health", dependencies=[Depends(require_read_authority)])
 async def health():
     """Health check endpoint."""
-    body = {
-        "name": settings.app_name,
-        "version": settings.app_version,
-        "status": "running"
-    }
-    # Deploy tooling and the E2E harness read the liveness status. Open or
-    # unreadable findings add separate health details.
-    findings = await operations_health_service.health()
-    body["read_admission"] = asdict(heavy_read_admission.health_limits(findings["reasons"]))
-    if findings["reasons"]:
-        body.update(findings)
+    if signin_enabled():
+        body = {"status": "running"}
+    else:
+        body = {"name": settings.app_name, "version": settings.app_version, "status": "running"}
+        findings = await operations_health_service.health()
+        body["read_admission"] = asdict(heavy_read_admission.health_limits(findings["reasons"]))
+        if findings["reasons"]:
+            body.update(findings)
     if settings.test_instance:
         # The E2E harness checks that this server is its own run's instance.
         body["test_instance"] = {

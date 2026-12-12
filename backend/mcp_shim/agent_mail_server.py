@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -23,6 +24,7 @@ API = f"{DECK_API}/agent-mail"
 DECK_HTTP_TIMEOUT = httpx.Timeout(connect=0.5, read=15.0, write=5.0, pool=0.5)
 OFFLINE_BACKOFF_SECONDS = 2.0
 HEARTBEAT_INTERVAL_SECONDS = 60.0
+HEARTBEAT_REQUEST_BUDGET_SECONDS = 15.0
 HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS = 300.0
 
 _UPGRADE_PROBE = "--synth-city-upgrade-tools-list-probe" in sys.argv[1:]
@@ -38,6 +40,8 @@ class _UpgradeSafeFastMCP(FastMCP):
             return {"ok": False, "error": {"code": "supervisor_reporting_only"}}
         return await super().call_tool(name, arguments)
 
+
+logger = logging.getLogger(__name__)
 
 mcp = _UpgradeSafeFastMCP("albiex-synth-city-mail")
 _register_lock = threading.Lock()
@@ -143,9 +147,17 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
     normalized_path = path if path.startswith("/") else f"/{path}"
     url = f"{DECK_API}/{api_prefix.strip('/')}{normalized_path}"
     session_token = _state.get("capability_token")
-    if session_token:
+    actor_token = (
+        os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
+        if method.upper() == "GET" and api_prefix in {"agent-mail", "agent-teams", "agent-bridge"}
+        else None
+    )
+    if session_token or actor_token:
         headers = dict(kwargs.pop("headers", {}) or {})
-        headers["X-Synth-City-Session-Token"] = session_token
+        if session_token:
+            headers["X-Synth-City-Session-Token"] = session_token
+        if actor_token:
+            headers.setdefault("Authorization", f"Bearer {actor_token}")
         kwargs["headers"] = headers
     budget = kwargs.pop("total_timeout", None)
     deadline = getattr(_request_budget, "deadline", None)
@@ -163,15 +175,22 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
         response.raise_for_status()
         _state["offline_until"] = 0.0
         _state["last_error"] = None
-        return {"ok": True, "data": response.json()}
+        data = response.json()
+        if actor_token:
+            data = _redact_actor_credential(data, actor_token)
+        return {"ok": True, "data": data}
     except httpx.HTTPStatusError as exc:
         _state["offline_until"] = 0.0
         _state["last_error"] = None
-        return _http_error_result(exc)
+        result = _http_error_result(exc)
+        return _redact_actor_credential(result, actor_token) if actor_token else result
     except (httpx.HTTPError, TimeoutError) as exc:
+        message = str(exc)
+        if actor_token:
+            message = _redact_actor_credential(message, actor_token)
         _state["offline_until"] = time.monotonic() + OFFLINE_BACKOFF_SECONDS
-        _state["last_error"] = str(exc)
-        result = _unreachable_result(str(exc))
+        _state["last_error"] = message
+        result = _unreachable_result(message)
         if method.upper() not in {"GET", "HEAD"}:
             result["outcome"] = "unknown"
             result["suggestion"] = "Do not repeat this mutation blindly; reconcile its outcome first."
@@ -281,7 +300,14 @@ def _ensure_registered() -> dict:
     # cannot turn this startup probe into a synthetic authenticated session.
     if _UPGRADE_PROBE:
         return {"ok": False, "error": {"code": "upgrade_probe_read_only"}}
-    with _register_lock:
+    outer_deadline = getattr(_request_budget, "deadline", None)
+    if outer_deadline is None:
+        _register_lock.acquire()
+    else:
+        remaining = outer_deadline - time.monotonic()
+        if remaining <= 0 or not _register_lock.acquire(timeout=remaining):
+            return {"ok": False, "error": {"code": "mail_startup_expired"}}
+    try:
         if _state.get("closing"):
             return {"ok": False, "error": {"code": "mail_generation_closing"}}
         payload = {
@@ -300,7 +326,6 @@ def _ensure_registered() -> dict:
         if team_slot_id is not None:
             payload["team_slot_id"] = team_slot_id
         deadline = time.monotonic() + 15.0
-        outer_deadline = getattr(_request_budget, "deadline", None)
         if outer_deadline is not None:
             deadline = min(deadline, outer_deadline)
         delay = 0.25
@@ -330,12 +355,20 @@ def _ensure_registered() -> dict:
             if PROVIDER in _EXTENSION_PROVIDERS and _heartbeat_thread is None and not _heartbeat_stop.is_set():
                 _start_heartbeat_thread()
         return result
+    finally:
+        _register_lock.release()
 
 
 def _heartbeat_once() -> float:
-    result = _ensure_registered()
-    if result["ok"]:
-        return HEARTBEAT_INTERVAL_SECONDS
+    _request_budget.deadline = time.monotonic() + HEARTBEAT_REQUEST_BUDGET_SECONDS
+    try:
+        if _ensure_registered()["ok"]:
+            return HEARTBEAT_INTERVAL_SECONDS
+    except Exception as error:
+        # Keep the background worker alive through unexpected registration failures.
+        logger.warning("Agent Mail heartbeat failed (%s); retrying", type(error).__name__)
+    finally:
+        del _request_budget.deadline
     return HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS
 
 

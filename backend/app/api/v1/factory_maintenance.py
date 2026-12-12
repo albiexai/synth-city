@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import operator_audit_actor, operator_write_context, require_operator
+from app.api.v1.read_authority import require_user_or_legacy_operator
 from app.database import get_db
 from app.models.api_model import format_utc_time
 from app.models.database import GithubAcceptedSourceImport, GithubMaintenanceEvent, GithubOwnerObservationPause, GithubWorkItem, TeamGithubScope
@@ -23,6 +24,7 @@ from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
 from app.services.owner_observation_pause import resume_observation_pause
 from app.services.maintenance_operations import digest
+from app.services.principal import Principal
 from typing import Literal
 
 router = APIRouter()
@@ -58,7 +60,7 @@ async def context(db, preset_id, item_id):
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/end-stopped")
 async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedItemRequest,
-                            response: Response, _operator=Depends(require_operator), db: AsyncSession = Depends(get_db),
+                            response: Response, db: AsyncSession = Depends(get_db),
                             write_context: dict | None = Depends(operator_write_context)):
     response.headers["Cache-Control"] = "no-store"
     item, scope = await context(db, preset_id, item_id)
@@ -74,15 +76,20 @@ async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedIte
 
 @router.get("/presets/{preset_id}/terminal-revisions")
 async def terminal_revisions(preset_id: int, response: Response,
-                             _operator=Depends(require_operator), db: AsyncSession = Depends(get_db)):
+                             identity=Depends(require_user_or_legacy_operator), db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return await terminal_revision_report(db, preset_id)
+    report = await terminal_revision_report(db, preset_id)
+    if isinstance(identity, Principal) and identity.role == "member":
+        for revision in report["revisions"]:
+            revision.pop("context_sha256")
+            revision["details_redacted"] = True
+    return report
 
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/terminal-revisions/{revision_id}/reconcile")
 async def terminal_revision_reconcile(preset_id: int, item_id: int, revision_id: int,
                                       request: TerminalRevisionReconcileRequest, response: Response,
-                                      _operator=Depends(require_operator), db: AsyncSession = Depends(get_db),
+                                      db: AsyncSession = Depends(get_db),
                                       write_context: dict | None = Depends(operator_write_context)):
     response.headers["Cache-Control"] = "no-store"
     item, _scope = await context(db, preset_id, item_id)
@@ -100,7 +107,7 @@ async def terminal_revision_reconcile(preset_id: int, item_id: int, revision_id:
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/accepted-source-imports")
 async def accepted_source_import(preset_id: int, item_id: int, request: SourceImportRequest,
-                                response: Response, _operator=Depends(require_operator),
+                                response: Response,
                                 db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     item, scope = await context(db, preset_id, item_id)
@@ -160,7 +167,7 @@ async def observation_pauses(preset_id: int, item_id: int, response: Response,
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/resume-observation")
 async def resume_observation(preset_id: int, item_id: int, request: ObservationResume, response: Response,
-                             _operator=Depends(require_operator), db: AsyncSession = Depends(get_db),
+                             db: AsyncSession = Depends(get_db),
                              write_context: dict | None = Depends(operator_write_context)):
     response.headers["Cache-Control"] = "no-store"
     item, scope = await context(db, preset_id, item_id)
@@ -177,7 +184,7 @@ async def resume_observation(preset_id: int, item_id: int, request: ObservationR
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/integration-outcome")
 async def integration_outcome(preset_id: int, item_id: int, request: IntegrationOutcome, response: Response,
-                             _operator=Depends(require_operator), db: AsyncSession = Depends(get_db)):
+                             db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     item, _scope = await context(db,preset_id,item_id)
     identity=digest(request.model_dump())
@@ -231,7 +238,7 @@ async def read_merged_pull(db, scope, item):
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/finalize-merged")
 async def finalize_merged_route(preset_id: int, item_id: int, request: FinalizeMergedRequest, response: Response,
-                                _operator=Depends(require_operator), db: AsyncSession = Depends(get_db)):
+                                db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     item, scope = await context(db, preset_id, item_id)
     try:
@@ -250,7 +257,7 @@ async def finalize_merged_route(preset_id: int, item_id: int, request: FinalizeM
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/merge-accepted-delivery")
 async def merge_accepted_delivery_route(preset_id: int, item_id: int, request: AcceptedDeliveryMerge,
-                                        response: Response, _operator=Depends(require_operator),
+                                        response: Response,
                                         db: AsyncSession = Depends(get_db),
                                         write_context: dict | None = Depends(operator_write_context)):
     response.headers["Cache-Control"] = "no-store"

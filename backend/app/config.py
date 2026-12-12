@@ -5,6 +5,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.services.agent_config_settings import AgentConfigSettings, load_agent_config_settings
 
 
+DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
+
+
 class Settings(BaseSettings):
     """Application settings."""
 
@@ -30,6 +33,10 @@ class Settings(BaseSettings):
 
     # Database settings
     database_url: str = Field(default="sqlite+aiosqlite:///./synth_city.db", repr=False)
+
+    # Installation health settings.
+    installation_layout_path: str | None = None
+    installation_check_interval_seconds: int = Field(default=600, ge=1)
 
     # Process-local admission for the shared factory read projections.
     factory_read_concurrency: int = Field(default=3, ge=1, le=32)
@@ -92,6 +99,25 @@ class Settings(BaseSettings):
     # Agent Mail identity settings
     mail_capability_tokens_required: bool = True
     operator_token: str = Field(default="", repr=False)
+
+    # User session lifetimes
+    github_oauth_client_id: str = ""
+    github_oauth_client_secret: str = Field(default="", repr=False)
+    github_oauth_base_url: str = "https://github.com"
+    github_api_base_url: str = Field(default=DEFAULT_GITHUB_API_BASE_URL, repr=False)
+    github_device_flow_enabled: bool = False
+    synth_city_public_url: str = ""
+
+    user_session_idle_minutes: int = Field(
+        default=720,
+        ge=15,
+        description=(
+            "Idle expiry in minutes since recorded activity. Activity is recorded at most once every five minutes. "
+            "Actual inactivity at or below the limit minus five minutes never triggers idle expiry. "
+            "Actual inactivity above the limit always triggers it. In between, expiry may be up to five minutes early."
+        ),
+    )
+    user_session_max_hours: int = Field(default=168, ge=1)
 
     # Server settings
     host: str = "127.0.0.1"

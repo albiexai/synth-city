@@ -182,6 +182,70 @@ async def _sqlite_ensure_unique_partial_index(
     )
 
 
+async def _require_distinct_active_github_logins(conn) -> None:
+    collisions = (await conn.execute(text(
+        "SELECT github_login FROM factory_users WHERE removed_at IS NULL "
+        "AND lower(github_login) IN ("
+        "SELECT lower(github_login) FROM factory_users "
+        "WHERE removed_at IS NULL AND github_login IS NOT NULL "
+        "GROUP BY lower(github_login) HAVING count(*) > 1) ORDER BY github_login"
+    ))).scalars().all()
+    if collisions:
+        logins = ", ".join(repr(login) for login in collisions)
+        raise RuntimeError(
+            f"Case-insensitive GitHub login collision: {logins}. "
+            "Remove a duplicate through the users API on the previous version, then retry the upgrade."
+        )
+
+
+_ACTIVE_GITHUB_LOGIN_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_active_login "
+    "ON factory_users (lower(github_login)) WHERE removed_at IS NULL"
+)
+
+
+async def _sqlite_migrate_factory_users(conn, columns: set[str]) -> None:
+    ddl = await conn.scalar(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='factory_users'"))
+    replacement = re.sub(
+        r',\s*(?:CONSTRAINT\s+"?\w+"?\s+)?UNIQUE\s*\(\s*"?github_login"?\s*\)',
+        "", ddl, flags=re.IGNORECASE,
+    )
+    rebuild = replacement != ddl
+    if rebuild:
+        # Keep IDs and inbound foreign keys while removing SQLite's inline UNIQUE constraint.
+        await conn.commit()
+        await conn.execute(text("PRAGMA foreign_keys=OFF"))
+        await conn.commit()
+    try:
+        if rebuild:
+            await conn.execute(text("BEGIN IMMEDIATE"))
+        await _require_distinct_active_github_logins(conn)
+        if rebuild:
+            artifacts = (await conn.execute(text(
+                "SELECT sql FROM sqlite_master WHERE tbl_name='factory_users' "
+                "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+            ))).scalars().all()
+            await conn.execute(text("CREATE TABLE factory_users_upgrade " + replacement[replacement.index("("):]))
+            names = ", ".join(_sqlite_ident(name) for name in sorted(columns))
+            await conn.execute(text(f"INSERT INTO factory_users_upgrade ({names}) SELECT {names} FROM factory_users"))
+            await conn.execute(text("DROP TABLE factory_users"))
+            await conn.execute(text("ALTER TABLE factory_users_upgrade RENAME TO factory_users"))
+            for statement in artifacts:
+                await conn.execute(text(statement))
+        if "last_signed_in_at" not in columns:
+            await conn.execute(text("ALTER TABLE factory_users ADD COLUMN last_signed_in_at DATETIME"))
+        if "browser_actor_admission" not in columns:
+            await conn.execute(text("ALTER TABLE factory_users ADD COLUMN browser_actor_admission INTEGER NOT NULL DEFAULT 0"))
+        await conn.execute(text(_ACTIVE_GITHUB_LOGIN_INDEX))
+        if rebuild:
+            await conn.commit()
+    finally:
+        if rebuild:
+            await conn.rollback()
+            await conn.execute(text("PRAGMA foreign_keys=ON"))
+            await conn.commit()
+
+
 def _canonical_payload_fingerprint(payload: dict) -> str:
     canonical = json.dumps(
         payload,
@@ -810,6 +874,14 @@ async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
                     f"CREATE INDEX IF NOT EXISTS {_sqlite_ident(name)} ON {_sqlite_ident(table)} ({expressions})")
 
 
+async def _backfill_supervisor_mail_actor_provenance(conn) -> None:
+    await conn.execute(text(
+        "UPDATE mail_external_actors SET was_bound_as_supervisor = TRUE "
+        "WHERE was_bound_as_supervisor = FALSE AND id IN ("
+        "SELECT supervisor_actor_id FROM agent_team_presets WHERE supervisor_actor_id IS NOT NULL)"
+    ))
+
+
 async def _run_sqlite_compat_migrations(conn) -> None:
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
@@ -876,7 +948,12 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         )
 
     external_actor_columns = await _sqlite_columns(conn, "mail_external_actors")
-    for column, sql_type in (("revoked_at", "DATETIME"), ("revoked_by", "VARCHAR")):
+    for column, sql_type in (
+        ("revoked_at", "DATETIME"), ("revoked_by", "VARCHAR"),
+        ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
+        ("browser_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
+        ("browser_admission", "INTEGER"),
+    ):
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
 
@@ -950,6 +1027,24 @@ async def _run_sqlite_compat_migrations(conn) -> None:
 
     result = await conn.execute(text("PRAGMA table_info(agent_team_presets)"))
     preset_columns = {row[1] for row in result.fetchall()}
+    if preset_columns:
+        from app.models.database import FACTORY_BOOTSTRAP_INDEX, FactoryUser, TeamDirector
+
+        # A compatibility pass can also run against a legacy fixture directly.
+        await conn.run_sync(FactoryUser.__table__.create, checkfirst=True)
+        await conn.run_sync(FACTORY_BOOTSTRAP_INDEX.create, checkfirst=True)
+        await conn.run_sync(TeamDirector.__table__.create, checkfirst=True)
+        if "created_by_user_id" not in preset_columns:
+            await conn.execute(text(
+                "ALTER TABLE agent_team_presets ADD COLUMN created_by_user_id INTEGER "
+                "REFERENCES factory_users (id) ON DELETE SET NULL"
+            ))
+    # #2073 (IH-4b): the acknowledgements table, created through the compatibility pass like the step-1 tables above,
+    # so a pass run directly against a legacy database that has scopes creates it too.
+    if await _sqlite_columns(conn, "team_github_scopes"):
+        from app.models.database import InstallationAcknowledgement
+
+        await conn.run_sync(InstallationAcknowledgement.__table__.create, checkfirst=True)
     if preset_columns and "parent_issue_url" not in preset_columns:
         await conn.execute(text("ALTER TABLE agent_team_presets ADD COLUMN parent_issue_url VARCHAR"))
     if preset_columns and "backlog_milestone" not in preset_columns:
@@ -985,6 +1080,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     ):
         if preset_columns and column not in preset_columns:
             await conn.execute(text(f"ALTER TABLE agent_team_presets ADD COLUMN {column} {definition}"))
+    if preset_columns and external_actor_columns:
+        await _backfill_supervisor_mail_actor_provenance(conn)
     if preset_columns:
         await conn.execute(text(
             "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
@@ -1458,16 +1555,39 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     audit_columns = await _sqlite_columns(conn, "factory_audit_events")
     if audit_columns and "via" not in audit_columns:
         await conn.execute(text("ALTER TABLE factory_audit_events ADD COLUMN via VARCHAR"))
+    if audit_columns and "actor_user_id" not in audit_columns:
+        await conn.execute(text(
+            "ALTER TABLE factory_audit_events ADD COLUMN actor_user_id INTEGER "
+            "REFERENCES factory_users (id) ON DELETE SET NULL"
+        ))
+    if audit_columns and "actor_credential" not in audit_columns:
+        await conn.execute(text("ALTER TABLE factory_audit_events ADD COLUMN actor_credential VARCHAR"))
     if audit_columns:
         from app.services.factory_audit_service import install_forward_coverage
 
         await install_forward_coverage(conn)
+    user_columns = await _sqlite_columns(conn, "factory_users")
+    if user_columns:
+        if "github_user_id" not in user_columns:
+            await conn.execute(text("ALTER TABLE factory_users ADD COLUMN github_user_id BIGINT"))
+            user_columns.add("github_user_id")
+        if "github_avatar_url" not in user_columns:
+            await conn.execute(text("ALTER TABLE factory_users ADD COLUMN github_avatar_url VARCHAR"))
+            user_columns.add("github_avatar_url")
+        await _sqlite_migrate_factory_users(conn, user_columns)
+        await conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
+        ))
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
     check_columns = await _sqlite_columns(conn, "github_check_run_history")
     if check_columns and "workflow_run_id" not in check_columns:
         await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
     await _sqlite_migrate_hot_lookup_indexes(conn)
+    if preset_columns:
+        from app.services.user_bootstrap import ensure_bootstrap_admin
+
+        await ensure_bootstrap_admin(conn)
     await conn.commit()
 
 
@@ -1480,6 +1600,7 @@ async def init_db() -> None:
     from app.services.github_check_history_service import install_check_history_coverage
     from app.services.github_merge_attempt_service import install_merge_attempt_coverage
     from app.services.github_rate_limit_history import install_rate_limit_history_coverage
+    from app.services.user_bootstrap import ensure_bootstrap_admin
     from app.upgrade_references import reference_startup, complete_reference_upgrade
 
     with reference_startup(settings.database_url, test_instance=settings.test_instance) as phase:
@@ -1487,9 +1608,49 @@ async def init_db() -> None:
             await conn.run_sync(Base.metadata.create_all)
             if conn.dialect.name == "postgresql":
                 await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
+                    "was_bound_as_supervisor BOOLEAN DEFAULT FALSE NOT NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
+                    "browser_user_id INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS browser_admission INTEGER"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE factory_users ADD COLUMN IF NOT EXISTS browser_actor_admission INTEGER NOT NULL DEFAULT 0"
+                ))
+                await _backfill_supervisor_mail_actor_provenance(conn)
+                await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
                 await conn.execute(text(
                     "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
+                await conn.execute(text(
+                    "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER "
+                    "REFERENCES factory_users (id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE factory_audit_events ADD COLUMN IF NOT EXISTS actor_user_id INTEGER "
+                    "REFERENCES factory_users (id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE factory_audit_events ADD COLUMN IF NOT EXISTS actor_credential VARCHAR"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE factory_users ADD COLUMN IF NOT EXISTS github_user_id BIGINT, "
+                    "ADD COLUMN IF NOT EXISTS github_avatar_url VARCHAR, "
+                    "ADD COLUMN IF NOT EXISTS last_signed_in_at TIMESTAMP"
+                ))
+                await _require_distinct_active_github_logins(conn)
+                await conn.execute(text(
+                    "ALTER TABLE factory_users DROP CONSTRAINT IF EXISTS factory_users_github_login_key"
+                ))
+                await conn.execute(text(_ACTIVE_GITHUB_LOGIN_INDEX))
+                await conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
+                ))
+                await ensure_bootstrap_admin(conn)
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)
