@@ -136,12 +136,18 @@ export const linkClass = ({ isActive }: { isActive: boolean }) => cn('flex min-h
 
 export const TEAM_LIMIT = 8
 
-/** At most eight teams. Two teams with one name show their ids. */
-export function teamRows(presets: AgentTeamPreset[]): NavRow[] {
+/** #2286: a team's label for these teams. Two teams with one name show their ids. The sidebar and the switcher share it. */
+export function teamLabel(presets: AgentTeamPreset[]): (preset: AgentTeamPreset) => string {
   const names = new Map<string, number>()
   for (const preset of presets) names.set(preset.name, (names.get(preset.name) ?? 0) + 1)
+  return (preset) => names.get(preset.name)! > 1 ? `${preset.name} #${preset.id}` : preset.name
+}
+
+/** At most eight teams. Two teams with one name show their ids. */
+export function teamRows(presets: AgentTeamPreset[]): NavRow[] {
+  const label = teamLabel(presets)
   return presets.slice(0, TEAM_LIMIT).map((preset) => ({
-    label: names.get(preset.name)! > 1 ? `${preset.name} #${preset.id}` : preset.name,
+    label: label(preset),
     href: `/teams/${preset.id}`,
     count: preset.slots.filter((slot) => slot.enabled).length,
   }))
