@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils'
 import { useObservation } from '@/features/factory/reads'
 import { useDirectorCredential, usePermissions } from '@/features/auth/usePermissions'
 import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
+import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { useAuthState } from '@/features/auth/useSession'
 import { ChecksByArea, type FixActions } from './components/ChecksByArea'
 import { FixPreviewDialog } from './components/FixPreviewDialog'
@@ -29,12 +30,19 @@ function Count({ label, value, tone }: { label: string; value: number; tone?: st
   )
 }
 
-function ReadFailure({ error, note }: { error: Error | null; note?: string }) {
+function ReadFailure({ error, note, onEnterKey }: { error: Error | null; note?: string; onEnterKey?: () => void }) {
   return (
-    <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
-      {error?.message}{error && note ? ' ' : ''}{note}
-    </p>
+    <div role="alert" className="flex flex-wrap items-center gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+      <p className="min-w-0 break-words">{error?.message}{error && note ? ' ' : ''}{note}</p>
+      {onEnterKey && <Button type="button" size="sm" variant="outline" onClick={onEnterKey}>Enter the Director key</Button>}
+    </div>
   )
+}
+
+/** #2285: the refusals that a Director key answers. A refused session or a 403 is not one of them. */
+function keyRefusal(error: Error | null): 'operator_token_required' | 'operator_token_invalid' | null {
+  if (!(error instanceof ApiHttpError) || error.status !== 401) return null
+  return error.detailCode === 'operator_token_required' || error.detailCode === 'operator_token_invalid' ? error.detailCode : null
 }
 
 // A refused read (the Director key is missing or was rejected) removes the guarded data from the page.
@@ -65,13 +73,26 @@ export function InstallationPage() {
   // stored session can be a member, so with one the page waits until who it is is known before it reads.
   const member = permissions.mode === 'session' && permissions.role === 'member'
   const access = useTeamAction('settings')
-  const { session, known } = useAuthState()
-  const reading = !member && !(session && !known)
+  const { session, known, credential: heldCredential } = useAuthState()
+  // #2285: `known` falls to false at every auth refresh round (a focus, a 403, a users write). Reading on that flag blanked
+  // the page and closed the open fix. Who it is stays known for the credential it was read for; another credential waits.
+  const [knownFor, setKnownFor] = useState<string | null | undefined>(undefined)
+  if (known && knownFor !== heldCredential) setKnownFor(heldCredential)
+  const reading = !member && !(session && knownFor !== heldCredential)
   const checks = useObservation<InstallationChecks>(reading ? 'installation/checks' : null)
   const settings = useObservation<InstallationSettings>(reading && tab === 'settings' ? 'installation/settings' : null)
   const [busy, setBusy] = useState(false)
   const [fixing, setFixing] = useState<CheckFix | null>(null)
   const now = useNow()
+  const keyFlow = useOperatorTokenFlow('to read the installation checks')
+
+  /** #2285: with sign-in off and a key configured, a tab with no (or a rejected) key enters one here, then reads again. */
+  async function enterKey(refusal: 'operator_token_invalid' | 'operator_token_required') {
+    const rejected = refusal === 'operator_token_invalid'
+    if (rejected) keyFlow.clearStoredToken()
+    const credential = await keyFlow.requestToken(rejected ? 'The Director key was rejected. Enter a valid key.' : null)
+    if (credential) await Promise.all([checks.refresh(), settings.refresh()])
+  }
 
   async function checkNow() {
     if (!access.isAllowed()) return
@@ -140,7 +161,7 @@ export function InstallationPage() {
       </div>
       <div role="tabpanel" id="installation-panel" aria-labelledby={`installation-tab-${tab}`} className="space-y-4">
         {tab === 'checks' && (
-          refused(checks.error) || (checks.error && !checks.data) ? <ReadFailure error={checks.error} />
+          refused(checks.error) || (checks.error && !checks.data) ? <ReadFailure error={checks.error} onEnterKey={keyRefusal(checks.error) ? () => void enterKey(keyRefusal(checks.error)!) : undefined} />
             : !data ? <p className="text-muted-foreground">Loading the installation checks…</p>
               : (
                 <>
@@ -174,7 +195,7 @@ export function InstallationPage() {
               )
         )}
         {tab === 'settings' && (
-          refused(settings.error) || (settings.error && !settings.data) ? <ReadFailure error={settings.error} />
+          refused(settings.error) || (settings.error && !settings.data) ? <ReadFailure error={settings.error} onEnterKey={keyRefusal(settings.error) ? () => void enterKey(keyRefusal(settings.error)!) : undefined} />
             : !settings.data ? <p className="text-muted-foreground">Loading the settings…</p>
               : (
                 <>
@@ -184,6 +205,7 @@ export function InstallationPage() {
               )
         )}
       </div>
+      {keyFlow.tokenDialog}
     </section>
   )
 }

@@ -440,7 +440,7 @@ describe("the Director key prompt and the auth refresh (#2285)", () => {
       expect(getOperatorToken()).toBeNull();
       expect(within(dialog).getByRole("alert")).toHaveTextContent("rejected");
     }
-    fireEvent.change(within(dialog).getByLabelText("Director key"), { target: { value: "good-key" } });
+    fireEvent.change(within(dialog).getByLabelText(/^Director key/), { target: { value: "good-key" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Use key" }));
     expect(await screen.findByRole("region", { name: "Secrets" })).toBeInTheDocument();
     const reads = fetch.mock.calls.filter(([url]) => String(url).endsWith("installation/checks"));
@@ -461,7 +461,7 @@ describe("the Director key prompt and the auth refresh (#2285)", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Check now", hidden: true })[0]);
     if (keeps) {
       await settle();
-      expect(screen.getByRole("region", { name: "Teams" })).toBeInTheDocument();
+      expect(screen.getByRole("region", { name: "Teams", hidden: true })).toBeInTheDocument();
       expect(screen.getByRole("dialog")).toBeInTheDocument();
     } else {
       expect(await screen.findByText("Loading the installation checks…")).toBeInTheDocument();
