@@ -9,31 +9,33 @@ Naive confirmation values keep their existing UTC meaning. Stale instants still 
 
 ## Authorization
 
-"Operator token" means the `X-Synth-City-Operator-Token` header. "Mail session" means an authenticated `X-Synth-City-Session-Token`.
+When GitHub sign-in is configured, send the signed-in user session in `X-Synth-City-User-Session`. The table uses **User** for any signed-in factory user, **Admin** for a factory admin, and **Team Director** for a Director of the target team. A valid emergency operator key in `X-Synth-City-Operator-Token` can act as the bootstrap admin across teams. A signed-in admin needs a team assignment for Director actions, with the add-Director exception below.
 
-- A route marked **Operator token** accepts only the operator token. A session token never opens it. Without a configured backend operator token the route returns 503 `operator_token_unconfigured`; a missing or wrong header returns 401 `operator_token_required` or `operator_token_invalid`.
-- A **Director action** requires the operator token through the UI or operator API. A current Mail session receives 403 `director_action_not_via_mail`, even without an operator header. The API audits the refusal with `via = mail_tool`. Routes with typed confirmation require the exact action or setting name in `confirm`.
-- A route that accepts both principals authenticates a non-empty session header first, also when both headers are sent. With no session header, or an empty one, it requires the operator token.
-- A Mail session qualifies only when the backend enforces Agent Mail capability tokens (`mail_capability_tokens_required=true`), the session comes from MCP, and its mailbox is connected.
+With sign-in off, the reads in this table keep their legacy access without a user session. User, Admin, and Team Director writes use the operator key. The eligible Mail paths for planning and retry remain available in either mode.
 
-| Route | Access |
+A current Agent Mail session uses `X-Synth-City-Session-Token`. With sign-in on, the preset list and team summary also accept a current team-bound Mail session or a bearer credential for an external actor bound as the team's Supervisor. For either agent credential, the preset list is filtered to the caller's team or teams. The agent must have access to the team named by `preset_id`. Each supplied `scope_id` or `work_item_id` in the summary request must resolve to that same team.
+
+Current Mail sessions sent to a human-only write receive 403 `director_action_not_via_mail`, recorded with `via = mail_tool`. Where an action requires typed confirmation, send the exact action or setting name in `confirm`.
+
+| Route | Access with sign-in configured |
 | --- | --- |
-| GET `/api/v1/agent-teams/presets/{preset_id}/summary` | None |
-| GET `/api/v1/agent-teams/presets`, GET `/api/v1/agent-teams/presets/{preset_id}`, GET `/api/v1/agent-teams/presets/{preset_id}/activity`, GET `/api/v1/agent-teams/presets/{preset_id}/github-scopes` | None |
-| GET `/api/v1/agent-teams/presets/{preset_id}/directors` | None in Step 1 |
-| POST `/api/v1/agent-teams/presets/{preset_id}/directors` | Team Director or admin |
+| GET `/api/v1/agent-teams/presets`, GET `/api/v1/agent-teams/presets/{preset_id}/summary` | User or eligible agent, subject to the team checks above |
+| GET `/api/v1/agent-teams/presets/{preset_id}`, GET `/api/v1/agent-teams/presets/{preset_id}/activity`, GET `/api/v1/agent-teams/presets/{preset_id}/directors`, GET `/api/v1/agent-teams/presets/{preset_id}/github-scopes` | User |
+| POST `/api/v1/agent-teams/presets/{preset_id}/directors` | Team Director or Admin |
 | DELETE `/api/v1/agent-teams/presets/{preset_id}/directors/{user_id}` | Team Director |
-| POST `/api/v1/agent-teams/presets`, `/api/v1/agent-teams/presets/from-agent-mail`, `/api/v1/agent-teams/presets/from-agent-bridge`, `/api/v1/agent-teams/presets/{preset_id}/duplicate` | Director action |
-| PATCH `/api/v1/agent-teams/presets/{preset_id}` | Director action for campaign metadata and enabling autonomy. Operator token for other writes. |
-| DELETE `/api/v1/agent-teams/presets/{preset_id}`, PUT `/api/v1/agent-teams/presets/{preset_id}/leader`, PUT `/api/v1/agent-teams/presets/{preset_id}/supervisor` | Director action |
-| POST `/api/v1/agent-teams/presets/{preset_id}/slots`, PATCH and DELETE `/api/v1/agent-teams/slots/{slot_id}`, POST `/api/v1/agent-teams/presets/{preset_id}/slots/reorder` | Director action |
-| POST `/api/v1/agent-teams/presets/{preset_id}/github-scopes`, PATCH `/api/v1/agent-teams/github-scopes/{scope_id}` and its `/continuation-policy` and `/delivery-policy` routes | Director action |
-| PATCH `/api/v1/agent-teams/github-work-items/{item_id}/delivery-policy` | Director action |
-| POST `/api/v1/agent-teams/presets/{preset_id}/plan-launch` | Operator token, or a qualifying Mail session |
-| POST `/api/v1/agent-teams/presets/{preset_id}/launch` | Director action |
-| POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Operator token, or the qualifying Mail session of the team's current enabled Leader slot |
+| POST `/api/v1/agent-teams/presets`, POST `/api/v1/agent-teams/presets/from-agent-mail`, POST `/api/v1/agent-teams/presets/from-agent-bridge`, POST `/api/v1/agent-teams/presets/{preset_id}/duplicate` | User |
+| DELETE `/api/v1/agent-teams/presets/{preset_id}` | Admin |
+| PATCH `/api/v1/agent-teams/presets/{preset_id}`, PUT `/api/v1/agent-teams/presets/{preset_id}/leader`, PUT `/api/v1/agent-teams/presets/{preset_id}/supervisor` | Team Director |
+| POST `/api/v1/agent-teams/presets/{preset_id}/slots`, PATCH `/api/v1/agent-teams/slots/{slot_id}`, DELETE `/api/v1/agent-teams/slots/{slot_id}`, POST `/api/v1/agent-teams/presets/{preset_id}/slots/reorder` | Team Director |
+| POST `/api/v1/agent-teams/presets/{preset_id}/github-scopes`, PATCH `/api/v1/agent-teams/github-scopes/{scope_id}` and PATCH `/api/v1/agent-teams/github-scopes/{scope_id}/continuation-policy` and PATCH `/api/v1/agent-teams/github-scopes/{scope_id}/delivery-policy` | Team Director |
+| PATCH `/api/v1/agent-teams/github-work-items/{item_id}/delivery-policy` | Team Director |
+| POST `/api/v1/agent-teams/presets/{preset_id}/plan-launch` or POST `/api/v1/agent-teams/presets/{preset_id}/launch/plan` | Team Director or qualifying Mail session |
+| POST `/api/v1/agent-teams/presets/{preset_id}/launch` | Team Director |
+| POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Team Director or the qualifying Mail session of the target team's current enabled Leader |
 
-A Mail session can prepare a launch plan without overrides. Requests with prompt or path overrides, disabled slots, forced respawn, adoption of unbound sessions, or skipped confirmation return 403 `operator_launch_override_required`. For planning, a session that does not qualify returns 403 `authenticated_mcp_session_required`. For retry, a session that does not qualify or is not the current Leader returns 403 `current_leader_required`.
+For planning and retry, a qualifying Mail session comes from MCP, has a connected mailbox, and requires `mail_capability_tokens_required=true`. A qualifying Mail session can prepare a launch plan without overrides. Prompt or path overrides, disabled slots, forced respawn, adoption of unbound sessions, and skipping confirmation require the human credential path. Mail requests for those options return 403 `operator_launch_override_required`. Planning returns 403 `authenticated_mcp_session_required` for a Mail session that fails the qualification checks. Retry returns 403 `current_leader_required` when the Mail session fails those checks or lacks the current Leader binding.
+
+See the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination) for the full Teams and factory coordination route list.
 
 ## Presets
 
@@ -154,7 +156,7 @@ PUT /api/v1/agent-teams/presets/{preset_id}/leader
 }
 ```
 
-Sets the team's explicit `leader_slot_id`. It needs the operator token. `expected_leader_slot_id` (nullable) and `expected_updated_at` must match the current team; `reason` has 1–500 characters. An absent team returns 404 `{"code": "team_not_found"}`. A stale expectation or a guard refusal returns 409 with its `code` and records a rejected audit event; the Leader stays unchanged. Slot order and Role text never select the Leader.
+Sets the team's explicit `leader_slot_id`. It uses the Team Director access described in [Authorization](#authorization). `expected_leader_slot_id` (nullable) and `expected_updated_at` must match the current team; `reason` has 1–500 characters. An absent team returns 404 `{"code": "team_not_found"}`. A stale expectation or a guard refusal returns 409 with its `code` and records a rejected audit event; the Leader stays unchanged. Slot order and Role text never select the Leader.
 
 ## Slots
 
@@ -411,7 +413,7 @@ After launch, agents register through Agent Mail and receive team-slot role and 
 
 ## Operator delivery policy and maintenance routes
 
-These routes need the operator token. They are generic references; IDs in paths are placeholders. They grant no authority beyond each route's own checks and do not restart work, acknowledge Mail, reset budgets, merge or accept a milestone.
+With sign-in on, updating delivery policy requires a Director of the target team, and reading delivery policy history requires a factory admin. The operator key also works on those routes and is required with sign-in off. See the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination) for the other maintenance routes. IDs in paths are placeholders. They grant no authority beyond each route's own checks and do not restart work, acknowledge Mail, reset budgets, merge or accept a milestone.
 
 ### Delivery policy
 
@@ -488,7 +490,7 @@ An increase requires `"confirm": "safety_bounds"`. The API returns `director_con
 
 ### Activation, workspace, coordination and recovery routes
 
-These routes need the operator token, unless a row says otherwise.
+With sign-in on, activation readiness and workspace readiness require a factory admin. These reads also accept the operator key, which is required with sign-in off. For each write below, see its entry in the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination). The operator key remains available on the operator routes, and the separate Leader recovery routes retain their Mail authority.
 
 | Route | Behavior |
 | --- | --- |
