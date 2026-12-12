@@ -217,6 +217,9 @@ describe('the backup download (#2202)', () => {
       await apiDownload('backup/7/download', 'nightly.zip')
       expect(clicks).toEqual(['nightly-2026.zip'])
       expect(URL.createObjectURL).toHaveBeenCalledTimes(1)
+      // #2286: Safari reads the blob after the click returns, so the URL stays valid for a while before it is revoked.
+      vi.advanceTimersByTime(1000)
+      expect(URL.revokeObjectURL).not.toHaveBeenCalled()
       vi.runAllTimers()
       expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake')
 

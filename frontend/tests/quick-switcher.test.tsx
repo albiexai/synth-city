@@ -3,10 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { Settings } from 'lucide-react'
 import { QuickSwitcher } from '../src/components/layout/QuickSwitcher'
-import { SWITCHER_EXCLUDED_ROUTES, navTable } from '../src/components/layout/navTable'
+import { SWITCHER_EXCLUDED_ROUTES, navTable, teamRows } from '../src/components/layout/navTable'
 import { campaignEntries, openSwitcher, pageEntries, teamEntries, workEntries } from '../src/components/layout/quickSwitcherSearch'
 import { ProviderProvider } from '../src/contexts/ProviderContext'
 import { resetFactoryReads } from '../src/features/factory/reads'
+import { MODAL_SIZES } from '../src/lib/constants'
 import type { AgentTeamPreset } from '../src/types/agentTeams'
 import type { CampaignRow, WorkProjection } from '../src/types/factory'
 import type { AgentProviderId } from '../src/types/providers'
@@ -59,6 +60,22 @@ beforeEach(() => { resetFactoryReads(); localStorage.clear() })
 afterEach(() => { cleanup(); resetFactoryReads(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('quick switcher', () => {
+  // #2286: a team name shared by two teams shows its id, and the sidebar and the switcher say the same.
+  it('labels teams of one name alike in the sidebar and the switcher', () => {
+    const teams = [team(1, 'Alpha', ['A1']), team(2, 'Alpha'), team(3, 'Beta')]
+    const rows = teamRows(teams).map((row) => row.label)
+    expect(rows).toEqual(['Alpha #1', 'Alpha #2', 'Beta'])
+    expect(teamEntries(viewer, teams).filter((entry) => entry.group === 'Teams').map((entry) => entry.label)).toEqual(rows)
+  })
+
+  // #2286 (Supervisor clarification): the width comes from the shared modal sizes, not an ad-hoc class.
+  it('takes its width from MODAL_SIZES', async () => {
+    serve(); show(); await open()
+    const classes = dialog()!.className.split(/\s+/)
+    expect(classes).toContain(MODAL_SIZES.SM.split(' ')[0])
+    expect(classes).not.toContain('sm:max-w-xl')
+  })
+
   it('every route is reachable or excluded with a reason', () => {
     const adminViewer = { role: 'admin' as const }
     const entries = [
