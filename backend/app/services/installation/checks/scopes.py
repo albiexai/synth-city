@@ -19,7 +19,9 @@ FIRST_CAMPAIGN_DAILY_CAP = 10
 
 async def _labels(ctx: CheckContext, item: Scope) -> tuple[set[str] | None, Reading | None]:
     labels, problem = await github_read(
-        ctx, item, lambda client, _token: client.list_repo_labels(item.scope.repo_owner, item.scope.repo_name))
+        ctx, item, lambda client, _token: client.list_repo_labels(item.scope.repo_owner, item.scope.repo_name),
+        operation="github.labels",
+    )
     return (set(labels) if labels is not None else None), problem
 
 

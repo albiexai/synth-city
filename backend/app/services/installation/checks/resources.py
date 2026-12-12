@@ -5,11 +5,13 @@ import asyncio
 import shutil
 from pathlib import Path
 
-from app.services.installation.engine import CheckContext
+from app.services.installation.acknowledgements import default_fingerprint
+from app.services.installation.engine import CheckContext, CheckResult
 
 from . import RECOMMENDED, MachineCheck, Reading
 
 MEMINFO = Path("/proc/meminfo")
+_THRESHOLD_KEYS = {"resources.memory": "threshold_MiB", "resources.disk": "threshold_GiB"}
 
 
 def _memory_mib() -> int | None:
@@ -49,7 +51,19 @@ async def _disk(ctx: CheckContext) -> Reading:
     return Reading("pass", "Free disk space meets the configured threshold", evidence)
 
 
+def resource_fingerprint(code: str, state: str, evidence: dict) -> str | None:
+    threshold_key = _THRESHOLD_KEYS.get(code)
+    threshold = evidence.get(threshold_key) if threshold_key is not None else None
+    return f"{state}:{threshold}" if isinstance(threshold, str) else None
+
+
+def _threshold_fingerprint(result: CheckResult) -> str:
+    return resource_fingerprint(result.id, result.state, result.evidence) or default_fingerprint(result)
+
+
 CHECKS = (
-    MachineCheck("resources.memory", _memory, required_modes=RECOMMENDED),
-    MachineCheck("resources.disk", _disk, frozenset({"state_dir", "disk_warn_gb"}), required_modes=RECOMMENDED),
+    MachineCheck("resources.memory", _memory, required_modes=RECOMMENDED,
+                 ack_fingerprint=_threshold_fingerprint),
+    MachineCheck("resources.disk", _disk, frozenset({"state_dir", "disk_warn_gb"}), required_modes=RECOMMENDED,
+                 ack_fingerprint=_threshold_fingerprint),
 )

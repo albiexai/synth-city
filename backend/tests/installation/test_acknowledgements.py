@@ -194,6 +194,57 @@ async def test_ack_lapses_when_the_evidence_changes(client, user_store, monkeypa
     assert (await warnings(user_store, scope.id))["resources.disk"]["acknowledged"] is False
 
 
+@pytest.mark.parametrize(("code", "unit"), [("resources.memory", "MiB"), ("resources.disk", "GiB")])
+async def test_resource_ack_tracks_state_and_threshold(client, user_store, monkeypatch, code, unit):
+    director, scope = await seed_scope(user_store)
+
+    def observe(available, threshold, state="warn"):
+        cache_with(monkeypatch, lambda now: result(code, state, now, {
+            f"available_{unit}": str(available), f"threshold_{unit}": str(threshold),
+        }))
+
+    observe(2, 10)
+    assert (await client.post(ack_path(scope.id, code), headers=acting(director.id),
+                              json={"reason": "Resource cleanup is scheduled."})).status_code == 200
+    observe(4, 10)
+    assert (await warnings(user_store, scope.id))[code]["acknowledged"] is True
+
+    observe(4, 12)
+    assert (await warnings(user_store, scope.id))[code]["acknowledged"] is False
+    observe(4, 10, state="fail")
+    assert (await warnings(user_store, scope.id))[code]["acknowledged"] is False
+
+
+@pytest.mark.parametrize(("code", "unit"), [("resources.memory", "MiB"), ("resources.disk", "GiB")])
+@pytest.mark.parametrize("valid", [True, False], ids=["legacy", "inconsistent-fingerprint"])
+async def test_resource_ack_recognizes_valid_legacy_fingerprint(client, user_store, monkeypatch, code, unit, valid):
+    director, scope = await seed_scope(user_store)
+
+    def observe(available, threshold):
+        cache_with(monkeypatch, lambda now: result(code, "warn", now, {
+            f"available_{unit}": str(available), f"threshold_{unit}": str(threshold),
+        }))
+
+    observe(2, 10)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(acknowledgements, "current_fingerprint", acknowledgements.default_fingerprint)
+        assert (await client.post(ack_path(scope.id, code), headers=acting(director.id),
+                                  json={"reason": "Resource cleanup is scheduled."})).status_code == 200
+    async with user_store.begin() as db:
+        stored = (await db.scalars(select(InstallationAcknowledgement))).one()
+        if not valid:
+            stored.fingerprint = "warn:" + "0" * 64
+        saved_fingerprint, saved_evidence = stored.fingerprint, stored.evidence
+
+    observe(4, 10)
+    assert (await warnings(user_store, scope.id))[code]["acknowledged"] is valid
+    observe(4, 12)
+    assert (await warnings(user_store, scope.id))[code]["acknowledged"] is False
+    async with user_store() as db:
+        stored = (await db.scalars(select(InstallationAcknowledgement))).one()
+        assert (stored.fingerprint, stored.evidence) == (saved_fingerprint, saved_evidence)
+
+
 async def test_ack_unknown_code_scope_and_key(client, user_store, monkeypatch):
     director, scope = await seed_scope(user_store)
     cache_with(monkeypatch)
@@ -228,7 +279,7 @@ async def test_absent_check_stays_unknown_and_lapses_when_a_result_arrives(clien
 
 async def test_unknown_check_is_never_a_known_result(client, user_store, monkeypatch):
     director, scope = await seed_scope(user_store)
-    cache_with(monkeypatch, lambda now: result("resources.memory", "unknown", now))
+    cache_with(monkeypatch, lambda now: result("resources.memory", "unknown", now, {"threshold_MiB": "10"}))
     assert (await client.post(ack_path(scope.id, "resources.memory"), headers=acting(director.id),
                               json={"reason": "Probe is flaky."})).status_code == 200
     entry = (await warnings(user_store, scope.id))["resources.memory"]

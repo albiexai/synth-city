@@ -19,10 +19,14 @@ ABSENT_FINGERPRINT = "absent"
 EMERGENCY_KEY_LABEL = "the emergency key"
 
 
+def _evidence_fingerprint(state: str, evidence: dict) -> str:
+    digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+    return f"{state}:{digest}"
+
+
 def default_fingerprint(result: CheckResult) -> str:
     """The state and a hash of the evidence: a change in either lapses an acknowledgement."""
-    digest = hashlib.sha256(json.dumps(result.evidence, sort_keys=True).encode()).hexdigest()
-    return f"{result.state}:{digest}"
+    return _evidence_fingerprint(result.state, result.evidence)
 
 
 def current_fingerprint(result: CheckResult | None) -> str:
@@ -58,6 +62,19 @@ def acknowledged_by(row: InstallationAcknowledgement, user: FactoryUser | None) 
     return row.actor_label
 
 
+def _recorded_fingerprint(row: InstallationAcknowledgement) -> str:
+    """Read a legacy resource fingerprint using the state and threshold that were acknowledged."""
+    from app.services.installation.checks.resources import resource_fingerprint
+
+    state, _, _ = row.fingerprint.partition(":")
+    if state not in {"pass", "warn", "fail"} or not isinstance(row.evidence, dict):
+        return row.fingerprint
+    resource = resource_fingerprint(row.code, state, row.evidence)
+    if resource is not None and row.fingerprint == _evidence_fingerprint(state, row.evidence):
+        return resource
+    return row.fingerprint
+
+
 async def load_acknowledgements(db: AsyncSession, scope_id: int) -> dict[str, Acknowledgement]:
     """The latest acknowledgement of each warning code for one scope."""
     rows = (await db.execute(
@@ -69,7 +86,7 @@ async def load_acknowledgements(db: AsyncSession, scope_id: int) -> dict[str, Ac
     latest: dict[str, Acknowledgement] = {}
     for row, user in rows:
         latest[row.code] = Acknowledgement(
-            code=row.code, fingerprint=row.fingerprint, reason=sanitize_reason(row.reason),
+            code=row.code, fingerprint=_recorded_fingerprint(row), reason=sanitize_reason(row.reason),
             acknowledged_at=row.acknowledged_at, acknowledged_by=acknowledged_by(row, user),
         )
     return latest

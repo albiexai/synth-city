@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import AsyncContextManager, Literal, Protocol
+from typing import AsyncContextManager, Literal, Protocol, TypeVar, cast
 
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +17,8 @@ from app.services.installation.layout import LayoutResult, Mode
 State = Literal["pass", "warn", "fail", "unknown"]
 Severity = Literal["required", "recommended"]
 CHECK_TIMEOUT_SECONDS = 30
+NOT_MEASURABLE = "not_measurable"
+T = TypeVar("T")
 
 
 class Fix(BaseModel):
@@ -36,6 +38,10 @@ class CheckResult(BaseModel):
     fix: Fix | None
     checked_at: datetime
 
+    @property
+    def observation_failed(self) -> bool:
+        return self.state == "unknown" and self.evidence.get("observation") != NOT_MEASURABLE
+
 
 @dataclass
 class CheckContext:
@@ -44,6 +50,18 @@ class CheckContext:
     now: datetime
     session_factory: Callable[[], AsyncContextManager[AsyncSession]] | None
     dotenv_readable: bool
+    _scope_reads: dict[tuple[int, str], object] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _scope_read_locks: dict[tuple[int, str], asyncio.Lock] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
+
+    async def read_once(self, scope_id: int, operation: str, read: Callable[[], Awaitable[T]]) -> T:
+        """Share a scope's observation across concurrent checks in this run."""
+        key = (scope_id, operation)
+        async with self._scope_read_locks.setdefault(key, asyncio.Lock()):
+            if key not in self._scope_reads:
+                self._scope_reads[key] = await read()
+            return cast(T, self._scope_reads[key])
 
 
 class Check(Protocol):

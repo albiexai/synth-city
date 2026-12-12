@@ -1,8 +1,10 @@
 """IH-2b checks against an in-memory database, temporary git repositories and a faked GitHub. No real GitHub,
 tmux, harness login or agent home is read."""
+import asyncio
 import base64
 import json
 import subprocess
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -207,7 +209,9 @@ async def test_dedicated_harness_uses_agent_home_contextvar(database, tmp_path, 
     assert homes == [agent_home] * 4 and _scope_home.get() is None  # readability precheck and verdict, per provider
     assert (rows["provider:claude-code"].state, rows["provider:codex-cli"].state) == ("pass", "pass")
     pi = rows["provider:pi-cli"]  # a provider whose paths do not follow the scope stays unknown
-    assert (pi.state, pi.evidence) == ("unknown", {"reason": "agent home not readable through the scope context"})
+    assert (pi.state, pi.evidence) == ("unknown", {
+        "reason": "agent home not readable through the scope context", "observation": "not_measurable",
+    })
 
 
 @pytest.mark.asyncio
@@ -456,7 +460,21 @@ async def test_dedicated_harness_binary_subresult_unknown(database, tmp_path, mo
 
     [row] = await getattr(harnesses, check)(context(database, tmp_path, "dedicated"))
 
-    assert (row.state, row.evidence) == ("unknown", {"reason": "requires running as the agent user"})
+    assert (row.state, row.evidence) == ("unknown", {
+        "reason": "requires running as the agent user", "observation": "not_measurable",
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("login_file", [False, True], ids=["unsupported-login-detection", "missing-login-file"])
+async def test_login_detection_limits_are_not_measurable(database, tmp_path, monkeypatch, login_file):
+    await team(database, ("claude-code", "builder", None))
+    monkeypatch.setattr(harnesses, "_login_file", lambda _: tmp_path / "absent" if login_file else None)
+
+    [row] = await harnesses._login(context(database, tmp_path))
+
+    assert row.state == "unknown"
+    assert row.evidence.get("observation") == "not_measurable"
 
 
 @pytest.mark.asyncio
@@ -580,6 +598,63 @@ async def test_one_scope_credential_failure_keeps_its_siblings(database, tmp_pat
     monkeypatch.setattr(git_github, "_repository", broken)
     rows = await git_github._repo_fetchable(context(database, tmp_path))
     assert {(row.subject, row.state) for row in rows} == {(f"scope:{app}", "unknown"), (f"scope:{token}", "unknown")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo_fails", [False, True], ids=["success", "transient-error"])
+async def test_github_reads_share_each_scope_observation_for_one_run(database, tmp_path, monkeypatch, repo_fails):
+    first = await team(database, ("claude-code", "builder", ["lane"]), base_ref="origin/HEAD", dispatch_label="ready")
+    second = await team(database, ("codex-cli", "builder", ["lane"]), base_ref="origin/HEAD", dispatch_label="ready")
+    calls = Counter()
+
+    async def record(scope, kind):
+        calls[scope, kind] += 1
+        await asyncio.sleep(0)
+
+    async def token(scope, _ctx):
+        await record(scope.id, "credential")
+        return str(scope.id)
+
+    class FixtureGitHub:
+        def __init__(self, credential):
+            self.scope = int(credential)
+
+        async def get_repository(self, _owner, _repo, *, token):
+            await record(self.scope, "repository")
+            if repo_fails and self.scope == first:
+                raise httpx.TransportError("synthetic GitHub read failed")
+            return {"default_branch": "main", "permissions": {"admin": False}}
+
+        async def get_ref(self, _owner, _repo, branch, *, token):
+            assert branch == "main"
+            await record(self.scope, "ref")
+            return "fixture-ref"
+
+        async def list_repo_labels(self, _owner, _repo):
+            await record(self.scope, "labels")
+            return ["ready", "lane"] if self.scope == first else ["ready"]
+
+    monkeypatch.setattr(git_github, "_scope_token", token)
+    monkeypatch.setattr(git_github, "github_client", FixtureGitHub)
+    registry = (*git_github.CHECKS, *scopes.CHECKS)
+    ids = {"github.repo_fetchable", "github.base_branch", "github.agent_token_rights",
+           "scope.ready_label", "scope.lane_labels"}
+
+    for run in (1, 2):
+        rows = await engine._run_checks(context(database, tmp_path), registry, ids=ids)
+        indexed = {(row.id, row.subject): row for row in rows}
+        assert indexed["scope.lane_labels", f"scope:{first}"].state == "pass"
+        assert indexed["scope.lane_labels", f"scope:{second}"].state == "fail"
+        if repo_fails:
+            plain = indexed["github.repo_fetchable", f"scope:{first}"]
+            retry = indexed["github.agent_token_rights", f"scope:{first}"]
+            assert (plain.state, plain.fix) == ("unknown", None)
+            assert (retry.state, retry.fix.action_id) == ("unknown", "refresh_checks")
+        assert indexed["github.base_branch", f"scope:{second}"].state == "pass"
+        for scope in (first, second):
+            assert {kind: calls[scope, kind] for kind in ("credential", "repository", "labels")} == {
+                "credential": run, "repository": run, "labels": run,
+            }
 
 
 @pytest.mark.asyncio

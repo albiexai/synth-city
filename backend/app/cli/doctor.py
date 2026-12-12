@@ -93,12 +93,12 @@ async def _run_doctor(registry: Sequence[Check] | None, scope: int | None) -> tu
             row for row in rows
             if not (row.subject or "").startswith("scope:") or row.subject == f"scope:{scope}"
         ]
-    required_states = {row.state for row in rows if row.severity == "required"}
+    required = [row for row in rows if row.severity == "required"]
     layout_unavailable = any(error.startswith(("layout:", "mode:")) for error in layout.errors)
-    if layout_unavailable or missing_ids or "unknown" in required_states:
+    if layout_unavailable or missing_ids or any(row.observation_failed for row in required):
         exit_code = 2
     else:
-        exit_code = 1 if "fail" in required_states else 0
+        exit_code = 1 if any(row.state == "fail" for row in required) else 0
     report = {
         "mode": layout.layout.mode,
         "layout": {
