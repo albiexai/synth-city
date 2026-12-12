@@ -83,6 +83,11 @@ def synth_city_base_url() -> str:
     return f"http://127.0.0.1:{settings.port}"
 
 
+def _url(base_url: str | None) -> str:
+    """An explicit controller URL (``synth-city agent-mail apply --url``), else this controller's own."""
+    return base_url or synth_city_base_url()
+
+
 def shim_path() -> str:
     return str(Path(__file__).resolve().parents[2] / "mcp_shim" / "agent_mail_server.py")
 
@@ -91,16 +96,16 @@ def hook_shim_path() -> str:
     return str(Path(__file__).resolve().parents[2] / "mcp_shim" / "agent_mail_hook.py")
 
 
-def hook_command(slug: str) -> str:
+def hook_command(slug: str, base_url: str | None = None) -> str:
     if slug == "team-question":
         script = Path(__file__).resolve().parents[2] / "mcp_shim" / _QUESTION_HOOK_MARKER
         return (
             f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} "
-            f"--synth-city-url {shlex.quote(synth_city_base_url())}"
+            f"--synth-city-url {shlex.quote(_url(base_url))}"
         )
     return (
         f"curl -s -f --connect-timeout 0.25 -m 1 "
-        f"-X POST {synth_city_base_url()}/api/v1/agent-mail/hooks/{slug} "
+        f"-X POST {shlex.quote(f'{_url(base_url)}/api/v1/agent-mail/hooks/{slug}')} "
         "-H 'Content-Type: application/json' --data-binary @- 2>/dev/null || true"
     )
 
@@ -140,13 +145,13 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(temp, path)
 
 
-def provider_hook_command(provider: str, slug: str) -> str:
+def provider_hook_command(provider: str, slug: str, base_url: str | None = None) -> str:
     return " ".join(
         [
             shlex.quote(sys.executable),
             shlex.quote(hook_shim_path()),
             "--synth-city-url",
-            shlex.quote(synth_city_base_url()),
+            shlex.quote(_url(base_url)),
             "--provider",
             shlex.quote(provider),
             "--event",
@@ -155,12 +160,12 @@ def provider_hook_command(provider: str, slug: str) -> str:
     )
 
 
-def codex_hook_command(slug: str) -> str:
-    return provider_hook_command("codex-cli", slug)
+def codex_hook_command(slug: str, base_url: str | None = None) -> str:
+    return provider_hook_command("codex-cli", slug, base_url)
 
 
-def copilot_hook_command(slug: str) -> str:
-    return provider_hook_command("copilot-cli", slug)
+def copilot_hook_command(slug: str, base_url: str | None = None) -> str:
+    return provider_hook_command("copilot-cli", slug, base_url)
 
 
 def _installed_mail_hooks() -> list:
@@ -205,12 +210,12 @@ def _codex_expected_matcher(event: str) -> str | None:
     return "startup|resume|clear|compact" if event == "SessionStart" else None
 
 
-def _codex_hook_entry(event: str, slug: str) -> dict:
+def _codex_hook_entry(event: str, slug: str, base_url: str | None = None) -> dict:
     entry = {
         "hooks": [
             {
                 "type": "command",
-                "command": codex_hook_command(slug),
+                "command": codex_hook_command(slug, base_url),
                 "statusMessage": "Checking Agent Mail",
                 "timeout": 2,
             }
@@ -448,10 +453,10 @@ def _codex_hook_matches_event(hook: object, slug: str) -> bool:
     return False
 
 
-def _copilot_hook_entry(event: str, slug: str) -> dict:
+def _copilot_hook_entry(event: str, slug: str, base_url: str | None = None) -> dict:
     entry = {
         "type": "command",
-        "command": copilot_hook_command(slug),
+        "command": copilot_hook_command(slug, base_url),
         "timeoutSec": 2,
     }
     if event == "notification":
@@ -574,23 +579,23 @@ def copilot_mcp_installed() -> bool:
         return False
 
 
-def _opencode_flat_v1_entry() -> dict:
+def _opencode_flat_v1_entry(base_url: str | None = None) -> dict:
     """The v1 entry Synth City wrote at ``mcp.<name>`` before OpenCode 2."""
     return {
         "type": "local",
         "command": [sys.executable, shim_path()],
         "enabled": True,
         "environment": {
-            "SYNTH_CITY_URL": synth_city_base_url(),
+            "SYNTH_CITY_URL": _url(base_url),
             "SYNTH_CITY_PROVIDER": "opencode-cli",
         },
     }
 
 
-def _opencode_mcp_entry() -> dict:
+def _opencode_mcp_entry(base_url: str | None = None) -> dict:
     """``mcp.servers.<name>`` for OpenCode 2. ``codemode: false`` makes the Mail tools direct
     tool calls instead of JavaScript inside the ``execute`` tool (#729 F2)."""
-    return {**_opencode_flat_v1_entry(), "codemode": False}
+    return {**_opencode_flat_v1_entry(base_url), "codemode": False}
 
 
 def _opencode_entry_is_ours(entry: object) -> bool:
@@ -637,7 +642,7 @@ def opencode_question_denied() -> bool:
     return OPENCODE_QUESTION_DENY_RULE in doc.get("permissions", [])
 
 
-def _opencode_plugin_content() -> str:
+def _opencode_plugin_content(base_url: str | None = None) -> str:
     """The OpenCode 2 plugin: a default export with an id and setup(ctx), no imports (#729 answer 4).
 
     Each hook it registers carries a ``/*synth-city-event:<name>*/`` tag so that install
@@ -779,7 +784,7 @@ export default {
   },
 };
 """
-    return template.replace("__SYNTH_CITY_URL__", json.dumps(synth_city_base_url()))
+    return template.replace("__SYNTH_CITY_URL__", json.dumps(_url(base_url)))
 
 
 def _read_opencode_plugin() -> str:
@@ -837,7 +842,9 @@ def _ledger_key(path: Path) -> str:
     return str(path.resolve())
 
 
-async def _backup_before_mutation(db: AsyncSession, scope: str) -> None:
+async def _backup_before_mutation(db: AsyncSession | None, scope: str) -> None:
+    """Zip the files about to change into the caller's home. Without a database (``synth-city agent-mail apply``),
+    no ``Backup`` row is written."""
     try:
         backup_dir = Path.home() / ".albiex-synth-city" / "backups"
         backup_dir.mkdir(parents=True, exist_ok=True)
@@ -889,7 +896,8 @@ async def _backup_before_mutation(db: AsyncSession, scope: str) -> None:
                 manifest["files"].append(arcname)
                 zf.write(path, arcname)
             zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
-
+        if db is None:
+            return
         db.add(
             Backup(
                 name=name,
@@ -920,13 +928,13 @@ def antigravity_cli_available() -> bool:
     return shutil.which("agy") is not None
 
 
-def muse_hook_command(slug: str) -> str:
-    return provider_hook_command("muse-cli", slug)
+def muse_hook_command(slug: str, base_url: str | None = None) -> str:
+    return provider_hook_command("muse-cli", slug, base_url)
 
 
-def _muse_mcp_entry() -> dict:
+def _muse_mcp_entry(base_url: str | None = None) -> dict:
     return {"transport": "stdio", "command": sys.executable, "args": [shim_path()],
-            "env": {"SYNTH_CITY_URL": synth_city_base_url(), "SYNTH_CITY_PROVIDER": "muse-cli"}}
+            "env": {"SYNTH_CITY_URL": _url(base_url), "SYNTH_CITY_PROVIDER": "muse-cli"}}
 
 
 def _load_muse_settings() -> dict:
@@ -978,8 +986,8 @@ def _muse_hook_group_is_current(group: object, slug: str) -> bool:
     return isinstance(hooks, list) and any(_codex_hook_matches_event(hook, slug) for hook in hooks)
 
 
-def _muse_hook_entry(slug: str) -> dict:
-    return {"hooks": [{"type": "command", "command": muse_hook_command(slug), "timeout": 2}]}
+def _muse_hook_entry(slug: str, base_url: str | None = None) -> dict:
+    return {"hooks": [{"type": "command", "command": muse_hook_command(slug, base_url), "timeout": 2}]}
 
 
 # Antigravity CLI (#736), from the behaviour #952 and #736 P1 observed on agy 1.5.9. A named
@@ -1006,8 +1014,8 @@ def antigravity_hooks_path() -> Path:
     return antigravity_config_dir() / "hooks.json"
 
 
-def antigravity_hook_command(slug: str) -> str:
-    return provider_hook_command("antigravity-cli", slug)
+def antigravity_hook_command(slug: str, base_url: str | None = None) -> str:
+    return provider_hook_command("antigravity-cli", slug, base_url)
 
 
 # agy names an MCP tool mcp_<server key>_<tool> and rejects names outside ^[a-zA-Z0-9_-]{1,64}$.
@@ -1022,15 +1030,15 @@ def _is_our_antigravity_entry(entry: object) -> bool:
     return isinstance(args, list) and shim_path() in args
 
 
-def _antigravity_mcp_entry() -> dict:
+def _antigravity_mcp_entry(base_url: str | None = None) -> dict:
     # The plain stdio shape agy loaded in #736 P1: no "type" or "transport" field.
     return {"command": sys.executable, "args": [shim_path()],
-            "env": {"SYNTH_CITY_URL": synth_city_base_url(), "SYNTH_CITY_PROVIDER": "antigravity-cli"}}
+            "env": {"SYNTH_CITY_URL": _url(base_url), "SYNTH_CITY_PROVIDER": "antigravity-cli"}}
 
 
-def _antigravity_hook_group(event: str) -> dict:
+def _antigravity_hook_group(event: str, base_url: str | None = None) -> dict:
     _name, slug, matcher = ANTIGRAVITY_MAIL_HOOKS[event]
-    entry = {"type": "command", "command": antigravity_hook_command(slug), "timeout": 5}
+    entry = {"type": "command", "command": antigravity_hook_command(slug, base_url), "timeout": 5}
     return {event: [{"matcher": matcher, "hooks": [entry]}] if matcher else [entry]}
 
 
@@ -1129,7 +1137,7 @@ def installed_antigravity_hooks() -> list[str]:
         return []
 
 
-def _set_antigravity_hooks(hooks: dict, install: bool) -> bool:
+def _set_antigravity_hooks(hooks: dict, install: bool, base_url: str | None = None) -> bool:
     """Replace (install) or remove Synth City's entries. Returns whether the document changed."""
     entries_by_event = {event: _antigravity_event_entries(hooks, event) for event in ANTIGRAVITY_MAIL_HOOKS}
     changed = False
@@ -1137,7 +1145,7 @@ def _set_antigravity_hooks(hooks: dict, install: bool) -> bool:
         name = ANTIGRAVITY_MAIL_HOOKS[event][0]
         kept = _antigravity_without_ours(event, entries)
         if install:
-            kept = kept + _antigravity_hook_group(event)[event]
+            kept = kept + _antigravity_hook_group(event, base_url)[event]
         if kept == entries:
             continue
         group = dict(hooks.get(name, {}))
@@ -1246,13 +1254,13 @@ def _require_upgrade_complete(provider: str) -> None:
         raise ValueError("Provider upgrade must be resolved before changing this setup")
 
 
-async def apply_claude_code_install(db: AsyncSession) -> AgentMailInstallStatus:
+async def apply_claude_code_install(db: AsyncSession | None, base_url: str | None = None) -> AgentMailInstallStatus:
     _require_upgrade_complete("claude-code")
     await _backup_before_mutation(db, "user")
     installed_hooks = _installed_mail_hooks()
     for event, slug in MAIL_HOOK_EVENTS.items():
         event_hooks = [hook for hook in installed_hooks if hook.event == event]
-        if any(_hook_is_current(hook, event, slug) for hook in event_hooks):
+        if base_url is None and any(_hook_is_current(hook, event, slug) for hook in event_hooks):
             continue
         for hook in event_hooks:
             hook_service.remove_hook(hook.id, hook.scope)
@@ -1261,11 +1269,16 @@ async def apply_claude_code_install(db: AsyncSession) -> AgentMailInstallStatus:
                 event=event,
                 matcher=_claude_matcher(event),
                 type="command",
-                command=hook_command(slug),
+                command=hook_command(slug, base_url),
                 scope="user",
             )
         )
-    if await mcp_service.get_server(MCP_SERVER_NAME, "user") is None:
+    installed = await mcp_service.get_server(MCP_SERVER_NAME, "user") is not None
+    if installed and base_url is not None:
+        # An explicit controller URL replaces our own entry, whatever URL it held; other servers are untouched.
+        await mcp_service.remove_server(MCP_SERVER_NAME, "user", config_origin="global")
+        installed = False
+    if not installed:
         await mcp_service.add_server(
             MCPServerCreate(
                 name=MCP_SERVER_NAME,
@@ -1274,7 +1287,7 @@ async def apply_claude_code_install(db: AsyncSession) -> AgentMailInstallStatus:
                 command=sys.executable,
                 args=[shim_path()],
                 env={
-                    "SYNTH_CITY_URL": synth_city_base_url(),
+                    "SYNTH_CITY_URL": _url(base_url),
                     "SYNTH_CITY_PROVIDER": "claude-code",
                 },
             )
@@ -1292,17 +1305,24 @@ async def uninstall_claude_code(db: AsyncSession) -> AgentMailInstallStatus:
     return await get_install_status()
 
 
-async def apply_codex_install(db: AsyncSession) -> AgentMailInstallStatus:
+async def apply_codex_install(db: AsyncSession | None, base_url: str | None = None) -> AgentMailInstallStatus:
     _require_upgrade_complete("codex-cli")
     executor = _codex_executor()
     if executor is None:
         raise ValueError("Codex CLI is not available on this machine")
     await _backup_before_mutation(db, "codex")
-    if not codex_mcp_installed():
+    installed = codex_mcp_installed()
+    if installed and base_url is not None:
+        # An explicit controller URL replaces our own entry, whatever URL it held.
+        result = executor.execute("mcp", ["remove", MCP_SERVER_NAME], timeout=30)
+        if result.exit_code != 0:
+            raise ValueError(f"codex mcp remove failed: {(result.stderr or '')[:300]}")
+        installed = False
+    if not installed:
         args = [
             "add",
             "--env",
-            f"SYNTH_CITY_URL={synth_city_base_url()}",
+            f"SYNTH_CITY_URL={_url(base_url)}",
             "--env",
             "SYNTH_CITY_PROVIDER=codex-cli",
             MCP_SERVER_NAME,
@@ -1320,7 +1340,7 @@ async def apply_codex_install(db: AsyncSession) -> AgentMailInstallStatus:
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list):
             raise ValueError(f"Codex hooks event {event} must contain a list")
-        groups.append(_codex_hook_entry(event, slug))
+        groups.append(_codex_hook_entry(event, slug, base_url))
     _write_codex_hooks_doc(doc)
     return await get_install_status()
 
@@ -1339,17 +1359,24 @@ async def uninstall_codex(db: AsyncSession) -> AgentMailInstallStatus:
     return await get_install_status()
 
 
-async def apply_copilot_install(db: AsyncSession) -> AgentMailInstallStatus:
+async def apply_copilot_install(db: AsyncSession | None, base_url: str | None = None) -> AgentMailInstallStatus:
     _require_upgrade_complete("copilot-cli")
     executor = _copilot_executor()
     if executor is None:
         raise ValueError("GitHub Copilot CLI is not available on this machine")
     await _backup_before_mutation(db, "copilot")
-    if not copilot_mcp_installed():
+    installed = copilot_mcp_installed()
+    if installed and base_url is not None:
+        # An explicit controller URL replaces our own entry, whatever URL it held.
+        result = executor.execute("mcp", ["remove", MCP_SERVER_NAME], timeout=30)
+        if result.exit_code != 0:
+            raise ValueError(f"copilot mcp remove failed: {(result.stderr or '')[:300]}")
+        installed = False
+    if not installed:
         args = [
             "add",
             "--env",
-            f"SYNTH_CITY_URL={synth_city_base_url()}",
+            f"SYNTH_CITY_URL={_url(base_url)}",
             "--env",
             "SYNTH_CITY_PROVIDER=copilot-cli",
             "--json",
@@ -1364,7 +1391,7 @@ async def apply_copilot_install(db: AsyncSession) -> AgentMailInstallStatus:
     doc = {"version": 1, "hooks": {}}
     hooks = doc["hooks"]
     for event, slug in COPILOT_MAIL_HOOK_EVENTS.items():
-        hooks[event] = [_copilot_hook_entry(event, slug)]
+        hooks[event] = [_copilot_hook_entry(event, slug, base_url)]
     _write_copilot_hooks_doc(doc)
     return await get_install_status()
 
@@ -1404,7 +1431,7 @@ def _check_no_foreign_entry(docs: dict[Path, dict]) -> None:
                 )
 
 
-async def apply_opencode_install(db: AsyncSession) -> AgentMailInstallStatus:
+async def apply_opencode_install(db: AsyncSession | None, base_url: str | None = None) -> AgentMailInstallStatus:
     """Install or update the OpenCode 2 Agent Mail plugin, MCP server and question deny.
 
     Everything is read and validated first; nothing is backed up or written when a file is
@@ -1426,7 +1453,7 @@ async def apply_opencode_install(db: AsyncSession) -> AgentMailInstallStatus:
     target = opencode_config_path()
     await _backup_before_mutation(db, "opencode")
 
-    _atomic_write_text(opencode_plugin_path(), _opencode_plugin_content())
+    _atomic_write_text(opencode_plugin_path(), _opencode_plugin_content(base_url))
 
     inserted = False
     for path, doc in docs.items():
@@ -1434,7 +1461,7 @@ async def apply_opencode_install(db: AsyncSession) -> AgentMailInstallStatus:
         changed = MCP_SERVER_NAME in mcp
         mcp.pop(MCP_SERVER_NAME, None)  # an owned v1 flat entry moves to mcp.servers
         if path == target:
-            mcp.setdefault("servers", {})[MCP_SERVER_NAME] = _opencode_mcp_entry()
+            mcp.setdefault("servers", {})[MCP_SERVER_NAME] = _opencode_mcp_entry(base_url)
             permissions = doc.setdefault("permissions", [])
             if OPENCODE_QUESTION_DENY_RULE not in permissions:
                 permissions.append(dict(OPENCODE_QUESTION_DENY_RULE))
@@ -1575,21 +1602,21 @@ def get_snippets() -> AgentMailSnippets:
     )
 
 
-async def apply_muse_install(db: AsyncSession) -> AgentMailInstallStatus:
+async def apply_muse_install(db: AsyncSession | None, base_url: str | None = None) -> AgentMailInstallStatus:
     _require_upgrade_complete("muse-cli")
     if not muse_cli_available():
         raise ValueError("Muse Code is not available on this machine")
     doc = _load_muse_settings()
     await _backup_before_mutation(db, "muse")
     doc.setdefault("schema_version", 1)
-    doc.setdefault("mcpServers", {})[MCP_SERVER_NAME] = _muse_mcp_entry()
+    doc.setdefault("mcpServers", {})[MCP_SERVER_NAME] = _muse_mcp_entry(base_url)
     _prune_codex_mail_hooks(doc)
     hooks = doc.setdefault("hooks", {})
     for event, slug in MUSE_MAIL_HOOK_EVENTS.items():
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list):
             raise ValueError(f"Muse hooks event {event} must contain a list")
-        groups.append(_muse_hook_entry(slug))
+        groups.append(_muse_hook_entry(slug, base_url))
     _write_muse_settings(doc)
     return await get_install_status()
 
@@ -1610,7 +1637,7 @@ async def uninstall_muse(db: AsyncSession) -> AgentMailInstallStatus:
     return await get_install_status()
 
 
-async def apply_antigravity_install(db: AsyncSession) -> AgentMailInstallStatus:
+async def apply_antigravity_install(db: AsyncSession | None, base_url: str | None = None) -> AgentMailInstallStatus:
     _require_upgrade_complete("antigravity-cli")
     if not antigravity_cli_available():
         raise ValueError("Antigravity CLI is not available on this machine")
@@ -1628,8 +1655,8 @@ async def apply_antigravity_install(db: AsyncSession) -> AgentMailInstallStatus:
     servers = mcp.setdefault("mcpServers", {})
     if _is_our_antigravity_entry(servers.get(MCP_SERVER_NAME)):
         del servers[MCP_SERVER_NAME]
-    servers[ANTIGRAVITY_MCP_SERVER_KEY] = _antigravity_mcp_entry()
-    _set_antigravity_hooks(hooks, install=True)
+    servers[ANTIGRAVITY_MCP_SERVER_KEY] = _antigravity_mcp_entry(base_url)
+    _set_antigravity_hooks(hooks, install=True, base_url=base_url)
     _write_antigravity_json(antigravity_mcp_config_path(), mcp)
     _write_antigravity_json(antigravity_hooks_path(), hooks)
     return await get_install_status()

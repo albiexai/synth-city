@@ -11,10 +11,15 @@ from app.services.providers.base import (
     SpawnCommandOptions,
     argv0_name,
 )
+from app.utils.path_utils import scoped_user_home
 
 
 def get_opencode_home() -> Path:
-    """Return OPENCODE_CONFIG_DIR, defaulting to ~/.config/opencode."""
+    """Return OPENCODE_CONFIG_DIR, defaulting to ~/.config/opencode. A scoped user's home wins over the controller's
+    OPENCODE_CONFIG_DIR and XDG_CONFIG_HOME."""
+    scoped = scoped_user_home()
+    if scoped is not None:
+        return scoped / ".config" / "opencode"
     explicit = os.environ.get("OPENCODE_CONFIG_DIR")
     if explicit:
         return Path(explicit).expanduser()

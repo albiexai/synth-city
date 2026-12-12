@@ -26,6 +26,7 @@ from app.services.github_rate_limit_service import github_rate_limit_service
 
 _GITHUB_API = "https://api.github.com"
 _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_GITHUB_LOGIN_RE = re.compile(r"[a-zA-Z0-9-]{1,39}")
 _GIT_ENTRY_MODES = {
     "blob": {"100644", "100755", "120000"},
     "tree": {"040000"},
@@ -74,6 +75,15 @@ class GithubTreeEntry:
 class GithubPullFile:
     path: str
     lines: int
+
+
+@dataclass(frozen=True)
+class GithubUserProfile:
+    github_user_id: int
+    login: str
+    name: str | None
+    avatar_url: str | None
+    created_at: str | None
 
 
 class GithubClient:
@@ -161,6 +171,39 @@ class GithubClient:
             )
         return body
 
+    async def get_user_profile(
+        self, *, login: str | None = None, access_token: str | None = None,
+    ) -> GithubUserProfile | None:
+        if login is not None:
+            if _GITHUB_LOGIN_RE.fullmatch(login) is None:
+                return None
+            endpoint = f"/users/{login}"
+        elif access_token:
+            endpoint = "/user"
+        else:
+            raise ValueError("A login or an OAuth access token is required")
+
+        client = self._client()
+        try:
+            response = await client.get(endpoint, headers=self._headers(access_token))
+            if login is not None and response.status_code == 404:
+                return None
+            github_rate_limit_service.raise_for_status(response)
+            data = self._json_object(response, "user profile")
+            user_id, returned_login = data.get("id"), data.get("login")
+            if (
+                type(user_id) is not int or not 0 < user_id < 2**63
+                or not isinstance(returned_login, str) or not _GITHUB_LOGIN_RE.fullmatch(returned_login)
+            ):
+                raise GithubClientResponseError("GitHub returned an invalid user profile")
+            fields = (data.get("name"), data.get("avatar_url"), data.get("created_at"))
+            if any(value is not None and not isinstance(value, str) for value in fields):
+                raise GithubClientResponseError("GitHub returned an invalid user profile")
+            return GithubUserProfile(user_id, returned_login, *fields)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
     async def list_issues_with_label(self, owner: str, repo: str, label: str) -> list[dict]:
         client = self._client()
         try:
@@ -169,7 +212,7 @@ class GithubClient:
                 params={"labels": label, "state": "open", "per_page": 100},
                 headers=self._headers(),
             )
-            resp.raise_for_status()
+            github_rate_limit_service.raise_for_status(resp)
             return [issue for issue in resp.json() if "pull_request" not in issue]
         finally:
             if self._http is None:
@@ -200,7 +243,7 @@ class GithubClient:
                 )
                 if resp.status_code == 404:
                     continue
-                resp.raise_for_status()
+                github_rate_limit_service.raise_for_status(resp)
                 issue = resp.json()
                 if "pull_request" not in issue:
                     result[number] = issue
@@ -228,7 +271,7 @@ class GithubClient:
                     first = False
                 else:
                     response = await client.get(next_url, headers=self._headers())
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 current_url = str(response.request.url)
                 if current_url in seen_urls:
                     raise GithubClientResponseError("GitHub label pagination cycle detected")
@@ -270,7 +313,7 @@ class GithubClient:
             return cached[0]
         try:
             response = await client.get(endpoint, headers=self._headers(), follow_redirects=False)
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label="campaign repository")
             repository = self._json_object(response, "repository")
         except (httpx.HTTPError, GithubClientResponseError) as exc:
@@ -302,7 +345,7 @@ class GithubClient:
                 response = await client.get(next_url, params=request_params, headers=self._headers(),
                                             follow_redirects=False)
                 request_params = None
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 self._require_expected_response(response, endpoint=expected_path, label="campaign list")
                 body = self._json_list(response, "campaign list")
                 if not all(isinstance(value, dict) for value in body):
@@ -404,7 +447,7 @@ class GithubClient:
             response = await client.get(endpoint, headers=self._headers(token))
             if response.status_code == 404:
                 return None
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label="issue")
             issue = self._json_object(response, "issue")
             if (type(issue.get("number")) is not int or issue["number"] != number
@@ -425,7 +468,7 @@ class GithubClient:
             self._require_expected_response(response, endpoint=endpoint, label="issue parent")
             if response.status_code in {404, 410}:
                 return None
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             parent = self._json_object(response, "issue parent")
             parent_number = parent.get("number")
             url = parent.get("html_url")
@@ -453,12 +496,12 @@ class GithubClient:
         try:
             if requested not in previous:
                 response = await client.post(endpoint, headers=headers, json={"labels": [requested]})
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 self._require_expected_response(response, endpoint=endpoint, label="issue labels")
             for name in sorted(previous - {requested}):
                 label_endpoint = f"{endpoint}/{quote(name, safe='')}"
                 response = await client.delete(label_endpoint, headers=headers)
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 self._require_expected_response(response, endpoint=label_endpoint, label="issue label removal")
         finally:
             if self._http is None:
@@ -471,7 +514,7 @@ class GithubClient:
         try:
             response = await client.patch(endpoint, headers=self._headers(),
                 json={"state": "closed", "state_reason": "completed"})
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label="issue close")
             issue = self._json_object(response, "issue close")
             if (type(issue.get("number")) is not int or issue["number"] != number
@@ -496,7 +539,7 @@ class GithubClient:
                 f"/repos/{owner}/{repo}/pulls/{pr_number}",
                 headers=self._headers(token),
             )
-            resp.raise_for_status()
+            github_rate_limit_service.raise_for_status(resp)
             return self._json_object(resp, "pull request")
         finally:
             if self._http is None:
@@ -515,7 +558,7 @@ class GithubClient:
             for offset in range(0, changed_files, 100):
                 response = await client.get(endpoint, params={"per_page": 100, "page": offset // 100 + 1},
                                             headers=self._headers(token))
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 self._require_expected_response(response, endpoint=endpoint, label="pull files")
                 rows = self._json_list(response, "pull files")
                 if len(rows) != min(100, changed_files - offset):
@@ -542,7 +585,7 @@ class GithubClient:
         client = self._client()
         try:
             async with client.stream("GET", endpoint, headers=self._headers(token)) as response:
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 self._require_expected_response(response, endpoint=endpoint, label="attribute blob")
                 raw = bytearray()
                 async for chunk in response.aiter_bytes(chunk_size=8192):
@@ -585,7 +628,7 @@ class GithubClient:
             )
             if response.status_code == 404:
                 return None
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             return self._json_object(response, "git ref")
         finally:
             if self._http is None:
@@ -602,7 +645,7 @@ class GithubClient:
         client = self._client()
         try:
             response = await client.get(endpoint, params=params, headers=self._headers(token))
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label=label)
             return self._json_object(response, label)
         finally:
@@ -644,7 +687,7 @@ class GithubClient:
         client = self._client()
         try:
             response = await client.get(endpoint, headers=self._headers(token))
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label="comparison")
             body = self._json_object(response, "comparison")
             base, common = (body.get(name) for name in
@@ -681,7 +724,7 @@ class GithubClient:
         client = self._client()
         try:
             response = await client.get(endpoint, headers=self._headers(token))
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label="comparison")
             body = self._json_object(response, "comparison")
             base_commit, common = (body.get(name) for name in ("base_commit", "merge_base_commit"))
@@ -779,7 +822,7 @@ class GithubClient:
                 f"/repos/{owner}/{repo}",
                 headers=self._headers(token),
             )
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             return self._json_object(response, "repository")
         finally:
             if self._http is None:
@@ -853,7 +896,7 @@ class GithubClient:
                 headers={**self._headers(token), "Accept-Encoding": "identity"},
                 follow_redirects=False,
             ) as response:
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 self._require_expected_response(response, endpoint=endpoint, label="test evidence")
                 body = await self._read_bounded_test_bytes(response, max_bytes)
             return json.loads(body)
@@ -876,7 +919,7 @@ class GithubClient:
             ) as response:
                 self._require_expected_response(response, endpoint=endpoint, label="test artifact")
                 if response.status_code != 302:
-                    response.raise_for_status()
+                    github_rate_limit_service.raise_for_status(response)
                     raise GithubClientResponseError("GitHub did not issue an artifact redirect")
                 location = response.headers.get("location", "")
             try:
@@ -916,7 +959,7 @@ class GithubClient:
 
         async def sample(endpoint: str, key: str, params: dict[str, int | str]) -> list:
             response = await client.get(endpoint, params=params, headers=self._headers())
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label="workflow sample")
             values = self._json_object(response, "workflow sample").get(key)
             if not isinstance(values, list):
@@ -997,7 +1040,7 @@ class GithubClient:
                         next_url,
                         headers=self._headers(token),
                     )
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 current_url = str(response.request.url)
                 if current_url in seen_urls:
                     raise GithubClientResponseError(
@@ -1066,7 +1109,7 @@ class GithubClient:
                     "draft": draft,
                 },
             )
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             return self._json_object(response, "pull creation")
         finally:
             if self._http is None:
@@ -1076,7 +1119,10 @@ class GithubClient:
                                     *, token: str | None = None) -> list[dict]:
         client = self._client()
         try:
-            return await observe_checks(client, self._headers(token), owner, repo, ref)
+            return await observe_checks(
+                client, self._headers(token), owner, repo, ref,
+                status_check=github_rate_limit_service.raise_for_status,
+            )
         finally:
             if self._http is None:
                 await client.aclose()
@@ -1112,7 +1158,7 @@ class GithubClient:
                         "variables": {"ids": batch, "pr": pr_number},
                     },
                 )
-                response.raise_for_status()
+                github_rate_limit_service.raise_for_status(response)
                 self._require_expected_response(response, endpoint="/graphql", label="commit status classification")
                 body = self._json_object(response, "commit status classification")
                 data = body.get("data")
@@ -1145,7 +1191,7 @@ class GithubClient:
                 f"/repos/{owner}/{repo}/commits/{ref}/status",
                 headers=self._headers(),
             )
-            resp.raise_for_status()
+            github_rate_limit_service.raise_for_status(resp)
             return self._json_object(resp, "combined status")
         finally:
             if self._http is None:
@@ -1166,7 +1212,7 @@ class GithubClient:
                     "variables": {"pullRequestId": pull_node_id},
                 },
             )
-            resp.raise_for_status()
+            github_rate_limit_service.raise_for_status(resp)
             body = self._json_object(resp, "GraphQL")
             if body.get("errors"):
                 raise httpx.HTTPStatusError(
@@ -1194,7 +1240,7 @@ class GithubClient:
                     f"/repos/{owner}/{repo}/issues/{number}/comments",
                     headers=self._headers(token), params=params,
                 )
-                resp.raise_for_status()
+                github_rate_limit_service.raise_for_status(resp)
                 batch = self._json_list(resp, "issue comments")
                 comments.extend(row for row in batch if isinstance(row, dict))
                 if len(batch) < 100:
@@ -1214,7 +1260,7 @@ class GithubClient:
             )
             if resp.status_code == 404:
                 return None
-            resp.raise_for_status()
+            github_rate_limit_service.raise_for_status(resp)
             return self._json_object(resp, "issue comment")
         finally:
             if self._http is None:
@@ -1232,7 +1278,7 @@ class GithubClient:
             response = await client.post(
                 f"/repos/{owner}/{repo}/issues", headers=self._headers(token), json=payload,
             )
-            response.raise_for_status()
+            github_rate_limit_service.raise_for_status(response)
             return self._json_object(response, "design follow-up issue")
         finally:
             if self._http is None:
@@ -1246,7 +1292,7 @@ class GithubClient:
             resp = await client.post(
                 f"/repos/{owner}/{repo}/issues/{number}/comments", headers=self._headers(token), json={"body": body},
             )
-            resp.raise_for_status()
+            github_rate_limit_service.raise_for_status(resp)
             return self._json_object(resp, "issue comment")
         finally:
             if self._http is None:
@@ -1261,7 +1307,7 @@ class GithubClient:
             resp = await client.patch(
                 f"/repos/{owner}/{repo}/issues/comments/{comment_id}", headers=self._headers(token), json={"body": body},
             )
-            resp.raise_for_status()
+            github_rate_limit_service.raise_for_status(resp)
             return self._json_object(resp, "issue comment")
         finally:
             if self._http is None:
@@ -1277,7 +1323,7 @@ class GithubClient:
                 headers=self._headers(),
                 json={"sha": expected_head_sha},
             )
-            resp.raise_for_status()
+            github_rate_limit_service.raise_for_status(resp)
             return self._json_object(resp, "merge")
         finally:
             if self._http is None:

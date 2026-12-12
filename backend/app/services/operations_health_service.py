@@ -14,14 +14,28 @@ import logging
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from time import monotonic
+from typing import TYPE_CHECKING
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal, Base
-from app.models.database import AgentTeamPreset, GithubWorkItem, MailMessage, OperationsFinding, TeamGithubScope
+from app.models.database import (
+    AgentTeamPreset,
+    AgentTeamSlot,
+    GithubRequiredCheckWatch,
+    GithubWorkItem,
+    MailMessage,
+    MailTeamMember,
+    OperationsFinding,
+    TeamGithubScope,
+)
+from app.services.agent_status_service import agent_status_service
 from app.services.github_rate_limit_service import github_rate_limit_service
+
+if TYPE_CHECKING:
+    from app.services.installation.engine import CheckResult
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +45,11 @@ ADMISSION_MISSING = "admission_missing"
 POLL_ROLLED_BACK = "poll_rolled_back"
 TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
 CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
-KINDS = (ADMISSION_MISSING, CAMPAIGN_FINISH_POLL_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK,
-         TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
+ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
+INSTALLATION_CHECK_FAILED = "installation_check_failed"
+INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
+KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
+         ITEM_SKIPPED, POLL_ROLLED_BACK, TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -51,6 +68,12 @@ _SUMMARY_ENDPOINTS = {
     "work_item": "work-item summary",
 }
 _SUMMARY_FAILURE_PHASES = {"native", "dispatch", "pauses", "human_actions", "progress"}
+
+
+def _visible_finding():
+    from app.services.installation.runner import installation_runner
+
+    return True if installation_runner.contributes_health() else OperationsFinding.kind != INSTALLATION_CHECK_FAILED
 
 
 class _SummaryFailureWindow:
@@ -104,6 +127,8 @@ class OperationsHealthService:
         # finding, never invent one.
         self._skips: dict[tuple[int, int], int] = {}      # (scope id, work item id) -> polls in a row
         self._missing: dict[tuple[int, int], int] = {}    # (scope id, issue number) -> polls in a row
+        self._assigned_unwakeable_since: dict[int, dict[int, float]] = {}
+        self._wake_clock = monotonic
         self._summary_windows: dict[int, _SummaryFailureWindow] = {}
         self._summary_clock = monotonic
         self._summary_sweep_after = 0.0
@@ -311,6 +336,82 @@ class OperationsHealthService:
         except Exception:
             self._failed("admission record")
 
+    async def record_assigned_mail_wakes(self, scope_id: int, interval_seconds: int) -> None:
+        """Observe assigned owners and current reviewers without sending a wake."""
+        from app.services.github_verification_service import _latest_member
+
+        try:
+            async with self._session() as db:
+                preset_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
+                if preset_id is None:
+                    self._assigned_unwakeable_since.pop(scope_id, None)
+                    return
+
+                active_items = (
+                    GithubWorkItem.scope_id == scope_id,
+                    GithubWorkItem.milestone_replaced_at.is_(None),
+                    GithubWorkItem.dispatch_status.in_(
+                        ("dispatched", "verifying", "ready_for_review", "awaiting_human_review")),
+                )
+                owners = select(GithubWorkItem.owner_slot_id).where(*active_items)
+                reviewers = select(GithubRequiredCheckWatch.reviewer_member_id).join(
+                    GithubWorkItem, and_(
+                        GithubWorkItem.id == GithubRequiredCheckWatch.work_item_id,
+                        GithubWorkItem.dispatch_nonce == GithubRequiredCheckWatch.dispatch_nonce,
+                        GithubWorkItem.active_scope_revision == GithubRequiredCheckWatch.scope_revision,
+                        GithubWorkItem.pr_number == GithubRequiredCheckWatch.pr_number,
+                        GithubWorkItem.owner_slot_id == GithubRequiredCheckWatch.owner_slot_id,
+                        GithubWorkItem.verification_head_sha == GithubRequiredCheckWatch.head_sha,
+                    ),
+                ).where(*active_items)
+                current_owner = and_(AgentTeamSlot.id.in_(owners), MailTeamMember.id == _latest_member(AgentTeamSlot.id))
+                # Required-check delivery also treats duplicate reviewer identities on a slot as unknown.
+                unique_slots = (select(MailTeamMember.team_slot_id)
+                                .where(MailTeamMember.team_preset_id == preset_id)
+                                .group_by(MailTeamMember.team_slot_id).having(func.count() == 1))
+                resolved = or_(current_owner, MailTeamMember.team_slot_id.in_(unique_slots))
+                assignments = (await db.execute(
+                    select(MailTeamMember, resolved).join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
+                    .where(MailTeamMember.participant_kind == "team_slot", MailTeamMember.team_preset_id == preset_id,
+                           AgentTeamSlot.preset_id == preset_id, AgentTeamSlot.enabled.is_(True),
+                           or_(current_owner, MailTeamMember.id.in_(reviewers)))
+                )).all()
+                members = [member for member, is_resolved in assignments if is_resolved]
+                # Wakeability uses the Mail projection; native activity is unnecessary for this finding.
+                statuses = await agent_status_service.for_members(db, members, activities={})
+                now = self._wake_clock()
+                previous = self._assigned_unwakeable_since.get(scope_id, {})
+                current: dict[int, float] = {}
+                assigned = {f"scope:{scope_id}:member:{member.id}" for member, _ in assignments}
+                healthy: set[str] = set()
+                for member in members:
+                    status = statuses.get(member.id)
+                    if status is None:
+                        continue
+                    subject = f"scope:{scope_id}:member:{member.id}"
+                    if status.wake_state == "can_wake":
+                        healthy.add(subject)
+                    if status.wake_state != "cannot_wake" or status.wake_reason == "observation_unavailable":
+                        continue
+                    since = previous.get(member.id, now)
+                    current[member.id] = since
+                    if now - since > interval_seconds:
+                        await self._open(
+                            db, kind=ASSIGNED_MEMBER_CANNOT_WAKE, scope_id=scope_id, subject=subject,
+                            detail=(f"Agent Mail cannot wake assigned team member {member.id} "
+                                    f"({status.wake_reason}) after more than one dispatch poll interval."),
+                        )
+                if current:
+                    self._assigned_unwakeable_since[scope_id] = current
+                else:
+                    self._assigned_unwakeable_since.pop(scope_id, None)
+                findings = await self._open_findings(db, ASSIGNED_MEMBER_CANNOT_WAKE, scope_id=scope_id)
+                await self._resolve(db, [finding for finding in findings
+                                         if finding.subject not in assigned or finding.subject in healthy])
+        except Exception:
+            self._assigned_unwakeable_since.pop(scope_id, None)
+            self._failed("assigned Mail wake observation")
+
     # ---- detector 4: a poll whose writes were rolled back -----------------------------------------------
 
     async def record_poll_failure(self, owner: str, repo: str, error: BaseException, stage: str | None = None) -> None:
@@ -403,6 +504,39 @@ class OperationsHealthService:
             except Exception:
                 self._failed("team summary overload sweep")
 
+    async def record_installation_checks(self, results: list[CheckResult], *, enabled: bool) -> None:
+        """Reconcile known installation outcomes without a scope or notice."""
+        try:
+            async with self._session() as db:
+                findings = await self._open_findings(db, INSTALLATION_CHECK_FAILED)
+                if not enabled:
+                    await self._resolve(db, findings)
+                    return
+                observed = {
+                    f"{row.id}@{row.subject}" if row.subject is not None else row.id: row
+                    for row in results
+                }
+                failed = {subject for subject, row in observed.items()
+                          if row.severity == "required" and row.state == "fail"}
+                for subject in sorted(failed):
+                    await self._open(db, kind=INSTALLATION_CHECK_FAILED, subject=subject,
+                                     detail=f"Required installation check {observed[subject].id} failed.")
+
+                # An unscoped unknown means a check could not enumerate its subjects.
+                unknown_checks = {row.id for row in results if row.subject is None and row.state == "unknown"}
+                resolved = []
+                for finding in findings:
+                    subject = finding.subject
+                    row = observed.get(subject)
+                    if row is None:
+                        if subject.partition("@")[0] not in unknown_checks:
+                            resolved.append(finding)
+                    elif row.state == "pass":
+                        resolved.append(finding)
+                await self._resolve(db, resolved)
+        except Exception as error:
+            logger.warning("Installation findings could not be recorded (%s)", type(error).__name__)
+
     # ---- reading ---------------------------------------------------------------------------------------
 
     async def team_summary_overloaded(self) -> bool | None:
@@ -419,8 +553,21 @@ class OperationsHealthService:
 
     async def health(self) -> dict:
         """health, reasons and open_findings for /health. Unreadable findings are themselves degraded."""
+        from app.services.installation.runner import installation_runner
+
         await self._sweep_team_summary_failures()
         result = await self._findings_health()
+        if installation_runner.contributes_health():
+            state, checks = installation_runner.cached_checks()
+            required_states = {check.state for check in checks if check.severity == "required"}
+            reasons = set(result["reasons"])
+            if "fail" in required_states:
+                reasons.add(INSTALLATION_CHECK_FAILED)
+            if state in {"stale", "never_stored"} or "unknown" in required_states:
+                reasons.add(INSTALLATION_CHECKS_UNKNOWN)
+            if reasons:
+                result["health"] = "degraded"
+                result["reasons"] = sorted(reasons)
         quota = github_rate_limit_service.polling_status()
         if quota is not None:
             result["github_rate_limit"] = quota
@@ -434,7 +581,8 @@ class OperationsHealthService:
             async with self._session() as db:
                 rows = (await db.execute(
                     select(OperationsFinding.kind, func.count(OperationsFinding.id))
-                    .where(OperationsFinding.status == "open").group_by(OperationsFinding.kind))).all()
+                    .where(OperationsFinding.status == "open", _visible_finding())
+                    .group_by(OperationsFinding.kind))).all()
         except OperationalError as error:
             if "no such table" in str(error.orig).lower() and await self._database_is_uninitialized():
                 # A database init_db has not touched at all: there are no findings to report, and nothing to
@@ -467,10 +615,11 @@ class OperationsHealthService:
 
     async def findings(self, db: AsyncSession, *, limit: int = 50) -> list[OperationsFinding]:
         """Open findings first, then the most recently resolved."""
-        open_rows = list((await db.scalars(select(OperationsFinding).where(OperationsFinding.status == "open")
+        visible = select(OperationsFinding).where(_visible_finding())
+        open_rows = list((await db.scalars(visible.where(OperationsFinding.status == "open")
             .order_by(OperationsFinding.first_seen_at.desc(), OperationsFinding.id.desc()).limit(limit))).all())
         room = max(0, limit - len(open_rows))
-        resolved = list((await db.scalars(select(OperationsFinding).where(OperationsFinding.status == "resolved")
+        resolved = list((await db.scalars(visible.where(OperationsFinding.status == "resolved")
             .order_by(OperationsFinding.resolved_at.desc(), OperationsFinding.id.desc()).limit(room))).all()) if room else []
         return open_rows + resolved
 
