@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { useNavigate } from 'react-router-dom'
 import { cn } from '@/lib/utils'
 import { apiClient } from '@/lib/api'
+import { MODAL_SIZES } from '@/lib/constants'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { useOptionalProviderContext } from '@/contexts/ProviderContext'
 import { fetchAgentTeamPresets } from '@/features/agent-teams/api'
@@ -143,7 +144,8 @@ export function QuickSwitcher() {
 
   return <Dialog open={open} onOpenChange={show}>
     <DialogContent
-      className="top-[8vh] flex max-h-[70vh] translate-y-0 flex-col gap-0 overflow-hidden p-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 sm:max-w-xl"
+      // #2286: the width comes from the shared modal sizes. The switcher's own height and overflow classes come after it, so they win.
+      className={`${MODAL_SIZES.SM} top-[8vh] flex max-h-[70vh] translate-y-0 flex-col gap-0 overflow-hidden p-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2`}
       onOpenAutoFocus={(event) => { event.preventDefault(); field.current?.focus() }}
       onCloseAutoFocus={(event) => { event.preventDefault(); opener.current?.focus() }}
       // Escape closes the switcher only: the Live sessions page exits fullscreen on a document-level Escape.

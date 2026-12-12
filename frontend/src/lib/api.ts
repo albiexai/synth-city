@@ -495,6 +495,8 @@ function downloadName(disposition: string | null, fallback: string): string {
  * #2202: download a file through the same credentialed request as every other read (a plain link would carry no
  * credential, so with sign-in on it would be refused), and save it from a blob under the server's file name.
  */
+const DOWNLOAD_REVOKE_DELAY_MS = 60_000
+
 export async function apiDownload(endpoint: string, fallbackName: string): Promise<void> {
   const response = await apiFetch(endpoint)
   if (!response.ok) {
@@ -508,8 +510,8 @@ export async function apiDownload(endpoint: string, fallbackName: string): Promi
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
-  // Revoked once the click has handed the blob to the download.
-  setTimeout(() => URL.revokeObjectURL(url), 0)
+  // #2286: Safari reads the blob after the click returns, so the URL is revoked only after a generous delay.
+  setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_REVOKE_DELAY_MS)
 }
 
 /** The raw Response of an API request made with this tab's credential, for a caller that reads a status or a blob. */
