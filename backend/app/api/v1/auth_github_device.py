@@ -8,7 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth_sessions import UserIdentity, read_user_identity
 from app.database import get_db
-from app.services.github_device_signin import DeviceProgress, poll_device_signin, start_device_signin
+from app.services.github_device_signin import (
+    DeviceProgress, SigninStartLimiter, poll_device_signin, start_device_signin,
+)
 from app.services.github_signin import SigninError
 from app.services.user_sessions import device_flow_enabled
 
@@ -23,6 +25,8 @@ def _require_device_flow(response: Response) -> None:
 
 
 router = APIRouter(prefix="/auth/github/device", dependencies=[Depends(_require_device_flow)])
+# #2280: GitHub asks for a poll every 5 seconds or more, about 12 a minute for one sign-in.
+_poll_limiter = SigninStartLimiter(per_minute=30, per_hour=600)
 
 
 class DeviceSession(BaseModel):
@@ -41,6 +45,10 @@ async def start(request: Request, db: Database) -> dict[str, str | int]:
 
 @router.post("/poll", responses={202: {"description": "GitHub authorization is still pending"}})
 async def poll(request: Request, response: Response, db: Database) -> DeviceSession | dict[str, str | int]:
+    try:
+        _poll_limiter.acquire(request.client.host if request.client is not None else "")
+    except SigninError as error:
+        raise HTTPException(error.status, detail=error.code, headers=_NO_STORE) from None
     # Parse without FastAPI's input-echoing validation response.
     try:
         payload = await request.json()

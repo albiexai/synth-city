@@ -1,7 +1,8 @@
 """Start and poll short-lived GitHub device authorizations."""
 
+import logging
 import re
-from asyncio import timeout
+from asyncio import CancelledError, ensure_future, shield, timeout
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -22,6 +23,7 @@ from app.services.github_offline import is_test_github_base
 from app.services.github_signin import SigninError, complete_signin
 from app.services.team_directors_service import serialize_policy_write
 
+logger = logging.getLogger(__name__)
 _HANDLE = re.compile(r"[A-Za-z0-9_-]{43}")
 _MAX_ATTEMPTS = 200
 _MAX_SECONDS = 2**31 - 1
@@ -49,7 +51,8 @@ class _StartBucket:
 class SigninStartLimiter:
     """Limit public sign-in starts per client address."""
 
-    def __init__(self):
+    def __init__(self, per_minute: int = 5, per_hour: int = 30):
+        self.per_minute, self.per_hour = per_minute, per_hour
         self.buckets: dict[str, _StartBucket] = {}
         self.last_pruned = 0.0
 
@@ -61,10 +64,10 @@ class SigninStartLimiter:
                 if now - bucket.updated_at < 3600
             }
             self.last_pruned = now
-        bucket = self.buckets.setdefault(address, _StartBucket(now))
+        bucket = self.buckets.setdefault(address, _StartBucket(now, self.per_minute, self.per_hour))
         elapsed = now - bucket.updated_at
-        bucket.minute = min(5, bucket.minute + elapsed * 5 / 60)
-        bucket.hour = min(30, bucket.hour + elapsed * 30 / 3600)
+        bucket.minute = min(self.per_minute, bucket.minute + elapsed * self.per_minute / 60)
+        bucket.hour = min(self.per_hour, bucket.hour + elapsed * self.per_hour / 3600)
         bucket.updated_at = now
         if bucket.minute < 1 or bucket.hour < 1:
             raise SigninError(429, "too_many_signin_attempts")
@@ -193,6 +196,14 @@ async def start_device_signin(db: AsyncSession, address: str) -> dict[str, str |
 
 
 async def _claim_poll(db: AsyncSession, handle_hash: str) -> tuple[str, int]:
+    # #2280: an unknown, used or expired handle is refused before the factory write lock is taken.
+    async with db.begin():
+        live = await db.scalar(select(SigninAttempt.id).where(
+            SigninAttempt.handle_sha256 == handle_hash, SigninAttempt.flow == "device",
+            SigninAttempt.consumed_at.is_(None), SigninAttempt.expires_at > _utc_now(),
+        ))
+    if live is None:
+        raise SigninError(400, "github_state_invalid")
     async with db.begin():
         await serialize_policy_write(db)
         attempt = await db.scalar(select(SigninAttempt).where(
@@ -274,4 +285,29 @@ async def poll_device_signin(
             await _settle_poll(db, handle_hash, reusable_code, interval)
         await _audit_refusal(db, error)
         raise
+    except Exception:
+        # #2280: any other failure settles the attempt too, so it is never left claimed until it expires.
+        await db.rollback()
+        async with db.begin():
+            await _settle_poll(db, handle_hash, reusable_code, interval)
+        raise
+    except CancelledError:
+        # #2280: GitHub may already have granted the code, so a cancelled poll ends the attempt.
+        # The cleanup finishes even if the task is cancelled again; the cancellation still propagates.
+        settling = ensure_future(_settle_cancelled_poll(db, handle_hash, interval))
+        while not settling.done():
+            try:
+                await shield(settling)
+            except CancelledError:
+                continue
+        raise
     return result
+
+
+async def _settle_cancelled_poll(db: AsyncSession, handle_hash: str, interval: int) -> None:
+    try:
+        await db.rollback()
+        async with db.begin():
+            await _settle_poll(db, handle_hash, None, interval)
+    except Exception:
+        logger.warning("Could not settle a cancelled device sign-in poll", exc_info=True)
