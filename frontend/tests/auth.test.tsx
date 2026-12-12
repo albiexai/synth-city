@@ -9,6 +9,8 @@ import { SignInPage } from '../src/features/auth/SignInPage'
 import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { subscribeRecent } from '../src/components/layout/recentPages'
+import { PRODUCT_STORAGE_KEYS } from '../src/lib/browserStorageMigration'
 import { apiClient, CredentialConflictError, endSession, getUserSession, isSigningOut, resetRequestTracking, revokeSession, SignedOutError, SIGNING_OUT_EVENT, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2088 (S2-d1): the web sign-in UI. GitHub and the backend are faked at fetch; nothing here reaches a network.
@@ -196,6 +198,11 @@ describe('the session gate and the header', () => {
   it('sign-out calls /auth/sign-out, clears storage and goes to /sign-in', async () => {
     setUserSession('sess-1')
     resetAuthState()
+    // #2284: the nav's open sections and recent pages belong to the person who leaves, so they go too.
+    localStorage.setItem(PRODUCT_STORAGE_KEYS.navOpen, JSON.stringify(['teams']))
+    localStorage.setItem(PRODUCT_STORAGE_KEYS.navRecent, JSON.stringify(['/teams']))
+    const recentsChanged = vi.fn()
+    const unsubscribe = subscribeRecent(recentsChanged)
     fakeBackend({ 'auth/status': ON, 'auth/me': { body: ME }, 'auth/sign-out': { status: 204 } })
     renderAt('/teams')
     const header = await screen.findByRole('group', { name: 'Signed in as mpatel, member' })
@@ -205,6 +212,22 @@ describe('the session gate and the header', () => {
     const signOut = calls.find((call) => call.path === 'auth/sign-out')!
     expect(signOut.method).toBe('POST')
     expect(signOut.headers['x-synth-city-user-session']).toBe('sess-1')
+    expect(getUserSession()).toBeNull()
+    expect(localStorage.getItem(PRODUCT_STORAGE_KEYS.navOpen)).toBeNull()
+    expect(localStorage.getItem(PRODUCT_STORAGE_KEYS.navRecent)).toBeNull()
+    expect(recentsChanged).toHaveBeenCalled()
+    unsubscribe()
+  })
+
+  // #2284: a failed /auth/me must not take the way out away from a stored session.
+  it('shows Sign out and ends the session when /auth/me fails', async () => {
+    setUserSession('sess-1')
+    resetAuthState()
+    fakeBackend({ 'auth/status': ON, 'auth/me': { status: 500, body: { detail: 'boom' } }, 'auth/sign-out': { status: 204 } })
+    renderAt('/teams')
+    await userEvent.click(await screen.findByRole('button', { name: 'Sign out' }))
+    await waitFor(() => expect(where()).toBe('/sign-in'))
+    expect(calls.some((call) => call.path === 'auth/sign-out')).toBe(true)
     expect(getUserSession()).toBeNull()
   })
 

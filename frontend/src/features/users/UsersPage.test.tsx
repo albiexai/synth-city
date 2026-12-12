@@ -235,6 +235,16 @@ it.each([
   expect(calls.some(({ path }) => path === 'users')).toBe(false)
 })
 
+// #2284: the denial names a member. While the role is not known yet, the page says it is loading and reads nothing.
+it.each(['session', 'emergency_key'] as const)('shows loading, not the denial, while the role is unknown (%s)', (mode) => {
+  Object.assign(auth, { mode, role: null })
+  const calls = serve()
+  show()
+  expect(screen.getByRole('status')).toBeVisible()
+  expect(screen.queryByText('Only admins can view Users.')).not.toBeInTheDocument()
+  expect(calls.some(({ path }) => path === 'users')).toBe(false)
+})
+
 it.each(['add', 'claim'] as const)('requires a new preview after an identity change (%s)', async (flow) => {
   auth.mode = flow === 'claim' ? 'emergency_key' : 'session'
   let previews = 0
