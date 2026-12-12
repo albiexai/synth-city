@@ -161,11 +161,13 @@ function AdminUsers({ emergency }: { emergency: boolean }) {
 
 export function UsersPage() {
   const { mode, role } = usePermissions()
-  if (role !== 'admin') {
-    return <section className="p-4 md:p-6">
-      <h1 className="text-2xl font-semibold">Users</h1>
-      <p className="mt-2 text-sm text-muted-foreground">Only admins can view Users.</p>
-    </section>
-  }
-  return <AdminUsers emergency={mode === 'emergency_key'} />
+  if (role === 'admin') return <AdminUsers emergency={mode === 'emergency_key'} />
+  // #2284: the denial names a known member. With a credential held and no role yet, the page is loading.
+  const unknown = role === null && (mode === 'session' || mode === 'emergency_key')
+  return <section className="p-4 md:p-6">
+    <h1 className="text-2xl font-semibold">Users</h1>
+    {unknown
+      ? <p role="status" className="mt-2 text-sm text-muted-foreground">Checking your access…</p>
+      : <p className="mt-2 text-sm text-muted-foreground">Only admins can view Users.</p>}
+  </section>
 }
