@@ -22,8 +22,8 @@ class TerminalGrant:
     issued_at: float
     target: str
     purpose: TerminalPurpose
-    # #2191: issued under the member rule, so the attach re-checks the pane's team-slot binding.
-    binding_required: bool = False
+    # A member grant carries its caller's identity for the attach-time team check.
+    member_user_id: int | None = None
 
 
 class TerminalTokenStore:
@@ -31,7 +31,7 @@ class TerminalTokenStore:
         self._ttl_seconds = ttl_seconds
         self._tokens: dict[str, TerminalGrant] = {}
 
-    def issue(self, target: str, purpose: TerminalPurpose, *, binding_required: bool = False) -> str:
+    def issue(self, target: str, purpose: TerminalPurpose, *, member_user_id: int | None = None) -> str:
         now = time.monotonic()
         self._tokens = {
             token: grant
@@ -39,7 +39,7 @@ class TerminalTokenStore:
             if now - grant.issued_at <= self._ttl_seconds
         }
         token = secrets.token_urlsafe(32)
-        self._tokens[token] = TerminalGrant(now, target, purpose, binding_required)
+        self._tokens[token] = TerminalGrant(now, target, purpose, member_user_id)
         return token
 
     def consume_grant(self, token: str, target: str, purpose: TerminalPurpose) -> TerminalGrant | None:

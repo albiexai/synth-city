@@ -657,6 +657,9 @@ async def test_readonly_ticket_needs_signin_when_on(bridge, purpose, read_client
     params = {"target": "deck:0.0", "purpose": purpose}
     assert refusal(await read_client.get(path, params=params)) == (401, "signin_required")
     _, _, member = await issue_session(user_store, "ticket-member")
+    if purpose == "readonly":
+        assert refusal(await read_client.get(path, params=params, headers=member)) == (403, "admin_required")
+        _, member = await watch.director_session()
     response = await read_client.get(path, params=params, headers=member)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
