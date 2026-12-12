@@ -1,8 +1,8 @@
 """#2191: who may open a bridge terminal when sign-in is on, and which pane it opens.
 
-Admins and the emergency key may watch any discovered agent session. A signed-in member or team Director may watch
-only a discovered session whose pane is bound to a current team slot. Every check fails closed: a missing, ambiguous
-or inconsistent fact refuses. Nothing here writes to the database.
+Admins and the emergency key may watch any discovered agent session. A signed-in member may watch a pane
+with a live slot binding to a team they direct. Preview, ticket issuance, and attach enforce that rule.
+Nothing here writes to the database.
 """
 
 import asyncio
@@ -75,19 +75,26 @@ async def _bound_slots(db: AsyncSession, pid: int, start: str) -> list[int]:
     )).scalars().all())
 
 
-async def attach_binding_ok(pane: DiscoveredPane) -> bool:
-    """Re-check a member's binding at attach on its own short-lived session, closed before the relay starts.
+async def _directs_bound_pane(db: AsyncSession, pane: DiscoveredPane, user_id: int) -> bool:
+    slot_id = await pane_slot_binding(db, pane)
+    director_id = await db.scalar(
+        select(TeamDirector.user_id)
+        .join(AgentTeamSlot, AgentTeamSlot.preset_id == TeamDirector.preset_id)
+        .where(AgentTeamSlot.id == slot_id, TeamDirector.user_id == user_id)
+    )
+    return director_id is not None
 
-    The attach route must not hold a request session: it would stay open, with its transaction, for the whole
-    terminal session (V2 finding 978)."""
+
+async def attach_member_authorized(pane: DiscoveredPane, user_id: int) -> bool:
+    """Check current pane authority in a database session closed before starting the relay."""
     from app import database
 
     async with database.AsyncSessionLocal() as db:
-        return await pane_slot_binding(db, pane) is not None
+        return await _directs_bound_pane(db, pane, user_id)
 
 
-async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: str) -> bool:
-    """Refuse a sign-in-on terminal ticket the caller may not have. Return whether attach must re-check the binding."""
+async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: str) -> int | None:
+    """Authorize a sign-in-on ticket and return the member identity to recheck at attach, if applicable."""
     # The read gate skips this inline-authority route, so authenticate the caller with the gate's own rules.
     from app.api.v1.read_authority import _authenticate_read
 
@@ -96,10 +103,10 @@ async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: 
     if pane is None:
         raise HTTPException(status_code=404, detail="session_not_found")
     if identity == "emergency_key" or (isinstance(identity, Principal) and identity.role == "admin"):
-        return False
-    if await pane_slot_binding(db, pane) is None:
+        return None
+    if not isinstance(identity, Principal) or not await _directs_bound_pane(db, pane, identity.user_id):
         raise HTTPException(status_code=403, detail={"code": "admin_required"})
-    return True
+    return identity.user_id
 
 
 async def require_preview_pane_id(target: str, request: Request) -> str:
@@ -114,13 +121,8 @@ async def require_preview_pane_id(target: str, request: Request) -> str:
             if pane is None:
                 raise HTTPException(status_code=404, detail="session_not_found")
             async with database.AsyncSessionLocal() as db:
-                slot_id = await pane_slot_binding(db, pane)
-                director_id = await db.scalar(
-                    select(TeamDirector.user_id)
-                    .join(AgentTeamSlot, AgentTeamSlot.preset_id == TeamDirector.preset_id)
-                    .where(AgentTeamSlot.id == slot_id, TeamDirector.user_id == identity.user_id)
-                )
-            if director_id is None:
+                allowed = await _directs_bound_pane(db, pane, identity.user_id)
+            if not allowed:
                 raise HTTPException(status_code=403, detail={"code": "admin_required"})
             return pane.pane_id
         if identity != "emergency_key" and not (isinstance(identity, Principal) and identity.role == "admin"):

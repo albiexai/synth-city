@@ -26,7 +26,7 @@ from app.api.v1.read_authority import authorize_attachment_ticket
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
 from app.services.agent_bridge.terminal_access import (
-    attach_binding_ok,
+    attach_member_authorized,
     authorize_terminal_ticket,
     discovered_pane,
     require_preview_pane_id,
@@ -329,14 +329,14 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
-    binding_required = False
+    member_user_id = None
     if signin_enabled():
         if purpose == "attachment":
             await authorize_attachment_ticket(request)
         else:
-            binding_required = await authorize_terminal_ticket(request, db, target)
+            member_user_id = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
-    return {"token": _terminal_tokens.issue(target, purpose, binding_required=binding_required)}
+    return {"token": _terminal_tokens.issue(target, purpose, member_user_id=member_user_id)}
 
 
 def _is_same_origin_host(origin: str, request_host: str) -> bool:
@@ -387,13 +387,12 @@ async def session_terminal(
 
     attach_target = None
     if signin_enabled():
-        # #2191: with sign-in on, every attach re-checks discovery and, for a member's ticket, the team-slot binding,
-        # then attaches by the discovered pane id.
+        # With sign-in on, attach uses the current discovered pane after checking a member's team authority.
         pane = discovered_pane(target)
         if pane is None:
             await websocket.close(code=4404, reason="Session not found")
             return
-        if grant.binding_required and not await attach_binding_ok(pane):
+        if grant.member_user_id is not None and not await attach_member_authorized(pane, grant.member_user_id):
             await websocket.close(code=4403, reason="Admin required")
             return
         attach_target = pane.pane_id
