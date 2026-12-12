@@ -26,7 +26,9 @@ If you see **This GitHub account is not admitted**, ask an admin to add the acco
 
 ### Session expiry and sign-out
 
-An idle session expires after 12 hours by default. The factory can change the idle limit with `USER_SESSION_IDLE_MINUTES`, with a minimum of 15 minutes. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes before the configured idle limit. The absolute limit runs from sign-in even while you are active. It defaults to seven days, can be changed with `USER_SESSION_MAX_HOURS`, and is capped at 24 hours for a device session.
+An idle session expires after 12 hours by default. The factory can change the idle limit with `USER_SESSION_IDLE_MINUTES`, with a minimum of 15 minutes. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes before the configured idle limit.
+
+The absolute limit runs from sign-in, even while you are active. It defaults to seven days and can be changed with `USER_SESSION_MAX_HOURS`. A device session is capped at 24 hours.
 
 Select **Sign out** in the header to clear the tab and revoke the session on the server. If the server cannot be reached, the tab still signs out and the remaining server session expires under its normal limits. If Synth City detects that your session expired or was revoked while you were working, it sends you to sign-in and offers to return you to that page after sign-in.
 
@@ -42,7 +44,7 @@ Select **Sign out** in the header to clear the tab and revoke the session on the
 
 ## Who can do what with sign-in on
 
-In this table, the two member columns describe a person with the factory role **member**. A member of the team means a current Director of the target team. A member of another team can direct that other team. The admin column assumes a personal admin session. The emergency key has bootstrap admin and Director authority for every team.
+In this table, both member columns describe a person with the factory role **member**. **Member who directs this team** means a current Director of the target team. **Member who directs another team** means a Director of a different team. The admin column assumes a personal admin session. The emergency key has bootstrap admin and Director authority for every team.
 
 | Scenario | Admin | Member who directs this team | Member who directs another team | Anonymous |
 | --- | --- | --- | --- | --- |
@@ -87,7 +89,14 @@ An unrecorded actor without a Supervisor binding is refused when it tries to sen
 
 ## The emergency operator key
 
-Use the emergency key for initial setup, the bootstrap claim, or when GitHub is unavailable and an authorized operator needs access. It acts as the bootstrap admin and is audited as emergency-key activity. The browser header indicates emergency-key mode. **Forget key** clears it from that tab. Forgetting the key is a browser-only operation with no audit event. A successful GitHub sign-in also clears the key in the tab. Browser requests use the session or the key as their user credential.
+Use the emergency key for initial setup, the bootstrap claim, or when GitHub is unavailable and an authorized operator needs access. It acts as the bootstrap admin and is audited as emergency-key activity.
+
+In the browser:
+
+- The header indicates emergency-key mode.
+- **Forget key** clears the key from that tab. Forgetting the key is a browser-only operation with no audit event.
+- A successful GitHub sign-in also clears the key in the tab.
+- Browser requests use the session or the key as their user credential.
 
 ## Refusals and what to do
 
