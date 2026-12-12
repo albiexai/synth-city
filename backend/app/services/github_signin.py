@@ -87,9 +87,15 @@ def verify_web_state(state: str, verifier: str) -> int:
 
 async def consume_web_state(db: AsyncSession, state: str, expires: int) -> None:
     """#2280: a verified web state completes at most one sign-in; a replay is refused before any GitHub call."""
-    now = datetime.now(UTC).replace(tzinfo=None)
     try:
         async with db.begin():
+            # Read the clock under the factory lock and refuse an expired state here, so the
+            # cleanup below only removes consumptions that no later request can still use.
+            await serialize_policy_write(db)
+            now = datetime.now(UTC)
+            if now.timestamp() >= expires:
+                raise SigninError(400, "github_state_invalid")
+            now = now.replace(tzinfo=None)
             await db.execute(delete(SigninAttempt).where(SigninAttempt.expires_at <= now))
             db.add(SigninAttempt(
                 handle_sha256=hashlib.sha256(state.encode()).hexdigest(), flow="web", created_at=now,

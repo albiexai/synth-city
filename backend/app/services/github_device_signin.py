@@ -1,7 +1,8 @@
 """Start and poll short-lived GitHub device authorizations."""
 
+import logging
 import re
-from asyncio import timeout
+from asyncio import CancelledError, ensure_future, shield, timeout
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -22,6 +23,7 @@ from app.services.github_offline import is_test_github_base
 from app.services.github_signin import SigninError, complete_signin
 from app.services.team_directors_service import serialize_policy_write
 
+logger = logging.getLogger(__name__)
 _HANDLE = re.compile(r"[A-Za-z0-9_-]{43}")
 _MAX_ATTEMPTS = 200
 _MAX_SECONDS = 2**31 - 1
@@ -289,4 +291,23 @@ async def poll_device_signin(
         async with db.begin():
             await _settle_poll(db, handle_hash, reusable_code, interval)
         raise
+    except CancelledError:
+        # #2280: GitHub may already have granted the code, so a cancelled poll ends the attempt.
+        # The cleanup finishes even if the task is cancelled again; the cancellation still propagates.
+        settling = ensure_future(_settle_cancelled_poll(db, handle_hash, interval))
+        while not settling.done():
+            try:
+                await shield(settling)
+            except CancelledError:
+                continue
+        raise
     return result
+
+
+async def _settle_cancelled_poll(db: AsyncSession, handle_hash: str, interval: int) -> None:
+    try:
+        await db.rollback()
+        async with db.begin():
+            await _settle_poll(db, handle_hash, None, interval)
+    except Exception:
+        logger.warning("Could not settle a cancelled device sign-in poll", exc_info=True)

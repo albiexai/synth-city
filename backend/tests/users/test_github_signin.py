@@ -5,15 +5,16 @@ import logging
 import sqlite3
 from base64 import urlsafe_b64encode
 from itertools import count
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from time import time as real_time
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 from app.api.v1 import auth_github, auth_github_device
 from app.api.v1.router import router
@@ -624,6 +625,97 @@ async def test_device_poll_settles_the_attempt_after_an_unexpected_error(device,
     assert ("POST", "/login/oauth/access_token") in provider.calls
 
 
+async def assert_cancelled_attempt_settled(client, store, handle):
+    async with store() as db:
+        attempt = await db.scalar(select(SigninAttempt))
+        assert attempt.device_code is None and attempt.consumed_at is not None
+    await advance_device_poll(store)
+    assert refusal(await device_poll(client, handle)) == (400, "github_state_invalid")
+
+
+@pytest.mark.asyncio
+async def test_device_poll_cancelled_at_github_ends_the_attempt_and_frees_capacity(device, user_store):  # noqa: F811
+    # #2280: GitHub may have granted the code, so a cancelled poll ends the attempt and stops counting toward the cap.
+    client, provider = device
+    provider.exchange_body = {"error": "authorization_pending"}
+    handle = (await device_start(client))["handle"]
+    now = github_device_signin._utc_now()
+    async with user_store.begin() as db:
+        for index in range(github_device_signin._MAX_ATTEMPTS - 1):
+            db.add(SigninAttempt(
+                handle_sha256=sha256(f"live-{index}".encode()).hexdigest(), flow="device",
+                created_at=now, expires_at=now + timedelta(minutes=15),
+            ))
+    provider.pause_poll = True
+    async with user_store() as db:
+        poll = asyncio.create_task(github_device_signin.poll_device_signin(db, handle, None))
+        await asyncio.wait_for(provider.entered.wait(), 5)
+        poll.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await poll
+    async with user_store() as db:
+        attempt = await db.scalar(select(SigninAttempt).where(
+            SigninAttempt.handle_sha256 == sha256(handle.encode()).hexdigest(),
+        ))
+        assert attempt.device_code is None and attempt.consumed_at is not None
+    assert (await client.post(DEVICE_START)).status_code == 200
+    await advance_device_poll(user_store)
+    assert refusal(await device_poll(client, handle)) == (400, "github_state_invalid")
+    assert provider.calls.count(("POST", "/login/oauth/access_token")) == 1
+
+
+@pytest.mark.asyncio
+async def test_device_poll_cancelled_after_the_token_ends_the_attempt(device, user_store, monkeypatch):  # noqa: F811
+    client, provider = device
+    handle = (await device_start(client))["handle"]
+    admitting = asyncio.Event()
+
+    async def stalled_admission(*_args):
+        admitting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(github_device_signin, "complete_signin", stalled_admission)
+    async with user_store() as db:
+        poll = asyncio.create_task(github_device_signin.poll_device_signin(db, handle, None))
+        await asyncio.wait_for(admitting.wait(), 5)
+        poll.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await poll
+    await assert_cancelled_attempt_settled(client, user_store, handle)
+
+
+@pytest.mark.asyncio
+async def test_device_poll_settlement_survives_a_second_cancellation(device, user_store, monkeypatch):  # noqa: F811
+    client, provider = device
+    provider.exchange_body = {"error": "authorization_pending"}
+    handle = (await device_start(client))["handle"]
+    settling, release, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_settle = github_device_signin._settle_poll
+
+    async def slow_settle(*args):
+        settling.set()
+        await release.wait()
+        result = await real_settle(*args)
+        settled.set()
+        return result
+
+    monkeypatch.setattr(github_device_signin, "_settle_poll", slow_settle)
+    provider.pause_poll = True
+    async with user_store() as db:
+        poll = asyncio.create_task(github_device_signin.poll_device_signin(db, handle, None))
+        await asyncio.wait_for(provider.entered.wait(), 5)
+        poll.cancel()
+        await asyncio.wait_for(settling.wait(), 5)
+        poll.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(poll, 5)
+        await asyncio.wait_for(settled.wait(), 5)
+    monkeypatch.setattr(github_device_signin, "_settle_poll", real_settle)
+    await assert_cancelled_attempt_settled(client, user_store, handle)
+
+
 @pytest.mark.asyncio
 async def test_device_factory_limit_counts_reservations_and_sweeps_expiry(device, user_store):
     client, provider = device
@@ -802,6 +894,47 @@ async def test_state_single_use(web, user_store):
     async with user_store() as db:
         assert len((await db.scalars(select(UserSession.id))).all()) == 2
         assert await db.scalar(select(FactoryAuditEvent.id).where(FactoryAuditEvent.action_outcome == "rejected")) is None
+
+
+@pytest.mark.asyncio
+async def test_state_cannot_be_consumed_after_expiry_even_if_verified_before(web, user_store, monkeypatch):  # noqa: F811
+    # #2280: a state verified just before expiry but consumed after it is refused, including a replay whose
+    # recorded use another request's cleanup removed while it waited for the lock, so one state exchanges once.
+    client, provider = web
+    await seed_pinned(user_store)
+    clock = [float(int(real_time()))]
+
+    class FakeClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(clock[0], tz)
+
+    monkeypatch.setattr(github_signin, "time", lambda: clock[0])
+    monkeypatch.setattr(github_signin, "datetime", FakeClock)
+    real_lock = github_signin.serialize_policy_write
+    expiry_during_lock = []
+
+    async def lock_after_expiry(db):
+        # Another request's cleanup commits after expiry while this consumption waits for the lock.
+        if expiry_during_lock:
+            clock[0] = expiry_during_lock.pop()
+            async with user_store.begin() as other:
+                await other.execute(delete(SigninAttempt).where(
+                    SigninAttempt.expires_at <= datetime.fromtimestamp(clock[0], UTC).replace(tzinfo=None),
+                ))
+        await real_lock(db)
+
+    monkeypatch.setattr(github_signin, "serialize_policy_write", lock_after_expiry)
+    used, fresh = (await start(client))["state"], (await start(client))["state"]
+    expires = clock[0] + github_signin._STATE_TTL_SECONDS
+    assert (await complete(client, used)).status_code == 200
+    exchanges = provider.calls.count(("POST", "/login/oauth/access_token"))
+    for state in (used, fresh):
+        clock[0] = expires - 1
+        expiry_during_lock.append(expires + 1)
+        assert refusal(await complete(client, state, code="synthetic-late-code")) == (400, "github_state_invalid")
+        assert not expiry_during_lock
+    assert provider.calls.count(("POST", "/login/oauth/access_token")) == exchanges
 
 
 @pytest.mark.asyncio
