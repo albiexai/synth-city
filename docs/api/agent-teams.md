@@ -13,7 +13,7 @@ When GitHub sign-in is configured, send the signed-in user session in `X-Synth-C
 
 With sign-in off, the reads in this table keep their legacy access without a user session. User, Admin, and Team Director writes use the operator key. The eligible Mail paths for planning and retry remain available in either mode.
 
-A current Agent Mail session uses `X-Synth-City-Session-Token`. With sign-in on, the preset list and team summary also accept a current team-bound Mail session or a bearer credential for an external actor bound as the team's Supervisor. For either agent credential, the preset list is filtered to the caller's team or teams. The target summary and its optional scope or work item filters must belong to a team the agent can read.
+A current Agent Mail session uses `X-Synth-City-Session-Token`. With sign-in on, the preset list and team summary also accept a current team-bound Mail session or a bearer credential for an external actor bound as the team's Supervisor. For either agent credential, the preset list is filtered to the caller's team or teams. The agent must have access to the team named by `preset_id`. Each supplied `scope_id` or `work_item_id` in the summary request must resolve to that same team.
 
 Current Mail sessions sent to a human-only write receive 403 `director_action_not_via_mail`, recorded with `via = mail_tool`. Where an action requires typed confirmation, send the exact action or setting name in `confirm`.
 
@@ -413,7 +413,7 @@ After launch, agents register through Agent Mail and receive team-slot role and 
 
 ## Operator delivery policy and maintenance routes
 
-These routes need the operator token. They are generic references; IDs in paths are placeholders. They grant no authority beyond each route's own checks and do not restart work, acknowledge Mail, reset budgets, merge or accept a milestone.
+With sign-in on, updating delivery policy requires a Director of the target team, and reading delivery policy history requires a factory admin. The operator key also works on those routes and is required with sign-in off. See the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination) for the other maintenance routes. IDs in paths are placeholders. They grant no authority beyond each route's own checks and do not restart work, acknowledge Mail, reset budgets, merge or accept a milestone.
 
 ### Delivery policy
 
@@ -490,7 +490,7 @@ An increase requires `"confirm": "safety_bounds"`. The API returns `director_con
 
 ### Activation, workspace, coordination and recovery routes
 
-These routes need the operator token, unless a row says otherwise.
+With sign-in on, activation readiness and workspace readiness require a factory admin. These reads also accept the operator key, which is required with sign-in off. For each write below, see its entry in the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination). The operator key remains available on the operator routes, and the separate Leader recovery routes retain their Mail authority.
 
 | Route | Behavior |
 | --- | --- |
