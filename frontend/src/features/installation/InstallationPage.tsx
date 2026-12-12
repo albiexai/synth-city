@@ -73,12 +73,14 @@ export function InstallationPage() {
   // stored session can be a member, so with one the page waits until who it is is known before it reads.
   const member = permissions.mode === 'session' && permissions.role === 'member'
   const access = useTeamAction('settings')
-  const { session, known, credential: heldCredential } = useAuthState()
+  const { session, known, credential: heldCredential, statusFailed, identityReadFinished } = useAuthState()
   // #2285: `known` falls to false at every auth refresh round (a focus, a 403, a users write). Reading on that flag blanked
-  // the page and closed the open fix. Who it is stays known for the credential it was read for; another credential waits.
+  // the page and closed the open fix. Who it is stays settled for the credential it was read for; another credential waits.
+  // A read that ended in an error settles it too, and a failed status read does not hold the page: unknown is not denied,
+  // so the server answers the checks read (#2221).
   const [knownFor, setKnownFor] = useState<string | null | undefined>(undefined)
-  if (known && knownFor !== heldCredential) setKnownFor(heldCredential)
-  const reading = !member && !(session && knownFor !== heldCredential)
+  if ((known || identityReadFinished) && knownFor !== heldCredential) setKnownFor(heldCredential)
+  const reading = !member && !(session && !statusFailed && knownFor !== heldCredential)
   const checks = useObservation<InstallationChecks>(reading ? 'installation/checks' : null)
   const settings = useObservation<InstallationSettings>(reading && tab === 'settings' ? 'installation/settings' : null)
   const [busy, setBusy] = useState(false)
