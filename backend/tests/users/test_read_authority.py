@@ -582,6 +582,15 @@ async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(
         ("POST", f"{API}/auth/github/device/start"),
         ("POST", f"{API}/auth/github/device/poll"),
     }
+    native_fallbacks = {
+        f"{API}/agent-mail/hooks/{path}": {"hookSpecificOutput": {
+            "hookEventName": event, "additionalContext": "Check your Albiex Synth City inbox.",
+        }}
+        for path, event in (("session-start", "SessionStart"), ("user-prompt-submit", "UserPromptSubmit"))
+    }
+    native_fallbacks.update({f"{API}/agent-mail/hooks/{path}": {}
+                             for path in ("session-end", "input-wait", "post-tool-use")})
+    native_fallbacks[f"{API}/agent-mail/hooks/pre-tool-use"] = {"guard": "allow"}
     reads = {"GET", "HEAD", "OPTIONS", "WEBSOCKET"}
     register = f"{API}/agent-mail/agent/register"
     registration = {"source": "mcp", "provider": "codex-cli", "session_key": "mcp:anonymous-fixture",
@@ -595,6 +604,9 @@ async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(
                 continue
             url = re.sub(r"\{[^}]+\}", "0", path)
             response = await read_client.request(method, url, json=registration if path == register else {})
+            if path in native_fallbacks:
+                assert (response.status_code, response.json()) == (200, native_fallbacks[path]), (method, path)
+                continue
             assert 400 <= response.status_code < 500, (method, path, response.status_code)
         await _assert_web_completion_checks(read_client, monkeypatch)
         await _assert_web_start_checks(read_client, monkeypatch)
