@@ -176,10 +176,7 @@ async def create_user(
     display_name: str, role: str, profile: GithubUserProfile | None = None,
 ) -> FactoryUser:
     await serialize_policy_write(db)
-    login_conflict = _active_login(github_login)
-    if profile is None:
-        login_conflict = or_(login_conflict, FactoryUser.github_login == github_login)
-    if await db.scalar(select(FactoryUser.id).where(login_conflict).limit(1)) is not None:
+    if await db.scalar(select(FactoryUser.id).where(_active_login(github_login)).limit(1)) is not None:
         raise UserPolicyError(409, "user_exists")
 
     user = None

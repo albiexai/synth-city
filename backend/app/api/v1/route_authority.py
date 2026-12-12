@@ -32,6 +32,7 @@ class Authority:
     inline: bool = False
     allow_admin_without_directorship: bool = False
     allow_user_session: bool = False
+    allow_mail_session: bool = False
 
 
 _SETTINGS = Authority("settings")
@@ -444,7 +445,8 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "agent_or_team_director", (("pane", "target"),), reason="authorized by an attachment ticket issued to the principal", inline=True,
     ),
     ("POST", "/agent-bridge/sessions/{target}/attachments/{attachment_id}/paste"): Authority(
-        "admin", (("pane", "target"),),
+        "admin", (("pane", "target"),), allow_mail_session=True,
+        reason="Requires an attachment ticket and limits MCP sessions to their own live pane.",
     ),
     ("DELETE", "/agent-bridge/sessions/{target}/attachments/{attachment_id}"): Authority(
         "agent_or_team_director", (("pane", "target"),), reason="authorized by an attachment ticket issued to the principal", inline=True,

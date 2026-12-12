@@ -394,8 +394,13 @@ async def test_actor_rotation_rolls_back_if_audit_write_fails(client, monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_external_actor_registration_and_auth(client, db):
-    await _member(db, "repo-alpha", "alpha")
+@pytest.mark.parametrize("signin", [False, True], ids=["sign-in-off", "sign-in-on"])
+async def test_external_actor_registration_and_auth(client, db, monkeypatch, signin):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin else "")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
+    monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    member = await _member(db, "repo-alpha", "alpha")
     token, actor = await _actor_token(client)
 
     assert actor["display_name"] == "OpenClaw"
@@ -405,7 +410,7 @@ async def test_external_actor_registration_and_auth(client, db):
 
     resp = await client.get(MEMBERS_PATH, headers=_auth(token))
     assert resp.status_code == 200
-    assert resp.json()["members"] == []
+    assert [entry["id"] for entry in resp.json()["members"]] == ([] if signin else [member.id])
 
     me = await client.get("/api/v1/external/agent-mail/actors/me", headers=_auth(token))
     assert me.status_code == 200
@@ -414,7 +419,8 @@ async def test_external_actor_registration_and_auth(client, db):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_external_actor_roster_follows_current_team_bindings(client, db):
+async def test_external_actor_roster_follows_current_team_bindings(client, db, monkeypatch):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "")
     first = AgentTeamPreset(name="First roster team")
     second = AgentTeamPreset(name="Second roster team")
     db.add_all([first, second])
@@ -433,6 +439,10 @@ async def test_external_actor_roster_follows_current_team_bindings(client, db):
     token, actor = await _actor_token(client)
 
     await _bind_roster_actor(client, first.id, actor["id"])
+    # A current binding restricts this roster even if its historical flag is missing.
+    actor_row = await db.get(MailExternalActor, actor["id"])
+    actor_row.was_bound_as_supervisor = False
+    await db.commit()
     response = await client.get(MEMBERS_PATH, headers=_auth(token))
     assert response.status_code == 200
     visible = response.json()["members"]
@@ -451,6 +461,11 @@ async def test_external_actor_roster_follows_current_team_bindings(client, db):
     response = await client.get(MEMBERS_PATH, headers=_auth(token))
     assert response.status_code == 200
     assert [member["id"] for member in response.json()["members"]] == [second_member.id]
+
+    await _bind_roster_actor(client, second.id, None)
+    response = await client.get(MEMBERS_PATH, headers=_auth(token))
+    assert response.status_code == 200
+    assert response.json()["members"] == []
 
     operator_roster = await client.get("/api/v1/agent-mail/team?sync=false", headers=DIRECTOR_HEADERS)
     assert operator_roster.status_code == 200
