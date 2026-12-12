@@ -564,7 +564,7 @@ async def test_device_start_limits_minute_and_hour_per_address(device, user_stor
 
 
 @pytest.mark.asyncio
-async def test_device_poll_limit_allows_normal_polling_and_refuses_a_burst(device, user_store, monkeypatch):
+async def test_device_poll_limit_allows_normal_polling_and_refuses_a_burst(device, user_store, monkeypatch):  # noqa: F811
     # #2280: polling at GitHub's 5-second interval for 10 minutes stays under the per-address limit;
     # a burst does not.
     client, provider = device
@@ -585,7 +585,7 @@ async def test_device_poll_limit_allows_normal_polling_and_refuses_a_burst(devic
 
 
 @pytest.mark.asyncio
-async def test_device_poll_refuses_an_unknown_handle_before_the_write_lock(device, user_store, monkeypatch):
+async def test_device_poll_refuses_an_unknown_handle_before_the_write_lock(device, user_store, monkeypatch):  # noqa: F811
     # #2280: an unknown, used or expired handle never takes the factory write lock.
     client, provider = device
     handle = (await device_start(client))["handle"]
@@ -602,7 +602,7 @@ async def test_device_poll_refuses_an_unknown_handle_before_the_write_lock(devic
 
 
 @pytest.mark.asyncio
-async def test_device_poll_settles_the_attempt_after_an_unexpected_error(device, user_store, monkeypatch):
+async def test_device_poll_settles_the_attempt_after_an_unexpected_error(device, user_store, monkeypatch):  # noqa: F811
     # #2280: an error that is not a sign-in refusal still settles the claim, so the next poll proceeds.
     client, provider = device
     provider.exchange_body = {"error": "authorization_pending"}
@@ -815,7 +815,7 @@ async def test_state_expired(web, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_state_and_verifier_are_validated_before_exchange(web, user_store):
+async def test_state_and_verifier_are_validated_before_exchange(web, user_store):  # noqa: F811
     client, provider = web
     state = (await start(client))["state"]
     prefix, signature = state.split(".")
@@ -829,7 +829,7 @@ async def test_state_and_verifier_are_validated_before_exchange(web, user_store)
 
 
 @pytest.mark.asyncio
-async def test_web_complete_is_rate_limited_per_address_before_any_work(web, user_store, monkeypatch):
+async def test_web_complete_is_rate_limited_per_address_before_any_work(web, user_store, monkeypatch):  # noqa: F811
     # #2280: the anonymous completion endpoint shares the start limiter's budget per address.
     client, provider = web
     tick = 60.0
