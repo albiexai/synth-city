@@ -137,8 +137,26 @@ async def test_signin_session_start_shows_only_verified_team(client, db, signin_
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_signin_unbound_hooks_return_mail_free_fallbacks(client, db, signin_config, monkeypatch):
+@pytest.mark.parametrize("with_capability", [False, True], ids=["tokenless", "with-capability"])
+async def test_signin_unbound_hooks_return_mail_free_fallbacks(
+    client, db, signin_config, bound_hook_session, monkeypatch, with_capability,
+):
     monkeypatch.setattr(agent_mail, "resolve_request_pane", lambda request: None)
+    headers = {}
+    expected_sessions = []
+    if with_capability:
+        db.add(bound_hook_session)
+        await db.commit()
+        token = await agent_mail_service.ensure_capability_token(db, bound_hook_session)
+        assert token is not None
+        headers["X-Synth-City-Session-Token"] = token
+        expected_sessions.append(bound_hook_session)
+
+        async def unexpected_capability_lookup(*args):
+            pytest.fail("A native hook consulted capability auth without a verified pane")
+
+        monkeypatch.setattr(agent_mail, "_content_hook_session", unexpected_capability_lookup)
+
     payload = {"session_id": "unbound-fixture", "cwd": "/fixture", "tool_name": "Edit", "team_slot_id": 1}
     for hook, expected in (
         ("session-start", _inbox_reminder("SessionStart")),
@@ -148,10 +166,10 @@ async def test_signin_unbound_hooks_return_mail_free_fallbacks(client, db, signi
         ("input-wait", {}),
         ("post-tool-use", {}),
     ):
-        response = await client.post(f"/api/v1/agent-mail/hooks/{hook}", json=payload)
+        response = await client.post(f"/api/v1/agent-mail/hooks/{hook}", json=payload, headers=headers)
         assert (response.status_code, response.json()) == (200, expected)
-    assert (await db.scalars(select(MailAgentSession))).all() == []
-    assert (await db.scalars(select(MailTeamMember))).all() == []
+    assert (await db.scalars(select(MailAgentSession))).all() == expected_sessions
+    assert (await db.scalars(select(MailTeamMember.id))).all() == [bound_hook_session.member_id]
 
 
 def _hook_row(mcp, key, **values):
