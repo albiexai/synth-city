@@ -10,11 +10,12 @@ from time import time
 from urllib.parse import urlencode
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import DEFAULT_GITHUB_API_BASE_URL, settings
-from app.models.database import FactoryUser
+from app.models.database import FactoryUser, SigninAttempt
 from app.services.factory_audit_service import record_event
 from app.services.github_client import GithubClient, GithubClientResponseError, GithubUserProfile, github_client
 from app.services.github_offline import github_signin_http_client as github_http_client
@@ -68,7 +69,7 @@ def start_web_signin(nonce: str, challenge: str, select_account: bool) -> dict[s
     return {"authorize_url": f"{authorize}?{urlencode(params)}", "state": state}
 
 
-def verify_web_state(state: str, verifier: str) -> None:
+def verify_web_state(state: str, verifier: str) -> int:
     payload, _, signature = state.partition(".")
     if (
         not _STATE_PAYLOAD.fullmatch(payload) or not _CHALLENGE.fullmatch(signature)
@@ -81,6 +82,21 @@ def verify_web_state(state: str, verifier: str) -> None:
         challenge, _base64url(hashlib.sha256(verifier.encode()).digest()),
     ):
         raise SigninError(400, "github_state_invalid")
+    return int(expires)
+
+
+async def consume_web_state(db: AsyncSession, state: str, expires: int) -> None:
+    """#2280: a verified web state completes at most one sign-in; a replay is refused before any GitHub call."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    try:
+        async with db.begin():
+            await db.execute(delete(SigninAttempt).where(SigninAttempt.expires_at <= now))
+            db.add(SigninAttempt(
+                handle_sha256=hashlib.sha256(state.encode()).hexdigest(), flow="web", created_at=now,
+                consumed_at=now, expires_at=datetime.fromtimestamp(expires, UTC).replace(tzinfo=None),
+            ))
+    except IntegrityError:
+        raise SigninError(400, "github_state_invalid") from None
 
 
 async def exchange_web_code(code: str, verifier: str) -> str:
