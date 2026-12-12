@@ -3,12 +3,13 @@
 import logging
 import re
 from asyncio import CancelledError, ensure_future, shield, timeout
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from secrets import token_urlsafe
 from time import monotonic
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -278,36 +279,49 @@ async def poll_device_signin(
             raise SigninError(400, "github_state_invalid")
         await db.commit()
     except SigninError as error:
-        await db.rollback()
         if error.github_error in _TERMINAL_ERRORS:
             reusable_code = None
-        async with db.begin():
-            await _settle_poll(db, handle_hash, reusable_code, interval)
-        await _audit_refusal(db, error)
+        await _finish_settlement(_settle_failed_poll(db, handle_hash, reusable_code, interval, error))
         raise
     except Exception:
         # #2280: any other failure settles the attempt too, so it is never left claimed until it expires.
-        await db.rollback()
-        async with db.begin():
-            await _settle_poll(db, handle_hash, reusable_code, interval)
+        await _finish_settlement(_settle_failed_poll(db, handle_hash, reusable_code, interval))
         raise
     except CancelledError:
         # #2280: GitHub may already have granted the code, so a cancelled poll ends the attempt.
-        # The cleanup finishes even if the task is cancelled again; the cancellation still propagates.
-        settling = ensure_future(_settle_cancelled_poll(db, handle_hash, interval))
-        while not settling.done():
-            try:
-                await shield(settling)
-            except CancelledError:
-                continue
+        await _finish_settlement(_settle_cancelled_poll(db, handle_hash, interval))
         raise
     return result
 
 
+async def _finish_settlement(settlement: Coroutine[Any, Any, None]) -> None:
+    # #2297: a settlement finishes even if the task is cancelled meanwhile; the cancellation
+    # then propagates, so a failed or cancelled poll never leaves its attempt claimed.
+    settling = ensure_future(settlement)
+    cancelled = False
+    while not settling.done():
+        try:
+            await shield(settling)
+        except CancelledError:
+            cancelled = True
+    if cancelled:
+        raise CancelledError
+    settling.result()
+
+
+async def _settle_failed_poll(
+    db: AsyncSession, handle_hash: str, device_code: str | None, interval: int,
+    refusal: SigninError | None = None,
+) -> None:
+    await db.rollback()
+    async with db.begin():
+        await _settle_poll(db, handle_hash, device_code, interval)
+    if refusal is not None:
+        await _audit_refusal(db, refusal)
+
+
 async def _settle_cancelled_poll(db: AsyncSession, handle_hash: str, interval: int) -> None:
     try:
-        await db.rollback()
-        async with db.begin():
-            await _settle_poll(db, handle_hash, None, interval)
+        await _settle_failed_poll(db, handle_hash, None, interval)
     except Exception:
         logger.warning("Could not settle a cancelled device sign-in poll", exc_info=True)
