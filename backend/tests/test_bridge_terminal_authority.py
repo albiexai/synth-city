@@ -19,7 +19,7 @@ from app.main import app
 from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.cc_bridge import router as cc_bridge
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember, TeamDirector,
 )
 from app.services.agent_bridge import discovery, spawn
 from app.services.user_sessions import signin_enabled
@@ -376,24 +376,30 @@ async def test_relay_echoes_validated_websocket_subprotocol_before_starting_pty(
 
 
 @pytest.fixture
-def fake_panes(monkeypatch):
-    """#2186: discovery lists one agent pane; capture records every target it is called with. No tmux runs."""
+def preview_captures(monkeypatch):
+    """Record preview captures and return synthetic content."""
     captured = []
 
     def capture(target):
         captured.append(target)
         return f"screen of {target}"
 
-    monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [{"tmux_target": "deck:0.0", "pane_id": "%3"}])
     monkeypatch.setattr(agent_bridge, "capture_pane_preview", capture)
     monkeypatch.setattr(cc_bridge, "capture_pane_preview", capture)
     return captured
 
 
-async def _preview(namespace: str, target: str):
+@pytest.fixture
+def fake_panes(monkeypatch, preview_captures):
+    """Discover one synthetic pane for the sign-in-off preview tests."""
+    monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [{"tmux_target": "deck:0.0", "pane_id": "%3"}])
+    return preview_captures
+
+
+async def _preview(namespace: str, target: str, *, headers=None):
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.get(f"/api/v1/{namespace}/sessions/{quote(target, safe='')}/preview")
+        return await client.get(f"/api/v1/{namespace}/sessions/{quote(target, safe='')}/preview", headers=headers)
 
 
 @pytest.mark.invariant
@@ -409,7 +415,9 @@ async def test_preview_refuses_undiscovered_target(namespace, fake_panes):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_preview_allows_discovered_session(namespace, fake_panes):
+async def test_preview_allows_discovered_session(namespace, fake_panes, monkeypatch):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "")
+    assert not signin_enabled()
     response = await _preview(namespace, "deck:0.0")
     assert response.status_code == 200
     assert response.json() == {"target": "deck:0.0", "content": "screen of %3"}
@@ -619,6 +627,53 @@ async def _director(user_store):
     async with user_store.begin() as db:
         await seed_directed_team(db, await db.get(FactoryUser, user_id), name="Director team")
     return headers
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("binding", ["unbound", "another_team"])
+async def test_preview_refuses_members_without_access_to_bound_team(namespace, binding, watch, user_store, monkeypatch):
+    def fail_before_capture(_pane_id):
+        pytest.fail("A refused preview reached the capture boundary.")
+
+    monkeypatch.setattr(agent_bridge, "capture_pane_preview", fail_before_capture)
+    monkeypatch.setattr(cc_bridge, "capture_pane_preview", fail_before_capture)
+    user_id, _, headers = await issue_session(user_store, "preview-member")
+    async with user_store.begin() as db:
+        if binding == "unbound":
+            db.add(TeamDirector(preset_id=watch.team_id, user_id=user_id))
+        else:
+            await seed_directed_team(db, await db.get(FactoryUser, user_id))
+            other_director = await seed_user(db, "watched-team-director")
+            db.add(TeamDirector(preset_id=watch.team_id, user_id=other_director.id))
+    if binding == "unbound":
+        await watch.break_binding("no_binding")
+
+    response = await _preview(namespace, "deck:0.0", headers=headers)
+
+    assert refusal(response) == (403, "admin_required")
+    assert "content" not in response.json()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("caller", ["own_team", "admin", "emergency_key"])
+async def test_preview_allows_authorized_callers(namespace, caller, watch, user_store, preview_captures):
+    if caller == "own_team":
+        user_id, _, headers = await issue_session(user_store, "preview-director")
+        async with user_store.begin() as db:
+            db.add(TeamDirector(preset_id=watch.team_id, user_id=user_id))
+    else:
+        await watch.break_binding("no_binding")
+        headers = OPERATOR if caller == "emergency_key" else await _member(user_store, role="admin")
+
+    response = await _preview(namespace, "deck:0.0", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {"target": "deck:0.0", "content": "screen of %3"}
+    assert preview_captures == ["%3"]
 
 
 @pytest.mark.invariant

@@ -12,9 +12,10 @@ from fastapi import HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import AgentPaneBinding, AgentTeamSlot
+from app.models.database import AgentPaneBinding, AgentTeamSlot, TeamDirector
 from app.services.agent_bridge import discovery
 from app.services.principal import Principal
+from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 
 
@@ -99,3 +100,33 @@ async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: 
     if await pane_slot_binding(db, pane) is None:
         raise HTTPException(status_code=403, detail={"code": "admin_required"})
     return True
+
+
+async def require_preview_pane_id(target: str, request: Request) -> str:
+    """Return the pane ID that this request may capture."""
+    from app import database
+    from app.api.v1.read_authority import read_identity
+
+    if signin_enabled():
+        identity = read_identity(request)
+        if isinstance(identity, Principal) and identity.role == "member":
+            pane = await asyncio.to_thread(discovered_pane, target)
+            if pane is None:
+                raise HTTPException(status_code=404, detail="session_not_found")
+            async with database.AsyncSessionLocal() as db:
+                slot_id = await pane_slot_binding(db, pane)
+                director_id = await db.scalar(
+                    select(TeamDirector.user_id)
+                    .join(AgentTeamSlot, AgentTeamSlot.preset_id == TeamDirector.preset_id)
+                    .where(AgentTeamSlot.id == slot_id, TeamDirector.user_id == identity.user_id)
+                )
+            if director_id is None:
+                raise HTTPException(status_code=403, detail={"code": "admin_required"})
+            return pane.pane_id
+        if identity != "emergency_key" and not (isinstance(identity, Principal) and identity.role == "admin"):
+            raise HTTPException(status_code=401, detail="signin_required")
+
+    pane_id = await asyncio.to_thread(discovery.discovered_pane_id, target)
+    if pane_id is None:
+        raise HTTPException(status_code=404, detail="session_not_found")
+    return pane_id

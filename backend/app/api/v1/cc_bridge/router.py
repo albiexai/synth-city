@@ -9,8 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import authorize_admin
 from app.database import get_db
-from app.services.agent_bridge.discovery import discovered_pane_id
-from app.services.agent_bridge.terminal_access import attach_binding_ok, authorize_terminal_ticket, discovered_pane
+from app.services.agent_bridge.terminal_access import (
+    attach_binding_ok,
+    authorize_terminal_ticket,
+    discovered_pane,
+    require_preview_pane_id,
+)
 from app.services.user_sessions import signin_enabled
 from app.services.cc_bridge.discovery import discover_cc_sessions, capture_pane_preview
 from app.services.cc_bridge.pty_relay import PtyRelay
@@ -44,11 +48,8 @@ def list_sessions():
 
 
 @router.get("/sessions/{target:path}/preview")
-def get_session_preview(target: str):
+def get_session_preview(target: str, pane_id: str = Depends(require_preview_pane_id)):
     """Get a capture-pane text snapshot of a discovered agent session."""
-    pane_id = discovered_pane_id(target)
-    if pane_id is None:
-        raise HTTPException(status_code=404, detail="session_not_found")
     content = capture_pane_preview(pane_id)
     if not content:
         raise HTTPException(status_code=404, detail="Could not capture pane")
