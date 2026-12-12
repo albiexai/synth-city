@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from pathlib import Path
 
 import httpx
 
-from app.config import Settings
+from app.config import DEFAULT_GITHUB_API_BASE_URL, Settings
 
 OFFLINE_MESSAGE = "GitHub access is disabled on a test instance"
+logger = logging.getLogger(__name__)
 
 
 class OfflineGithubTransport(httpx.AsyncBaseTransport):
@@ -32,6 +34,32 @@ def github_http_client(base_url: str, config: Settings) -> httpx.AsyncClient:
             base_url=base_url, timeout=30.0, transport=OfflineGithubTransport()
         )
     return httpx.AsyncClient(base_url=base_url, timeout=30.0)
+
+
+def is_test_github_base(base_url: str, config: Settings) -> bool:
+    if not config.test_instance:
+        return False
+    try:
+        url = httpx.URL(base_url)
+    except httpx.InvalidURL:
+        return False
+    return (
+        url.scheme in {"http", "https"} and url.host in {"127.0.0.1", "::1"}
+        and not (url.userinfo or url.query or url.fragment)
+    )
+
+
+def github_signin_http_client(base_url: str, config: Settings) -> httpx.AsyncClient:
+    if is_test_github_base(base_url, config):
+        return httpx.AsyncClient(base_url=base_url, timeout=30.0, trust_env=False)
+    if config.test_instance:
+        return github_http_client(DEFAULT_GITHUB_API_BASE_URL, config)
+    return github_http_client(base_url, config)
+
+
+def warn_ignored_github_api_base(config: Settings) -> None:
+    if not config.test_instance and config.github_api_base_url != DEFAULT_GITHUB_API_BASE_URL:
+        logger.warning("GITHUB_API_BASE_URL is ignored unless TEST_INSTANCE is enabled")
 
 
 class OfflineCampaignClient:
