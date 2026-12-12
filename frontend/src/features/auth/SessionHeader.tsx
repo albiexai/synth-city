@@ -17,8 +17,10 @@ const initials = (name: string) =>
 export function SessionHeader() {
   const navigate = useNavigate()
   const location = useLocation()
-  const { status, me, session, key } = useAuthState()
-  if (!status?.signin_enabled) return null
+  const { status, statusFailed, me, session, key } = useAuthState()
+  // #2284: a stored session keeps its way out when /auth/status failed. While the status is still pending nothing shows,
+  // so a factory with sign-in off never flashes the header.
+  if (!status?.signin_enabled && !(statusFailed && session)) return null
 
   // #2284: a stored session always has its way out, also when /auth/me failed and the name and role are not known.
   if (session) {
@@ -27,10 +29,11 @@ export function SessionHeader() {
       // #2202: leave the page first, so its reads stop (flushSync commits the route change before returning); then end
       // the session, which also refuses any request still trying to start. See endSession for the order it keeps.
       flushSync(() => { void navigate('/sign-in', { replace: true }) })
-      await endSession()
-      // The open sections and the recent pages belong to the person who leaves.
+      // The open sections and the recent pages belong to the person who leaves. They go before the revoke, which can
+      // take several seconds, so a tab that closes meanwhile leaves nothing for the next person.
       clearNavStorage()
       recentsCleared()
+      await endSession()
       refreshCredentials()
     }
     return (

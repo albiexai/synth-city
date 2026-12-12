@@ -3,6 +3,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { fetchAgentTeamPresets } from '@/features/agent-teams/api'
 import { usePermissions } from '@/features/auth/usePermissions'
+import { useAuthState } from '@/features/auth/useSession'
 import { AddUserDialog } from './AddUserDialog'
 import { BootstrapClaimCard } from './BootstrapClaimCard'
 import { UserEditDialog } from './UserEditDialog'
@@ -161,12 +162,16 @@ function AdminUsers({ emergency }: { emergency: boolean }) {
 
 export function UsersPage() {
   const { mode, role } = usePermissions()
-  if (role === 'admin') return <AdminUsers emergency={mode === 'emergency_key'} />
-  // #2284: the denial names a known member. With a credential held and no role yet, the page is loading.
-  const unknown = role === null && (mode === 'session' || mode === 'emergency_key')
+  const { status, statusFailed, identityReadFinished } = useAuthState()
+  const holdsCredential = mode === 'session' || mode === 'emergency_key'
+  // #2284: the denial names a known non-admin. While the status or the identity is still being read the page waits,
+  // and when either read failed it fails open, so that the server answers the users read (#2221: unknown is not denied).
+  const waiting = status === null ? !statusFailed : holdsCredential && role === null && !identityReadFinished
+  const known = role === 'member' || (status !== null && (!status.signin_enabled || mode === 'signed_out'))
+  if (role === 'admin' || (!waiting && !known)) return <AdminUsers emergency={mode === 'emergency_key'} />
   return <section className="p-4 md:p-6">
     <h1 className="text-2xl font-semibold">Users</h1>
-    {unknown
+    {waiting
       ? <p role="status" className="mt-2 text-sm text-muted-foreground">Checking your access…</p>
       : <p className="mt-2 text-sm text-muted-foreground">Only admins can view Users.</p>}
   </section>
