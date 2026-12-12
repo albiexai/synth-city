@@ -522,8 +522,8 @@ class OperationsHealthService:
                     await self._open(db, kind=INSTALLATION_CHECK_FAILED, subject=subject,
                                      detail=f"Required installation check {observed[subject].id} failed.")
 
-                # An unscoped unknown means a check could not enumerate its subjects.
-                unknown_checks = {row.id for row in results if row.subject is None and row.state == "unknown"}
+                # An unscoped observation failure can hide previously failing subjects.
+                unknown_checks = {row.id for row in results if row.subject is None and row.observation_failed}
                 resolved = []
                 for finding in findings:
                     subject = finding.subject
@@ -531,7 +531,7 @@ class OperationsHealthService:
                     if row is None:
                         if subject.partition("@")[0] not in unknown_checks:
                             resolved.append(finding)
-                    elif row.state == "pass":
+                    elif row.severity != "required" or (subject not in failed and not row.observation_failed):
                         resolved.append(finding)
                 await self._resolve(db, resolved)
         except Exception as error:
@@ -559,11 +559,11 @@ class OperationsHealthService:
         result = await self._findings_health()
         if installation_runner.contributes_health():
             state, checks = installation_runner.cached_checks()
-            required_states = {check.state for check in checks if check.severity == "required"}
+            required = [check for check in checks if check.severity == "required"]
             reasons = set(result["reasons"])
-            if "fail" in required_states:
+            if any(check.state == "fail" for check in required):
                 reasons.add(INSTALLATION_CHECK_FAILED)
-            if state in {"stale", "never_stored"} or "unknown" in required_states:
+            if state in {"stale", "never_stored"} or any(check.observation_failed for check in required):
                 reasons.add(INSTALLATION_CHECKS_UNKNOWN)
             if reasons:
                 result["health"] = "degraded"

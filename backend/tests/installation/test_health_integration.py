@@ -29,6 +29,7 @@ async def installation_health(ops, monkeypatch, tmp_path):
     scenario = SimpleNamespace(
         now=start, source="file", state="fail", subject="scope:7", error=None, layout_error=None,
         default_layout=tmp_path / "layout.toml", work_root=tmp_path / "work",
+        severity="required", observation={},
     )
     layout = InstallationLayout(
         mode="quick_start", controller_user="controller", agent_user="agent",
@@ -48,9 +49,9 @@ async def installation_health(ops, monkeypatch, tmp_path):
         if scenario.state is None:
             return []
         return [engine.CheckResult(
-            id="scope.ready_label", subject=scenario.subject, area="scope", severity="required",
+            id="scope.ready_label", subject=scenario.subject, area="scope", severity=scenario.severity,
             state=scenario.state, summary="installation probe fixture",
-            evidence={"fixture": "private-evidence-fixture"}, fix=None, checked_at=ctx.now,
+            evidence={"fixture": "private-evidence-fixture", **scenario.observation}, fix=None, checked_at=ctx.now,
         )]
 
     monkeypatch.setattr(settings, "test_instance", False)
@@ -78,6 +79,7 @@ async def _public_health(ops):
 @pytest.mark.asyncio
 async def test_failed_required_check_degrades_health_and_opens_unscoped_finding(ops, installation_health, caplog):
     _, runner = installation_health
+    await runner.refresh()
     await runner.refresh()
 
     result = await _public_health(ops)
@@ -134,20 +136,32 @@ async def test_passing_again_resolves_finding(ops, installation_health, state):
 
 
 @pytest.mark.asyncio
-async def test_warning_keeps_finding_open_until_a_pass(ops, installation_health):
+@pytest.mark.parametrize(("state", "severity", "observation"), [
+    ("warn", "required", {}), ("fail", "recommended", {}),
+    ("unknown", "required", {"observation": "not_measurable"}),
+], ids=["warning", "recommended-failure", "not-measurable"])
+async def test_outcome_outside_required_failure_resolves_finding(ops, installation_health, state, severity, observation):
     scenario, runner = installation_health
     await runner.refresh()
-    scenario.state = "warn"
-    await runner.refresh()
-    result = await _public_health(ops)
-    assert result.reasons == ["installation_check_failed"]
-    assert [row.status for row in result.findings] == ["open"]
 
-    scenario.state = "pass"
+    scenario.state, scenario.severity, scenario.observation = state, severity, observation
     await runner.refresh()
     result = await _public_health(ops)
+    assert result.health == "ok"
     assert result.reasons == []
     assert [row.status for row in result.findings] == ["resolved"]
+
+
+@pytest.mark.asyncio
+async def test_not_measurable_result_degrades_only_after_cache_expires(ops, installation_health):
+    scenario, runner = installation_health
+    scenario.state = "unknown"
+    scenario.observation = {"observation": "not_measurable"}
+    await runner.refresh()
+
+    assert (await _public_health(ops)).health == "ok"
+    scenario.now += timedelta(seconds=121)
+    assert (await _public_health(ops)).reasons == ["installation_checks_unknown"]
 
 
 @pytest.mark.asyncio
