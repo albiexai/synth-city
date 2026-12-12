@@ -685,6 +685,50 @@ async def test_device_poll_cancelled_after_the_token_ends_the_attempt(device, us
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["refused", "unexpected"])
+async def test_device_poll_error_settlement_finishes_when_cancelled(device, user_store, monkeypatch, failure):  # noqa: F811
+    # #2297: a cancellation during a failed poll's settlement still settles it, keeping the retry
+    # code (and the refusal audit), and the cancellation propagates.
+    client, provider = device
+    handle = (await device_start(client))["handle"]
+    real_poll, real_settle = github_device_signin._poll_github, github_device_signin._settle_poll
+    if failure == "refused":
+        provider.exchange_status, provider.exchange_body = 503, None
+    else:
+        async def failing_poll(*_args):
+            raise RuntimeError("synthetic unexpected failure")
+        monkeypatch.setattr(github_device_signin, "_poll_github", failing_poll)
+    settling, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_settle(*args):
+        settling.set()
+        await release.wait()
+        return await real_settle(*args)
+
+    monkeypatch.setattr(github_device_signin, "_settle_poll", slow_settle)
+    async with user_store() as db:
+        poll = asyncio.create_task(github_device_signin.poll_device_signin(db, handle, None))
+        await asyncio.wait_for(settling.wait(), 5)
+        poll.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(poll, 5)
+    async with user_store() as db:
+        attempt = await db.scalar(select(SigninAttempt))
+        assert (attempt.device_code, attempt.consumed_at) == (FAKE_DEVICE_CODE, None)
+        event = await db.scalar(select(FactoryAuditEvent))
+        assert (event.sanitized_reason if event else None) == (
+            "client=device github_unavailable" if failure == "refused" else None
+        )
+    monkeypatch.setattr(github_device_signin, "_poll_github", real_poll)
+    monkeypatch.setattr(github_device_signin, "_settle_poll", real_settle)
+    await advance_device_poll(user_store)
+    provider.exchange_status, provider.exchange_body = 200, {"error": "authorization_pending"}
+    assert (await device_poll(client, handle)).json() == {"status": "pending"}
+
+
+@pytest.mark.asyncio
 async def test_device_poll_settlement_survives_a_second_cancellation(device, user_store, monkeypatch):  # noqa: F811
     client, provider = device
     provider.exchange_body = {"error": "authorization_pending"}
