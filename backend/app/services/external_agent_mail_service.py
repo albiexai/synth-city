@@ -213,8 +213,9 @@ class ExternalAgentMailService:
                 ):
                     raise ExternalAgentMailCredentialError("external_actor_state_conflict", 409)
                 action = "restore" if actor.revoked_at is not None else "rotate"
-                for name, value in profile.items():
-                    setattr(actor, name, value)
+                actor.display_name = profile["display_name"]
+                actor.kind = profile["kind"]
+                actor.description = profile["description"]
                 actor.token_hash = token_hash
                 actor.revoked_at = None
                 actor.revoked_by = None
