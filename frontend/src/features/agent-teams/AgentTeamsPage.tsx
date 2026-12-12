@@ -160,10 +160,14 @@ function parseLabelList(raw: string): string[] {
 
 function modeOptionsFor(
   provider: AgentProviderId | string,
-  launchOptionsByProvider: LaunchOptionsByProvider
+  launchOptionsByProvider: LaunchOptionsByProvider,
+  savedMode?: string
 ) {
-  const modes = launchOptionsByProvider[provider as AgentProviderId]?.supported_launch_modes
-  return modes && modes.length > 0 ? modes : ['plain']
+  const descriptor = launchOptionsByProvider[provider as AgentProviderId]
+  const modes = descriptor?.supported_launch_modes
+  if (modes && modes.length > 0) return modes
+  // #2284: no descriptor loaded (a member Director reads none) says nothing about the modes, so the saved one stays.
+  return !descriptor && savedMode && savedMode !== 'plain' ? ['plain', savedMode] : ['plain']
 }
 
 function normalizeModeForProvider(
@@ -432,9 +436,10 @@ function SlotDialog({
   const open = state !== null
   const selectedProvider = form.provider as AgentProviderId
   const descriptor = launchOptionsByProvider[selectedProvider]
+  const savedMode = state?.slot && state.slot.provider === form.provider ? state.slot.launch_mode : undefined
   const modeOptions = useMemo(
-    () => modeOptionsFor(form.provider, launchOptionsByProvider),
-    [form.provider, launchOptionsByProvider]
+    () => modeOptionsFor(form.provider, launchOptionsByProvider, savedMode),
+    [form.provider, launchOptionsByProvider, savedMode]
   )
   const modeOptionsKey = modeOptions.join('|')
 
