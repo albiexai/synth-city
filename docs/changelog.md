@@ -9,8 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.5.0]
-
 ### Multi-user
 
 - Admins can admit GitHub accounts, manage admins and members, and assign team Directors. The team page identifies the creator and Directors. Guards protect the bootstrap admin, the last admin and the last Director of each team. [#2081](https://github.com/albiexai/synth-city/issues/2081), [#2090](https://github.com/albiexai/synth-city/issues/2090), [#2093](https://github.com/albiexai/synth-city/issues/2093)
