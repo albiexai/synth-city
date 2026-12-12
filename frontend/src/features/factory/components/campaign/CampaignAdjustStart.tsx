@@ -3,12 +3,15 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { operatorHeaders } from '@/features/agent-teams/api'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { ApiHttpError, apiClient } from '@/lib/api'
+import type { DirectorCredential } from '@/lib/authHeaders'
 import { MODAL_SIZES } from '@/lib/constants'
 import { supersedeCampaignReads } from '../../reads'
 import { formatServerTime } from '@/lib/serverTime'
-import { directorFailure } from './CampaignFinish'
+import { directorFailure, type CampaignAction } from './CampaignFinish'
 
 function localMinute(now = new Date()) {
   return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
@@ -19,7 +22,11 @@ function localMinute(now = new Date()) {
  * showed (``startedAt``), so the server refuses it when the start changed meanwhile (campaign_start_changed).
  * ``onChanged`` reads the campaign again, after a change and on Reload.
  */
-export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: number; startedAt: string; onChanged: () => void }) {
+export function CampaignAdjustStart({ teamId, startedAt, onChanged, action }: {
+  teamId: number; startedAt: string; onChanged: () => void; action?: CampaignAction;
+}) {
+  const localAccess = useTeamAction('team_director', teamId)
+  const access = action ?? localAccess
   const { requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow('to adjust the start of a campaign')
   const [open, setOpen] = useState(false)
   const [value, setValue] = useState('')
@@ -29,6 +36,7 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
   const working = useRef(false)
 
   function show() {
+    if (!access.isAllowed()) return
     setValue(localMinute())
     setError(null)
     setStale(false)
@@ -37,7 +45,7 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
 
   async function submit(event: FormEvent) {
     event.preventDefault()
-    if (working.current) return
+    if (working.current || !access.isAllowed()) return
     const started = new Date(value)
     if (!Number.isFinite(started.getTime()) || started.getTime() > Date.now()) {
       setError('Enter a start time at or before now.')
@@ -46,9 +54,10 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
     working.current = true
     setError(null)
     setBusy(true)
+    let token: DirectorCredential | null = null
     try {
-      const token = await requestToken()
-      if (!token) return
+      token = await requestToken()
+      if (!token || !access.isAllowed()) return
       await apiClient(`agent-teams/${teamId}/campaign/start`, {
         method: 'PATCH',
         headers: operatorHeaders(token),
@@ -62,7 +71,7 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
         setStale(true)
         setError('The start changed since this page loaded. Reload to see the current start.')
       } else {
-        setError(directorFailure(cause, { write: true, action: 'Adjust start', retry: 'adjusting', clearStoredToken, onRefresh: onChanged }))
+        setError(directorFailure(cause, { write: true, action: 'Adjust start', retry: 'adjusting', clearStoredToken, onRefresh: onChanged, credential: token }))
       }
     } finally {
       working.current = false
@@ -72,8 +81,9 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
 
   return (
     <>
-      <Button variant="outline" size="sm" className="min-h-11" type="button" onClick={show}>Adjust start</Button>
-      <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) setOpen(false) }}>
+      <Button variant="outline" size="sm" className="min-h-11" type="button" onClick={show} {...access.aria}>Adjust start</Button>
+      {!action && <ReadOnlyNotice id={access.id} reason={access.reason} addSelfPresetId={access.addSelfPresetId} />}
+      <Dialog open={open && access.allowed} onOpenChange={(next) => { if (!next && !busy) setOpen(false) }}>
         <DialogContent className={MODAL_SIZES.SM}>
           <DialogHeader>
             <DialogTitle>Adjust the start of this campaign</DialogTitle>
@@ -97,7 +107,7 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
           </form>
         </DialogContent>
       </Dialog>
-      {tokenDialog}
+      {access.allowed && tokenDialog}
     </>
   )
 }

@@ -31,6 +31,9 @@ import { useDocumentTitle } from "@/features/harnesses/harnessPages";
 import { surfaceName } from "@/features/harnesses/surfaceCatalog";
 import { harnesses } from "@/features/factory/filterHelpers";
 import { Lock } from "lucide-react";
+import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
+import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
+import { useAdminReadAccess } from "@/features/auth/usePermissions";
 const pages = {
   config: ConfigViewerPage,
   mcp: MCPServersPage,
@@ -56,6 +59,8 @@ export function NativeRoute({
   surface?: string;
   detail?: "session" | "plan";
 }) {
+  const settings = useTeamAction("settings");
+  const canReadSettings = useAdminReadAccess();
   const params = useParams();
   const context = useProviderContext();
   const navigate = useNavigate();
@@ -127,16 +132,15 @@ export function NativeRoute({
             {access === "read_only" && (
               <p className="inline-flex items-center gap-1 text-sm text-muted-foreground"><Lock className="h-3 w-3" aria-hidden="true" />View only</p>
             )}
-            {!detail && projectScopedSurface(`/harnesses/${provider}/${surface}`) && <SurfaceScopeSelector providerId={provider} surface={surface} />}
-            <ScopedPage>
-              {detail === "session" ? (
-                <SessionViewPage />
-              ) : detail === "plan" ? (
-                <PlanDetailPage />
-              ) : (
-                <Page />
-              )}
-            </ScopedPage>
+            <ReadOnlyNotice id={settings.id} reason={settings.reason} />
+            {settings.allowed && canReadSettings && (
+              <>
+                {!detail && projectScopedSurface(`/harnesses/${provider}/${surface}`) && <SurfaceScopeSelector providerId={provider} surface={surface} />}
+                <ScopedPage>
+                  {detail === "session" ? <SessionViewPage /> : detail === "plan" ? <PlanDetailPage /> : <Page />}
+                </ScopedPage>
+              </>
+            )}
           </div>
         </div>
       </div>

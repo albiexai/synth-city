@@ -4,8 +4,11 @@ import { toast } from 'sonner'
 import { useTerminal } from './useTerminal'
 import { ImageAttachmentDialog } from './ImageAttachmentDialog'
 import { pasteBridgeAttachment, uploadBridgeAttachment } from './api'
-import { ApiHttpError } from '@/lib/api'
-import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { ApiHttpError, keyWasRefused } from '@/lib/api'
+import { credentialFor, storedCredential } from '@/lib/authHeaders'
+import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -83,6 +86,11 @@ export function TerminalView({
   instance,
   session,
 }: TerminalViewProps) {
+  const interact = useTeamAction('admin')
+  const upload = useTeamAction('any_user')
+  const { isAllowed: mayInteract } = interact
+  const { isAllowed: mayUpload } = upload
+  const canInteract = useCallback(() => !forceReadOnly && mayInteract(), [forceReadOnly, mayInteract])
   const wrapperRef = useRef<HTMLDivElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const [draggingImage, setDraggingImage] = useState(false)
@@ -99,6 +107,7 @@ export function TerminalView({
     terminalTheme,
     {
       target,
+      canInteract,
       onLeaderNavigate,
       onLeaderStateChange,
       onRequestModeChange: () => {
@@ -129,6 +138,11 @@ export function TerminalView({
   }, [focused, focusTerminal, target])
 
   useEffect(() => {
+    if (readOnly || (!forceReadOnly && interact.allowed)) return
+    void setReadOnly(true).catch(detach)
+  }, [detach, forceReadOnly, interact.allowed, readOnly, setReadOnly])
+
+  useEffect(() => {
     const previewUrl = imageAttachment?.previewUrl
     return () => {
       if (previewUrl) URL.revokeObjectURL(previewUrl)
@@ -144,28 +158,35 @@ export function TerminalView({
   }, [])
 
   async function enableInteractive(candidate?: string) {
-    if (forceReadOnly) return
+    if (!canInteract()) return
     if (candidate !== undefined && !candidate.trim()) {
       setInteractiveTokenError('Enter the Director key to continue.')
       return
     }
-    const operatorToken = candidate?.trim() || getOperatorToken()
-    if (!operatorToken) {
+    const credential = candidate === undefined ? storedCredential() : credentialFor(candidate.trim())
+    if (!credential) {
       setInteractiveTokenOpen(true)
       return
     }
+    // The ticket API reads the held session when no key is passed.
     try {
-      await setReadOnly(false, operatorToken)
-      if (candidate) setOperatorToken(operatorToken)
+      await setReadOnly(false, credential.kind === 'key' ? credential.token : undefined)
+      if (!canInteract()) return
+      if (candidate && credential.kind === 'key') setOperatorToken(credential.token)
       setInteractiveTokenInput('')
       setInteractiveTokenError(null)
       setInteractiveTokenOpen(false)
     } catch (error) {
-      if (error instanceof ApiHttpError && error.status === 401) {
+      if (keyWasRefused(error, credential)) {
         clearOperatorToken()
         setInteractiveTokenInput('')
         setInteractiveTokenError('The Director key was rejected. Enter a valid key.')
         setInteractiveTokenOpen(true)
+      } else if (credential.kind === 'session') {
+        toast.error(error instanceof ApiHttpError && error.status === 401
+          ? 'Your sign-in session was refused. Sign in again.'
+          : error instanceof Error ? error.message : 'Failed to enable interactive mode')
+        setInteractiveTokenOpen(false)
       } else {
         setInteractiveTokenError(error instanceof Error ? error.message : 'Failed to enable interactive mode')
         setInteractiveTokenOpen(true)
@@ -186,7 +207,7 @@ export function TerminalView({
   }, [])
 
   const attachImageFile = useCallback(async (file: File) => {
-    if (!target) return
+    if (!target || !mayUpload()) return
     const previewUrl = URL.createObjectURL(file)
     setImageAttachment({
       fileName: file.name || 'clipboard-image.png',
@@ -212,21 +233,21 @@ export function TerminalView({
         }
         : current)
     }
-  }, [target])
+  }, [target, mayUpload])
 
   const handlePaste = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
-    if (!target) return
+    if (!target || !mayUpload()) return
     const file = imageFromClipboard(event)
     if (!file) return
     event.preventDefault()
     void attachImageFile(file)
-  }, [attachImageFile, target])
+  }, [attachImageFile, target, mayUpload])
 
   const handleDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
-    if (!target || !hasDraggedImage(event.dataTransfer)) return
+    if (!target || !mayUpload() || !hasDraggedImage(event.dataTransfer)) return
     event.preventDefault()
     setDraggingImage(true)
-  }, [target])
+  }, [target, mayUpload])
 
   const handleDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
     const related = event.relatedTarget
@@ -235,28 +256,32 @@ export function TerminalView({
   }, [])
 
   const handleDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
-    if (!target) return
+    if (!target || !mayUpload()) return
     const file = firstImageFile(event.dataTransfer.files)
     if (!file) return
     event.preventDefault()
     setDraggingImage(false)
     void attachImageFile(file)
-  }, [attachImageFile, target])
+  }, [attachImageFile, target, mayUpload])
 
   const handleAttachmentPaste = useCallback(async (submit: boolean) => {
-    if (!target || !imageAttachment?.attachment || readOnly) return
+    if (!target || !imageAttachment?.attachment || readOnly || !canInteract()) return
     const attachment = imageAttachment.attachment
     setImageAttachment((current) => current ? { ...current, pasting: true, error: null } : current)
+    // #2089 (R1): the paste carries its terminal ticket and the Director credential this tab holds (the session first).
+    // The stored key is cleared only when that key itself was refused, not on a refused ticket or session.
+    const sent = storedCredential()
     try {
       await pasteBridgeAttachment(target, attachment.id, { submit, require_interactive_relay: true })
       toast.success(submit ? 'Image prompt pasted and submitted' : 'Image prompt pasted')
       closeImageAttachment()
     } catch (error) {
-      if (!getOperatorToken() || (error instanceof ApiHttpError && error.status === 401)) {
+      if (keyWasRefused(error, sent)) {
         clearOperatorToken()
-        setInteractiveTokenError(error instanceof ApiHttpError
-          ? 'The Director key was rejected. Enter a valid key.'
-          : 'Enter the Director key to paste into this session.')
+        setInteractiveTokenError('The Director key was rejected. Enter a valid key.')
+        setInteractiveTokenOpen(true)
+      } else if (!sent) {
+        setInteractiveTokenError('Enter the Director key to paste into this session.')
         setInteractiveTokenOpen(true)
       }
       setImageAttachment((current) => current
@@ -267,7 +292,7 @@ export function TerminalView({
         }
         : current)
     }
-  }, [closeImageAttachment, imageAttachment?.attachment, readOnly, target])
+  }, [canInteract, closeImageAttachment, imageAttachment?.attachment, readOnly, target])
 
   return (
     <div className="flex flex-col h-full">
@@ -322,6 +347,7 @@ export function TerminalView({
                     : 'text-foreground/80 hover:bg-muted hover:text-foreground'
                 )}
                 disabled={forceReadOnly}
+                {...interact.aria}
                 onClick={() => { void enableInteractive() }}
               >
                 Interactive
@@ -381,7 +407,8 @@ export function TerminalView({
           </div>
         </div>
       )}
-      {imageAttachment && (
+      {target && <ReadOnlyNotice id={interact.id} reason={interact.reason} />}
+      {imageAttachment && upload.allowed && (
         <ImageAttachmentDialog
           open
           fileName={imageAttachment.fileName}
@@ -390,7 +417,7 @@ export function TerminalView({
           targetLabel={sessionLabel || target || 'this session'}
           uploading={imageAttachment.uploading}
           pasting={imageAttachment.pasting}
-          readOnly={readOnly}
+          readOnly={readOnly || !interact.allowed}
           error={imageAttachment.error}
           attachment={imageAttachment.attachment}
           onOpenChange={(open) => {
@@ -402,7 +429,7 @@ export function TerminalView({
           onSwitchInteractive={() => { void enableInteractive() }}
         />
       )}
-      <Dialog open={interactiveTokenOpen} onOpenChange={(open) => {
+      <Dialog open={interactiveTokenOpen && interact.allowed && !forceReadOnly} onOpenChange={(open) => {
         setInteractiveTokenOpen(open)
         if (!open) {
           setInteractiveTokenInput('')

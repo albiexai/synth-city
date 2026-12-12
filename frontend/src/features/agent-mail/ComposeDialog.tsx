@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { AlertTriangle, Send } from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -21,7 +21,10 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { agentStatusView } from '@/lib/agentStatus'
 import { MODAL_SIZES } from '@/lib/constants'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { usePermissions } from '@/features/auth/usePermissions'
 import type { MailMemberResponse, MailMessageCreate, MailMessageKind } from '@/types/agentMail'
+import { canAddressAudience, canAddressMember, MAIL_TEAM_REASON } from './api'
 import { splitLines } from './utils'
 
 export interface ComposePreset {
@@ -94,6 +97,8 @@ function deliveryWarning(member: MailMemberResponse, kind: Exclude<MailMessageKi
 }
 
 export function ComposeDialog({ open, members, preset, onOpenChange, onSend }: ComposeDialogProps) {
+  const permissions = usePermissions()
+  const noticeId = useId()
   const [kind, setKind] = useState<Exclude<MailMessageKind, 'answer'>>('message')
   const [recipient, setRecipient] = useState('')
   const [broadcastAudience, setBroadcastAudience] = useState('')
@@ -104,12 +109,12 @@ export function ComposeDialog({ open, members, preset, onOpenChange, onSend }: C
   const [nextSteps, setNextSteps] = useState('')
   const [sending, setSending] = useState(false)
   const sortedMembers = useMemo(
-    () => [...members].sort((left, right) => {
+    () => members.filter(member => canAddressMember(permissions, member)).sort((left, right) => {
       const rankDelta = deliveryRank(left) - deliveryRank(right)
       if (rankDelta !== 0) return rankDelta
       return left.display_name.localeCompare(right.display_name)
     }),
-    [members],
+    [members, permissions],
   )
   const broadcastAudiences = useMemo(() => {
     const audiences = new Map<string, BroadcastAudience>()
@@ -137,8 +142,10 @@ export function ComposeDialog({ open, members, preset, onOpenChange, onSend }: C
         audiences.set(teamKey, teamAudience)
       }
     }
-    return [...audiences.values()].sort((left, right) => left.label.localeCompare(right.label))
-  }, [members])
+    return [...audiences.values()]
+      .filter(({ type, id }) => canAddressAudience(permissions, type, id, members))
+      .sort((left, right) => left.label.localeCompare(right.label))
+  }, [members, permissions])
 
   useEffect(() => {
     if (!open) return
@@ -161,22 +168,22 @@ export function ComposeDialog({ open, members, preset, onOpenChange, onSend }: C
 
   const needsRecipient = kind !== 'broadcast'
   const selectedMember = recipient
-    ? members.find((member) => member.id === Number(recipient)) ?? null
+    ? sortedMembers.find((member) => member.id === Number(recipient)) ?? null
     : null
   const selectedDeliveryWarning = selectedMember ? deliveryWarning(selectedMember, kind) : null
   const selectedBroadcastAudience = broadcastAudiences.find(
     (audience) => `${audience.type}:${audience.id}` === broadcastAudience,
   ) ?? null
-  const canSend = useMemo(() => {
-    if (!body.trim()) return false
-    if (needsRecipient && !recipient) return false
-    if (kind === 'broadcast' && !selectedBroadcastAudience) return false
-    return true
-  }, [body, kind, needsRecipient, recipient, selectedBroadcastAudience])
+  const targetAvailable = needsRecipient ? selectedMember !== null : selectedBroadcastAudience !== null
+  const noEligibleTargets = needsRecipient ? sortedMembers.length === 0 : broadcastAudiences.length === 0
+  const reason = permissions.whyNot('any_user') ?? (permissions.role === 'member' &&
+    (noEligibleTargets || ((needsRecipient ? recipient : broadcastAudience) && !targetAvailable))
+    ? MAIL_TEAM_REASON : null)
+  const canSend = Boolean(body.trim() && targetAvailable)
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!canSend) return
+    if (!canSend || reason || sending) return
 
     const payload: Record<string, unknown> = {}
     if (kind === 'context_request') {
@@ -200,6 +207,8 @@ export function ComposeDialog({ open, members, preset, onOpenChange, onSend }: C
         payload: Object.keys(payload).length ? payload : null,
       })
       onOpenChange(false)
+    } catch {
+      // The page reports the refusal. Keep the draft available.
     } finally {
       setSending(false)
     }
@@ -212,6 +221,7 @@ export function ComposeDialog({ open, members, preset, onOpenChange, onSend }: C
           <DialogTitle>Compose Agent Mail</DialogTitle>
         </DialogHeader>
         <form className="space-y-4" onSubmit={handleSubmit}>
+          <ReadOnlyNotice id={noticeId} reason={reason} />
           <div className="grid gap-4 md:grid-cols-2">
             <div className="space-y-2">
               <Label>Type</Label>
@@ -354,7 +364,8 @@ export function ComposeDialog({ open, members, preset, onOpenChange, onSend }: C
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={!canSend || sending}>
+            <Button type="submit" disabled={sending || (!reason && !canSend)}
+              aria-disabled={reason ? true : undefined} aria-describedby={reason ? noticeId : undefined}>
               <Send className="mr-2 h-4 w-4" />
               {sending ? 'Sending...' : 'Send'}
             </Button>

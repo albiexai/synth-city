@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { operatorWriteHeaders } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import type { MarketplaceResponse } from "@/types/plugins";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -27,9 +27,9 @@ export function MarketplaceManager({ marketplaces, onRefresh }: MarketplaceManag
     setSubmitting(true);
 
     try {
-      const response = await fetch("/api/v1/plugins/marketplaces", {
+      const response = await apiFetch("plugins/marketplaces", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...operatorWriteHeaders("POST") },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ input: marketplaceInput }),
       });
 
@@ -56,9 +56,8 @@ export function MarketplaceManager({ marketplaces, onRefresh }: MarketplaceManag
     }
 
     try {
-      const response = await fetch(`/api/v1/plugins/marketplaces/${name}`, {
+      const response = await apiFetch(`plugins/marketplaces/${name}`, {
         method: "DELETE",
-        headers: operatorWriteHeaders("DELETE"),
       });
 
       if (!response.ok) {
@@ -76,9 +75,8 @@ export function MarketplaceManager({ marketplaces, onRefresh }: MarketplaceManag
     setUpdating(name);
 
     try {
-      const response = await fetch(`/api/v1/plugins/marketplace/${name}/update`, {
+      const response = await apiFetch(`plugins/marketplace/${name}/update`, {
         method: "POST",
-        headers: operatorWriteHeaders("POST"),
       });
 
       if (!response.ok) {
@@ -99,9 +97,9 @@ export function MarketplaceManager({ marketplaces, onRefresh }: MarketplaceManag
     setTogglingAutoUpdate(name);
 
     try {
-      const response = await fetch(`/api/v1/plugins/marketplace/${name}/auto-update`, {
+      const response = await apiFetch(`plugins/marketplace/${name}/auto-update`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json", ...operatorWriteHeaders("PUT") },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
       });
 

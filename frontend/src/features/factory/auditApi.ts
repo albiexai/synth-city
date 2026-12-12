@@ -1,5 +1,6 @@
 import { apiClient } from "@/lib/api";
 import { operatorHeaders } from "@/features/agent-teams/api";
+import type { DirectorCredential } from "@/lib/authHeaders";
 
 export interface AuditEventRead {
   id: number;
@@ -78,9 +79,9 @@ export interface ContextKeyList {
   repositories: ContextKeyEntry[];
 }
 
-export async function fetchContextKeys(operatorToken: string): Promise<ContextKeyList> {
+export async function fetchContextKeys(credential: DirectorCredential): Promise<ContextKeyList> {
   return apiClient<ContextKeyList>("factory/context-keys", {
-    headers: operatorHeaders(operatorToken),
+    headers: operatorHeaders(credential),
   });
 }
 
@@ -94,7 +95,7 @@ export async function fetchAuditEvents(params: {
   teamContextKey?: string;
   scopeContextKey?: string;
   itemContextKey?: string;
-  operatorToken: string;
+  credential: DirectorCredential;
 }): Promise<AuditEventPage> {
   const query = new URLSearchParams();
   if (params.page) query.set("page", String(params.page));
@@ -107,7 +108,7 @@ export async function fetchAuditEvents(params: {
   if (params.scopeContextKey) query.set("scope_context_key", params.scopeContextKey);
   if (params.itemContextKey) query.set("item_context_key", params.itemContextKey);
   return apiClient<AuditEventPage>(`factory/audit-events?${query.toString()}`, {
-    headers: operatorHeaders(params.operatorToken),
+    headers: operatorHeaders(params.credential),
   });
 }
 

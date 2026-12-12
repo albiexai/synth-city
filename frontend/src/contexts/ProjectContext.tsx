@@ -7,11 +7,15 @@ import {
   useState,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   type ReactNode,
 } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { apiClient } from '@/lib/api';
+import { useAdminReadAccess } from '@/features/auth/usePermissions';
+import { useReadsHeld } from '@/features/auth/useSession';
 import { fetchAgentTeamPresets } from '@/features/agent-teams/api';
 import { projectScopedSurface } from '@/features/native-settings/projectScope';
 import type {
@@ -91,12 +95,25 @@ interface ProjectContextType {
 const ProjectContext = createContext<ProjectContextType | undefined>(undefined);
 
 export function ProjectProvider({ children }: { children: ReactNode }) {
-  const [projects, setProjects] = useState<ProjectResponse[]>([]);
+  const canReadProjects = useAdminReadAccess();
+  const [projectList, setProjects] = useState<ProjectResponse[]>([]);
+  const projects = useMemo(() => canReadProjects ? projectList : [], [canReadProjects, projectList]);
+  const projectRead = useRef<AbortController | null>(null);
+  const projectsAllowed = useRef(canReadProjects);
+  useLayoutEffect(() => {
+    projectsAllowed.current = canReadProjects;
+    return () => {
+      projectsAllowed.current = false;
+      projectRead.current?.abort();
+    };
+  }, [canReadProjects]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [teamSlots, setTeamSlots] = useState<TeamSlot[] | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
   const { pathname } = useLocation();
+  // #2221: with sign-in on and no credential, the reads below wait until a session or key exists.
+  const held = useReadsHeld();
   const harness = pageHarness(pathname);
   const [rosterHarness, setRosterHarness] = useState(harness);
   if (rosterHarness !== harness) {
@@ -105,15 +122,19 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   }
 
   const fetchProjects = useCallback(async () => {
+    if (!projectsAllowed.current) return;
+    projectRead.current?.abort();
+    const read = new AbortController();
+    projectRead.current = read;
     setLoading(true);
     setError(null);
     try {
-      const response = await apiClient<ProjectListResponse>('projects');
-      setProjects(response.projects);
+      const response = await apiClient<ProjectListResponse>('projects', { signal: read.signal });
+      if (!read.signal.aborted) setProjects(response.projects);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch projects');
+      if (!read.signal.aborted) setError(err instanceof Error ? err.message : 'Failed to fetch projects');
     } finally {
-      setLoading(false);
+      if (!read.signal.aborted) setLoading(false);
     }
   }, []);
 
@@ -264,6 +285,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 
   // Membership is read again on each harness page entry, so a member folder moved since the last visit is not stale.
   useEffect(() => {
+    if (held) return;
     let cancelled = false;
     fetchAgentTeamPresets()
       .then((response) => {
@@ -283,12 +305,20 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [harness]);
+  }, [harness, held]);
 
-  // Fetch projects on mount
   useEffect(() => {
-    fetchProjects();
-  }, [fetchProjects]);
+    if (!canReadProjects) {
+      queueMicrotask(() => {
+        if (projectsAllowed.current) return;
+        setProjects([]);
+        setLoading(false);
+        setError(null);
+      });
+      return;
+    }
+    queueMicrotask(() => { void fetchProjects(); });
+  }, [canReadProjects, fetchProjects]);
 
   return (
     <ProjectContext.Provider

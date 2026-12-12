@@ -20,6 +20,7 @@ import {
   getOperatorToken,
   setOperatorToken,
 } from "@/features/agent-teams/operatorAuth";
+import { type DirectorCredential, storedCredential } from "@/lib/authHeaders";
 
 const labelClass = "block text-sm font-medium";
 const PAGE_SIZE = 25;
@@ -151,8 +152,8 @@ export function AuditMetricsPage() {
   const [tokenInput, setTokenInput] = useState("");
   const [tokenError, setTokenError] = useState<string | null>(null);
   // C13: one coalesced per-tab token request, as in AutonomyPanel.
-  const tokenResolverRef = useRef<((value: string | null) => void) | null>(null);
-  const tokenPromiseRef = useRef<Promise<string | null> | null>(null);
+  const tokenResolverRef = useRef<((value: DirectorCredential | null) => void) | null>(null);
+  const tokenPromiseRef = useRef<Promise<DirectorCredential | null> | null>(null);
   // C13: per-invocation epochs. A response publishes only when its invocation
   // epoch and its Apply identity are still current. Filter equality alone is
   // insufficient after an A-to-B-to-A sequence.
@@ -170,13 +171,14 @@ export function AuditMetricsPage() {
   const optionsLoadedRef = useRef(false);
   const dialogWasOpenRef = useRef(false);
 
-  const requestToken = useCallback((message: string | null = null): Promise<string | null> => {
-    const stored = getOperatorToken();
+  // #2089 (R1): the session first, then the stored key, read now; only with neither does the key prompt open.
+  const requestToken = useCallback((message: string | null = null): Promise<DirectorCredential | null> => {
+    const stored = storedCredential();
     if (stored) return Promise.resolve(stored);
     if (tokenPromiseRef.current) return tokenPromiseRef.current;
     const active = document.activeElement;
     focusReturnRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
-    const pending = new Promise<string | null>((resolve) => {
+    const pending = new Promise<DirectorCredential | null>((resolve) => {
       tokenResolverRef.current = resolve;
     });
     tokenPromiseRef.current = pending;
@@ -202,7 +204,7 @@ export function AuditMetricsPage() {
     return () => window.clearTimeout(timer);
   }, [tokenDialogOpen]);
 
-  function settleToken(token: string | null) {
+  function settleToken(token: DirectorCredential | null) {
     tokenResolverRef.current?.(token);
     tokenResolverRef.current = null;
     tokenPromiseRef.current = null;
@@ -215,7 +217,7 @@ export function AuditMetricsPage() {
     const token = tokenInput.trim();
     if (!token) return;
     setOperatorToken(token);
-    settleToken(token);
+    settleToken({ kind: "key", token });
   }
 
   // C01: safe metrics load independently and remain usable when protected
@@ -272,13 +274,13 @@ export function AuditMetricsPage() {
     applyId: number = applyEpochRef.current,
     ask = false,
     campaignFilter = campaignEvents,
-  ): Promise<string | null> {
+  ): Promise<DirectorCredential | null> {
     const epoch = ++auditEpochRef.current;
     const current = () => epoch === auditEpochRef.current && applyId === applyEpochRef.current;
     // #515: the key dialog opens only when the Director chooses Unlock events.
-    if (!ask && !getOperatorToken()) {
+    if (!ask && !storedCredential()) {
       setUnlocking(false);
-      // #659: no key, so no protected rows, labels or counts stay on the page.
+      // #659: without a credential, no protected rows, labels or counts stay on the page.
       setEventsResult(null);
       setEventsState("locked");
       setEventsError("");
@@ -308,7 +310,7 @@ export function AuditMetricsPage() {
         teamId: campaign?.teamId,
         teamContextKey: filters.teamKey || undefined,
         scopeContextKey: filters.scopeKey || undefined,
-        operatorToken: token,
+        credential: token,
       });
       if (!current()) return token;
       setEventsResult({ data, filters, campaignChanges: campaign !== null, page: requestedPage, observedAt: new Date().toISOString() });
@@ -320,9 +322,10 @@ export function AuditMetricsPage() {
       return token;
     } catch (cause) {
       // C13: a refused token is never sent again; the next read asks for a
-      // replacement. A newer stored token is kept.
+      // replacement. A newer stored token is kept, and a refused session never
+      // clears the key (R1).
       const refused = cause instanceof ApiHttpError && cause.status === 401;
-      if (refused && getOperatorToken() === token) {
+      if (refused && token.kind === "key" && getOperatorToken() === token.token) {
         clearOperatorToken();
       }
       if (!current()) return null;
@@ -343,7 +346,7 @@ export function AuditMetricsPage() {
 
   // #520: the refused agent requests of the 7-day window. The read uses the
   // Director key that the events read already holds. It never asks again.
-  async function loadRefusals(filters: AppliedFilters, token: string, applyId: number) {
+  async function loadRefusals(filters: AppliedFilters, token: DirectorCredential, applyId: number) {
     const epoch = ++refusalEpochRef.current;
     const current = () => epoch === refusalEpochRef.current && applyId === applyEpochRef.current;
     const windowStartMs = Date.parse(windowBounds(filters.windowId, instrumentationRef.current, Date.now()).windowStart);
@@ -358,7 +361,7 @@ export function AuditMetricsPage() {
           eventKind: "continuation_request",
           teamContextKey: filters.teamKey || undefined,
           scopeContextKey: filters.scopeKey || undefined,
-          operatorToken: token,
+          credential: token,
         });
         if (!current()) return;
         collected.push(...data.items);
@@ -373,7 +376,7 @@ export function AuditMetricsPage() {
     } catch (cause) {
       if (!current()) return;
       if (cause instanceof ApiHttpError && cause.status === 401) {
-        if (getOperatorToken() === token) clearOperatorToken();
+        if (token.kind === "key" && getOperatorToken() === token.token) clearOperatorToken();
         revokeProtected(cause.message);
       } else {
         setRefusalState("failed");
@@ -403,7 +406,7 @@ export function AuditMetricsPage() {
 
   // The Team and Repository choices. The route needs the Director key. While
   // the page is locked the selects offer only "All".
-  async function loadFilterOptions(token: string, current: () => boolean) {
+  async function loadFilterOptions(token: DirectorCredential, current: () => boolean) {
     if (optionsLoadedRef.current) return;
     try {
       const list = await fetchContextKeys(token);

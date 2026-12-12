@@ -8,6 +8,9 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import type { BridgeAttachment } from './types'
 
 interface ImageAttachmentDialogProps {
@@ -47,6 +50,8 @@ export function ImageAttachmentDialog({
   onPaste,
   onSwitchInteractive,
 }: ImageAttachmentDialogProps) {
+  const interact = useTeamAction('admin')
+  const usesSession = useDirectorCredential()?.kind === 'session'
   const canPaste = Boolean(attachment) && !uploading && !pasting && !readOnly
 
   return (
@@ -58,7 +63,7 @@ export function ImageAttachmentDialog({
             Attach image to session
           </DialogTitle>
           <DialogDescription>
-            Uploads the image to this Albiex Synth City host. Pasting its file-path prompt into {targetLabel} requires interactive mode and the Synth City Director key.
+            Uploads the image to this Albiex Synth City host. Pasting its file-path prompt into {targetLabel} requires interactive mode{!usesSession && ' and the Synth City Director key'}.
           </DialogDescription>
         </DialogHeader>
 
@@ -97,25 +102,29 @@ export function ImageAttachmentDialog({
 
             {readOnly && !error && (
               <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
-                This terminal is read-only. Enter the Synth City Director key to switch to interactive mode before pasting into tmux.
+                This terminal is read-only.{' '}
+                {usesSession
+                  ? 'Switch to interactive mode before pasting into tmux.'
+                  : 'Enter the Synth City Director key to switch to interactive mode before pasting into tmux.'}
               </div>
             )}
           </div>
         </div>
 
+        <ReadOnlyNotice id={interact.id} reason={interact.reason} />
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={pasting}>
             Cancel
           </Button>
           {readOnly && (
-            <Button variant="outline" onClick={onSwitchInteractive} disabled={uploading || pasting}>
+            <Button variant="outline" onClick={() => interact.run(onSwitchInteractive)} disabled={uploading || pasting} {...interact.aria}>
               Switch to interactive
             </Button>
           )}
-          <Button variant="outline" onClick={() => onPaste(false)} disabled={!canPaste}>
+          <Button variant="outline" onClick={() => interact.run(() => { if (canPaste) onPaste(false) })} disabled={interact.allowed && !canPaste} {...interact.aria}>
             {pasting ? 'Pasting...' : 'Paste reference'}
           </Button>
-          <Button onClick={() => onPaste(true)} disabled={!canPaste}>
+          <Button onClick={() => interact.run(() => { if (canPaste) onPaste(true) })} disabled={interact.allowed && !canPaste} {...interact.aria}>
             {pasting ? 'Pasting...' : 'Paste and submit'}
           </Button>
         </DialogFooter>

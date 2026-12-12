@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import type { useTeamAction } from './teamActionPermissions'
+import { useCallback, useId, useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { apiClient } from '@/lib/api'
+import { credentialHeaders, type DirectorCredential } from '@/lib/authHeaders'
 import { relativeAge } from '@/lib/relativeAge'
 import { formatServerTime, parseServerTime } from '@/lib/serverTime'
 
@@ -121,10 +124,13 @@ function validFollowups(values: unknown): values is OwnerFollowup[] {
   })
 }
 
-export function BacklogCoordination({ scopeId, withOperatorToken }: {
+export function BacklogCoordination({ scopeId, permission, withOperatorToken }: {
   scopeId: number
-  withOperatorToken: <T>(action: (token: string) => Promise<T>) => Promise<T>
+  permission?: Pick<ReturnType<typeof useTeamAction>, 'reason' | 'addSelfPresetId' | 'isAllowed' | 'assertAllowed'>
+  withOperatorToken: <T>(action: (credential: DirectorCredential) => Promise<T>) => Promise<T>
 }) {
+  const noticeId = useId()
+  const reason = permission?.reason ?? null
   const [data, setData] = useState<Summary | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
@@ -196,6 +202,7 @@ export function BacklogCoordination({ scopeId, withOperatorToken }: {
     setSaveError(null); setOpen(true)
   }
   const save = async () => {
+    if (permission && !permission.isAllowed()) return
     setSaving(true); setSaveError(null)
     try {
       const pieces = numbers.trim() ? numbers.split(',').map((value) => value.trim()) : []
@@ -209,11 +216,14 @@ export function BacklogCoordination({ scopeId, withOperatorToken }: {
       if (!daily.trim() || !Number.isInteger(cap) || cap < 1 || cap > 48) throw new Error('Use a daily notification limit from 1 to 48.')
       const latest = await apiClient<Summary>(path, { cache: 'no-store' })
       if (JSON.stringify(policy(latest)) !== JSON.stringify(originalPolicy.current)) throw new Error('Coordination policy changed. Close and reopen this dialog to review it.')
-      await withOperatorToken((token) => apiClient<Summary>(`${path}-policy`, {
-        method: 'PUT', headers: { 'X-Synth-City-Operator-Token': token },
+      await withOperatorToken((credential) => {
+        permission?.assertAllowed()
+        return apiClient<Summary>(`${path}-policy`, {
+          method: 'PUT', headers: credentialHeaders(credential),
         body: JSON.stringify({ expected_version: latest.version, enabled, issue_numbers: selected,
-          fallback_seconds: fallback, max_daily_requests: cap }),
-      }))
+            fallback_seconds: fallback, max_daily_requests: cap }),
+        })
+      })
       setOpen(false); await refresh()
     } catch (failure) {
       setSaveError(failure instanceof Error ? failure.message : 'Could not save coordination policy.')
@@ -236,7 +246,11 @@ export function BacklogCoordination({ scopeId, withOperatorToken }: {
       <div><h4 className="font-medium">{heading}</h4>
         <p className="mt-1 text-muted-foreground">Independent work can continue while another PR awaits your merge. The Leader must verify its gates and admit it.</p>
       </div>
-      <Button variant="outline" size="sm" disabled={!data} onClick={configure}>Configure backlog</Button>
+      <ReadOnlyNotice id={noticeId} reason={reason} addSelfPresetId={permission?.addSelfPresetId} />
+      <Button variant="outline" size="sm" disabled={!data && reason === null}
+        className="aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+        aria-disabled={reason !== null || undefined} aria-describedby={reason ? noticeId : undefined}
+        onClick={() => { if (!permission || permission.isAllowed()) configure() }}>Configure backlog</Button>
     </div>
     {error && <p role="alert" className="mt-2 text-amber-700 dark:text-amber-500">{error}</p>}
     {data && <>
@@ -309,7 +323,7 @@ export function BacklogCoordination({ scopeId, withOperatorToken }: {
       </div>}
       </details>}
     </>}
-    <Dialog open={open} onOpenChange={(next) => { if (!saving) setOpen(next) }}>
+    <Dialog open={open && reason === null} onOpenChange={(next) => { if (!saving) setOpen(next) }}>
       <DialogContent><DialogHeader><DialogTitle>Leader backlog coordination</DialogTitle>
         <DialogDescription>Select the issues already assigned to this team. The Leader assesses their remaining work and reviewed gates; selecting issues does not make them dispatch-ready or authorize a merge.</DialogDescription>
       </DialogHeader>
