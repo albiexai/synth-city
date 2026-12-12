@@ -40,6 +40,9 @@ function write(paths: string[]): void {
 const listeners = new Set<() => void>()
 const notify = () => listeners.forEach((listener) => listener())
 
+/** Tells the subscribers that the stored list changed outside this module (sign-out clears it). */
+export function recentsCleared(): void { notify() }
+
 export function subscribeRecent(listener: () => void): () => void {
   listeners.add(listener)
   return () => { listeners.delete(listener) }

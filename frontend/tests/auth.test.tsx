@@ -5,10 +5,14 @@ import { BrowserRouter, MemoryRouter, Route, Routes, useLocation } from 'react-r
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AuthCallbackPage } from '../src/features/auth/AuthCallbackPage'
 import { SessionHeader } from '../src/features/auth/SessionHeader'
+import { PermissionsProvider } from '../src/features/auth/usePermissions'
+import { UsersPage } from '../src/features/users/UsersPage'
 import { SignInPage } from '../src/features/auth/SignInPage'
 import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { subscribeRecent } from '../src/components/layout/recentPages'
+import { PRODUCT_STORAGE_KEYS } from '../src/lib/browserStorageMigration'
 import { apiClient, CredentialConflictError, endSession, getUserSession, isSigningOut, resetRequestTracking, revokeSession, SignedOutError, SIGNING_OUT_EVENT, setSigninEnabled, setUserSession } from '../src/lib/api'
 
 // #2088 (S2-d1): the web sign-in UI. GitHub and the backend are faked at fetch; nothing here reaches a network.
@@ -196,6 +200,11 @@ describe('the session gate and the header', () => {
   it('sign-out calls /auth/sign-out, clears storage and goes to /sign-in', async () => {
     setUserSession('sess-1')
     resetAuthState()
+    // #2284: the nav's open sections and recent pages belong to the person who leaves, so they go too.
+    localStorage.setItem(PRODUCT_STORAGE_KEYS.navOpen, JSON.stringify(['teams']))
+    localStorage.setItem(PRODUCT_STORAGE_KEYS.navRecent, JSON.stringify(['/teams']))
+    const recentsChanged = vi.fn()
+    const unsubscribe = subscribeRecent(recentsChanged)
     fakeBackend({ 'auth/status': ON, 'auth/me': { body: ME }, 'auth/sign-out': { status: 204 } })
     renderAt('/teams')
     const header = await screen.findByRole('group', { name: 'Signed in as mpatel, member' })
@@ -206,6 +215,41 @@ describe('the session gate and the header', () => {
     expect(signOut.method).toBe('POST')
     expect(signOut.headers['x-synth-city-user-session']).toBe('sess-1')
     expect(getUserSession()).toBeNull()
+    expect(localStorage.getItem(PRODUCT_STORAGE_KEYS.navOpen)).toBeNull()
+    expect(localStorage.getItem(PRODUCT_STORAGE_KEYS.navRecent)).toBeNull()
+    expect(recentsChanged).toHaveBeenCalled()
+    unsubscribe()
+  })
+
+  // #2284: a failed read of /auth/me or /auth/status must not take the way out away from a stored session.
+  it.each([
+    ['/auth/me fails', { 'auth/status': ON, 'auth/me': { status: 500, body: { detail: 'boom' } } }],
+    ['/auth/status fails', { 'auth/status': { status: 500, body: { detail: 'boom' } } }],
+  ])('shows Sign out and ends the session when %s', async (_name, answers) => {
+    setUserSession('sess-1')
+    resetAuthState()
+    fakeBackend({ ...answers, 'auth/sign-out': { status: 204 } })
+    renderAt('/teams')
+    await userEvent.click(await screen.findByRole('button', { name: 'Sign out' }))
+    await waitFor(() => expect(where()).toBe('/sign-in'))
+    expect(calls.some((call) => call.path === 'auth/sign-out')).toBe(true)
+    expect(getUserSession()).toBeNull()
+  })
+
+  // #2284 (V2 review 1107): the Users page denies a known non-admin only. The real provider runs here: the page tests mock it.
+  it.each([
+    ['the status read is pending', { 'auth/status': new Promise<never>(() => {}) }, false, true],
+    ['the status read fails', { 'auth/status': { status: 500, body: { detail: 'boom' } } }, true, false],
+    ['the identity read fails', { 'auth/status': ON, 'auth/me': { status: 500, body: { detail: 'boom' } } }, true, false],
+  ])('the Users page waits or reads, and does not deny, while the role is unknown: %s', async (_name, answers, reads, waits) => {
+    setUserSession('sess-1')
+    resetAuthState()
+    fakeBackend({ ...answers, users: { body: [] }, 'agent-teams/presets': { body: { presets: [] } } })
+    renderAt('/users', <Route path="users" element={<PermissionsProvider><UsersPage /></PermissionsProvider>} />)
+    await waitFor(() => expect(calls.some((call) => call.path === 'users') || waits).toBe(true))
+    if (waits) expect(screen.getByRole('status')).toHaveTextContent('Checking your access')
+    expect(screen.queryByText('Only admins can view Users.')).not.toBeInTheDocument()
+    expect(calls.some((call) => call.path === 'users')).toBe(reads)
   })
 
   it('with sign-in off nothing changes: no header, no redirect, /sign-in goes home, and an old session is dropped', async () => {

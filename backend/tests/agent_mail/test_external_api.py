@@ -19,7 +19,7 @@ from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, GithubWorkItem, MailAgentSession,
     MailExternalActor, MailMessage, MailReceipt, MailTeamMember, TeamDirector, TeamGithubScope, UserSession,
 )
-from app.models.schemas import MailMessageCreate
+from app.models.schemas import MailExternalActorCreate, MailMessageCreate
 from app.services import team_directors_service as user_policy
 from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service
 from app.services.agent_team_supervisor_service import bind_supervisor
@@ -579,6 +579,198 @@ async def test_browser_actor_sends_follow_the_current_user_scope(client, db, too
             assert len(wakes) == wake_count
 
 
+async def _seed_browser_actors(db, user_id, count, *, created=None, oldest_offset=0):
+    """Populate an isolated database with already registered tab identities."""
+    created = created or datetime(2026, 12, 1)
+    rows = [
+        MailExternalActor(
+            actor_key=f"fixture-tab-{user_id}-{oldest_offset + index}",
+            display_name="Registered fixture tab", kind="browser",
+            token_hash=hashlib.sha256(f"fixture-digest-{user_id}-{oldest_offset + index}".encode()).hexdigest(),
+            browser_user_id=user_id, browser_admission=0,
+            created_at=created + timedelta(seconds=oldest_offset + index),
+        )
+        for index in range(count)
+    ]
+    db.add_all(rows)
+    await db.commit()
+    return [actor.id for actor in rows]
+
+
+async def _live_browser_actor_ids(db, user_id):
+    return set(await db.scalars(select(MailExternalActor.id).where(
+        MailExternalActor.browser_user_id == user_id,
+        MailExternalActor.revoked_at.is_(None),
+    )))
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
+@pytest.mark.parametrize("operation", ["new_tab", "operator_restore"])
+async def test_browser_actor_capacity_retires_oldest_within_one_admission(client, db, tool_mail_world, operation):
+    user_id, headers = await _browser_user(db, "Capacity fixture", "member")
+    other_id, _ = await _browser_user(db, "Separate fixture", "member")
+    initial = await _seed_browser_actors(db, user_id, 8)
+    other = await _seed_browser_actors(db, other_id, 1)
+    if operation == "operator_restore":
+        restored_id, = await _seed_browser_actors(db, user_id, 1, oldest_offset=8)
+        revoke = await client.post(f"{ACTORS_PATH}/{restored_id}/revoke", headers=DIRECTOR_HEADERS)
+        assert revoke.status_code == 200
+        restore = await client.post(f"{ACTORS_PATH}/{restored_id}/restore", headers=DIRECTOR_HEADERS)
+        assert restore.status_code == 200
+        actor_id, token = restore.json()["actor"]["id"], restore.json()["token"]
+        assert actor_id == restored_id
+    else:
+        token, actor = await _actor_token(client, "normal-capacity-tab", headers=headers)
+        actor_id = actor["id"]
+
+    assert await _live_browser_actor_ids(db, user_id) == {*initial[1:], actor_id}
+    assert await _live_browser_actor_ids(db, other_id) == set(other)
+    assert await db.get(MailExternalActor, initial[0], populate_existing=True) is not None
+    assert (await client.get(f"{ACTORS_PATH}/me", headers=_auth(token))).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
+async def test_reopening_capacity_retired_tab_preserves_identity_and_explicit_revocation(client, db, tool_mail_world):
+    user_id, headers = await _browser_user(db, "Reopen fixture", "member")
+    key = "legitimate-tab-reopen"
+    old_token, old_actor = await _actor_token(client, key, headers=headers)
+    # The fixture fill is newer than the existing tab.
+    start = datetime.utcnow() + timedelta(seconds=1)
+    await _seed_browser_actors(db, user_id, 7, created=start)
+    _, new_actor = await _actor_token(client, "legitimate-tab-new", headers=headers)
+    assert old_actor["id"] not in await _live_browser_actor_ids(db, user_id)
+    assert new_actor["id"] in await _live_browser_actor_ids(db, user_id)
+
+    new_token, reopened = await _actor_token(client, key, headers=headers)
+    assert reopened["id"] == old_actor["id"]
+    live = await _live_browser_actor_ids(db, user_id)
+    assert len(live) == 8 and reopened["id"] in live
+    me = f"{ACTORS_PATH}/me"
+    assert (await client.get(me, headers=_auth(old_token))).status_code == 401
+    assert (await client.get(me, headers=_auth(new_token))).status_code == 200
+
+    revoke = await client.post(f"{ACTORS_PATH}/{reopened['id']}/revoke", headers=DIRECTOR_HEADERS)
+    assert revoke.status_code == 200
+    refused = await client.post(ACTORS_PATH, headers=headers, json={"actor_key": key, "display_name": "Same tab"})
+    assert refused.status_code == 409
+    assert refused.json() == {"detail": "external_actor_state_conflict"}
+    assert (await client.get(me, headers=_auth(new_token))).status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_parallel_browser_registrations_share_the_admission_cap(concurrent_actor_client, monkeypatch):
+    client, sessions = concurrent_actor_client
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
+    monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
+    async with sessions() as db:
+        user_id, headers = await _browser_user(db, "Parallel fixture", "member")
+        initial = await _seed_browser_actors(db, user_id, 7)
+
+    results = await asyncio.gather(
+        _actor_token(client, "normal-tab-one", headers=headers),
+        _actor_token(client, "normal-tab-two", headers=headers),
+    )
+
+    async with sessions() as db:
+        assert await _live_browser_actor_ids(db, user_id) == {
+            *initial[1:], *(actor["id"] for _, actor in results),
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
+@pytest.mark.parametrize("mismatch", ["user", "admission"])
+async def test_browser_registration_preserves_existing_actor_ownership(client, db, tool_mail_world, mismatch):
+    user_id, headers = await _browser_user(db, "Requested tab owner", "member")
+    other_id, _ = await _browser_user(db, "Separate tab owner", "member")
+    key = "legitimate-tab-ownership"
+    expected_key = hashlib.sha256(f"{user_id}:0:{key}".encode()).hexdigest()
+    db.add(MailExternalActor(
+        actor_key=f"browser-{expected_key}", display_name="Previously registered fixture",
+        token_hash=hashlib.sha256(b"synthetic-existing-tab").hexdigest(),
+        browser_user_id=other_id if mismatch == "user" else user_id,
+        browser_admission=0 if mismatch == "user" else 1,
+    ))
+    await db.commit()
+
+    response = await client.post(ACTORS_PATH, headers=headers, json={"actor_key": key, "display_name": "Same tab"})
+    assert response.status_code == 409
+    assert response.json() == {"detail": "external_actor_state_conflict"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_browser_provisioning_serializes_with_policy_changes(concurrent_actor_client, monkeypatch):
+    _, sessions = concurrent_actor_client
+    async with sessions() as db:
+        admin = Principal(await bootstrap_user_id(db), "admin", "emergency_key", "api")
+        user_id, _ = await _browser_user(db, "Provisioning transaction fixture", "member")
+        session_id = await db.scalar(select(UserSession.id).where(UserSession.user_id == user_id))
+
+    async with sessions() as provisioning, sessions() as policy:
+        await policy.execute(text("PRAGMA busy_timeout = 0"))
+        scalar = provisioning.scalar
+
+        async def change_policy_during_provision(*args, **kwargs):
+            result = await scalar(*args, **kwargs)
+            if "SELECT factory_users.browser_actor_admission" in str(args[0]):
+                # The provisioning transaction owns the writer slot by the time it reads admission.
+                with pytest.raises(OperationalError, match="database is locked"):
+                    await user_policy.remove_user(policy, admin, user_id)
+                await policy.rollback()
+            return result
+
+        monkeypatch.setattr(provisioning, "scalar", change_policy_during_provision)
+        provisioned = await external_agent_mail_service.provision_browser_actor(
+            provisioning, MailExternalActorCreate(actor_key="transaction-fixture", display_name="Fixture"),
+            user_id, session_id, {"actor_kind": "operator", "actor_reference": "fixture-user"},
+        )
+        await user_policy.remove_user(policy, admin, user_id)
+        await policy.commit()
+        assert await policy.scalar(select(MailExternalActor.revoked_at).where(
+            MailExternalActor.id == provisioned.actor.id,
+        ))
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_actor_authentication_limits_the_lookup_to_the_digest(client, db):
+    token, actor = await _actor_token(client)
+    statements = []
+    connection = (await db.connection()).sync_connection
+
+    def observe_lookup(_connection, _cursor, statement, _params, _context, _executemany):
+        if statement.startswith("SELECT") and "FROM mail_external_actors" in statement:
+            statements.append(statement)
+
+    event.listen(connection, "before_cursor_execute", observe_lookup)
+    try:
+        matched = await external_agent_mail_service.authenticate_actor(db, token)
+    finally:
+        event.remove(connection, "before_cursor_execute", observe_lookup)
+
+    assert matched.id == actor["id"] and matched.last_used_at is not None
+    assert statements and all("mail_external_actors.token_hash = ?" in statement for statement in statements)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_signin_off_preserves_loopback_only_legacy_actor_registration(client, monkeypatch):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "")
+    payload = {"actor_key": "existing-legacy-boundary", "display_name": "Fixture tool"}
+    transport = httpx.ASGITransport(app=app, client=("192.0.2.1", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as remote:
+        refused = await remote.post(ACTORS_PATH, headers=DIRECTOR_HEADERS, json=payload)
+    assert refused.status_code == 403
+    assert (await client.post(ACTORS_PATH, headers=DIRECTOR_HEADERS, json=payload)).status_code == 200
+
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(client, db, monkeypatch):
@@ -690,6 +882,7 @@ async def test_removed_browser_actor_stays_retired_after_readmission(client, db,
     old_thread_id = first_send.json()["message"]["id"]
     assert (await client.delete(f"/api/v1/users/{user_id}", headers=DIRECTOR_HEADERS)).status_code == 204
     await db.commit()
+    assert await db.scalar(select(MailExternalActor.revoked_at).where(MailExternalActor.id == old_actor["id"]))
     assert (await send(old_token)).status_code == 401
     revived_id, fresh_session = await admit()
     assert revived_id == user_id
@@ -700,7 +893,21 @@ async def test_removed_browser_actor_stays_retired_after_readmission(client, db,
             kind="message", recipient_member_id=recipient_id, body_markdown="Earlier authorization snapshot",
         ), sender_actor_id=old_actor["id"], auto_nudge=False)
     await db.rollback()
+
+    stale_token = "synthetic-earlier-admission"
+    stale = MailExternalActor(
+        actor_key="fixture-pre-upgrade-admission", display_name="Earlier fixture tab",
+        token_hash=hashlib.sha256(stale_token.encode()).hexdigest(),
+        browser_user_id=user_id, browser_admission=0,
+    )
+    db.add(stale)
+    await db.commit()
+    stale_id = stale.id
+    assert (await send(stale_token)).status_code == 401
+    refuse_restore = await client.post(f"{ACTORS_PATH}/{old_actor['id']}/restore", headers=DIRECTOR_HEADERS)
+    assert refuse_restore.status_code == 409
     new_token, new_actor = await _actor_token(client, tab_key, headers=fresh_session)
+    assert await db.scalar(select(MailExternalActor.revoked_at).where(MailExternalActor.id == stale_id))
     assert new_actor["id"] != old_actor["id"]
     assert (await send(new_token)).status_code == 200
     assert (await client.get(f"/api/v1/external/agent-mail/threads/{old_thread_id}",
@@ -735,6 +942,7 @@ async def test_bootstrap_unclaim_retires_the_earlier_tab_actor(client, db, tool_
     assert (await send(old_token)).status_code == 200
     assert (await client.delete("/api/v1/users/bootstrap/claim", headers=DIRECTOR_HEADERS)).status_code == 204
     await db.commit()
+    assert await db.scalar(select(MailExternalActor.revoked_at).where(MailExternalActor.id == old_actor["id"]))
     assert (await send(old_token)).status_code == 401
     second = await claim(603, "fixture-second-claim")
     assert (await send(old_token)).status_code == 401
@@ -746,7 +954,7 @@ async def test_bootstrap_unclaim_retires_the_earlier_tab_actor(client, db, tool_
 @pytest.mark.asyncio
 @pytest.mark.invariant
 @pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
-@pytest.mark.parametrize("session_change", ["revoked", "expired"])
+@pytest.mark.parametrize("session_change", ["revoked", "expired", "idle"])
 async def test_browser_provisioning_refuses_a_session_invalidated_after_route_auth(
     client, db, tool_mail_world, monkeypatch, session_change,
 ):
@@ -762,7 +970,11 @@ async def test_browser_provisioning_refuses_a_session_invalidated_after_route_au
         else:
             session = await db.get(UserSession, session_id)
             assert session.user_id == user_id and session.revoked_at is None
-            session.expires_at = datetime.utcnow() - timedelta(seconds=1)
+            now = datetime.utcnow()
+            if session_change == "expired":
+                session.expires_at = now - timedelta(seconds=1)
+            else:
+                session.last_used_at = now - timedelta(minutes=settings.user_session_idle_minutes + 1)
         await db.commit()
         return await provision(db, request, user_id, session_id, acting_user)
 

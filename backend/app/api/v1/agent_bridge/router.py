@@ -24,8 +24,13 @@ from app.config import settings
 from app.api.v1.deps import authorize_admin, route_mail_session
 from app.api.v1.read_authority import authorize_attachment_ticket
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
-from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions, discovered_pane_id
-from app.services.agent_bridge.terminal_access import attach_binding_ok, authorize_terminal_ticket, discovered_pane
+from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
+from app.services.agent_bridge.terminal_access import (
+    attach_member_authorized,
+    authorize_terminal_ticket,
+    discovered_pane,
+    require_preview_pane_id,
+)
 from app.services.user_sessions import signin_enabled
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
 from app.services.agent_bridge.spawn import kill_session, spawn_session
@@ -307,10 +312,7 @@ async def list_sessions(
 
 
 @router.get("/sessions/{target:path}/preview")
-def get_session_preview(target: str):
-    pane_id = discovered_pane_id(target)
-    if pane_id is None:
-        raise HTTPException(status_code=404, detail="session_not_found")
+def get_session_preview(target: str, pane_id: str = Depends(require_preview_pane_id)):
     content = capture_pane_preview(pane_id)
     if not content:
         raise HTTPException(status_code=404, detail="Could not capture pane")
@@ -327,14 +329,14 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
-    binding_required = False
+    member_user_id = None
     if signin_enabled():
         if purpose == "attachment":
             await authorize_attachment_ticket(request)
         else:
-            binding_required = await authorize_terminal_ticket(request, db, target)
+            member_user_id = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
-    return {"token": _terminal_tokens.issue(target, purpose, binding_required=binding_required)}
+    return {"token": _terminal_tokens.issue(target, purpose, member_user_id=member_user_id)}
 
 
 def _is_same_origin_host(origin: str, request_host: str) -> bool:
@@ -385,13 +387,12 @@ async def session_terminal(
 
     attach_target = None
     if signin_enabled():
-        # #2191: with sign-in on, every attach re-checks discovery and, for a member's ticket, the team-slot binding,
-        # then attaches by the discovered pane id.
+        # With sign-in on, attach uses the current discovered pane after checking a member's team authority.
         pane = discovered_pane(target)
         if pane is None:
             await websocket.close(code=4404, reason="Session not found")
             return
-        if grant.binding_required and not await attach_binding_ok(pane):
+        if grant.member_user_id is not None and not await attach_member_authorized(pane, grant.member_user_id):
             await websocket.close(code=4403, reason="Admin required")
             return
         attach_target = pane.pane_id
