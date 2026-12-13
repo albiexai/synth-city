@@ -73,6 +73,7 @@ void main() {
     await client.postAuth(base, AuthPost.start, body: {'client': 'mobile'});
     final poll = await client.postAuth(base, AuthPost.poll, body: {'handle': 'fixture'});
     expect(poll.statusCode, 429);
+    expect(poll.retryAfter, '30');
     expect(client.retryIn(base), Duration.zero);
     await client.postAuth(base, AuthPost.signOut);
     expect(calls, 2);
@@ -82,6 +83,56 @@ void main() {
       ('POST', '/api/v1/auth/github/device/poll', null, '{"handle":"fixture"}'),
       ('POST', '/api/v1/auth/sign-out', _marker, '{}'),
     ]);
+  });
+
+  for (final (status, payload, code) in [
+    (202, '{"status":"pending"}', null),
+    (202, '{"status":"slow_down","interval_seconds":15}', null),
+    (429, '{"detail":"slow_down"}', 'slow_down'),
+    (400, '{"detail":"github_state_invalid"}', 'github_state_invalid'),
+    (403, '{"detail":{"code":"not_team_member"}}', 'not_team_member'),
+  ]) {
+    test('anonymous poll preserves $status $payload without Retry-After', () async {
+      final base = await _server((request) async {
+        await request.drain<void>();
+        expect(request.headers.value(_header), isNull);
+        expect(request.headers.value(HttpHeaders.acceptEncodingHeader), 'identity');
+        request.response
+          ..statusCode = status
+          ..write(payload);
+      });
+      final client = FactoryClient();
+      addTearDown(client.close);
+      final poll = await client.postAuth(base, AuthPost.poll, body: {'handle': 'fixture'});
+      expect(poll.statusCode, status);
+      expect(utf8.decode(poll.body), payload);
+      expect(poll.detailCode, code);
+      expect(poll.retryAfter, isNull);
+      expect(client.retryIn(base), Duration.zero);
+    });
+  }
+
+  test('poll keeps the 8 KiB boundary and drops oversized or encoded bodies', () async {
+    var index = 0;
+    final base = await _server((request) async {
+      await request.drain<void>();
+      final response = request.response;
+      final i = index++;
+      response.statusCode = i < 2 ? 202 : 429;
+      if (i >= 2) response.headers.set(HttpHeaders.retryAfterHeader, '7');
+      if (i == 3) response.headers.set(HttpHeaders.contentEncodingHeader, 'gzip');
+      final size = [8192, 8193, 8193, 128][i];
+      if (i != 2) response.contentLength = size;
+      response.write('{"detail":"slow_down"}'.padRight(size));
+    });
+    final client = FactoryClient();
+    addTearDown(client.close);
+    for (final (status, length) in [(202, 8192), (202, 0), (429, 0), (429, 0)]) {
+      final poll = await client.postAuth(base, AuthPost.poll, body: {'handle': 'fixture'});
+      expect(poll.statusCode, status);
+      expect(poll.body, hasLength(length));
+      expect(poll.retryAfter, status == 429 ? '7' : isNull);
+    }
   });
 
   test('no GET or POST redirect is followed, even on the same origin', () async {

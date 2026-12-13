@@ -68,6 +68,23 @@ final class FactoryResponse {
   final int statusCode;
   final List<int> body;
   final String? retryAfter;
+
+  // Only surface a short machine-readable reason, never arbitrary error text.
+  static final _code = RegExp(r'^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$');
+  String? get detailCode {
+    if (body.isNotEmpty && body.length <= _maxRefusalBytes) {
+      try {
+        final value = jsonDecode(utf8.decode(body));
+        if (value case {'detail': final String code} ||
+            {'detail': {'code': final String code}}) {
+          if (_code.hasMatch(code)) return code;
+        }
+      } on FormatException {
+        // The status alone is sufficient, including for non-JSON gateways.
+      }
+    }
+    return null;
+  }
 }
 
 class FactoryReadException implements Exception {
@@ -89,23 +106,6 @@ final class ReadForbidden extends FactoryReadException {
 
   final String? code;
   String get message => code == null ? 'Not allowed' : 'Not allowed · $code';
-
-  // Only surface a short machine-readable reason, never arbitrary error text.
-  static final _code = RegExp(r'^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$');
-  static ReadForbidden fromBody(List<int> body) {
-    if (body.isNotEmpty && body.length <= _maxRefusalBytes) {
-      try {
-        final value = jsonDecode(utf8.decode(body));
-        if (value case {'detail': final String code} ||
-            {'detail': {'code': final String code}}) {
-          if (_code.hasMatch(code)) return ReadForbidden(code);
-        }
-      } on FormatException {
-        // The status alone is sufficient, including for non-JSON gateways.
-      }
-    }
-    return const ReadForbidden(null);
-  }
 }
 
 final class FactoryRateLimited extends FactoryReadException {
@@ -535,7 +535,7 @@ final class FactoryClient {
       throw const SignInRequired();
     }
     if (response.statusCode == HttpStatus.forbidden) {
-      throw ReadForbidden.fromBody(response.body);
+      throw ReadForbidden(response.detailCode);
     }
     if (response.statusCode == HttpStatus.tooManyRequests) {
       final next = _retryDeadline(response.retryAfter, now().toUtc());
@@ -670,35 +670,41 @@ final class _IoTransport implements FactoryTransport {
       request.add(utf8.encode(jsonEncode(post)));
     }
     final response = await request.close();
-    if (response.statusCode == HttpStatus.tooManyRequests) {
-      final values = response.headers[HttpHeaders.retryAfterHeader];
-      return FactoryResponse(
-        response.statusCode,
-        const [],
-        retryAfter: values?.length == 1 ? values!.single : null,
-      );
+    final status = response.statusCode;
+    final bounded = switch (status) {
+      HttpStatus.accepted ||
+      HttpStatus.badRequest ||
+      HttpStatus.forbidden ||
+      HttpStatus.tooManyRequests => true,
+      _ => false,
+    };
+    if (!bounded && status != HttpStatus.ok) {
+      return FactoryResponse(status, const []);
     }
-    final forbidden = response.statusCode == HttpStatus.forbidden;
-    if (!forbidden && response.statusCode != HttpStatus.ok) {
-      return FactoryResponse(response.statusCode, const []);
-    }
-    final limit = forbidden ? _maxRefusalBytes : _maxResponseBytes;
-    final encoding = response.headers.value(HttpHeaders.contentEncodingHeader);
-    if ((encoding != null && encoding.toLowerCase() != 'identity') ||
+    final retry = status == HttpStatus.tooManyRequests
+        ? response.headers[HttpHeaders.retryAfterHeader]
+        : null;
+    final retryAfter = retry?.length == 1 ? retry!.single : null;
+    // Keep the status and retry hint even when a progress/refusal body is
+    // unusable. Never expose a truncated JSON prefix as a complete response.
+    final limit = bounded ? _maxRefusalBytes : _maxResponseBytes;
+    final encoding = response.headers[HttpHeaders.contentEncodingHeader];
+    if ((encoding != null &&
+            (encoding.length != 1 || encoding.single.toLowerCase() != 'identity')) ||
         response.contentLength > limit) {
-      if (forbidden) return const FactoryResponse(HttpStatus.forbidden, []);
+      if (bounded) return FactoryResponse(status, const [], retryAfter: retryAfter);
       throw const FactoryReadException();
     }
     final bytes = BytesBuilder(copy: false);
     await for (final chunk in response) {
       // Chunked responses have no declared length.
       if (chunk.length > limit - bytes.length) {
-        if (forbidden) return const FactoryResponse(HttpStatus.forbidden, []);
+        if (bounded) return FactoryResponse(status, const [], retryAfter: retryAfter);
         throw const FactoryReadException();
       }
       bytes.add(chunk);
     }
-    return FactoryResponse(response.statusCode, bytes.takeBytes());
+    return FactoryResponse(status, bytes.takeBytes(), retryAfter: retryAfter);
   }
 
   @override
