@@ -4,6 +4,8 @@ Android-first Flutter prototype for read-only factory work, teams, campaign prog
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
+If a factory requires sign-in, choose **Change controller** to open another factory. The Android preview cannot sign in yet.
+
 ## Run on an Android emulator
 
 Install Flutter **3.38.5**, JDK 17, the Android SDK and an Android emulator. Install the repository's backend and frontend prerequisites before starting the [isolated instance](../../frontend/e2e/README.md#the-isolated-instance).

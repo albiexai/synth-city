@@ -342,15 +342,24 @@ void main() {
   }
 
   testWidgets(
-    'switch to protected origin clears data and cannot retry after 401',
+    'signin_required explains the preview limit and lets you switch factories',
     (t) async {
       final transport = _Transport()
-        ..replies.addAll([() => counts(12), () => FactoryResponse(401, [])]);
+        ..replies.addAll([
+          () => counts(12),
+          () => FactoryResponse(401, utf8.encode('{"detail":{"code":"signin_required"}}')),
+          () => counts(3),
+        ]);
       await open(t, transport);
       _expectAttention(12);
       await switchTo(t, 'https://second.invalid');
       await t.pump(const Duration(hours: 2));
       expect(find.text('Sign-in required'), findsOneWidget);
+      expect(
+        find.text('This factory requires sign-in. The Android preview does not support sign-in yet.'),
+        findsOneWidget,
+      );
+      expect(find.text('Retry'), findsNothing);
       expect(_tile('attention'), findsNothing);
       expect(_tile('total'), findsNothing);
       expect(find.byTooltip(RegExp('Observation time')), findsNothing);
@@ -360,9 +369,15 @@ void main() {
       await t.tap(find.text('Change controller'));
       await t.pumpAndSettle();
       expect(find.byType(TextField), findsOneWidget);
+      await t.enterText(find.byType(TextField), 'https://other.invalid');
+      await t.tap(find.text('Connect'));
+      await t.pumpAndSettle();
+      _expectAttention(3);
+      expect(find.text('Sign-in required'), findsNothing);
       expect(transport.visits.map((uri) => uri.host), [
         '127.0.0.1',
         'second.invalid',
+        'other.invalid',
       ]);
     },
   );
