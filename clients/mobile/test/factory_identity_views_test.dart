@@ -18,7 +18,7 @@ class _Transport implements FactoryTransport {
   final Future<FactoryResponse> status;
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async =>
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async =>
       switch (uri.path) {
         '/api/v1/status' => await status,
         '/api/v1/factory/overview' => ok(fixture('overview', 'normal')),

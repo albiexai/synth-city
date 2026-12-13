@@ -118,9 +118,9 @@ void main() {
     relay = _Relay(await HttpServer.bind(InternetAddress.loopbackIPv4, 0));
     credentialLookups = 0;
     client = FactoryClient(
-      credentialSource: (_) {
+      credentialSource: (origin) {
         credentialLookups++;
-        return 'Bearer private';
+        return PhoneSession(origin, 'synthetic');
       },
     );
     addTearDown(() => relay.server.close(force: true));

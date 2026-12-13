@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'factory_client.dart';
+import 'session_store.dart';
 
 @immutable
 class RecentController {
@@ -17,6 +18,7 @@ class RecentController {
 /// Device-local MRU. Never contacts a controller or chooses an active origin.
 class RecentControllers extends ChangeNotifier {
   static const _channel = MethodChannel('synth_mobile/recent_controllers');
+  static const _sessions = SessionStore();
   static const _limit = 8;
   static final _unsafeLabel = RegExp(r'[\p{C}\u2028\u2029<>]|://', unicode: true);
 
@@ -78,6 +80,11 @@ class RecentControllers extends ChangeNotifier {
       final previous = index < 0 ? null : _entries[index];
       final effectiveName = label ?? previous?.name;
       if (index == 0 && effectiveName == previous?.name) return;
+      // Only a new origin can evict a shortcut. Keep it retryable until its
+      // session has been erased, just as for an explicit forget.
+      if (index < 0 && _entries.length == _limit) {
+        await _sessions.delete(_entries.last.origin);
+      }
       await _write([
         RecentController(key, effectiveName),
         ..._entries.where((e) => e.origin != key).take(_limit - 1),
@@ -91,6 +98,7 @@ class RecentControllers extends ChangeNotifier {
     return _enqueue(() async {
       final index = _entries.indexWhere((e) => e.origin == key);
       if (index < 0) return;
+      await _sessions.delete(key);
       await _write([..._entries]..removeAt(index));
     });
   }

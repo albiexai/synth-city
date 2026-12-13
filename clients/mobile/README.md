@@ -1,6 +1,6 @@
 # Synth City mobile · Factory overview, work, teams and campaigns
 
-Android-first Flutter prototype for read-only factory work, teams, campaign progress and Supervisor status. Use a **disposable controller**. There is no operator key field, sign-in flow, credential storage, or write action. iOS is not configured.
+Android-first Flutter prototype for read-only factory work, teams, campaign progress and Supervisor status. Use a **disposable controller**. There is no operator key field, sign-in flow or factory write action. iOS is not configured.
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
@@ -30,6 +30,8 @@ flutter run -d "$EMULATOR"
 The default address is `http://127.0.0.1:18765`. The reverse mapping lets the app use its own loopback; **do not** expose the controller on your LAN or broaden Android's cleartext policy. Debug HTTP is limited to `127.0.0.1`. For any other host use HTTPS with a trusted certificate.
 
 Use **More options → Change controller** to enter an address. After a successful Overview read, the app remembers up to eight recently connected addresses on this phone, most recent first. Shortcuts show the factory name when available and the full address so you can distinguish factories with the same name. Tap a shortcut, check its address, then tap **Connect**. Forget a shortcut to remove it. Only names and origins are saved, outside Android backups; there are no saved credentials or observations.
+
+The preview still connects anonymously. The session store is exercised only with synthetic test values. It requires Android 9 or later and an unlocked device, uses Android Keystore encryption, and is excluded from backup and device transfer. Forgetting a shortcut or replacing the oldest shortcut removes its associated session first. Changing an address never transfers a session.
 
 On launch, Overview opens the most recently used controller still in that list. With no valid saved address, it opens the default loopback address. If the selected controller is offline, the app stays there and offers **Change controller**; it never tries other factories automatically. A `401` removes the affected shortcut, and switching factories discards the previous factory’s observations.
 
@@ -74,6 +76,8 @@ From `clients/mobile`:
 ```sh
 flutter analyze
 flutter test
+# Only on a disposable Android 9+ emulator, unlocked:
+flutter test integration_test/session_store_test.dart -d "$EMULATOR"
 # With the disposable instance and reverse mapping above still running:
 EMULATOR="$EMULATOR" bash tool/test_disposable.sh
 # For the terminal test, start e2e-instance.sh with its private tmux enabled.

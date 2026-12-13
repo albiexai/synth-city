@@ -11,8 +11,8 @@ final class _Transport implements FactoryTransport {
   final calls = <({Uri uri, String? auth})>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
-    calls.add((uri: uri, auth: authorization));
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    calls.add((uri: uri, auth: session));
     return reply;
   }
 

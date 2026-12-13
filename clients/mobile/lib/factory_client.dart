@@ -15,13 +15,51 @@ part 'work_items.dart';
 const _maxResponseBytes = 1024 * 1024;
 const _maxRefusalBytes = 8192;
 const _readTimeout = Duration(seconds: 15);
+const _controlBodyTimeout = Duration(seconds: 2);
 
-/// Returns the Authorization header value for this origin, or null for a
-/// public read. The prototype deliberately has no platform credential source.
-typedef CredentialSource = FutureOr<String?> Function(Uri origin);
+/// An opaque phone session always travels with the origin that issued it.
+final class PhoneSession {
+  PhoneSession(Uri issuer, String token)
+    : origin = FactoryClient.parseOrigin(issuer.toString()),
+      _token = token {
+    if (!FactoryClient.allowsRead(origin) ||
+        token.isEmpty ||
+        token.length > 8192 ||
+        _invalid.hasMatch(token)) {
+      throw const FactoryReadException();
+    }
+  }
+
+  static final _invalid = RegExp(r'[^\x21-\x7e]');
+  final Uri origin;
+  final String _token;
+
+  String tokenFor(Uri target) {
+    if (target.userInfo.isNotEmpty || target.origin != origin.origin) {
+      throw const FactoryReadException();
+    }
+    return _token;
+  }
+}
+
+typedef CredentialSource = FutureOr<PhoneSession?> Function(Uri origin);
+
+/// POST is not a general write API. No UI invokes these routes in the preview.
+enum AuthPost {
+  start('/api/v1/auth/github/device/start'),
+  poll('/api/v1/auth/github/device/poll'),
+  signOut('/api/v1/auth/sign-out');
+
+  const AuthPost(this.path);
+  final String path;
+}
 
 abstract interface class FactoryTransport {
-  Future<FactoryResponse> get(Uri uri, {String? authorization});
+  Future<FactoryResponse> request(
+    Uri uri, {
+    String? session,
+    Map<String, Object?>? post,
+  });
   void close();
 }
 
@@ -31,6 +69,23 @@ final class FactoryResponse {
   final int statusCode;
   final List<int> body;
   final String? retryAfter;
+
+  // Only surface a short machine-readable reason, never arbitrary error text.
+  static final _code = RegExp(r'^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$');
+  String? get detailCode {
+    if (body.isNotEmpty && body.length <= _maxRefusalBytes) {
+      try {
+        final value = jsonDecode(utf8.decode(body));
+        if (value case {'detail': final String code} ||
+            {'detail': {'code': final String code}}) {
+          if (_code.hasMatch(code)) return code;
+        }
+      } on FormatException {
+        // The status alone is sufficient, including for non-JSON gateways.
+      }
+    }
+    return null;
+  }
 }
 
 class FactoryReadException implements Exception {
@@ -52,23 +107,6 @@ final class ReadForbidden extends FactoryReadException {
 
   final String? code;
   String get message => code == null ? 'Not allowed' : 'Not allowed · $code';
-
-  // Only surface a short machine-readable reason, never arbitrary error text.
-  static final _code = RegExp(r'^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$');
-  static ReadForbidden fromBody(List<int> body) {
-    if (body.isNotEmpty && body.length <= _maxRefusalBytes) {
-      try {
-        final value = jsonDecode(utf8.decode(body));
-        if (value case {'detail': final String code} ||
-            {'detail': {'code': final String code}}) {
-          if (_code.hasMatch(code)) return ReadForbidden(code);
-        }
-      } on FormatException {
-        // The status alone is sufficient, including for non-JSON gateways.
-      }
-    }
-    return const ReadForbidden(null);
-  }
 }
 
 final class FactoryRateLimited extends FactoryReadException {
@@ -218,7 +256,7 @@ final class FactoryClient {
   final _watches = <_TerminalWatch>{};
   bool _closed = false;
 
-  static String? _noCredential(Uri _) => null;
+  static PhoneSession? _noCredential(Uri _) => null;
 
   // Validate the text before Uri parsing can normalize away dot segments,
   // escapes, empty userinfo, or a backslash. A single root slash is harmless.
@@ -243,8 +281,6 @@ final class FactoryClient {
     if (uri == null || uri.host.isEmpty) throw invalid;
     return uri.replace(path: '');
   }
-
-  static final _invalidHeader = RegExp(r'[^\x20-\x7e]');
 
   Future<Overview> overview(Uri origin) async =>
       Overview._decode(await _read(origin, '/api/v1/factory/overview'));
@@ -436,35 +472,57 @@ final class FactoryClient {
     Map<String, String>? query,
     FactoryReadException? notFound,
   }) async {
+    final response = await _request(origin, path, query: query);
+    if (notFound != null && response.statusCode == HttpStatus.notFound) {
+      throw notFound;
+    }
+    try {
+      return _decodeJson(response);
+    } on FormatException {
+      throw const FactoryReadException();
+    }
+  }
+
+  Future<FactoryResponse> postAuth(
+    Uri origin,
+    AuthPost route, {
+    Map<String, Object?> body = const {},
+  }) => _request(origin, route.path, route: route, post: body);
+
+  Future<FactoryResponse> _request(
+    Uri origin,
+    String path, {
+    Map<String, String>? query,
+    AuthPost? route,
+    Map<String, Object?>? post,
+  }) async {
     if (_closed) throw const FactoryReadException();
     try {
       final base = parseOrigin(origin.toString());
-      _respectBackoff(base);
-      final authorization = await Future<String?>.sync(
-        () => _credentialSource(base),
-      ).timeout(_readTimeout);
-      // Match the emulator's debug network policy even on platforms where
-      // dart:io can open cleartext sockets independently of that policy.
-      if (_closed ||
-          !allowsRead(base) ||
-          (authorization != null &&
-              (authorization.isEmpty ||
-                  _invalidHeader.hasMatch(authorization)))) {
+      if (!allowsRead(base)) throw const FactoryReadException();
+      final polling = route == AuthPost.poll;
+      if (!polling) _respectBackoff(base);
+      // Start and poll are anonymous. Never attach a previous session.
+      final credential = route == null || route == AuthPost.signOut
+          ? await Future<PhoneSession?>.sync(
+              () => _credentialSource(base),
+            ).timeout(_readTimeout)
+          : null;
+      if (_closed || (route == AuthPost.signOut && credential == null)) {
         throw const FactoryReadException();
       }
-      // Another read may have received a 429 while credentials were pending.
-      _respectBackoff(base);
-      final response = await _transport.get(
-        base.replace(path: path, queryParameters: query),
-        authorization: authorization,
+      // Test the final destination, not just the address used for lookup.
+      final uri = base.replace(path: path, queryParameters: query);
+      if (!polling) _respectBackoff(base);
+      final response = await _transport.request(
+        uri,
+        session: credential?.tokenFor(uri),
+        post: post,
       );
       if (_closed) throw const FactoryReadException();
-      // Share anonymous grant/discovery backoff with ordinary factory reads.
-      _checkReadStatus(base, response);
-      if (notFound != null && response.statusCode == HttpStatus.notFound) {
-        throw notFound;
-      }
-      return _decodeJson(response);
+      // The device poller owns slow_down, not the shared read cooldown.
+      if (!polling) _checkReadStatus(base, response);
+      return response;
     } on FactoryReadException {
       rethrow;
     } on Exception {
@@ -478,7 +536,7 @@ final class FactoryClient {
       throw const SignInRequired();
     }
     if (response.statusCode == HttpStatus.forbidden) {
-      throw ReadForbidden.fromBody(response.body);
+      throw ReadForbidden(response.detailCode);
     }
     if (response.statusCode == HttpStatus.tooManyRequests) {
       final next = _retryDeadline(response.retryAfter, now().toUtc());
@@ -569,8 +627,12 @@ final class _IoTransport implements FactoryTransport {
   final _active = <HttpClient>{};
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
-    // A read owns its socket pool. A timeout, oversized body, or close can
+  Future<FactoryResponse> request(
+    Uri uri, {
+    String? session,
+    Map<String, Object?>? post,
+  }) async {
+    // A request owns its socket pool. A timeout, oversized body, or close can
     // tear it down immediately without cancelling reads for another origin.
     final client = HttpClient()
       ..autoUncompress = false
@@ -578,62 +640,87 @@ final class _IoTransport implements FactoryTransport {
       ..findProxy = (_) => 'DIRECT';
     _active.add(client);
     try {
-      return await _read(client, uri, authorization).timeout(_readTimeout);
+      // Share a single deadline, but never let a body timeout discard headers
+      // that have already arrived, even when the handshake used most of it.
+      final elapsed = Stopwatch()..start();
+      final response = await _send(client, uri, session, post).timeout(_readTimeout);
+      final remaining = _readTimeout - elapsed.elapsed;
+      final status = response.statusCode;
+      if (status == HttpStatus.ok) {
+        final body = await _body(response, _maxResponseBytes).timeout(remaining);
+        return FactoryResponse(status, body);
+      }
+      final limited = status == HttpStatus.tooManyRequests;
+      final retry = limited ? response.headers[HttpHeaders.retryAfterHeader] : null;
+      final retryAfter = retry?.length == 1 ? retry!.single : null;
+      // Ordinary reads use only Retry-After. The anonymous device poll also
+      // needs the controller's reason when that header is absent.
+      final needsBody = status == HttpStatus.accepted ||
+          status == HttpStatus.badRequest ||
+          status == HttpStatus.forbidden ||
+          (limited && post != null);
+      if (needsBody && remaining > Duration.zero) {
+        final budget = remaining < _controlBodyTimeout ? remaining : _controlBodyTimeout;
+        try {
+          final body = await _body(response, _maxRefusalBytes).timeout(budget);
+          return FactoryResponse(status, body, retryAfter: retryAfter);
+        } on TimeoutException {
+          // The socket pool is closed below, including a stalled stream.
+        } on IOException {
+          // A truncated response cannot supply a reliable code or interval.
+        } on FactoryReadException {
+          // Encoded or oversized payloads are unusable, not lost headers.
+        }
+      }
+      return FactoryResponse(status, const [], retryAfter: retryAfter);
     } finally {
       _active.remove(client);
       client.close(force: true);
     }
   }
 
-  static Future<FactoryResponse> _read(
+  static Future<HttpClientResponse> _send(
     HttpClient client,
     Uri uri,
-    String? authorization,
+    String? session,
+    Map<String, Object?>? post,
   ) async {
-    // Both the preset list and its detail can contain private launch settings.
-    // DevTools' HTTP profiler retains the raw body before our field projection.
+    // The profiler retains headers and bodies, including session material.
     if (HttpClient.enableTimelineLogging &&
-        uri.path.startsWith(FactoryClient._teamsPath)) {
+        (session != null || post != null || uri.path.startsWith(FactoryClient._teamsPath))) {
       throw const FactoryReadException();
     }
-    final request = await client.getUrl(uri);
+    final request = await (post == null ? client.getUrl(uri) : client.postUrl(uri));
     request.followRedirects = false;
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');
     // Keep the byte ceiling meaningful even for hostile compressed input.
     request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-    if (authorization != null) {
-      request.headers.set(HttpHeaders.authorizationHeader, authorization);
+    if (session != null) {
+      request.headers.set('X-Synth-City-User-Session', session);
     }
-    final response = await request.close();
-    if (response.statusCode == HttpStatus.tooManyRequests) {
-      final values = response.headers[HttpHeaders.retryAfterHeader];
-      return FactoryResponse(
-        response.statusCode,
-        const [],
-        retryAfter: values?.length == 1 ? values!.single : null,
-      );
+    if (post != null) {
+      request.headers.contentType = ContentType.json;
+      request.add(utf8.encode(jsonEncode(post)));
     }
-    final forbidden = response.statusCode == HttpStatus.forbidden;
-    if (!forbidden && response.statusCode != HttpStatus.ok) {
-      return FactoryResponse(response.statusCode, const []);
-    }
-    final limit = forbidden ? _maxRefusalBytes : _maxResponseBytes;
-    final encoding = response.headers.value(HttpHeaders.contentEncodingHeader);
-    if ((encoding != null && encoding.toLowerCase() != 'identity') ||
+    return request.close();
+  }
+
+  static Future<List<int>> _body(HttpClientResponse response, int limit) async {
+    final encoding = response.headers[HttpHeaders.contentEncodingHeader];
+    if ((encoding != null &&
+            (encoding.length != 1 || encoding.single.toLowerCase() != 'identity')) ||
         response.contentLength > limit) {
-      if (forbidden) return const FactoryResponse(HttpStatus.forbidden, []);
       throw const FactoryReadException();
     }
     final bytes = BytesBuilder(copy: false);
     await for (final chunk in response) {
       // Chunked responses have no declared length.
       if (chunk.length > limit - bytes.length) {
-        if (forbidden) return const FactoryResponse(HttpStatus.forbidden, []);
         throw const FactoryReadException();
       }
       bytes.add(chunk);
     }
-    return FactoryResponse(response.statusCode, bytes.takeBytes());
+    return bytes.takeBytes();
   }
 
   @override

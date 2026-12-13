@@ -160,7 +160,7 @@ final class _TerminalWatch {
     _requireActive();
     client._respectBackoff(base);
     _requirePrivateHttp();
-    final response = await _http.get(uri);
+    final response = await _http.request(uri);
     _requireActive();
     if (grant && response.statusCode == HttpStatus.unauthorized) {
       throw const _ExpiredGrant();

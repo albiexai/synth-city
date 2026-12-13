@@ -27,7 +27,7 @@ final class _Wire implements FactoryTransport {
   final visits = <Uri>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
     visits.add(uri);
     return replies.removeFirst();
