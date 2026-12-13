@@ -15,6 +15,7 @@ part 'work_items.dart';
 const _maxResponseBytes = 1024 * 1024;
 const _maxRefusalBytes = 8192;
 const _readTimeout = Duration(seconds: 15);
+const _controlBodyTimeout = Duration(seconds: 2);
 
 /// An opaque phone session always travels with the origin that issued it.
 final class PhoneSession {
@@ -639,14 +640,46 @@ final class _IoTransport implements FactoryTransport {
       ..findProxy = (_) => 'DIRECT';
     _active.add(client);
     try {
-      return await _send(client, uri, session, post).timeout(_readTimeout);
+      // Share a single deadline, but never let a body timeout discard headers
+      // that have already arrived, even when the handshake used most of it.
+      final elapsed = Stopwatch()..start();
+      final response = await _send(client, uri, session, post).timeout(_readTimeout);
+      final remaining = _readTimeout - elapsed.elapsed;
+      final status = response.statusCode;
+      if (status == HttpStatus.ok) {
+        final body = await _body(response, _maxResponseBytes).timeout(remaining);
+        return FactoryResponse(status, body);
+      }
+      final limited = status == HttpStatus.tooManyRequests;
+      final retry = limited ? response.headers[HttpHeaders.retryAfterHeader] : null;
+      final retryAfter = retry?.length == 1 ? retry!.single : null;
+      // Ordinary reads use only Retry-After. The anonymous device poll also
+      // needs the controller's reason when that header is absent.
+      final needsBody = status == HttpStatus.accepted ||
+          status == HttpStatus.badRequest ||
+          status == HttpStatus.forbidden ||
+          (limited && post != null);
+      if (needsBody && remaining > Duration.zero) {
+        final budget = remaining < _controlBodyTimeout ? remaining : _controlBodyTimeout;
+        try {
+          final body = await _body(response, _maxRefusalBytes).timeout(budget);
+          return FactoryResponse(status, body, retryAfter: retryAfter);
+        } on TimeoutException {
+          // The socket pool is closed below, including a stalled stream.
+        } on IOException {
+          // A truncated response cannot supply a reliable code or interval.
+        } on FactoryReadException {
+          // Encoded or oversized payloads are unusable, not lost headers.
+        }
+      }
+      return FactoryResponse(status, const [], retryAfter: retryAfter);
     } finally {
       _active.remove(client);
       client.close(force: true);
     }
   }
 
-  static Future<FactoryResponse> _send(
+  static Future<HttpClientResponse> _send(
     HttpClient client,
     Uri uri,
     String? session,
@@ -669,42 +702,25 @@ final class _IoTransport implements FactoryTransport {
       request.headers.contentType = ContentType.json;
       request.add(utf8.encode(jsonEncode(post)));
     }
-    final response = await request.close();
-    final status = response.statusCode;
-    final bounded = switch (status) {
-      HttpStatus.accepted ||
-      HttpStatus.badRequest ||
-      HttpStatus.forbidden ||
-      HttpStatus.tooManyRequests => true,
-      _ => false,
-    };
-    if (!bounded && status != HttpStatus.ok) {
-      return FactoryResponse(status, const []);
-    }
-    final retry = status == HttpStatus.tooManyRequests
-        ? response.headers[HttpHeaders.retryAfterHeader]
-        : null;
-    final retryAfter = retry?.length == 1 ? retry!.single : null;
-    // Keep the status and retry hint even when a progress/refusal body is
-    // unusable. Never expose a truncated JSON prefix as a complete response.
-    final limit = bounded ? _maxRefusalBytes : _maxResponseBytes;
+    return request.close();
+  }
+
+  static Future<List<int>> _body(HttpClientResponse response, int limit) async {
     final encoding = response.headers[HttpHeaders.contentEncodingHeader];
     if ((encoding != null &&
             (encoding.length != 1 || encoding.single.toLowerCase() != 'identity')) ||
         response.contentLength > limit) {
-      if (bounded) return FactoryResponse(status, const [], retryAfter: retryAfter);
       throw const FactoryReadException();
     }
     final bytes = BytesBuilder(copy: false);
     await for (final chunk in response) {
       // Chunked responses have no declared length.
       if (chunk.length > limit - bytes.length) {
-        if (bounded) return FactoryResponse(status, const [], retryAfter: retryAfter);
         throw const FactoryReadException();
       }
       bytes.add(chunk);
     }
-    return FactoryResponse(status, bytes.takeBytes(), retryAfter: retryAfter);
+    return bytes.takeBytes();
   }
 
   @override

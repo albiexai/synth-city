@@ -17,6 +17,28 @@ Future<Uri> _server(Future<void> Function(HttpRequest) serve) async {
   return Uri.parse('http://127.0.0.1:${server.port}');
 }
 
+// Advertise a longer body than we send. A normal HttpResponse.close would
+// complete a chunked body, so take over the socket after reading the request.
+Future<Uri> _incompleteResponse(int status, {required bool stall}) async {
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  addTearDown(() => server.close(force: true));
+  server.listen((request) async {
+    await request.drain<void>();
+    final socket = await request.response.detachSocket(writeHeaders: false);
+    addTearDown(socket.destroy);
+    socket.write(
+      'HTTP/1.1 $status Fixture\r\n'
+      'Content-Length: 256\r\n'
+      'Retry-After: 47\r\n'
+      'Connection: close\r\n\r\n'
+      '{"detail":"partial',
+    );
+    await socket.flush();
+    if (!stall) await socket.close();
+  });
+  return Uri.parse('http://127.0.0.1:${server.port}');
+}
+
 void main() {
   test('session binding uses scheme, host and effective port', () {
     final session = PhoneSession(Uri.parse('https://ONE.invalid:443/'), _marker);
@@ -111,6 +133,53 @@ void main() {
       expect(client.retryIn(base), Duration.zero);
     });
   }
+
+  for (final stall in [true, false]) {
+    final failure = stall ? 'stalled' : 'truncated';
+    test('a $failure 429 read stores the shared cooldown from headers', () async {
+      final base = await _incompleteResponse(429, stall: stall);
+      final now = DateTime.utc(2026, 12, 13);
+      final client = FactoryClient(now: () => now);
+      addTearDown(client.close);
+      const delay = Duration(seconds: 47);
+      final limited = throwsA(isA<FactoryRateLimited>().having(
+        (error) => error.retryAt, 'retryAt', now.add(delay),
+      ));
+      await expectLater(client.factoryName(base).timeout(const Duration(seconds: 5)), limited);
+      expect(client.retryIn(base), delay);
+      await expectLater(client.teams(base), limited);
+    });
+
+    test('a $failure 429 poll keeps Retry-After without a partial body', () async {
+      final base = await _incompleteResponse(429, stall: stall);
+      final client = FactoryClient();
+      addTearDown(client.close);
+      final poll = await client.postAuth(base, AuthPost.poll).timeout(const Duration(seconds: 5));
+      expect(poll.statusCode, 429);
+      expect(poll.body, isEmpty);
+      expect(poll.retryAfter, '47');
+      expect(client.retryIn(base), Duration.zero);
+    });
+  }
+
+  for (final status in [202, 400, 403]) {
+    test('a truncated $status poll preserves status without a partial body', () async {
+      final base = await _incompleteResponse(status, stall: false);
+      final client = FactoryClient();
+      addTearDown(client.close);
+      final poll = await client.postAuth(base, AuthPost.poll);
+      expect(poll.statusCode, status);
+      expect(poll.body, isEmpty);
+      expect(client.retryIn(base), Duration.zero);
+    });
+  }
+
+  test('a truncated 200 still fails the request', () async {
+    final base = await _incompleteResponse(200, stall: false);
+    final client = FactoryClient();
+    addTearDown(client.close);
+    await expectLater(client.postAuth(base, AuthPost.poll), throwsA(isA<FactoryReadException>()));
+  });
 
   test('poll keeps the 8 KiB boundary and drops oversized or encoded bodies', () async {
     var index = 0;
