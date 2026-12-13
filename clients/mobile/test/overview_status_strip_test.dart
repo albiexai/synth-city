@@ -11,7 +11,7 @@ final class _Transport implements FactoryTransport {
   final FactoryResponse response;
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async => response;
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async => response;
 
   @override
   void close() {}

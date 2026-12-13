@@ -22,7 +22,7 @@ class _Transport implements FactoryTransport {
   FutureOr<FactoryResponse> Function(Uri)? campaignRead;
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
     if (uri.path == campaignListPath || uri.path.endsWith('/summary')) {
       if (campaignRead != null) return campaignRead!(uri);

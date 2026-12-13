@@ -11,6 +11,7 @@ import 'package:synth_mobile/main.dart';
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
 import 'overview_campaign_fixture.dart';
+import 'recent_history_fixture.dart';
 
 class _Transport implements FactoryTransport {
   final names = <String, Future<FactoryResponse>>{};
@@ -19,9 +20,9 @@ class _Transport implements FactoryTransport {
   final visits = <Uri>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     visits.add(uri);
-    expect(authorization, isNull);
+    expect(session, isNull);
     if (offline.contains(uri.host)) throw const SocketException('offline');
     return switch (uri.path) {
       '/api/v1/status' =>
@@ -57,6 +58,7 @@ void main() {
   late String disk;
   late _Transport wire;
   setUp(() {
+    mockShortcutSessions();
     disk = '[]';
     wire = _Transport();
     messenger.setMockMethodCallHandler(channel, (call) async {

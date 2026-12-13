@@ -10,7 +10,7 @@ final class _Reply implements FactoryTransport {
   _Reply(this.json);
   final Map<String, dynamic> json;
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async =>
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async =>
       ok(json);
   @override
   void close() {}

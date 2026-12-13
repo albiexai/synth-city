@@ -5,12 +5,21 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/recent_controllers.dart';
 
+import 'recent_history_fixture.dart';
+
 class _Disk {
   Object? data;
   int reads = 0;
   int writes = 0;
   Future<void> Function()? beforeRead;
   Future<void> Function()? beforeWrite;
+  final deleted = <String>[];
+  Future<void> Function()? beforeDelete;
+
+  Future<void> delete(String origin) async {
+    await beforeDelete?.call();
+    deleted.add(origin);
+  }
 
   Future<Object?> handle(MethodCall call) async {
     switch (call.method) {
@@ -40,6 +49,7 @@ void main() {
   late RecentControllers history;
   setUp(() {
     disk = _Disk();
+    mockShortcutSessions(onDelete: disk.delete);
     messenger.setMockMethodCallHandler(channel, disk.handle);
     history = RecentControllers();
   });
@@ -104,8 +114,10 @@ void main() {
     await history.remember(b, '北工場');
     await history.remember(same, 'Renamed');
     expect(snapshot(history), [(a, 'Renamed'), (b, '北工場')]);
+    expect(disk.deleted, isEmpty);
     await history.forget(same);
     await history.forget(a);
+    expect(disk.deleted, [a.toString()]);
     expect(disk.writes, 4);
     expect(snapshot(history), [(b, '北工場')]);
     expect(jsonDecode(disk.data as String), [
@@ -119,7 +131,9 @@ void main() {
       await history.remember(site, null);
     }
     await history.remember(sites.first, 'Oldest reconnected');
+    expect(disk.deleted, isEmpty);
     await history.remember(sites.last, 'Newest');
+    expect(disk.deleted, [sites[1].toString()]);
     expect(history.entries.map((e) => e.origin), [
       sites[8], sites[0], sites[7], sites[6], sites[5], sites[4], sites[3], sites[2],
     ]);
@@ -209,11 +223,51 @@ void main() {
     expect(snapshot(history), [(a, 'A'), (old, null)]);
   });
 
+  test('failed session deletion keeps the shortcut until a retry', () async {
+    await history.remember(a, 'A');
+    await history.remember(b, 'B');
+    final original = disk.data;
+    disk.beforeDelete = () async => throw PlatformException(code: 'storage');
+    await history.forget(b);
+    expect(history.storageFailed, isTrue);
+    expect(snapshot(history), [(b, 'B'), (a, 'A')]);
+    expect(disk.data, original);
+    expect(disk.writes, 2);
+
+    disk.beforeDelete = null;
+    await history.forget(b);
+    expect(history.storageFailed, isFalse);
+    expect(disk.deleted, [b.toString()]);
+    expect(snapshot(history), [(a, 'A')]);
+  });
+
+  test('a failed eviction does not replace the oldest shortcut', () async {
+    disk.data = jsonEncode([
+      for (var i = 0; i < 7; i++) {'origin': 'https://site-$i.invalid'},
+      {'origin': old.toString()},
+    ]);
+    final original = disk.data;
+    disk.beforeDelete = () async => throw MissingPluginException();
+    await history.remember(a, 'A');
+    expect(history.storageFailed, isTrue);
+    expect(history.entries.last.origin, old);
+    expect(disk.writes, 0);
+    expect(disk.data, original);
+
+    disk.beforeDelete = null;
+    await history.remember(a, 'A');
+    expect(history.storageFailed, isFalse);
+    expect(disk.deleted, [old.toString()]);
+    expect(history.entries.first.origin, a);
+    expect(history.entries.map((e) => e.origin), isNot(contains(old)));
+  });
+
   test('failed erase stays visible and retryable; failed save stays absent', () async {
     await history.remember(a, 'A');
     final original = disk.data;
     disk.beforeWrite = () async => throw PlatformException(code: 'storage');
     await history.forget(a);
+    expect(disk.deleted, [a.toString()]);
     expect(history.storageFailed, isTrue);
     expect(snapshot(history), [(a, 'A')]);
     expect(disk.data, original);

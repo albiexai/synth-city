@@ -14,11 +14,11 @@ final class _Transport implements FactoryTransport {
   _Transport(this.reply);
 
   final FutureOr<FactoryResponse> Function(Uri) reply;
-  final calls = <({Uri uri, String? authorization})>[];
+  final calls = <({Uri uri, String? session})>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
-    calls.add((uri: uri, authorization: authorization));
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    calls.add((uri: uri, session: session));
     return reply(uri);
   }
 
@@ -125,7 +125,7 @@ void main() {
       transport: transport,
       credentialSource: (base) {
         consulted.add(base);
-        return consulted.length == 1 ? null : 'Bearer synthetic';
+        return consulted.length == 1 ? null : PhoneSession(base, 'synthetic');
       },
     );
     addTearDown(client.close);
@@ -142,7 +142,7 @@ void main() {
     expect(teams.last.memberCount, isNull);
     expect(teams.last.autonomyEnabled, isNull);
     expect(teams.last.dispatchPaused, isNull);
-    expect(transport.calls, [(uri: origin.resolve(path), authorization: null)]);
+    expect(transport.calls, [(uri: origin.resolve(path), session: null)]);
     for (var read = 0; read < 2; read++) {
       final observation = (await client.teamSummary(
         origin,
@@ -164,7 +164,7 @@ void main() {
       for (var i = 0; i < 2; i++)
         (
           uri: origin.resolve('$path/42/summary'),
-          authorization: 'Bearer synthetic',
+          session: 'synthetic',
         ),
     ]);
   });
@@ -297,7 +297,7 @@ void main() {
     );
     final client = FactoryClient(
       transport: transport,
-      credentialSource: (_) => 'Bearer synthetic',
+      credentialSource: (_) => PhoneSession(origin, 'synthetic'),
     );
     addTearDown(client.close);
     final remote = Uri.parse('http://factory.example');
@@ -442,7 +442,7 @@ void main() {
     'a 429 received during credential lookup prevents its pending GET',
     () async {
       final started = Completer<void>();
-      final credential = Completer<String?>();
+      final credential = Completer<PhoneSession?>();
       final transport = _Transport(
         (_) => const FactoryResponse(429, [], retryAfter: '10'),
       );
@@ -460,10 +460,10 @@ void main() {
       final pending = expectLater(client.teams(origin), _limited(deadline));
       await started.future;
       await expectLater(client.teamSummary(origin, 7), _limited(deadline));
-      credential.complete('Bearer synthetic');
+      credential.complete(PhoneSession(origin, 'synthetic'));
       await pending;
       expect(transport.calls, [
-        (uri: origin.resolve('$path/7/summary'), authorization: null),
+        (uri: origin.resolve('$path/7/summary'), session: null),
       ]);
     },
   );

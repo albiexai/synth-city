@@ -21,12 +21,12 @@ final class _RecordingTransport implements FactoryTransport {
   _RecordingTransport(this.response);
 
   final FactoryResponse response;
-  final requests = <({Uri uri, String? authorization})>[];
+  final requests = <({Uri uri, String? session})>[];
   bool closed = false;
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
-    requests.add((uri: uri, authorization: authorization));
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    requests.add((uri: uri, session: session));
     return response;
   }
 
@@ -37,7 +37,7 @@ final class _RecordingTransport implements FactoryTransport {
 void main() {
   final origin = Uri.parse('https://factory.example:8443');
   final endpoint = origin.resolve('/api/v1/factory/overview');
-  const marker = 'Bearer synthetic-test-value';
+  const marker = 'synthetic-test-value';
 
   for (final version in ['v1-p04', 'v1']) {
     test('reads frozen $version overview without a credential', () async {
@@ -48,7 +48,7 @@ void main() {
 
       final overview = await client.overview(origin);
 
-      expect(transport.requests, [(uri: endpoint, authorization: null)]);
+      expect(transport.requests, [(uri: endpoint, session: null)]);
       expect(overview.generatedAt, DateTime.utc(2026, 9, 30, 12));
       expect(overview.automation.scheduler, SchedulerState.running);
       expect(overview.automation.mode, AutomationMode.normal);
@@ -114,7 +114,7 @@ void main() {
         transport: transport,
         credentialSource: (origin) async {
           consulted.add(origin);
-          return consulted.length == 1 ? null : marker;
+          return consulted.length == 1 ? null : PhoneSession(origin, marker);
         },
       );
       addTearDown(client.close);
@@ -124,8 +124,8 @@ void main() {
 
       expect(consulted, [origin, origin]);
       expect(transport.requests, [
-        (uri: endpoint, authorization: null),
-        (uri: endpoint, authorization: marker),
+        (uri: endpoint, session: null),
+        (uri: endpoint, session: marker),
       ]);
     },
   );
@@ -140,7 +140,7 @@ void main() {
           transport: transport,
           credentialSource: (origin) {
             consulted.add(origin);
-            return credential;
+            return credential == null ? null : PhoneSession(origin, credential);
           },
         );
         addTearDown(client.close);
@@ -169,7 +169,7 @@ void main() {
             throwsA(isA<FactoryReadException>()),
           );
         }
-        expect(consulted, origins);
+        expect(consulted, isEmpty);
         expect(transport.requests, isEmpty);
       }
     },
@@ -182,7 +182,7 @@ void main() {
       final transport = _RecordingTransport(_json(_fixture('v1-p04')));
       final client = FactoryClient(
         transport: transport,
-        credentialSource: (_) => marker,
+        credentialSource: (_) => PhoneSession(loopback, marker),
       );
       addTearDown(client.close);
 
@@ -191,7 +191,7 @@ void main() {
       expect(transport.requests, [
         (
           uri: loopback.resolve('/api/v1/factory/overview'),
-          authorization: marker,
+          session: marker,
         ),
       ]);
     },
@@ -247,7 +247,7 @@ void main() {
         transport: transport,
         credentialSource: (origin) {
           consulted.add(origin);
-          return 'Bearer test\r\nX-Invalid: test';
+          return PhoneSession(origin, 'test\r\nX-Invalid: test');
         },
       );
       addTearDown(client.close);
@@ -271,7 +271,7 @@ void main() {
     );
     final client = FactoryClient(
       transport: transport,
-      credentialSource: (_) => marker,
+      credentialSource: (_) => PhoneSession(origin, marker),
     );
     addTearDown(client.close);
     await expectLater(
@@ -307,7 +307,7 @@ void main() {
         incoming.add((
           method: request.method,
           path: request.uri.path,
-          auth: request.headers.value(HttpHeaders.authorizationHeader),
+          auth: request.headers.value('X-Synth-City-User-Session'),
         ));
         request.response.statusCode = HttpStatus.temporaryRedirect;
         request.response.headers.set(
@@ -316,7 +316,7 @@ void main() {
         );
         unawaited(request.response.close());
       });
-      final client = FactoryClient(credentialSource: (_) => marker);
+      final client = FactoryClient(credentialSource: (uri) => PhoneSession(uri, marker));
       addTearDown(client.close);
       await expectLater(
         client.overview(Uri.parse('http://127.0.0.1:${source.port}')),
@@ -469,7 +469,7 @@ void main() {
     'closing during credential lookup disposes transport and prevents the GET',
     () async {
       final started = Completer<void>();
-      final credential = Completer<String?>();
+      final credential = Completer<PhoneSession?>();
       final transport = _RecordingTransport(_json(_fixture('v1')));
       final client = FactoryClient(
         transport: transport,
@@ -481,7 +481,7 @@ void main() {
       final read = client.overview(origin);
       await started.future;
       client.close();
-      credential.complete(marker);
+      credential.complete(PhoneSession(origin, marker));
       await expectLater(read, throwsA(isA<FactoryReadException>()));
       expect(transport.closed, isTrue);
       expect(transport.requests, isEmpty);

@@ -9,11 +9,11 @@ final class _Transport implements FactoryTransport {
 
   final int status;
   final Object? data;
-  final calls = <({Uri uri, String? authorization})>[];
+  final calls = <({Uri uri, String? session})>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
-    calls.add((uri: uri, authorization: authorization));
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    calls.add((uri: uri, session: session));
     return FactoryResponse(status, utf8.encode(jsonEncode(data)));
   }
 
@@ -99,7 +99,7 @@ void main() {
       expect(transport.calls, [
         (
           uri: origin.resolve('/api/v1/agent-teams/presets/42'),
-          authorization: null,
+          session: null,
         ),
       ]);
       expect(

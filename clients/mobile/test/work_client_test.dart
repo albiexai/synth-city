@@ -23,8 +23,8 @@ final class _Transport implements FactoryTransport {
   final requests = <({Uri uri, String? auth})>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
-    requests.add((uri: uri, auth: authorization));
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    requests.add((uri: uri, auth: session));
     return response;
   }
 
@@ -149,7 +149,7 @@ void main() {
       transport: transport,
       credentialSource: (origin) {
         consulted.add(origin);
-        return 'Bearer synthetic-${consulted.length}';
+        return PhoneSession(origin, 'synthetic-${consulted.length}');
       },
     );
     addTearDown(client.close);
@@ -175,9 +175,9 @@ void main() {
     expect(consulted, [origin, origin, origin]);
     final requests = transport.requests;
     expect(requests.map((r) => r.auth), [
-      'Bearer synthetic-1',
-      'Bearer synthetic-2',
-      'Bearer synthetic-3',
+      'synthetic-1',
+      'synthetic-2',
+      'synthetic-3',
     ]);
     expect(requests[0].uri.queryParameters, {
       'category': 'attention',
@@ -388,7 +388,7 @@ void main() {
       final transport = _Transport(const FactoryResponse(401, []));
       final client = FactoryClient(
         transport: transport,
-        credentialSource: (_) => 'Bearer synthetic',
+        credentialSource: (_) => PhoneSession(origin, 'synthetic'),
       );
       addTearDown(client.close);
       final remote = Uri.parse('http://factory.example');

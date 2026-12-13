@@ -34,10 +34,10 @@ class _Wire implements FactoryTransport {
   final statusReads = <(Uri, String?)>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     switch (uri.path) {
       case '/api/v1/status':
-        statusReads.add((uri, authorization));
+        statusReads.add((uri, session));
         return status();
       case '/api/v1/factory/overview':
         return _overview;

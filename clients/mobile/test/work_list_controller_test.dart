@@ -46,7 +46,7 @@ final class _Transport implements FactoryTransport {
   bool captureDiscovery = false;
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) {
     if (uri.path.endsWith('/campaigns') && !captureDiscovery) {
       return Future.value(liveCampaigns());
     }

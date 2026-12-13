@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/controller_picker.dart';
 import 'package:synth_mobile/recent_controllers.dart';
 
+import 'recent_history_fixture.dart';
+
 const channel = MethodChannel('synth_mobile/recent_controllers');
 
 Future<void> openPicker(
@@ -16,6 +18,7 @@ Future<void> openPicker(
   ValueChanged<Uri>? onForget,
   double scale = 1,
 }) async {
+  mockShortcutSessions();
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(channel, storage);
   addTearDown(() => messenger.setMockMethodCallHandler(channel, null));

@@ -13,7 +13,7 @@ import 'overview_campaign_fixture.dart';
 class _Delayed implements FactoryTransport {
   final pending = <Completer<FactoryResponse>>[];
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) {
     if (uri.path == campaignListPath) {
       return Future.value(liveCampaignPage(const []));
     }
@@ -38,7 +38,7 @@ class _CampaignReads implements FactoryTransport {
   final summaries = <int>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
     if (uri.path == campaignListPath) {
       if (uri.queryParameters.containsKey('cursor')) {

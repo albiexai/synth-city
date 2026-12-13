@@ -35,7 +35,7 @@ final class _Seed implements FactoryTransport {
   }
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path.endsWith('/overview')) {
       if (screen == 'loading') {
         pending = Completer<FactoryResponse>();

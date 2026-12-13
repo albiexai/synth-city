@@ -51,8 +51,8 @@ final class _Transport implements FactoryTransport {
   void Function()? onRead;
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
-    requests.add((uri: uri, auth: authorization));
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    requests.add((uri: uri, auth: session));
     onRead?.call();
     return replies.removeAt(0);
   }

@@ -29,7 +29,7 @@ final class _Wire implements FactoryTransport {
   final paths = <String>[];
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     paths.add(uri.path);
     if (uri.path == _path) {
       return _ok({

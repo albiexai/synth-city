@@ -15,7 +15,7 @@ class _Wire implements FactoryTransport {
   final FutureOr<FactoryResponse> Function(Uri) reply;
 
   @override
-  Future<FactoryResponse> get(Uri uri, {String? authorization}) async =>
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async =>
       uri.path.endsWith('/campaigns') ? liveCampaigns() : reply(uri);
 
   @override
