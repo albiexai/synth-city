@@ -119,7 +119,7 @@ X-Synth-City-Terminal-Token: {token}
 
 `submit: true` sends Enter after a short delay. Generated prompt text strips newlines so `submit: false` cannot submit accidentally.
 
-In either sign-in mode, an admin can paste to any target. A current MCP Agent Mail session can paste only into its own live bound pane; any other target returns `403 attachment_target_not_owned`.
+In either sign-in mode, an admin can paste to any target. A current MCP Agent Mail session can paste only into its own live bound pane. The origin and the target-bound attachment ticket are checked first: a mismatched origin returns `403 Invalid origin`, and a missing, expired or mismatched ticket returns `401 Invalid or expired token`. After the ticket is accepted, a session whose ownership check fails for the target returns `403 attachment_target_not_owned`.
 
 When `require_interactive_relay` is `true`, the backend rejects the paste with `409` unless an active websocket relay for that target exists and is currently interactive. The web UI sets this flag so read-only mode is enforced server-side for UI paste actions.
 
