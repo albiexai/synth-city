@@ -44,6 +44,9 @@ FactoryResponse _ok(_Json data) => FactoryResponse(
   ),
 );
 
+FactoryResponse _forbidden() =>
+    FactoryResponse(403, utf8.encode('{"detail":{"code":"admin_required"}}'));
+
 FactoryResponse _counts() => _ok({
   'counts': {
     'total': 1,
@@ -244,6 +247,39 @@ void main() {
   });
 
   for (final deniedOn in [healthPath, pacePath]) {
+    testWidgets('403 at $deniedOn clears only the retrospective', (t) async {
+      final wire = _finishedWire()
+        ..replies.addAll([
+          _ok(finalHealth(_asOf)),
+          _ok(storedPace(_asOf)),
+          if (deniedOn == pacePath) _ok(finalHealth(_asOf)),
+          _forbidden(),
+          _page([_row(team: 'Current team')]),
+        ]);
+      await _screen(t, wire);
+      await _openRetro(t);
+      expect(find.text('4 of 6 items timed'), findsOneWidget);
+      expect(find.text('Pace summary'), findsOneWidget);
+      await refreshVisible(t);
+      expect(find.text('Not allowed'), findsOneWidget);
+      expect(find.textContaining('admin_required'), findsOneWidget);
+      expect(find.text('4 of 6 items timed'), findsNothing);
+      expect(find.text('Pace summary'), findsNothing);
+      expect(find.text('Retrospective unavailable'), findsNothing);
+      expect(find.text('Retry'), findsNothing);
+      await expectRefreshDisabled(t);
+      await t.pump(const Duration(minutes: 2));
+      expect(wire.visits.skip(2).map((u) => u.path), [
+        healthPath,
+        pacePath,
+        healthPath,
+        if (deniedOn == pacePath) pacePath,
+      ]);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.text('Current team'), findsOneWidget);
+    });
+
     testWidgets('401 at $deniedOn clears every route and stops polling', (t) async {
       final wire = _finishedWire(shell: true)..replies.addAll([
         _ok(finalHealth(_asOf)), _ok(storedPace(_asOf)),
@@ -557,6 +593,41 @@ void main() {
       expect(find.text('Needs you'), findsOneWidget);
     },
   );
+
+  for (final read in ['first page', 'refresh', 'next page']) {
+    testWidgets('403 on $read clears campaigns and stops polling', (t) async {
+      final wire = _Wire()
+        ..replies.addAll([
+          if (read != 'first page') _page([_row()], finished: 1),
+          _forbidden(),
+        ]);
+      await _screen(t, wire);
+      if (read != 'first page') {
+        expect(find.text('Release crew'), findsOneWidget);
+        if (read == 'next page') {
+          await t.ensureVisible(find.text('Load more'));
+          await t.tap(find.text('Load more'));
+          await t.pumpAndSettle();
+        } else {
+          await refreshVisible(t);
+        }
+      }
+      expect(find.text('Not allowed'), findsOneWidget);
+      expect(find.textContaining('admin_required'), findsOneWidget);
+      expect(find.text('Controller unavailable'), findsNothing);
+      expect(find.text('Release crew', skipOffstage: false), findsNothing);
+      expect(find.textContaining('loaded ·'), findsNothing);
+      expect(find.text('Load more'), findsNothing);
+      expect(find.text('Retry'), findsNothing);
+      await expectRefreshDisabled(t);
+      await t.pump(const Duration(minutes: 2));
+      expect(wire.visits.map((uri) => uri.queryParameters['status']), [
+        'live',
+        if (read == 'refresh') 'live',
+        if (read == 'next page') 'finished',
+      ]);
+    });
+  }
 
   testWidgets(
     'pending, unavailable, empty, stale and sign-in states stay distinct',

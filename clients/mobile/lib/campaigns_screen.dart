@@ -97,6 +97,8 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
                     primaryAction: true,
                     onAction: ShellActions.of(context)?.changeController,
                   )
+                else if (campaigns.refusal case final refusal?)
+                  NotAllowedNotice(refusal)
                 else if (lastRead != null && unavailable)
                   ReadStaleBanner(
                     message: rateLimit == null

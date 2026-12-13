@@ -28,10 +28,16 @@ class CampaignRetrospective extends StatefulWidget {
 
 class _CampaignRetrospectiveState extends State<CampaignRetrospective> {
   ({CampaignHealth health, CampaignPace? pace, DateTime readAt})? observation;
-  bool busy = false, denied = false, failed = false, interrupted = false;
+  ReadForbidden? refusal;
+  bool busy = false, signInRequired = false, failed = false, interrupted = false;
+
+  bool get eligible =>
+      !signInRequired &&
+      refusal == null &&
+      widget.campaign.status == CampaignStatus.finished;
 
   Future<void> read() async {
-    final onDenied = widget.onSignInRequired;
+    final onSignInRequired = widget.onSignInRequired;
     setState(() {
       busy = true;
       interrupted = false;
@@ -56,8 +62,11 @@ class _CampaignRetrospectiveState extends State<CampaignRetrospective> {
       failed = false;
     } on SignInRequired {
       observation = null;
-      denied = true;
-      onDenied(); // A late 401 still invalidates the session after Back.
+      signInRequired = true;
+      onSignInRequired(); // A late 401 still invalidates the session after Back.
+    } on ReadForbidden catch (error) {
+      observation = null;
+      refusal = error;
     } on FactoryReadException {
       failed = true;
     } finally {
@@ -68,7 +77,7 @@ class _CampaignRetrospectiveState extends State<CampaignRetrospective> {
   @override
   Widget build(BuildContext context) => VisibleRefresh(
     scope: (widget.client, widget.origin),
-    enabled: !denied && widget.campaign.status == CampaignStatus.finished,
+    enabled: eligible,
     now: widget.client.now,
     retryIn: () => widget.client.retryIn(widget.origin),
     interrupted: () => interrupted,
@@ -79,7 +88,7 @@ class _CampaignRetrospectiveState extends State<CampaignRetrospective> {
       refreshKey: 'retrospective-refresh',
       client: widget.client,
       origin: widget.origin,
-      canRead: !denied && !busy,
+      canRead: eligible && !busy,
       body: _body,
     ),
   );
@@ -91,7 +100,7 @@ class _CampaignRetrospectiveState extends State<CampaignRetrospective> {
       padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
       physics: const AlwaysScrollableScrollPhysics(),
       children: [
-        if (denied)
+        if (signInRequired)
           const ReadNotice(
             icon: Icons.lock_outline,
             title: 'Sign-in required',
@@ -104,7 +113,9 @@ class _CampaignRetrospectiveState extends State<CampaignRetrospective> {
             '${widget.campaign.teamName ?? 'Retired team'} · Campaign #${widget.campaign.id}',
           ),
           const SizedBox(height: 12),
-          if (problem && stored == null)
+          if (refusal case final error?)
+            NotAllowedNotice(error)
+          else if (problem && stored == null)
             ReadNotice(
               icon: Icons.cloud_off_outlined,
               title: 'Retrospective unavailable',

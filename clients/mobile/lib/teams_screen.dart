@@ -405,7 +405,10 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
   FactoryReadException? failure;
   bool busy = false;
 
-  bool get eligible => failure is! SignInRequired && failure is! UnknownTeam;
+  bool get eligible =>
+      failure is! SignInRequired &&
+      failure is! UnknownTeam &&
+      failure is! ReadForbidden;
 
   Future<void> refresh() async {
     if (busy || !eligible) return;
@@ -427,7 +430,7 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
     } on FactoryReadException catch (error) {
       if (!mounted) return;
       failure = error;
-      if (error is UnknownTeam) {
+      if (error is UnknownTeam || error is ReadForbidden) {
         value = null;
         lastRead = null;
       }
@@ -470,7 +473,9 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
                           shape: widget.skeletonShape,
                         ),
                       ),
-                    if (blocked && value != null)
+                    if (error is ReadForbidden)
+                      SliverToBoxAdapter(child: NotAllowedNotice(error))
+                    else if (blocked && value != null)
                       SliverToBoxAdapter(
                         child: ReadStaleBanner(
                           message: rateLimit == null ? 'Stale · refresh failed' : 'Stale · $rateLimit',
@@ -505,7 +510,9 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
                         ),
                       ),
                     if (widget.heading case final heading? when error is! UnknownTeam)
-                      SliverToBoxAdapter(child: heading(value, blocked)),
+                      SliverToBoxAdapter(
+                        child: heading(value, blocked && error is! ReadForbidden),
+                      ),
                     widget.content(value, error == null ? refresh : null),
                   ],
                 ),

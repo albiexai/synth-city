@@ -89,7 +89,7 @@ class _ShellState extends State<_Shell> {
         listenable: controller,
         builder: (context, _) => VisibleRefresh(
           scope: controller.refreshScope,
-          enabled: !denied,
+          enabled: !denied && controller.refusal == null,
           now: controller.now,
           retryIn: controller.retryIn,
           onRefresh: () => controller.refresh(

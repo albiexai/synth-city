@@ -178,6 +178,34 @@ void main() {
     expect(signIns, 1);
   });
 
+  testWidgets('a refusal clears live output without sign-in or reconnect', (
+    tester,
+  ) async {
+    _protect(tester);
+    final feeds = _Feeds();
+    await _open(tester, feeds.connect);
+    feeds.send(const TerminalConnected());
+    feeds.send(const TerminalOutput('private output'));
+    await tester.pump();
+    final model = _model(tester);
+    const refusal = ReadForbidden('admin_required');
+    feeds.attempts.last.addError(refusal);
+    await tester.pump();
+    expect(_view, findsNothing);
+    expect(model.buffer.getText().trim(), isEmpty);
+    expect(find.text(refusal.message), findsOneWidget);
+    expect(find.text('Failed'), findsNothing);
+    expect(find.text('Reconnect'), findsNothing);
+
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await tester.pump(const Duration(minutes: 5));
+    expect(find.text(refusal.message), findsOneWidget);
+    expect(find.text('Reconnect'), findsNothing);
+    expect(feeds.attempts, hasLength(1));
+  });
+
   testWidgets('background scrubs both buffers; only manual return reconnects', (
     tester,
   ) async {

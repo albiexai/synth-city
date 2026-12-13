@@ -259,6 +259,94 @@ void main() {
     expect(key('work-item-1'), findsOneWidget);
   });
 
+  testWidgets('a refused campaign lookup waits for an explicit All time choice', (t) async {
+    var lookups = 0;
+    final wire = _Queue()
+      ..workCampaigns = ((_) => ++lookups == 1
+          ? liveCampaigns(rows: [liveCampaign(42)])
+          : const FactoryResponse(403, []))
+      ..replies.addAll([
+        (uri) => page(uri, [1], campaign: scope),
+        (uri) => page(uri, [2]),
+        (uri) => page(uri, [3]),
+      ]);
+    await openWork(t, wire, category: 'all', fromTab: true);
+    await refreshVisible(t);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.text('release'), findsNothing);
+    expect(key('work-item-1'), findsNothing);
+    await t.pump(const Duration(minutes: 1));
+    await t.pumpAndSettle();
+    expect(wire.visits, hasLength(2));
+    await t.tap(key('work-scope'));
+    await t.pumpAndSettle();
+    await t.tap(key('work-scope-all'));
+    await t.pumpAndSettle();
+    expect(key('work-item-2'), findsOneWidget);
+    expect(wire.visits.last.queryParameters, {'category': 'all'});
+    await t.pump(const Duration(seconds: 31));
+    await t.pumpAndSettle();
+    expect(key('work-item-3'), findsOneWidget);
+    expect(lookups, 2);
+  });
+
+  testWidgets('a refused next page clears the list but leaves other filters usable', (t) async {
+    final wire = _Queue()
+      ..replies.addAll([
+        (uri) => page(uri, [1], next: 'more', total: 2),
+        (_) => const FactoryResponse(403, []),
+        (uri) => page(uri, [2]),
+      ]);
+    await openWork(t, wire);
+    await t.ensureVisible(key('work-load-more'));
+    await t.tap(key('work-load-more'));
+    await t.pumpAndSettle();
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(key('work-item-1'), findsNothing);
+    expect(key('work-count'), findsNothing);
+    expect(key('work-load-more'), findsNothing);
+    expect(find.text('Read just now'), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+    await expectRefreshDisabled(t);
+    await t.pump(const Duration(minutes: 1));
+    await t.pumpAndSettle();
+    expect(wire.visits, hasLength(3));
+    await t.tap(key('work-category'));
+    await t.pumpAndSettle();
+    await t.tap(key('work-category-review'));
+    await t.pumpAndSettle();
+    expect(wire.visits.last.queryParameters, {'category': 'review'});
+    expect(key('work-item-2'), findsOneWidget);
+    expect(find.text('Not allowed'), findsNothing);
+  });
+
+  testWidgets('a refused work item clears its details without revoking the list', (t) async {
+    final detail = fixture('work-item', 'pending');
+    detail['work_item']['item']['issue_title'] = 'Private detail';
+    final wire = _Queue()
+      ..replies.addAll([
+        (uri) => page(uri, [1]),
+        (_) => ok(detail),
+        (_) => const FactoryResponse(403, []),
+        (uri) => page(uri, [2]),
+      ]);
+    await openWork(t, wire);
+    await t.tap(key('work-item-1'));
+    await t.pumpAndSettle();
+    expect(find.text('Private detail'), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.text('Private detail'), findsNothing);
+    expect(find.text('Read just now'), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+    await t.pump(const Duration(minutes: 1));
+    await t.pumpAndSettle();
+    expect(wire.visits, hasLength(4));
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(key('work-item-2'), findsOneWidget);
+  });
+
   testWidgets(
     'row and detail expose separate, externally opened GitHub chips',
     (t) async {

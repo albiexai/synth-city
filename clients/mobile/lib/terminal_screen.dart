@@ -56,6 +56,7 @@ enum _Status {
   connecting('Connecting', Icons.hourglass_empty, ChipTone.quiet),
   live('Live', Icons.sensors, ChipTone.success),
   ended('Ended', Icons.stop_circle_outlined, ChipTone.quiet),
+  forbidden('Restricted', Icons.lock_outline, ChipTone.warning),
   failed('Failed', Icons.error_outline, ChipTone.warning);
 
   const _Status(this.label, this.icon, this.tone);
@@ -138,6 +139,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   void _interrupt() {
     _stop();
     _protected = false;
+    if (_status == _Status.forbidden) return;
     _status = _Status.ended;
     _message = 'Terminal cleared. Reconnect to watch again.';
   }
@@ -215,10 +217,12 @@ class _TerminalScreenState extends State<TerminalScreen>
     if (!_current(generation)) return;
     _stop();
     setState(() {
-      _status = _Status.failed;
-      _message = error is TerminalWatchUnavailable
-          ? error.message
-          : 'Unable to watch this terminal.';
+      _status = error is ReadForbidden ? _Status.forbidden : _Status.failed;
+      _message = switch (error) {
+        ReadForbidden() => error.message,
+        TerminalWatchUnavailable() => error.message,
+        _ => 'Unable to watch this terminal.',
+      };
     });
     if (error is SignInRequired) widget.onSignInRequired();
   }

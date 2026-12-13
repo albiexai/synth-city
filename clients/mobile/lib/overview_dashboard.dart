@@ -116,8 +116,11 @@ class OverviewDashboard extends StatelessWidget {
                     },
                   ),
                   if (controller.headlines.isNotEmpty ||
+                      controller.campaignRefusal != null ||
                       controller.discovery != CampaignDiscovery.current) ...[
                     const _SectionHeading('Active campaigns'),
+                    if (controller.campaignRefusal case final refusal?)
+                      NotAllowedNotice(refusal),
                     for (final row in controller.headlines)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 8),
@@ -168,11 +171,15 @@ class OverviewDashboard extends StatelessWidget {
                       OverviewStatus.loading => const ReadSkeleton.tiles(
                         label: 'Reading overview',
                       ),
+                      OverviewStatus.forbidden => NotAllowedNotice(
+                        controller.refusal!,
+                        changeController: changeController,
+                      ),
                       OverviewStatus.signInRequired => ReadNotice(
                         icon: Icons.lock_outline,
                         title: 'Sign-in required',
                         message:
-                            'This prototype can only read from a disposable controller that does not require sign-in.',
+                            'This factory requires sign-in. The Android preview does not support sign-in yet.',
                         action: 'Change controller',
                         onAction: changeController,
                         primaryAction: true,

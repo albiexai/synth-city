@@ -4,6 +4,8 @@ Android-first Flutter prototype for read-only factory work, teams, campaign prog
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
+If a factory requires sign-in, choose **Change controller** to open another factory. The Android preview cannot sign in yet.
+
 ## Run on an Android emulator
 
 Install Flutter **3.38.5**, JDK 17, the Android SDK and an Android emulator. Install the repository's backend and frontend prerequisites before starting the [isolated instance](../../frontend/e2e/README.md#the-isolated-instance).
@@ -36,6 +38,8 @@ On launch, Overview opens the most recently used controller still in that list. 
 The bottom bar opens **Overview**, **Work**, **Teams** and **Campaigns**. Switching destinations keeps your place. Android Back returns from detail to its list, then from a root tab to Overview. Only the screen in front refreshes: on opening, then 30 seconds after its previous refresh completes. Pull down for an earlier read, or tap **Refresh** in the Overview toolbar. On narrower layouts, at larger text sizes, and on other tabs, use **More options → Refresh**. A menu, dialog, another screen, or putting the app in the background pauses automatic reads. Returning to a screen refreshes it once if due; missed intervals do not queue up. **More options → About** shows the app version and connected controller.
 
 Overview leads with the controller’s **observation age**, not the time of the last successful phone read. When stale, it shows both times; long-press a time for its absolute local timestamp, also available to TalkBack. Scheduler state and repository intake eligibility are independent: a running scheduler need not have any eligible repositories. A failed refresh retains the last observation and labels it stale. With no observation, the app shows unavailable instead of zero. A `401` clears prior data and shows **Sign-in required**, with no automatic or manual retries while sign-in is required.
+
+A `403` shows **Not allowed** and the controller’s reason code when available. It does not mean the factory is offline. Other permitted views remain available.
 
 **Needs you** puts attention and review counts first. **Why it needs you** previews up to three reasons from the current observation: factory reminders on Overview, and actions or blockers on the selected team. Tap a reason to inspect the reported work item or team context. Repository intake totals and reminders without an item ID are context, not links. Incomplete or stale evidence is **unknown**, never an all-clear. No other teams are scanned. Category tiles and **View all N** still open their factory-wide, all-time lists regardless of earlier Work filters.
 
