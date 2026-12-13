@@ -128,6 +128,25 @@ async def test_active_user_lifecycle_and_audit(user_client, user_store):
             assert f"user {user_id}." in entry.sanitized_reason
 
 
+async def test_signin_off_can_readmit_a_removed_login(user_client, user_store, monkeypatch):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "")
+    payload = {"github_login": "returning-user", "display_name": "Returning User", "role": "member"}
+    created = await user_client.post(USERS, headers=OPERATOR, json=payload)
+    assert created.status_code == 201
+    old_id = created.json()["id"]
+    assert (await user_client.delete(f"{USERS}/{old_id}", headers=OPERATOR)).status_code == 204
+
+    replacement = await user_client.post(USERS, headers=OPERATOR, json=payload)
+    assert replacement.status_code == 201
+    new_id = replacement.json()["id"]
+    assert new_id != old_id
+    duplicate = await user_client.post(USERS, headers=OPERATOR, json={**payload, "github_login": "Returning-User"})
+    assert refusal(duplicate) == (409, "user_exists")
+    async with user_store() as db:
+        assert (await db.get(FactoryUser, old_id)).removed_at is not None
+        assert (await db.get(FactoryUser, new_id)).removed_at is None
+
+
 async def test_users_lists_each_users_directed_presets(user_client, user_store):
     async with user_store.begin() as db:
         first = await seed_user(db, "first", role="admin")

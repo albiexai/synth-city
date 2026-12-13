@@ -641,6 +641,49 @@ async def test_repository_labels_follow_safe_pagination_links():
     assert [request.url.params.get("page", "1") for request in seen] == ["1", "2"]
 
 
+def _numeric_label_pages(repository_id: int, seen: list[str]):
+    """GitHub links later label pages by repository id: /repositories/<id>/labels."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/repos/owner/repo":
+            return httpx.Response(200, request=request, json={"id": 12345, "full_name": "owner/repo"})
+        if request.url.path == f"/repositories/{repository_id}/labels":
+            return httpx.Response(200, request=request, json=[{"name": "design"}])
+        return httpx.Response(
+            200,
+            request=request,
+            json=[{"name": "dispatch"}],
+            headers={"Link": f'<https://api.github.com/repositories/{repository_id}/labels?per_page=100&page=2>; '
+                             'rel="next"'},
+        )
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_repository_labels_follow_repository_id_pagination_links():
+    seen: list[str] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_numeric_label_pages(12345, seen)), base_url="https://api.github.com"
+    ) as http:
+        labels = await GithubClient(http=http).list_repo_labels("owner", "repo")
+
+    assert labels == ["dispatch", "design"]
+    assert seen == ["/repos/owner/repo/labels", "/repos/owner/repo", "/repositories/12345/labels"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_repository_labels_reject_another_repositorys_id_link():
+    seen: list[str] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_numeric_label_pages(99999, seen)), base_url="https://api.github.com"
+    ) as http:
+        with pytest.raises(GithubClientResponseError, match="Unsafe GitHub label pagination"):
+            await GithubClient(http=http).list_repo_labels("owner", "repo")
+
+    assert "/repositories/99999/labels" not in seen
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_repository_labels_reject_unsafe_pagination_links():

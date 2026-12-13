@@ -90,7 +90,6 @@ import { AgentTeamsHelpDialog } from './AgentTeamsHelpDialog'
 import { ProviderLaunchOptionsFields } from '@/features/providers/ProviderLaunchOptionsFields'
 import { AutonomyPanel, OperatorTokenDialog } from './AutonomyPanel'
 import { SharedOperatorUserWarning } from './SharedOperatorUserWarning'
-import { MilestoneStates } from '@/features/factory/components/MilestoneStates'
 import { HumanActionSummary } from './HumanActionSummary'
 import { TeamSummaryCard } from './TeamSummaryCard'
 import { useAgentActivity } from './useAgentActivity'
@@ -160,10 +159,14 @@ function parseLabelList(raw: string): string[] {
 
 function modeOptionsFor(
   provider: AgentProviderId | string,
-  launchOptionsByProvider: LaunchOptionsByProvider
+  launchOptionsByProvider: LaunchOptionsByProvider,
+  savedMode?: string
 ) {
-  const modes = launchOptionsByProvider[provider as AgentProviderId]?.supported_launch_modes
-  return modes && modes.length > 0 ? modes : ['plain']
+  const descriptor = launchOptionsByProvider[provider as AgentProviderId]
+  const modes = descriptor?.supported_launch_modes
+  if (modes && modes.length > 0) return modes
+  // #2284: no descriptor loaded (a member Director reads none) says nothing about the modes, so the saved one stays.
+  return !descriptor && savedMode && savedMode !== 'plain' ? ['plain', savedMode] : ['plain']
 }
 
 function normalizeModeForProvider(
@@ -432,9 +435,10 @@ function SlotDialog({
   const open = state !== null
   const selectedProvider = form.provider as AgentProviderId
   const descriptor = launchOptionsByProvider[selectedProvider]
+  const savedMode = state?.slot && state.slot.provider === form.provider ? state.slot.launch_mode : undefined
   const modeOptions = useMemo(
-    () => modeOptionsFor(form.provider, launchOptionsByProvider),
-    [form.provider, launchOptionsByProvider]
+    () => modeOptionsFor(form.provider, launchOptionsByProvider, savedMode),
+    [form.provider, launchOptionsByProvider, savedMode]
   )
   const modeOptionsKey = modeOptions.join('|')
 
@@ -1553,7 +1557,6 @@ export function AgentTeamsPage() {
                     </details>
                 </TabsContent>
                 <TabsContent value="autonomy" className="mt-5 space-y-5">
-                  <MilestoneStates key={`milestones-${selectedPreset.id}`} teamId={selectedPreset.id} />
                   <AutonomyPanel
                     key={selectedPreset.id}
                     preset={selectedPreset}

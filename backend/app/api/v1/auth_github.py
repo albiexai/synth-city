@@ -12,11 +12,16 @@ from app.database import get_db
 from app.services.factory_audit_service import record_observation
 from app.services.github_device_signin import SigninStartLimiter
 from app.services.github_signin import (
-    SigninError, complete_signin, exchange_web_code, start_web_signin, verify_web_state,
+    SigninError, complete_signin, consume_web_state, exchange_web_code, start_web_signin, verify_web_state,
 )
 
 router = APIRouter(prefix="/auth/github/web", dependencies=[Depends(require_signin_configured)])
 _start_limiter = SigninStartLimiter()
+_complete_limiter = SigninStartLimiter()
+
+
+def _address(request: Request) -> str:
+    return request.client.host if request.client is not None else ""
 
 
 class WebStart(BaseModel):
@@ -33,7 +38,7 @@ class WebSession(BaseModel):
 @router.post("/start")
 async def start(payload: WebStart, request: Request) -> dict[str, str]:
     try:
-        _start_limiter.acquire(request.client.host if request.client is not None else "")
+        _start_limiter.acquire(_address(request))
         return start_web_signin(payload.nonce, payload.code_challenge, payload.select_account)
     except SigninError as exc:
         raise HTTPException(exc.status, detail=exc.code) from None
@@ -56,9 +61,14 @@ async def _complete_fields(request: Request) -> tuple[str, str, str]:
 
 @router.post("/complete")
 async def complete(request: Request, db: Annotated[AsyncSession, Depends(get_db)]) -> WebSession:
+    # #2280: limit the address before any work, and audit only a request whose state is valid and unused.
     try:
+        _complete_limiter.acquire(_address(request))
         code, state, verifier = await _complete_fields(request)
-        verify_web_state(state, verifier)
+        await consume_web_state(db, state, verify_web_state(state, verifier))
+    except SigninError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from None
+    try:
         github_access_token = await exchange_web_code(code, verifier)
         session_token, user = await complete_signin(db, github_access_token, "browser", request.headers.get("user-agent"))
     except SigninError as exc:

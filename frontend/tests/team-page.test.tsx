@@ -12,7 +12,7 @@ import { fetchProviderLaunchOptions } from '../src/hooks/useProviders'
 import { ProviderProvider } from '../src/contexts/ProviderContext'
 import {
   deleteAgentTeamPreset, deleteAgentTeamSlot, duplicateAgentTeamPreset, fetchAgentTeamPresets, fetchGithubRecoveryGateActive,
-  planAgentTeamLaunch, reorderAgentTeamSlots, updateAgentTeamLeader, updateAgentTeamPreset,
+  planAgentTeamLaunch, reorderAgentTeamSlots, updateAgentTeamLeader, updateAgentTeamPreset, updateAgentTeamSlot,
 } from '../src/features/agent-teams/api'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { resetFactoryReads } from '../src/features/factory/reads'
@@ -30,6 +30,7 @@ vi.mock('../src/features/agent-teams/api', async (importOriginal) => {
     fetchGithubRecoveryGateActive: vi.fn().mockResolvedValue({ active: false }),
     fetchAgentTeamActivity: vi.fn().mockResolvedValue({ preset_id: 1, checked_at: '', valid_until: '2000-01-01T00:00:00Z', slots: [] }),
     updateAgentTeamPreset: vi.fn(),
+    updateAgentTeamSlot: vi.fn(),
     duplicateAgentTeamPreset: vi.fn(),
     deleteAgentTeamPreset: vi.fn(),
     deleteAgentTeamSlot: vi.fn(),
@@ -238,6 +239,21 @@ describe('Teams action permissions', () => {
     await user.click(remove)
     expect(deleteAgentTeamPreset).not.toHaveBeenCalled()
     expect(within(panel).getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  // #2284: a member Director reads no launch options, so the dialog has no list of modes to check the slot's mode against.
+  it('keeps the slot launch mode when a member Director saves it with no launch options loaded', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [{ ...team, slots: [slot(12, 'R2 implementer', { launch_mode: 'resume' })] } as unknown as AgentTeamPreset] })
+    vi.mocked(updateAgentTeamSlot).mockResolvedValue(team)
+    signIn('member', true)
+    await user.click(await screen.findByRole('button', { name: 'Actions for R2 implementer' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Edit Slot' })
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(updateAgentTeamSlot).toHaveBeenCalled())
+    expect(vi.mocked(updateAgentTeamSlot).mock.calls[0][1]).toMatchObject({ launch_mode: 'resume' })
+    expect(fetchProviderLaunchOptions).not.toHaveBeenCalled()
   })
 
   it('shares the roster notice and blocks member and autonomy actions for a viewer', async () => {

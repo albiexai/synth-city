@@ -103,6 +103,9 @@ async def _change_actor_credential(
     write_context: dict, profile_request: MailExternalActorCreate | None = None,
 ):
     try:
+        if action == "restore":
+            # Finish any session touch before taking the browser policy lock.
+            await db.commit()
         return await external_agent_mail_service.change_actor_credential(
             db, actor_id, action, operator_audit_actor(write_context), profile_request)
     except ExternalAgentMailCredentialError as exc:
@@ -129,6 +132,9 @@ async def create_external_actor(
     try:
         principal = route_authority_identity(request)
         if isinstance(principal, Principal) and principal.credential == "session":
+            # Provisioning acquires the policy lock before rechecking the session.
+            # Finish any authentication write before entering that transaction.
+            await db.commit()
             return await external_agent_mail_service.provision_browser_actor(
                 db, actor_request, principal.user_id, principal.session_id, operator_audit_actor(write_context),
             )

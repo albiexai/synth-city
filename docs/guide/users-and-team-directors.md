@@ -13,7 +13,7 @@ Use this guide to decide who can sign in, what they can do, and how to recover w
 ### Browser
 
 1. Choose **Sign in with GitHub** and use the account your factory admin admitted on **Users**.
-2. Finish the sign-in in the tab that started it. Synth City checks the callback against that tab's sign-in and uses PKCE to protect the code exchange. It clears the callback code from the address bar and keeps the session in the tab's session storage without a cookie.
+2. Finish the sign-in in the tab that started it. Synth City checks the callback against that tab's sign-in and uses PKCE to protect the code exchange. Each sign-in can complete once: a repeated or expired callback is refused with `github_state_invalid`, so start a fresh sign-in. It clears the callback code from the address bar and keeps the session in the tab's session storage without a cookie.
 3. If you open a new tab, sign in again there. Reloading the same tab can reuse its active session.
 
 If you see **This GitHub account is not admitted**, ask an admin to add the account on **Users**, then start again. Choose **Sign in with a different account** if you picked the wrong account.
@@ -50,7 +50,7 @@ In this table, both member columns describe a person with the factory role **mem
 | --- | --- | --- | --- | --- |
 | View, create, or operate teams | View, create and delete teams. Direct the target team to edit, launch or pause it. | View and create teams. Edit, launch and pause this team. | View and create teams. This team's controls are read-only. | Sign in to view or act. |
 | View or operate a campaign | View campaign progress. Direct the campaign's team to start, change or finish the campaign. | View progress and operate this team's campaign. | View progress. A Director of the campaign's team must operate it. | Sign in to view or act. |
-| Watch a terminal or use it interactively | Watch a discovered session. Request an interactive ticket, paste or terminate a session on either bridge. | Use a read-only ticket for a discovered session bound to a current team slot. | Same read-only access to discovered sessions bound to current team slots. | Sign in to get a ticket. |
+| Watch a terminal or use it interactively | Watch or preview a discovered session. Request an interactive ticket, paste or terminate a session on either bridge. | Preview, or use a read-only ticket for, a discovered session bound to a current slot of this team. | No access to this team's sessions: preview and ticket requests are refused with `admin_required`. | Sign in to get a ticket. |
 | Read or change harness settings | Read and change settings. | Ask an admin to read or change settings. | Ask an admin to read or change settings. | Sign in as an admin. |
 | Read audit and revisions | Read factory-wide audit events and revision details. | Select a team for audit events. Read team or work-item revision history with sensitive details redacted. | Same team-filtered audit and redacted revision access. | Sign in to view. |
 | Open the Users page | Open **Users**, check accounts, add or remove users, and edit roles. The emergency key is required to claim or undo the bootstrap account. | **Users** is admin-only. | **Users** is admin-only. | Sign in as an admin. |
@@ -58,7 +58,7 @@ In this table, both member columns describe a person with the factory role **mem
 
 Members need a team filter for audit events, including for a team they direct. Member revision views hide commands, related scope and evidence details, and protected identifiers. Admins can read the stored revision details. Recorded user actions identify the acting user, and Director changes identify the affected user and team.
 
-A read-only terminal ticket lets you watch the session's current window. An interactive ticket requires admin authority. Pasting an image also requires an attachment ticket. Ask an admin to watch a discovered session that has no current team-slot binding. [Agent Bridge](/features/agent-bridge#which-sessions-a-terminal-can-open-and-what-it-shows)
+A read-only terminal ticket lets you watch the session's current window. A member can preview or watch only sessions bound to a current slot of a team they direct. The check repeats at attach, so a terminal closes if the binding or Director assignment has ended. An interactive ticket requires admin authority. Pasting an image also requires an attachment ticket. Ask an admin to watch a discovered session that has no current team-slot binding or belongs to a team you do not direct. [Agent Bridge](/features/agent-bridge#which-sessions-a-terminal-can-open-and-what-it-shows)
 
 Members can read the shared harness directory and operation descriptions. The Users page is admin-only. The shared user directory used by features such as the Directors panel is available to signed-in members, with last sign-in times withheld. [Directors API](/api/agent-teams#team-directors)
 
@@ -81,7 +81,8 @@ To start a campaign, open **Retrospectives**, select your team under **Team to s
 
 | Who is acting | What they can do |
 | --- | --- |
-| Agent with a current Mail session | With sign-in on, the agent roster shows only its own team. The session can perform agent actions permitted for that session and team. Use a human session for human-only actions. |
+| Agent with a current Mail session | With sign-in on, the agent roster shows only its own team. The session can perform agent actions permitted for that session and team. With sign-in on or off, a current MCP Mail session can paste an attachment into its own live bound pane, with an attachment ticket. Use a human session for human-only actions. |
+| Outside tool never bound to a team | With sign-in off, it sees the full member roster, as before v4.5. With sign-in on, or once it has ever been bound as a Supervisor, it sees only members of its currently bound teams. |
 | Outside tool acting as a bound Supervisor | The roster contains members and sessions from its current bound teams. It can send only within those teams with sign-in on or off. If a repository broadcast would include an outside recipient, Synth City refuses the whole broadcast. Explicit team and work-item targets are checked even when nobody would receive the message. |
 | Signed-in browser tab | Compose and Reply use a tab actor provisioned from the verified signed-in user. An admin can send to any team. A member can send to teams they currently direct. A role or assignment change affects subsequent sends. A browser actor also bound as a Supervisor remains subject to that binding. |
 
@@ -109,7 +110,7 @@ In the browser:
 | `github_state_invalid`, `github_code_invalid`, `signin_cancelled` | Start sign-in again and complete it in the tab or client that started it. |
 | `signin_not_configured`, `signin_misconfigured` | Ask an admin to check the factory sign-in setup on **Installation**. For device sign-in, also check whether the device flow is enabled. |
 | `github_unavailable` | Try again later. An authorized operator can use the emergency key if they need access during an outage. |
-| `too_many_signin_attempts`, `slow_down` | Wait before starting again. For a device client, follow the polling interval it returns. |
+| `too_many_signin_attempts`, `slow_down` | Wait before starting or completing sign-in again. Browser start and completion, device start and device polling are each rate-limited per client address. For a device client, follow the polling interval it returns. |
 | `expired_token`, `access_denied` | Start a new device-code attempt and approve it with an admitted account. |
 | `user_session_revoke_forbidden`, `user_session_not_found` | Members can revoke their own sessions. Refresh your sessions before selecting one, or ask an admin to revoke a different user's session. |
 | `operator_token_required`, `operator_token_invalid`, `operator_token_unconfigured` | Use a valid session where the action supports it. For key-only actions, ask the operator to check the setup or re-enter the correct key. |
@@ -118,7 +119,7 @@ In the browser:
 
 | Code or message | What to do |
 | --- | --- |
-| `admin_required` | Ask an admin to act. For a member's audit read, select a team. For terminals, use **Watch** on a discovered session bound to a current team slot. |
+| `admin_required` | Ask an admin to act. For a member's audit read, select a team. For terminals and previews, choose a discovered session bound to a current slot of a team you direct. |
 | `not_team_director` | Ask a Director of the target team to act, or ask for a Director assignment. An admin can add a Director from that team's panel. |
 | `director_confirmation_required` | Review the target and enter the confirmation requested by the action. |
 | `last_admin` | Add or promote another admin before demoting or removing the last admin. |

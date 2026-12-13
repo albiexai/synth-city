@@ -20,8 +20,8 @@ from app.database import (
     _sqlite_rebuild_agent_team_slots,
 )
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryContextKey, GithubCheckRunHistory, GithubMilestoneWait, GithubWorkItem,
-    MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryContextKey, FactoryUser, GithubCheckRunHistory, GithubMilestoneWait, GithubWorkItem,
+    MailAgentSession, MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.services.campaign_ask_service import _requests
 
@@ -1233,6 +1233,54 @@ async def test_legacy_external_actor_credentials_are_preserved_on_migration():
                 ("other-fixture-digest", None, None, 0, None, None),
             ]
             assert await conn.scalar(text("SELECT browser_actor_admission FROM factory_users WHERE id = 1")) == 3
+            plan = (await conn.execute(text(
+                "EXPLAIN QUERY PLAN SELECT id FROM mail_external_actors "
+                "WHERE token_hash = :digest AND revoked_at IS NULL"
+            ), {"digest": "other-fixture-digest"})).all()
+            assert any("SEARCH mail_external_actors USING INDEX ix_mail_external_actors_token_hash" in row[3]
+                       for row in plan)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_retires_stale_and_excess_browser_actors_without_erasing_history():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    when = datetime(2026, 12, 1)
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(FactoryUser.__table__.create)
+            await conn.run_sync(MailExternalActor.__table__.create)
+            owner_id = await conn.scalar(
+                FactoryUser.__table__.insert().values(
+                    display_name="Current admission", role="member", browser_actor_admission=1,
+                ).returning(FactoryUser.id)
+            )
+            actor = MailExternalActor.__table__
+            await conn.execute(actor.insert(), [
+                {
+                    "actor_key": f"upgrade-fixture-{index}", "display_name": "Upgrade fixture tab",
+                    "token_hash": hashlib.sha256(f"fixture-{index}".encode()).hexdigest(),
+                    "browser_user_id": owner_id if index else None,
+                    "browser_admission": None if index == 0 else (0 if index == 1 else 1),
+                    "created_at": when,
+                }
+                for index in range(11)
+            ])
+            await conn.commit()
+
+            await _run_sqlite_compat_migrations(conn)
+            states = (await conn.execute(select(actor.c.actor_key, actor.c.revoked_at, actor.c.revoked_by)
+                                         .order_by(actor.c.id))).all()
+            assert len(states) == 11
+            assert {row.actor_key for row in states if row.revoked_at is None} == {
+                "upgrade-fixture-0", *(f"upgrade-fixture-{index}" for index in range(3, 11)),
+            }
+            assert states[1].revoked_by == "system:browser_actor_admission"
+            assert states[2].revoked_by == "system:browser_actor_capacity"
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(select(actor.c.actor_key, actor.c.revoked_at, actor.c.revoked_by)
+                                       .order_by(actor.c.id))).all() == states
     finally:
         await engine.dispose()
 

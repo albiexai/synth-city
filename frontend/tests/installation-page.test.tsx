@@ -1,6 +1,9 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
+import { clearOperatorToken, getOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
+import { PermissionsProvider } from "../src/features/auth/usePermissions";
+import { resetAuthState, useSessionGate } from "../src/features/auth/useSession";
+import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import { InstallationPage } from "../src/features/installation/InstallationPage";
 import type { CheckResult, InstallationChecks, InstallationSettings } from "../src/features/installation/types";
@@ -13,18 +16,34 @@ const auth = vi.hoisted(() => ({
   blocked: null as string | null,
   session: false,
   known: true,
+  credential: null as string | null,
+  statusFailed: false,
+  identityReadFinished: false,
+  real: false, // true: the real permissions provider and auth state (V2 review of #2295), with the fetch answering auth/*
 }));
 vi.mock("@/features/auth/useSession", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/features/auth/useSession")>();
-  return { ...actual, useAuthState: () => ({ status: null, me: null, session: auth.session, key: false, credential: null, known: auth.known }) };
+  return {
+    ...actual,
+    useAuthState: () => {
+      const real = actual.useAuthState();
+      return auth.real ? real : {
+        status: null, me: null, session: auth.session, key: false, credential: auth.credential, known: auth.known,
+        statusFailed: auth.statusFailed, identityReadFinished: auth.identityReadFinished,
+      };
+    },
+  };
 });
 vi.mock("@/features/auth/usePermissions", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/features/auth/usePermissions")>();
   return {
     ...actual,
-    usePermissions: () => ({
-      mode: auth.mode, role: auth.role, canAct: () => auth.blocked === null, whyNot: () => auth.blocked, refresh: async () => undefined,
-    }),
+    usePermissions: () => {
+      const real = actual.usePermissions();
+      return auth.real ? real : {
+        mode: auth.mode, role: auth.role, canAct: () => auth.blocked === null, whyNot: () => auth.blocked, refresh: async () => undefined,
+      };
+    },
   };
 });
 
@@ -61,13 +80,22 @@ const SETTINGS: InstallationSettings = {
 
 type Read = {
   checks?: InstallationChecks; settings?: InstallationSettings; status?: number; readStatus?: number;
-  previewStatus?: number; runStatus?: number;
+  previewStatus?: number; runStatus?: number; needKey?: { detail: string; status: number };
+  auth?: Record<string, Response | (() => Response)>;
 };
 const DESCRIPTION = "Refresh the installation checks and update their cached results.";
 function open(read: Read, path = "/installation") {
   const clipboard = vi.fn(() => Promise.resolve());
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: clipboard } });
   const fetched = fixtureFetch((route, _query, options) => {
+    if (auth.real && route.startsWith("auth/")) {
+      const answer = read.auth?.[route];
+      return typeof answer === "function" ? answer() : answer ?? jsonResponse({ detail: "not_found" }, 404);
+    }
+    // #2285: with a Director key configured, every read is refused until the request carries the right key.
+    if (read.needKey && new Headers(options?.headers).get("X-Synth-City-Operator-Token") !== "good-key") {
+      return jsonResponse({ detail: read.needKey.detail }, read.needKey.status);
+    }
     if (read.status) return jsonResponse({ detail: "operator_token_required" }, read.status);
     if (route === "installation/checks/refresh") return jsonResponse({ results: [] });
     if (route.startsWith("installation/fixes/")) {
@@ -84,15 +112,16 @@ function open(read: Read, path = "/installation") {
     if (route === "installation/settings") return jsonResponse(read.settings ?? SETTINGS);
     return jsonResponse({}, options ? 404 : 404);
   });
-  renderRoute(<InstallationPage />, path, "/installation");
+  function Gate() { useSessionGate(); return null; }
+  renderRoute(auth.real ? <><Gate /><PermissionsProvider><InstallationPage /></PermissionsProvider></> : <InstallationPage />, path, "/installation");
   return { ...fetched, clipboard };
 }
 
 beforeEach(() => {
   resetFactoryReads();
-  Object.assign(auth, { mode: "signin_off", role: null, blocked: null, session: false, known: true });
+  Object.assign(auth, { mode: "signin_off", role: null, blocked: null, session: false, known: true, credential: null, statusFailed: false, identityReadFinished: false, real: false });
 });
-afterEach(() => { vi.useRealTimers(); cleanup(); resetFactoryReads(); clearOperatorToken(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); cleanup(); resetFactoryReads(); clearOperatorToken(); clearUserSession(); resetAuthState(); vi.unstubAllGlobals(); });
 
 describe("the Installation checks", () => { // invariant
   it("groups the checks by area with their subjects, counts and a fix for each kind", async () => {
@@ -414,4 +443,68 @@ describe("the Installation page with sign-in on (H8)", () => { // invariant
       expect(await screen.findByRole("region", { name: "Secrets" })).toBeInTheDocument();
       expect(screen.queryByText("Only admins can view the installation.")).not.toBeInTheDocument();
     });
+});
+
+// #2285: with sign-in off and a key configured, a tab with no key must be able to enter one. A refresh round of the
+// auth state must not blank the page or close an open fix.
+describe("the Director key prompt and the auth refresh (#2285)", () => {
+  it.each([
+    ["operator_token_required", 401, null, true],
+    ["operator_token_invalid", 401, "stale-key", true],
+    ["user_session_invalid", 401, null, false],
+    ["admin_required", 403, null, false],
+  ] as const)("a read refused with %s (%s) %s offers the key prompt: %s", async (detail, status, stored, offers) => {
+    if (stored) setOperatorToken(stored);
+    const { fetch } = open({ needKey: { detail, status } });
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    const enter = screen.queryByRole("button", { name: "Enter the Director key" });
+    if (!offers) { expect(enter).not.toBeInTheDocument(); return; }
+    fireEvent.click(enter!);
+    const dialog = await screen.findByRole("dialog", { name: "Director key" });
+    if (stored) {
+      expect(getOperatorToken()).toBeNull();
+      expect(within(dialog).getByRole("alert")).toHaveTextContent("rejected");
+    }
+    fireEvent.change(within(dialog).getByLabelText(/^Director key/), { target: { value: "good-key" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Use key" }));
+    expect(await screen.findByRole("region", { name: "Secrets" })).toBeInTheDocument();
+    const reads = fetch.mock.calls.filter(([url]) => String(url).endsWith("installation/checks"));
+    expect(new Headers(reads.at(-1)?.[1]?.headers).get("X-Synth-City-Operator-Token")).toBe("good-key");
+  });
+
+  it.each([
+    ["the same credential", "A", true],
+    ["another credential", "B", false],
+  ] as const)("a round with the identity unread keeps the page and the open fix for %s: %s", async (_name, next, keeps) => {
+    Object.assign(auth, { mode: "session", role: "admin", session: true, known: true, credential: "A" });
+    open({ checks: checks({ results: [ACTION] }) });
+    await screen.findByRole("region", { name: "Teams" });
+    fireEvent.click(previewButton());
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    Object.assign(auth, { known: false, credential: next });
+    // The open fix dialog is modal, so the page behind it is hidden from the role queries.
+    fireEvent.click(screen.getAllByRole("button", { name: "Check now", hidden: true })[0]);
+    if (keeps) {
+      await settle();
+      expect(screen.getByRole("region", { name: "Teams", hidden: true })).toBeInTheDocument();
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+    } else {
+      expect(await screen.findByText("Loading the installation checks…")).toBeInTheDocument();
+    }
+  });
+
+  // V2 review of #2295: the page reads nothing for a stored session until the identity is read. When that read, or the
+  // status read, ends in an error, the page reads and lets the server answer. The real provider and gate run here.
+  it.each([
+    ["the identity answers admin (control)", { "auth/status": () => jsonResponse({ signin_enabled: true, device_flow_enabled: false }), "auth/me": () => jsonResponse({ user_id: 1, github_login: "a", display_name: "A", role: "admin", credential: "session", directed_preset_ids: "all" }) }],
+    ["the identity read fails", { "auth/status": () => jsonResponse({ signin_enabled: true, device_flow_enabled: false }), "auth/me": () => jsonResponse({ detail: "boom" }, 500) }],
+    ["the status read fails", { "auth/status": () => jsonResponse({ detail: "boom" }, 500) }],
+  ])("with a stored session, the page reads the checks when %s", async (_name, answers) => {
+    auth.real = true;
+    setUserSession("sess-1");
+    resetAuthState();
+    const { requests } = open({ auth: answers });
+    expect(await screen.findByRole("region", { name: "Secrets" })).toBeInTheDocument();
+    expect(requests.some(request => request.path === "installation/checks")).toBe(true);
+  });
 });

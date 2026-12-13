@@ -992,13 +992,17 @@ class MailExternalActor(Base):
     """Durable identity for a local external Agent Mail orchestrator."""
 
     __tablename__ = "mail_external_actors"
+    __table_args__ = (
+        Index("ix_mail_external_actors_browser_pool", "browser_user_id", "browser_admission",
+              "revoked_at", "created_at", "id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     actor_key: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
     display_name: Mapped[str] = mapped_column(String, nullable=False)
     kind: Mapped[str] = mapped_column(String, default="external_tool", nullable=False)
     description: Mapped[str | None] = mapped_column(String, nullable=True)
-    token_hash: Mapped[str] = mapped_column(String, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String, index=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

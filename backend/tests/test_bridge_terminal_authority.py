@@ -19,7 +19,7 @@ from app.main import app
 from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.cc_bridge import router as cc_bridge
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember, TeamDirector,
 )
 from app.services.agent_bridge import discovery, spawn
 from app.services.user_sessions import signin_enabled
@@ -376,24 +376,30 @@ async def test_relay_echoes_validated_websocket_subprotocol_before_starting_pty(
 
 
 @pytest.fixture
-def fake_panes(monkeypatch):
-    """#2186: discovery lists one agent pane; capture records every target it is called with. No tmux runs."""
+def preview_captures(monkeypatch):
+    """Record preview captures and return synthetic content."""
     captured = []
 
     def capture(target):
         captured.append(target)
         return f"screen of {target}"
 
-    monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [{"tmux_target": "deck:0.0", "pane_id": "%3"}])
     monkeypatch.setattr(agent_bridge, "capture_pane_preview", capture)
     monkeypatch.setattr(cc_bridge, "capture_pane_preview", capture)
     return captured
 
 
-async def _preview(namespace: str, target: str):
+@pytest.fixture
+def fake_panes(monkeypatch, preview_captures):
+    """Discover one synthetic pane for the sign-in-off preview tests."""
+    monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [{"tmux_target": "deck:0.0", "pane_id": "%3"}])
+    return preview_captures
+
+
+async def _preview(namespace: str, target: str, *, headers=None):
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.get(f"/api/v1/{namespace}/sessions/{quote(target, safe='')}/preview")
+        return await client.get(f"/api/v1/{namespace}/sessions/{quote(target, safe='')}/preview", headers=headers)
 
 
 @pytest.mark.invariant
@@ -409,7 +415,9 @@ async def test_preview_refuses_undiscovered_target(namespace, fake_panes):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_preview_allows_discovered_session(namespace, fake_panes):
+async def test_preview_allows_discovered_session(namespace, fake_panes, monkeypatch):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "")
+    assert not signin_enabled()
     response = await _preview(namespace, "deck:0.0")
     assert response.status_code == 200
     assert response.json() == {"target": "deck:0.0", "content": "screen of %3"}
@@ -554,6 +562,23 @@ class WatchWorld:
                                     tmux_target="deck:0.0"))
             self.team_id, self.slot_id = team.id, slot.id
 
+    async def director_session(self):
+        user_id, _, headers = await issue_session(self.store, "watched-team-director")
+        async with self.store.begin() as db:
+            db.add(TeamDirector(preset_id=self.team_id, user_id=user_id))
+        return user_id, headers
+
+    async def rebind_to_another_team(self):
+        async with self.store.begin() as db:
+            other_director = await seed_user(db, "other-team-director")
+            team = await seed_directed_team(db, other_director, name="Other team")
+            slot = AgentTeamSlot(preset_id=team.id, display_name="B2", provider="claude-code", repo_id="fixture",
+                                 repo_path="/fixture", repo_name="fixture")
+            db.add(slot)
+            await db.flush()
+            binding = await db.scalar(select(AgentPaneBinding).where(AgentPaneBinding.slot_id == self.slot_id))
+            binding.slot_id, binding.preset_id = slot.id, team.id
+
     async def break_binding(self, case):
         """Make the session unbound in one way; each case must refuse a member."""
         if case == "pane_dead":
@@ -623,6 +648,51 @@ async def _director(user_store):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("binding", ["unbound", "another_team"])
+async def test_preview_refuses_members_without_access_to_bound_team(namespace, binding, watch, user_store, monkeypatch):
+    def fail_before_capture(_pane_id):
+        pytest.fail("A refused preview reached the capture boundary.")
+
+    monkeypatch.setattr(agent_bridge, "capture_pane_preview", fail_before_capture)
+    monkeypatch.setattr(cc_bridge, "capture_pane_preview", fail_before_capture)
+    user_id, _, headers = await issue_session(user_store, "preview-member")
+    async with user_store.begin() as db:
+        if binding == "unbound":
+            db.add(TeamDirector(preset_id=watch.team_id, user_id=user_id))
+        else:
+            await seed_directed_team(db, await db.get(FactoryUser, user_id))
+            other_director = await seed_user(db, "watched-team-director")
+            db.add(TeamDirector(preset_id=watch.team_id, user_id=other_director.id))
+    if binding == "unbound":
+        await watch.break_binding("no_binding")
+
+    response = await _preview(namespace, "deck:0.0", headers=headers)
+
+    assert refusal(response) == (403, "admin_required")
+    assert "content" not in response.json()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("caller", ["own_team", "admin", "emergency_key"])
+async def test_preview_allows_authorized_callers(namespace, caller, watch, user_store, preview_captures):
+    if caller == "own_team":
+        _, headers = await watch.director_session()
+    else:
+        await watch.break_binding("no_binding")
+        headers = OPERATOR if caller == "emergency_key" else await _member(user_store, role="admin")
+
+    response = await _preview(namespace, "deck:0.0", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {"target": "deck:0.0", "content": "screen of %3"}
+    assert preview_captures == ["%3"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 @pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
 @pytest.mark.parametrize("case", UNBOUND_CASES)
 async def test_member_watch_refused_for_unbound_session(namespace, store, case, watch, user_store):
@@ -635,11 +705,30 @@ async def test_member_watch_refused_for_unbound_session(namespace, store, case, 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
+@pytest.mark.parametrize("binding", ["unbound", "another_team"])
+async def test_readonly_ticket_refuses_members_without_access(namespace, store, binding, watch, user_store, monkeypatch):
+    def fail_before_issue(*args, **kwargs):
+        pytest.fail("A refused request reached the ticket-issuance boundary.")
+
+    _, headers = await watch.director_session()
+    if binding == "unbound":
+        await watch.break_binding("no_binding")
+    else:
+        headers = await _director(user_store)
+    monkeypatch.setattr(store, "issue", fail_before_issue)
+    response = await _issue(namespace, headers=headers)
+
+    assert refusal(response) == (403, "admin_required")
+    assert store._tokens == {}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-@pytest.mark.parametrize("caller", ["member", "director"])
-async def test_member_watch_allowed_for_team_bound_session(namespace, caller, watch, user_store, monkeypatch):
+async def test_member_watch_allowed_for_own_team_bound_session(namespace, watch, monkeypatch):
     relays = _record_relays(monkeypatch)
-    headers = await (_director(user_store) if caller == "director" else _member(user_store))
+    _, headers = await watch.director_session()
     token = (await _issue(namespace, headers=headers)).json()["token"]
     with _connect(namespace, "deck:0.0", token, "readonly"):
         pass
@@ -703,9 +792,10 @@ async def test_discovery_record_without_a_valid_pid_is_not_discovered(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 @pytest.mark.parametrize("case", UNBOUND_CASES + ["left_discovery"])
-async def test_member_attach_rechecks_slot_binding(namespace, case, watch, user_store, monkeypatch):
+async def test_member_attach_rechecks_slot_binding(namespace, case, watch, monkeypatch):
     relays = _record_relays(monkeypatch)
-    token = (await _issue(namespace, headers=await _member(user_store))).json()["token"]
+    _, headers = await watch.director_session()
+    token = (await _issue(namespace, headers=headers)).json()["token"]
     if case == "left_discovery":
         watch.discovered.clear()
     else:
@@ -715,6 +805,34 @@ async def test_member_attach_rechecks_slot_binding(namespace, case, watch, user_
             pass
     assert refused.value.code == (4404 if case == "left_discovery" else 4403)
     assert relays == []
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("change", ["assignment_removed", "rebound_to_another_team", "binding_removed"])
+async def test_member_attach_refuses_stale_team_authority(namespace, change, watch, user_store, monkeypatch):
+    async def fail_before_relay(*args, **kwargs):
+        pytest.fail("A refused attach reached the relay boundary.")
+
+    monkeypatch.setattr(PtyRelay, "run", fail_before_relay)
+    user_id, headers = await watch.director_session()
+    issued = await _issue(namespace, headers=headers)
+    assert issued.status_code == 200
+    if change == "assignment_removed":
+        async with user_store.begin() as db:
+            assignment = await db.get(TeamDirector, (watch.team_id, user_id))
+            await db.delete(assignment)
+    elif change == "rebound_to_another_team":
+        await watch.rebind_to_another_team()
+    else:
+        await watch.break_binding("no_binding")
+
+    with pytest.raises(WebSocketDisconnect) as refused:
+        with _connect(namespace, "deck:0.0", issued.json()["token"], "readonly"):
+            pass
+
+    assert refused.value.code == 4403
 
 
 class RecordingSessions:
@@ -737,8 +855,10 @@ async def test_attach_holds_no_database_session_during_relay(namespace, caller, 
     # V2 finding 978: the attach check must not keep a session, transaction or connection for the terminal's life.
     from app import database
 
-    headers = OPERATOR if caller == "operator_key" else await _member(
-        user_store, role="admin" if caller == "admin_session" else "member")
+    if caller == "member":
+        _, headers = await watch.director_session()
+    else:
+        headers = OPERATOR if caller == "operator_key" else await _member(user_store, role="admin")
     token = (await _issue(namespace, headers=headers)).json()["token"]  # the ticket request has completed
     recorder = RecordingSessions(user_store)
     monkeypatch.setattr(database, "AsyncSessionLocal", recorder)

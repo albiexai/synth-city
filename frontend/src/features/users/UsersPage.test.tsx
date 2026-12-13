@@ -11,6 +11,12 @@ import type { FactoryUser, GithubAccount } from './api'
 
 const auth = vi.hoisted(() => ({ mode: 'session' as Permissions['mode'], role: 'admin' as Permissions['role'] }))
 vi.mock('@/features/auth/usePermissions', () => ({ usePermissions: () => auth }))
+// The page reads the status and the identity read from the auth state: a known state, as after a finished read.
+const authState = vi.hoisted(() => ({ status: { signin_enabled: true, device_flow_enabled: false } as { signin_enabled: boolean; device_flow_enabled: boolean } | null, statusFailed: false, identityReadFinished: true }))
+vi.mock('@/features/auth/useSession', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/auth/useSession')>(),
+  useAuthState: () => authState,
+}))
 
 const bootstrap: FactoryUser = {
   id: 1, github_login: null, github_user_id: null, github_avatar_url: null, display_name: 'Director',
@@ -57,6 +63,7 @@ function show() {
 beforeEach(() => {
   auth.mode = 'session'
   auth.role = 'admin'
+  Object.assign(authState, { status: { signin_enabled: true, device_flow_enabled: false }, statusFailed: false, identityReadFinished: true })
   localStorage.clear()
 })
 afterEach(() => {
@@ -226,6 +233,7 @@ it.each([
   { mode: 'signin_off', role: null },
 ] as const)('test_users_nav_hidden_from_members and direct access stops before reads ($mode)', (permissions) => {
   Object.assign(auth, permissions)
+  authState.status = { signin_enabled: permissions.mode !== 'signin_off', device_flow_enabled: false }
   const calls = serve()
   show()
   expect(screen.getByText('Only admins can view Users.')).toBeVisible()

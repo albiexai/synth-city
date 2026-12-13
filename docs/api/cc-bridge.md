@@ -22,7 +22,7 @@ Returns discovered Claude Code tmux sessions.
 GET /api/v1/cc-bridge/sessions/{target}/preview
 ```
 
-Returns a text snapshot of the terminal pane.
+Returns a text snapshot of the terminal pane. With sign-in on, an admin or the operator key can preview any discovered session. A member can preview only a session bound to a current slot of a team they direct (`403 admin_required` otherwise). An undiscovered target returns `404 session_not_found`.
 
 ### Generate WebSocket Token
 

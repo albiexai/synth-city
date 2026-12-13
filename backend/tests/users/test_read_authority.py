@@ -582,6 +582,15 @@ async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(
         ("POST", f"{API}/auth/github/device/start"),
         ("POST", f"{API}/auth/github/device/poll"),
     }
+    native_fallbacks = {
+        f"{API}/agent-mail/hooks/{path}": {"hookSpecificOutput": {
+            "hookEventName": event, "additionalContext": "Check your Albiex Synth City inbox.",
+        }}
+        for path, event in (("session-start", "SessionStart"), ("user-prompt-submit", "UserPromptSubmit"))
+    }
+    native_fallbacks.update({f"{API}/agent-mail/hooks/{path}": {}
+                             for path in ("session-end", "input-wait", "post-tool-use")})
+    native_fallbacks[f"{API}/agent-mail/hooks/pre-tool-use"] = {"guard": "allow"}
     reads = {"GET", "HEAD", "OPTIONS", "WEBSOCKET"}
     register = f"{API}/agent-mail/agent/register"
     registration = {"source": "mcp", "provider": "codex-cli", "session_key": "mcp:anonymous-fixture",
@@ -595,6 +604,9 @@ async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(
                 continue
             url = re.sub(r"\{[^}]+\}", "0", path)
             response = await read_client.request(method, url, json=registration if path == register else {})
+            if path in native_fallbacks:
+                assert (response.status_code, response.json()) == (200, native_fallbacks[path]), (method, path)
+                continue
             assert 400 <= response.status_code < 500, (method, path, response.status_code)
         await _assert_web_completion_checks(read_client, monkeypatch)
         await _assert_web_start_checks(read_client, monkeypatch)
@@ -657,6 +669,9 @@ async def test_readonly_ticket_needs_signin_when_on(bridge, purpose, read_client
     params = {"target": "deck:0.0", "purpose": purpose}
     assert refusal(await read_client.get(path, params=params)) == (401, "signin_required")
     _, _, member = await issue_session(user_store, "ticket-member")
+    if purpose == "readonly":
+        assert refusal(await read_client.get(path, params=params, headers=member)) == (403, "admin_required")
+        _, member = await watch.director_session()
     response = await read_client.get(path, params=params, headers=member)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"

@@ -5,7 +5,7 @@ import { surfaceRegistry, type NativeSurface } from '@/features/native-settings/
 import type { AgentTeamPreset } from '@/types/agentTeams'
 import type { CampaignRow, WorkProjection } from '@/types/factory'
 import type { AgentProviderId } from '@/types/providers'
-import { SWITCHER_EXCLUDED_ROUTES, flattenNav, type NavViewer } from './navTable'
+import { SWITCHER_EXCLUDED_ROUTES, flattenNav, teamLabel, type NavViewer } from './navTable'
 import { recentLabel } from './recentPages'
 
 export type SwitcherGroup = 'Recent' | 'Pages' | 'Teams' | 'Members' | 'Campaigns' | 'Work items'
@@ -51,10 +51,9 @@ export function pageEntries(viewer: NavViewer, providers: AgentProviderId[]): Sw
 /** Teams (two with one name show their ids) and their members, each member under its team's page. */
 export function teamEntries(viewer: NavViewer, presets: AgentTeamPreset[]): SwitcherEntry[] {
   if (!visibleHrefs(viewer).has('/teams')) return []
-  const count = new Map<string, number>()
-  for (const preset of presets) count.set(preset.name, (count.get(preset.name) ?? 0) + 1)
+  const label = teamLabel(presets)
   return presets.flatMap((preset) => {
-    const team = count.get(preset.name)! > 1 ? `${preset.name} #${preset.id}` : preset.name
+    const team = label(preset)
     return [
       { id: `team:${preset.id}`, group: 'Teams' as const, label: team, href: `/teams/${preset.id}` },
       ...preset.slots.map((slot, index) => ({

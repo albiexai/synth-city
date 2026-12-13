@@ -7,7 +7,6 @@ const PENDING_KEY = 'synthCitySigninPending'
 
 export const fetchAuthStatus = () => apiClient<AuthStatus>('auth/status')
 export const fetchMe = () => apiClient<UserIdentity>('auth/me')
-export const signOut = () => apiClient<void>('auth/sign-out', { method: 'POST' })
 
 export function base64url(bytes: Uint8Array): string {
   let text = ''
