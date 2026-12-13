@@ -77,6 +77,30 @@ async def test_mobile_session_denies_all_writes_before_routing(user_store, mobil
     assert reached == [exemption, ("GET", "/fixture"), ("HEAD", "/fixture")]
 
 
+async def test_mobile_guard_uses_the_mounted_database_dependency(user_store, mobile_config, monkeypatch):
+    _, _, mobile = await issue_session(user_store, "mobile-member", client="mobile")
+    _, _, browser = await issue_session(user_store, "browser-member")
+
+    async def inert_dispatch(scope, receive, send):
+        await Response(status_code=204)(scope, receive, send)
+
+    monkeypatch.setattr(app, "router", inert_dispatch)
+    monkeypatch.setattr(app, "middleware_stack", None)
+    default_db = Mock(side_effect=AssertionError("The mounted database override must be used"))
+    monkeypatch.setattr(database, "AsyncSessionLocal", default_db)
+
+    async with user_store() as db:
+        async def override_db():
+            yield db
+
+        monkeypatch.setitem(app.dependency_overrides, database.get_db, override_db)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert refusal(await client.post("/api/v1/users", headers=mobile)) == (403, "read_only_session")
+            assert (await client.post("/api/v1/users", headers=browser)).status_code == 204
+        assert not db.in_transaction()
+    default_db.assert_not_called()
+
+
 @pytest.mark.parametrize("mixed_credentials", [False, True], ids=["mobile", "mobile-and-operator"])
 async def test_mobile_logout_revokes_the_current_session(user_store, mobile_config, monkeypatch, mixed_credentials):
     _, session_id, headers = await issue_session(user_store, "mobile-member", client="mobile")
