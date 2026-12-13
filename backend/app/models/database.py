@@ -1054,12 +1054,15 @@ Index(
 )
 
 
+USER_SESSION_CLIENT_CHECK = "client IN ('browser', 'device', 'mobile')"
+
+
 class UserSession(Base):
     """A revocable user credential stored by token digest."""
 
     __tablename__ = "user_sessions"
     __table_args__ = (
-        CheckConstraint("client IN ('browser', 'device')", name="ck_user_sessions_client"),
+        CheckConstraint(USER_SESSION_CLIENT_CHECK, name="ck_user_sessions_client"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

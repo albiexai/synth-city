@@ -1,5 +1,6 @@
 """Anonymous entry points for the configured GitHub device flow."""
 
+import json
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -9,12 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth_sessions import UserIdentity, read_user_identity
 from app.database import get_db
 from app.services.github_device_signin import (
-    DeviceProgress, SigninStartLimiter, poll_device_signin, start_device_signin,
+    DeviceProgress, SigninStartLimiter, check_device_start_rate_limit, poll_device_signin, start_device_signin,
 )
 from app.services.github_signin import SigninError
-from app.services.user_sessions import device_flow_enabled
+from app.services.user_sessions import DeviceClient, device_flow_enabled
 
 _NO_STORE = {"Cache-Control": "no-store"}
+_DEVICE_START_MAX_BYTES = 1024
 Database = Annotated[AsyncSession, Depends(get_db)]
 
 
@@ -36,9 +38,27 @@ class DeviceSession(BaseModel):
 
 @router.post("/start")
 async def start(request: Request, db: Database) -> dict[str, str | int]:
+    client: DeviceClient = "device"
     try:
         address = request.client.host if request.client is not None else ""
-        return await start_device_signin(db, address)
+        check_device_start_rate_limit(address)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > _DEVICE_START_MAX_BYTES:
+                raise HTTPException(413, detail="github_state_invalid", headers=_NO_STORE)
+            body.extend(chunk)
+        if body:
+            # Keep malformed requests out of input-echoing validation responses.
+            try:
+                payload = json.loads(body)
+            except (ValueError, RecursionError):
+                payload = None
+            requested = payload.get("client", "device") if isinstance(payload, dict) else None
+            if requested not in ("device", "mobile"):
+                raise HTTPException(400, detail="github_state_invalid", headers=_NO_STORE)
+            if requested == "mobile":
+                client = "mobile"
+        return await start_device_signin(db, client=client)
     except SigninError as error:
         raise HTTPException(error.status, detail=error.code, headers=_NO_STORE) from None
 

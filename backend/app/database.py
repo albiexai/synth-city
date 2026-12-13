@@ -246,6 +246,33 @@ async def _sqlite_migrate_factory_users(conn, columns: set[str]) -> None:
             await conn.commit()
 
 
+async def _sqlite_migrate_user_session_clients(conn) -> None:
+    from app.models.database import USER_SESSION_CLIENT_CHECK
+
+    ddl = await conn.scalar(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='user_sessions'"))
+    if ddl is None:
+        return
+    updated = re.sub(
+        r"client\s+IN\s*\(\s*'browser'\s*,\s*'device'\s*\)",
+        USER_SESSION_CLIENT_CHECK, ddl, flags=re.IGNORECASE,
+    )
+    if updated == ddl:
+        return
+
+    # SQLite cannot alter an inline CHECK. Keep the existing rows, index and trigger definitions.
+    async with conn.begin_nested():
+        artifacts = (await conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE tbl_name='user_sessions' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        ))).scalars().all()
+        await conn.execute(text("CREATE TABLE user_sessions_upgrade " + updated[updated.index("("):]))
+        await conn.execute(text("INSERT INTO user_sessions_upgrade SELECT * FROM user_sessions"))
+        await conn.execute(text("DROP TABLE user_sessions"))
+        await conn.execute(text("ALTER TABLE user_sessions_upgrade RENAME TO user_sessions"))
+        for statement in artifacts:
+            await conn.execute(text(statement))
+
+
 def _canonical_payload_fingerprint(payload: dict) -> str:
     canonical = json.dumps(
         payload,
@@ -1584,6 +1611,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
         ))
+    await _sqlite_migrate_user_session_clients(conn)
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
     check_columns = await _sqlite_columns(conn, "github_check_run_history")
@@ -1619,6 +1647,15 @@ async def init_db() -> None:
             await conn.run_sync(Base.metadata.create_all)
             await install_factory_instance(conn)
             if conn.dialect.name == "postgresql":
+                client_constraint = await conn.scalar(text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conrelid = 'user_sessions'::regclass AND conname = 'ck_user_sessions_client'"
+                ))
+                if client_constraint is None or "'mobile'" not in client_constraint:
+                    await conn.execute(text(
+                        "ALTER TABLE user_sessions DROP CONSTRAINT IF EXISTS ck_user_sessions_client, "
+                        f"ADD CONSTRAINT ck_user_sessions_client CHECK ({database.USER_SESSION_CLIENT_CHECK})"
+                    ))
                 await conn.execute(text(
                     "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
                     "was_bound_as_supervisor BOOLEAN DEFAULT FALSE NOT NULL"

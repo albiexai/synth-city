@@ -23,12 +23,15 @@ If you see **This GitHub account is not admitted**, ask an admin to add the acco
 - **Device code.** If the factory's GitHub device flow is enabled and your client supports it, start sign-in in the client. Open its verification link in a browser, enter the displayed code, and approve with an admitted account. Leave the client open while it waits for approval. Start a fresh attempt if the code expires.
 - **Terminal app (TUI).** The v4.5 TUI currently reads using the configured operator credential. For a personal GitHub session, use the browser. The server's device-code support is available to clients that implement it.
 - **Android app.** The current read-only app supports controllers with sign-in off. If it receives a sign-in refusal, it clears the displayed factory data and shows **Sign-in required**. Use Synth City in a mobile browser for a factory that requires sign-in.
+- **Mobile session API.** A mobile client can request a read-only session by sending `{"client":"mobile"}` to `POST /api/v1/auth/github/device/start`. The factory binds that client type to the device attempt and lists the resulting session as `mobile`. Mobile sessions allow GET, HEAD, and `POST /api/v1/auth/sign-out`. Both terminal ticket routes allow only `purpose=readonly`, subject to their usual pane access checks.
 
 ### Session expiry and sign-out
 
 An idle session expires after 12 hours by default. The factory can change the idle limit with `USER_SESSION_IDLE_MINUTES`, with a minimum of 15 minutes. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes before the configured idle limit.
 
 The absolute limit runs from sign-in, even while you are active. It defaults to seven days and can be changed with `USER_SESSION_MAX_HOURS`. A device session is capped at 24 hours.
+
+A mobile session lasts 30 days by default and has a seven-day idle limit. Set `MOBILE_SESSION_MAX_HOURS` and `MOBILE_SESSION_IDLE_MINUTES` to change those limits. Signing out or removing the user revokes the mobile session.
 
 Select **Sign out** in the header to clear the tab and revoke the session on the server. If the server cannot be reached, the tab still signs out and the remaining server session expires under its normal limits. If Synth City detects that your session expired or was revoked while you were working, it sends you to sign-in and offers to return you to that page after sign-in.
 
@@ -113,6 +116,7 @@ In the browser:
 | `too_many_signin_attempts`, `slow_down` | Wait before starting or completing sign-in again. Browser start and completion, device start and device polling are each rate-limited per client address. For a device client, follow the polling interval it returns. |
 | `expired_token`, `access_denied` | Start a new device-code attempt and approve it with an admitted account. |
 | `user_session_revoke_forbidden`, `user_session_not_found` | Members can revoke their own sessions. Refresh your sessions before selecting one, or ask an admin to revoke a different user's session. |
+| `read_only_session` | Mobile sessions support watching and signing out. Use an authorized browser session for other actions. |
 | `operator_token_required`, `operator_token_invalid`, `operator_token_unconfigured` | Use a valid session where the action supports it. For key-only actions, ask the operator to check the setup or re-enter the correct key. |
 
 ### Teams, users, terminals and Mail

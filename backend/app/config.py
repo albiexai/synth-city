@@ -118,6 +118,8 @@ class Settings(BaseSettings):
         ),
     )
     user_session_max_hours: int = Field(default=168, ge=1)
+    mobile_session_max_hours: int = Field(default=30 * 24, ge=1)
+    mobile_session_idle_minutes: int = Field(default=7 * 24 * 60, ge=15)
 
     # Server settings
     host: str = "127.0.0.1"
