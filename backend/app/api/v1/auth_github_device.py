@@ -12,7 +12,7 @@ from app.services.github_device_signin import (
     DeviceProgress, SigninStartLimiter, poll_device_signin, start_device_signin,
 )
 from app.services.github_signin import SigninError
-from app.services.user_sessions import device_flow_enabled
+from app.services.user_sessions import DeviceClient, device_flow_enabled
 
 _NO_STORE = {"Cache-Control": "no-store"}
 Database = Annotated[AsyncSession, Depends(get_db)]
@@ -36,9 +36,21 @@ class DeviceSession(BaseModel):
 
 @router.post("/start")
 async def start(request: Request, db: Database) -> dict[str, str | int]:
+    client: DeviceClient = "device"
+    if await request.body():
+        # Keep malformed requests out of input-echoing validation responses.
+        try:
+            payload = await request.json()
+        except ValueError:
+            payload = None
+        requested = payload.get("client", "device") if isinstance(payload, dict) else None
+        if requested not in ("device", "mobile"):
+            raise HTTPException(400, detail="github_state_invalid", headers=_NO_STORE)
+        if requested == "mobile":
+            client = "mobile"
     try:
         address = request.client.host if request.client is not None else ""
-        return await start_device_signin(db, address)
+        return await start_device_signin(db, address, client=client)
     except SigninError as error:
         raise HTTPException(error.status, detail=error.code, headers=_NO_STORE) from None
 

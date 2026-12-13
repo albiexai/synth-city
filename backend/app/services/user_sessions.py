@@ -12,7 +12,8 @@ from app.config import Settings, settings
 from app.models.database import FactoryUser, UserSession
 
 USER_SESSION_HEADER = "x-synth-city-user-session"
-SessionClient = Literal["browser", "device"]
+DeviceClient = Literal["device", "mobile"]
+SessionClient = Literal["browser", "device", "mobile"]
 _TOUCH_INTERVAL = timedelta(minutes=5)
 
 
@@ -49,7 +50,7 @@ async def create_session(
     """Create the row and return the newly generated token once."""
     token = token_urlsafe(32)
     now = _utc_now()
-    hours = settings.user_session_max_hours
+    hours = settings.mobile_session_max_hours if client == "mobile" else settings.user_session_max_hours
     if client == "device":
         hours = min(hours, 24)
     # Serialize issue and removal on the same user. PostgreSQL takes a row
@@ -68,30 +69,34 @@ async def create_session(
 
 
 async def resolve_session_identity(
-    db: AsyncSession, token: str, now: datetime,
+    db: AsyncSession, token: str, now: datetime, *, mobile_only: bool = False, touch: bool = True,
 ) -> tuple[FactoryUser, int] | None:
     """Resolve an active user and the session row that authenticated them."""
     if not token:
         return None
     if now.tzinfo is not None:
         now = now.astimezone(timezone.utc).replace(tzinfo=None)
-    idle_cutoff = now - timedelta(minutes=settings.user_session_idle_minutes)
-    match = (await db.execute(
-        select(FactoryUser, UserSession.id, UserSession.last_used_at)
+    statement = (
+        select(FactoryUser, UserSession.id, UserSession.last_used_at, UserSession.client)
         .join(UserSession, UserSession.user_id == FactoryUser.id)
         .where(
             UserSession.token_sha256 == sha256(token.encode()).hexdigest(),
             UserSession.revoked_at.is_(None),
             UserSession.expires_at > now,
-            UserSession.last_used_at >= idle_cutoff,
             FactoryUser.removed_at.is_(None),
         )
-    )).one_or_none()
+    )
+    if mobile_only:
+        statement = statement.where(UserSession.client == "mobile")
+    match = (await db.execute(statement)).one_or_none()
     if match is None:
         return None
-    user, session_id, last_used_at = match
+    user, session_id, last_used_at, client = match
+    idle_minutes = settings.mobile_session_idle_minutes if client == "mobile" else settings.user_session_idle_minutes
+    if last_used_at < now - timedelta(minutes=idle_minutes):
+        return None
     touch_cutoff = now - _TOUCH_INTERVAL
-    if last_used_at <= touch_cutoff:
+    if touch and last_used_at <= touch_cutoff:
         await db.execute(
             update(UserSession).where(
                 UserSession.id == session_id,
@@ -100,6 +105,11 @@ async def resolve_session_identity(
             ).values(last_used_at=now)
         )
     return user, session_id
+
+
+async def resolve_mobile_session_identity(db: AsyncSession, token: str) -> tuple[FactoryUser, int] | None:
+    """Recognize a current mobile credential without recording activity on a denied request."""
+    return await resolve_session_identity(db, token, _utc_now(), mobile_only=True, touch=False)
 
 
 async def resolve_session(db: AsyncSession, token: str, now: datetime) -> FactoryUser | None:

@@ -23,9 +23,11 @@ from app.services.github_offline import github_signin_http_client as github_http
 from app.services.github_offline import is_test_github_base
 from app.services.github_signin import SigninError, complete_signin
 from app.services.team_directors_service import serialize_policy_write
+from app.services.user_sessions import DeviceClient
 
 logger = logging.getLogger(__name__)
 _HANDLE = re.compile(r"[A-Za-z0-9_-]{43}")
+_DEVICE_CLIENTS = ("device", "mobile")
 _MAX_ATTEMPTS = 200
 _MAX_SECONDS = 2**31 - 1
 _GITHUB_TIMEOUT = 30
@@ -129,7 +131,7 @@ async def _audit_refusal(db: AsyncSession, error: SigninError) -> None:
     )
 
 
-async def _reserve_start(db: AsyncSession, handle_hash: str) -> None:
+async def _reserve_start(db: AsyncSession, handle_hash: str, client: DeviceClient) -> None:
     async with db.begin():
         # Use the existing factory lock to serialize the count and insert.
         # Commit the reservation before calling GitHub.
@@ -141,18 +143,18 @@ async def _reserve_start(db: AsyncSession, handle_hash: str) -> None:
         ))
         if count < _MAX_ATTEMPTS:
             db.add(SigninAttempt(
-                handle_sha256=handle_hash, flow="device", created_at=now,
+                handle_sha256=handle_hash, flow=client, created_at=now,
                 expires_at=now + _START_RESERVATION,
             ))
     if count >= _MAX_ATTEMPTS:
         raise SigninError(429, "too_many_signin_attempts")
 
 
-async def start_device_signin(db: AsyncSession, address: str) -> dict[str, str | int]:
+async def start_device_signin(db: AsyncSession, address: str, *, client: DeviceClient = "device") -> dict[str, str | int]:
     _start_limiter.acquire(address)
     handle = token_urlsafe(32)
     handle_hash = sha256(handle.encode()).hexdigest()
-    await _reserve_start(db, handle_hash)
+    await _reserve_start(db, handle_hash, client)
     try:
         data = await _github_post("/login/device/code", {"scope": ""})
         if data.get("error") is not None:
@@ -196,11 +198,11 @@ async def start_device_signin(db: AsyncSession, address: str) -> dict[str, str |
             "interval": interval, "expires_in": expires_in}
 
 
-async def _claim_poll(db: AsyncSession, handle_hash: str) -> tuple[str, int]:
+async def _claim_poll(db: AsyncSession, handle_hash: str) -> tuple[str, int, DeviceClient]:
     # #2280: an unknown, used or expired handle is refused before the factory write lock is taken.
     async with db.begin():
         live = await db.scalar(select(SigninAttempt.id).where(
-            SigninAttempt.handle_sha256 == handle_hash, SigninAttempt.flow == "device",
+            SigninAttempt.handle_sha256 == handle_hash, SigninAttempt.flow.in_(_DEVICE_CLIENTS),
             SigninAttempt.consumed_at.is_(None), SigninAttempt.expires_at > _utc_now(),
         ))
     if live is None:
@@ -208,7 +210,7 @@ async def _claim_poll(db: AsyncSession, handle_hash: str) -> tuple[str, int]:
     async with db.begin():
         await serialize_policy_write(db)
         attempt = await db.scalar(select(SigninAttempt).where(
-            SigninAttempt.handle_sha256 == handle_hash, SigninAttempt.flow == "device",
+            SigninAttempt.handle_sha256 == handle_hash, SigninAttempt.flow.in_(_DEVICE_CLIENTS),
         ))
         now = _utc_now()
         if attempt is None or attempt.consumed_at is not None or attempt.expires_at <= now:
@@ -223,9 +225,10 @@ async def _claim_poll(db: AsyncSession, handle_hash: str) -> tuple[str, int]:
         # A second worker cannot send this code while the poll is in flight.
         # Restore it only when the provider permits another poll.
         device_code = attempt.device_code
+        client = "mobile" if attempt.flow == "mobile" else "device"
         attempt.device_code = None
         attempt.last_polled_at = now
-    return device_code, interval
+    return device_code, interval, client
 
 
 async def _poll_github(device_code: str, interval: int) -> DeviceProgress | str:
@@ -265,7 +268,7 @@ async def poll_device_signin(
     if not _HANDLE.fullmatch(handle):
         raise SigninError(400, "github_state_invalid")
     handle_hash = sha256(handle.encode()).hexdigest()
-    device_code, interval = await _claim_poll(db, handle_hash)
+    device_code, interval, client = await _claim_poll(db, handle_hash)
     reusable_code = device_code
     try:
         outcome = await _poll_github(device_code, interval)
@@ -274,7 +277,7 @@ async def poll_device_signin(
             result = outcome
         else:
             reusable_code = None
-            result = await complete_signin(db, outcome, "device", ua)
+            result = await complete_signin(db, outcome, client, ua)
         if await _settle_poll(db, handle_hash, reusable_code, interval) is None:
             raise SigninError(400, "github_state_invalid")
         await db.commit()

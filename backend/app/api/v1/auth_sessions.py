@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,7 +13,10 @@ from app.database import get_db
 from app.models.database import FactoryUser, UserSession
 from app.services.principal import Principal
 from app.services.team_directors_service import list_directed_preset_ids
-from app.services.user_sessions import SessionClient, device_flow_enabled, revoke_session, signin_enabled
+from app.services.user_sessions import (
+    USER_SESSION_HEADER, SessionClient, device_flow_enabled, resolve_mobile_session_identity, revoke_session,
+    signin_enabled,
+)
 
 router = APIRouter(prefix="/auth")
 Database = Annotated[AsyncSession, Depends(get_db)]
@@ -78,9 +81,15 @@ async def auth_me(principal: UserPrincipal, db: Database):
 
 
 @protected.post("/sign-out", status_code=204)
-async def sign_out(principal: UserPrincipal, db: Database):
+async def sign_out(request: Request, principal: UserPrincipal, db: Database):
     if principal.session_id is not None:
         await revoke_session(db, principal.session_id, owner_id=principal.user_id)
+        return
+    # A supplied operator key can take precedence over the mobile credential.
+    mobile = await resolve_mobile_session_identity(db, request.headers.get(USER_SESSION_HEADER, ""))
+    if mobile is not None:
+        user, session_id = mobile
+        await revoke_session(db, session_id, owner_id=user.id)
 
 
 @protected.get("/sessions", response_model=list[SessionRead])

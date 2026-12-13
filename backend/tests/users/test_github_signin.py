@@ -357,6 +357,40 @@ async def test_device_flow_pending_then_success(device, user_store, tmp_path, ca
 
 
 @pytest.mark.asyncio
+async def test_mobile_device_start_fixes_the_session_client(device, user_store):
+    client, provider = device
+    await seed_pinned(user_store)
+
+    start = await client.post(DEVICE_START, json={"client": "mobile"})
+    assert start.status_code == 200 and start.headers["cache-control"] == "no-store"
+    handle = start.json()["handle"]
+    provider.exchange_status, provider.exchange_body = 200, {"access_token": FAKE_ACCESS}
+    completed = await client.post(DEVICE_POLL, json={"handle": handle, "client": "device"})
+    assert completed.status_code == 200 and completed.headers["cache-control"] == "no-store"
+
+    async with user_store() as db:
+        attempt = await db.scalar(select(SigninAttempt))
+        assert attempt.consumed_at is not None and attempt.device_code is None
+        stored = await db.scalar(select(UserSession))
+        assert stored.client == "mobile"
+        assert stored.expires_at - stored.created_at == timedelta(days=30)
+        assert stored.token_sha256 == sha256(completed.json()["session_token"].encode()).hexdigest()
+    sessions = await client.get("/api/v1/auth/sessions", headers={USER_SESSION: completed.json()["session_token"]})
+    assert sessions.status_code == 200
+    assert [entry["client"] for entry in sessions.json()] == ["mobile"]
+
+
+@pytest.mark.asyncio
+async def test_device_start_rejects_an_invalid_client_without_echoing_it(device):
+    client, provider = device
+    response = await client.post(DEVICE_START, json={"client": "synthetic-invalid-client"})
+    assert refusal(response) == (400, "github_state_invalid")
+    assert response.headers["cache-control"] == "no-store"
+    assert "synthetic-invalid-client" not in response.text
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
 async def test_device_poll_too_fast_is_slow_down(device, user_store):
     client, provider = device
     handle = (await device_start(client))["handle"]
