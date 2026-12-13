@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
 import 'campaign_list_controller.dart';
+import 'campaign_retrospective.dart';
+import 'campaign_title.dart';
 import 'factory_client.dart';
 import 'navigation_controls.dart';
 import 'read_components.dart';
@@ -72,7 +74,7 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
     final failed = campaigns.failed;
     final unavailable =
         failed == CampaignRead.firstPage ||
-        (lastRead == null && rateLimit != null);
+        (rateLimit != null && failed != CampaignRead.nextPage);
     final empty = campaigns.items.isEmpty && !campaigns.hasMore;
     final type = Theme.of(context).textTheme;
     return CustomScrollView(
@@ -92,26 +94,27 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
                     message:
                         'This controller requires sign-in to read campaigns.',
                     action: 'Change controller',
+                    primaryAction: true,
                     onAction: ShellActions.of(context)?.changeController,
+                  )
+                else if (lastRead != null && unavailable)
+                  ReadStaleBanner(
+                    message: rateLimit == null
+                        ? 'Stale · refresh failed'
+                        : 'Stale · $rateLimit',
+                    onRetry: refresh,
                   )
                 else if (unavailable)
                   ReadNotice(
-                    icon: lastRead == null
-                        ? Icons.cloud_off_outlined
-                        : Icons.history,
-                    title: lastRead == null
-                        ? 'Controller unavailable'
-                        : 'Stale · refresh failed',
+                    icon: Icons.cloud_off_outlined,
+                    title: 'Controller unavailable',
                     message:
                         rateLimit ??
-                        (lastRead == null
-                            ? 'Check the controller address and connection.'
-                            : 'Showing the last successful read.'),
-                    action: rateLimit == null ? 'Retry' : null,
+                        'Check the controller address and connection.',
+                    action: 'Retry',
+                    primaryAction: true,
                     onAction: refresh,
                   )
-                else if (rateLimit != null)
-                  Text(rateLimit)
                 else if (lastRead == null)
                   const ReadSkeleton(label: 'Reading campaigns'),
                 if (lastRead != null) ...[
@@ -154,6 +157,19 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
               return _CampaignCard(
                 key: ValueKey(campaign.id),
                 campaign: campaign,
+                openRetrospective: campaign.status != CampaignStatus.finished
+                    ? null
+                    : () => Navigator.of(context).push(
+                        mobileRoute<void>(
+                          context,
+                          (_) => CampaignRetrospective(
+                            campaign: campaign,
+                            client: widget.client,
+                            origin: widget.origin,
+                            onSignInRequired: widget.onSignInRequired,
+                          ),
+                        ),
+                      ),
               );
             },
           ),
@@ -185,12 +201,10 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
             onRefresh: () => campaigns.loadMore(isVisible: _isVisible),
           );
     if (campaigns.failed == CampaignRead.nextPage) {
-      return ReadNotice(
-        icon: Icons.cloud_off_outlined,
-        title: 'Could not load the next page.',
-        message: 'Previously loaded campaigns are still shown.',
-        action: rateLimit == null ? 'Retry next page' : null,
-        onAction: load,
+      return ReadStaleBanner(
+        message:
+            'Could not load the next page. ${rateLimit ?? 'Showing loaded campaigns.'}',
+        onRetry: load,
       );
     }
     return OutlinedButton(
@@ -202,8 +216,13 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
 }
 
 class _CampaignCard extends StatelessWidget {
-  const _CampaignCard({super.key, required this.campaign});
+  const _CampaignCard({
+    super.key,
+    required this.campaign,
+    required this.openRetrospective,
+  });
   final Campaign campaign;
+  final VoidCallback? openRetrospective;
 
   @override
   Widget build(BuildContext context) {
@@ -234,28 +253,13 @@ class _CampaignCard extends StatelessWidget {
     };
     final source = campaign.source;
     final finished = campaign.finishedAt;
-    final local = MaterialLocalizations.of(context);
-    String date(DateTime instant) {
-      final time = instant.toLocal();
-      final clock = local.formatTimeOfDay(
-        TimeOfDay.fromDateTime(time),
-        alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
-      );
-      return '${local.formatCompactDate(time)}, $clock';
-    }
+    String date(DateTime instant) => compactLocalTime(context, instant);
 
     return ReadCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Semantics(
-            header: true,
-            child: Text(
-              campaign.selector,
-              semanticsLabel: 'Selector: ${campaign.selector}',
-              style: type.titleMedium?.copyWith(fontFamily: 'monospace'),
-            ),
-          ),
+          CampaignTitle(campaign.selector),
           const SizedBox(height: 6),
           Wrap(
             spacing: 10,
@@ -282,6 +286,23 @@ class _CampaignCard extends StatelessWidget {
             Text('Finished: ${date(finished)}', style: meta)
           else if (campaign.status == CampaignStatus.finished)
             Text('Finished: date not reported', style: meta),
+          if (openRetrospective != null) ...[
+            const Divider(height: 17),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                key: ValueKey('open-retrospective-${campaign.id}'),
+                onPressed: openRetrospective,
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                icon: const Icon(Icons.history, size: 20),
+                label: Text(
+                  'View retrospective',
+                  semanticsLabel:
+                      'View retrospective for ${CampaignTitle(campaign.selector).name}',
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

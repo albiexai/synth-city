@@ -96,7 +96,14 @@ void main() {
   test('reads raw presets, then only the selected cached summary', () async {
     const roster = {
       'presets': [
-        {'id': 42, 'name': 'Team <blue>', 'description': null, 'slots': []},
+        {
+          'id': 42,
+          'name': 'Team <blue>',
+          'autonomy_enabled': false,
+          'dispatch_paused': true,
+          'description': 'Ship safely',
+          'slots': [],
+        },
         {'id': 9, 'name': 'Team <blue>'},
       ],
     };
@@ -128,6 +135,13 @@ void main() {
       (42, 'Team <blue>'),
       (9, 'Team <blue>'),
     ]);
+    expect(teams.first.description, 'Ship safely');
+    expect(teams.first.autonomyEnabled, isFalse);
+    expect(teams.first.dispatchPaused, isTrue);
+    expect(teams.first.memberCount, 0);
+    expect(teams.last.memberCount, isNull);
+    expect(teams.last.autonomyEnabled, isNull);
+    expect(teams.last.dispatchPaused, isNull);
     expect(transport.calls, [(uri: origin.resolve(path), authorization: null)]);
     for (var read = 0; read < 2; read++) {
       final observation = (await client.teamSummary(

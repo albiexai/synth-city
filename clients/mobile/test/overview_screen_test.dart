@@ -8,9 +8,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
-import 'package:synth_mobile/read_scaffold.dart' show localStamp;
+import 'package:synth_mobile/read_components.dart';
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'overflow_actions.dart';
+import 'factory_fixture.dart' show quietAttention;
+import 'recent_history_fixture.dart';
 import 'overview_campaign_fixture.dart';
 
 class _Transport implements FactoryTransport {
@@ -40,6 +43,7 @@ FactoryResponse counts(int attention) => FactoryResponse(
     jsonEncode({
       'schema_version': 1,
       'generated_at': '2026-01-01T10:00:00Z',
+      ...quietAttention(DateTime.utc(2026, 1, 1, 10)),
       'counts': {
         'total': attention,
         'attention': attention,
@@ -85,6 +89,7 @@ Future<void> switchTo(WidgetTester t, String origin) async {
 }
 
 void main() {
+  setUp(mockRecentControllerHistory);
   for (final leaveTab in [true, false]) {
     testWidgets('interrupted Overview discovery resumes ($leaveTab)', (t) async {
       final page = Completer<FactoryResponse>();
@@ -193,6 +198,9 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Stale'), findsOneWidget);
     expect(find.textContaining('Rate limited'), findsOneWidget);
+    final retry = find.descendant(of: find.byType(ReadStaleBanner), matching: find.text('Retry'));
+    expect(t.getSemantics(retry).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+    await t.tap(retry);
     _expectAttention(5);
     await t.drag(find.byType(RefreshIndicator), const Offset(0, 360));
     await t.pumpAndSettle();
@@ -258,16 +266,20 @@ void main() {
             () => counts(9),
           ]);
         await open(t, transport);
-        final stamp = 'Last successful read: ${localStamp(DateTime.utc(2026, 1, 1, 10))} (local)';
+        final context = t.element(_tile('attention'));
+        final stamp = 'Last successful read: ${compactLocalTime(context, DateTime.utc(2026, 1, 1, 10))} (local)';
         expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
         await t.pump(const Duration(seconds: 5));
         await refreshVisible(t);
         _expectAttention(12);
         expect(find.text('Stale'), findsOneWidget);
         expect(find.byTooltip(stamp), findsOneWidget);
-        await refreshVisible(t);
+        final retry = find.descendant(of: find.byType(ReadStaleBanner), matching: find.text('Retry'));
+        await t.tap(retry);
+        await t.pumpAndSettle();
         _expectAttention(9);
         expect(find.text('Live'), findsOneWidget);
+        expect(find.byType(ReadStaleBanner), findsNothing);
       },
     );
   }

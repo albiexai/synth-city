@@ -88,7 +88,9 @@ void main() {
       final label = scope == null ? '0 done' : '0 of $scope done';
       expect(find.text(label), findsOneWidget);
       expect(find.text('scope unknown'), scope == null ? findsOneWidget : findsNothing);
-      final card = find.bySemanticsLabel(RegExp('milestone:101'));
+      expect(find.text('101'), findsOneWidget);
+      expect(find.text('Milestone'), findsOneWidget);
+      final card = find.bySemanticsLabel(RegExp('^101, Milestone, '));
       expect(card, findsOneWidget);
       final data = t.getSemantics(card).getSemanticsData();
       expect(data.label, contains(label));

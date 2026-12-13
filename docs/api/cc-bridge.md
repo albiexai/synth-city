@@ -6,6 +6,12 @@ Use `/api/v1/agent-bridge/*` for new provider-aware clients. `/api/v1/cc-bridge/
 
 Monitor and manage live Claude Code terminal sessions in Albiex Synth City.
 
+## Authentication
+
+- **Public reads:** `GET /sessions`, `GET /sessions/{target}/preview`, and `GET /token?purpose=readonly` require no credential.
+- **Strict Operator token (`require_operator`):** `GET /token?purpose=interactive`, `POST /sessions`, and `DELETE /sessions/{target}` strictly require `X-Synth-City-Operator-Token` (`503 operator_token_unconfigured` if `OPERATOR_TOKEN` is unset; `401` if missing/invalid). Agent session tokens are never accepted.
+- **WebSocket:** Requires a single-use 30-second token sent in `Sec-WebSocket-Protocol: deck-terminal.{token}` and passes same-origin validation when `Origin` is present.
+
 ## REST Endpoints
 
 ### List Sessions
@@ -36,6 +42,7 @@ Returns a 30-second, single-use token for one exact tmux target and purpose. `pu
 
 ```http
 POST /api/v1/cc-bridge/sessions
+X-Synth-City-Operator-Token: {operator_token}
 ```
 
 ```json
@@ -47,24 +54,22 @@ POST /api/v1/cc-bridge/sessions
 }
 ```
 
-Modes: `plain`, `worktree`, `resume`
+Modes: `plain`, `worktree`, `resume`.
 
-The legacy Claude Code endpoint uses the same spawn and kill service as Agent
-Bridge. Resume with an empty `directory` requires a matching Claude transcript;
-otherwise, provide the directory explicitly. Spawning and killing require the
-operator token.
+The legacy Claude Code endpoint uses the same spawn and kill service as Agent Bridge. Resume with an empty `directory` requires a matching Claude transcript; otherwise, provide the directory explicitly. Spawning and killing require `X-Synth-City-Operator-Token` (`require_operator`).
 
 ### Kill Session
 
 ```http
 DELETE /api/v1/cc-bridge/sessions/{target}?cleanup_worktree={bool}
+X-Synth-City-Operator-Token: {operator_token}
 ```
 
 ## WebSocket
 
 ### Attach to Terminal
 
-```
+```http
 WS /api/v1/cc-bridge/sessions/{target}/terminal?mode={mode}
 ```
 

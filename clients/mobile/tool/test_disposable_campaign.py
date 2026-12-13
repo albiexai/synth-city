@@ -113,8 +113,14 @@ def probe(root, version):
     attention = [i["item"]["id"] for i in all_time["items"] if i["category"] == "attention"]
     require(len(attention) > 0 and not set(attention).intersection(items.values()),
             "expected attention items outside the active campaign")
+    reminders = get(f"{factory}/overview")["reminder_attention"]
+    release, = [r for r in reminders if r["kind"] == "workspace_release"]
+    detail, = [r["item"] for r in all_time["items"] if r["item"]["id"] == release["work_item_id"]]
+    require(detail["issue_number"] == release["issue_number"] != detail["id"],
+            "fixture must distinguish the GitHub issue from the item that needs attention")
     print(json.dumps(dict(team=TEAM, done=done, scope=scope, closed=closed, selector=campaign["selector"],
                           allTime=all_time["total"], mergedItem=items[104], outsideItem=outside[0],
+                          reminderIssue=release["issue_number"], reminderTitle=detail["issue_title"],
                           campaignItems=sorted(items.values()), attentionItems=attention)))
 
 

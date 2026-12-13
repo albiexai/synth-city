@@ -10,6 +10,11 @@ import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
+import 'overflow_actions.dart';
+import 'recent_history_fixture.dart';
+import 'retrospective_fixture.dart';
+
+const _historyScreens = ['finished_campaign', 'retrospective', 'not_recorded'];
 
 // Use fixed local wall times so timezone differences cannot move card dates.
 final _now = DateTime(2026, 12, 4, 10, 15);
@@ -18,6 +23,16 @@ final class _Seed implements FactoryTransport {
   _Seed(this.screen);
   final String screen;
   Completer<FactoryResponse>? pending;
+  bool hasWork = false;
+
+  Map<String, dynamic> _workPage() {
+    final page = fixture('work-items', 'first_page');
+    for (final row in page['items'] as List) {
+      row['owner']['slot_id'] = 42;
+      row['owner']['name'] = 'Release coordinator';
+    }
+    return page;
+  }
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
@@ -29,14 +44,43 @@ final class _Seed implements FactoryTransport {
       if (screen == 'unavailable') return const FactoryResponse(503, []);
       if (screen == 'sign_in') return const FactoryResponse(401, []);
     }
+    if (screen == 'stale' && uri.path.endsWith('/work-items')) {
+      if (hasWork) return const FactoryResponse(503, []);
+      hasWork = true;
+    }
     final stamp = _now.toUtc().toIso8601String();
+    if (_historyScreens.contains(screen) && uri.path == '/api/v1/factory/campaigns') {
+      final finished = uri.queryParameters['status'] == 'finished';
+      return ok({
+        'schema_version': 1, 'generated_at': stamp,
+        'counts': {'live': 0, 'finished': 1}, 'total': finished ? 1 : 0,
+        'has_more': false, 'next_cursor': null,
+        'campaigns': [if (finished) {
+          'id': 9, 'status': 'finished', 'selector': 'milestone:Winter release',
+          'team': {'id': 1, 'name': 'Release crew'},
+          'started_at': _now.subtract(const Duration(days: 6)).toUtc().toIso8601String(),
+          'finished_at': stamp,
+          'source': screen == 'not_recorded' ? null : {'kind': 'frozen', 'as_of': stamp},
+          'in_scope': {'value': screen == 'not_recorded' ? null : 6},
+          'merged': {'value': screen == 'not_recorded' ? null : 6},
+        }],
+      });
+    }
     final snapshot = switch (uri.path) {
+      '/api/v1/factory/campaigns/9/health' => finalHealth(stamp, recorded: screen != 'not_recorded'),
+      '/api/v1/agent-teams/campaigns/9/pace-summary' => storedPace(stamp, recorded: screen != 'not_recorded'),
       '/api/v1/status' => {
         'instance': {'name_configured': true, 'name': 'Atlas Factory'},
       },
-      '/api/v1/factory/overview' => fixture('overview', 'normal'),
+      '/api/v1/factory/overview' => {
+        ...fixture('overview', 'normal'),
+        'reminder_attention': [
+          {'kind': 'workspace_release', 'scope_id': 8, 'work_item_id': 132,
+           'issue_number': 132, 'reminder_count': 3, 'reminder_cap': 3},
+        ],
+      },
       '/api/v1/factory/work-items' => {
-        ...fixture('work-items', 'first_page'),
+        ..._workPage(),
         if (uri.queryParameters['campaign_id'] == '7') ...{
           'total': 2,
           'has_more': false,
@@ -51,16 +95,44 @@ final class _Seed implements FactoryTransport {
       },
       '/api/v1/factory/work-items/132' => {
         'schema_version': 1,
-        'work_item': fixture('work-items', 'first_page')['items'][0],
+        'work_item': _workPage()['items'][0],
       },
       '/api/v1/agent-teams/presets' => {
         'presets': [
-          {'id': 1, 'name': 'Release crew'},
-          {'id': 2, 'name': 'Quiet team'},
+          {
+            'id': 1,
+            'name': 'Release crew',
+            'description': 'Coordinates the next release.',
+            'autonomy_enabled': true,
+            'dispatch_paused': false,
+            'slots': [{}, {}],
+          },
+          {
+            'id': 2,
+            'name': 'Quiet team',
+            'description': 'Maintains archived work.',
+            'autonomy_enabled': false,
+            'dispatch_paused': true,
+            'slots': [],
+          },
         ],
       },
       '/api/v1/agent-teams/presets/1/summary' => {
         'preset_id': 1,
+        'checked_at': stamp,
+        'valid_until': _now.add(const Duration(minutes: 5)).toUtc().toIso8601String(),
+        'coverage_complete': true,
+        'coverage_reason': [],
+        'next_actor_coverage_complete': true,
+        'next_actors': ['operator'],
+        'waiting_input': [],
+        'attention': [],
+        'required_ci_unreadable': [],
+        'hold_code': null,
+        'human_actions': [
+          {'scope_id': 8, 'issue_number': 132, 'work_item_id': 132, 'kind': 'review_pr',
+           'state': 'requested', 'assessment_current': true, 'source': 'dispatch'},
+        ],
         'campaign': {
           'campaign_status': 'active',
           'done_count': 34,
@@ -155,6 +227,7 @@ Future<void> _loadSdkFonts() async {
 }
 
 void main() {
+  setUp(mockRecentControllerHistory);
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(_loadSdkFonts);
 
@@ -169,13 +242,30 @@ void main() {
         'supervisor',
         'members',
         'campaigns',
+        ..._historyScreens,
         'about',
         'loading',
+        'stale',
         'unavailable',
         'sign_in',
-      ]) (screen, 1.0),
-      for (final root in ['overview', 'work', 'teams', 'campaigns'])
-        (root, 2.0),
+      ])
+        (screen, 1.0),
+      for (final screen in [
+        'overview',
+        'work',
+        'item',
+        'picker',
+        'teams',
+        'supervisor',
+        'members',
+        'campaigns',
+        ..._historyScreens,
+        'loading',
+        'stale',
+        'unavailable',
+        'sign_in',
+      ])
+        (screen, 2.0),
     ]) {
       final scaleSuffix = scale == 1.0 ? '' : '_200pct';
       testWidgets(
@@ -222,14 +312,17 @@ void main() {
             await t.pumpAndSettle();
           }
 
-          if (['work', 'item', 'picker'].contains(screen)) {
+          if (['work', 'item', 'picker', 'stale'].contains(screen)) {
             await tap(find.byKey(const ValueKey('nav-work')));
             final row = find.text('Fixture issue 132');
             expect(row, findsOneWidget);
-            expect(
-              find.text('63 issues in scope · milestone:Sample release'),
-              findsOneWidget,
-            );
+            expect(find.text('63 issues in scope'), findsOneWidget);
+            expect(find.text('Sample release'), findsOneWidget);
+            if (screen == 'stale') {
+              await refreshVisible(t);
+              expect(find.text('Retry'), findsOneWidget);
+              expect(row, findsOneWidget);
+            }
             if (screen == 'item') {
               await tap(row);
               expect(find.text('Work item'), findsOneWidget);
@@ -252,6 +345,24 @@ void main() {
                 expect(find.text('Watch terminal'), findsOneWidget);
               }
             }
+          } else if (_historyScreens.contains(screen)) {
+            await tap(find.byKey(const ValueKey('nav-campaigns')));
+            final open = find.byKey(const ValueKey('open-retrospective-9'));
+            if (screen != 'finished_campaign') {
+              await t.ensureVisible(open);
+              await tap(open);
+              expect(find.text(screen == 'not_recorded' ? 'Not recorded' : '4 of 6 items timed'), findsOneWidget);
+              if (screen == 'retrospective') {
+                // Check the text as well as the pixels: accepting a new golden
+                // must never reintroduce an ambiguous date in either record.
+                for (final prefix in ['As of ', 'Release coordinator · ']) {
+                  expect(find.textContaining('${prefix}Fri, Dec 4, 2026'), findsOneWidget);
+                }
+                expect(find.textContaining(RegExp(r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b')), findsNothing);
+              }
+            } else {
+              expect(open, findsOneWidget);
+            }
           } else if (screen == 'campaigns') {
             await tap(find.byKey(const ValueKey('nav-campaigns')));
             expect(find.text('34 of 63 merged'), findsOneWidget);
@@ -264,8 +375,14 @@ void main() {
             expect(t.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
           }
           if (screen == 'overview' || screen == 'supervisor') {
-            expect(find.text('34 of 63 done'), findsOneWidget);
+            final headline = find.text('34 of 63 done');
+            await t.scrollUntilVisible(headline, 200);
+            await t.pumpAndSettle();
+            expect(headline, findsOneWidget);
             expect(find.text('2 closed without delivery'), findsOneWidget);
+            // Prove the campaign remains reachable, then capture the entry view.
+            Scrollable.of(t.element(headline)).position.jumpTo(0);
+            await t.pumpAndSettle();
           }
           await expectLater(
             find.byKey(frame),

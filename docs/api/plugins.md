@@ -1,6 +1,11 @@
 # Plugins API
 
-Manage plugin installation, marketplace browsing, and updates.
+Manage Claude Code plugin installation, marketplace browsing, and updates.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED_ROUTE_GUARD`):** All write methods (`POST`, `PUT`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Harness scope (`X-Harness-Scope-User`):** File-based reads and `enabledPlugins` toggles follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set). Claude CLI subprocess calls (`install`, `update`, marketplace add/update/remove) execute as the controller user in the controller's home directory.
 
 ## Installed Plugins
 
@@ -29,6 +34,8 @@ POST /api/v1/plugins/install
   "scope": "user"
 }
 ```
+
+*(Note: `POST /api/v1/plugins/install` delegates scope handling directly to `claude plugin install <name>`.)*
 
 ### Toggle Plugin
 
@@ -62,16 +69,6 @@ POST /api/v1/plugins/{name}/update
 
 ```http
 POST /api/v1/plugins/update-all
-```
-
-### Validate Plugin
-
-```http
-POST /api/v1/plugins/validate
-```
-
-```json
-{ "path": "/path/to/plugin" }
 ```
 
 ## Marketplaces
@@ -109,6 +106,26 @@ GET /api/v1/plugins/marketplace/{name}/browse
 ```http
 GET /api/v1/plugins/marketplace/{marketplace_name}/plugin/{plugin_name}
 ```
+
+### Update Marketplace
+
+```http
+POST /api/v1/plugins/marketplace/{name}/update
+```
+
+Runs `claude plugin marketplace update` (as the controller user) to fetch the latest catalog from the marketplace repository. Returns `400` if the CLI command fails.
+
+### Set Marketplace Auto-Update
+
+```http
+PUT /api/v1/plugins/marketplace/{name}/auto-update
+```
+
+```json
+{ "enabled": true }
+```
+
+Saves the auto-update preference for the named marketplace (`enabled` defaults to `false`). Returns `{"success": true, "name": "...", "auto_update": bool}`.
 
 ### Get All Available
 

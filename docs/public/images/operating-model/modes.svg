@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 452" width="1000" height="452">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 452" width="1000" height="452" role="img" aria-labelledby="svg-title svg-desc">
+<title id="svg-title">Normal running vs factory maintenance operating modes</title>
+<desc id="svg-desc">Comparison of normal running, where Synth City surfaces signals for the Leader or Director, and factory maintenance, where an external Supervisor prepares a reviewed fix, collects owner checkpoints, runs the maintenance script, and resumes the factory.</desc>
 <style>text{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}</style>
 <defs><symbol id="i-human" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.6"/><path d="M2.5 23c0-5.6 4.3-9.4 9.5-9.4s9.5 3.8 9.5 9.4z"/></symbol>
     <symbol id="i-agent" viewBox="0 0 24 24"><rect x="11" y="1.5" width="2" height="4"/><circle cx="12" cy="2" r="2"/><rect x="2.5" y="5.5" width="19" height="15.5" rx="4.5"/><circle cx="8.5" cy="12.5" r="2.1" fill="#fff"/><circle cx="15.5" cy="12.5" r="2.1" fill="#fff"/><rect x="8" y="16.6" width="8" height="1.7" rx=".8" fill="#fff"/><rect x="0" y="10" width="2" height="5" rx="1"/><rect x="22" y="10" width="2" height="5" rx="1"/></symbol>
@@ -17,12 +19,12 @@
   <text x="56" y="70" font-size="13.5" font-weight="700" fill="#4c1d95">Team works</text>
   <text x="32" y="94" font-size="11" font-weight="700" fill="#6d28d9">TEAM · AI AGENTS</text>
   <text x="32" y="112" font-size="11.5" fill="#4c1d95">dispatch · Mail · PRs · CI</text>
-  <!-- A2 deck (system) -->
+  <!-- A2 synth-city (system) -->
   <rect x="265" y="44" width="210" height="80" rx="8" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
   <use href="#i-system" x="275" y="54" width="20" height="20" fill="#334155" color="#334155"/>
   <text x="301" y="70" font-size="13.5" font-weight="700" fill="#1e293b">Synth City flags it</text>
     <text x="277" y="94" font-size="11" font-weight="700" fill="#334155">CONTROLLER · NON-AGENT</text>
-  <text x="277" y="112" font-size="11.5" fill="#1e293b">existing signals, now on one card</text>
+  <text x="277" y="112" font-size="11.5" fill="#1e293b">signals on Overview and Work</text>
   <!-- A3 leader (agent) -->
   <rect x="520" y="44" width="215" height="80" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="2"/>
   <use href="#i-agent" x="530" y="54" width="20" height="20" fill="#6d28d9"/>

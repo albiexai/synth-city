@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'attention_preview.dart';
 import 'blue_hour.dart';
 import 'campaign_headline.dart';
 import 'factory_client.dart';
@@ -9,6 +10,7 @@ import 'read_scaffold.dart';
 import 'relative_time.dart';
 import 'terminal_screen.dart';
 import 'visible_refresh.dart';
+import 'work_screens.dart' show openWorkItem;
 
 /// A null route result cancels; a selection with no team clears the filter.
 class TeamSelection {
@@ -46,7 +48,7 @@ class TeamsScreen extends StatelessWidget {
           client: client,
           origin: origin,
           read: () => client.teamMembers(origin, team.id),
-          heading: _TeamHeading(team),
+          heading: (_, _) => _TeamHeading(team),
           content: (members, refresh) => _memberList(
             members,
             refresh,
@@ -74,7 +76,8 @@ class TeamsScreen extends StatelessWidget {
       mobileRoute(
         context,
         (context) => _TeamReadPage<TeamSummary>(
-          title: 'Supervisor',
+          title: team.name,
+          skeletonShape: ReadSkeletonShape.detail,
           resource: 'team summary',
           refreshKey: 'team-detail-refresh',
           listKey: 'team-detail',
@@ -83,10 +86,28 @@ class TeamsScreen extends StatelessWidget {
           client: client,
           origin: origin,
           read: () => client.teamSummary(origin, team.id),
-          heading: Column(
+          heading: (summary, blocked) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _TeamHeading(team),
+              Text(
+                'Team #${team.id}',
+                style: Theme.of(context).textTheme.labelMedium,
+              ),
+              const SizedBox(height: 8),
+              if (summary != null || blocked)
+                _TeamAttention(
+                  team: team,
+                  preview: summary?.attentionPreview ?? AttentionPreview.unknown,
+                  blocked: blocked && summary != null,
+                  clock: client.now,
+                  onOpenItem: (id) => openWorkItem(
+                    context,
+                    client: client,
+                    origin: origin,
+                    id: id,
+                    onSignInRequired: onSignInRequired,
+                  ),
+                ),
               _TeamRow(
                 rowKey: const ValueKey('open-team-members'),
                 title: 'Team members',
@@ -104,7 +125,10 @@ class TeamsScreen extends StatelessWidget {
                     children: [
                       if (value.activeCampaign case final progress?)
                         CampaignHeadline(progress: progress),
-                      _SupervisorDetails(observation: value.supervisor),
+                      _SupervisorDetails(
+                        observation: value.supervisor,
+                        clock: client.now,
+                      ),
                     ],
                   ),
           ),
@@ -154,7 +178,7 @@ class TeamsScreen extends StatelessWidget {
               return _TeamRow(
                 rowKey: ValueKey('team-${team.id}'),
                 title: team.name,
-                detail: 'Team #${team.id}',
+                team: team,
                 selected: pickTeam && selectedTeamId == team.id,
                 opensDetail: !pickTeam,
                 onTap: () => _select(context, team),
@@ -166,11 +190,96 @@ class TeamsScreen extends StatelessWidget {
   );
 }
 
+// A team-only reason has no item to open. Reveal its source and evidence
+// window on this route, without another request or a trip back to the roster.
+class _TeamAttention extends StatefulWidget {
+  const _TeamAttention({
+    required this.team,
+    required this.preview,
+    required this.blocked,
+    required this.clock,
+    required this.onOpenItem,
+  });
+
+  final TeamPreset team;
+  final AttentionPreview preview;
+  final bool blocked;
+  final DateTime Function() clock;
+  final ValueChanged<int> onOpenItem;
+
+  @override
+  State<_TeamAttention> createState() => _TeamAttentionState();
+}
+
+class _TeamAttentionState extends State<_TeamAttention> {
+  final _anchor = GlobalKey();
+  AttentionReason? _selected;
+
+  void _open(AttentionReason reason) {
+    final until = widget.preview.validUntil;
+    if (widget.blocked || until == null || !widget.clock().isBefore(until)) {
+      return;
+    }
+    if (reason.workItemId case final id?) {
+      widget.onOpenItem(id);
+      return;
+    }
+    setState(() => _selected = reason);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final anchor = _anchor.currentContext;
+      if (anchor != null) Scrollable.ensureVisible(anchor);
+    });
+  }
+
+  Widget _section(bool fresh) {
+    final preview = widget.preview;
+    final reason = _selected;
+    final until = preview.validUntil;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          AttentionSection(
+            preview: until == null ? AttentionPreview.unknown : preview,
+            fresh: fresh,
+            onOpen: _open,
+          ),
+          if (fresh && until != null && reason != null && preview.rows.contains(reason)) ...[
+            const SizedBox(height: 8),
+            ReadNotice(
+              key: _anchor,
+              icon: Icons.groups_outlined,
+              title: '${widget.team.name} · Team #${widget.team.id}',
+              message: '${reason.label}\nSummary valid until ${compactLocalTime(context, until)} (local).',
+              action: 'Hide detail',
+              onAction: () => setState(() => _selected = null),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.blocked) return _section(false);
+    final until = widget.preview.validUntil;
+    // Missing evidence of a validity window is incomplete, not an all-clear.
+    if (until == null) return _section(true);
+    return ReadAgeClock(
+      time: until,
+      clock: widget.clock,
+      builder: (_, now) => _section(now.isBefore(until)),
+    );
+  }
+}
+
 class _TeamRow extends StatelessWidget {
   const _TeamRow({
     required this.rowKey,
     required this.title,
-    this.detail,
+    this.team,
     required this.selected,
     this.opensDetail = false,
     required this.onTap,
@@ -178,7 +287,7 @@ class _TeamRow extends StatelessWidget {
 
   final Key rowKey;
   final String title;
-  final String? detail;
+  final TeamPreset? team;
   final bool selected, opensDetail;
   final VoidCallback onTap;
 
@@ -205,13 +314,40 @@ class _TeamRow extends StatelessWidget {
                       color: selectedInk,
                     ),
                   ),
-                  if (detail case final text?)
+                  if (team case final preset?) ...[
                     Text(
-                      text,
-                      style: theme.textTheme.bodyMedium!.copyWith(
-                        color: supportingInk,
-                      ),
+                      'Team #${preset.id}',
+                      style: theme.textTheme.labelMedium!.copyWith(color: supportingInk),
                     ),
+                    const SizedBox(height: 4),
+                    Text(
+                      [
+                        switch (preset.autonomyEnabled) {
+                          true => 'Autonomy on',
+                          false => 'Autonomy off',
+                          null => 'Autonomy unknown',
+                        },
+                        switch (preset.dispatchPaused) {
+                          true => 'Dispatch paused',
+                          false => 'Dispatch not paused',
+                          null => 'Pause status unknown',
+                        },
+                        switch (preset.memberCount) {
+                          null => 'Member count unknown',
+                          1 => '1 member',
+                          final n => '$n members',
+                        },
+                      ].join(' · '),
+                      style: theme.textTheme.bodyMedium!.copyWith(color: selectedInk),
+                    ),
+                    if (preset.description case final description?)
+                      Text(
+                        description,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium!.copyWith(color: supportingInk),
+                      ),
+                  ],
                 ],
               ),
             ),
@@ -247,6 +383,7 @@ class _TeamReadPage<T extends Object> extends StatefulWidget {
     required this.read,
     required this.content,
     this.heading,
+    this.skeletonShape = ReadSkeletonShape.list,
   });
 
   final String title, resource, refreshKey, listKey, unavailable;
@@ -255,7 +392,8 @@ class _TeamReadPage<T extends Object> extends StatefulWidget {
   final Uri origin;
   final Future<T> Function() read;
   final Widget Function(T?, VoidCallback?) content;
-  final Widget? heading;
+  final Widget Function(T?, bool blocked)? heading;
+  final ReadSkeletonShape skeletonShape;
 
   @override
   State<_TeamReadPage<T>> createState() => _TeamReadPageState<T>();
@@ -308,7 +446,7 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
       onRefresh: refresh,
       enabled: eligible,
       child: ReadScaffold(
-        title: widget.title,
+        title: error is SignInRequired || error is UnknownTeam ? 'Teams' : widget.title,
         refreshTooltip: 'Refresh ${widget.resource}',
         refreshKey: widget.refreshKey,
         client: widget.client,
@@ -316,6 +454,7 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
         canRead: eligible && !busy,
         body: (context, refresh, rateLimit) {
           if (error is SignInRequired) return const SizedBox.shrink();
+          final blocked = error != null || rateLimit != null;
           return CustomScrollView(
             key: ValueKey(widget.listKey),
             physics: const AlwaysScrollableScrollPhysics(),
@@ -324,15 +463,21 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
                 padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
                 sliver: SliverMainAxisGroup(
                   slivers: [
-                    if (widget.heading case final heading?)
-                      SliverToBoxAdapter(child: heading),
-                    if (value == null && error == null)
+                    if (value == null && !blocked)
                       SliverToBoxAdapter(
                         child: ReadSkeleton(
                           label: 'Loading ${widget.resource}',
+                          shape: widget.skeletonShape,
                         ),
                       ),
-                    if (error != null)
+                    if (blocked && value != null)
+                      SliverToBoxAdapter(
+                        child: ReadStaleBanner(
+                          message: rateLimit == null ? 'Stale · refresh failed' : 'Stale · $rateLimit',
+                          onRetry: refresh,
+                        ),
+                      )
+                    else if (blocked)
                       SliverToBoxAdapter(
                         child: ReadNotice(
                           icon: error is UnknownTeam
@@ -340,14 +485,15 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
                               : Icons.cloud_off_outlined,
                           title: error is UnknownTeam
                               ? 'Team no longer available'
-                              : value == null
-                              ? widget.unavailable
-                              : 'Stale · refresh failed',
+                              : rateLimit != null
+                              ? 'Reads paused'
+                              : widget.unavailable,
                           message: error is UnknownTeam
                               ? 'Go back to Teams to choose another team.'
                               : rateLimit ??
                                     'Check the controller connection, then refresh.',
-                          action: refresh == null ? null : 'Retry',
+                          action: error is UnknownTeam ? null : 'Retry',
+                          primaryAction: true,
                           onAction: refresh,
                         ),
                       ),
@@ -358,6 +504,8 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
                           clock: widget.client.now,
                         ),
                       ),
+                    if (widget.heading case final heading? when error is! UnknownTeam)
+                      SliverToBoxAdapter(child: heading(value, blocked)),
                     widget.content(value, error == null ? refresh : null),
                   ],
                 ),
@@ -368,15 +516,6 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
       ),
     );
   }
-}
-
-String _localTime(DateTime time) {
-  final local = time.toLocal();
-  final stamp = localStamp(local);
-  final minutes = local.timeZoneOffset.inMinutes;
-  String pad(int n) => n.toString().padLeft(2, '0');
-  return '$stamp UTC${minutes < 0 ? '-' : '+'}'
-      '${pad(minutes.abs() ~/ 60)}:${pad(minutes.abs() % 60)}';
 }
 
 class _TeamHeading extends StatelessWidget {
@@ -430,8 +569,8 @@ Widget _memberList(
       final name = member.name ?? 'Unknown';
       final role = member.role ?? 'Unknown';
       final harness = member.harness ?? 'Unknown';
-      final model = member.model ?? 'Unknown';
-      final effort = member.effort ?? 'Unknown';
+      final model = member.model ?? 'Not reported';
+      final effort = member.effort ?? 'Not reported';
       final slotId = member.slotId;
       final theme = Theme.of(context);
       return Padding(
@@ -450,12 +589,18 @@ Widget _memberList(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(name, style: Theme.of(context).textTheme.titleMedium),
-                Text('Role: $role'),
+                Text(
+                  name,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    color: member.name == null ? theme.colorScheme.onSurfaceVariant : null,
+                  ),
+                ),
+                _MemberField('Role', role, missing: member.role == null),
                 const Divider(),
-                Text('Harness: $harness'),
-                Text('Model: $model'),
-                Text('Effort: $effort'),
+                Text('Runtime', style: theme.textTheme.labelMedium),
+                _MemberField('Harness', harness, missing: member.harness == null),
+                _MemberField('Model', model, missing: member.model == null),
+                _MemberField('Effort', effort, missing: member.effort == null),
                 if (slotId != null) ...[
                   const SizedBox(height: 8),
                   Row(
@@ -486,8 +631,36 @@ Widget _memberList(
   );
 }
 
+class _MemberField extends StatelessWidget {
+  const _MemberField(this.label, this.value, {required this.missing});
+
+  final String label, value;
+  final bool missing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurfaceVariant;
+    return Text.rich(
+      TextSpan(
+        children: [
+          TextSpan(
+            text: '$label: ',
+            style: theme.textTheme.labelMedium?.copyWith(color: muted),
+          ),
+          TextSpan(
+            text: value,
+            style: theme.textTheme.bodyMedium?.copyWith(color: missing ? muted : null),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _SupervisorDetails extends StatelessWidget {
-  const _SupervisorDetails({required this.observation});
+  const _SupervisorDetails({required this.observation, required this.clock});
+  final DateTime Function() clock;
   final SupervisorObservation? observation;
 
   @override
@@ -543,7 +716,7 @@ class _SupervisorDetails extends StatelessWidget {
               children: [
                 Text(
                   'Supervisor health',
-                  style: Theme.of(context).textTheme.labelLarge,
+                  style: Theme.of(context).textTheme.labelMedium,
                 ),
                 const SizedBox(height: 6),
                 StatusChip(label: status, icon: icon, tone: tone),
@@ -554,56 +727,53 @@ class _SupervisorDetails extends StatelessWidget {
           if (o.actorId != null) ...[
             _Field(
               'Bound actor',
-              _reportedText(o.actorName, 'Name not reported'),
+              o.actorName,
+              missing: 'Name not reported',
               detail: 'Actor #${o.actorId}',
             ),
-            _Field.time('Last check-in', o.checkedAt),
-            _Field.time('Next check due', o.nextCheckAt),
+            _Field.time('Last check-in', o.checkedAt, clock),
+            _Field.time('Next check due', o.nextCheckAt, clock),
           ],
           if (o.status != 'none')
-            _Field('Last report', _reportedText(o.note, 'No report provided')),
+            _Field('Last report', o.note, missing: 'No report provided'),
         ],
       ),
     );
   }
-
-  static String _reportedText(String? value, String missing) =>
-      value == null || value.trim().isEmpty ? missing : value;
 }
 
 class _Field extends StatelessWidget {
-  const _Field(this.label, this.value, {this.detail, this.absoluteTime});
+  const _Field(this.label, this.value, {required this.missing, this.detail}) : event = null;
 
-  factory _Field.time(String label, DateTime? time) => time == null
-      ? _Field(label, 'Not reported')
-      : _Field(
-          label,
-          '${localStamp(time)} (local)',
-          absoluteTime: _localTime(time),
-        );
-  final String label, value;
-  final String? detail, absoluteTime;
+  _Field.time(this.label, DateTime? time, DateTime Function() clock)
+    : value = null,
+      missing = 'Not reported',
+      detail = null,
+      event = time == null ? null : RelativeEventTime(time: time, clock: clock);
+
+  final String label, missing;
+  final String? value, detail;
+  final Widget? event;
 
   @override
   Widget build(BuildContext context) {
-    final field = MergeSemantics(
+    final theme = Theme.of(context);
+    final reported = value?.trim().isNotEmpty == true;
+    return MergeSemantics(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Divider(),
-          Text(label, style: Theme.of(context).textTheme.labelLarge),
-          Text(
-            value,
-            semanticsLabel: absoluteTime,
-            style: Theme.of(context).textTheme.bodyLarge,
+          Text(label, style: theme.textTheme.labelMedium),
+          event ?? Text(
+            reported ? value! : missing,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: reported ? null : theme.colorScheme.onSurfaceVariant,
+            ),
           ),
           if (detail case final text?) Text(text),
         ],
       ),
     );
-    final absolute = absoluteTime;
-    return absolute == null
-        ? field
-        : Tooltip(message: absolute, excludeFromSemantics: true, child: field);
   }
 }

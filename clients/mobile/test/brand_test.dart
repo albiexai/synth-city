@@ -8,11 +8,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/brand.dart';
 
-Future<ByteData> _rgba(Uint8List png) async {
+Future<ByteData> _rgba(Uint8List png, {int? side}) async {
   final codec = await ui.instantiateImageCodec(png);
   try {
     final image = (await codec.getNextFrame()).image;
     try {
+      if (side != null) {
+        expect((image.width, image.height), (side, side));
+      }
       return (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
     } finally {
       image.dispose();
@@ -20,6 +23,34 @@ Future<ByteData> _rgba(Uint8List png) async {
   } finally {
     codec.dispose();
   }
+}
+
+void _expectSamePixels(ByteData actual, ByteData expected, String path) {
+  expect(
+    listEquals(Uint8List.sublistView(actual), Uint8List.sublistView(expected)),
+    isTrue,
+    reason: '$path differs from its source; run tool/generate_brand.sh',
+  );
+}
+
+void _expectWindowLights(ByteData pixels, int side, String path) {
+  // The compact header's four gold windows occupy distinct columns. Look for
+  // opaque window interiors, not anti-aliased edges or hidden RGB values.
+  const windowRgba = 0xf5c77aff;
+  var groups = 0;
+  var previousColumnLit = false;
+  for (var x = 0; x < side; x++) {
+    var lit = false;
+    for (var y = 0; y < side; y++) {
+      if (pixels.getUint32(4 * (y * side + x)) == windowRgba) {
+        lit = true;
+        break;
+      }
+    }
+    if (lit && !previousColumnLit) groups++;
+    previousColumnLit = lit;
+  }
+  expect(groups, 4, reason: '$path should show all four #F5C77A windows');
 }
 
 void main() {
@@ -44,15 +75,45 @@ void main() {
       );
       final bundled = await key.bundle.load(key.name);
       const name = 'synth_city_mark.png';
-      final source = File(
-        'android/app/src/main/res/drawable-nodpi/$name',
-      ).readAsBytesSync();
-      expect(Uint8List.sublistView(bundled), orderedEquals(source));
-      expect(
-        File('${fresh.path}/assets/brand/$name').readAsBytesSync(),
-        orderedEquals(source),
+      const path = 'android/app/src/main/res/drawable-nodpi/$name';
+      final native = await _rgba(File(path).readAsBytesSync(), side: 512);
+      _expectWindowLights(native, 512, path);
+      _expectSamePixels(
+        await _rgba(Uint8List.sublistView(bundled), side: 512),
+        native,
+        key.name,
       );
+      for (final output in [path, 'assets/brand/$name']) {
+        _expectSamePixels(
+          native,
+          await _rgba(File('${fresh.path}/$output').readAsBytesSync(), side: 512),
+          output,
+        );
+      }
     });
+  });
+
+  test('Android launcher artwork matches the source at every density', () async {
+    const sizes = {
+      'mdpi': 48,
+      'hdpi': 72,
+      'xhdpi': 96,
+      'xxhdpi': 144,
+      'xxxhdpi': 192,
+    };
+    for (final density in sizes.entries) {
+      final side = density.value;
+      final path =
+          'android/app/src/main/res/mipmap-${density.key}/ic_launcher.png';
+      final actual = await _rgba(File(path).readAsBytesSync(), side: side);
+      _expectSamePixels(
+        actual,
+        await _rgba(File('${fresh.path}/$path').readAsBytesSync(), side: side),
+        path,
+      );
+      // Smaller windows can be entirely anti-aliased at lower densities.
+      if (side >= 144) _expectWindowLights(actual, side, path);
+    }
   });
 
   for (final brightness in Brightness.values) {

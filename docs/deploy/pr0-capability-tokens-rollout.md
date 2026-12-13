@@ -1,5 +1,8 @@
 # PR0 rollout — Agent Mail capability tokens
 
+> [!NOTE]
+> **Historical v3.x rollout record (pre-v4.0 rename).** This note is preserved from the original capability-token rollout under Claude Deck. On Albiex Synth City v4.x, the pre-rename headers are rejected — use `X-Synth-City-Operator-Token` instead of `X-Deck-Operator-Token`, and `X-Synth-City-Session-Token` instead of `X-Deck-Session-Token`. For current v4.x authentication and configuration details, see [Security model](../guide/security.md) and [Environment variables and configuration](../reference/environment-variables.md).
+
 Four ordered steps. **Steps 1 and 2 provision the operator credential; steps 3
 and 4 provision the agents'.** They are different credentials with different
 lifetimes, and each needs its own restart — the backend loads the operator token
