@@ -15,12 +15,12 @@ The first step towards a factory that a small group of developers can share. Sig
 
 - **A team's own GitHub identity (optional),** through its own GitHub App installation, so its pull requests come from that identity.
 - **Supervisors as delegates of their user:** a Supervisor can act only on teams its human runs. A **factory Supervisor** handles factory matters and covers teams without a Supervisor of their own, so team Supervisors are truly optional and escalations always reach someone. External actors are tied to teams, with routes beyond Mail and refusal of writes from an invalid or stale Mail session (#1292).
-- **Team kits:** layered harness configuration per team, role or slot.
 - **Managed Supervisors from the TUI:** launch, watch and reconnect to your own Supervisor running on the factory host.
 - **Push instead of poll** for clients (#1903), and heavy work off the request path.
 
 ## Later: 5.0, an installable shared factory
 
+- **Team kits:** layered harness configuration per installation, team, role or slot, provisioned into the agents' harnesses (#979).
 - **A dedicated installer** that sets up the accounts, services, sign-in and first admin of a shared factory.
 - **Migration** from a Quick start install to a dedicated one, keeping users, teams and history.
 
