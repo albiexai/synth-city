@@ -4,10 +4,10 @@ Where Albiex Synth City is heading, release by release. Plans change as we learn
 
 ## Now: 4.5 (released 2026-12-13)
 
-The first step towards a factory that a small group of developers can share. With sign-in off, which is the default, an existing factory keeps working with its key as before.
+The first step towards a factory that a small group of developers can share. Sign-in is off by default, and existing factories can keep using the operator key with sign-in off.
 
 - **Users and roles.** Admins admit GitHub accounts as admins or members, and each team gets its own Directors. Team actions need a Director of that team.
-- **Sign in with GitHub** in the browser. Once sign-in is on, reading the factory requires it. The operator key becomes an audited emergency key for setup and for when GitHub is unavailable.
+- **Sign in with GitHub** in the browser. Once sign-in is on, protected factory reads need a signed-in user or the emergency key. The operator key becomes an audited emergency key for setup and for when GitHub is unavailable.
 - **Installation health** (#978): the Installation page and `synth-city doctor` say whether a factory is set up correctly and how to fix what is not.
 - **A grouped sidebar** with recent pages and a page switcher.
 
