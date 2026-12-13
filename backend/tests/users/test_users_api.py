@@ -16,6 +16,7 @@ from app.database import Base, _sqlite_columns, _sqlite_migrate_factory_users, g
 from app.models.base import configure_sqlite_connection
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, TeamDirector
 from app.services import principal
+from app.services.instance_identity import install_factory_instance
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 USERS = "/api/v1/users"
@@ -34,6 +35,7 @@ async def user_store(tmp_path, request):
                      lambda connection, _: configure_sqlite_connection(connection))
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        await install_factory_instance(connection)
     try:
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
