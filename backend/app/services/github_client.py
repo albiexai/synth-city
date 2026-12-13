@@ -293,11 +293,16 @@ class GithubClient:
                     or parsed.port is not None
                     or parsed.username is not None
                     or parsed.password is not None
-                    or parsed.path != endpoint
                     or query.get("per_page") != ["100"]
                     or not all(key in {"per_page", "page"} for key in query)
                 ):
                     raise GithubClientResponseError("Unsafe GitHub label pagination link")
+                if parsed.path != endpoint:
+                    # GitHub links later pages by repository id; follow only this repository's id.
+                    numeric = re.fullmatch(r"/repositories/([1-9][0-9]*)/labels", parsed.path)
+                    repository_endpoint = f"/repos/{owner}/{repo}"
+                    if numeric is None or numeric[1] != await self._campaign_repository_id(client, repository_endpoint):
+                        raise GithubClientResponseError("Unsafe GitHub label pagination link")
                 candidate_text = str(candidate)
                 if candidate_text in seen_urls:
                     raise GithubClientResponseError("GitHub label pagination cycle detected")
