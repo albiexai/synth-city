@@ -14,14 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Albiex Synth City 4.5.0 lets more than one person use a factory. People sign in with GitHub, each has a role, and each team has its own Directors. It also adds installation health, so a factory can check its own setup and show how to fix what is wrong.
 
 - **Sign-in is optional.** With sign-in off (the default), a factory works like 4.4.4 with the Director key, with one exception described under Compatibility.
-- **Users, roles and team Directors.** Admins admit GitHub accounts as admins or members. Team actions need a Director of that team. The operator key becomes an audited emergency key.
-- **Installation health** in the web app and as `synth-city doctor`, with findings, fixes and readiness checks before a team starts.
-- **A grouped sidebar** with recent pages and a Ctrl+K page switcher.
+- **Users, roles and team Directors.** Admins admit GitHub accounts as admins or members and assign each team's Directors. With sign-in on, team actions need a Director of the target team. The operator key becomes an audited emergency key that can act on every team.
+- **Installation health** in the web app and as `synth-city doctor`, with findings and fixes. Guided scope activation shows readiness observations; in 4.5 they are advisory and do not block starting a team.
+- **A grouped sidebar** with recent pages and a page switcher (Command+K on macOS, Ctrl+K elsewhere).
 - **Fixes from a full release review** (UR-F1 to UR-F10).
 
 ### Compatibility
 
-- With sign-in off, actions that go through the new authority check (Admin, Team Director and User actions, and Settings writes when a key is configured) refuse a request that also carries a current Agent Mail session, with `403 director_action_not_via_mail`, even when the operator key is valid. Agents that use the Agent Mail MCP server never send the key, so they are not affected. Routes with a direct key check are unchanged.
+- With sign-in off, actions that go through the new authority check on behalf of a person (Admin, Team Director and User actions, and Settings writes when a key is configured) refuse a request that also carries a current Agent Mail session, with `403 director_action_not_via_mail`, even when the operator key is valid. Routes that admit an eligible Mail session keep that path; for example, a current MCP session can still paste into its own live pane. Routes with a direct key check are unchanged. Agents that use the Agent Mail MCP server never send the key, so they are not affected.
 
 ### Multi-user
 
@@ -37,7 +37,7 @@ Albiex Synth City 4.5.0 lets more than one person use a factory. People sign in 
 
 ### Navigation
 
-- The sidebar groups Teams, Insights, Harnesses and Agent Mail, keeps recent pages, and offers a collapsed menu. Press Ctrl+K to switch pages. [#2169](https://github.com/albiexai/synth-city/issues/2169), [#2170](https://github.com/albiexai/synth-city/issues/2170), [#2171](https://github.com/albiexai/synth-city/issues/2171)
+- The sidebar groups Teams, Insights, Harnesses and Agent Mail, keeps recent pages, and offers a collapsed menu. Press Command+K on macOS or Ctrl+K elsewhere to switch pages. [#2169](https://github.com/albiexai/synth-city/issues/2169), [#2170](https://github.com/albiexai/synth-city/issues/2170), [#2171](https://github.com/albiexai/synth-city/issues/2171)
 - The sign-in and readiness interfaces fit narrow screens, and the Directors panel keeps assignment actions in a predictable order. [#2206](https://github.com/albiexai/synth-city/issues/2206), [#2249](https://github.com/albiexai/synth-city/issues/2249), [#2255](https://github.com/albiexai/synth-city/issues/2255)
 
 ### Agent Mail
@@ -745,7 +745,8 @@ v3.1 makes the factory pages readable for a Director, and hardens the local API.
 - RESTful API at `/api/v1/`
 - CORS configured for local development
 
-[Unreleased]: https://github.com/albiexai/synth-city/compare/v4.4.4...HEAD
+[Unreleased]: https://github.com/albiexai/synth-city/compare/v4.5.0...HEAD
+[4.5.0]: https://github.com/albiexai/synth-city/compare/v4.4.4...v4.5.0
 [4.4.4]: https://github.com/albiexai/synth-city/compare/v4.4.3...v4.4.4
 [4.4.3]: https://github.com/albiexai/synth-city/compare/v4.4.2...v4.4.3
 [4.4.2]: https://github.com/albiexai/synth-city/compare/v4.4.1...v4.4.2
