@@ -4,13 +4,14 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import UUID4, BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import require_route_authority, route_principal
 from app.database import get_db
 from app.models.database import FactoryUser, UserSession
+from app.services.instance_identity import configured_factory_name, read_factory_instance_id
 from app.services.principal import Principal
 from app.services.team_directors_service import list_directed_preset_ids
 from app.services.user_sessions import SessionClient, device_flow_enabled, revoke_session, signin_enabled
@@ -40,6 +41,17 @@ class UserIdentity(BaseModel):
     github_avatar_url: str | None
 
 
+class AuthenticatedFactoryIdentity(UserIdentity):
+    instance_id: UUID4
+    factory_name: str | None
+
+
+class AuthStatus(BaseModel):
+    signin_enabled: bool
+    device_flow_enabled: bool
+    instance_id: UUID4
+
+
 async def read_user_identity(
     db: AsyncSession, user: FactoryUser, credential: Literal["emergency_key", "session"] = "session",
 ) -> UserIdentity:
@@ -65,16 +77,25 @@ class SessionRead(BaseModel):
 
 
 @router.get("/status")
-async def auth_status() -> dict[str, bool]:
-    return {"signin_enabled": signin_enabled(), "device_flow_enabled": device_flow_enabled()}
+async def auth_status(db: Database) -> AuthStatus:
+    return AuthStatus(
+        signin_enabled=signin_enabled(),
+        device_flow_enabled=device_flow_enabled(),
+        instance_id=await read_factory_instance_id(db),
+    )
 
 
-@protected.get("/me", response_model=UserIdentity)
-async def auth_me(principal: UserPrincipal, db: Database):
+@protected.get("/me", response_model=AuthenticatedFactoryIdentity)
+async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactoryIdentity:
     user = await db.get(FactoryUser, principal.user_id)
     if user is None:
         raise HTTPException(401, detail="user_session_invalid")
-    return await read_user_identity(db, user, principal.credential)
+    identity = await read_user_identity(db, user, principal.credential)
+    return AuthenticatedFactoryIdentity(
+        **identity.model_dump(),
+        instance_id=await read_factory_instance_id(db),
+        factory_name=configured_factory_name(),
+    )
 
 
 @protected.post("/sign-out", status_code=204)

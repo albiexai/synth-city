@@ -8,7 +8,14 @@ import os
 import socket
 from datetime import datetime, timezone
 from functools import lru_cache
+from uuid import UUID, uuid4
 
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+
+from app.models.database import FactoryInstance
 from app.models.schemas import InstanceIdentity
 
 LOGGER = logging.getLogger(__name__)
@@ -54,11 +61,22 @@ def _short_hostname(hostname: str) -> str:
     return short or hostname or "unknown-host"
 
 
-def _clean_name(raw_name: str | None, fallback: str) -> str:
-    name = _remove_control_chars(raw_name or "")
-    if not name:
-        return fallback[:_MAX_NAME_LENGTH]
-    return name[:_MAX_NAME_LENGTH]
+def configured_factory_name() -> str | None:
+    name = _remove_control_chars(os.getenv("SYNTH_CITY_INSTANCE_NAME", ""))
+    return name[:_MAX_NAME_LENGTH] or None
+
+
+async def install_factory_instance(conn: AsyncConnection) -> None:
+    """Create the controller UUID on the database startup transaction."""
+    insert = postgres_insert if conn.dialect.name == "postgresql" else sqlite_insert
+    await conn.execute(
+        insert(FactoryInstance).values(id=1, instance_id=uuid4())
+        .on_conflict_do_nothing(index_elements=[FactoryInstance.id])
+    )
+
+
+async def read_factory_instance_id(db: AsyncSession) -> UUID:
+    return (await db.scalars(select(FactoryInstance.instance_id).where(FactoryInstance.id == 1))).one()
 
 
 def _clean_explicit_id(raw_id: str | None) -> str | None:
@@ -103,12 +121,12 @@ def get_instance_identity() -> InstanceIdentity:
 
     hostname = _get_hostname()
     short_hostname = _short_hostname(hostname)
-    raw_name = os.getenv("SYNTH_CITY_INSTANCE_NAME")
+    name = configured_factory_name()
 
     return InstanceIdentity(
         id=_stable_id(hostname, os.getenv("SYNTH_CITY_INSTANCE_ID")),
-        name=_clean_name(raw_name, short_hostname),
-        name_configured=bool(_remove_control_chars(raw_name or "")),
+        name=name if name is not None else short_hostname[:_MAX_NAME_LENGTH],
+        name_configured=name is not None,
         hostname=hostname,
         short_hostname=short_hostname,
         accent=_resolve_accent(hostname, os.getenv("SYNTH_CITY_INSTANCE_ACCENT")),

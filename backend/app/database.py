@@ -1610,12 +1610,14 @@ async def init_db() -> None:
     from app.services.github_check_history_service import install_check_history_coverage
     from app.services.github_merge_attempt_service import install_merge_attempt_coverage
     from app.services.github_rate_limit_history import install_rate_limit_history_coverage
+    from app.services.instance_identity import install_factory_instance
     from app.services.user_bootstrap import ensure_bootstrap_admin
     from app.upgrade_references import reference_startup, complete_reference_upgrade
 
     with reference_startup(settings.database_url, test_instance=settings.test_instance) as phase:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await install_factory_instance(conn)
             if conn.dialect.name == "postgresql":
                 await conn.execute(text(
                     "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "

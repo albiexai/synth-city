@@ -614,7 +614,9 @@ async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(
         await _assert_device_checks(read_client, user_store, monkeypatch)
         status = await read_client.get(f"{API}/auth/status")
         assert status.status_code == 200
-        assert status.json() == {"signin_enabled": True, "device_flow_enabled": True}
+        assert status.json() == {
+            "signin_enabled": True, "device_flow_enabled": True, "instance_id": status.json()["instance_id"],
+        }
     assert effects == []
 
 
