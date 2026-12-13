@@ -172,7 +172,7 @@ class OverviewDashboard extends StatelessWidget {
                         icon: Icons.lock_outline,
                         title: 'Sign-in required',
                         message:
-                            'This prototype can only read from a disposable controller that does not require sign-in.',
+                            'This factory requires sign-in. The Android preview does not support sign-in yet.',
                         action: 'Change controller',
                         onAction: changeController,
                         primaryAction: true,
