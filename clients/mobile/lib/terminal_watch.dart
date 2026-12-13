@@ -207,11 +207,12 @@ final class _TerminalWatch {
       }
     } catch (error) {
       // Neither codec / I/O exceptions, close reasons, nor relay control frames
-      // are user-visible. Only local, fixed messages and retry deadlines escape.
+      // are user-visible. Only safe read errors and local messages escape.
       if (!_stopped) {
         events.addError(switch (error) {
           TerminalWatchUnavailable() ||
           SignInRequired() ||
+          ReadForbidden() ||
           FactoryRateLimited() => error,
           _ => failure,
         });
@@ -263,6 +264,9 @@ final class _TerminalWatch {
     } on WebSocketException catch (error) {
       if (error.httpStatusCode == HttpStatus.unauthorized) {
         throw const _ExpiredGrant();
+      }
+      if (error.httpStatusCode == HttpStatus.forbidden) {
+        throw const ReadForbidden(null);
       }
       throw _relayFailed;
     }

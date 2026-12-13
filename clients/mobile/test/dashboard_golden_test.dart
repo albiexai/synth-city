@@ -42,6 +42,9 @@ final class _Seed implements FactoryTransport {
         return pending!.future;
       }
       if (screen == 'unavailable') return const FactoryResponse(503, []);
+      if (screen == 'forbidden') {
+        return FactoryResponse(403, '{"detail":{"code":"admin_required"}}'.codeUnits);
+      }
       if (screen == 'sign_in') return const FactoryResponse(401, []);
     }
     if (screen == 'stale' && uri.path.endsWith('/work-items')) {
@@ -247,6 +250,7 @@ void main() {
         'loading',
         'stale',
         'unavailable',
+        'forbidden',
         'sign_in',
       ])
         (screen, 1.0),
@@ -263,6 +267,7 @@ void main() {
         'loading',
         'stale',
         'unavailable',
+        'forbidden',
         'sign_in',
       ])
         (screen, 2.0),

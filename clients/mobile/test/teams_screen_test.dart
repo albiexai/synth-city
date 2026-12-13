@@ -332,6 +332,66 @@ void main() {
     expect(wire.visits.map((u) => u.path), [_path, '$_path/1/summary', '$_path/1/summary']);
   });
 
+  testWidgets('a refused team summary still allows an independent members read', (t) async {
+    final wire = _Wire()
+      ..replies.addAll([
+        _roster,
+        _summary(1, _observation()),
+        const FactoryResponse(403, []),
+        _ok({
+          'id': 1,
+          'slots': [
+            {'display_name': 'Private member', 'id': 95, 'preset_id': 1},
+          ],
+        }),
+        const FactoryResponse(403, []),
+      ]);
+    await _open(t, wire);
+    await _detail(t, 1);
+    expect(find.text('Check-in: Healthy'), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.text('Check-in: Healthy'), findsNothing);
+    expect(find.text('Why it needs you'), findsNothing);
+    expect(find.text('Read just now'), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+    await t.tap(_key('open-team-members'));
+    await t.pumpAndSettle();
+    expect(find.text('Private member'), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.text('Private member'), findsNothing);
+    expect(_key('watch-member-terminal-95'), findsNothing);
+    await t.pump(const Duration(minutes: 1));
+    await t.pumpAndSettle();
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(wire.visits.map((u) => u.path), [
+      _path, '$_path/1/summary', '$_path/1/summary', '$_path/1', '$_path/1',
+    ]);
+  });
+
+  testWidgets('a refused roster clears the picker but still permits All teams', (t) async {
+    final wire = _Wire()
+      ..replies.addAll([_roster, const FactoryResponse(403, [])]);
+    TeamSelection? selection;
+    await _open(t, wire, pickTeam: true, selectedTeamId: 1, onPicked: (value) => selection = value);
+    expect(find.text(_teamName), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.text(_teamName), findsNothing);
+    expect(find.text('Team roster unavailable'), findsNothing);
+    await expectRefreshDisabled(t);
+    await t.pump(const Duration(minutes: 1));
+    await t.pumpAndSettle();
+    expect(wire.visits, hasLength(2));
+    await t.tap(_key('team-all'));
+    await t.pumpAndSettle();
+    expect(selection, isNotNull);
+    expect(selection!.team, isNull);
+  });
+
   testWidgets('a backoff from Members hides even an unexpired team all-clear', (t) async {
     final now = t.binding.clock.now();
     final wire = _Wire()

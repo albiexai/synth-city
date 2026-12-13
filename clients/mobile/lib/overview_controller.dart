@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import 'factory_client.dart';
 
-enum OverviewStatus { loading, current, stale, unavailable, signInRequired }
+enum OverviewStatus { loading, current, stale, unavailable, signInRequired, forbidden }
 
 enum CampaignDiscovery { current, incomplete, unavailable, stale }
 
@@ -39,7 +39,11 @@ class OverviewController extends ChangeNotifier {
   OverviewStatus _status = OverviewStatus.loading;
   OverviewStatus get status => _status;
   bool _busy = false;
-  bool get canRefresh => !_busy && _status != OverviewStatus.signInRequired;
+  ReadForbidden? _refusal;
+  ReadForbidden? get refusal => _refusal;
+  ReadForbidden? _campaignRefusal;
+  ReadForbidden? get campaignRefusal => _campaignRefusal;
+  bool get canRefresh => !_busy && _status != OverviewStatus.signInRequired && _refusal == null;
   int _generation = 0;
   List<TeamHeadline> _headlines = const [];
   Iterable<TeamHeadline> get headlines => _headlines;
@@ -50,6 +54,7 @@ class OverviewController extends ChangeNotifier {
 
   void _clearHeadlines() {
     _headlines = const [];
+    _campaignRefusal = null;
     _discovery = CampaignDiscovery.current;
     _interrupted = false;
   }
@@ -66,6 +71,7 @@ class OverviewController extends ChangeNotifier {
     _generation++;
     _busy = false;
     _factoryName = null;
+    _refusal = null;
     _observation = null;
     _lastRead = null;
     _clearHeadlines();
@@ -78,6 +84,7 @@ class OverviewController extends ChangeNotifier {
     _generation++;
     _origin = origin;
     _factoryName = null;
+    _refusal = null;
     _nameRequested = false;
     _observation = null;
     _lastRead = null;
@@ -158,6 +165,8 @@ class OverviewController extends ChangeNotifier {
         }
       } on SignInRequired {
         rethrow;
+      } on ReadForbidden {
+        rethrow;
       } on FactoryReadException {
         if (generation != _generation) return;
         if (cursor == null) {
@@ -186,6 +195,8 @@ class OverviewController extends ChangeNotifier {
           if (generation != _generation) return;
           summaries[team] = summary.activeCampaign;
         } on SignInRequired {
+          rethrow;
+        } on ReadForbidden {
           rethrow;
         } on UnknownTeam {
           // A removed team is not a transient failure: don't use its cache.
@@ -251,9 +262,24 @@ class OverviewController extends ChangeNotifier {
       _status = OverviewStatus.current;
       // Show counts without waiting for campaign discovery and team summaries.
       notifyListeners();
-      await _readHeadlines(generation, visible);
+      if (_campaignRefusal == null) {
+        try {
+          await _readHeadlines(generation, visible);
+        } on ReadForbidden catch (error) {
+          if (generation != _generation) return;
+          _clearHeadlines();
+          _campaignRefusal = error;
+        }
+      }
     } on SignInRequired {
       _requireSignIn(generation);
+    } on ReadForbidden catch (error) {
+      if (generation != _generation) return;
+      _observation = null;
+      _lastRead = null;
+      _clearHeadlines();
+      _refusal = error;
+      _status = OverviewStatus.forbidden;
     } on FactoryReadException {
       if (generation != _generation) return;
       _status = _observation == null

@@ -346,7 +346,9 @@ class _WorkListScreenState extends State<WorkListScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (total == null &&
+        if (work.refusal case final refusal?)
+          NotAllowedNotice(refusal)
+        else if (total == null &&
             !work.unknownTeam &&
             (busy || (work.failed == null && rateLimit == null)))
           const ReadSkeleton(label: 'Reading work items')
@@ -474,17 +476,16 @@ class _WorkDetailScreen extends StatefulWidget {
   State<_WorkDetailScreen> createState() => _WorkDetailScreenState();
 }
 
-enum _DetailFailure { unavailable, gone, signInRequired }
-
 class _WorkDetailScreenState extends State<_WorkDetailScreen> {
   WorkItem? item;
-  _DetailFailure? failure;
+  FactoryReadException? failure;
   bool busy = false;
   DateTime? lastRead;
 
   bool get eligible =>
-      failure != _DetailFailure.signInRequired &&
-      failure != _DetailFailure.gone;
+      failure is! SignInRequired &&
+      failure is! WorkItemGone &&
+      failure is! ReadForbidden;
 
   Future<void> refresh() async {
     if (busy || !eligible) return;
@@ -496,21 +497,20 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
       item = result;
       lastRead = widget.client.now();
       failure = null;
-    } on SignInRequired {
+    } on SignInRequired catch (error) {
       if (mounted) {
         item = null;
         lastRead = null;
-        failure = _DetailFailure.signInRequired;
+        failure = error;
       }
       onSignInRequired();
-    } on WorkItemGone {
+    } on FactoryReadException catch (error) {
       if (!mounted) return;
-      item = null;
-      lastRead = null;
-      failure = _DetailFailure.gone;
-    } on FactoryReadException {
-      if (!mounted) return;
-      failure = _DetailFailure.unavailable;
+      failure = error;
+      if (error is WorkItemGone || error is ReadForbidden) {
+        item = null;
+        lastRead = null;
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -543,7 +543,9 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
       children: [
         if (current == null && (busy || (failure == null && rateLimit == null)))
           const ReadSkeleton(label: 'Reading work item', shape: ReadSkeletonShape.detail)
-        else if (failure == _DetailFailure.gone)
+        else if (failure case ReadForbidden refusal)
+          NotAllowedNotice(refusal)
+        else if (failure is WorkItemGone)
           ReadNotice(
             icon: Icons.search_off,
             title: 'Work item no longer available',
@@ -551,8 +553,7 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
             action: 'Go back',
             onAction: () => Navigator.pop(context),
           )
-        else if (failure == _DetailFailure.unavailable ||
-            (eligible && rateLimit != null))
+        else if (eligible && (failure != null || rateLimit != null))
           _ReadFailure(
             resource: 'Work item',
             cached: current != null,

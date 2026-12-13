@@ -42,13 +42,21 @@ class WorkListController extends ChangeNotifier {
   // Choosing a different team returns to that team's normal scope discovery.
   int? _entryCampaignId;
   _ScopeControl _scopeControl = _ScopeControl.hidden;
-  bool get canChooseScope => _scopeControl == _ScopeControl.available;
+  bool get canChooseScope =>
+      _scopeControl == _ScopeControl.available ||
+      (!_allTime && _discoveryRefusal != null);
   bool _allTime;
   bool get allTime => _allTime;
   WorkRead? _pending;
   WorkRead? get pending => _pending;
   WorkRead? _failed;
   WorkRead? get failed => _failed;
+  ReadForbidden? _listRefusal;
+  // Discovery depends on the team, not the category. Never poll a refused
+  // lookup or silently widen the list; an explicit All time needs no lookup.
+  ReadForbidden? _discoveryRefusal;
+  ReadForbidden? get refusal =>
+      _listRefusal ?? (_allTime ? null : _discoveryRefusal);
   int _loadedPages = 0;
   DateTime? _lastRead;
   DateTime? get lastRead => _lastRead;
@@ -56,7 +64,7 @@ class WorkListController extends ChangeNotifier {
   bool get unknownTeam => _unknownTeam;
   bool _signInRequired = false;
   bool get signInRequired => _signInRequired;
-  bool get eligible => !_unknownTeam && !_signInRequired;
+  bool get eligible => !_unknownTeam && !_signInRequired && refusal == null;
   bool get canRefresh => _pending == null && eligible;
   bool get hasMore => _nextCursor != null;
 
@@ -67,14 +75,17 @@ class WorkListController extends ChangeNotifier {
     if (_signInRequired || (_category == category && _teamId == teamId)) return;
     _generation++;
     _category = category;
-    if (_teamId != teamId) _entryCampaignId = null;
+    if (_teamId != teamId) {
+      _entryCampaignId = null;
+      _discoveryRefusal = null;
+    }
     _teamId = teamId;
     _clearResults();
     notifyListeners();
   }
 
   void selectScope({required bool allTime}) {
-    if (!canChooseScope || _allTime == allTime || !eligible) return;
+    if (!canChooseScope || _allTime == allTime || _signInRequired || _unknownTeam) return;
     _generation++;
     _allTime = allTime;
     _clearResults();
@@ -90,6 +101,7 @@ class WorkListController extends ChangeNotifier {
     _scopeControl = _ScopeControl.hidden;
     _unknownTeam = false;
     _failed = null;
+    _listRefusal = null;
     _loadedPages = 0;
     _lastRead = null;
   }
@@ -136,8 +148,18 @@ class WorkListController extends ChangeNotifier {
       if (!append) {
         int? candidate;
         try {
-          candidate = _entryCampaignId ?? await _activeCampaignId();
+          if (_discoveryRefusal == null) {
+            candidate = _entryCampaignId ?? await _activeCampaignId();
+          }
           control = candidate == null ? _ScopeControl.hidden : _ScopeControl.available;
+        } on ReadForbidden catch (error) {
+          if (generation != _generation) return;
+          _discoveryRefusal = error;
+          if (!_allTime) {
+            _clearResults();
+            return;
+          }
+          control = _ScopeControl.hidden;
         } on FactoryReadException catch (error) {
           // All time is an explicit choice, not a result of discovery. Its
           // list is still useful if the optional campaign read is unavailable.
@@ -221,6 +243,12 @@ class WorkListController extends ChangeNotifier {
       if (generation != _generation) return;
       _clearResults();
       _unknownTeam = true;
+    } on ReadForbidden catch (error) {
+      if (generation != _generation) return;
+      final scope = _scopeControl;
+      _clearResults();
+      _scopeControl = scope;
+      _listRefusal = error;
     } on FactoryReadException {
       if (generation == _generation) {
         _unknownTeam = false;

@@ -13,6 +13,7 @@ part 'terminal_watch.dart';
 part 'work_items.dart';
 
 const _maxResponseBytes = 1024 * 1024;
+const _maxRefusalBytes = 8192;
 const _readTimeout = Duration(seconds: 15);
 
 /// Returns the Authorization header value for this origin, or null for a
@@ -44,6 +45,29 @@ final class SignInRequired extends FactoryReadException {
 
   @override
   String toString() => 'Sign-in required.';
+}
+
+final class ReadForbidden extends FactoryReadException {
+  const ReadForbidden(this.code);
+
+  final String? code;
+  String get message => code == null ? 'Not allowed' : 'Not allowed · $code';
+
+  // Only surface a short machine-readable reason, never arbitrary error text.
+  static final _code = RegExp(r'^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$');
+  static ReadForbidden fromBody(List<int> body) {
+    if (body.isNotEmpty && body.length <= _maxRefusalBytes) {
+      try {
+        final value = jsonDecode(utf8.decode(body));
+        if (value case {'detail': {'code': final String code}}) {
+          if (_code.hasMatch(code)) return ReadForbidden(code);
+        }
+      } on FormatException {
+        // The status alone is sufficient, including for non-JSON gateways.
+      }
+    }
+    return const ReadForbidden(null);
+  }
 }
 
 final class FactoryRateLimited extends FactoryReadException {
@@ -452,6 +476,9 @@ final class FactoryClient {
     if (response.statusCode == HttpStatus.unauthorized) {
       throw const SignInRequired();
     }
+    if (response.statusCode == HttpStatus.forbidden) {
+      throw ReadForbidden.fromBody(response.body);
+    }
     if (response.statusCode == HttpStatus.tooManyRequests) {
       final next = _retryDeadline(response.retryAfter, now().toUtc());
       final current = _retryAt[base];
@@ -585,18 +612,22 @@ final class _IoTransport implements FactoryTransport {
         retryAfter: values?.length == 1 ? values!.single : null,
       );
     }
-    if (response.statusCode != HttpStatus.ok) {
+    final forbidden = response.statusCode == HttpStatus.forbidden;
+    if (!forbidden && response.statusCode != HttpStatus.ok) {
       return FactoryResponse(response.statusCode, const []);
     }
+    final limit = forbidden ? _maxRefusalBytes : _maxResponseBytes;
     final encoding = response.headers.value(HttpHeaders.contentEncodingHeader);
     if ((encoding != null && encoding.toLowerCase() != 'identity') ||
-        response.contentLength > _maxResponseBytes) {
+        response.contentLength > limit) {
+      if (forbidden) return const FactoryResponse(HttpStatus.forbidden, []);
       throw const FactoryReadException();
     }
     final bytes = BytesBuilder(copy: false);
     await for (final chunk in response) {
       // Chunked responses have no declared length.
-      if (chunk.length > _maxResponseBytes - bytes.length) {
+      if (chunk.length > limit - bytes.length) {
+        if (forbidden) return const FactoryResponse(HttpStatus.forbidden, []);
         throw const FactoryReadException();
       }
       bytes.add(chunk);
