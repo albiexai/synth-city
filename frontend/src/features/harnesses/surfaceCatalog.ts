@@ -63,6 +63,9 @@ const providerSurfaceNames: Record<string, Partial<Record<string, string>>> = {
   'codex-cli': { memory: 'Memory' },
 }
 
+/** The name of a surface for a harness, from own entries only: a name that an object inherits (``constructor``) is no surface. */
 export function surfaceName(provider: string, surface: string): string | undefined {
-  return providerSurfaceNames[provider]?.[surface] ?? surfaceInfo[surface as NativeSurface]?.name
+  const names = Object.hasOwn(providerSurfaceNames, provider) ? providerSurfaceNames[provider] : undefined
+  const own = names && Object.hasOwn(names, surface) ? names[surface] : undefined
+  return own ?? (Object.hasOwn(surfaceInfo, surface) ? surfaceInfo[surface as NativeSurface]?.name : undefined)
 }

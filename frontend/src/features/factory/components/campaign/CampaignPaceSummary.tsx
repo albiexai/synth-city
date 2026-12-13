@@ -3,8 +3,11 @@ import { Link } from "react-router-dom";
 import { MarkdownRenderer } from "@/components/shared/MarkdownRenderer";
 import { Button } from "@/components/ui/button";
 import { operatorHeaders } from "@/features/agent-teams/api";
+import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
+import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
+import type { DirectorCredential } from "@/lib/authHeaders";
 import type { CampaignPaceFigure, CampaignPaceRead } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { ASK_ROLE, formatPercent, STALE_NOTICE } from "./campaignFormat";
@@ -40,6 +43,7 @@ function figurePath(path: string) {
 
 type Props = {
   campaignId: number;
+  teamId?: number;
   data: CampaignPaceRead | null;
   failed: boolean;
   onRefresh: () => void;
@@ -48,7 +52,8 @@ type Props = {
   pinnedVersion?: number;
 };
 
-export function CampaignPaceSummary({ campaignId, data, failed, onRefresh, canAsk, repositoryView, pinnedVersion }: Props) {
+export function CampaignPaceSummary({ campaignId, teamId, data, failed, onRefresh, canAsk, repositoryView, pinnedVersion }: Props) {
+  const access = useTeamAction("team_director", teamId);
   const token = useOperatorTokenFlow("to request a pace summary");
   const requesting = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -58,19 +63,20 @@ export function CampaignPaceSummary({ campaignId, data, failed, onRefresh, canAs
   if (pinnedVersion !== undefined && !summary) return null;
 
   async function ask() {
-    if (requesting.current) return;
+    if (requesting.current || !canAsk || !access.isAllowed()) return;
     requesting.current = true;
     setBusy(true);
     setError(null);
+    let key: DirectorCredential | null = null;
     try {
-      const key = await token.requestToken();
-      if (!key) return;
+      key = await token.requestToken();
+      if (!key || !access.isAllowed()) return;
       await apiClient<CampaignPaceRead>(`agent-teams/campaigns/${campaignId}/pace-summary`, {
         method: "POST", headers: operatorHeaders(key),
       });
       onRefresh();
     } catch (error) {
-      if (error instanceof ApiHttpError && error.status === 401) token.clearStoredToken();
+      if (error instanceof ApiHttpError && error.status === 401 && key?.kind === "key") token.clearStoredToken();
       setError(error instanceof ApiHttpError && error.code === "campaign_ask_role_unavailable"
         ? "No author was available for a pace summary." : "The pace summary request could not be confirmed.");
     } finally {
@@ -151,11 +157,12 @@ export function CampaignPaceSummary({ campaignId, data, failed, onRefresh, canAs
               {state === "open" && data.author_role && <p role="status" className="text-sm">Waiting for the {ASK_ROLE[data.author_role]}’s summary.</p>}
               {state === "closed" && <p className="text-sm">Closed without a reply.</p>}
               {state === "no_author" && <p className="text-sm">No author was available for a pace summary.</p>}
-              {canAsk && <Button size="sm" variant="outline" disabled={busy} onClick={() => void ask()}>
+              {canAsk && <Button size="sm" variant="outline" disabled={busy} onClick={() => void ask()} {...access.aria}>
                 {state === "not_requested" || state === "no_author" ? "Ask" : "Ask again"}
               </Button>}
+              {canAsk && <ReadOnlyNotice id={access.id} reason={access.reason} addSelfPresetId={access.addSelfPresetId} />}
               {error && <p role="alert" className="text-sm">{error}</p>}
-              {token.tokenDialog}
+              {access.allowed && token.tokenDialog}
             </>
           )}
         </>

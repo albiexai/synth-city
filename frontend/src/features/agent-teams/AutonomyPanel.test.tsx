@@ -5,6 +5,8 @@ import { render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentTeamPreset, GithubWorkItem, TeamGithubScope } from '@/types/agentTeams'
 import { AutonomyPanel } from './AutonomyPanel'
+import { clearOperatorToken, setOperatorToken } from './operatorAuth'
+import { clearUserSession, setUserSession } from '@/lib/authHeaders'
 
 vi.mock('./BacklogCoordination', () => ({ BacklogCoordination: () => null }))
 vi.mock('./WorkPublicationPanel', () => ({ WorkPublicationPanel: () => null }))
@@ -99,6 +101,35 @@ function renderPanel(overrides: Partial<PanelProps> = {}) {
     </MemoryRouter>
   )
 }
+
+it('hides the Director key control and hint while the session is active, even with a stored key', () => {
+  setOperatorToken('key-fixture')
+  setUserSession('session-fixture')
+  try {
+    renderPanel()
+    expect(screen.queryByRole('button', { name: /Director key/ })).not.toBeInTheDocument()
+    expect(screen.queryByText('Director key set for this tab')).not.toBeInTheDocument()
+  } finally {
+    clearUserSession()
+    clearOperatorToken()
+  }
+})
+
+it.each(['session', 'key'])('shows autonomy setup instructions with %s credentials', (mode) => {
+  setOperatorToken('key-fixture')
+  if (mode === 'session') setUserSession('session-fixture')
+  try {
+    renderPanel({ scopes: [] })
+    expect(screen.getByRole('heading', { name: 'Before you enable autonomy' })).toBeInTheDocument()
+    expect(screen.getByText(/Add a repository with an existing primary checkout/)).toBeInTheDocument()
+    const keyAdvice = screen.queryByText(/The Director key protects roster and watched-repo settings/)
+    if (mode === 'session') expect(keyAdvice).not.toBeInTheDocument()
+    else expect(keyAdvice).toBeInTheDocument()
+  } finally {
+    clearUserSession()
+    clearOperatorToken()
+  }
+})
 
 describe('AutonomyPanel item count', () => { // invariant
   it('words the count by total (truncated, complete, unknown never zero, empty) and links each watched scope to its workspaces', () => {

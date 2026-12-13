@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { Link } from "react-router-dom";
 import { harnessSummary } from "./harnessSummary";
 import { withRegistryVersion } from "@/features/harnesses/versionLine";
+import { SessionHeader } from "@/features/auth/SessionHeader";
 
 const CLI_WARNING_LABEL = "Container cannot see host agent CLIs";
 
@@ -109,6 +110,7 @@ export function Header() {
               )}
             </>
           )}
+          <SessionHeader />
           <div className="shrink-0">
             <ThemeToggle />
           </div>

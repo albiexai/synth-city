@@ -1,12 +1,12 @@
 # Client Previews (TUI and Android)
 
-Alongside the primary React web UI, Albiex Synth City **v4.4.4** ships two preview clients in `clients/`:
+Alongside the primary React web UI, Albiex Synth City **v4.5** ships two preview clients in `clients/`:
 
 - **`clients/synth`** — a Go terminal UI (TUI) and CLI for watching workboards, checking campaign progress and Supervisor reports, reading GitHub issues, and attaching to live agent terminals.
 - **`clients/mobile`** — an Android-first Flutter prototype for read-only factory monitoring and read-only live terminal viewing against a disposable controller.
 
 ::: info Preview status
-Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. Full multi-user sign-in (including GitHub device flow in the TUI) is planned for v4.5 — see the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
+Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. Neither client signs in as a factory user yet: the TUI sends only the operator key, and the Android preview sends no credential. With [sign-in](/guide/users-and-team-directors) on, factory reads require a signed-in user, so both clients are refused. Use them against a controller with sign-in off. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
 :::
 
 ## Go TUI and CLI (`clients/synth`)
@@ -62,7 +62,7 @@ Press `?` inside `synth` for the live keyboard legend:
 
 - `SYNTH_CITY_OPERATOR_TOKEN` is read client-side and sent as `X-Synth-City-Operator-Token` only on protected calls (Supervisor `S` and interactive terminal token issuance `w`). The backend itself reads `OPERATOR_TOKEN` from `backend/.env`.
 - **HTTPS or loopback enforcement:** `synth` refuses to transmit `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to non-loopback hosts. Use HTTPS or an SSH loopback forward.
-- For interactive terminal attachment, the Director key is sent only to `/api/v1/agent-bridge/token`; the WebSocket uses the short-lived `Sec-WebSocket-Protocol: deck-terminal.{token}` grant.
+- For interactive terminal attachment, the Director key is sent only to `/api/v1/agent-bridge/token`; the WebSocket uses the short-lived `Sec-WebSocket-Protocol: deck-terminal.{token}` grant. An interactive ticket requires admin authority: the Director key with sign-in off, or a signed-in admin or the emergency key with sign-in on. With sign-in on, a read-only ticket requires a signed-in user, and an attachment ticket requires a signed-in user or an eligible agent (see [v4.5 API authority](/api/v4.5-authority)).
 - Redirects are disabled (`http.ErrUseLastResponse`), Factory controller responses are capped at 8 MiB (GitHub API responses at 1 MiB), and untrusted control and bidi sequences are neutralized before rendering TUI views, GitHub issues, and pane previews (live attached terminals pass raw PTY output and reset terminal modes on detach).
 
 See [`clients/synth/README.md`](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md) for the complete reference.

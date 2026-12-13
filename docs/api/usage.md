@@ -4,7 +4,9 @@ Query Claude Code token usage, estimated costs, and 5-hour billing blocks.
 
 ## Authentication and Scope
 
-- **Router guard (`SCOPED_SETTINGS`):** All read methods (`GET`) stay open; `POST /api/v1/usage/cache/invalidate` requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`.
+With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin, Team Director and Settings authority, and reads need no credential unless this page says otherwise. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority).
+
+- **Router guard (`SCOPED_ROUTE_GUARD`):** All read methods (`GET`) stay open with sign-in off; with sign-in on they need an admin. `POST /api/v1/usage/cache/invalidate` needs Settings authority: `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env` (with sign-in on, a signed-in admin or the emergency key).
 - **Harness scope (`X-Harness-Scope-User`):** All routes follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Endpoints
@@ -67,4 +69,4 @@ Downloads usage data as an attachment (`Content-Disposition: attachment; filenam
 POST /api/v1/usage/cache/invalidate?cache_type={type}&project_path={path}
 ```
 
-Forces re-computation of the backend SQLite usage cache (5-minute TTL). Requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured.
+Forces re-computation of the backend SQLite usage cache (5-minute TTL). Requires Settings authority: `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured, or a signed-in admin with sign-in on.

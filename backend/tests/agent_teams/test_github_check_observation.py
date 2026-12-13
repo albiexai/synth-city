@@ -4,8 +4,10 @@ from copy import deepcopy
 import httpx
 import pytest
 
+from app.config import settings
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_client import GithubClient
+from app.services.github_offline import OfflineGithubTransport
 
 SHA = "a" * 40
 PREFIX = "/repos/owner/repo"
@@ -78,6 +80,20 @@ class API:
 async def observe(api):
     async with httpx.AsyncClient(transport=httpx.MockTransport(api), base_url="https://api.github.com") as http:
         return await GithubClient(http=http, token="polling-token").list_check_runs_for_ref("owner", "repo", SHA)
+
+
+@pytest.mark.asyncio
+async def test_check_observation_keeps_default_host_with_test_signin_override(monkeypatch):
+    monkeypatch.setattr(settings, "test_instance", True)
+    monkeypatch.setattr(settings, "github_api_base_url", "http://127.0.0.1:3102")
+    api = API()
+
+    async def offline(_transport, request):
+        return api(request)
+
+    monkeypatch.setattr(OfflineGithubTransport, "handle_async_request", offline)
+    result = await GithubClient(token="polling-token").list_check_runs_for_ref("owner", "repo", SHA)
+    assert result == [] and api.requests
 
 
 @pytest.mark.invariant

@@ -25,7 +25,7 @@ Click **Add Hook** to open the 4-step wizard:
 4. **Scope & Options** — set `user` or `project` scope and configure **Run Async**, **Run Once**, **Status Message**, and (for `command` hooks) **Timeout**
 
 ::: info
-- **Event validation in v4.4.4:** The Hooks UI displays all 26 event tabs and reads any event already present in `settings.json`, but the **Add Hook** wizard and Hooks write API (`POST`/`PUT /api/v1/hooks`) currently validate against the 12 events in `VALID_HOOK_EVENTS` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PermissionRequest`, `Notification`, `SubagentStart`, `SubagentStop`, `PreCompact`). To create or edit hooks for the other 14 events, use **Configuration → Settings Editor** (`PUT /api/v1/config/settings`) or edit `settings.json` directly.
+- **Event validation in v4.5:** The Hooks UI displays all 26 event tabs and reads any event already present in `settings.json`, but the **Add Hook** wizard and Hooks write API (`POST`/`PUT /api/v1/hooks`) currently validate against the 12 events in `VALID_HOOK_EVENTS` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PermissionRequest`, `Notification`, `SubagentStart`, `SubagentStop`, `PreCompact`). To create or edit hooks for the other 14 events, use **Configuration → Settings Editor** (`PUT /api/v1/config/settings`) or edit `settings.json` directly.
 - **`http` webhook hooks** (and optional `if` permission-rule filters or `shell` selection) are supported in `settings.json`, in **Configuration → Settings Editor**, and via the [Hooks API](/api/hooks) (`url`, optional `headers`, and `allowedEnvVars`). The **Add Hook** wizard creates `command`, `prompt`, and `agent` hooks.
 :::
 
@@ -99,7 +99,7 @@ Hooks are stored in `settings.json` under the `hooks` key, organized by event:
 | `~/.claude/settings.json` | User hooks |
 | `<project>/.claude/settings.json` | Project hooks |
 
-- **Director key:** Because hooks execute commands, creating, updating, or deleting hooks requires the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Director key:** Because hooks execute commands, creating, updating, or deleting hooks requires the Director key (`X-Synth-City-Operator-Token`) whenever one is configured. With sign-in on, it requires a signed-in admin or the emergency key.
 - **Global scope:** User-scope hooks follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 
 ## Tips

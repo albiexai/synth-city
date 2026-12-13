@@ -4,7 +4,7 @@ Manage Claude Code plugin installation, marketplace browsing, and updates.
 
 ## Authentication and Scope
 
-- **Router guard (`SCOPED_SETTINGS`):** All write methods (`POST`, `PUT`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Router guard (`SCOPED_ROUTE_GUARD`):** All write methods (`POST`, `PUT`, `DELETE`) need Settings authority. With sign-in off, they require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`, and read methods (`GET`) stay open. With sign-in on, writes need a signed-in admin or the emergency key, and reads need an admin.
 - **Harness scope (`X-Harness-Scope-User`):** File-based reads and `enabledPlugins` toggles follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set). Claude CLI subprocess calls (`install`, `update`, marketplace add/update/remove) execute as the controller user in the controller's home directory.
 
 ## Installed Plugins

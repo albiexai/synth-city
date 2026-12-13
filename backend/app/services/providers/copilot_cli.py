@@ -10,10 +10,14 @@ from app.services.providers.base import (
     argv0_name,
     has_binary_descendant,
 )
+from app.utils.path_utils import scoped_user_home
 
 
 def get_copilot_home() -> Path:
-    """Return COPILOT_HOME, defaulting to ~/.copilot."""
+    """Return COPILOT_HOME, defaulting to ~/.copilot. A scoped user's home wins over the controller's COPILOT_HOME."""
+    scoped = scoped_user_home()
+    if scoped is not None:
+        return scoped / ".copilot"
     return Path(os.environ.get("COPILOT_HOME", Path.home() / ".copilot")).expanduser()
 
 

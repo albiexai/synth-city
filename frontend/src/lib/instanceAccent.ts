@@ -18,7 +18,7 @@ export const INSTANCE_ACCENT_CLASSES: Record<InstanceAccent, InstanceAccentClass
   },
   green: {
     headerBorder: 'border-t-green-500',
-    badge: 'border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-300',
+    badge: 'border-green-500/40 bg-green-500/10 text-green-800 dark:text-green-300',
     dot: 'bg-green-500',
     terminal: 'border-green-500/40',
   },
@@ -30,7 +30,7 @@ export const INSTANCE_ACCENT_CLASSES: Record<InstanceAccent, InstanceAccentClass
   },
   orange: {
     headerBorder: 'border-t-orange-500',
-    badge: 'border-orange-500/40 bg-orange-500/10 text-orange-700 dark:text-orange-300',
+    badge: 'border-orange-500/40 bg-orange-500/10 text-orange-800 dark:text-orange-300',
     dot: 'bg-orange-500',
     terminal: 'border-orange-500/40',
   },
@@ -48,7 +48,7 @@ export const INSTANCE_ACCENT_CLASSES: Record<InstanceAccent, InstanceAccentClass
   },
   cyan: {
     headerBorder: 'border-t-cyan-500',
-    badge: 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300',
+    badge: 'border-cyan-500/40 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300',
     dot: 'bg-cyan-500',
     terminal: 'border-cyan-500/40',
   },

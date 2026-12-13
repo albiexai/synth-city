@@ -1,6 +1,6 @@
 import { useSearchParams } from "react-router-dom";
 import type { CampaignListResponse } from "@/types/factory";
-import { WaitingNotice } from "../components/MilestoneStates";
+import { WaitingNotice } from "../components/WaitingNotice";
 import { ReadStatus } from "../components/ReadStatus";
 import { WorkResults } from "../components/WorkResults";
 import { factoryQuery, isCampaignId } from "../filterHelpers";

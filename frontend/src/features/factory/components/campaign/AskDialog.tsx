@@ -4,13 +4,14 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { operatorHeaders } from "@/features/agent-teams/api";
-import { getOperatorToken } from "@/features/agent-teams/operatorAuth";
+import { storedCredential, type DirectorCredential } from "@/lib/authHeaders";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
 import { BOTTLENECK_EVIDENCE_LABEL, formatAskQuestion } from "../../campaignAskEvidence";
 import type { Verifier } from "../../useVerifiers";
 import { ASK_ROLE } from "./campaignFormat";
+import type { CampaignAction } from "./CampaignFinish";
 
 // #1535 (#1475 part 2), #1536: the Director asks the Leader, the Supervisor or a verifier about the whole campaign. The backend saves the
 // current snapshot as a version (the campaign itself is not frozen) and sends it, with the role's question and this
@@ -22,6 +23,7 @@ export const FROZEN_ASK = "This campaign is frozen. Ask is not available.";
 
 type Props = {
   campaignId: number;
+  access: CampaignAction;
   role: AskRole;
   verifier?: Verifier; // the verifier who is asked, for the role "verifier"
   selectedEvidence?: string;
@@ -34,7 +36,7 @@ type Props = {
   onUnknown: () => void; // the outcome is not known: the page reads the asks again
 };
 
-export function AskDialog({ campaignId, role, verifier, selectedEvidence, repository, frozen, unavailable, confirmAfterKey, onClose, onSent, onUnknown }: Props) {
+export function AskDialog({ campaignId, access, role, verifier, selectedEvidence, repository, frozen, unavailable, confirmAfterKey, onClose, onSent, onUnknown }: Props) {
   const { requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to send this ask");
   const [question, setQuestion] = useState("");
   const [sending, setSending] = useState(false);
@@ -56,17 +58,18 @@ export function AskDialog({ campaignId, role, verifier, selectedEvidence, reposi
   // Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection does not establish whether the ask was
   // sent, so the dialog says so, the page reads the asks again, and Send stays off.
   async function send() {
-    if (working.current || locked || blocked || characters > LIMIT) return;
+    if (working.current || locked || blocked || characters > LIMIT || !access.isAllowed()) return;
     working.current = true;
     setSending(true);
     setResult(null);
+    let token: DirectorCredential | null = null;
     try {
-      const prompted = getOperatorToken() === null;
-      const token = await requestToken();
-      if (!token || current.current === null) return;
+      const prompted = storedCredential() === null;
+      token = await requestToken();
+      if (!token || current.current === null || !access.isAllowed()) return;
       // Role reads can be absent or stale while the key prompt is open. Confirm with fresh reads before the write.
       const reason = prompted && !current.current.frozen ? await confirmAfterKey() : current.current.blocked;
-      if (current.current === null) return;
+      if (current.current === null || !access.isAllowed()) return;
       if (current.current.frozen || reason) {
         setResult(current.current.frozen ? FROZEN_ASK : reason);
         return;
@@ -81,7 +84,7 @@ export function AskDialog({ campaignId, role, verifier, selectedEvidence, reposi
       });
       onSent();
     } catch (error) {
-      if (error instanceof ApiHttpError && error.status === 401) {
+      if (error instanceof ApiHttpError && error.status === 401 && token?.kind === "key") {
         clearStoredToken();
         setResult("The Director key was rejected.");
       } else if (error instanceof ApiHttpError && error.status === 409 && error.code === WARNING_CODE) {
@@ -101,7 +104,7 @@ export function AskDialog({ campaignId, role, verifier, selectedEvidence, reposi
   }
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !sending) onClose(); }}>
+    <Dialog open={access.allowed} onOpenChange={(open) => { if (!open && !sending) onClose(); }}>
       <DialogContent className={MODAL_SIZES.SM}>
         <DialogHeader>
           <DialogTitle>Ask {target}</DialogTitle>
@@ -142,7 +145,7 @@ export function AskDialog({ campaignId, role, verifier, selectedEvidence, reposi
           <Button variant="outline" disabled={sending} onClick={onClose}>Cancel</Button>
           <Button disabled={sending || locked || blocked !== null || (warning !== null && !understood) || characters > LIMIT} onClick={() => void send()}>Send</Button>
         </DialogFooter>
-        {tokenDialog}
+        {access.allowed && tokenDialog}
       </DialogContent>
     </Dialog>
   );

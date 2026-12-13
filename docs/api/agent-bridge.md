@@ -4,15 +4,20 @@ Provider-aware live terminal monitoring for Claude Code, Codex CLI, GitHub Copil
 
 ## Authentication
 
-| Route | Access |
-| --- | --- |
-| `GET /sessions`, `GET /sessions/{target}/preview`, `GET /token?purpose=readonly`, `GET /token?purpose=attachment` | None |
-| `GET /token?purpose=interactive` | Strict Operator token (`X-Synth-City-Operator-Token`, `require_operator`); agent session tokens are never accepted |
-| `WS /sessions/{target}/terminal` | Single-use 30-second token via `Sec-WebSocket-Protocol: deck-terminal.{token}` (plus same-origin check when `Origin` is present) |
-| `POST`/`GET /sessions/{target}/attachments`, `DELETE /sessions/{target}/attachments/{attachment_id}` | Fresh `purpose=attachment` token in `X-Synth-City-Terminal-Token` (plus same-origin check when `Origin` is present) |
-| `POST /sessions/{target}/attachments/{attachment_id}/paste` | Fresh `purpose=attachment` token in `X-Synth-City-Terminal-Token` **and** `require_mail_session_or_operator` (`X-Synth-City-Operator-Token`, or a qualifying connected MCP Mail session bound to that exact live pane) |
-| `POST /sessions` | `require_mail_session_or_operator` — `X-Synth-City-Operator-Token`, or a qualifying connected MCP Mail session (`mail_capability_tokens_required=true`) for a `plain` session using its own provider and repository with no launch overrides (`403 operator_spawn_override_required` otherwise) |
-| `DELETE /sessions/{target}` | Strict Operator token (`X-Synth-City-Operator-Token`, `require_operator`) |
+With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin authority. Listing sessions, the preview, and issuing a read-only or attachment ticket need no credential. An interactive ticket needs Admin authority, and the attachment routes, including the attachment list, need a fresh attachment ticket, as the table shows. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority#agent-bridge).
+
+| Route | Access with sign-in off | Access with sign-in on |
+| --- | --- | --- |
+| `GET /sessions` | None | User |
+| `GET /sessions/{target}/preview` | None; the target must be a discovered session (`404 session_not_found` otherwise) | Admin or the emergency key for any discovered session; a member only for a session bound to a current slot of a team they direct (`403 admin_required` otherwise) |
+| `GET /token?purpose=readonly` | None | Same rule as the preview |
+| `GET /token?purpose=attachment` | None | User or eligible agent |
+| `GET /token?purpose=interactive` | Admin: the Director key; agent session tokens are never accepted | Admin: a signed-in admin or the emergency key |
+| `WS /sessions/{target}/terminal` | Single-use 30-second token via `Sec-WebSocket-Protocol: deck-terminal.{token}` (plus same-origin check when `Origin` is present) | Same, and a member's team binding and Director assignment are checked again at attach |
+| `POST`/`GET /sessions/{target}/attachments`, `DELETE /sessions/{target}/attachments/{attachment_id}` | Fresh `purpose=attachment` token in `X-Synth-City-Terminal-Token` (plus same-origin check when `Origin` is present) | Same |
+| `POST /sessions/{target}/attachments/{attachment_id}/paste` | Fresh `purpose=attachment` token **and** either Admin (the Director key) or a current MCP Mail session bound to that exact live pane | Fresh `purpose=attachment` token **and** either Admin (a signed-in admin or the emergency key) or a current MCP Mail session bound to that exact live pane |
+| `POST /sessions` | Admin (the Director key), or a qualifying connected MCP Mail session (`mail_capability_tokens_required=true`) for a `plain` session using its own provider and repository with no launch overrides (`403 operator_spawn_override_required` otherwise) | Admin (a signed-in admin or the emergency key), or the same restricted MCP Mail session path |
+| `DELETE /sessions/{target}` | Admin: the Director key | Admin: a signed-in admin or the emergency key |
 
 ## Endpoints
 
@@ -69,7 +74,7 @@ The `mail_*` values are a redacted, per-pane projection. A member is included on
 GET /api/v1/agent-bridge/sessions/{target}/preview
 ```
 
-Returns a captured pane preview.
+Returns a captured pane preview. With sign-in on, an admin or the operator key can preview any discovered session. A member can preview only a session bound to a current slot of a team they direct (`403 admin_required` otherwise). An undiscovered target returns `404 session_not_found`.
 
 ### Get Terminal Token
 
@@ -77,7 +82,7 @@ Returns a captured pane preview.
 GET /api/v1/agent-bridge/token?target={target}&purpose=readonly
 ```
 
-Returns a 30-second, single-use token bound to one exact tmux target and purpose. `purpose=readonly` is available for terminal viewing; `purpose=attachment` is used for attachment routes. `purpose=interactive` requires `X-Synth-City-Operator-Token` and permits terminal input only for that target. Agent session tokens do not authorize interactive terminal grants. An attachment or read-only token cannot be upgraded by changing the WebSocket query or sending a mode control frame.
+Returns a 30-second, single-use token bound to one exact tmux target and purpose. `purpose=readonly` is available for terminal viewing, and `purpose=attachment` is used for attachment routes. `purpose=interactive` requires Admin authority: the Director key with sign-in off, or a signed-in admin or the emergency key with sign-in on. With sign-in on, `purpose=readonly` follows the preview rule and `purpose=attachment` needs a signed-in user or an eligible agent. A ticket can be used only for its issued purpose and target.
 
 ### Attach Terminal
 
@@ -91,7 +96,7 @@ Send the issued token as the single WebSocket subprotocol `deck-terminal.{token}
 
 Use image attachments to upload a screenshot or mockup to the Albiex Synth City host, then paste a file-path prompt into a live tmux session.
 
-All attachment endpoints require a fresh token from `GET /api/v1/agent-bridge/token?target={target}&purpose=attachment` in the `X-Synth-City-Terminal-Token` header. The paste endpoint also requires an operator token or a current authenticated Agent Mail MCP session bound to that exact live pane. An attachment token alone cannot send input.
+All attachment endpoints require a fresh token from `GET /api/v1/agent-bridge/token?target={target}&purpose=attachment` in the `X-Synth-City-Terminal-Token` header. Pasting into a terminal also requires Admin authority, including for a session on the caller's own team. A current MCP Mail session can instead paste into its own live bound pane (see below).
 
 ```http
 POST /api/v1/agent-bridge/sessions/{target}/attachments
@@ -132,6 +137,8 @@ X-Synth-City-Terminal-Token: {token}
 
 `submit: true` sends Enter after a short delay. Generated prompt text strips newlines so `submit: false` cannot submit accidentally.
 
+In either sign-in mode, an admin can paste to any target. A current MCP Agent Mail session can paste only into its own live bound pane. The origin and the target-bound attachment ticket are checked first: a mismatched origin returns `403 Invalid origin`, and a missing, expired or mismatched ticket returns `401 Invalid or expired token`. After the ticket is accepted, a session whose ownership check fails for the target returns `403 attachment_target_not_owned`.
+
 When `require_interactive_relay` is `true`, the backend rejects the paste with `409` unless an active websocket relay for that target exists and is currently interactive. The web UI sets this flag so read-only mode is enforced server-side for UI paste actions.
 
 ```http
@@ -155,7 +162,7 @@ Agentic interfaces can use the MCP shim tools:
 - `synth_city_list_bridge_attachments(target)`
 - `synth_city_paste_bridge_attachment(target, attachment_id, submit)`
 
-MCP tools intentionally omit `require_interactive_relay`; MCP callers are trusted agentic callers and may paste into a live tmux target without an attached browser relay. `file_path` is resolved on the MCP host and may point to any image readable by that trusted MCP process; the backend validates the image and copies it into the attachment store before generating the agent-visible prompt.
+The paste tools call the same REST endpoint and follow the paste rules above: the origin and ticket checks come first, and a session that does not own the live target pane receives `403 attachment_target_not_owned`. If paste is refused after upload, the attach tool returns the stored attachment and the error. `file_path` is resolved on the MCP host. The backend validates the image and copies it into the attachment store before generating the agent-visible prompt.
 
 ### Spawn Session
 
@@ -164,7 +171,7 @@ POST /api/v1/agent-bridge/sessions
 X-Synth-City-Operator-Token: {operator_token}
 ```
 
-Requires `X-Synth-City-Operator-Token`, or a qualifying connected MCP Agent Mail session (`X-Synth-City-Session-Token` when `mail_capability_tokens_required=true`) launching a `plain` session for its own provider and repository without launch overrides (other providers, modes, repositories, or overrides return `403 operator_spawn_override_required`).
+Requires Admin authority (the Director key with sign-in off; a signed-in admin or the emergency key with sign-in on). The route names no team, so a team Director assignment does not satisfy it. A qualifying connected MCP Agent Mail session (`X-Synth-City-Session-Token` when `mail_capability_tokens_required=true`) can also launch a `plain` session for its own provider and repository without launch overrides (other providers, modes, repositories, or overrides return `403 operator_spawn_override_required`).
 
 Claude Code example:
 
@@ -245,7 +252,7 @@ DELETE /api/v1/agent-bridge/sessions/{target}?cleanup_worktree={bool}
 X-Synth-City-Operator-Token: {operator_token}
 ```
 
-Requires `X-Synth-City-Operator-Token` (`require_operator`). Kills the tmux session or pane target (pass `cleanup_worktree=true` to also remove an associated worktree).
+Requires admin authority (the Director key, or a signed-in admin when sign-in is on). Kills the tmux session or pane target (pass `cleanup_worktree=true` to also remove an associated worktree).
 
 ## Legacy Route
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, RefreshCw, Send } from 'lucide-react'
 import { toast } from 'sonner'
 import { MarkdownRenderer } from '@/components/shared/MarkdownRenderer'
@@ -15,13 +15,15 @@ import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Textarea } from '@/components/ui/textarea'
 import { MODAL_SIZES } from '@/lib/constants'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { usePermissions } from '@/features/auth/usePermissions'
 import type {
   MailMemberResponse,
   MailMessageResponse,
   MailThreadResponse,
 } from '@/types/agentMail'
 import { SenderLabel } from './SenderLabel'
-import { ackAgentMailRequest, fetchAgentMailThread, replyInAgentMailThread } from './api'
+import { ackAgentMailRequest, canAddressAudience, canAddressMember, fetchAgentMailThread, MAIL_TEAM_REASON, replyInAgentMailThread } from './api'
 import {
   KIND_LABEL,
   formatDateTime,
@@ -81,7 +83,9 @@ export function ThreadDialog({
   onOpenChange,
   onChanged,
 }: ThreadDialogProps) {
-  const [thread, setThread] = useState<MailThreadResponse | null>(null)
+  const permissions = usePermissions()
+  const noticeId = useId()
+  const [loaded, setLoaded] = useState<{ requestedId: number; thread: MailThreadResponse } | null>(null)
   const [loading, setLoading] = useState(false)
   const [replyBody, setReplyBody] = useState('')
   const [saving, setSaving] = useState(false)
@@ -90,7 +94,8 @@ export function ThreadDialog({
     if (!message) return
     setLoading(true)
     try {
-      setThread(await fetchAgentMailThread(message.id))
+      const thread = await fetchAgentMailThread(message.id)
+      setLoaded({ requestedId: message.id, thread })
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Failed to load thread')
     } finally {
@@ -111,7 +116,23 @@ export function ThreadDialog({
     }
   }, [loadThread, open])
 
+  const thread = loaded?.requestedId === message?.id ? loaded?.thread : undefined
   const root = thread?.root
+  const memberIds = [root?.sender_member_id, root?.recipient_member_id].filter(id => id != null)
+  const audienceAllowed = root?.audience_type && root.audience_id
+    ? canAddressAudience(permissions, root.audience_type, root.audience_id, members)
+    : memberIds.length > 0
+  const reason = permissions.whyNot('any_user') ?? (root && permissions.role === 'member' &&
+    (!audienceAllowed || memberIds.some(id => !canAddressMember(permissions, members.find(member => member.id === id))))
+    ? MAIL_TEAM_REASON : null)
+  const latest = useRef({ root, reason, open })
+  useLayoutEffect(() => { latest.current = { root, reason, open } }, [root, reason, open])
+  const aria = reason ? { 'aria-disabled': true as const, 'aria-describedby': noticeId } : undefined
+  const assertCanSend = (id: number) => {
+    const current = latest.current
+    if (!current.open || current.root?.id !== id) throw new Error('The active thread changed.')
+    if (current.reason) throw new Error(current.reason)
+  }
   const ackableRoot =
     root &&
     ((root.kind === 'handoff' && root.request_status === 'pending') ||
@@ -120,10 +141,10 @@ export function ThreadDialog({
       : null
 
   const handleAck = async () => {
-    if (!ackableRoot) return
+    if (!ackableRoot || reason || saving) return
     setSaving(true)
     try {
-      await ackAgentMailRequest(ackableRoot.id)
+      await ackAgentMailRequest(ackableRoot.id, () => assertCanSend(ackableRoot.id))
       await loadThread()
       await onChanged()
       toast.success('Acknowledged')
@@ -136,10 +157,10 @@ export function ThreadDialog({
 
   const handleReply = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!root || !replyBody.trim()) return
+    if (!root || reason || !replyBody.trim() || saving) return
     setSaving(true)
     try {
-      await replyInAgentMailThread(root.id, replyBody)
+      await replyInAgentMailThread(root.id, replyBody, () => assertCanSend(root.id))
       setReplyBody('')
       await loadThread()
       await onChanged()
@@ -188,9 +209,10 @@ export function ThreadDialog({
             </div>
           </ScrollArea>
 
+          <ReadOnlyNotice id={noticeId} reason={reason} />
           {ackableRoot && (
             <div className="flex flex-wrap gap-2 rounded-lg border bg-muted/40 p-3">
-              <Button size="sm" onClick={handleAck} disabled={saving}>
+              <Button size="sm" onClick={handleAck} disabled={saving} {...aria}>
                 <CheckCircle2 className="mr-2 h-4 w-4" />
                 {ackableRoot.kind === 'handoff' ? 'Accept handoff' : 'Acknowledge answer'}
               </Button>
@@ -212,7 +234,7 @@ export function ThreadDialog({
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 Close
               </Button>
-              <Button type="submit" disabled={!replyBody.trim() || saving}>
+              <Button type="submit" disabled={!root || (!reason && !replyBody.trim()) || saving} {...aria}>
                 <Send className="mr-2 h-4 w-4" />
                 Send reply
               </Button>

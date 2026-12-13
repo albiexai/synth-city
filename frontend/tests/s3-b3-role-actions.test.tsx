@@ -1,0 +1,430 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import type { ReactNode } from 'react'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AgentMailPage } from '@/features/agent-mail/AgentMailPage'
+import { actorFetch, resetActorToken } from '@/features/agent-mail/actorAuth'
+import { ExternalActorsPage } from '@/features/agent-mail/ExternalActorsPage'
+import { ThreadDialog } from '@/features/agent-mail/ThreadDialog'
+import { HarnessMailSetup } from '@/features/agent-mail/HarnessMailSetup'
+import { useAgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
+import { setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
+import { PermissionsProvider } from '@/features/auth/usePermissions'
+import { refreshAuth, resetAuthState } from '@/features/auth/useSession'
+import { KillSessionDialog } from '@/features/cc-bridge/KillSessionDialog'
+import { SessionCard } from '@/features/cc-bridge/SessionCard'
+import type { CCSession } from '@/features/cc-bridge/types'
+import { ProtectedRemedies } from '@/features/factory/components/ProtectedRemedies'
+import { RepositorySetupPage } from '@/features/factory/RepositorySetupPage'
+import { RepositoryWorkspaces } from '@/features/factory/components/RepositoryWorkspaces'
+import { CampaignStart } from '@/features/factory/components/campaign/CampaignStart'
+import { CampaignAdjustStart } from '@/features/factory/components/campaign/CampaignAdjustStart'
+import { CampaignFinish } from '@/features/factory/components/campaign/CampaignFinish'
+import { FreezeNow } from '@/features/factory/components/campaign/CampaignFinishing'
+import { CampaignPaceSummary } from '@/features/factory/components/campaign/CampaignPaceSummary'
+import { CampaignRecompute } from '@/features/factory/components/campaign/CampaignRecompute'
+import { endSession, resetRequestTracking } from '@/lib/api'
+import { CREDENTIAL_HEADERS, setUserSession } from '@/lib/authHeaders'
+import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
+import type { MailMemberResponse, MailMessageResponse } from '@/types/agentMail'
+import type { WorkProjection } from '@/types/factory'
+import { fixtureFetch, jsonResponse } from './helpers/factory'
+
+const SESSION = 'synthetic-signed-in-user'
+const ADMIN_NOTICE = 'Only an admin can do this.'
+const TEAM_NOTICE = 'You are not a Director of this team.'
+const MAIL_NOTICE = 'You can address agents only on teams you direct.'
+const WORKSPACE = 'agent-teams/github-scopes/3/workspaces/readiness'
+const START = 'agent-teams/1/campaign/start'
+const FINISH = 'agent-teams/campaigns/12/finish'
+const STARTED = '2026-01-03T00:00:00Z'
+const TEAMS = [{ id: 1, name: 'One' }, { id: 2, name: 'Two' }]
+
+const member = (id: number, name: string, team: number) => ({
+  id, display_name: name, participant_kind: 'team_slot', team_preset_id: team, team_preset_name: TEAMS[team - 1].name,
+  repo_id: 'fixtures/shared', repo_name: 'shared', repo_path: '/fixture', status: 'connected', can_nudge: true,
+  unread_count: 1, pending_count: 0, unseen_pending_count: 0, stale_pending_count: 0, sessions: [],
+}) as MailMemberResponse
+const MEMBERS = [member(10, 'Own agent', 1), member(20, 'Foreign agent', 2)]
+const browserMethods = ['hasPointerCapture', 'scrollIntoView'] as const
+const originals = browserMethods.map(name => Object.getOwnPropertyDescriptor(HTMLElement.prototype, name))
+const thread = (recipient: number): MailMessageResponse => ({
+  id: recipient, kind: 'message', sender_type: 'external_actor', sender_actor_id: 44, sender_name: 'Browser',
+  recipient_member_id: recipient, audience_type: 'member', audience_id: String(recipient),
+  subject: 'Fixture discussion', body_markdown: 'Fixture Mail body',
+  is_stale: false, created_at: STARTED,
+})
+
+beforeEach(() => {
+  sessionStorage.clear()
+  resetActorToken()
+  resetAuthState()
+  resetRequestTracking()
+  Object.defineProperty(HTMLElement.prototype, 'hasPointerCapture', { configurable: true, value: () => false })
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: () => {} })
+})
+afterEach(() => {
+  cleanup()
+  sessionStorage.clear()
+  resetAuthState()
+  vi.unstubAllGlobals()
+  browserMethods.forEach((name, index) => {
+    const original = originals[index]
+    if (original) Object.defineProperty(HTMLElement.prototype, name, original)
+    else Reflect.deleteProperty(HTMLElement.prototype, name)
+  })
+})
+
+function renderPage(page: ReactNode) {
+  return render(<MemoryRouter><PermissionsProvider>{page}</PermissionsProvider></MemoryRouter>)
+}
+
+async function authenticate(
+  role: 'admin' | 'member', directed: number[], handlers: Parameters<typeof fixtureFetch>[0],
+) {
+  const identity = { role, directed }
+  const served = fixtureFetch((path, query, options) => {
+    if (path === 'auth/status') return jsonResponse({ signin_enabled: true, device_flow_enabled: false })
+    if (path === 'auth/me') return jsonResponse({
+      user_id: 1, github_login: 'fixture', display_name: 'Fixture',
+      role: identity.role, credential: 'session', directed_preset_ids: identity.directed,
+    })
+    return handlers(path, query, options)
+  })
+  setUserSession(SESSION)
+  await refreshAuth()
+  return {
+    ...served,
+    changeRole: (role: 'admin' | 'member', directed: number[]) => act(async () => {
+      Object.assign(identity, { role, directed })
+      await refreshAuth()
+    }),
+  }
+}
+
+async function activate(button: HTMLElement) {
+  button.focus()
+  await userEvent.keyboard('{Enter}')
+  fireEvent.click(button)
+  await act(async () => {})
+}
+
+function HarnessSetup() {
+  const setup = useAgentMailSetup()
+  return <HarnessMailSetup providerId="codex-cli" harnessInstalled setup={setup} />
+}
+
+function SnapshotActions() {
+  const action = useTeamAction('team_director', 1)
+  return <>
+    <CampaignRecompute campaignId={12} action={action} />
+    <FreezeNow campaignId={12} views={[]} onRefresh={vi.fn()} action={action} />
+    <CampaignPaceSummary campaignId={12} teamId={1} canAsk data={{ status: 'not_requested', author_role: null, pace_summary: null }}
+      failed={false} onRefresh={vi.fn()} />
+  </>
+}
+
+describe('S3-b3 role actions', () => {
+  it('keeps workspace readiness admin-only and uses a keyless session after promotion', async () => {
+    const { fetch, requests, changeRole } = await authenticate('member', [1], (path) =>
+      path === WORKSPACE ? jsonResponse({ scope_id: 3, workspaces: [], waiting_items: [] }) : jsonResponse({}, 404))
+    setOperatorToken('synthetic-stored-key')
+    renderPage(<RepositoryWorkspaces scopeId={3} />)
+
+    const load = screen.getByRole('button', { name: 'Load workspace status' })
+    expect(load).toHaveAttribute('aria-disabled', 'true')
+    expect(load).toHaveAccessibleDescription(ADMIN_NOTICE)
+    await activate(load)
+    expect(requests.some(request => request.path === WORKSPACE)).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await changeRole('admin', [1])
+    fireEvent.click(load)
+    expect(await screen.findByText('No workspaces are configured.')).toBeVisible()
+    const request = fetch.mock.calls.find(([url]) => String(url).endsWith(WORKSPACE))
+    const headers = new Headers(request?.[1]?.headers)
+    expect(headers.get('X-Synth-City-User-Session')).toBe(SESSION)
+    expect(headers.has('X-Synth-City-Operator-Token')).toBe(false)
+  })
+
+  it('guards campaign start previews across teams and enables an admin after self-add refresh', async () => {
+    const { requests, changeRole } = await authenticate('admin', [], (path) =>
+      path === START ? jsonResponse({ selectors: ['milestone:Fixture'] }) : jsonResponse({}, 404))
+    renderPage(<CampaignStart teams={TEAMS} onStarted={vi.fn()} onRefresh={vi.fn()} />)
+    const start = screen.getByRole('button', { name: 'Start a campaign' })
+    expect(start).toHaveAccessibleDescription(TEAM_NOTICE)
+    expect(screen.getByRole('link', { name: 'Add yourself as a Director' })).toHaveAttribute('href', '/teams/1#directors')
+    await activate(start)
+    expect(requests.some(({ path }) => path === START)).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await changeRole('admin', [1])
+    await userEvent.selectOptions(screen.getByLabelText('Team to start'), '2')
+    await activate(start)
+    expect(requests.some(({ path }) => path.includes('/campaign/start'))).toBe(false)
+    await userEvent.selectOptions(screen.getByLabelText('Team to start'), '1')
+    fireEvent.click(start)
+    expect(await screen.findByRole('dialog', { name: 'Start a campaign' })).toBeVisible()
+    expect(requests.filter(({ path }) => path === START)).toHaveLength(1)
+  })
+
+  it('suppresses finish previews and start adjustments outside the current Director scope', async () => {
+    const { requests, changeRole } = await authenticate('member', [2], (path) =>
+      path === FINISH ? jsonResponse({ status: 'active', open_issues: [], design_blockers: [] }) : jsonResponse({}, 404))
+    renderPage(<>
+      <CampaignFinish teamId={1} campaignId={12} onRefresh={vi.fn()} />
+      <CampaignAdjustStart teamId={1} startedAt={STARTED} onChanged={vi.fn()} />
+    </>)
+    for (const name of ['Finish campaign…', 'Adjust start']) {
+      const button = screen.getByRole('button', { name })
+      expect(button).toHaveAccessibleDescription(TEAM_NOTICE)
+      await activate(button)
+    }
+    expect(requests.some(({ path }) => path === FINISH || path === START)).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+
+    await changeRole('member', [1])
+    fireEvent.click(screen.getByRole('button', { name: 'Finish campaign…' }))
+    const dialog = await screen.findByRole('alertdialog')
+    await changeRole('member', [2])
+    expect(dialog).not.toBeInTheDocument()
+    expect(requests.filter(({ path }) => path === FINISH).map(({ method }) => method)).toEqual(['GET'])
+  })
+
+  it('blocks work recovery on a foreign team before confirmation or credential entry', async () => {
+    const { requests } = await authenticate('member', [2], () => jsonResponse({}, 404))
+    const work = {
+      item: { id: 12, issue_number: 84 }, team: TEAMS[0],
+      actions: [{ name: 'retry', state: 'eligible', required_actor: 'Director' }],
+    } as WorkProjection
+    renderPage(<ProtectedRemedies work={work} refresh={vi.fn()} />)
+    const retry = screen.getByRole('button', { name: 'Retry issue' })
+    expect(retry).toHaveAccessibleDescription(TEAM_NOTICE)
+    await activate(retry)
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(requests.some(({ method }) => method === 'POST')).toBe(false)
+  })
+
+  it('guards freeze, recompute and pace actions for an undirected campaign', async () => {
+    const { requests } = await authenticate('admin', [2], () => jsonResponse({}, 404))
+    renderPage(<SnapshotActions />)
+    for (const name of ['Freeze now…', 'Recompute…', 'Ask']) {
+      const button = screen.getByRole('button', { name })
+      expect(button).toHaveAttribute('aria-disabled', 'true')
+      await activate(button)
+    }
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(requests.some(({ method }) => method === 'POST')).toBe(false)
+  })
+
+  it('keeps the repository setup draft visible and skips the admin preflight for a member Director', async () => {
+    const { requests } = await authenticate('member', [1], () => jsonResponse({ presets: [] }))
+    renderPage(<RepositorySetupPage />)
+    for (const [label, value] of [
+      ['Repository owner', 'fixture'], ['Repository name', 'project'], ['Primary checkout path', '/fixture'],
+      ['Dispatch label', 'ready'], ['Design label', 'design'], ['Base branch', 'origin/release/fixture'],
+    ]) {
+      fireEvent.change(screen.getByLabelText(new RegExp(`^${label}`, 'i')), { target: { value } })
+    }
+    const check = screen.getByRole('button', { name: 'Check access and labels' })
+    expect(check).not.toBeDisabled()
+    expect(check).toHaveAccessibleDescription(ADMIN_NOTICE)
+    await activate(check)
+    expect(requests.some(({ path }) => path === 'factory/setup-preflight')).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('suppresses automatic external-actor reads and prompts for members', async () => {
+    const { requests } = await authenticate('member', [1], () => jsonResponse({}, 404))
+    renderPage(<ExternalActorsPage />)
+    const load = screen.getByRole('button', { name: 'Load external actors' })
+    expect(load).toHaveAccessibleDescription(ADMIN_NOTICE)
+    await activate(load)
+    expect(requests.some(({ path }) => path.startsWith('external/agent-mail/'))).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('leaves the Mail setup panel readable while skipping installation reads for members', async () => {
+    const { requests } = await authenticate('member', [1], () => jsonResponse({ director_key_configured: true }))
+    renderPage(<HarnessSetup />)
+    expect(within(screen.getByRole('region', { name: 'Agent Mail' })).getByText(ADMIN_NOTICE)).toBeVisible()
+    await act(async () => {})
+    expect(requests.some(({ path }) => path.startsWith('agent-mail/install/'))).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('keeps canonical pane termination enabled for members and shows the backend refusal', async () => {
+    const { fetch, requests } = await authenticate('member', [1], () => jsonResponse({ detail: 'admin_required' }, 403))
+    const session = { tmux_target: 'fixture:0.0', session_name: 'fixture' } as CCSession
+    renderPage(<KillSessionDialog open session={session} isWorktreeSession={false}
+      onOpenChange={vi.fn()} onKilled={vi.fn()} />)
+    const button = screen.getByRole('button', { name: 'Kill' })
+    expect(button).not.toHaveAttribute('aria-disabled')
+    fireEvent.click(button)
+    await waitFor(() => expect(requests.some(({ path, method }) => path === 'agent-bridge/sessions/fixture' && method === 'DELETE')).toBe(true))
+    expect(await screen.findByText(/admin/i, { selector: 'p.text-destructive' })).toBeVisible()
+    const headers = new Headers(fetch.mock.calls.find(([, init]) => init?.method === 'DELETE')?.[1]?.headers)
+    expect(headers.get('X-Synth-City-User-Session')).toBe(SESSION)
+    expect(headers.has('X-Synth-City-Operator-Token')).toBe(false)
+  })
+
+  it('shows a bound session while preventing member wake audit and writes', async () => {
+    const { requests } = await authenticate('member', [1], () => jsonResponse({ attempts: [] }))
+    const session = {
+      cwd: '/fixture', session_name: 'fixture', tmux_target: 'fixture:0.0', team_preset_id: 1,
+      mail_member_id: 10, mail_mcp_session_id: 11, mail_wake_enabled: false,
+    } as CCSession
+    renderPage(<SessionCard session={session} gridPosition={null} onClick={vi.fn()} onRefresh={vi.fn()} onKill={vi.fn()} />)
+    await userEvent.click(screen.getByText('Technical details'))
+    await userEvent.click(screen.getByRole('button', { name: 'Wake details' }))
+    const toggle = screen.getByRole('checkbox', { name: 'Enable wake participation for 11' })
+    expect(toggle).toHaveAccessibleDescription(ADMIN_NOTICE)
+    await activate(toggle)
+    expect(toggle).not.toBeChecked()
+    expect(requests.some(({ path }) => path.startsWith('agent-mail/'))).toBe(false)
+  })
+})
+
+describe('S3-b3 Mail recipients and credentials', () => {
+  const actorEndpoint = 'external/agent-mail/actors'
+  const mailEndpoint = 'external/agent-mail/messages'
+  const nextSession = 'synthetic-second-session'
+
+  it('provisions separately after sign-out and keeps only the tab key across identities', async () => {
+    const sent: { path: string; credentials: string[]; key?: string }[] = []
+    fixtureFetch((path, _query, init) => {
+      const headers = new Headers(init?.headers)
+      const credentials = CREDENTIAL_HEADERS.flatMap(name => {
+        const value = headers.get(name)
+        return value ? [value] : []
+      })
+      if (path === actorEndpoint) {
+        const key = JSON.parse(String(init?.body)).actor_key as string
+        sent.push({ path, credentials, key })
+        return jsonResponse({ token: credentials[0] === SESSION ? 'actor-first' : 'actor-second' })
+      }
+      sent.push({ path, credentials })
+      return jsonResponse({})
+    })
+    sessionStorage.setItem(PRODUCT_STORAGE_KEYS.actorToken, 'synthetic-persisted-bearer')
+    setOperatorToken('synthetic-stored-key')
+    setUserSession(SESSION)
+    await actorFetch(mailEndpoint, { method: 'POST' })
+    await actorFetch(mailEndpoint, { method: 'POST' })
+    await endSession(async () => new Response(null, { status: 204 }))
+    setUserSession(nextSession)
+    await actorFetch(mailEndpoint, { method: 'POST' })
+
+    expect(sent.map(({ path, credentials }) => [path, credentials])).toEqual([
+      [actorEndpoint, [SESSION]],
+      [mailEndpoint, ['Bearer actor-first']],
+      [mailEndpoint, ['Bearer actor-first']],
+      [actorEndpoint, [nextSession]],
+      [mailEndpoint, ['Bearer actor-second']],
+    ])
+    expect(sent[0].key).toBeTruthy()
+    expect(sent[3].key).toBe(sent[0].key)
+    expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.actorToken)).toBeNull()
+  })
+
+  it('discards late provisioning after the browser account changes', async () => {
+    let finish!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { finish = resolve })
+    const { fetch, requests } = fixtureFetch((path, _query, init) => {
+      if (path !== actorEndpoint) return jsonResponse({})
+      const session = new Headers(init?.headers).get('X-Synth-City-User-Session')
+      return session === SESSION ? pending : jsonResponse({ token: 'actor-current' })
+    })
+    setUserSession(SESSION)
+    const old = expect(actorFetch(mailEndpoint, { method: 'POST' })).rejects.toThrow('The signed-in session changed.')
+    await waitFor(() => expect(requests.some(r => r.path === actorEndpoint)).toBe(true))
+    setUserSession(nextSession)
+    await actorFetch(mailEndpoint, { method: 'POST' })
+    finish(jsonResponse({ token: 'actor-obsolete' }))
+    await old
+    await actorFetch(mailEndpoint, { method: 'POST' })
+
+    const deliveries = fetch.mock.calls.filter(([url]) => String(url).endsWith(mailEndpoint))
+    expect(deliveries.map(([, init]) => new Headers(init?.headers).get('Authorization'))).toEqual([
+      'Bearer actor-current', 'Bearer actor-current',
+    ])
+    expect(requests.filter(r => r.path === actorEndpoint)).toHaveLength(2)
+    expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.actorToken)).toBeNull()
+  })
+
+  it('keeps both teams readable but filters Compose targets and blocks a stale actor send after provisioning', async () => {
+    let releaseActor!: () => void
+    const provision = new Promise<Response>((resolve) => {
+      releaseActor = () => resolve(jsonResponse({ token: 'synthetic-mail-actor' }))
+    })
+    const { fetch, requests, changeRole } = await authenticate('member', [1], (path) => {
+      if (path === 'agent-mail/authentication-status') return jsonResponse({ director_key_configured: true })
+      if (path === 'agent-mail/team') return jsonResponse({ members: MEMBERS })
+      if (path === 'agent-mail/messages') return jsonResponse([])
+      if (path === 'external/agent-mail/actors') return provision
+      return jsonResponse({}, 403)
+    })
+    setOperatorToken('synthetic-stored-key')
+    renderPage(<AgentMailPage />)
+    await screen.findByText('Own agent')
+    expect(screen.getByText('Foreign agent')).toBeVisible()
+    expect(requests.some(({ path }) => path === 'agent-mail/install/status')).toBe(false)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Write a message' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Compose Agent Mail' })
+    const [kind] = within(dialog).getAllByRole('combobox')
+    const target = () => within(dialog).getAllByRole('combobox')[1]
+    await user.click(kind)
+    await user.click(screen.getByRole('option', { name: 'Broadcast' }))
+    await user.click(target())
+    expect(screen.getByRole('option', { name: 'One (team preset)' })).toBeVisible()
+    expect(screen.queryByRole('option', { name: /Two|repository/ })).toBeNull()
+    await user.keyboard('{Escape}')
+    await user.click(kind)
+    await user.click(screen.getByRole('option', { name: 'Message' }))
+    await user.click(target())
+    expect(screen.queryByRole('option', { name: /Foreign agent/ })).toBeNull()
+    await user.click(screen.getByRole('option', { name: /Own agent/ }))
+    await user.type(within(dialog).getByLabelText('Body'), 'Synthetic note')
+    const button = within(dialog).getByRole('button', { name: 'Send' })
+    await user.click(button)
+    await waitFor(() => expect(requests.some(({ path }) => path === 'external/agent-mail/actors')).toBe(true))
+    const headers = new Headers(fetch.mock.calls.find(([url]) => String(url).endsWith('/external/agent-mail/actors'))?.[1]?.headers)
+    expect(headers.get('X-Synth-City-User-Session')).toBe(SESSION)
+    expect(headers.has('X-Synth-City-Operator-Token')).toBe(false)
+    await changeRole('member', [2])
+    await act(async () => { releaseActor() })
+    expect(button).toHaveAccessibleDescription(MAIL_NOTICE)
+    expect(requests.some(({ path }) => path === 'external/agent-mail/messages')).toBe(false)
+    fireEvent.submit(button.closest('form')!)
+    expect(requests.some(({ path }) => path === 'external/agent-mail/messages')).toBe(false)
+  })
+
+  it('keeps a foreign thread readable and makes reply a no-op until it is in scope', async () => {
+    const root = thread(20)
+    const { fetch, requests, changeRole } = await authenticate('member', [1], (path) => {
+      if (path === 'agent-mail/messages/20/thread') return jsonResponse({ root, replies: [] })
+      if (path === 'external/agent-mail/actors') return jsonResponse({ token: 'synthetic-actor' })
+      if (path.endsWith('/threads/20/replies')) return jsonResponse({ message: root })
+      return jsonResponse({}, 404)
+    })
+    renderPage(<ThreadDialog message={root} members={MEMBERS} open onOpenChange={vi.fn()} onChanged={vi.fn()} />)
+    expect(await screen.findByText('Fixture Mail body')).toBeVisible()
+    const button = screen.getByRole('button', { name: 'Send reply' })
+    expect(button).toHaveAccessibleDescription(MAIL_NOTICE)
+    await userEvent.type(screen.getByRole('textbox', { name: 'Reply' }), 'Synthetic reply')
+    await activate(button)
+    fireEvent.submit(button.closest('form')!)
+    expect(requests.some(({ method }) => method === 'POST')).toBe(false)
+    await changeRole('member', [2])
+    fireEvent.click(button)
+    await waitFor(() => expect(requests.some(({ path }) => path.endsWith('/threads/20/replies'))).toBe(true))
+    const headers = new Headers(fetch.mock.calls.find(([url]) => String(url).endsWith('/threads/20/replies'))?.[1]?.headers)
+    expect(headers.get('Authorization')).toBe('Bearer synthetic-actor')
+    expect(headers.has('X-Synth-City-User-Session')).toBe(false)
+    expect(headers.has('X-Synth-City-Operator-Token')).toBe(false)
+  })
+})

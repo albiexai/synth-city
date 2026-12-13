@@ -12,7 +12,7 @@ import { BackupList } from "./BackupList";
 import { BackupWizard } from "./BackupWizard";
 import { RestoreWizard } from "./RestoreWizard";
 import { RefreshButton } from "@/components/shared/RefreshButton";
-import { apiClient, buildEndpoint } from "@/lib/api";
+import { apiClient, apiDownload, buildEndpoint } from "@/lib/api";
 import { useProjectContext } from "@/contexts/ProjectContext";
 import { useProviderContext } from "@/contexts/ProviderContext";
 import { toast } from "sonner";
@@ -100,16 +100,10 @@ export function BackupPage() {
 
   const handleDownload = async (backup: Backup) => {
     try {
-      // Create a download link
-      const link = document.createElement("a");
-      link.href = `/api/v1/backup/${backup.id}/download`; // Keep full path for direct link
-      link.download = `${backup.name}.zip`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      await apiDownload(`backup/${backup.id}/download`, `${backup.name}.zip`);
       toast.success("Download started");
-    } catch {
-      toast.error("Failed to download backup");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to download backup");
     }
   };
 

@@ -9,7 +9,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Update
 
@@ -3620,9 +3620,15 @@ async def _case_member_metadata_changes_require_the_director(auth_client, db, mo
     owner = await member(db, "metadata-owner")
     session = await session_headers(db, owner)
     endpoint = f"/api/v1/agent-mail/members/{owner.id}"
-    for headers in ({}, {"X-Synth-City-Operator-Token": "wrong"}, session):
+    for headers, expected_status in (
+        ({}, 401),
+        ({"X-Synth-City-Operator-Token": "wrong"}, 401),
+        (session, 403),
+    ):
         response = await auth_client.patch(endpoint, headers=headers, json={"display_name": "Updated owner"})
-        assert response.status_code == 401
+        assert response.status_code == expected_status
+        if expected_status == 403:
+            assert response.json()["detail"]["code"] == "director_action_not_via_mail"
         await db.refresh(owner)
         assert owner.display_name == "metadata-owner"
     response = await auth_client.patch(endpoint, headers=DIRECTOR_HEADERS, json={"display_name": "Updated owner"})
@@ -3711,11 +3717,26 @@ async def test_actor_replies_apply_the_same_thread_gate_as_reads(auth_client, db
         audience_id=str(preset.id), payload={"supervisor_actor_id": actor_id}, body_markdown="Addressed thread")
     db.add(addressed)
     await db.commit()
-    assert (await auth_client.get(f"/api/v1/external/agent-mail/threads/{addressed.id}", headers=auth)).status_code == 200
-    response = await auth_client.post(f"/api/v1/external/agent-mail/threads/{addressed.id}/replies", headers=auth,
-                                 json={"body_markdown": "Addressed reply"})
+    addressed_id, sender_id, preset_id = addressed.id, sender.id, preset.id
+    thread_path = f"/api/v1/external/agent-mail/threads/{addressed_id}"
+    assert (await auth_client.get(thread_path, headers=auth)).status_code == 200
+    reply_path = f"{thread_path}/replies"
+    receipt_count = select(func.count()).select_from(MailReceipt)
+    before_receipts = await db.scalar(receipt_count)
+    refused = await auth_client.post(reply_path, headers=auth, json={"body_markdown": "Addressed reply"})
+    assert refused.status_code == 403
+    assert refused.json() == {"detail": "supervisor_actor_not_bound"}
+    assert await db.scalar(select(MailMessage.id).where(MailMessage.thread_root_id == addressed_id)) is None
+    assert await db.scalar(receipt_count) == before_receipts
+
+    await db.refresh(sender)
+    sender.team_preset_id = preset_id
+    await db.commit()
+    response = await auth_client.post(reply_path, headers=auth, json={"body_markdown": "Addressed reply"})
     assert response.status_code == 200
-    assert response.json()["message"]["sender_actor_id"] == actor_id
+    reply = response.json()["message"]
+    assert reply["sender_actor_id"] == actor_id
+    assert await db.scalar(select(MailReceipt.member_id).where(MailReceipt.message_id == reply["id"])) == sender_id
 
 
 @pytest.mark.invariant

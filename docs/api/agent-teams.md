@@ -11,30 +11,39 @@ Naive confirmation values keep their existing UTC meaning. Stale instants still 
 
 ## Authorization
 
-"Operator token" means the `X-Synth-City-Operator-Token` header. "Mail session" means an authenticated `X-Synth-City-Session-Token`.
+When GitHub sign-in is configured, send the signed-in user session in `X-Synth-City-User-Session`. The table uses **User** for any signed-in factory user, **Admin** for a factory admin, and **Team Director** for a Director of the target team. A valid emergency operator key in `X-Synth-City-Operator-Token` can act as the bootstrap admin across teams. A signed-in admin needs a team assignment for Director actions, with the add-Director exception below.
 
-- A route marked **Operator token** accepts only the operator token. A session token never opens it. Without a configured backend operator token the route returns 503 `operator_token_unconfigured`; a missing or wrong header returns 401 `operator_token_required` or `operator_token_invalid`.
-- A **Director action** requires the operator token through the UI or operator API. A current Mail session receives 403 `director_action_not_via_mail`, even without an operator header. The API audits the refusal with `via = mail_tool`. Routes with typed confirmation require the exact action or setting name in `confirm`.
-- A route that accepts both principals authenticates a non-empty session header first, also when both headers are sent. With no session header, or an empty one, it requires the operator token.
-- A Mail session qualifies only when the backend enforces Agent Mail capability tokens (`mail_capability_tokens_required=true`), the session comes from MCP, and its mailbox is connected.
+With sign-in off, the reads in this table keep their legacy access without a user session. User, Admin, and Team Director writes use the operator key. The eligible Mail paths for planning and retry remain available in either mode.
 
-| Route | Access |
+A current Agent Mail session uses `X-Synth-City-Session-Token`. With sign-in on, the preset list and team summary also accept a current team-bound Mail session or a bearer credential for an external actor bound as the team's Supervisor. For either agent credential, the preset list is filtered to the caller's team or teams. The agent must have access to the team named by `preset_id`. Each supplied `scope_id` or `work_item_id` in the summary request must resolve to that same team.
+
+Current Mail sessions sent to a human-only write receive 403 `director_action_not_via_mail`, recorded with `via = mail_tool`. Where an action requires typed confirmation, send the exact action or setting name in `confirm`.
+
+| Route | Access with sign-in configured |
 | --- | --- |
-| GET `/api/v1/agent-teams/presets/{preset_id}/summary` | None |
-| GET `/api/v1/agent-teams/presets`, GET `/api/v1/agent-teams/presets/{preset_id}`, GET `/api/v1/agent-teams/presets/{preset_id}/activity`, GET `/api/v1/agent-teams/presets/{preset_id}/github-scopes` | None |
-| POST `/api/v1/agent-teams/presets`, `/api/v1/agent-teams/presets/from-agent-mail`, `/api/v1/agent-teams/presets/from-agent-bridge`, `/api/v1/agent-teams/presets/{preset_id}/duplicate` | Director action |
-| PATCH `/api/v1/agent-teams/presets/{preset_id}` | Director action for campaign metadata and enabling autonomy. Operator token for other writes. |
-| DELETE `/api/v1/agent-teams/presets/{preset_id}`, PUT `/api/v1/agent-teams/presets/{preset_id}/leader`, PUT `/api/v1/agent-teams/presets/{preset_id}/supervisor` | Director action |
-| POST `/api/v1/agent-teams/presets/{preset_id}/slots`, PATCH and DELETE `/api/v1/agent-teams/slots/{slot_id}`, POST `/api/v1/agent-teams/presets/{preset_id}/slots/reorder` | Director action |
-| POST `/api/v1/agent-teams/presets/{preset_id}/github-scopes`, PATCH `/api/v1/agent-teams/github-scopes/{scope_id}` and its `/continuation-policy` and `/delivery-policy` routes, PUT `/api/v1/agent-teams/presets/{preset_id}/dispatch-pause` | Director action |
-| PATCH `/api/v1/agent-teams/github-work-items/{item_id}/delivery-policy`, PUT `/api/v1/agent-teams/github-work-items/{work_item_id}/difficulty` | Director action |
-| GET `/api/v1/agent-teams/presets/{preset_id}/supervisor`, `/presets/{preset_id}/work-settings`, `/github-scopes/{scope_id}/settings`, `/github-scopes/{scope_id}/workspaces*`, `/github-scopes/{scope_id}/activation-readiness`, `/github-recovery-gate`, `/configuration-observation`, DELETE `/github-scopes/{scope_id}` | Operator token |
-| POST `/api/v1/agent-teams/presets/{preset_id}/plan-launch`, `/presets/{preset_id}/launch/plan` | Operator token, or a qualifying Mail session |
-| POST `/api/v1/agent-teams/presets/{preset_id}/launch` | Director action |
-| POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Operator token, or the qualifying Mail session of the team's current enabled Leader slot |
-| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-amendments`, `/revision-reviews`, `/revision-reviews/{review_id}/withdraw`, `/head-reviews`, `/submitted-revision/end`, `/submitted-revision/settle-accepted`, `/leader-recovery/{cancel-revision|finalize-merged/preview|finalize-merged|release-workspace|end-stopped}`, `GET .../review-binding`, `GET .../leader-recovery/release-workspace/context`, `GET .../remaining-work-context` | Qualifying Mail session (`X-Synth-City-Session-Token`) with slot/role checks |
+| GET `/api/v1/agent-teams/presets`, GET `/api/v1/agent-teams/presets/{preset_id}/summary` | User or eligible agent, subject to the team checks above |
+| GET `/api/v1/agent-teams/presets/{preset_id}`, GET `/api/v1/agent-teams/presets/{preset_id}/activity`, GET `/api/v1/agent-teams/presets/{preset_id}/directors`, GET `/api/v1/agent-teams/presets/{preset_id}/github-scopes` | User |
+| POST `/api/v1/agent-teams/presets/{preset_id}/directors` | Team Director or Admin |
+| DELETE `/api/v1/agent-teams/presets/{preset_id}/directors/{user_id}` | Team Director |
+| POST `/api/v1/agent-teams/presets`, POST `/api/v1/agent-teams/presets/from-agent-mail`, POST `/api/v1/agent-teams/presets/from-agent-bridge`, POST `/api/v1/agent-teams/presets/{preset_id}/duplicate` | User |
+| DELETE `/api/v1/agent-teams/presets/{preset_id}` | Admin |
+| PATCH `/api/v1/agent-teams/presets/{preset_id}`, PUT `/api/v1/agent-teams/presets/{preset_id}/leader`, PUT `/api/v1/agent-teams/presets/{preset_id}/supervisor` | Team Director |
+| POST `/api/v1/agent-teams/presets/{preset_id}/slots`, PATCH `/api/v1/agent-teams/slots/{slot_id}`, DELETE `/api/v1/agent-teams/slots/{slot_id}`, POST `/api/v1/agent-teams/presets/{preset_id}/slots/reorder` | Team Director |
+| POST `/api/v1/agent-teams/presets/{preset_id}/github-scopes`, PATCH `/api/v1/agent-teams/github-scopes/{scope_id}` and PATCH `/api/v1/agent-teams/github-scopes/{scope_id}/continuation-policy` and PATCH `/api/v1/agent-teams/github-scopes/{scope_id}/delivery-policy` | Team Director |
+| PATCH `/api/v1/agent-teams/github-work-items/{item_id}/delivery-policy` | Team Director |
+| POST `/api/v1/agent-teams/presets/{preset_id}/plan-launch` or POST `/api/v1/agent-teams/presets/{preset_id}/launch/plan` | Team Director or qualifying Mail session |
+| POST `/api/v1/agent-teams/presets/{preset_id}/launch` | Team Director |
+| POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Team Director or the qualifying Mail session of the target team's current enabled Leader |
+| PUT `/api/v1/agent-teams/presets/{preset_id}/dispatch-pause`, DELETE `/api/v1/agent-teams/github-scopes/{scope_id}` | Team Director |
+| PUT `/api/v1/agent-teams/github-work-items/{work_item_id}/difficulty` | Team Director |
+| GET `/api/v1/agent-teams/presets/{preset_id}/supervisor`, GET `/api/v1/agent-teams/presets/{preset_id}/work-settings`, GET `/api/v1/agent-teams/github-scopes/{scope_id}/workspaces`, GET `/api/v1/agent-teams/github-scopes/{scope_id}/workspaces/readiness`, GET `/api/v1/agent-teams/github-scopes/{scope_id}/activation-readiness`, GET `/api/v1/agent-teams/github-recovery-gate`, GET `/api/v1/agent-teams/configuration-observation` | Admin |
+| GET `/api/v1/agent-teams/github-scopes/{scope_id}/settings`, GET `/api/v1/agent-teams/github-recovery-gate/active` | User |
+| POST `/api/v1/agent-teams/github-work-items/{item_id}/scope-amendments`, `/revision-reviews`, `/revision-reviews/{review_id}/withdraw`, `/head-reviews`, `/submitted-revision/end`, `/submitted-revision/settle-accepted`, `/leader-recovery/{cancel-revision\|finalize-merged/preview\|finalize-merged\|release-workspace\|end-stopped}` | Mail agent (`X-Synth-City-Session-Token`) with slot and role checks |
+| GET `/api/v1/agent-teams/github-work-items/{item_id}/review-binding`, GET `.../leader-recovery/release-workspace/context`, GET `.../remaining-work-context` | User or eligible agent |
 
-A Mail session can prepare a launch plan without overrides. Requests with prompt or path overrides, disabled slots, forced respawn, adoption of unbound sessions, or skipped confirmation return 403 `operator_launch_override_required`. For planning, a session that does not qualify returns 403 `authenticated_mcp_session_required`. For retry, a session that does not qualify or is not the current Leader returns 403 `current_leader_required`.
+For planning and retry, a qualifying Mail session comes from MCP, has a connected mailbox, and requires `mail_capability_tokens_required=true`. A qualifying Mail session can prepare a launch plan without overrides. Prompt or path overrides, disabled slots, forced respawn, adoption of unbound sessions, and skipping confirmation require the human credential path. Mail requests for those options return 403 `operator_launch_override_required`. Planning returns 403 `authenticated_mcp_session_required` for a Mail session that fails the qualification checks. Retry returns 403 `current_leader_required` when the Mail session fails those checks or lacks the current Leader binding.
+
+See the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination) for the full Teams and factory coordination route list.
 
 ## Presets
 
@@ -130,6 +139,16 @@ POST /api/v1/agent-teams/presets/{preset_id}/duplicate
 DELETE /api/v1/agent-teams/presets/{preset_id}
 ```
 
+### Team Directors
+
+`GET /api/v1/agent-teams/presets/{preset_id}/directors` returns `created_by_user_id` and a `directors` list. Each assignment has `user_id`, `display_name`, `added_at`, and `added_by_user_id`.
+
+`POST /api/v1/agent-teams/presets/{preset_id}/directors` takes `{"user_id": 42}` and returns the assignment with 201. An admin can add themselves as a Director of any team.
+
+`DELETE /api/v1/agent-teams/presets/{preset_id}/directors/{user_id}` returns 204 on success. Removing the last Director returns 409 `last_team_director`. An acting user without the required directorship receives 403 `not_team_director`.
+
+See [Users and team Directors](/guide/users-and-team-directors) for the role rules and terminal authority.
+
 ### Set Leader
 
 ```http
@@ -145,16 +164,16 @@ PUT /api/v1/agent-teams/presets/{preset_id}/leader
 }
 ```
 
-Sets the team's explicit `leader_slot_id`. It needs the operator token. `expected_leader_slot_id` (nullable) and `expected_updated_at` must match the current team; `reason` has 1–500 characters. An absent team returns 404 `{"code": "team_not_found"}`. A stale expectation or a guard refusal returns 409 with its `code` and records a rejected audit event; the Leader stays unchanged. Slot order and Role text never select the Leader.
+Sets the team's explicit `leader_slot_id`. It uses the Team Director access described in [Authorization](#authorization). `expected_leader_slot_id` (nullable) and `expected_updated_at` must match the current team; `reason` has 1–500 characters. An absent team returns 404 `{"code": "team_not_found"}`. A stale expectation or a guard refusal returns 409 with its `code` and records a rejected audit event; the Leader stays unchanged. Slot order and Role text never select the Leader.
 
 ### Supervisor Binding, Dispatch Pause, and Team Work Settings
 
 | Method and path | Access | Behavior |
 | --- | --- | --- |
-| `GET /api/v1/agent-teams/presets/{preset_id}/supervisor` | Operator token | Returns `SupervisorReportObservation` for the team's bound external Supervisor actor |
-| `PUT /api/v1/agent-teams/presets/{preset_id}/supervisor` | Director action | Binds or clears (`actor_id`: positive int or `null`) the team's Supervisor with optional `grace_seconds` (`>= 1`) and optional paired compare-and-set fields `expected_binding_version` + `expected_team_context_key` (`409` on mismatch; `extra="forbid"`) |
-| `PUT /api/v1/agent-teams/presets/{preset_id}/dispatch-pause` | Director action | Pauses or resumes team dispatch (`{"paused": bool, "reason": "..."}`, `reason` 1–500 chars, strict typing, `extra="forbid"`) |
-| `GET /api/v1/agent-teams/presets/{preset_id}/work-settings` | Operator token | Returns `overrides`, server `defaults`, attributed `history` (`limit` 1–100 default `25`, optional `before_id`), and `next_before_id` for the 7 team-level timing/summary settings |
+| `GET /api/v1/agent-teams/presets/{preset_id}/supervisor` | Admin (the operator key with sign-in off) | Returns `SupervisorReportObservation` for the team's bound external Supervisor actor |
+| `PUT /api/v1/agent-teams/presets/{preset_id}/supervisor` | Team Director (the operator key with sign-in off) | Binds or clears (`actor_id`: positive int or `null`) the team's Supervisor with optional `grace_seconds` (`>= 1`) and optional paired compare-and-set fields `expected_binding_version` + `expected_team_context_key` (`409` on mismatch; `extra="forbid"`) |
+| `PUT /api/v1/agent-teams/presets/{preset_id}/dispatch-pause` | Team Director (the operator key with sign-in off) | Pauses or resumes team dispatch (`{"paused": bool, "reason": "..."}`, `reason` 1–500 chars, strict typing, `extra="forbid"`) |
+| `GET /api/v1/agent-teams/presets/{preset_id}/work-settings` | Admin (the operator key with sign-in off) | Returns `overrides`, server `defaults`, attributed `history` (`limit` 1–100 default `25`, optional `before_id`), and `next_before_id` for the 7 team-level timing/summary settings |
 
 ## Slots
 
@@ -414,7 +433,7 @@ After launch, agents register through Agent Mail and receive team-slot role and 
 
 ## Operator delivery policy and maintenance routes
 
-These routes need the operator token. They are generic references; IDs in paths are placeholders. They grant no authority beyond each route's own checks and do not restart work, acknowledge Mail, reset budgets, merge or accept a milestone.
+With sign-in on, updating delivery policy requires a Director of the target team, and reading delivery policy history requires a factory admin. The operator key also works on those routes and is required with sign-in off. See the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination) for the other maintenance routes. IDs in paths are placeholders. They grant no authority beyond each route's own checks and do not restart work, acknowledge Mail, reset budgets, merge or accept a milestone.
 
 ### Delivery policy
 
@@ -548,7 +567,7 @@ The current Leader (who must differ from the owner, with no active pause or HOLD
 
 Each route calls the underlying operator service, keeping every operator guard plus the Leader, non-owner, no-pause/HOLD, and bound-Supervisor checks.
 
-Every mutating request carries an `operation_id`. Replaying the same request never repeats the action; a different request under the same ID is refused as `operation_conflict`. One notice per action goes to the bound Supervisor, from the Leader's own member identity, with a stable key. If the action committed but the notice failed, the response is `recovery_notice_failed` (502), the failure is recorded, and repeating the same request sends only the notice. Policy changes, limit raises, approval, merge, and dirty or unknown-state releases remain operator-only.
+Every mutating request carries an `operation_id`. Replaying the same request never repeats the action; a different request under the same ID is refused as `operation_conflict`. One notice per action goes to the bound Supervisor, from the Leader's own member identity, with a stable key. If the action committed but the notice failed, the response is `recovery_notice_failed` (502), the failure is recorded, and repeating the same request sends only the notice. Policy changes, limit raises, approval, merge, and dirty or unknown-state releases remain on the human credential path (the operator key with sign-in off; a Team Director or admin with sign-in on).
 
 A refused cancel or finalize that committed nothing frees its `operation_id` for a corrected request. A workspace release commits an execution marker (`claimed:r2` → `executing:<attempt>` → `done:<attempt>`) before any external credential revocation starts; once the revoker may have run, the ID stays bound to the exact request (a different request returns `operation_conflict` and a retry returns `already_released` once `done`).
 
@@ -589,47 +608,47 @@ With `merge_policy` set to `auto`, a code item merges automatically only when th
 
 ### Activation, workspace, coordination and recovery routes
 
-These routes need the operator token, unless a row says otherwise.
+With sign-in on, activation readiness and workspace readiness require a factory admin. These reads also accept the operator key, which is required with sign-in off. For each write below, see its entry in the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination). The operator key remains available on the operator routes, and the separate Leader recovery routes retain their Mail authority.
 
 | Route | Behavior |
 | --- | --- |
-| `GET /api/v1/agent-teams/presets/{preset_id}/github-scopes` | Public read. Lists configured GitHub repository scopes for the team preset. |
-| `POST /api/v1/agent-teams/presets/{preset_id}/github-scopes` | Director action. Adds a GitHub repository scope to the team preset. |
-| `DELETE /api/v1/agent-teams/github-scopes/{scope_id}` | Operator token (`204 No Content`). Deletes a repository scope. |
-| `PATCH /api/v1/agent-teams/github-scopes/{scope_id}/continuation-policy` | Director action. Updates `continuation_enabled`, `max_continuation_revisions`, `max_continuation_failed_heads`, `max_failed_heads_per_revision` (`<= max_continuation_failed_heads`), `max_scope_paths`, and `max_scope_commands` (all integer limits `>= 1`). |
-| GET `/api/v1/agent-teams/github-scopes/{scope_id}/activation-readiness` | Read only. Returns `status` (`ready` or `blocked`), `observed_at` and `blockers`. The blockers cover the bound Leader, the owner of each slot and the Agent Mail session of each member. It does not check workspaces or GitHub access. |
-| `GET /api/v1/agent-teams/github-scopes/{scope_id}/workspaces` | Operator token. Lists registered primary and worktree dispatch workspaces for the repository scope. |
-| GET `/api/v1/agent-teams/github-scopes/{scope_id}/workspaces/readiness` | Read only. Returns the `workspaces` of the repository scope and the `waiting_items` that wait for one. |
-| `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces` | Operator token (`201 Created`). Registers a workspace (`path`, `kind`: `worktree` default or `primary`, optional `dispatchable`, `enabled` default `true`). Returns `409` on duplicate path or invalid worktree. |
-| `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/reprobe` | Operator token. Resets and re-enables an unleased worktree workspace (`409` if leased, `primary`, incomplete automatic provisioning, or reset failure). |
-| POST `/api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` | Frees a leased dispatch workspace. The body has `force` (`true`), `expected_leased_at`, a `reason` and an optional `requested_by`. A lease time that is not current returns 409 and names the current state. A workspace that is not leased returns 409 `workspace_not_leased`. The response has the workspace, `released_item_id`, `discarded_paths` and `unpushed_commits`. |
-| `GET /api/v1/agent-teams/github-recovery-gate/active` | Public read. Returns `{"active": bool}` indicating whether the scheduler is in recovery-only mode. |
-| `GET /api/v1/agent-teams/github-recovery-gate` | Operator token. Returns recovery-only mode status plus active target details (`scope_id`, `work_item_id`, `pr_number`, `dispatch_nonce`, `head_ref`, `identity_matches`, `scheduler_running`, `job_scheduled`). |
-| `GET /api/v1/agent-teams/configuration-observation` | Operator token. Read-only bounded bulk snapshot (`observed_at`, `complete`, `presets`, `incomplete_presets`, `scopes`) for cross-team overlap review. |
+| `GET /api/v1/agent-teams/presets/{preset_id}/github-scopes` | User (no credential with sign-in off). Lists configured GitHub repository scopes for the team preset. |
+| `POST /api/v1/agent-teams/presets/{preset_id}/github-scopes` | Team Director (the operator key with sign-in off). Adds a GitHub repository scope to the team preset. |
+| `DELETE /api/v1/agent-teams/github-scopes/{scope_id}` | Team Director (the operator key with sign-in off) (`204 No Content`). Deletes a repository scope. |
+| `PATCH /api/v1/agent-teams/github-scopes/{scope_id}/continuation-policy` | Team Director (the operator key with sign-in off). Updates `continuation_enabled`, `max_continuation_revisions`, `max_continuation_failed_heads`, `max_failed_heads_per_revision` (`<= max_continuation_failed_heads`), `max_scope_paths`, and `max_scope_commands` (all integer limits `>= 1`). |
+| GET `/api/v1/agent-teams/github-scopes/{scope_id}/activation-readiness` | Admin (the operator key with sign-in off). Read only. Returns `status` (`ready` or `blocked`), `observed_at` and `blockers`. The blockers cover the bound Leader, the owner of each slot and the Agent Mail session of each member. It does not check workspaces or GitHub access. |
+| `GET /api/v1/agent-teams/github-scopes/{scope_id}/workspaces` | Admin (the operator key with sign-in off). Lists registered primary and worktree dispatch workspaces for the repository scope. |
+| GET `/api/v1/agent-teams/github-scopes/{scope_id}/workspaces/readiness` | Admin (the operator key with sign-in off). Read only. Returns the `workspaces` of the repository scope and the `waiting_items` that wait for one. |
+| `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces` | Team Director (the operator key with sign-in off) (`201 Created`). Registers a workspace (`path`, `kind`: `worktree` default or `primary`, optional `dispatchable`, `enabled` default `true`). Returns `409` on duplicate path or invalid worktree. |
+| `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/reprobe` | Team Director (the operator key with sign-in off). Resets and re-enables an unleased worktree workspace (`409` if leased, `primary`, incomplete automatic provisioning, or reset failure). |
+| POST `/api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` | Team Director (the operator key with sign-in off). Frees a leased dispatch workspace. The body has `force` (`true`), `expected_leased_at`, a `reason` and an optional `requested_by`. A lease time that is not current returns 409 and names the current state. A workspace that is not leased returns 409 `workspace_not_leased`. The response has the workspace, `released_item_id`, `discarded_paths` and `unpushed_commits`. |
+| `GET /api/v1/agent-teams/github-recovery-gate/active` | User (no credential with sign-in off). Returns `{"active": bool}` indicating whether the scheduler is in recovery-only mode. |
+| `GET /api/v1/agent-teams/github-recovery-gate` | Admin (the operator key with sign-in off). Returns recovery-only mode status plus active target details (`scope_id`, `work_item_id`, `pr_number`, `dispatch_nonce`, `head_ref`, `identity_matches`, `scheduler_running`, `job_scheduled`). |
+| `GET /api/v1/agent-teams/configuration-observation` | Admin (the operator key with sign-in off). Read-only bounded bulk snapshot (`observed_at`, `complete`, `presets`, `incomplete_presets`, `scopes`) for cross-team overlap review. |
 | `POST /api/v1/agent-teams/git-credential` | Loopback-only (`403 loopback_required` otherwise). Mints a short-lived repository-scoped GitHub App credential (`{"username", "password"}`) for `https://github.com` after validating `workspace_token`, repository match, and kernel-derived tmux pane ownership (`501 app_auth_not_available` if not App-auth; `503 app_auth_unconfigured` if unconfigured). |
-| `GET /api/v1/agent-teams/github-scopes/{scope_id}/coordination` | Public read (`Cache-Control: no-store`). Returns current backlog coordination summary for the scope. |
-| PUT `/api/v1/agent-teams/github-scopes/{scope_id}/coordination-policy` | Sets the coordination policy of the repository scope. The body has `expected_version`, `enabled` (default `false`), `issue_numbers` (at most 32 positive numbers, no repeats), `fallback_seconds` (300 to 86400, default 1800) and `max_daily_requests` (1 to 48, default 12). A stale version returns 409 `coordination_policy_changed`. |
-| `GET /api/v1/agent-teams/github-scopes/{scope_id}/coordination-request` | Operator token or current Leader Mail session (`Cache-Control: no-store`). Returns the active coordination request and snapshot token for assessment. |
+| `GET /api/v1/agent-teams/github-scopes/{scope_id}/coordination` | User (no credential with sign-in off) (`Cache-Control: no-store`). Returns current backlog coordination summary for the scope. |
+| PUT `/api/v1/agent-teams/github-scopes/{scope_id}/coordination-policy` | Team Director (the operator key with sign-in off). Sets the coordination policy of the repository scope. The body has `expected_version`, `enabled` (default `false`), `issue_numbers` (at most 32 positive numbers, no repeats), `fallback_seconds` (300 to 86400, default 1800) and `max_daily_requests` (1 to 48, default 12). A stale version returns 409 `coordination_policy_changed`. |
+| `GET /api/v1/agent-teams/github-scopes/{scope_id}/coordination-request` | User or eligible agent: the operator key or the current Leader's Mail session with sign-in off; with sign-in on, also a signed-in user (`Cache-Control: no-store`). Returns the active coordination request and snapshot token for assessment. |
 | `POST /api/v1/agent-teams/github-scopes/{scope_id}/coordination-assessments` | Current Leader Mail session (`require_mail_session`). Submits a `CoordinationAssessment` (`generation`, `request_sequence`, optional `snapshot_token`, `entries` 1–32 with at most 16 unique human actions across at most 8 PRs; `409 backlog_unavailable` on upstream timeout/error). |
 | `POST /api/v1/agent-teams/github-scopes/{scope_id}/owner-followups` | Mail session (`require_mail_session`, `Cache-Control: no-store`, 9s timeout). Submits an `OwnerFollowupRequest` (`work_item_id`, `action`: `watch` or `assess`, `reason`: `unfinished_authorized_work` for `watch` or `next_action_arranged`/`blocked`/`complete` for `assess`, `expected_sequence`, `followup_token`). |
-| `PUT /api/v1/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition` | Operator token or current Leader Mail session. Records a display disposition (`extra="forbid"`): `kind: "split"` (`part_issue_numbers` 2–32, `reason`) or `kind: "waiting"` (`dependency_issue_number`, `reason`); returns `{"display_state", "audit_event_id"}`. |
+| `PUT /api/v1/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition` | Mail agent or Team Director: the current Leader's Mail session, or the operator key with sign-in off. Records a display disposition (`extra="forbid"`): `kind: "split"` (`part_issue_numbers` 2–32, `reason`) or `kind: "waiting"` (`dependency_issue_number`, `reason`); returns `{"display_state", "audit_event_id"}`. |
 | `GET /api/v1/agent-teams/github-pull-summaries/{scope_id}/{pull_number}` | Current Leader Mail session (`require_mail_session`). Renders generated review and remaining-work blocks for a PR without writing to GitHub (`502 summary_unavailable` on upstream error). |
 | `POST /api/v1/agent-teams/github-pull-summaries/{scope_id}/{pull_number}/publish` | Current Leader Mail session (`require_mail_session`). Writes or refreshes the system-owned PR summary comment (never edits the PR body); returns `{"result", "pull_number"}`. |
-| POST `/api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/finalize-merged` | Settles an item whose PR merged but that the poll cannot settle. With `dry_run` set to `true`, it reads fresh merge evidence and returns the context digest, and it changes nothing. A real call needs `operation_id`, `expected_context_sha256` and a `reason`. A changed context returns 409 `finalize_merged_context_changed`. The current Leader has the same operation under `/api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/finalize-merged`, with a `/preview` route. |
+| POST `/api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/finalize-merged` | Admin (the operator key with sign-in off). Settles an item whose PR merged but that the poll cannot settle. With `dry_run` set to `true`, it reads fresh merge evidence and returns the context digest, and it changes nothing. A real call needs `operation_id`, `expected_context_sha256` and a `reason`. A changed context returns 409 `finalize_merged_context_changed`. The current Leader has the same operation under `/api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/finalize-merged`, with a `/preview` route. |
 
 ### Work-item dispatch, approvals, continuations, and recovery routes
 
 | Route | Access | Behavior |
 | --- | --- | --- |
-| `GET /api/v1/agent-teams/presets/{preset_id}/github-work-items` | Public read | Lists tracked work items for the preset (`limit` 1–200, default `50`), newest updated first. Omits `dispatch_nonce` and private branch refs containing the nonce. |
+| `GET /api/v1/agent-teams/presets/{preset_id}/github-work-items` | User or eligible agent (no credential with sign-in off) | Lists tracked work items for the preset (`limit` 1–200, default `50`), newest updated first. Omits `dispatch_nonce` and private branch refs containing the nonce. |
 | `POST /api/v1/agent-teams/dispatch-status` | Mail session (`409 tokens_not_enforced` if tokens off) | Reports agent progress/state transitions (`work_item_id`, `status`: `triaging`, `in_progress`, `ack_received`, `blocked`, `pr_opened`, `pr_ready`, `handoff_initiated`, `handoff_accepted`, `handoff_withdrawn`, `continuation_completed`, `diagnostic_completed`, or `workspace_released`, plus status-specific fields such as `pr_number`, `head_ref`, `reassign_to_slot_id`, `lease_token`, `revision`, `dispatch_nonce`, `current_head_sha`, `summary`, `evidence`). Returns `{"work_item_id", "dispatch_status", "escalation_reason", "handoff_state", "pr_number"}`. |
-| `GET /api/v1/agent-teams/github-work-items/{item_id}/approval-requests` | Operator token or same-team Mail session (`Cache-Control: no-store`) | Lists `initial_plan` approval requests for the work item (`limit` 1–200 default `50`, optional `before_id`). |
-| `POST /api/v1/agent-teams/github-work-items/{item_id}/approval-requests/{request_id}/cancel` | Operator token | Cancels a stranded initial approval request (`{"cancel": true, "dispatch_nonce": "...", "reason": "..."}`, `reason` 1–2000 chars). |
+| `GET /api/v1/agent-teams/github-work-items/{item_id}/approval-requests` | User or eligible agent: the operator key or a same-team Mail session with sign-in off; with sign-in on, also a signed-in user (`Cache-Control: no-store`) | Lists `initial_plan` approval requests for the work item (`limit` 1–200 default `50`, optional `before_id`). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/approval-requests/{request_id}/cancel` | Team Director (the operator key with sign-in off) | Cancels a stranded initial approval request (`{"cancel": true, "dispatch_nonce": "...", "reason": "..."}`, `reason` 1–2000 chars). |
 | `POST /api/v1/agent-teams/github-work-items/{item_id}/continuation-requests` | Owner Mail session + bound slot | Proposes a bounded continuation (`GithubContinuationProposalCreate`: `dispatch_nonce`, `phase`, `execution_target`, `summary`, `allowed_paths`, `allowed_actions`, `allowed_commands`, `prohibited_actions`, `max_failed_heads`, `tool_fallbacks`, `lease_token`). |
-| `POST /api/v1/agent-teams/github-work-items/{item_id}/continuation-requests/{request_id}/cancel` | Operator token or requesting Mail session | Cancels a pending continuation request (`404 approval_request_not_found` if absent or not a continuation request). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/continuation-requests/{request_id}/cancel` | Mail agent or Team Director: the requesting Mail session, or the operator key with sign-in off | Cancels a pending continuation request (`404 approval_request_not_found` if absent or not a continuation request). |
 | `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-revisions/{revision_number}/ack` | Owner Mail session + bound slot | Acknowledges and activates an approved continuation or amendment revision (`{"dispatch_nonce": "...", "lease_token": "..."}`). |
-| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-revisions/{revision_number}/checkpoint-release` | Operator token | Releases a recovery checkpoint hold (`{"release": true, "dispatch_nonce": "...", "approval_request_id": N, "stage": "decision" | "ack"}`). |
-| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-revisions/{revision_number}/cancel` | Operator token | Cancels an active or submitted scope revision (`{"cancel": true, "dispatch_nonce": "...", "reason": "..."}`, `reason` 1–2000 chars). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-revisions/{revision_number}/checkpoint-release` | Team Director (the operator key with sign-in off) | Releases a recovery checkpoint hold (`{"release": true, "dispatch_nonce": "...", "approval_request_id": N, "stage": "decision" | "ack"}`). |
+| `POST /api/v1/agent-teams/github-work-items/{item_id}/scope-revisions/{revision_number}/cancel` | Team Director (the operator key with sign-in off) | Cancels an active or submitted scope revision (`{"cancel": true, "dispatch_nonce": "...", "reason": "..."}`, `reason` 1–2000 chars). |
 | `POST /api/v1/agent-teams/github-work-items/{item_id}/claim-continuation` | Owner Mail session + bound slot (`409 tokens_not_enforced` if tokens off) | Claims continuation authority and binds a leased workspace to the owner's verified tmux pane (`403 bind_unverifiable` if pane binding is absent). |
-| `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/resume-attempt` | Operator token | Resumes a prepared attempt (`{"resume": true, "reassign_to_slot_id": null | N}`). |
-| `POST /api/v1/agent-teams/github-work-items/{work_item_id}/abandon` | Operator token | Escalates an in-flight item (`ready_for_review`, `awaiting_human_review`, `dispatched`, or `verifying`) with optional `{"reason": "..."}` (`409 work_item_not_abandonable` in any other status). |
+| `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/resume-attempt` | Team Director (the operator key with sign-in off) | Resumes a prepared attempt (`{"resume": true, "reassign_to_slot_id": null | N}`). |
+| `POST /api/v1/agent-teams/github-work-items/{work_item_id}/abandon` | Team Director (the operator key with sign-in off) | Escalates an in-flight item (`ready_for_review`, `awaiting_human_review`, `dispatched`, or `verifying`) with optional `{"reason": "..."}` (`409 work_item_not_abandonable` in any other status). |

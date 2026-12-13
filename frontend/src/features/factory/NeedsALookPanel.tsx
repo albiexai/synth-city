@@ -2,6 +2,7 @@ import { Link, useInRouterContext } from "react-router-dom";
 import { AlertTriangle } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { formatServerTime } from "@/lib/serverTime";
+import { useDirectorCredential } from "@/features/auth/usePermissions";
 import { REFUSAL_REPEAT_THRESHOLD, type RefusalGroup } from "./auditRefusals";
 
 export type RefusalReadState = "locked" | "loading" | "ready" | "failed";
@@ -43,12 +44,15 @@ function ItemLink({ group }: { group: RefusalGroup }) {
  * reason for each. It is a read-only display of audit events.
  */
 export function NeedsALookPanel({ state, groups, names, namesReady = true, truncated, onShowEvents, onUnlock }: NeedsALookPanelProps) {
+  const usesSession = useDirectorCredential()?.kind === "session";
   return (
     <section aria-labelledby="needs-a-look" className="space-y-3 rounded border p-3">
       <h3 id="needs-a-look" className="font-semibold">Needs a look (this window)</h3>
       {state === "locked" && (
         <div className="flex flex-wrap items-center gap-3">
-          <p className="text-sm">The Director key is needed to read refused requests.</p>
+          <p className="text-sm">
+            {usesSession ? "Refused requests could not be read." : "The Director key is needed to read refused requests."}
+          </p>
           <Button variant="outline" size="sm" onClick={onUnlock}>Unlock</Button>
         </div>
       )}

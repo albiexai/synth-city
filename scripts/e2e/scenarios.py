@@ -380,14 +380,17 @@ def seed_lane_g(s: Seeder, root: Path, sample: Path) -> None:
     # columns exist, so the seed works before and after #549 merges. "Healthy"
     # is relative to the real clock: the next check is 60 minutes from now, so a
     # long suite run still sees it.
+    preset_columns = {name for name, _, _ in s.columns("agent_team_presets")}
+    supervisor_bound = {"supervisor_actor_id", "supervisor_checked_at", "supervisor_next_check_at"} <= preset_columns
+    actor_columns = {name for name, _, _ in s.columns("mail_external_actors")}
+    provenance = {"was_bound_as_supervisor": supervisor_bound} if "was_bound_as_supervisor" in actor_columns else {}
     s.insert(
         "mail_external_actors", id=LANE_G_SUPERVISOR_ACTOR, actor_key="e2e-supervisor",
         display_name="Supervisor (e2e)", kind="external_tool",
         description="Synthetic outside supervisor.", token_hash=digest("e2e-supervisor-token"),
-        created_at=at(days=1), last_used_at=at(minutes=2),
+        created_at=at(days=1), last_used_at=at(minutes=2), **provenance,
     )
-    preset_columns = {name for name, _, _ in s.columns("agent_team_presets")}
-    if {"supervisor_actor_id", "supervisor_checked_at", "supervisor_next_check_at"} <= preset_columns:
+    if supervisor_bound:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         s.conn.execute(
             "UPDATE agent_team_presets SET supervisor_actor_id = ?, supervisor_checked_at = ?, "

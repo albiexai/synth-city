@@ -1,4 +1,5 @@
 import type { CampaignCost, CampaignSnapshot, CampaignSuiteGrowth, RepositoryGrowth, SnapshotMetric, SuiteCount, SuiteCountUnit, SuiteGrowthTotal } from "@/types/factory";
+import { parseServerTime } from "@/lib/serverTime";
 import { formatDuration } from "../../auditSummary";
 import { formatUsd } from "./campaignFormat";
 import { reasonsText, Unknown } from "./campaignReasons";
@@ -107,12 +108,12 @@ function Friction({ snapshot, className }: { snapshot: CampaignSnapshot; classNa
   return (
     <>
       <Tile className={className} name="Hand merges" figure={spoken(hand?.value == null ? null
-        : `${hand.value} of ${hand.sample_count} pull requests classified`, ["", hand?.coverage])}>
+        : `${hand.value} of ${hand.sample_count} classified pull requests were merged by hand`, ["", hand?.coverage])}>
         {friction === null ? none : (
           <>
             <Count metric={hand} />
             {hand?.value != null && (
-              <span className="text-sm text-muted-foreground"> of {hand.sample_count} pull requests classified</span>
+              <span className="text-sm text-muted-foreground"> of {hand.sample_count} classified pull requests were merged by hand</span>
             )}
             {hand?.value != null && hand.unknown_count > 0 && <Note>{hand.unknown_count} unknown · {reasonsText(hand.unknown_reasons)}</Note>}
             <Note>merged outside Synth City, by a person or a bot</Note>
@@ -167,14 +168,23 @@ function sourcesOf(growth: CampaignSuiteGrowth, unit: SuiteCountUnit): string {
   return sources.size === 0 ? "source not recorded" : [...sources].join(", ");
 }
 
-/** The campaign tests change in one unit: "+1,662 (+28.9%) test definitions", with the sources of its counts. */
-function change(growth: CampaignSuiteGrowth, total: SuiteGrowthTotal) {
+type Change = { text: string; source: string; unknown: string | null };
+
+/** The campaign tests change in one unit: "+1,662 (+28.9%) test definitions", with the sources of its counts. #2113: when only some
+ * suites have both counts, the change is theirs alone: it names them ("−34 (−2.4%) test cases in 1 of 5 suites") and says how many are
+ * unknown, so one suite's change never reads as the whole campaign's. */
+function change(growth: CampaignSuiteGrowth, total: SuiteGrowthTotal): Change | null {
   if (total.change === null) return null;
   const percent = total.change_percent === null ? "" : ` (${sign(total.change_percent)}${Math.abs(total.change_percent).toFixed(1)}%)`;
-  return { text: `${signed(total.change)}${percent} ${UNIT[total.unit]}`, source: sourcesOf(growth, total.unit) };
+  const partial = total.known_suites < total.expected_suites;
+  return {
+    text: `${signed(total.change)}${percent} ${UNIT[total.unit]}${partial ? ` in ${total.known_suites} of ${total.expected_suites} suites` : ""}`,
+    source: sourcesOf(growth, total.unit),
+    unknown: partial ? `partial: change unknown for ${total.expected_suites - total.known_suites} of ${total.expected_suites} suites` : null,
+  };
 }
 
-type CiHeadline = { figure: string; changes: { text: string; source: string }[]; slowest: string; partial: string; measured: string | null };
+type CiHeadline = { figure: string; changes: Change[]; slowest: string; partial: string; measured: string | null };
 
 /** The slowest required suite by its CI time in the last two days, with its first two days beside it. "No required suite" only when every
  * repository was read. With a repository that could not be read, the slowest observed suite stays and the note says how many are missing. */
@@ -199,8 +209,16 @@ function ciHeadline(growth: CampaignSuiteGrowth | null | undefined): CiHeadline 
   const measured = growth.expected_repositories > 1 && growth.repositories_with_counts < growth.expected_repositories
     ? `${growth.repositories_with_counts} of ${growth.expected_repositories} repositories measured` : null;
   const { text: slowest, partial } = slowestRequired(growth);
-  const said = changes.length ? changes.map(({ text, source }) => `${text}, ${source}`).join("; ") : "Unknown";
+  const said = changes.length ? changes.map(({ text, source, unknown }) => `${text}, ${source}${unknown ? `, ${unknown}` : ""}`).join("; ") : "Unknown";
   return { figure: `${said}, slowest required suite ${slowest}${partial.replaceAll(" · ", ", ")}${measured ? `, ${measured}` : ""}`, changes, slowest, partial, measured };
+}
+
+/** #2114: the first and the last two days are the same period for a campaign of two days or less, so the trend compares a window with itself.
+ * A snapshot without usable times keeps the trend note. */
+function ranTwoDaysOrLess(snapshot: CampaignSnapshot) {
+  if (!snapshot.started_at || !snapshot.as_of) return false;
+  const length = parseServerTime(snapshot.as_of).getTime() - parseServerTime(snapshot.started_at).getTime();
+  return Number.isFinite(length) && length <= 2 * 24 * 3600 * 1000;
 }
 
 /** #1924: the tests change and the slowest required suite's CI time. No tile for a snapshot without suite growth. */
@@ -209,11 +227,16 @@ function Tests({ snapshot }: { snapshot: CampaignSnapshot }) {
   if (!headline) return null;
   return (
     <Tile name="Tests" figure={headline.figure} className="xl:col-span-2">
-      {headline.changes.length === 0 ? <Unknown reasons={["suite_counts_not_recorded"]} /> : headline.changes.map(({ text, source }) => (
-        <p key={text} className="wrap-anywhere"><span className="text-sm font-semibold">{text}</span> <span className="text-xs text-muted-foreground">· {source}</span></p>
+      {headline.changes.length === 0 ? <Unknown reasons={["suite_counts_not_recorded"]} /> : headline.changes.map(({ text, source, unknown }) => (
+        <div key={text}>
+          <p className="wrap-anywhere"><span className="text-sm font-semibold">{text}</span> <span className="text-xs text-muted-foreground">· {source}</span></p>
+          {unknown && <Note>{unknown}</Note>}
+        </div>
       ))}
       <Note>slowest required suite: {headline.slowest}</Note>
-      <Note>median CI time of job runs, first two days → last two days</Note>
+      <Note>{ranTwoDaysOrLess(snapshot)
+        ? "The campaign ran two days or less, so the first and last two days are the same period."
+        : "median CI time of job runs, first two days → last two days"}</Note>
       {headline.partial && <Note>{headline.partial.replace(/^ · /, "")}</Note>}
       {headline.measured && <Note>{headline.measured}</Note>}
     </Tile>

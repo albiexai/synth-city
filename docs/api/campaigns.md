@@ -6,13 +6,15 @@ All write and interactive campaign routes live under `/api/v1/agent-teams`. Read
 
 ## Authorization
 
+With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin, Team Director and Settings authority, and reads need no credential unless this page says otherwise. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority).
+
 | Route group | Access | Notes |
 | --- | --- | --- |
-| `GET /api/v1/agent-teams/campaigns/{campaign_id}/pace-summary`, `GET /api/v1/agent-teams/campaigns/{campaign_id}/asks` | Public read | No credential required; read-only |
-| `GET /{preset_id}/campaign/start`, `PATCH /{preset_id}/campaign/start`, `GET /campaigns/{campaign_id}/finish`, `PATCH /campaigns/{campaign_id}/finish/time-limit`, `POST /campaigns/{campaign_id}/finish/freeze-now`, `POST /campaigns/{campaign_id}/snapshot/recompute`, `POST /campaigns/{campaign_id}/pace-summary`, `POST /campaigns/{campaign_id}/asks`, `POST /campaigns/{campaign_id}/asks/{request_id}/lesson`, `POST /campaign-design-findings/{finding_id}/accept`, `POST /campaigns/{campaign_id}/design-delivery/{scope_id}/{issue_number}/accept` | Director action | Requires `X-Synth-City-Operator-Token` over a direct UI or operator API path; current Mail sessions receive `403 director_action_not_via_mail` |
-| `POST /api/v1/agent-teams/{preset_id}/campaign` | Director action with typed confirmation | Requires `"confirm": "START"` alongside the request fields (`400 director_confirmation_required` otherwise) |
-| `POST /api/v1/agent-teams/campaigns/{campaign_id}/finish` | Director action with typed confirmation | Requires `"confirm": "FINISH"` alongside the request fields (`400 director_confirmation_required` otherwise) |
-| `POST /api/v1/agent-teams/campaign-summaries/{request_id}`, `GET /api/v1/agent-teams/campaign-design-reviews`, `POST /api/v1/agent-teams/campaign-design-reviews/{review_id}/verdict` | Mail session + bound slot | Requires `X-Synth-City-Session-Token` bound to a team slot (`require_mail_session` + `require_session_slot`) |
+| `GET /api/v1/agent-teams/campaigns/{campaign_id}/pace-summary`, `GET /api/v1/agent-teams/campaigns/{campaign_id}/asks` | User | No credential with sign-in off; a signed-in user with sign-in on. Read-only |
+| `GET /{preset_id}/campaign/start`, `PATCH /{preset_id}/campaign/start`, `GET /campaigns/{campaign_id}/finish`, `PATCH /campaigns/{campaign_id}/finish/time-limit`, `POST /campaigns/{campaign_id}/finish/freeze-now`, `POST /campaigns/{campaign_id}/snapshot/recompute`, `POST /campaigns/{campaign_id}/pace-summary`, `POST /campaigns/{campaign_id}/asks`, `POST /campaigns/{campaign_id}/asks/{request_id}/lesson`, `POST /campaign-design-findings/{finding_id}/accept`, `POST /campaigns/{campaign_id}/design-delivery/{scope_id}/{issue_number}/accept` | Team Director | Requires the Director key (with sign-in on, a Director assigned to the team, or the emergency key) over a direct UI or operator API path; current Mail sessions receive `403 director_action_not_via_mail` |
+| `POST /api/v1/agent-teams/{preset_id}/campaign` | Team Director with typed confirmation | Requires `"confirm": "START"` alongside the request fields (`400 director_confirmation_required` otherwise) |
+| `POST /api/v1/agent-teams/campaigns/{campaign_id}/finish` | Team Director with typed confirmation | Requires `"confirm": "FINISH"` alongside the request fields (`400 director_confirmation_required` otherwise) |
+| `POST /api/v1/agent-teams/campaign-summaries/{request_id}`, `GET /api/v1/agent-teams/campaign-design-reviews`, `POST /api/v1/agent-teams/campaign-design-reviews/{review_id}/verdict` | Mail agent (bound slot) | Requires `X-Synth-City-Session-Token` bound to a team slot (`require_mail_session` + `require_session_slot`) |
 
 ## Campaign Lifecycle
 
@@ -148,7 +150,7 @@ GET /api/v1/agent-teams/campaigns/{campaign_id}/pace-summary
 GET /api/v1/agent-teams/campaigns/{campaign_id}/pace-summary?version_id=42
 ```
 
-Public read-only endpoint returning the latest pace summary request state and answered summary:
+Read-only endpoint (no credential with sign-in off; a signed-in user with sign-in on) returning the latest pace summary request state and answered summary:
 
 - `status`: `not_requested`, `due`, `open`, `answered`, `closed` (open requests expire 24 hours after delivery), or `no_author` (set when no bound Supervisor or enabled Leader was available at delivery time).
 - `author_role`: `supervisor`, `leader`, or `null`.
@@ -203,7 +205,7 @@ Used by the assigned team Leader (MCP tool `synth_city_submit_campaign_summary`)
 GET /api/v1/agent-teams/campaigns/{campaign_id}/asks
 ```
 
-Public read-only endpoint returning `list[CampaignAskView]`. Each ask includes `id`, `campaign_id`, `role` (`leader`, `supervisor`, or `verifier`), `agent_key`, `agent_label`, `status` (`open`, `answered`, or `superseded`), `kind` (`director` or `finish`), `role_question`, `director_question`, `created_at`, `referenced_version_id`, `referenced_version`, `page_link`, `calculation_version`, `current_version_id`, `version_changed`, `stale`, `metrics_unchanged`, `state` (`known` or `unknown`), `unknown_reason`, `reply`, and `lesson`.
+Read-only endpoint (no credential with sign-in off; a signed-in user with sign-in on) returning `list[CampaignAskView]`. Each ask includes `id`, `campaign_id`, `role` (`leader`, `supervisor`, or `verifier`), `agent_key`, `agent_label`, `status` (`open`, `answered`, or `superseded`), `kind` (`director` or `finish`), `role_question`, `director_question`, `created_at`, `referenced_version_id`, `referenced_version`, `page_link`, `calculation_version`, `current_version_id`, `version_changed`, `stale`, `metrics_unchanged`, `state` (`known` or `unknown`), `unknown_reason`, `reply`, and `lesson`.
 
 To inspect the exact snapshot pinned by an ask, call `GET /api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` (see [Factory API](/api/factory#pinned-snapshot-version)).
 

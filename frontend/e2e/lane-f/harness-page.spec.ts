@@ -96,7 +96,7 @@ test('@active the summary counts the seeded native data and a tile opens its pag
       await expect(tileCount(page, 'Hooks')).toHaveText(/^[1-9]\d* hooks?$/)
       await expect(tileCount(page, 'MCP servers')).toHaveText(/^[1-9]\d* servers?$/)
       await expect(tileCount(page, 'Permissions')).toHaveText(/^[1-9]\d* rules?$/)
-      await page.getByRole('link', { name: 'Hooks', exact: true }).click()
+      await page.locator('#main-content').getByRole('link', { name: 'Hooks', exact: true }).click()
       await expect(page).toHaveURL(/\/harnesses\/claude-code\/hooks$/)
       await expect(page.getByRole('heading', { name: 'Hooks', exact: true })).toBeVisible()
       await expect(page.locator('main').getByText('PreToolUse').first()).toBeVisible()
@@ -115,7 +115,7 @@ test('@active a summary source that cannot be read leaves every count out, never
       await expect(page).toHaveURL(/\/harnesses\/claude-code$/)
       await failed
       await page.waitForLoadState('networkidle')
-      await expect(page.getByRole('link', { name: 'Hooks', exact: true })).toBeVisible()
+      await expect(page.locator('#main-content').getByRole('link', { name: 'Hooks', exact: true })).toBeVisible()
       await expect(page.locator('main [data-plain="count"]')).toHaveCount(0)
       await expect(page.locator('main').getByText(/^0 /)).toHaveCount(0)
       // The other pages stay reachable.

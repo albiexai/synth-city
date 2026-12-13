@@ -1,4 +1,6 @@
 """Main API router for v1 endpoints."""
+from dataclasses import asdict
+
 from fastapi import APIRouter, Depends
 from .config import router as config_router
 from .projects import router as projects_router
@@ -22,6 +24,7 @@ from .agent_teams import router as agent_teams_router
 from .campaign_asks import router as campaign_asks_router
 from .campaigns import router as campaigns_router
 from .operations import router as operations_router
+from .installation import router as installation_router
 from .factory import router as factory_router
 from .github_coordination import router as github_coordination_router
 from .github_work_progress import router as github_work_progress_router
@@ -32,15 +35,20 @@ from .providers import router as providers_router
 from .codex_config import router as codex_config_router
 from .status import router as status_router
 from .factory_maintenance import router as factory_maintenance_router
-from .deps import apply_harness_scope, require_operator_for_writes
+from .auth_github import router as auth_github_router
+from .auth_github_device import router as auth_github_device_router
+from .auth_sessions import router as auth_sessions_router
+from .users import router as users_router
+from .deps import apply_harness_scope, require_route_authority
 from .harness_scope import router as harness_scope_router
+from app.config import settings
+from app.services.heavy_read_admission import heavy_read_admission
+from app.services.user_sessions import signin_enabled
 
-# Routers that change the controller's own harness settings: writes need the
-# Director key when one is configured (see require_operator_for_writes).
-SETTINGS_WRITES = [Depends(require_operator_for_writes)]
-# The same, and the request reads the global scope of the user that the X-Harness-Scope-User header names.
-SCOPED_SETTINGS = [Depends(require_operator_for_writes), Depends(apply_harness_scope)]
-# The scope alone, for routers whose authorization stays as it is (#1065).
+# Apply the table once at each protected router's mount. Harness scope remains
+# separate from the authority decision.
+ROUTE_GUARD = [Depends(require_route_authority)]
+SCOPED_ROUTE_GUARD = [Depends(require_route_authority), Depends(apply_harness_scope)]
 SCOPED = [Depends(apply_harness_scope)]
 
 router = APIRouter()
@@ -57,40 +65,53 @@ async def health_check():
     # 'status' keeps its value: the factory deploy gate and scripts read it. #941's findings report as
     # 'health' (ok or degraded), the reason codes and the count of open findings.
     from app.services.operations_health_service import operations_health_service
-    return {"status": "ok", **await operations_health_service.health()}
+    findings = await operations_health_service.health()
+    body = {"status": "ok", **findings}
+    if signin_enabled():
+        body.update(
+            name=settings.app_name,
+            version=settings.app_version,
+            read_admission=asdict(heavy_read_admission.health_limits(findings["reasons"])),
+        )
+    return body
 
 
 # Include sub-routers
 router.include_router(harness_scope_router, tags=["Harness Scope"])
-router.include_router(config_router, dependencies=SCOPED_SETTINGS)
-router.include_router(projects_router, dependencies=SETTINGS_WRITES)
-router.include_router(cli_router, dependencies=SETTINGS_WRITES)
-router.include_router(mcp_router, prefix="/mcp", tags=["MCP Servers"], dependencies=SCOPED_SETTINGS)
-router.include_router(commands_router, dependencies=SCOPED_SETTINGS)
-router.include_router(plugins_router, tags=["Plugins"], dependencies=SCOPED_SETTINGS)
-router.include_router(hooks_router, tags=["Hooks"], dependencies=SCOPED_SETTINGS)
-router.include_router(permissions_router, tags=["Permissions"], dependencies=SCOPED_SETTINGS)
-router.include_router(agents_router, tags=["Agents"], dependencies=SCOPED_SETTINGS)
-router.include_router(backup_router, tags=["Backup"], dependencies=SETTINGS_WRITES)
-router.include_router(output_styles_router, tags=["Output Styles"], dependencies=SCOPED_SETTINGS)
-router.include_router(statusline_router, tags=["Status Line"], dependencies=SETTINGS_WRITES)
+router.include_router(config_router, dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(projects_router, dependencies=ROUTE_GUARD)
+router.include_router(cli_router)
+router.include_router(mcp_router, prefix="/mcp", tags=["MCP Servers"], dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(commands_router, dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(plugins_router, tags=["Plugins"], dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(hooks_router, tags=["Hooks"], dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(permissions_router, tags=["Permissions"], dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(agents_router, tags=["Agents"], dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(backup_router, tags=["Backup"], dependencies=ROUTE_GUARD)
+router.include_router(output_styles_router, tags=["Output Styles"], dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(statusline_router, tags=["Status Line"], dependencies=ROUTE_GUARD)
 router.include_router(sessions_router, tags=["Sessions"], dependencies=SCOPED)
-router.include_router(usage_router, tags=["Usage"], dependencies=SCOPED_SETTINGS)
-router.include_router(memory_router, tags=["Memory"], dependencies=SCOPED_SETTINGS)
+router.include_router(usage_router, tags=["Usage"], dependencies=SCOPED_ROUTE_GUARD)
+router.include_router(memory_router, tags=["Memory"], dependencies=SCOPED_ROUTE_GUARD)
 router.include_router(context_router, tags=["Context"], dependencies=SCOPED)
 router.include_router(plans_router, tags=["Plans"], dependencies=SCOPED)
-router.include_router(agent_mail_router, prefix="/agent-mail", tags=["Agent Mail"])
-router.include_router(agent_teams_router, prefix="/agent-teams", tags=["Agent Teams"])
-router.include_router(campaigns_router, prefix="/agent-teams", tags=["Agent Teams"])
-router.include_router(campaign_asks_router, prefix="/agent-teams", tags=["Agent Teams"])
+router.include_router(agent_mail_router, prefix="/agent-mail", tags=["Agent Mail"], dependencies=ROUTE_GUARD)
+router.include_router(agent_teams_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
+router.include_router(users_router, tags=["Users"], dependencies=ROUTE_GUARD)
+router.include_router(auth_sessions_router, tags=["Authentication"])
+router.include_router(auth_github_router, tags=["Authentication"])
+router.include_router(auth_github_device_router, tags=["Authentication"])
+router.include_router(campaigns_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
+router.include_router(campaign_asks_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(operations_router)
-router.include_router(factory_router, prefix="/factory", tags=["Factory"])
-router.include_router(github_coordination_router, prefix="/agent-teams", tags=["Agent Teams"])
+router.include_router(installation_router, dependencies=ROUTE_GUARD)
+router.include_router(factory_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
+router.include_router(github_coordination_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(github_work_progress_router, prefix="/agent-teams", tags=["Agent Teams"])
-router.include_router(external_agent_mail_router, prefix="/external/agent-mail", tags=["External Agent Mail"])
-router.include_router(cc_bridge_router, prefix="/cc-bridge", tags=["CC Bridge"])
-router.include_router(agent_bridge_router, prefix="/agent-bridge", tags=["Agent Bridge"])
-router.include_router(providers_router, tags=["Providers"], dependencies=SETTINGS_WRITES)
-router.include_router(codex_config_router, tags=["Codex Config"], dependencies=SETTINGS_WRITES)
+router.include_router(external_agent_mail_router, prefix="/external/agent-mail", tags=["External Agent Mail"], dependencies=ROUTE_GUARD)
+router.include_router(cc_bridge_router, prefix="/cc-bridge", tags=["CC Bridge"], dependencies=ROUTE_GUARD)
+router.include_router(agent_bridge_router, prefix="/agent-bridge", tags=["Agent Bridge"], dependencies=ROUTE_GUARD)
+router.include_router(providers_router, tags=["Providers"], dependencies=ROUTE_GUARD)
+router.include_router(codex_config_router, tags=["Codex Config"], dependencies=ROUTE_GUARD)
 router.include_router(status_router, tags=["Status"])
-router.include_router(factory_maintenance_router, prefix="/agent-teams", tags=["Agent Teams"])
+router.include_router(factory_maintenance_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)

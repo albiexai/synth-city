@@ -67,7 +67,7 @@ The import viewer detects circular references and shows them as warnings.
 
 Memory files are standard markdown read from and written to the filesystem under allowlisted paths.
 
-- **Director key:** When `OPERATOR_TOKEN` is configured in `backend/.env`, all memory writes **and** file-content reads (`GET /api/v1/memory/file` and `GET /api/v1/memory/imports`) require the Director key (`X-Synth-City-Operator-Token`).
+- **Director key:** When `OPERATOR_TOKEN` is configured in `backend/.env`, all memory writes **and** file-content reads (`GET /api/v1/memory/file` and `GET /api/v1/memory/imports`) require the Director key (`X-Synth-City-Operator-Token`). With sign-in on, a signed-in admin or the emergency key can do both.
 - **Registered projects only:** Project-scoped memory, rules, and auto-memory routes only accept project folders registered in Synth City; unregistered paths return `403 project_not_registered`.
 - **Global scope:** User-scope `CLAUDE.md` and auto-memory follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 

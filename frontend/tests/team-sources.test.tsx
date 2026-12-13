@@ -133,7 +133,7 @@ describe('From Bridge', () => { // invariant
     await user.click(view.getByRole('button', { name: 'Create team with 2 members' }))
     await waitFor(() => expect(createAgentTeamPreset).toHaveBeenCalledTimes(1))
     const [input, token] = vi.mocked(createAgentTeamPreset).mock.calls[0]
-    expect(token).toBe('test-key')
+    expect(token).toEqual({ kind: 'key', token: 'test-key' })
     expect(input.slots).toEqual([
       { display_name: 'free-a', provider: 'claude-code', repo_path: '/work/a' },
       { display_name: 'held', provider: 'claude-code', repo_path: '/work/held' },

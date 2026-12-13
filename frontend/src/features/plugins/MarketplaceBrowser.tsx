@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { apiFetch } from "@/lib/api";
 import type { MarketplacePlugin, MarketplaceResponse, Plugin } from "@/types/plugins";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -78,7 +79,7 @@ export function MarketplaceBrowser({ marketplaces, installedPlugins, onInstall, 
     setLoading(true);
     setError(null);
 
-    fetch(`/api/v1/plugins/marketplace/${selectedMarketplace}/browse`)
+    apiFetch(`plugins/marketplace/${selectedMarketplace}/browse`)
       .then((res) => {
         if (!res.ok) {
           throw new Error("Failed to load marketplace");
@@ -104,8 +105,8 @@ export function MarketplaceBrowser({ marketplaces, installedPlugins, onInstall, 
     setPreviewDetails(null);
     
     try {
-      const response = await fetch(
-        `/api/v1/plugins/marketplace/${selectedMarketplace}/plugin/${plugin.name}`
+      const response = await apiFetch(
+        `plugins/marketplace/${selectedMarketplace}/plugin/${plugin.name}`
       );
       if (response.ok) {
         const details = await response.json();

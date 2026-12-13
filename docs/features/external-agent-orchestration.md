@@ -27,12 +27,12 @@ export SYNTH_CITY_API='http://127.0.0.1:8000/api/v1'
 # Read SYNTH_CITY_EXTERNAL_ACTOR_TOKEN from your secret file
 ```
 
-Actor registration is loopback-only (`127.0.0.1`, `::1`, `localhost`) and requires the Director key when configured. External Agent Mail endpoints require `Authorization: Bearer ...`.
+Operator-key actor registration is loopback-only (`127.0.0.1`, `::1`, `localhost`) and requires the Director key when one is configured. A verified signed-in user can provision a tab credential for their own account. External Agent Mail sends use `Authorization: Bearer ...`.
 
 ## Manage External Actors (UI and API)
 
-- **In the UI:** open **Agent Mail → External actors** (`/agent-mail/external-actors`, Director key required) to list external actors and **Rotate**, **Revoke**, or **Restore** their tokens (rotated tokens are shown once).
-- **Via API:** `GET /api/v1/external/agent-mail/actors` (operator token), `GET /api/v1/external/agent-mail/actors/me` (bearer token), and Director actions `POST /api/v1/external/agent-mail/actors/{actor_id}/{rotate,revoke,restore}`.
+- **In the UI:** open **Agent Mail → External actors** (`/agent-mail/external-actors`, admin authority (the Director key, or a signed-in admin when sign-in is on)) to list external actors and **Rotate**, **Revoke**, or **Restore** their tokens (rotated tokens are shown once).
+- **Via API:** `GET /api/v1/external/agent-mail/actors` (admin), `GET /api/v1/external/agent-mail/actors/me` (bearer token), and the admin actions `POST /api/v1/external/agent-mail/actors/{actor_id}/{rotate,revoke,restore}`.
 
 ## Discover Participants
 
@@ -41,7 +41,7 @@ curl -s "$SYNTH_CITY_API/external/agent-mail/members" \
   -H "Authorization: Bearer $SYNTH_CITY_EXTERNAL_ACTOR_TOKEN"
 ```
 
-The response includes each Agent Mail participant's repo, role, charter, connection status, inbox load, `wake_state`, `wake_methods`, and current Agent Team preset/slot context when present. A repository can have multiple participants when Agent Team slots represent distinct same-repo roles.
+The response lists participants from the teams currently bound to the external actor as Supervisor. An actor without team bindings receives an empty list. Each participant entry includes its repo, role, charter, connection status, inbox load, `wake_state`, `wake_methods`, and current Agent Team preset and slot.
 
 Wake states mean:
 
@@ -132,6 +132,10 @@ curl -s "$SYNTH_CITY_API/external/agent-mail/broadcasts" \
 ```
 
 The broadcast endpoint also accepts `team_preset` or `work_item` with the corresponding ID. It does not accept `operator_global`; all-member maintenance notices require operator authorization. Requests without an explicit audience are rejected.
+
+A Supervisor credential can send only within its current team bindings, including direct sends and replies. A repository broadcast spanning an unbound team is refused in full, and an explicit team or work-item target requires a binding even when nobody would receive it. A scope refusal includes no recipient details.
+
+With sign-in on, a browser actor uses its recorded user's current role and team Director assignments. Admins may send to any team. Members may send to the teams they direct. Account removal or bootstrap unclaim retires the old tab credential. A new admission provisions a separate tab actor.
 
 Additional bearer-authenticated endpoints support bound Supervisor and thread workflows:
 - `GET /api/v1/external/agent-mail/supervisor-inbox` and `POST /api/v1/external/agent-mail/supervisor-checkin` (see [Supervisor guide](/guide/supervisor-guide))

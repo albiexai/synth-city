@@ -187,9 +187,14 @@ def _run_preflight(
     tmp_path: Path,
     team: dict[str, object],
     bridge_sessions: dict[str, object] | None = None,
+    *,
+    authenticated: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     fixture_dir, _ = _fixtures(tmp_path)
     (fixture_dir / "team.json").write_text(json.dumps(team))
+    if authenticated:
+        (fixture_dir / "health.json").write_text(json.dumps({"status": "running"}))
+        (fixture_dir / "protected-health.json").write_text(json.dumps({"status": "ok", "version": "2.0.1"}))
     if bridge_sessions is not None:
         (fixture_dir / "bridge-sessions.json").write_text(json.dumps(bridge_sessions))
     fake_bin = tmp_path / "bin"
@@ -199,12 +204,18 @@ def _run_preflight(
         """#!/usr/bin/env bash
 set -euo pipefail
 url=${!#}
+if [[ ${PREFLIGHT_AUTHENTICATED:-} == yes ]]; then
+  [[ " $* " == *" --header @- "* ]] || exit 22
+  IFS= read -r one_header
+  [[ $one_header == "X-Synth-City-Operator-Token: fixture-operator-key" ]] || exit 22
+fi
 case "$url" in
   */agent-mail/team*) file=team.json ;;
   */agent-bridge/sessions*) file=bridge-sessions.json ;;
   */github-work-items*) file=items.json ;;
   */github-scopes*) file=scopes.json ;;
   */presets/2) file=preset.json ;;
+  */api/v1/health) file=protected-health.json ;;
   */health) file=health.json ;;
   *) exit 22 ;;
 esac
@@ -215,6 +226,9 @@ cat "$PREFLIGHT_FIXTURE_DIR/$file"
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}:{env['PATH']}"
     env["PREFLIGHT_FIXTURE_DIR"] = str(fixture_dir)
+    if authenticated:
+        env["PREFLIGHT_AUTHENTICATED"] = "yes"
+        env["SYNTH_CITY_OPERATOR_TOKEN"] = "fixture-operator-key"
     return subprocess.run(
         [str(PREFLIGHT), "http://127.0.0.1:8000", "2", "1", "23"],
         cwd=REPO_ROOT,
@@ -223,6 +237,15 @@ cat "$PREFLIGHT_FIXTURE_DIR/$file"
         capture_output=True,
         check=False,
     )
+
+
+@pytest.mark.invariant
+def test_preflight_sends_operator_key_on_reads_and_uses_protected_health_details(tmp_path: Path) -> None:
+    _, team = _fixtures(tmp_path / "source")
+    result = _run_preflight(tmp_path / "run", team, authenticated=True)
+    assert result.returncode == 0, result.stderr
+    assert "fixture-operator-key" not in result.stdout
+    assert "2.0.1" in result.stdout
 
 
 def test_preflight_counts_one_physical_agent_not_mcp_and_hook_rows(tmp_path: Path) -> None:

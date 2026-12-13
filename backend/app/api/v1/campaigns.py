@@ -9,7 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import (
     operator_write_context,
-    require_director_action,
     require_mail_session,
     require_session_slot,
 )
@@ -52,7 +51,7 @@ class CampaignCreateRequest(BaseModel):
     started_at: datetime | None = None
 
 
-@router.get("/{preset_id}/campaign/start", dependencies=[Depends(require_director_action())])
+@router.get("/{preset_id}/campaign/start")
 async def preview_campaign_start(preset_id: int, db: AsyncSession = Depends(get_db)):
     team = await db.get(AgentTeamPreset, preset_id) if 0 < preset_id < 2**63 else None
     if team is None:
@@ -67,7 +66,7 @@ async def preview_campaign_start(preset_id: int, db: AsyncSession = Depends(get_
     return {"selectors": selectors, "first_dispatch": {"started_at": format_utc_time(started_at), "source": source}}
 
 
-@router.post("/{preset_id}/campaign", status_code=201, dependencies=[Depends(require_director_action("START"))])
+@router.post("/{preset_id}/campaign", status_code=201)
 async def start_campaign(preset_id: int, request: CampaignCreateRequest,
                          context: dict = Depends(operator_write_context),
                          db: AsyncSession = Depends(get_db)):
@@ -88,7 +87,7 @@ async def start_campaign(preset_id: int, request: CampaignCreateRequest,
             "status": campaign.status, "started_at": campaign.started_at}
 
 
-@router.patch("/{preset_id}/campaign/start", dependencies=[Depends(require_director_action())])
+@router.patch("/{preset_id}/campaign/start")
 async def adjust_campaign_start(preset_id: int, request: CampaignStartUpdate,
                                 context: dict = Depends(operator_write_context),
                                 db: AsyncSession = Depends(get_db)):
@@ -111,13 +110,13 @@ class CampaignFinishTimeLimit(BaseModel):
     duration_seconds: PositiveInt
 
 
-@router.get("/campaigns/{campaign_id}/finish", dependencies=[Depends(require_director_action())])
+@router.get("/campaigns/{campaign_id}/finish")
 async def preview_campaign_finish(campaign_id: int, db: AsyncSession = Depends(get_db)):
     with _campaign_errors():
         return await finish.preview(db, campaign_id, github_client)
 
 
-@router.patch("/campaigns/{campaign_id}/finish/time-limit", dependencies=[Depends(require_director_action())])
+@router.patch("/campaigns/{campaign_id}/finish/time-limit")
 async def update_campaign_finish_time_limit(campaign_id: int, request: CampaignFinishTimeLimit,
                                            context: dict = Depends(operator_write_context),
                                            db: AsyncSession = Depends(get_db)):
@@ -126,7 +125,7 @@ async def update_campaign_finish_time_limit(campaign_id: int, request: CampaignF
         return await finish.set_time_limit(db, campaign_id, duration_seconds=request.duration_seconds, actor=actor)
 
 
-@router.post("/campaigns/{campaign_id}/finish/freeze-now", dependencies=[Depends(require_director_action())])
+@router.post("/campaigns/{campaign_id}/finish/freeze-now")
 async def freeze_campaign_now(campaign_id: int, context: dict = Depends(operator_write_context),
                               db: AsyncSession = Depends(get_db)):
     actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
@@ -134,7 +133,7 @@ async def freeze_campaign_now(campaign_id: int, context: dict = Depends(operator
         return await finish.freeze(db, campaign_id, actor=actor)
 
 
-@router.post("/campaigns/{campaign_id}/finish", dependencies=[Depends(require_director_action("FINISH"))])
+@router.post("/campaigns/{campaign_id}/finish")
 async def start_campaign_finish(campaign_id: int, request: CampaignFinishRequest,
                                 context: dict = Depends(operator_write_context),
                                 db: AsyncSession = Depends(get_db)):
@@ -149,8 +148,7 @@ async def start_campaign_finish(campaign_id: int, request: CampaignFinishRequest
         raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
 
 
-@router.post("/campaigns/{campaign_id}/snapshot/recompute", status_code=204,
-             dependencies=[Depends(require_director_action())])
+@router.post("/campaigns/{campaign_id}/snapshot/recompute", status_code=204)
 async def recompute_campaign_snapshot(campaign_id: int, context: dict = Depends(operator_write_context),
                                       db: AsyncSession = Depends(get_db)) -> Response:
     """Append a version of a finished campaign's snapshot."""
@@ -177,8 +175,7 @@ async def read_campaign_pace(campaign_id: Annotated[int, Path(gt=0, lt=2**63)],
         raise HTTPException(error.status, error.detail()) from None
 
 
-@router.post("/campaigns/{campaign_id}/pace-summary", status_code=201,
-             dependencies=[Depends(require_director_action())])
+@router.post("/campaigns/{campaign_id}/pace-summary", status_code=201)
 async def ask_campaign_pace(campaign_id: Annotated[int, Path(gt=0, lt=2**63)],
                             db: Annotated[AsyncSession, Depends(get_db)]):
     try:
@@ -221,7 +218,7 @@ async def record_campaign_design_verdict(review_id: int, request: CampaignDesign
         raise HTTPException(error.status, error.code) from None
 
 
-@router.post("/campaign-design-findings/{finding_id}/accept", dependencies=[Depends(require_director_action())])
+@router.post("/campaign-design-findings/{finding_id}/accept")
 async def accept_campaign_design_finding(finding_id: int, request: CampaignDesignAcceptance,
                                          context: Annotated[dict, Depends(operator_write_context)],
                                          db: Annotated[AsyncSession, Depends(get_db)]):
@@ -233,8 +230,7 @@ async def accept_campaign_design_finding(finding_id: int, request: CampaignDesig
         raise HTTPException(error.status, error.code) from None
 
 
-@router.post("/campaigns/{campaign_id}/design-delivery/{scope_id}/{issue_number}/accept",
-             dependencies=[Depends(require_director_action())])
+@router.post("/campaigns/{campaign_id}/design-delivery/{scope_id}/{issue_number}/accept")
 async def accept_campaign_design_delivery(campaign_id: int, scope_id: int, issue_number: int,
                                           request: CampaignDesignDeliveryAcceptanceRequest,
                                           context: Annotated[dict, Depends(operator_write_context)],

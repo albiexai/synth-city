@@ -3,8 +3,8 @@ import { Download } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { API_BASE_URL } from '@/lib/constants'
-import { buildEndpoint } from '@/lib/api'
+import { toast } from 'sonner'
+import { apiDownload, buildEndpoint } from '@/lib/api'
 
 type Dataset = 'summary' | 'daily' | 'sessions' | 'monthly' | 'blocks'
 type Format = 'json' | 'csv'
@@ -25,20 +25,19 @@ export function ExportCard({ projectPath }: ExportCardProps) {
   const [dataset, setDataset] = useState<Dataset>('daily')
   const [format, setFormat] = useState<Format>('csv')
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     const endpoint = buildEndpoint('usage/export', {
       dataset,
       format,
       project_path: projectPath ?? undefined,
     })
-    // Trigger a real download so the browser honors Content-Disposition
-    const url = `${API_BASE_URL}${endpoint}`
-    const a = document.createElement('a')
-    a.href = url
-    a.rel = 'noopener'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
+    // #2202: a plain link would carry no credential, so with sign-in on it would be refused. The file comes through
+    // the credentialed request every read makes, saved under the server's Content-Disposition name.
+    try {
+      await apiDownload(endpoint, `usage-${dataset}.${format}`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'The export failed')
+    }
   }
 
   return (

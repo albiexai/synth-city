@@ -10,17 +10,27 @@ import {
   updateTeamGithubContinuationPolicy,
   updateTeamGithubScope,
 } from './api'
+import { useTeamAction } from './teamActionPermissions'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 
 /**
  * The settings handlers of one watched repository. Every request, Director key
  * prompt and message is the one the Autonomy tab used before they moved here (#536).
  */
-export function useScopeSettings({ refresh }: { refresh: () => Promise<void> }) {
+export function useScopeSettings({ presetId, refresh }: { presetId: number; refresh: () => Promise<void> }) {
+  const director = useTeamAction('team_director', presetId)
   const { withOperatorToken, tokenDialog } = useOperatorTokenFlow('to change autonomy or recovery settings')
 
+  const withScopePermission: typeof withOperatorToken = async (action) => {
+    director.assertAllowed()
+    return withOperatorToken((credential) => {
+      director.assertAllowed()
+      return action(credential)
+    })
+  }
+
   const saveScope = (scopeId: number, input: TeamGithubScopeUpdate) =>
-    withOperatorToken(async (operatorToken) => {
+    withScopePermission(async (operatorToken) => {
       try {
         await updateTeamGithubScope(scopeId, input, operatorToken)
         await refresh()
@@ -32,7 +42,7 @@ export function useScopeSettings({ refresh }: { refresh: () => Promise<void> }) 
     })
 
   const savePolicy = (scopeId: number, input: TeamGithubContinuationPolicyUpdate) =>
-    withOperatorToken(async (operatorToken) => {
+    withScopePermission(async (operatorToken) => {
       try {
         await updateTeamGithubContinuationPolicy(scopeId, input, operatorToken)
         await refresh()
@@ -44,7 +54,7 @@ export function useScopeSettings({ refresh }: { refresh: () => Promise<void> }) 
     })
 
   const removeScope = (scope: TeamGithubScope) =>
-    withOperatorToken(async (operatorToken) => {
+    withScopePermission(async (operatorToken) => {
       try {
         await deleteTeamGithubScope(scope.id, operatorToken)
         await refresh()

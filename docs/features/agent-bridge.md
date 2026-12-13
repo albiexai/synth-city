@@ -38,9 +38,9 @@ The **Team lanes** action opens a fullscreen vertical-lane layout for a team (wh
 
 Live terminal streaming runs over a WebSocket PTY relay (`tmux attach-session`) authenticated with single-use 30-second tokens from `/api/v1/agent-bridge/token` (passed via `Sec-WebSocket-Protocol` with same-origin checks when `Origin` is present):
 
-- **Read-only attach and preview** require no Director key.
-- **Interactive terminal mode and killing a session** strictly require the Director key (`X-Synth-City-Operator-Token`); Agent Mail session tokens cannot enable interactive mode or kill sessions.
-- **Spawning a session and pasting image attachments** require the Director key in the UI. Via the API, a qualifying authenticated MCP Mail session may spawn a `plain` session for its own provider in its own repository without launch overrides (other providers, modes, repositories, or overrides return `403 operator_spawn_override_required`), or paste an image attachment into its own bound pane.
+- **Read-only attach and preview** require no Director key with sign-in off. With sign-in on, see [Which sessions a terminal can open](#which-sessions-a-terminal-can-open-and-what-it-shows).
+- **Interactive terminal mode and killing a session** strictly require the Director key (`X-Synth-City-Operator-Token`), or with sign-in on a signed-in admin or the emergency key; Agent Mail session tokens cannot enable interactive mode or kill sessions.
+- **Spawning a session and pasting image attachments** require the Director key in the UI (with sign-in on, a signed-in admin or the emergency key). Via the API, a qualifying authenticated MCP Mail session may spawn a `plain` session for its own provider in its own repository without launch overrides (other providers, modes, repositories, or overrides return `403 operator_spawn_override_required`), or paste an image attachment into its own bound pane.
 
 ## Image attachments
 
@@ -69,7 +69,7 @@ The displayed order is the grid attachment order, the team-lane slot order, or t
 
 ## New Sessions
 
-The **New session** dialog starts with a provider choice (requires the Director key when configured) and launches standalone sessions through `POST /api/v1/agent-bridge/sessions` across all registered harnesses:
+The **New session** dialog starts with a provider choice (requires the Director key; with sign-in on, a signed-in admin or the emergency key) and launches standalone sessions through `POST /api/v1/agent-bridge/sessions` across all registered harnesses:
 
 - **Claude Code:** plain session, worktree session, or resume session; Anthropic or Amazon Bedrock platform (with `bedrock_model`, AWS region, and AWS profile on Bedrock) and skip-permissions in the UI dialog. Non-Bedrock `model`, `reasoning_effort`, and initial `prompt` are supported via `POST /api/v1/agent-bridge/sessions` and Teams slot launches rather than the standalone UI dialog.
 - **Codex CLI:** new session (`codex --cd <directory>`), resume by session ID or `--last`, fork by session ID or `--last`; OpenAI or Amazon Bedrock platform (passing `model_provider = "amazon-bedrock"` and optional AWS region/profile without collecting AWS secrets); model and profile fields, reasoning effort, sandbox, approval policy, web search, prompt seed, and explicit dangerous bypass mode.
@@ -79,6 +79,18 @@ The **New session** dialog starts with a provider choice (requires the Director 
 - **Muse Code:** standalone plain session in the UI dialog; `muse resume <session id>`, model, reasoning effort, initial prompt, and skip-permissions (`--yolo`) are supported through `POST /api/v1/agent-bridge/sessions` and Teams slot launches rather than the standalone UI dialog.
 - **Antigravity CLI:** standalone new session or exact `--conversation <id>` resume with optional model, reasoning effort, and prompt seed in the UI dialog (`--dangerously-skip-permissions` is supported via `POST /api/v1/agent-bridge/sessions` rather than a standalone UI checkbox).
 - **oh-my-pi (isolated test instance only):** **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), using the exact UUIDv7 or absolute session-file path for the same workspace, with the fixed stub model (`kitstub/stub`, read-only in the UI), optional reasoning effort, and a literal initial prompt (missing or mismatched files are refused, non-stub models fail with `omp_real_provider_unavailable`, and the stub rejects a leading `@`).
+
+## Which sessions a terminal can open, and what it shows
+
+With sign-in on, a terminal ticket is issued only to a signed-in user or the operator key, and only for a session that Agent Bridge discovered: an agent pane in the session list. Discovery lists every pane running a recognized agent program, including sessions started by hand. So who may watch what depends on the caller:
+
+- **Admins and the operator key** may open a read-only or interactive terminal on any discovered session.
+- **Members** may preview or open a read-only terminal only on a discovered session that is bound to a current slot of a team they direct. A session started by hand, one whose slot was removed, or one bound to another team is refused with `403 admin_required`.
+- **A request with no sign-in**, or with only an Agent Mail session, gets no ticket (`401 signin_required`).
+
+A target that is not discovered is refused with `404 session_not_found`. Every attach checks again. If the session has ended since the ticket was issued, the connection closes with code `4404`; if the session is no longer bound to a slot of a team the member directs, it closes with code `4403`. No terminal opens in either case. At attach, the target is looked up again and the terminal attaches by that pane's stable pane ID, so renumbering between that lookup and the attach cannot redirect it. With sign-in off, tickets and attach work as before. The preview's discovery rule applies in both modes (#2186); with sign-in on, the preview also applies the member rule above (#2278).
+
+The boundary is the tmux session, not the single pane. A terminal attaches to the whole tmux session that contains the pane and makes that pane's window current. A viewer sees that window, including any other pane in it, and sees another window if another client switches the session's current window. For members and Directors this is accepted for team-bound sessions. Pane-level isolation is planned for v4.6 (#2160).
 
 ## Terminals when agents run as another user
 

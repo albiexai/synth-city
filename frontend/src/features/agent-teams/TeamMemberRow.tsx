@@ -9,6 +9,7 @@ import { getTeamSlotColorClasses } from '@/lib/agentTeamColors'
 import { cn } from '@/lib/utils'
 import type { AgentStatus } from '@/types/agentStatus'
 import type { AgentTeamSlot } from '@/types/agentTeams'
+import type { useTeamAction } from './teamActionPermissions'
 
 export interface MemberActions {
   onLaunch: () => void
@@ -26,6 +27,7 @@ export function TeamMemberRow({
   last,
   status,
   actions,
+  permission,
 }: {
   slot: AgentTeamSlot
   isLeader: boolean
@@ -33,6 +35,7 @@ export function TeamMemberRow({
   last: boolean
   status: AgentStatus | null | undefined
   actions: MemberActions
+  permission?: Pick<ReturnType<typeof useTeamAction>, 'aria' | 'isAllowed'>
 }) {
   const [expanded, setExpanded] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -45,6 +48,7 @@ export function TeamMemberRow({
   const trustPending = slot.workspace_trust_status === 'pending'
   const trustFailed = slot.workspace_trust_status === 'failed'
   const choose = (action: () => void) => () => {
+    if (permission && !permission.isAllowed()) return
     setMenuOpen(false)
     action()
   }
@@ -85,14 +89,14 @@ export function TeamMemberRow({
               className="absolute right-0 top-full z-20 mt-1 grid w-40 gap-1 rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
               onKeyDown={(event) => { if (event.key === 'Escape') setMenuOpen(false) }}
             >
-              <Button role="menuitem" variant="ghost" size="sm" className="justify-start" disabled={!slot.enabled} onClick={choose(actions.onLaunch)}>Launch</Button>
-              <Button role="menuitem" variant="ghost" size="sm" className="justify-start" onClick={choose(actions.onEdit)}>Edit</Button>
+              <Button {...permission?.aria} role="menuitem" variant="ghost" size="sm" className="justify-start" disabled={!slot.enabled && !permission?.aria} onClick={choose(() => { if (slot.enabled) actions.onLaunch() })}>Launch</Button>
+              <Button {...permission?.aria} role="menuitem" variant="ghost" size="sm" className="justify-start" onClick={choose(actions.onEdit)}>Edit</Button>
               {actions.onSetLeader && (
-                <Button role="menuitem" variant="ghost" size="sm" className="justify-start" onClick={choose(actions.onSetLeader)}>Set Leader</Button>
+                <Button {...permission?.aria} role="menuitem" variant="ghost" size="sm" className="justify-start" onClick={choose(actions.onSetLeader)}>Set Leader</Button>
               )}
-              <Button role="menuitem" variant="ghost" size="sm" className="justify-start" disabled={first} onClick={choose(() => actions.onMove(-1))}>Move up</Button>
-              <Button role="menuitem" variant="ghost" size="sm" className="justify-start" disabled={last} onClick={choose(() => actions.onMove(1))}>Move down</Button>
-              <Button role="menuitem" variant="ghost" size="sm" className="justify-start text-destructive" onClick={choose(actions.onDelete)}>Delete</Button>
+              <Button {...permission?.aria} role="menuitem" variant="ghost" size="sm" className="justify-start" disabled={first && !permission?.aria} onClick={choose(() => { if (!first) actions.onMove(-1) })}>Move up</Button>
+              <Button {...permission?.aria} role="menuitem" variant="ghost" size="sm" className="justify-start" disabled={last && !permission?.aria} onClick={choose(() => { if (!last) actions.onMove(1) })}>Move down</Button>
+              <Button {...permission?.aria} role="menuitem" variant="ghost" size="sm" className="justify-start text-destructive" onClick={choose(actions.onDelete)}>Delete</Button>
             </div>
           )}
         </div>

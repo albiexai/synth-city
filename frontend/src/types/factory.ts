@@ -455,6 +455,7 @@ export type SnapshotMetric = {
   value: number | null;
   sample_count: number;
   unknown_count: number;
+  excluded_count?: number;
   unknown_reasons: string[];
   source: string;
   coverage: string;

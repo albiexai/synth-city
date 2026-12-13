@@ -49,6 +49,20 @@ describe("the test growth of the CI page", () => {
     expect(section).not.toHaveTextContent("Suites not configured");
   });
 
+  it("marks a total that only some suites measured as partial and says how many are unknown (#2113)", () => {
+    const size = [
+      { unit: "test_cases", start: 1425, end: 1391, change: -34, change_percent: -34 / 14.25, known_suites: 1, expected_suites: 5 },
+      { unit: "test_definitions", start: 261, end: 261, change: 0, change_percent: 0, known_suites: 1, expected_suites: 5 },
+    ];
+    const section = render4a({ ...growth.synth_city, size, repositories: [{ ...growth.synth_city.repositories[0], size }] });
+    const repository = within(section).getByRole("group", { name: "albiexai/synth-city" });
+    for (const total of [within(section).getByRole("group", { name: "Campaign total" }), within(repository).getByRole("group", { name: "Repository total" })]) {
+      expect(total).toHaveTextContent("1,425 → 1,391 test cases (−34, −2.4%)");
+      expect(within(total).getAllByText("partial: 1 of 5 suites known, change unknown for 4")).toHaveLength(2);
+      expect(total).not.toHaveTextContent(/\d suites known(?!, change unknown)/);
+    }
+  });
+
   it("shows the known end of a suite whose other end is unknown, with its source", () => {
     const repository = within(render4a(growth.partial)).getByRole("group", { name: "albiexai/partial" });
     expect(repository).toHaveTextContent("Start 4,360 test definitions");

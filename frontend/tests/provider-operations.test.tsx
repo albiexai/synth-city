@@ -10,7 +10,8 @@ import { refreshProviderOperations, resetProviderOperations, isProviderOperation
 import { apiClient } from '../src/lib/api'
 import { providerOperationKeys, type AgentProviderId, type AgentProviderStatus, type ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
-import { fixtureFetch, jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { fixtureFetch } from './helpers/authStatus'
 
 vi.mock('../src/features/config/ConfigViewerPage', () => ({ ConfigViewerPage: function Editor() {
   const { selectedProviderId } = useProviderContext()
@@ -263,6 +264,17 @@ describe('required catalog native guards', () => {
   expect(document.title).toBe('Plans · Codex CLI · Albiex Synth City')
   view.unmount()
   expect(document.title).toBe(before)
+ })
+ // invariant
+ it('sets no tab title for a name that an object inherits', async()=>{
+  for (const [provider,surface] of [['claude-code','constructor'],['codex-cli','constructor'],['codex-cli','toString'],['claude-code','__proto__']]) {
+   const before=document.title
+   fixtureFetch(answer); const view=native(`/harnesses/${provider}/${surface}`); await settle()
+   expect(screen.getByText('Native page unavailable')).toBeInTheDocument()
+   expect(document.title,`${provider}/${surface}`).toBe(before)
+   expect(document.title).not.toMatch(/Object|toString|native code/)
+   view.unmount()
+  }
  })
  // invariant
  it('permits only the known exact operations GET bootstrap and no catalog POST/subpaths', async()=>{

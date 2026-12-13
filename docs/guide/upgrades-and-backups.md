@@ -66,7 +66,7 @@ If `sqlite3` is not installed, **stop Synth City first** and copy `backend/synth
 
    ```bash
    git fetch --tags
-   git checkout v4.4.4
+   git checkout v4.5.0
    ./scripts/install.sh
    ```
 
@@ -88,11 +88,17 @@ If `sqlite3` is not installed, **stop Synth City first** and copy `backend/synth
 
    Confirm `"status": "running"` on `/health`, `"status": "ok"` and `"health": "ok"` on `/api/v1/health`, and check `GET /api/v1/health/findings` if `"health"` is `"degraded"`.
 
+   With sign-in on, `/health` returns only `{"status": "running"}`, and `/api/v1/health` and `/api/v1/health/findings` require a signed-in user. See [Installation health](/guide/installation-health#sign-in-off-vs-sign-in-on).
+
+### Upgrading to v4.5
+
+The v4.5 upgrade keeps GitHub sign-in off until an admin configures it, so the factory keeps working as before with the existing operator key. One exception: actions that go through the route-authority check (Admin, Team Director and User actions, and Settings authority writes when a key is configured) refuse a request that carries a current Agent Mail session with `403 director_action_not_via_mail`, even with a valid operator key. Routes that keep a direct operator-key check, such as `GET /api/v1/health/memory-diagnostics`, are not affected. Routes whose authority admits an eligible Mail session keep that path, for example a current MCP session pasting into its own live pane. The Agent Mail MCP server never sends the operator key, so agents that use it are not affected. On first start, the upgrade creates the bootstrap admin and makes it a Director of the existing teams. See [Upgrading or turning on sign-in](/guide/users-and-team-directors#upgrading-or-turning-on-sign-in).
+
 ### What happens automatically on startup
 
 Do **not** delete `backend/synth_city.db` during an upgrade. During FastAPI startup (`backend/app/main.py`):
 
-- `init_db()` applies additive schema changes (new tables, columns, indexes, and one-time data migrations) in place.
+- `init_db()` applies additive schema changes (new tables, columns, indexes, and one-time data migrations) in place. It also makes sure the bootstrap admin exists.
 - `upgrade_providers()` checks and resumes any pending durable Agent Mail MCP provider upgrades (recording status in `~/.albiex-synth-city/provider-upgrade-status.json`).
 - Expired Agent Bridge attachments beyond `BRIDGE_ATTACHMENT_RETENTION_DAYS` are pruned.
 - Orphaned terminal PTY relay processes from a prior run are cleaned up (unless `TEST_INSTANCE=true`).

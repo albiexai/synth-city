@@ -7,7 +7,7 @@ An incomplete observation raises an error. It never supplies a green fallback.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -93,8 +93,10 @@ def capture_raw_check_observation() -> Iterator[RawCheckObservation]:
 
 
 class _Reader:
-    def __init__(self, http: httpx.AsyncClient, headers: dict, owner: str, repo: str, sha: str):
+    def __init__(self, http: httpx.AsyncClient, headers: dict, owner: str, repo: str, sha: str,
+                 status_check: Callable[[httpx.Response], None] | None):
         self.http, self.headers = http, headers
+        self.status_check = status_check
         self.prefix = f"/repos/{owner}/{repo}"
         self.repository, self.sha = f"{owner}/{repo}", sha
         self.remaining = _MAX_REQUESTS
@@ -108,7 +110,10 @@ class _Reader:
             path, params=params, headers=self.headers, follow_redirects=False,
             timeout=max(0.01, self.deadline - monotonic()),
         )
-        response.raise_for_status()
+        if self.status_check is None:
+            response.raise_for_status()
+        else:
+            self.status_check(response)
         url = urlsplit(str(response.request.url))
         _require(
             url.scheme == "https" and url.netloc == "api.github.com" and url.path == path,
@@ -332,12 +337,13 @@ class _Reader:
         return effective
 
 
-async def observe_checks(http: httpx.AsyncClient, headers: dict, owner: str, repo: str, sha: str) -> list[dict]:
+async def observe_checks(http: httpx.AsyncClient, headers: dict, owner: str, repo: str, sha: str, *,
+                         status_check: Callable[[httpx.Response], None] | None = None) -> list[dict]:
     _require(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) is not None, "invalid_check_head")
     _require(all(isinstance(v, str) and re.fullmatch(r"[\w.-]+", v) is not None for v in (owner, repo)), "invalid_check_repository")
     try:
         async with asyncio.timeout(_DEADLINE_SECONDS):
-            return await _Reader(http, headers, owner, repo, sha).observe()
+            return await _Reader(http, headers, owner, repo, sha, status_check).observe()
     except GithubRateLimited:
         raise
     except (httpx.HTTPError, TimeoutError) as exc:

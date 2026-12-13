@@ -71,7 +71,7 @@ When enabled, status line settings are stored in the controller user's `~/.claud
 
 Custom and built-in preset scripts are saved to `~/.claude/statusline.sh` and marked executable automatically.
 
-- **Director key:** Because status line commands execute on the host, all write operations (`PUT /api/v1/statusline`, applying presets/powerline themes, saving custom scripts, and running script previews) require the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Director key:** Because status line commands execute on the host, all write operations (`PUT /api/v1/statusline`, applying presets/powerline themes, saving custom scripts, and running script previews) require the Director key (`X-Synth-City-Operator-Token`) whenever one is configured. With sign-in on, a signed-in admin or the emergency key can make these changes.
 - **Controller home only:** Status Line reads and writes the controller user's `~/.claude/settings.json` and `~/.claude/statusline.sh`; it does not follow `X-Harness-Scope-User`.
 
 ## Tips

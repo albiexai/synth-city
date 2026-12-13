@@ -3,6 +3,8 @@ import { Link, useLocation } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { operatorHeaders } from "@/features/agent-teams/api";
 import { isOperatorTokenRequired } from "@/features/agent-teams/operatorAuth";
+import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
+import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { apiClient } from "@/lib/api";
 import { anchor } from "./styles";
@@ -35,6 +37,7 @@ const waitingReasons: Record<string, string> = {
 export function RepositoryWorkspaces({ scopeId }: { scopeId: number }) {
   const { hash } = useLocation();
   const card = useRef<HTMLElement>(null);
+  const access = useTeamAction("admin");
   const { withOperatorToken, tokenDialog } = useOperatorTokenFlow("to read workspace status");
   const [data, setData] = useState<WorkspaceReadiness | null>(null);
   const [loading, setLoading] = useState(false);
@@ -48,15 +51,17 @@ export function RepositoryWorkspaces({ scopeId }: { scopeId: number }) {
   }, [hash]);
 
   async function load() {
+    if (!access.isAllowed()) return;
     setLoading(true);
     setData(null);
     setFailed(false);
     try {
-      const result = await withOperatorToken((token) =>
-        apiClient<WorkspaceReadiness>(`agent-teams/github-scopes/${scopeId}/workspaces/readiness`, {
+      const result = await withOperatorToken((token) => {
+        access.assertAllowed();
+        return apiClient<WorkspaceReadiness>(`agent-teams/github-scopes/${scopeId}/workspaces/readiness`, {
           headers: operatorHeaders(token),
-        }),
-      );
+        });
+      });
       if (result.scope_id !== scopeId) throw new Error("Workspace status scope changed");
       setData(result);
     } catch (error) {
@@ -79,13 +84,14 @@ export function RepositoryWorkspaces({ scopeId }: { scopeId: number }) {
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 id="repository-workspaces-title" className="text-base font-semibold">Workspaces</h3>
-        <Button type="button" variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+        <Button type="button" variant="outline" size="sm" onClick={() => void load()} disabled={loading} {...access.aria}>
           {data ? "Refresh workspace status" : "Load workspace status"}
         </Button>
       </div>
-      {loading && <p role="status" className="text-sm text-muted-foreground">Loading workspace status…</p>}
-      {failed && <p role="alert" className="text-sm text-destructive">Workspace status could not be loaded.</p>}
-      {data && (
+      <ReadOnlyNotice id={access.id} reason={access.reason} />
+      {access.allowed && loading && <p role="status" className="text-sm text-muted-foreground">Loading workspace status…</p>}
+      {access.allowed && failed && <p role="alert" className="text-sm text-destructive">Workspace status could not be loaded.</p>}
+      {access.allowed && data && (
         <div className="space-y-3 text-sm">
           {data.workspaces.length ? (
             <ul aria-label="Dispatch workspaces" className="divide-y">
@@ -120,7 +126,7 @@ export function RepositoryWorkspaces({ scopeId }: { scopeId: number }) {
           </div>
         </div>
       )}
-      {tokenDialog}
+      {access.allowed && tokenDialog}
     </section>
   );
 }

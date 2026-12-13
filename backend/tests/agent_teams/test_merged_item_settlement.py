@@ -527,6 +527,7 @@ async def test_an_exact_replay_is_idempotent_and_a_changed_replay_conflicts(db):
 async def _route(db, monkeypatch, client):
     """The maintenance router over one finalize-merged URL, with the PR read replaced by the fake client's pull."""
     from app.api.v1 import factory_maintenance
+    from app.api.v1.router import router
     reads = []
 
     async def merged_pull(db_, scope_, item_):
@@ -536,7 +537,7 @@ async def _route(db, monkeypatch, client):
     monkeypatch.setattr(factory_maintenance, "read_merged_pull", merged_pull)
     monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
     app = FastAPI()
-    app.include_router(factory_maintenance.router, prefix="/api/v1/agent-teams")
+    app.include_router(router, prefix=settings.api_v1_prefix)
 
     async def database():
         yield db
@@ -613,6 +614,7 @@ async def test_operator_delivers_accepted_work_after_the_continuation_budget_is_
     review_args = dict(dispatch_nonce=a.item.dispatch_nonce, head_sha=a.head, reviewer_member_id=reviewer.id,
                        summary="Independent exact head review", evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-11")
     review = await record_head_review(db, a.item, verdict="accepted", **review_args)
+    review_id = review.id
     service_client.check_runs = green_runs(a.head, ["required"])
     moved = "f" * 40
     if case == "head moved":
@@ -675,7 +677,7 @@ async def test_operator_delivers_accepted_work_after_the_continuation_budget_is_
     if code is None:
         assert a.item.dispatch_status == "merged" and a.item.auto_merged_at
         assert len(deliveries) == 1 and deliveries[0].actor_kind == "operator"
-        assert deliveries[0].after_values["head_sha"] == a.head and deliveries[0].after_values["review_id"] == review.id
+        assert deliveries[0].after_values["head_sha"] == a.head and deliveries[0].after_values["review_id"] == review_id
         assert await db.scalar(select(GithubMergeAttempt.status)) == "merged"
     else:
         assert a.item.dispatch_status == "escalated" and not deliveries

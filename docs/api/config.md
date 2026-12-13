@@ -4,9 +4,11 @@ Manage Claude Code configuration across all scopes. Codex CLI uses a separate TO
 
 ## Authentication and Scope
 
-- **Claude Code (`/api/v1/config/*`, `SCOPED_SETTINGS`):** Write methods (`PUT`, `POST`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; reads follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
-- **Raw file reads (`require_operator_for_file_access`):** `GET /api/v1/config/raw`, `GET /api/v1/codex-config/file`, and `GET /api/v1/codex-config/raw` require `X-Synth-City-Operator-Token` on **GET** whenever `OPERATOR_TOKEN` is configured, and enforce strict path allowlists (`403 path_not_allowed` on Claude raw reads; `400` on disallowed Codex paths).
-- **Codex CLI (`/api/v1/codex-config*`, `SETTINGS_WRITES`):** Write methods (`PATCH`, `PUT`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured; operates on the controller user's `$CODEX_HOME` only (does not use `X-Harness-Scope-User`).
+With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin, Team Director and Settings authority, and reads need no credential unless this page says otherwise. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority).
+
+- **Claude Code (`/api/v1/config/*`, `SCOPED_ROUTE_GUARD`):** Write methods (`PUT`, `POST`) need Settings authority: `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env` (with sign-in on, a signed-in admin or the emergency key). With sign-in on, reads need an admin; reads follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
+- **Raw file reads (`require_operator_for_file_access`):** `GET /api/v1/config/raw`, `GET /api/v1/codex-config/file`, and `GET /api/v1/codex-config/raw` need Admin authority: `X-Synth-City-Operator-Token` on **GET** whenever `OPERATOR_TOKEN` is configured (with sign-in on, a signed-in admin or the emergency key), and enforce strict path allowlists (`403 path_not_allowed` on Claude raw reads; `400` on disallowed Codex paths).
+- **Codex CLI (`/api/v1/codex-config*`, `ROUTE_GUARD`):** Write methods (`PATCH`, `PUT`) need Settings authority: `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured (with sign-in on, a signed-in admin or the emergency key); operates on the controller user's `$CODEX_HOME` only (does not use `X-Harness-Scope-User`).
 
 ## Endpoints
 
@@ -45,7 +47,7 @@ Returns the merged configuration from all scopes (with sensitive values masked).
 GET /api/v1/config/raw?path={file_path}
 ```
 
-Returns the raw content of an allowlisted configuration file (user files under `~/.claude/` or `~/.claude.json`, or files inside registered project directories). Requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured; disallowed paths return `403 path_not_allowed`.
+Returns the raw content of an allowlisted configuration file (user files under `~/.claude/` or `~/.claude.json`, or files inside registered project directories). Requires Admin authority: `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured, or a signed-in admin with sign-in on; disallowed paths return `403 path_not_allowed`.
 
 ### Get Settings by Scope
 
@@ -128,7 +130,7 @@ GET /api/v1/codex-config/file?path={file_path}
 GET /api/v1/codex-config/raw?path={file_path}
 ```
 
-Returns raw content only for safe allowlisted files under `$CODEX_HOME` (`/codex-config/raw` aliases `/codex-config/file`). Both require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured.
+Returns raw content only for safe allowlisted files under `$CODEX_HOME` (`/codex-config/raw` aliases `/codex-config/file`). Both require Admin authority: `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured, or a signed-in admin with sign-in on.
 
 ### Update Codex Settings
 

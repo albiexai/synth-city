@@ -6,13 +6,13 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from app.api.v1.deps import require_mail_session_or_operator
-from app.main import app
+from app.api.v1 import deps
 from app.models import factory_schemas as wire
 from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.services import factory_projection_service as projection
 from app.services import heavy_read_admission as admission_module
 from app.services import shared_read_cache as cache_module
+from app.services.agent_mail_service import agent_mail_service
 from app.services.operations_health_service import operations_health_service
 
 pytestmark = pytest.mark.asyncio
@@ -156,14 +156,19 @@ async def test_frozen_response_contract(factory_client, factory_store, monkeypat
     await record("protected-errors", "unauthenticated", retry_path, status=401, method="POST", json={})
     await record("protected-errors", "state_conflict", retry_path, status=409, method="POST", json={},
                  headers={"X-Synth-City-Operator-Token": "synthetic-factory-operator"})
-    monkeypatch.setattr(projection.settings, "mail_capability_tokens_required", True)
-    async def synthetic_owner():
-        return owner_session
-    app.dependency_overrides[require_mail_session_or_operator] = synthetic_owner
-    try:
-        await record("protected-errors", "wrong_actor", retry_path, status=403, method="POST", json={})
-    finally:
-        app.dependency_overrides.pop(require_mail_session_or_operator)
+    owner_token = "synthetic-frozen-fixture-owner"
+    async with factory_store.maker() as db:
+        session = await db.get(MailAgentSession, owner_session.id)
+        session.capability_token_hash = agent_mail_service.hash_capability_token(owner_token)
+        await db.commit()
+    with monkeypatch.context() as patch:
+        patch.setattr(projection.settings, "mail_capability_tokens_required", True)
+        patch.setattr(
+            deps.peer_process, "pane_is_alive",
+            lambda pid, start: (pid, start) == (session.bound_pane_pid, session.bound_pane_proc_start),
+        )
+        await record("protected-errors", "wrong_actor", retry_path, status=403, method="POST", json={},
+                     headers={"X-Synth-City-Session-Token": owner_token})
 
     schemas = {name: getattr(wire, name).model_json_schema() for name in (
         "OverviewResponse", "WorkListResponse", "WorkDetailResponse", "RepositoryListResponse",

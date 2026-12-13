@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { operatorWriteHeaders } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import type { MarketplacePlugin, PluginInstallResponse, PluginScope } from "@/types/plugins";
 import {
   Dialog,
@@ -77,9 +77,9 @@ export function PluginInstallWizard({
     setStep("installing");
 
     try {
-      const response = await fetch("/api/v1/plugins/install", {
+      const response = await apiFetch("plugins/install", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...operatorWriteHeaders("POST") },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: plugin.name,
           marketplace_name: marketplaceName,

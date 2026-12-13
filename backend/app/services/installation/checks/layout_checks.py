@@ -1,0 +1,107 @@
+"""Verify the installation's declared users, workspace and tooling."""
+from __future__ import annotations
+
+import asyncio
+import grp
+import os
+import pwd
+import re
+import stat
+import sys
+
+from app.services.installation.engine import CheckContext, Fix
+
+from . import RECOMMENDED, MachineCheck, Reading, effective_agent_user, read_command, read_tmux
+
+
+async def _mode(ctx: CheckContext) -> Reading:
+    return Reading("pass", "Installation mode is known", {"mode": ctx.layout.layout.mode})
+
+
+def _accounts(ctx: CheckContext) -> Reading:
+    layout = ctx.layout.layout
+    try:
+        controller = pwd.getpwnam(layout.controller_user)
+        agent = pwd.getpwnam(effective_agent_user(ctx))
+        if layout.mode == "dedicated":
+            if 0 in {controller.pw_uid, agent.pw_uid} or controller.pw_uid == agent.pw_uid:
+                return Reading("fail", "Dedicated mode needs distinct non-root controller and agent accounts")
+            if not layout.shared_group:
+                return Reading("fail", "The Dedicated layout needs a shared group")
+            grp.getgrnam(layout.shared_group)
+    except KeyError:
+        return Reading("fail", "An installation account or shared group does not exist")
+    except OSError:
+        return Reading("unknown", "Installation accounts could not be read")
+    return Reading("pass", "Installation accounts exist")
+
+
+async def _users(ctx: CheckContext) -> Reading:
+    return await asyncio.to_thread(_accounts, ctx)
+
+
+def _inspect_work_root(ctx: CheckContext) -> Reading:
+    layout = ctx.layout.layout
+    try:
+        info = layout.work_root.stat()
+        owner = pwd.getpwnam(layout.controller_user)
+        group = grp.getgrnam(layout.shared_group) if layout.mode == "dedicated" and layout.shared_group else None
+    except FileNotFoundError:
+        return Reading("fail", "The workspace root does not exist")
+    except (KeyError, OSError):
+        return Reading("unknown", "Workspace ownership could not be read")
+
+    dedicated = layout.mode == "dedicated"
+    usable = stat.S_ISDIR(info.st_mode) and info.st_uid == owner.pw_uid
+    if dedicated:
+        usable = usable and group is not None and info.st_gid == group.gr_gid and bool(info.st_mode & stat.S_ISGID)
+    evidence = {"owner_uid": str(info.st_uid), "group_gid": str(info.st_gid), "mode": oct(stat.S_IMODE(info.st_mode))}
+    if not usable or not os.access(layout.work_root, os.R_OK | os.W_OK | os.X_OK):
+        return Reading("fail", "Workspace root permissions do not match the layout", evidence)
+    return Reading("pass", "Workspace root is usable", evidence)
+
+
+async def _work_root(ctx: CheckContext) -> Reading:
+    return await asyncio.to_thread(_inspect_work_root, ctx)
+
+
+async def _versions(ctx: CheckContext) -> Reading:
+    node, git, tmux = await asyncio.gather(
+        read_command("node", "--version"), read_command("git", "--version"), read_tmux(ctx, "-V"),
+    )
+    evidence = {"Python": ".".join(str(part) for part in sys.version_info[:3])}
+    minimum_failed = sys.version_info[:2] < (3, 11)
+    unavailable = False
+    for tool, output in (("Node.js", node), ("Git", git), ("tmux", tmux)):
+        version = re.search(r"(?<!\d)(\d+)\.(\d+)(?:\.(\d+))?", output or "")
+        if version is None:
+            unavailable = True
+            continue
+        evidence[tool] = version[0]
+        if tool == "Node.js":
+            minimum_failed = minimum_failed or tuple(int(part) for part in version.groups()[:2]) < (22, 12)
+    if minimum_failed:
+        return Reading("fail", "A tool is below the supported version", evidence)
+    if unavailable:
+        return Reading("unknown", "A tool version could not be read", evidence)
+    return Reading("pass", "Tool versions meet the documented requirements", evidence)
+
+
+async def _agent_user(ctx: CheckContext) -> Reading:
+    declared = ctx.layout.layout.agent_user
+    effective = effective_agent_user(ctx)
+    if effective != declared:
+        return Reading(
+            "warn", "Configured harness user differs from the layout", {"effective_agent_user": effective},
+            Fix(kind="info", text="Reconcile the harness agent user setting with the installation layout."),
+        )
+    return Reading("pass", "The harness user matches the layout")
+
+
+CHECKS = (
+    MachineCheck("layout.mode", _mode, frozenset({"mode"})),
+    MachineCheck("layout.users", _users, frozenset({"mode", "agent_user", "controller_user", "shared_group"})),
+    MachineCheck("layout.work_root", _work_root, frozenset({"mode", "controller_user", "shared_group", "work_root"})),
+    MachineCheck("layout.tool_versions", _versions, frozenset({"mode", "install_root"})),
+    MachineCheck("layout.agent_user_consistent", _agent_user, frozenset({"agent_user"}), required_modes=RECOMMENDED),
+)

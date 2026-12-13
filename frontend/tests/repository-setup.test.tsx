@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Permissions } from "@/features/auth/usePermissions";
 
 const mocks = vi.hoisted(() => ({
   apiClient: vi.fn(),
@@ -15,9 +16,12 @@ const mocks = vi.hoisted(() => ({
   updateAgentTeamPreset: vi.fn(),
   updateTeamGithubScope: vi.fn(),
   projects: [] as Array<{ name: string; path: string }>,
-  getOperatorToken: vi.fn(() => "synthetic-operator"),
+  getOperatorToken: vi.fn<() => string | null>(() => "synthetic-operator"),
   setOperatorToken: vi.fn(),
   clearOperatorToken: vi.fn(),
+  permissions: {
+    mode: "signin_off", role: null, canAct: vi.fn(() => true), whyNot: () => null, refresh: async () => {},
+  } as Permissions,
   ApiHttpError: class ApiHttpError extends Error {
     status: number;
     constructor(message: string, status: number) {
@@ -27,9 +31,18 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/lib/api", () => ({ apiClient: mocks.apiClient, ApiHttpError: mocks.ApiHttpError }));
+vi.mock("@/lib/api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api")>(),
+  apiClient: mocks.apiClient,
+  ApiHttpError: mocks.ApiHttpError,
+}));
 vi.mock("@/contexts/ProjectContext", () => ({ useOptionalProjectContext: () => ({ projects: mocks.projects }) }));
-vi.mock("@/features/agent-teams/operatorAuth", () => ({
+vi.mock("@/features/auth/usePermissions", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/features/auth/usePermissions")>(),
+  usePermissions: () => mocks.permissions,
+}));
+vi.mock("@/features/agent-teams/operatorAuth", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/features/agent-teams/operatorAuth")>(),
   getOperatorToken: mocks.getOperatorToken,
   setOperatorToken: mocks.setOperatorToken,
   clearOperatorToken: mocks.clearOperatorToken,
@@ -48,6 +61,7 @@ vi.mock("@/features/agent-teams/api", () => ({
 }));
 
 import { RepositorySetupPage } from "../src/features/factory/RepositorySetupPage";
+import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 
 describe("guided repository setup", () => {
   function resetSetupScenario() {
@@ -55,6 +69,9 @@ describe("guided repository setup", () => {
     sessionStorage.clear();
     vi.clearAllMocks();
     mocks.projects = [];
+    mocks.permissions.mode = "signin_off";
+    mocks.permissions.role = null;
+    vi.mocked(mocks.permissions.canAct).mockReturnValue(true);
     mocks.getOperatorToken.mockReturnValue("synthetic-operator");
     mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
     mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
@@ -263,7 +280,7 @@ describe("guided repository setup", () => {
     expect(slots).toHaveLength(3);
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       merge_policy: "human", max_auto_merges_per_day: 0,
-    }), expect.any(String));
+    }), expect.objectContaining({ kind: "key" }));
   });
 
   // invariant
@@ -432,10 +449,10 @@ describe("guided repository setup", () => {
     expect(input.slots[2]).toMatchObject({ display_name: "Verifier", role: "verifier", enabled: true, area_labels: [], expertise: null });
     expect(mocks.updateAgentTeamLeader).toHaveBeenCalledWith(12, expect.objectContaining({
       leader_slot_id: 101, expected_leader_slot_id: null,
-    }), expect.any(String));
+    }), expect.objectContaining({ kind: "key" }));
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       merge_policy: "auto", max_auto_merges_per_day: 5, enabled: false,
-    }), expect.any(String));
+    }), expect.objectContaining({ kind: "key" }));
     expect(mocks.launchAgentTeam).not.toHaveBeenCalled();
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
@@ -538,7 +555,7 @@ describe("guided repository setup", () => {
     await screen.findByRole("heading", { name: "Saved configuration" });
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       test_suites: [{ ...suite, name: "Python unit", report_glob: null, artifact_glob: null, source_regex: null }],
-    }), expect.any(String));
+    }), expect.objectContaining({ kind: "key" }));
   });
 
   async function runDraftToSavedSetup() {
@@ -554,6 +571,133 @@ describe("guided repository setup", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
     await screen.findByText(/Saved configuration/);
   }
+
+  it.each(["Director", "new observation", "changed credential", "admin without directorship", "member Director"] as const)(
+    "binds installation warning acknowledgement to the authorized current review (%s)", async (variant) => {
+      const observedAt = "2026-12-10T18:02:00Z";
+      const warningCode = "services.backup_age";
+      const savedScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
+      const acknowledgement = {
+        code: warningCode, acknowledged: true, acknowledged_by: "Fixture Director",
+        acknowledged_at: observedAt, reason: "<b>Server-returned reason</b>",
+      };
+      let finish!: (value: typeof acknowledgement) => void;
+      const pending = new Promise<typeof acknowledgement>((resolve) => { finish = resolve; });
+      let reads = 0;
+      setUserSession("synthetic-readiness-admin");
+      mocks.permissions.mode = "session";
+      mocks.permissions.role = variant === "member Director" ? "member" : "admin";
+      vi.mocked(mocks.permissions.canAct).mockImplementation((holder, presetId) =>
+        holder === "team_director" && presetId === 12 && variant !== "admin without directorship");
+      mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [teamFixture(true)] });
+      mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [savedScope] });
+      mocks.apiClient.mockImplementation((endpoint: string) => {
+        if (endpoint === "factory/setup-preflight") return Promise.resolve({ status: "ready", observed_at: observedAt, checks: {} });
+        if (endpoint === "agent-teams/github-scopes/55/activation-readiness") return Promise.resolve({
+          status: "ready", observed_at: observedAt, blockers: [], cache_state: "fresh",
+          would_block: [{ code: "github.ci_on_base", state: "fail", summary: "CI should run on the base", checked_at: null }],
+          warnings: [{
+            ...acknowledgement, state: "warn", checked_at: null, acknowledged: false, reason: null,
+            summary: reads++ === 0 ? "Backup is overdue" : "Backup needs another check",
+          }],
+        });
+        if (endpoint === `agent-teams/github-scopes/55/readiness-warnings/${warningCode}/acknowledge`) return pending;
+        throw new Error(`Unexpected fixture endpoint: ${endpoint}`);
+      });
+      const app = <MemoryRouter><RepositorySetupPage /></MemoryRouter>;
+      const view = render(app);
+      await runDraftToSavedSetupWithExistingTeam(12);
+      fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+      await waitFor(() => expect(mocks.apiClient).toHaveBeenCalledWith(
+        "agent-teams/github-scopes/55/activation-readiness",
+        expect.objectContaining({ headers: { "X-Synth-City-User-Session": "synthetic-readiness-admin" } }),
+      ));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Enable this scope" })).toBeEnabled());
+      if (variant === "member Director") {
+        expect(screen.queryByText("Backup is overdue")).not.toBeInTheDocument();
+        return;
+      }
+
+      expect(await screen.findByText("CI should run on the base")).toBeVisible();
+      const open = screen.getByRole("button", { name: "Acknowledge Backup is overdue" });
+      if (variant === "admin without directorship") {
+        expect(open).toBeDisabled();
+        expect(screen.getAllByText(/Only a Director of this team/)).toHaveLength(1);
+        fireEvent.click(open);
+        expect(screen.queryByRole("textbox", { name: /Why is this acceptable/ })).not.toBeInTheDocument();
+        return;
+      }
+
+      fireEvent.click(open);
+      const form = screen.getByRole("form", { name: "Acknowledge Backup is overdue" });
+      fireEvent.change(within(form).getByRole("textbox"), { target: { value: "  An operator reason  " } });
+      fireEvent.click(within(form).getByRole("button", { name: "Acknowledge" }));
+      expect(mocks.apiClient).toHaveBeenCalledWith(
+        `agent-teams/github-scopes/55/readiness-warnings/${warningCode}/acknowledge`,
+        { method: "POST", headers: { "X-Synth-City-User-Session": "synthetic-readiness-admin" }, body: JSON.stringify({ reason: "An operator reason" }) },
+      );
+      if (variant === "new observation") {
+        fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+        expect(await screen.findByText("Backup needs another check")).toBeVisible();
+      } else if (variant === "changed credential") {
+        setUserSession("another-synthetic-readiness-admin");
+        view.rerender(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+        expect(screen.queryByText("Backup is overdue")).not.toBeInTheDocument();
+      }
+      await act(async () => { finish(acknowledgement); await pending; });
+      if (variant === "Director") {
+        expect(await screen.findByText(acknowledgement.reason)).toBeVisible();
+        expect(screen.getByText(/Acknowledged by Fixture Director/)).toBeVisible();
+      } else {
+        expect(screen.queryByText(acknowledgement.reason)).not.toBeInTheDocument();
+      }
+      expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
+      expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["changed saved scope", "configuration read refused"] as const)(
+    "clears stale installation advisories when renewed activation review fails (%s)", async (failure) => {
+      const observedAt = "2026-12-10T18:02:00Z";
+      const originalScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
+      let savedScope = originalScope;
+      mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [teamFixture(true)] });
+      mocks.fetchTeamGithubScopes.mockImplementation(async () => ({ scopes: [savedScope] }));
+      mocks.apiClient.mockImplementation((endpoint: string) => {
+        if (endpoint === "factory/setup-preflight") return Promise.resolve({ status: "ready", observed_at: observedAt, checks: {} });
+        if (endpoint === "agent-teams/github-scopes/55/activation-readiness") return Promise.resolve({
+          status: "ready", observed_at: observedAt, blockers: [], cache_state: "fresh", would_block: [],
+          warnings: [{
+            code: "services.backup_age", summary: "Backup is overdue", state: "warn", checked_at: null,
+            acknowledged: false, acknowledged_by: null, acknowledged_at: null, reason: null,
+          }],
+        });
+        throw new Error(`Unexpected fixture endpoint: ${endpoint}`);
+      });
+      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+      await runDraftToSavedSetupWithExistingTeam(12);
+
+      const review = screen.getByRole("button", { name: "Review current activation and overlap" });
+      fireEvent.click(review);
+      fireEvent.click(await screen.findByRole("button", { name: "Acknowledge Backup is overdue" }));
+      expect(screen.getByRole("form", { name: "Acknowledge Backup is overdue" })).toBeVisible();
+      if (failure === "changed saved scope") {
+        savedScope = { ...originalScope, repo_name: "a-different-repository" };
+      } else {
+        mocks.fetchConfigurationObservation.mockRejectedValueOnce(new Error("Configuration could not be refreshed."));
+      }
+
+      fireEvent.click(review);
+      expect(await screen.findByRole("alert")).toHaveTextContent(failure === "changed saved scope"
+        ? "The selected scope changed or no longer matches this draft."
+        : "Configuration could not be refreshed.");
+      expect(screen.queryByRole("region", { name: "Warnings" })).not.toBeInTheDocument();
+      expect(screen.queryByText("Backup is overdue")).not.toBeInTheDocument();
+      expect(screen.queryByRole("form", { name: "Acknowledge Backup is overdue" })).not.toBeInTheDocument();
+      expect(mocks.apiClient.mock.calls.filter(([endpoint]) => endpoint.endsWith("/activation-readiness"))).toHaveLength(1);
+      expect(mocks.apiClient.mock.calls.some(([endpoint]) => endpoint.includes("/readiness-warnings/"))).toBe(false);
+    },
+  );
 
   // invariant
   it("shows an external collision for a scope resumed by team activation and requires acknowledgement", async () => {
@@ -633,7 +777,9 @@ describe("guided repository setup", () => {
     fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
     fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
     fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+    const continueButton = screen.getByRole("button", { name: "Continue to configuration" });
+    await waitFor(() => expect(continueButton).toBeEnabled());
+    fireEvent.click(continueButton);
     fireEvent.change(screen.getByLabelText("Team setup"), { target: { value: "existing" } });
     fireEvent.change(screen.getByLabelText("Team"), { target: { value: String(teamId) } });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
@@ -868,6 +1014,107 @@ describe("guided repository setup", () => {
     fireEvent.click(screen.getByRole("button", { name: "Launch reviewed slots" }));
     await screen.findByText(/Launch outcome needs operator reconciliation/);
   }
+
+  // #2089 (V2 review 274): the page holds the stored key, but while a session is stored it plans and launches with the
+  // session, and a refused session is not a refused key.
+  it("plans, launches and reconciles with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
+    setUserSession("sess-1");
+    try {
+      await runToUncertainLaunch();
+      await waitFor(() => expect(mocks.launchAgentTeam).toHaveBeenCalledTimes(1));
+      const session = { kind: "session", token: "sess-1" };
+      expect(mocks.planAgentTeamLaunch.mock.calls[0][2]).toEqual(session);
+      expect(mocks.launchAgentTeam.mock.calls[0][2]).toEqual(session);
+      expect(screen.queryByRole("button", { name: "Enter key" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Reconcile current sessions" }));
+      await waitFor(() => expect(mocks.planAgentTeamLaunch).toHaveBeenCalledTimes(2));
+      expect(mocks.planAgentTeamLaunch.mock.calls[1][2]).toEqual(session);
+    } finally {
+      clearUserSession();
+    }
+  });
+
+  /** The activation scenario with a session stored: every protected call the page makes goes with the session. */
+  async function runActivationWithSession(teamAutomation: boolean) {
+    const team = teamFixture(teamAutomation);
+    const ownScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
+    mockReadyPreflightAndRoster();
+    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [team] });
+    mocks.fetchTeamGithubScopes.mockImplementation((teamId: number) =>
+      Promise.resolve({ scopes: [ownScope].filter((item) => item.preset_id === teamId) }));
+    mocks.createAgentTeamPreset.mockResolvedValue(team);
+    mocks.updateAgentTeamPreset.mockResolvedValue({ ...team, autonomy_enabled: true });
+    mocks.updateTeamGithubScope.mockResolvedValue({ ...ownScope, enabled: true });
+    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+    await runDraftToSavedSetup();
+    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    await screen.findByRole("button", { name: "Enable this scope" });
+  }
+  const sessionHeaders = { "X-Synth-City-User-Session": "sess-1" };
+  /** The page's own protected POSTs (the preflight checks) carried the session alone. */
+  const preflightPosts = () => mocks.apiClient.mock.calls.filter(([endpoint, options]) =>
+    String(endpoint).startsWith("factory/setup-preflight") && (options as RequestInit | undefined)?.method === "POST");
+
+  it("enables team automation with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
+    setUserSession("sess-1");
+    try {
+      await runActivationWithSession(false);
+      mocks.apiClient.mockClear();
+      fireEvent.click(screen.getByLabelText(/Enable team automation\. This also/));
+      fireEvent.click(screen.getByRole("button", { name: "Enable team automation" }));
+      await waitFor(() => expect(mocks.updateAgentTeamPreset).toHaveBeenCalled());
+      expect(mocks.updateAgentTeamPreset.mock.calls.at(-1)![2]).toEqual({ kind: "session", token: "sess-1" });
+      expect(preflightPosts().length).toBeGreaterThan(0);
+      for (const [, options] of preflightPosts()) expect((options as RequestInit).headers).toEqual(sessionHeaders);
+    } finally {
+      clearUserSession();
+    }
+  });
+
+  it("enables the scope with a session alone", async () => {
+    mocks.getOperatorToken.mockReturnValue(null);
+    setUserSession("sess-1");
+    try {
+      await runActivationWithSession(true);
+      mocks.apiClient.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Enable this scope" }));
+      await waitFor(() => expect(mocks.updateTeamGithubScope).toHaveBeenCalled());
+      expect(mocks.updateTeamGithubScope.mock.calls.at(-1)![2]).toEqual({ kind: "session", token: "sess-1" });
+      expect(preflightPosts().length).toBeGreaterThan(0);
+      for (const [, options] of preflightPosts()) expect((options as RequestInit).headers).toEqual(sessionHeaders);
+    } finally {
+      clearUserSession();
+    }
+  });
+
+  it("a refused session keeps the stored key and opens no key prompt", async () => {
+    setUserSession("sess-1");
+    try {
+      mockReadyPreflightAndRoster();
+      mocks.fetchConfigurationObservation.mockRejectedValue(new mocks.ApiHttpError("The session was refused.", 401));
+      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+      fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
+      fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
+      fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
+      fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
+      fireEvent.click(screen.getByLabelText(/Save configuration only/));
+      fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+      await waitFor(() => expect(mocks.fetchConfigurationObservation).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mocks.fetchConfigurationObservation).toHaveBeenCalledTimes(1);
+      expect(mocks.fetchConfigurationObservation.mock.calls[0][0]).toEqual({ kind: "session", token: "sess-1" });
+      expect(mocks.clearOperatorToken).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog", { name: /Director key/ })).not.toBeInTheDocument();
+    } finally {
+      clearUserSession();
+    }
+  });
 
   // invariant
   it("freezes the original launch request after an uncertain outcome (V21)", async () => {
@@ -1908,14 +2155,30 @@ describe("guided repository setup", () => {
       expect(screen.getByLabelText("Primary checkout path")).toHaveValue("");
     });
 
-    it("uses plain hints and marks required and optional steps with a progress bar", () => {
-      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-      expect(screen.getByText(/Synth City reads the checkout and checks that it can see the repository and its labels\. Nothing changes\./)).toBeInTheDocument();
-      expect(screen.queryByText(/checkout identity, repository access/)).not.toBeInTheDocument();
-      expect(screen.queryByText(/separate steps/)).not.toBeInTheDocument();
-      const steps = within(screen.getByRole("list", { name: "Setup steps" })).getAllByRole("listitem").map((item) => item.textContent);
-      expect(steps).toEqual(["1. Repositoryrequired", "2. Team and rolesrequired", "3. Routingoptional", "4. Policyoptional", "5. Reviewrequired", "6. Saved setup"]);
-      expect(screen.getByRole("progressbar", { name: "Setup progress" })).toHaveAttribute("aria-valuenow", "1");
+    it.each(["session", "key"])("uses plain access hints for a %s and marks the setup steps", (mode) => {
+      mocks.getOperatorToken.mockReturnValue(null);
+      if (mode === "session") setUserSession("session-fixture");
+      try {
+        render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+        const paragraph = screen.getByText(/Synth City reads the checkout and checks that it can see the repository and its labels\. Nothing changes\./);
+        expect(paragraph).toBeInTheDocument();
+        const keyAdvice = "The Director key is asked for only when you check access or save.";
+        const keyButton = screen.queryByRole("button", { name: "Enter key" });
+        if (mode === "session") {
+          expect(paragraph).not.toHaveTextContent(keyAdvice);
+          expect(keyButton).not.toBeInTheDocument();
+        } else {
+          expect(paragraph).toHaveTextContent(keyAdvice);
+          expect(keyButton).toBeInTheDocument();
+        }
+        expect(screen.queryByText(/checkout identity, repository access/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/separate steps/)).not.toBeInTheDocument();
+        const steps = within(screen.getByRole("list", { name: "Setup steps" })).getAllByRole("listitem").map((item) => item.textContent);
+        expect(steps).toEqual(["1. Repositoryrequired", "2. Team and rolesrequired", "3. Routingoptional", "4. Policyoptional", "5. Reviewrequired", "6. Saved setup"]);
+        expect(screen.getByRole("progressbar", { name: "Setup progress" })).toHaveAttribute("aria-valuenow", "1");
+      } finally {
+        clearUserSession();
+      }
     });
 
     // invariant

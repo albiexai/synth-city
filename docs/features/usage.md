@@ -53,7 +53,7 @@ Usage data is read-only. Claude Code stores session usage records inside its pro
 
 - **Caching:** Albiex Synth City uses two cache layers:
   - **Client-side (`localStorage`):** 2-minute TTL (keyed by scope user, data directory, and project). Clicking **Refresh** clears the client-side cache and re-fetches from the backend.
-  - **Backend (SQLite):** 5-minute TTL (`CACHE_TTL_MINUTES = 5`). Clicking **Refresh** does not invalidate the backend cache; call `POST /api/v1/usage/cache/invalidate` (requires the Director key when `OPERATOR_TOKEN` is configured) to force an immediate backend re-parse.
+  - **Backend (SQLite):** 5-minute TTL (`CACHE_TTL_MINUTES = 5`). Clicking **Refresh** does not invalidate the backend cache; call `POST /api/v1/usage/cache/invalidate` (requires the Director key when `OPERATOR_TOKEN` is configured; with sign-in on, a signed-in admin or the emergency key) to force an immediate backend re-parse.
 - **Harness scope:** This page does not render the **Global scope of** UI selector bar. It reads the server's default harness scope user (`HARNESS_AGENT_USER` when set, otherwise the controller) and honors `X-Harness-Scope-User` via the API or `?scope_user=` in the URL. A scope banner always indicates which directory is being read (or shows an error alert if unreadable).
 
 ## Tips

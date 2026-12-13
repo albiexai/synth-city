@@ -20,3 +20,18 @@ it('preserves a structured 409 message and block code, and explains why an activ
   await expect(apiClient('/test')).rejects.toThrow('This repo has active work.')
   second.mockRestore()
 })
+
+it('preserves and explains a structured team Director refusal', async () => { // invariant
+  const detail = { code: 'last_team_director', team_ids: [4, 17] }
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ detail }, { status: 409 }))
+  try {
+    await expect(apiClient('users/3', { method: 'DELETE' })).rejects.toMatchObject({
+      message: 'Each team must have at least one Director.',
+      status: 409,
+      code: 'last_team_director',
+      detail,
+    })
+  } finally {
+    fetchMock.mockRestore()
+  }
+})

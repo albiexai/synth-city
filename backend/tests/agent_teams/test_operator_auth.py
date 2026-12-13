@@ -208,19 +208,13 @@ async def _call(client, method, url, body, headers):
     return await client.post(url, json=body, headers=headers)
 
 
-def _assert_agent_refusal(label, response):
-    director_routes = {
-        "preset-update", "preset-delete", "scope-create", "scope-update",
-        "slot-add", "slot-update", "slot-delete", "slot-reorder", "leader-update",
-        "create-family-ordinary", "create-family-mail-import", "create-family-bridge-import", "create-family-duplicate",
-    }
-    if label in director_routes:
-        assert response.status_code == 403, label
-        assert response.json()["detail"]["code"] == "director_action_not_via_mail", label
-    else:
+def _assert_agent_refusal(label, method, response):
+    if method == "get":
         assert response.status_code == 401, label
         assert response.json()["detail"] == "operator_token_required", label
-
+    else:
+        assert response.status_code == 403, label
+        assert response.json()["detail"]["code"] == "director_action_not_via_mail", label
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
@@ -235,7 +229,7 @@ async def test_operator_arming_routes_refuse_anonymous_and_agent_but_accept_oper
         agent = await _call(client, method, url, body, {"X-Synth-City-Session-Token": session_token})
         operator = await _call(client, method, url, body, {"X-Synth-City-Operator-Token": OPERATOR_TOKEN})
         assert anonymous.status_code == 401, label
-        _assert_agent_refusal(label, agent)
+        _assert_agent_refusal(label, method, agent)
         assert operator.status_code not in (401, 503), label
         if label == "scope-update":
             assert operator.status_code == 200
@@ -450,9 +444,8 @@ async def test_session_kill_requires_operator_before_termination(
     monkeypatch.setattr(bridge, "kill_session", fake_kill)
     url = "/api/v1/agent-bridge/sessions/not-the-leader"
     assert (await client.delete(url)).status_code == 401
-    assert (
-        await client.delete(url, headers={"X-Synth-City-Session-Token": session_token})
-    ).status_code == 401
+    agent = await client.delete(url, headers={"X-Synth-City-Session-Token": session_token})
+    _assert_agent_refusal("agent-bridge-kill", "delete", agent)
     assert killed == []
     operator = await client.delete(url, headers={"X-Synth-City-Operator-Token": OPERATOR_TOKEN})
     assert operator.status_code == 200
@@ -531,11 +524,12 @@ async def test_legacy_cc_bridge_cannot_spawn_or_kill_without_operator(
     monkeypatch.setattr(spawn_module, "kill_session", fake_kill)
     spawn_url = "/api/v1/cc-bridge/sessions"
     kill_url = "/api/v1/cc-bridge/sessions/test"
-    for headers in ({}, {"X-Synth-City-Session-Token": session_token}):
-        assert (await client.post(
-            spawn_url, json={"directory": str(tmp_path), "mode": "plain"}, headers=headers
-        )).status_code == 401
-        assert (await client.delete(kill_url, headers=headers)).status_code == 401
+    payload = {"directory": str(tmp_path), "mode": "plain"}
+    assert (await client.post(spawn_url, json=payload)).status_code == 401
+    assert (await client.delete(kill_url)).status_code == 401
+    agent_headers = {"X-Synth-City-Session-Token": session_token}
+    _assert_agent_refusal("cc-bridge-spawn", "post", await client.post(spawn_url, json=payload, headers=agent_headers))
+    _assert_agent_refusal("cc-bridge-kill", "delete", await client.delete(kill_url, headers=agent_headers))
     assert spawned == []
     assert killed == []
     operator_headers = {"X-Synth-City-Operator-Token": OPERATOR_TOKEN}
@@ -634,7 +628,7 @@ async def test_an_agent_session_token_does_not_admit_an_operator_route(
 
     for label, method, url, body in _routes(scope_id, workspace_id, item_id):
         response = await _call(client, method, url, body, headers)
-        _assert_agent_refusal(label, response)
+        _assert_agent_refusal(label, method, response)
 
 
 @pytest.mark.invariant

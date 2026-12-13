@@ -153,7 +153,7 @@ describe('RepositorySettings', () => {
     await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, {
       build_command_hint: null,
       max_approval_rounds: 4,
-    }, 'test-token'))
+    }, { kind: 'key', token: 'test-token' }))
   })
 
   it('clears the last saved test suite explicitly from scope settings', async () => {
@@ -167,7 +167,7 @@ describe('RepositorySettings', () => {
     expect(screen.getByLabelText('Job name')).toHaveValue('Google Test')
     await user.click(screen.getByRole('button', { name: 'Remove Native' }))
     await user.click(screen.getByRole('button', { name: 'Save repo' }))
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { test_suites: [] }, 'test-token'))
+    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { test_suites: [] }, { kind: 'key', token: 'test-token' }))
   })
 
   // invariant
@@ -207,7 +207,7 @@ describe('RepositorySettings', () => {
 
     await user.click(screen.getByRole('button', { name: 'Remove example/project' }))
     await user.click(screen.getByRole('button', { name: 'Remove repo' }))
-    await waitFor(() => expect(deleteTeamGithubScope).toHaveBeenCalledWith(2, 'test-token'))
+    await waitFor(() => expect(deleteTeamGithubScope).toHaveBeenCalledWith(2, { kind: 'key', token: 'test-token' }))
     await waitFor(() => expect(props.onRemoved).toHaveBeenCalled())
     expect(props.refresh).toHaveBeenCalled()
     expect(confirm).not.toHaveBeenCalled()
@@ -254,7 +254,7 @@ describe('RepositorySettings numeric limits', () => {
         await user.tab()
         expect(input.value).toBe('12')
         await user.click(screen.getByRole('button', { name: 'Save repo' }))
-        await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { [key]: 12 }, 'synthetic-token'))
+        await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { [key]: 12 }, { kind: 'key', token: 'synthetic-token' }))
       } catch (error) {
         throw new Error(`Scenario ${JSON.stringify(label)}`, { cause: error })
       }
@@ -280,7 +280,7 @@ describe('RepositorySettings numeric limits', () => {
         expect(updateTeamGithubScope).not.toHaveBeenCalled()
         fireEvent.change(input, { target: { value: String(minimum - 1) } })
         fireEvent.click(screen.getByRole('button', { name: 'Save repo' }))
-        await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { [key]: minimum }, 'synthetic-token'))
+        await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { [key]: minimum }, { kind: 'key', token: 'synthetic-token' }))
       } catch (error) {
         throw new Error(`Scenario ${JSON.stringify(label)}`, { cause: error })
       }
@@ -311,7 +311,7 @@ describe('RepositorySettings numeric limits', () => {
         await user.tab()
         expect(input.value).toBe(String(expected))
         await user.click(screen.getByRole('button', { name: 'Save recovery policy' }))
-        await waitFor(() => expect(updateTeamGithubContinuationPolicy).toHaveBeenCalledWith(2, expect.objectContaining({ [key]: expected }), 'synthetic-token'))
+        await waitFor(() => expect(updateTeamGithubContinuationPolicy).toHaveBeenCalledWith(2, expect.objectContaining({ [key]: expected }), { kind: 'key', token: 'synthetic-token' }))
       } catch (error) {
         throw new Error(`Scenario ${JSON.stringify(label)}`, { cause: error })
       }
@@ -337,7 +337,7 @@ describe('RepositorySettings numeric limits', () => {
         expect(updateTeamGithubContinuationPolicy).not.toHaveBeenCalled()
         fireEvent.change(input, { target: { value: '0' } })
         fireEvent.click(screen.getByRole('button', { name: 'Save recovery policy' }))
-        await waitFor(() => expect(updateTeamGithubContinuationPolicy).toHaveBeenCalledWith(2, expect.objectContaining({ [key]: minimum }), 'synthetic-token'))
+        await waitFor(() => expect(updateTeamGithubContinuationPolicy).toHaveBeenCalledWith(2, expect.objectContaining({ [key]: minimum }), { kind: 'key', token: 'synthetic-token' }))
       } catch (error) {
         throw new Error(`Scenario ${JSON.stringify(label)}`, { cause: error })
       }
@@ -420,7 +420,7 @@ describe('RepositorySettings numeric limits', () => {
     fireEvent.change(total, { target: { value: '1' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save recovery policy' }))
     await waitFor(() => expect(updateTeamGithubContinuationPolicy).toHaveBeenCalledWith(2,
-      expect.objectContaining({ max_continuation_failed_heads: 1, max_failed_heads_per_revision: 1 }), 'synthetic-token'))
+      expect.objectContaining({ max_continuation_failed_heads: 1, max_failed_heads_per_revision: 1 }), { kind: 'key', token: 'synthetic-token' }))
   })
 
   // invariant
@@ -499,7 +499,7 @@ describe('RepositorySettings numeric limits', () => {
     await user.click(screen.getByText(/Autonomy is already on. I understand/))
     await user.click(screen.getByRole('button', { name: 'Save recovery policy' }))
     await waitFor(() => expect(updateTeamGithubContinuationPolicy).toHaveBeenCalledWith(2,
-      expect.objectContaining({ continuation_enabled: true, max_continuation_revisions: 1 }), 'synthetic-token'))
+      expect.objectContaining({ continuation_enabled: true, max_continuation_revisions: 1 }), { kind: 'key', token: 'synthetic-token' }))
   })
 })
 

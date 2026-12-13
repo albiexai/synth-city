@@ -21,7 +21,10 @@ const ProviderContext = createContext<ProviderContextValue | undefined>(undefine
 
 function readStoredProvider(): AgentProviderId {
   migrateBrowserStorage()
-  const stored = window.localStorage.getItem(STORAGE_KEY)
+  let stored: string | null = null
+  try {
+    stored = window.localStorage.getItem(STORAGE_KEY)
+  } catch { /* Storage can be unavailable: start with the default harness. */ }
   return stored === 'codex-cli'
     || stored === 'claude-code'
     || stored === 'copilot-cli'
@@ -46,7 +49,9 @@ export function ProviderProvider({ children }: { children: ReactNode }) {
   }, [providers, selectedProviderId])
 
   const setSelectedProviderId = useCallback((providerId: AgentProviderId) => {
-    window.localStorage.setItem(STORAGE_KEY, providerId)
+    try {
+      window.localStorage.setItem(STORAGE_KEY, providerId)
+    } catch { /* Storage can be unavailable: the choice then lasts for this page only. */ }
     setSelectedProviderIdState(providerId)
   }, [])
 

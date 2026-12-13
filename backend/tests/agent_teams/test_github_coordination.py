@@ -467,7 +467,10 @@ async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db,
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
             policy = {"expected_version": 1, "enabled": True, "issue_numbers": [7, 8]}
-            assert (await client.put(path + "-policy", json=policy, headers=leader_headers)).status_code == 401
+            assert (await client.put(path + "-policy", json=policy)).status_code == 401
+            refused = await client.put(path + "-policy", json=policy, headers=leader_headers)
+            assert refused.status_code == 403
+            assert refused.json()["detail"]["code"] == "director_action_not_via_mail"
             assert (await client.get(path + "-request")).status_code == 401
             await service.reconcile(db, team.scope_id, team.client)
             row = await service.state(db, team.scope_id)

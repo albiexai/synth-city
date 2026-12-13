@@ -1,3 +1,4 @@
+import { ReadOnlyNotice } from './ReadOnlyNotice'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -5,6 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { MODAL_SIZES } from '@/lib/constants'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
 import type { DeliveryRequiredCheck, TeamGithubScope } from '@/types/agentTeams'
 import { DeliveryPolicyHistory } from './DeliveryPolicyHistory'
 import { charCount, type DeliveryRevisions, MAX_REASON, useDeliveryPolicy } from './useDeliveryPolicy'
@@ -54,7 +56,8 @@ export function RequiredChecksDialog({ scope, revisions, open, onOpenChange, ref
   refresh: () => Promise<void>
   onReturnFocus: () => void
 }) {
-  const { policy, revision, locked, obsolete, isStale, reason, setReason, reasonTooLong, events, historyState, error, setError, saving, save, readAgain, tokenDialog } =
+  const directorCredential = useDirectorCredential()
+  const { director, admin, policy, revision, locked, obsolete, isStale, reason, setReason, reasonTooLong, events, historyState, error, setError, saving, save, readAgain, tokenDialog } =
     useDeliveryPolicy({ scope, open, refresh, tokenReason: 'to read or change the required checks', revisions })
   // A list the user has not touched is undefined and follows the server, so a background refresh never erases a draft.
   const [draft, setDraft] = useState<{ base: number; rows: Row[] } | null>(null)
@@ -77,6 +80,7 @@ export function RequiredChecksDialog({ scope, revisions, open, onOpenChange, ref
   }, [open])
 
   const submit = async () => {
+    if (!director.isAllowed()) return
     if (!policy || revision === undefined || !draft) return
     setError(null)
     const normalized = rows.map((row) => ({ name: row.name.trim(), app_slug: row.app.trim() }))
@@ -95,7 +99,8 @@ export function RequiredChecksDialog({ scope, revisions, open, onOpenChange, ref
         <DialogHeader>
           <DialogTitle>Required checks</DialogTitle>
           <DialogDescription>
-            {scope.repo_owner}/{scope.repo_name}. A pull request merges only when every check below succeeds on its exact head. The Director key is needed to read the history and to save.
+            {scope.repo_owner}/{scope.repo_name}. A pull request merges only when every check below succeeds on its exact head.
+            {directorCredential?.kind !== 'session' && ' The Director key is needed to read the history and to save.'}
           </DialogDescription>
         </DialogHeader>
         {error && <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
@@ -148,9 +153,10 @@ export function RequiredChecksDialog({ scope, revisions, open, onOpenChange, ref
             <Input id="checks-reason" aria-invalid={reasonTooLong} value={reason} disabled={saving || locked || !policy} onChange={(event) => setReason(event.target.value)} />
             <p className={reasonTooLong ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}>{reasonTooLong ? `The reason has at most ${MAX_REASON} characters.` : 'The reason is required. It is kept in the history with the new list.'}</p>
           </div>
-          <Button onClick={() => void submit()} disabled={saving || !policy || !draft || stale}>Save</Button>
+          <ReadOnlyNotice {...director} />
+          <Button {...director.aria} onClick={() => director.run(() => void submit())} disabled={director.allowed && (saving || !policy || !draft || stale)}>Save</Button>
         </div>
-        <DeliveryPolicyHistory events={events} state={historyState} />
+        {admin.allowed ? <DeliveryPolicyHistory events={events} state={historyState} /> : <ReadOnlyNotice {...admin} />}
         {tokenDialog}
       </DialogContent>
     </Dialog>

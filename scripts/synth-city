@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+case "${1:-}" in
+  doctor)
+    shift
+    cd "$ROOT/backend"
+    exec "$ROOT/backend/venv/bin/python" -m app.cli.doctor "$@"
+    ;;
+  agent-mail)
+    shift
+    # The agent user runs this; outside backend/ it never reads the controller's protected .env (--url is required).
+    cd /
+    export PYTHONPATH="$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
+    exec "$ROOT/backend/venv/bin/python" -m app.cli.agent_mail "$@"
+    ;;
+  -h|--help)
+    printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
+      '       synth-city agent-mail apply <harness> --url URL'
+    ;;
+  *)
+    printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
+      '       synth-city agent-mail apply <harness> --url URL' >&2
+    exit 3
+    ;;
+esac

@@ -12,6 +12,11 @@ import { verifyInstance } from './instance-identity'
 
 type ExpectedStatus = { method: string; url: RegExp; status: number }
 
+// Each of these is a credential on its own (as in src/lib/api.ts). lane-f/signin.spec.ts counts them to check that a
+// request carries at most one.
+export const CREDENTIAL_HEADERS = ['x-synth-city-user-session', 'x-synth-city-operator-token', 'x-synth-city-session-token',
+  'authorization', 'x-synth-city-terminal-token']
+
 export class Guard {
   readonly violations: string[] = []
   private readonly expected: ExpectedStatus[] = []

@@ -199,7 +199,11 @@ function Total({ total }: { total: SuiteGrowthTotal }) {
       <dt className="text-xs text-muted-foreground">{UNIT[total.unit][0].toUpperCase() + UNIT[total.unit].slice(1)}</dt>
       <dd>
         <Range start={total.start} end={total.end} change={total.change} changePercent={total.change_percent} unit={total.unit} />
-        <span className="block text-xs text-muted-foreground">{total.known_suites} of {total.expected_suites} suites known</span>
+        <span className="block text-xs text-muted-foreground">
+          {total.known_suites < total.expected_suites
+            ? `partial: ${total.known_suites} of ${total.expected_suites} suites known, change unknown for ${total.expected_suites - total.known_suites}`
+            : `${total.known_suites} of ${total.expected_suites} suites known`}
+        </span>
       </dd>
     </div>
   );

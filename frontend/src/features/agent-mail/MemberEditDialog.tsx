@@ -12,6 +12,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { MODAL_SIZES } from '@/lib/constants'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import type { MailMemberResponse, MailMemberUpdate } from '@/types/agentMail'
 
 interface MemberEditDialogProps {
@@ -22,6 +24,7 @@ interface MemberEditDialogProps {
 }
 
 export function MemberEditDialog({ member, open, onOpenChange, onSave }: MemberEditDialogProps) {
+  const access = useTeamAction('settings')
   const [displayName, setDisplayName] = useState('')
   const [role, setRole] = useState('')
   const [charter, setCharter] = useState('')
@@ -43,7 +46,7 @@ export function MemberEditDialog({ member, open, onOpenChange, onSave }: MemberE
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!member) return
+    if (!member || !access.isAllowed()) return
     setSaving(true)
     try {
       await onSave(member.id, {
@@ -64,6 +67,7 @@ export function MemberEditDialog({ member, open, onOpenChange, onSave }: MemberE
           <DialogTitle>Edit participant</DialogTitle>
         </DialogHeader>
         <form className="space-y-4" onSubmit={handleSubmit}>
+          <ReadOnlyNotice id={access.id} reason={access.reason} />
           <div className="space-y-2">
             <Label htmlFor="agent-mail-display-name">Display name</Label>
             <Input
@@ -96,7 +100,7 @@ export function MemberEditDialog({ member, open, onOpenChange, onSave }: MemberE
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={saving} {...access.aria}>
               <Save className="mr-2 h-4 w-4" />
               {saving ? 'Saving...' : 'Save'}
             </Button>

@@ -5,7 +5,7 @@ Writes are Director only, like the campaign start. Reading an ask writes nothing
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import operator_write_context, require_director_action
+from app.api.v1.deps import operator_write_context
 from app.database import get_db
 from app.models.database import Campaign
 from app.models.schemas import CampaignAskCreate, CampaignAskLessonCreate, CampaignAskView
@@ -35,8 +35,7 @@ async def list_campaign_asks(campaign_id: int, db: AsyncSession = Depends(get_db
     return await asks.list_asks(db, await _campaign(db, campaign_id), github_client, cache_membership=True)
 
 
-@router.post("/campaigns/{campaign_id}/asks", response_model=CampaignAskView, status_code=201,
-             dependencies=[Depends(require_director_action())])
+@router.post("/campaigns/{campaign_id}/asks", response_model=CampaignAskView, status_code=201)
 async def create_campaign_ask(campaign_id: int, request: CampaignAskCreate,
                               context: dict = Depends(operator_write_context), db: AsyncSession = Depends(get_db)):
     """Freeze the numbers into a version and send the role's question, with the Director's optional one, by Mail."""
@@ -51,8 +50,7 @@ async def create_campaign_ask(campaign_id: int, request: CampaignAskCreate,
         raise _refused(error) from None
 
 
-@router.post("/campaigns/{campaign_id}/asks/{request_id}/lesson", response_model=CampaignAskView,
-             dependencies=[Depends(require_director_action())])
+@router.post("/campaigns/{campaign_id}/asks/{request_id}/lesson", response_model=CampaignAskView)
 async def record_campaign_ask_lesson(campaign_id: int, request_id: int, request: CampaignAskLessonCreate,
                                      context: dict = Depends(operator_write_context),
                                      db: AsyncSession = Depends(get_db)):

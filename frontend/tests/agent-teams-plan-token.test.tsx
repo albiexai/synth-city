@@ -10,18 +10,24 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AgentTeamsPage } from "../src/features/agent-teams/AgentTeamsPage";
+import { runTeamActionWithCredential } from "../src/features/agent-teams/teamActionPermissions";
+import * as permissionsModule from "../src/features/auth/usePermissions";
+import type { DirectorCredential } from "../src/lib/authHeaders";
 import {
   fetchAgentTeamPresets,
   fetchTeamGithubScopes,
   fetchGithubWorkItems,
   launchAgentTeam,
   planAgentTeamLaunch,
+  updateAgentTeamPreset,
 } from "../src/features/agent-teams/api";
 import {
   clearOperatorToken,
+  getOperatorToken,
   setOperatorToken,
 } from "../src/features/agent-teams/operatorAuth";
 import { ApiHttpError } from "../src/lib/api";
+import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 import type {
   AgentTeamLaunchPlan,
   AgentTeamLaunchResult,
@@ -41,6 +47,7 @@ vi.mock("../src/features/agent-teams/api", async (importOriginal) => {
     fetchAgentTeamActivity: vi.fn().mockImplementation(async (presetId: number) => ({ preset_id: presetId, slots: [], valid_until: new Date(Date.now() + 15000).toISOString() })),
     planAgentTeamLaunch: vi.fn(),
     launchAgentTeam: vi.fn(),
+    updateAgentTeamPreset: vi.fn(),
   };
 });
 
@@ -48,7 +55,6 @@ vi.mock("../src/features/agent-teams/BacklogCoordination", () => ({ BacklogCoord
 // The summary card has its own tests. Its network read would change the timing of these route tests.
 vi.mock("../src/features/agent-teams/TeamSummaryCard", () => ({ TeamSummaryCard: () => null, TeamSummaries: () => null }));
 // The milestone list has its own tests (#1337). Its read would add a second alert to the refresh test.
-vi.mock("../src/features/factory/components/MilestoneStates", () => ({ MilestoneStates: () => null }));
 
 vi.mock("../src/hooks/useProviders", async (importOriginal) => {
   const actual =
@@ -253,7 +259,111 @@ describe("Autonomy refresh and recurring polling", () => { // invariant
   });
 });
 
+describe("AgentTeamsPage credential permission checks", () => {
+  const credential = { kind: "key", token: "fixture-director-key" } as const;
+
+  it("denies permission before opening the credential prompt", async () => {
+    const request = vi.fn(async () => credential);
+    const assertCurrentTeam = vi.fn();
+    const refused = new Error("You are not a Director of this team.");
+    const permission = { assertAllowed: () => { throw refused; } };
+
+    const write = vi.fn();
+    await expect(runTeamActionWithCredential(request, write, assertCurrentTeam, permission)).rejects.toBe(refused);
+    expect(assertCurrentTeam).toHaveBeenCalledOnce();
+    expect(request).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("denies a write when directorship changes during the credential prompt", async () => {
+    let finishPrompt!: (value: DirectorCredential) => void;
+    const prompt = new Promise<DirectorCredential>((resolve) => { finishPrompt = resolve; });
+    const request = vi.fn(() => prompt);
+    const assertCurrentTeam = vi.fn();
+    const write = vi.fn();
+    const refused = new Error("You are not a Director of this team.");
+    let directs = true;
+    const permission = { assertAllowed: () => { if (!directs) throw refused; } };
+
+    const pending = runTeamActionWithCredential(request, write, assertCurrentTeam, permission);
+    expect(request).toHaveBeenCalledOnce();
+    directs = false;
+    finishPrompt(credential);
+    await expect(pending).rejects.toBe(refused);
+    expect(assertCurrentTeam).toHaveBeenCalledTimes(2);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("blocks saving a team when the page loses directorship while the key prompt is open", async () => {
+    let directs = true;
+    const refusal = "You are not a Director of this team.";
+    const usePermissions = permissionsModule.usePermissions;
+    const readPermissions = vi.spyOn(permissionsModule, "usePermissions").mockImplementation(() => {
+      const current = usePermissions();
+      const whyNot: typeof current.whyNot = (holder) => {
+        if (holder === "team_director") return directs ? null : refusal;
+        if (holder === "admin" || holder === "settings") return "Only an admin can do this.";
+        return null;
+      };
+      return { ...current, mode: "session", role: "member", whyNot, canAct: (holder, teamId) => whyNot(holder, teamId) === null };
+    });
+    vi.mocked(updateAgentTeamPreset).mockResolvedValue({ ...preset, name: "Renamed team" });
+    const page = () => <MemoryRouter><AgentTeamsPage /></MemoryRouter>;
+    const user = userEvent.setup();
+    const view = render(page());
+
+    try {
+      await user.click(await screen.findByRole("button", { name: "Edit team" }));
+      const name = screen.getByRole("textbox", { name: "Name", exact: true });
+      await user.clear(name);
+      await user.type(name, "Renamed team");
+      await user.click(screen.getByRole("button", { name: "Save", exact: true }));
+      const prompt = await screen.findByRole("dialog", { name: "Director key" });
+      expect(updateAgentTeamPreset).not.toHaveBeenCalled();
+
+      directs = false;
+      view.rerender(page());
+      await user.type(within(prompt).getByLabelText(/Director key/), "fixture-late-key");
+      await act(async () => { await user.click(within(prompt).getByRole("button", { name: "Use key" })); });
+
+      expect(getOperatorToken()).toBe("fixture-late-key");
+      expect(updateAgentTeamPreset).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog", { name: "Director key" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Edit team" })).toHaveAccessibleDescription(refusal);
+    } finally {
+      readPermissions.mockRestore();
+      clearOperatorToken();
+    }
+  });
+
+});
+
 describe("AgentTeamsPage launch authorization", () => { // invariant
+  // #2089 (V2 review 274): the page's own key flow takes the session first, and a refused session is not a refused
+  // key: the stored key stays and no key prompt opens.
+  it("a refused session keeps the stored key and opens no key prompt", async () => {
+    const user = userEvent.setup();
+    setOperatorToken("stored-key");
+    setUserSession("sess-1");
+    try {
+      vi.mocked(planAgentTeamLaunch).mockRejectedValueOnce(new ApiHttpError("The session was refused.", 401));
+      render(
+        <MemoryRouter>
+          <AgentTeamsPage />
+        </MemoryRouter>,
+      );
+      await user.click(await screen.findByRole("button", { name: "Plan launch" }));
+      await waitFor(() => expect(planAgentTeamLaunch).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(planAgentTeamLaunch).mock.calls[0][2]).toEqual({ kind: "session", token: "sess-1" });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      expect(screen.queryByRole("dialog", { name: "Director key" })).not.toBeInTheDocument();
+      expect(planAgentTeamLaunch).toHaveBeenCalledTimes(1);
+      expect(getOperatorToken()).toBe("stored-key");
+    } finally {
+      clearUserSession();
+    }
+  });
+
   it("shows only the token dialog before the first plan request", async () => {
     const user = userEvent.setup();
     render(
@@ -282,7 +392,7 @@ describe("AgentTeamsPage launch authorization", () => { // invariant
       expect(planAgentTeamLaunch).toHaveBeenCalledWith(
         1,
         { slot_ids: null, adopt_unbound_sessions: false, reuse_existing: true },
-        "test-token",
+        { kind: "key", token: "test-token" },
       ),
     );
     expect(
@@ -329,7 +439,7 @@ describe("AgentTeamsPage launch authorization", () => { // invariant
       expect(launchAgentTeam).toHaveBeenLastCalledWith(
         1,
         expect.objectContaining({ confirm_plan_hash: "plan-hash" }),
-        "new-token",
+        { kind: "key", token: "new-token" },
       ),
     );
     expect(
@@ -432,7 +542,7 @@ describe("Teams current route and stale reads", () => { // invariant
       expect(planAgentTeamLaunch).toHaveBeenCalledWith(
         2,
         { slot_ids: [2], adopt_unbound_sessions: false, reuse_existing: true },
-        "synthetic-route-operator",
+        { kind: "key", token: "synthetic-route-operator" },
       ),
     );
     expect(launchAgentTeam).not.toHaveBeenCalled();
@@ -544,8 +654,8 @@ describe("Teams current route and stale reads", () => { // invariant
     expect(
       vi.mocked(launchAgentTeam).mock.calls.map((call) => call[0]),
     ).toEqual([1]);
-    expect(vi.mocked(launchAgentTeam).mock.calls[0][2]).toBe(
-      "synthetic-rejected-token",
+    expect(vi.mocked(launchAgentTeam).mock.calls[0][2]).toEqual(
+      { kind: "key", token: "synthetic-rejected-token" },
     );
   });
   it("ignores an old launch result without refreshing presets after navigation", async () => {

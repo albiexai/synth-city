@@ -488,7 +488,7 @@ try {
           for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, text: "\r", unmodifiedText: "\r", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
           for (let i = 0; i < 20 && !(await evaluate('Boolean(document.querySelector(\'button[aria-label="Expand sidebar"]\'))')); i++) await sleep(50);
           assert(await evaluate('Boolean(document.querySelector(\'button[aria-label="Expand sidebar"]\'))'));
-          assert.equal(await evaluate('document.querySelectorAll(\'nav[aria-label="Main navigation"] a[aria-label]\').length'), 8);
+          assert.equal(await evaluate('document.querySelectorAll(\'nav[aria-label="Main navigation"] a[aria-label]\').length'), 9);
           await supplementalShot("sidebar-collapsed", theme, width);
           await checkSidebarFocus('nav[aria-label="Main navigation"] a[aria-label="Harnesses"]', "collapsed-selected", theme, width);
           await checkSidebarFocus('nav[aria-label="Main navigation"] a[aria-label="Work"]', "collapsed-inactive-hover", theme, width, true);

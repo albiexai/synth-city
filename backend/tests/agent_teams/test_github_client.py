@@ -6,17 +6,44 @@ import httpx
 import pytest
 
 from app.config import settings
+from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_client import (
     GithubClient,
     GithubClientResponseError,
     GithubTreeEntry,
 )
+from app.services.github_offline import OfflineGithubTransport
 from app.services.github_rate_limit_service import GithubRateLimited, GithubRateLimitService, github_rate_limit_service
 
 
 COMMIT_SHA = "a" * 40
 TREE_SHA = "b" * 40
 BLOB_SHA = "c" * 40
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["issues", "login-lookup", "workspace-ref"])
+async def test_factory_github_paths_keep_default_host(monkeypatch, operation):
+    monkeypatch.setattr(settings, "test_instance", True)
+    monkeypatch.setattr(settings, "github_api_base_url", "http://127.0.0.1:3102")
+    requests = []
+
+    async def offline(_transport, request):
+        requests.append(request)
+        if operation == "issues":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    monkeypatch.setattr(OfflineGithubTransport, "handle_async_request", offline)
+    client = GithubClient(token="fixture-token")
+    if operation == "issues":
+        assert await client.list_issues_with_label("o", "r", "ready") == []
+    elif operation == "login-lookup":
+        assert await client.get_user_profile(login="fixture-login") is None
+    else:
+        assert await client.get_ref("o", "r", "fixture-branch", token="fixture-token") is None
+    [request] = requests
+    assert request.url.host == "api.github.com"
 
 
 @pytest.mark.asyncio
@@ -96,21 +123,141 @@ async def test_rate_limit_stops_other_repositories_and_check_reads():
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_permission_403_does_not_pause_the_client():
+@pytest.mark.parametrize("body", [
+    pytest.param(b'{"message":"Forbidden"}', id="ordinary-denial"),
+    pytest.param(b'{"message":"You have exceeded a secondary rate limit."', id="malformed-json"),
+    pytest.param(b'{"detail":{"message":"You have exceeded a secondary rate limit."}}', id="nested-message"),
+    pytest.param(b'{"message":"See the secondary rate limit documentation."}', id="incidental-reference"),
+    pytest.param(b'{"message":"You have exceeded a secondary rate limit.","detail":"' + b"x" * 8192 + b'"}',
+                 id="oversized-json"),
+])
+async def test_permission_403_does_not_pause_the_client(body):
     seen = []
 
     def handler(request):
         seen.append(request.url.path)
         if len(seen) == 1:
-            return httpx.Response(403, headers={"x-ratelimit-remaining": "120"}, json={"message": "Forbidden"})
+            return httpx.Response(403, headers={"x-ratelimit-remaining": "120", "content-type": "application/json"},
+                                  content=body)
         return httpx.Response(200, json={})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
         client = GithubClient(http=http, token="quota-test-permission")
-        with pytest.raises(httpx.HTTPStatusError, match="403 Forbidden"):
+        with pytest.raises(httpx.HTTPStatusError, match="403 Forbidden") as error:
             await client.get_pull("o", "one", 1)
+        assert error.value.response.content == body
         assert await client.get_pull("o", "one", 2) == {}
     assert seen == ["/repos/o/one/pulls/1", "/repos/o/one/pulls/2"]
+
+
+@pytest.mark.asyncio
+async def test_secondary_rate_limit_message_pauses_only_the_affected_credential(monkeypatch):
+    start = now = datetime(2026, 11, 18, tzinfo=timezone.utc)
+    service = GithubRateLimitService(now=lambda: now)
+    monkeypatch.setattr("app.services.github_client.github_rate_limit_service", service)
+    seen = []
+
+    class ErrorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"message":"You have exceeded a secondary rate limit. Please wait before retrying."}'
+
+    def handler(request):
+        seen.append(request.url.path)
+        if len(seen) == 1:
+            return httpx.Response(403, headers={"x-ratelimit-remaining": "37", "content-type": "application/json"},
+                                  stream=ErrorBody())
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="quota-test-message")
+        same_credential = GithubClient(http=http, token="quota-test-message")
+        other_credential = GithubClient(http=http, token="quota-test-message-other")
+        with pytest.raises(GithubRateLimited) as error:
+            await client.get_pull("o", "one", 1)
+        assert error.value.retry_at == start + timedelta(minutes=1)
+        assert error.value.response.status_code == 403
+        assert "secondary rate limit" in error.value.response.json()["message"]
+        assert "Please wait" not in str(error.value)
+
+        with pytest.raises(GithubRateLimited):
+            await same_credential.get_pull("o", "two", 2)
+        assert seen == ["/repos/o/one/pulls/1"]
+        assert await other_credential.get_pull("o", "two", 3) == {}
+
+        now = start + timedelta(minutes=1)
+        assert await same_credential.get_pull("o", "two", 4) == {}
+    assert seen == ["/repos/o/one/pulls/1", "/repos/o/two/pulls/3", "/repos/o/two/pulls/4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("message", "error_type"), [
+    pytest.param("You have exceeded a secondary rate limit.", GithubRateLimited, id="secondary-limit"),
+    pytest.param("Resource not accessible by integration", GithubCheckObservationError, id="ordinary-denial"),
+])
+async def test_check_runs_preserve_message_only_rate_limit_and_ordinary_denial(monkeypatch, message, error_type):
+    start = now = datetime(2026, 11, 18, tzinfo=timezone.utc)
+    service = GithubRateLimitService(now=lambda: now)
+    monkeypatch.setattr("app.services.github_client.github_rate_limit_service", service)
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        if len(seen) == 1:
+            return httpx.Response(403, headers={"x-ratelimit-remaining": "37"}, json={"message": message})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="quota-test-check-runs")
+        with pytest.raises(error_type) as error:
+            await client.list_check_runs_for_ref("o", "r", COMMIT_SHA)
+        if error_type is GithubRateLimited:
+            assert error.value.retry_at == start + timedelta(minutes=1)
+            with pytest.raises(GithubRateLimited):
+                await client.get_pull("o", "other", 1)
+            assert seen == [f"/repos/o/r/commits/{COMMIT_SHA}/check-runs"]
+            now = error.value.retry_at
+        else:
+            assert str(error.value) == "github_checks_unavailable"
+            assert error.value.__cause__.response.status_code == 403
+        assert await client.get_pull("o", "other", 2) == {}
+    assert seen == [f"/repos/o/r/commits/{COMMIT_SHA}/check-runs", "/repos/o/other/pulls/2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("buffered", "body", "headers", "error_type"), [
+    pytest.param(False, None, {}, httpx.HTTPStatusError, id="unavailable-error-stream"),
+    pytest.param(False, b'{"message":"You have exceeded a secondary rate limit.","detail":"' + b"x" * 8192 + b'"}',
+                 {}, httpx.HTTPStatusError, id="oversized-error-stream"),
+    pytest.param(False, None, {"retry-after": "30"}, GithubRateLimited, id="header-based-limit"),
+    pytest.param(True, None, {}, httpx.ReadTimeout, id="unavailable-buffered-body"),
+])
+async def test_forbidden_preserves_buffered_and_streaming_error_behavior(monkeypatch, buffered, body, headers, error_type):
+    service = GithubRateLimitService()
+    monkeypatch.setattr("app.services.github_client.github_rate_limit_service", service)
+    read = False
+
+    class ErrorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal read
+            read = True
+            if body is None:
+                raise httpx.ReadTimeout("fixture error body unavailable")
+            yield body
+
+    def handler(request):
+        return httpx.Response(403, headers=headers, stream=ErrorBody())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="quota-test-stream-status")
+        with pytest.raises(error_type) as error:
+            if buffered:
+                await client.get_pull("o", "r", 1)
+            else:
+                await client.get_attribute_blob("o", "r", BLOB_SHA)
+        assert type(error.value) is error_type
+        assert read is buffered
+        if not buffered:
+            assert error.value.response.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -492,6 +639,49 @@ async def test_repository_labels_follow_safe_pagination_links():
 
     assert labels == ["dispatch", "design"]
     assert [request.url.params.get("page", "1") for request in seen] == ["1", "2"]
+
+
+def _numeric_label_pages(repository_id: int, seen: list[str]):
+    """GitHub links later label pages by repository id: /repositories/<id>/labels."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/repos/owner/repo":
+            return httpx.Response(200, request=request, json={"id": 12345, "full_name": "owner/repo"})
+        if request.url.path == f"/repositories/{repository_id}/labels":
+            return httpx.Response(200, request=request, json=[{"name": "design"}])
+        return httpx.Response(
+            200,
+            request=request,
+            json=[{"name": "dispatch"}],
+            headers={"Link": f'<https://api.github.com/repositories/{repository_id}/labels?per_page=100&page=2>; '
+                             'rel="next"'},
+        )
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_repository_labels_follow_repository_id_pagination_links():
+    seen: list[str] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_numeric_label_pages(12345, seen)), base_url="https://api.github.com"
+    ) as http:
+        labels = await GithubClient(http=http).list_repo_labels("owner", "repo")
+
+    assert labels == ["dispatch", "design"]
+    assert seen == ["/repos/owner/repo/labels", "/repos/owner/repo", "/repositories/12345/labels"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_repository_labels_reject_another_repositorys_id_link():
+    seen: list[str] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_numeric_label_pages(99999, seen)), base_url="https://api.github.com"
+    ) as http:
+        with pytest.raises(GithubClientResponseError, match="Unsafe GitHub label pagination"):
+            await GithubClient(http=http).list_repo_labels("owner", "repo")
+
+    assert "/repositories/99999/labels" not in seen
 
 
 @pytest.mark.invariant

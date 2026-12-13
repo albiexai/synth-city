@@ -40,8 +40,8 @@ def effective_read_limits(overloaded: bool) -> ReadLimits:
 def _client_key(visibility: tuple, remote_address: str) -> tuple:
     if visibility[0] == "operator":
         return ("operator",)
-    if visibility[0] == "member":
-        return ("member", visibility[1])
+    if visibility[0] in {"actor", "member", "user"}:
+        return (visibility[0], visibility[1])
     return ("address", remote_address)
 
 

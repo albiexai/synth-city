@@ -53,6 +53,11 @@ export default defineConfig({
     stdout: 'pipe',
     stderr: 'pipe',
     gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
-    env: { E2E_PORT: String(port), E2E_SEED_NOW: process.env.E2E_SEED_NOW, E2E_RUN_TOKEN: process.env.E2E_RUN_TOKEN },
+    env: {
+      E2E_PORT: String(port),
+      E2E_SEED_NOW: process.env.E2E_SEED_NOW,
+      E2E_RUN_TOKEN: process.env.E2E_RUN_TOKEN,
+      E2E_SIGNIN: process.env.E2E_SIGNIN ?? '0',
+    },
   },
 })

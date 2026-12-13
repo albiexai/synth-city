@@ -6,6 +6,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { formatServerTime } from '@/lib/serverTime'
+import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { useTeamAction } from './teamActionPermissions'
 import type { TeamWorkSettings, TeamWorkSettingsResponse } from '@/types/agentTeams'
 
 /**
@@ -15,6 +17,7 @@ import type { TeamWorkSettings, TeamWorkSettingsResponse } from '@/types/agentTe
  */
 export function EditTeamPanel({
   open,
+  presetId,
   onOpenChange,
   name,
   onNameChange,
@@ -27,6 +30,7 @@ export function EditTeamPanel({
   workSettings,
 }: {
   open: boolean
+  presetId: number
   onOpenChange: (open: boolean) => void
   name: string
   onNameChange: (value: string) => void
@@ -39,7 +43,12 @@ export function EditTeamPanel({
   workSettings?: ReactNode
 }) {
   const [busy, setBusy] = useState(false)
+  const director = useTeamAction('team_director', presetId)
+  const duplicate = useTeamAction('any_user')
+  const remove = useTeamAction('admin')
   if (!open) return null
+  const reasonProps = (permission: typeof director) =>
+    permission.reason === director.reason ? director.aria : permission.aria
   // A finished action closes the panel. A failed one keeps it open with the person's text.
   const run = async (action: () => Promise<boolean>) => {
     setBusy(true)
@@ -59,29 +68,33 @@ export function EditTeamPanel({
       <div className="grid gap-4">
         <div className="grid gap-2">
           <Label htmlFor="preset-name">Name</Label>
-          <Input id="preset-name" autoFocus value={name} onChange={(event) => onNameChange(event.target.value)} />
+          <Input id="preset-name" readOnly={!director.allowed} autoFocus value={name} onChange={(event) => onNameChange(event.target.value)} />
         </div>
         <div className="grid gap-2">
           <Label htmlFor="preset-description">Description</Label>
           <Textarea
             id="preset-description"
+            readOnly={!director.allowed}
             value={description}
             onChange={(event) => onDescriptionChange(event.target.value)}
           />
         </div>
       </div>
-      {workSettings}
+      <ReadOnlyNotice {...director} />
+      {director.allowed && workSettings}
+      {remove.reason !== director.reason && <ReadOnlyNotice {...remove} />}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex gap-2">
-          <Button variant="outline" disabled={busy} onClick={() => void run(onDuplicate)}>
+          <Button variant="outline" disabled={busy && duplicate.allowed} {...reasonProps(duplicate)} onClick={() => duplicate.run(() => void run(onDuplicate))}>
             <Copy className="mr-2 h-4 w-4" />
             Duplicate
           </Button>
           <Button
             variant="outline"
-            disabled={busy}
+            disabled={busy && remove.allowed}
+            {...reasonProps(remove)}
             className="border-destructive/60 text-destructive hover:bg-destructive/10 hover:text-destructive"
-            onClick={() => void run(onDelete)}
+            onClick={() => remove.run(() => void run(onDelete))}
           >
             <Trash2 className="mr-2 h-4 w-4" />
             Delete
@@ -89,7 +102,7 @@ export function EditTeamPanel({
         </div>
         <div className="flex gap-2">
           <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button disabled={busy || saving || !name.trim()} onClick={() => void run(onSave)}>
+          <Button disabled={director.allowed && (busy || saving || !name.trim())} {...director.aria} onClick={() => director.run(() => void run(onSave))}>
             <Save className="mr-2 h-4 w-4" />
             Save
           </Button>
@@ -121,11 +134,13 @@ export function TeamWorkSettingsEditor({ load, save }: {
   load: (beforeId?: number) => Promise<TeamWorkSettingsResponse>
   save: (input: Partial<TeamWorkSettings>) => Promise<TeamWorkSettingsResponse>
 }) {
+  const admin = useTeamAction('admin')
   const [data, setData] = useState<TeamWorkSettingsResponse>()
   const [draft, setDraft] = useState<Partial<TeamWorkSettings>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const run = async (action: () => Promise<TeamWorkSettingsResponse>, append = false) => {
+    if (!admin.isAllowed()) return
     setBusy(true)
     setError('')
     try {
@@ -147,8 +162,9 @@ export function TeamWorkSettingsEditor({ load, save }: {
     <section aria-label="Team work settings" className="space-y-3 border-t pt-4">
       <h4 className="text-sm font-semibold">Work settings</h4>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      {!data ? (
-        <Button type="button" variant="outline" disabled={busy} onClick={() => void run(load)}>Load work settings</Button>
+      <ReadOnlyNotice {...admin} />
+      {!data || !admin.allowed ? (
+        <Button type="button" variant="outline" disabled={busy && admin.allowed} {...admin.aria} onClick={() => admin.run(() => void run(load))}>Load work settings</Button>
       ) : (
         <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void run(() => save(draft)) }}>
           <fieldset disabled={busy} className="grid gap-3 sm:grid-cols-2">

@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from sqlalchemy import select
 
 from app.api.v1.agent_teams import list_github_work_items
-from app.api.v1.github_coordination import router
+from app.api.v1.router import router
 from app.config import settings
 from app.database import get_db
 from app.models.database import FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailTeamMember, TeamGithubScope
@@ -160,7 +160,7 @@ async def test_disposition_endpoint_authenticates_and_audits_without_taking_a_le
     team = await _make_team(db, monkeypatch)
     monkeypatch.setattr(settings, "operator_token", "test-operator-authorization")
     app = FastAPI()
-    app.include_router(router)
+    app.include_router(router, prefix=settings.api_v1_prefix)
 
     async def override_db():
         yield db
@@ -175,7 +175,7 @@ async def test_disposition_endpoint_authenticates_and_audits_without_taking_a_le
         bound_pane_pid=1235, bound_pane_proc_start="2",
     ))
     await db.commit()
-    path = f"/github-scopes/{team.scope_id}/work-items/{team.item.id}/disposition"
+    path = f"/api/v1/agent-teams/github-scopes/{team.scope_id}/work-items/{team.item.id}/disposition"
     request = split(8, 9).model_dump()
     operator = {"X-Synth-City-Operator-Token": "test-operator-authorization"}
     leader = {"X-Synth-City-Session-Token": "fixture-session-token"}

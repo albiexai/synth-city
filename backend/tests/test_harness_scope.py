@@ -611,3 +611,30 @@ def test_importing_path_utils_does_not_import_the_settings_stack():
     )
 
     assert result.returncode == 0, f"importing path_utils loaded: {result.stdout.strip()} {result.stderr[-300:]}"
+
+@pytest.mark.parametrize(("module", "helper", "variable", "relative"), [
+    ("codex_cli", "get_codex_home", "CODEX_HOME", ".codex"),
+    ("copilot_cli", "get_copilot_home", "COPILOT_HOME", ".copilot"),
+    ("opencode_cli", "get_opencode_home", "OPENCODE_CONFIG_DIR", ".config/opencode"),
+    ("muse_cli", "muse_config_dir", "MUSE_CONFIG_DIR", ".config/muse"),
+    ("antigravity_cli", "antigravity_home", None, ".gemini"),
+])
+def test_provider_homes_follow_the_scoped_user(tmp_path, monkeypatch, module, helper, variable, relative):
+    """#2101: another user's scoped home wins over the controller's own environment; the controller's own scope and
+    no scope change nothing."""
+    import importlib
+    home_of = getattr(importlib.import_module(f"app.services.providers.{module}"), helper)
+    monkeypatch.setenv("HOME", str(tmp_path / "controller"))
+    if variable:
+        monkeypatch.setenv(variable, str(tmp_path / "override"))
+    unscoped = home_of()
+    assert unscoped == (tmp_path / "override" if variable else tmp_path / "controller" / relative)
+
+    for scope, expected in ((tmp_path / "controller", unscoped),          # the controller's own scope keeps its setting
+                            (tmp_path / "agent", tmp_path / "agent" / relative)):
+        token = path_utils.set_scope_home(scope)
+        try:
+            assert home_of() == expected
+        finally:
+            path_utils._scope_home.reset(token)
+    assert home_of() == unscoped  # the scope ends with its caller

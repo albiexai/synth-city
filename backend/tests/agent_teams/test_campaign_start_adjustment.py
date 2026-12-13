@@ -34,6 +34,7 @@ from app.services import campaign_snapshot_service as snapshots
 from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
 from app.services.github_client import github_client
+from app.services.user_bootstrap import ensure_bootstrap_admin
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue
 from tests.test_audit_via import SESSION_TOKEN, _session
 
@@ -55,6 +56,7 @@ async def maker(tmp_path):
     event.listen(engine.sync_engine, "connect", _pragmas)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await ensure_bootstrap_admin(conn)
     try:
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:

@@ -14,8 +14,10 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi.routing import APIRoute
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
+from app.database import Base, get_db
 from app.main import app
 
 pytestmark = pytest.mark.invariant
@@ -71,8 +73,21 @@ async def _isolated_client(home, monkeypatch):
 
 @pytest_asyncio.fixture
 async def client(tmp_path, monkeypatch):
-    async with _isolated_client(tmp_path, monkeypatch) as client:
-        yield client
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def fixture_db():
+        async with sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
+    try:
+        async with _isolated_client(tmp_path, monkeypatch) as client:
+            yield client
+    finally:
+        await engine.dispose()
 
 
 def test_the_guarded_routers_have_writes():
@@ -109,7 +124,7 @@ async def test_a_write_with_the_key_reaches_the_route(client, monkeypatch):
         json={"settings": {}},
     )
 
-    assert response.status_code not in {401, 503}, response.text
+    assert response.status_code == 200, response.text
 
 
 @pytest.mark.asyncio
@@ -118,7 +133,7 @@ async def test_reads_stay_open_when_a_key_is_configured(client, monkeypatch):
 
     response = await client.get("/api/v1/mcp/servers")
 
-    assert response.status_code not in {401, 503}, response.text
+    assert response.status_code == 200, response.text
 
 
 @pytest.mark.asyncio
@@ -127,4 +142,4 @@ async def test_writes_stay_open_without_a_configured_key(client, monkeypatch):
 
     response = await client.post("/api/v1/config/validate-settings", json={"settings": {}})
 
-    assert response.status_code not in {401, 503}, response.text
+    assert response.status_code == 200, response.text

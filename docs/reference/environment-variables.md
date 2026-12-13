@@ -15,14 +15,14 @@ Albiex Synth City loads backend settings from process environment variables and 
 
 ## Backend settings (`backend/app/config.py`)
 
-All 56 `Settings` fields shipped in v4.4.4 are grouped below.
+All 66 `Settings` fields in v4.5 are grouped below.
 
 ### Application, API, and CORS
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
 | `APP_NAME` | `str` | `"Albiex Synth City"` | FastAPI title and `name` field on `/health` and fallback `/` |
-| `APP_VERSION` | `str` | `"4.4.4"` | FastAPI version and `version` field on `/health` and fallback `/` |
+| `APP_VERSION` | `str` | `"4.5.0"` | FastAPI version and `version` field on `/health` and fallback `/` |
 | `DEBUG` | `bool` | `false` | Enables SQLAlchemy SQL statement logging (`echo=DEBUG`); bound parameter values stay redacted (`hide_parameters=True`) |
 | `API_V1_PREFIX` | `str` | `"/api/v1"` | URL prefix for all v1 API routes |
 | `CORS_ORIGINS` | `list[str]` | `["http://localhost:5173", "http://127.0.0.1:5173"]` | Allowed CORS origins; also used for `ui` vs `api` audit attribution when checking the browser `Origin` header |
@@ -40,9 +40,18 @@ All 56 `Settings` fields shipped in v4.4.4 are grouped below.
 | `MEMORY_DIAGNOSTICS_ENABLED` | `bool` | `false` | Opt-in `tracemalloc` + RSS/cgroup sampler writing NDJSON to `~/.albiex-synth-city/memory-diagnostics.jsonl` (capped at 1 MiB per file with one rotated backup `memory-diagnostics.jsonl.1`, up to 2 MiB total; top 20 allocation sites) |
 | `MEMORY_DIAGNOSTICS_INTERVAL_SECONDS` | `int` | `600` | `>= 1`; sampling interval when `MEMORY_DIAGNOSTICS_ENABLED=true` |
 
+### Installation health
+
+See [Installation health](/guide/installation-health) for the layout file and the checks.
+
+| Variable | Type | Default | Bounds / Notes |
+|---|---|---|---|
+| `INSTALLATION_LAYOUT_PATH` | `str \| null` | `null` | Path to the installation layout file (`~` is expanded). Unset: Synth City looks for `/etc/synth-city/layout.toml`, then `~/.config/albiex-synth-city/layout.toml`, then derives a Quick start layout |
+| `INSTALLATION_CHECK_INTERVAL_SECONDS` | `int` | `600` | `>= 1`; interval between background installation check runs. Results count as fresh for two intervals |
+
 ### Shared Factory read admission
 
-These four process-local controls govern the shared cached Factory read projections (`GET /api/v1/factory/overview`, `/work-items`, `/work-items/{item_id}`, `/campaigns`, `/campaigns/{campaign_id}/health`, and `GET /api/v1/agent-teams/presets/{preset_id}/human-actions` when `include_templates=false`). Clients exceeding the token bucket or concurrency limit receive HTTP `429` (`read_budget_exceeded` or `read_pool_busy`) with a `Retry-After` header. Current effective limits are reported under `read_admission` on `GET /health`.
+These four process-local controls govern the shared cached Factory read projections (`GET /api/v1/factory/overview`, `/work-items`, `/work-items/{item_id}`, `/campaigns`, `/campaigns/{campaign_id}/health`, and `GET /api/v1/agent-teams/presets/{preset_id}/human-actions` when `include_templates=false`). Clients exceeding the token bucket or concurrency limit receive HTTP `429` (`read_budget_exceeded` or `read_pool_busy`) with a `Retry-After` header. Current effective limits are reported under `read_admission` on `GET /health` with sign-in off, and on the authenticated `GET /api/v1/health` with sign-in on.
 
 | Variable | Type | Default | Bounds / Notes |
 |---|---|---|---|
@@ -72,8 +81,23 @@ These four process-local controls govern the shared cached Factory read projecti
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
-| `OPERATOR_TOKEN` | `str` | `""` | Shared host Director key sent in `X-Synth-City-Operator-Token`; hidden from `repr`. Empty disables optional settings-write/file-read gates and causes strict `require_operator` routes to fail closed with `503 operator_token_unconfigured` |
-| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `bool` | `true` | Requires per-session Agent Mail capability tokens (`X-Synth-City-Session-Token`) and Linux `/proc` pane liveness checks on slot-bound sessions |
+| `OPERATOR_TOKEN` | `str` | `""` | Shared host Director key sent in `X-Synth-City-Operator-Token`; hidden from `repr`. Empty disables optional settings-write/file-read gates and causes strict `require_operator` routes to fail closed with `503 operator_token_unconfigured`. With sign-in on, this key is the emergency key and acts as the bootstrap admin. Sign-in requires it |
+| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `bool` | `true` | Requires per-session Agent Mail capability tokens (`X-Synth-City-Session-Token`) and Linux `/proc` pane liveness checks on slot-bound sessions. Sign-in requires it to be `true` |
+
+### GitHub sign-in and user sessions
+
+Sign-in is off by default. It turns on only when `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `OPERATOR_TOKEN` and `SYNTH_CITY_PUBLIC_URL` are all set and `MAIL_CAPABILITY_TOKENS_REQUIRED` is `true`. See [Users and team Directors](/guide/users-and-team-directors).
+
+| Variable | Type | Default | Bounds / Notes |
+|---|---|---|---|
+| `GITHUB_OAUTH_CLIENT_ID` | `str` | `""` | Client ID of the GitHub OAuth App used for browser and device sign-in |
+| `GITHUB_OAUTH_CLIENT_SECRET` | `str` | `""` | Client secret of the GitHub OAuth App, used for the browser code exchange; hidden from `repr` |
+| `GITHUB_OAUTH_BASE_URL` | `str` | `"https://github.com"` | Base URL for the GitHub authorize, token and device-code endpoints |
+| `GITHUB_API_BASE_URL` | `str` | `"https://api.github.com"` | Hidden from `repr`. Used only when `TEST_INSTANCE=true`, to read the signed-in user's profile from a test server. Otherwise ignored, and the backend logs a warning at startup if it is changed |
+| `GITHUB_DEVICE_FLOW_ENABLED` | `bool` | `false` | Enables device-code sign-in for clients. Has no effect while sign-in is off |
+| `SYNTH_CITY_PUBLIC_URL` | `str` | `""` | Public base URL of the factory; the OAuth callback is `<SYNTH_CITY_PUBLIC_URL>/auth/callback` |
+| `USER_SESSION_IDLE_MINUTES` | `int` | `720` | `>= 15`; a user session expires after this much inactivity. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes early |
+| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours |
 
 ### GitHub integration and autonomous dispatch
 

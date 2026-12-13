@@ -40,7 +40,7 @@ Pi supports OpenRouter (default model `moonshotai/kimi-k3`), plain launches and 
 
 oh-my-pi uses CLI 19.4.4 and Bun 1.4.5 on Linux. Prepare the shared Agent Mail extension dependencies with `npm ci` in `integrations/pi-agent-mail`. The backend Python environment must have the repository's MCP dependencies.
 
-Use the [isolated runtime kit](isolated-runtime-kit.md#oh-my-pi) to launch the loopback stub and start oh-my-pi through a Synth City team slot. The controller supplies a private config, home and session directory. The trusted Agent Mail extension loads automatically. Real-provider launches remain blocked pending the lifetime OAuth-only credential boundary and the Director's subscription-terms decision. See the [oh-my-pi design](https://github.com/albiexai/synth-city/blob/master/docs/superpowers/specs/2026-12-05-omp-harness-design.md).
+Use the [isolated runtime kit](isolated-runtime-kit.md#oh-my-pi) to launch the loopback stub and start oh-my-pi through a Synth City team slot. The controller supplies a private config, home and session directory. The trusted Agent Mail extension loads automatically. Real-provider launches remain blocked pending the lifetime OAuth-only credential boundary and the Director's subscription-terms decision. See the [oh-my-pi design](https://github.com/albiexai/synth-city/blob/cdc9be969cb349bf0cc0150fe0a0db8618185583/docs/superpowers/specs/2026-12-05-omp-harness-design.md).
 
 **Linux for team pane binding.** Synth City reads `/proc/net/tcp` and `/proc/<pid>/stat` to find the tmux pane a registering agent runs in. On macOS and Windows every other feature works, but agents register unbound, and Agent Mail capability-token enforcement ([rollout notes](https://github.com/albiexai/synth-city/blob/master/docs/deploy/pr0-capability-tokens-rollout.md)) cannot be turned on.
 
@@ -87,6 +87,8 @@ Optional: verify a full production build of the frontend and documentation site:
 ```bash
 ./scripts/build.sh
 ```
+
+To run the full installation check suite (layout, permissions, services, secrets, repositories, harnesses, teams, and multi-user settings), run `bash scripts/synth-city doctor` or open **Installation** in the web UI. See [Installation health](/guide/installation-health).
 
 ## Upgrade and Rollback
 
@@ -141,7 +143,7 @@ Records written after the upgrade are not in the copy. They are lost when you re
 
 ## Configuration
 
-The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env` (restrict permissions with `chmod 600 backend/.env` once you add secrets). Factory polling (`github_token`) and protected actions (`operator_token`, shown in the UI as the **Director key**) need host settings; see [Configure the factory](/guide/configure-the-factory), [Autonomous GitHub dispatch](/autonomy), and the full [Environment variables and configuration](/reference/environment-variables) reference. The SQLite database is created automatically on first run at `backend/synth_city.db`.
+The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env` (restrict permissions with `chmod 600 backend/.env` once you add secrets). Factory polling (`github_token`) and protected actions (`operator_token`, shown in the UI as the **Director key**) need host settings; see [Configure the factory](/guide/configure-the-factory). The SQLite database is created automatically on first run at `backend/synth_city.db`. To see which values the running controller loaded and which `backend/.env` edits need a restart, open **Settings in force** on the **Installation** page ([Installation health](/guide/installation-health#settings-in-force-tab)).
 
 For deployment hardening and authentication rules, see [Security model](/guide/security). If installation, startup, or runtime checks fail, see [Troubleshooting](/guide/troubleshooting).
 

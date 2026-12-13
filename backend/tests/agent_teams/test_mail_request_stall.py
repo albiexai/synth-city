@@ -1065,10 +1065,25 @@ async def test_three_incoherent_attempts_fail_closed(db, monkeypatch):
     assert view.items == [] and view.complete is False and view.reason == "inputs_changing"
 
 
+def _freeze_failed_capture_clock(monkeypatch):
+    from app.services import mail_request_stall_service as stall_module
+
+    async def await_without_timer(awaitable, *, timeout):
+        return await awaitable
+
+    # These cases classify capture failures. Keep pytest and SQLite on the real loop.
+    loop = SimpleNamespace(time=lambda: 100.0)
+    virtual_asyncio = SimpleNamespace(get_running_loop=lambda: loop, wait_for=await_without_timer)
+    monkeypatch.setattr(stall_module, "asyncio", virtual_asyncio)
+    return virtual_asyncio
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failures", [[ValueError("activity_context_limit"), OSError("read failed")], ["timeout"]],
-                         ids=["errors", "timeout"])
+@pytest.mark.parametrize("failures", [
+    [ValueError("activity_context_limit"), OSError("read failed")],
+    [TimeoutError("baseline capture timed out")],
+], ids=["errors", "timeout"])
 async def test_a_failed_early_projection_capture_is_untrusted_and_never_replaced(tmp_path, monkeypatch, failures):
     # Scenario: The projection's first native capture fails (ValueError, OSError) or times out.
     # The two injected errors enter the same first-capture handler and share this case; the timeout is its own case.
@@ -1087,22 +1102,20 @@ async def test_a_failed_early_projection_capture_is_untrusted_and_never_replaced
 async def _case_a_failed_early_projection_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
     team, people = await bound_fixture(db, monkeypatch, pid=19506)
     service = MailRequestStallService()
-    if failure == "timeout":
-        service.deadline_seconds = 0.5
+    _freeze_failed_capture_clock(monkeypatch)
     original, calls = service._coherent_snapshot, []
 
     async def failing(*args):
         calls.append(1)
         if len(calls) == 1:
-            if failure == "timeout":
-                await asyncio.sleep(2)
             raise failure
         return await original(*args)
 
     monkeypatch.setattr(service, "_coherent_snapshot", failing)
     view = await service.projection(db, team.id)
     assert len(calls) == 1                       # no replacement baseline was ever taken
-    assert view.items == [] and view.complete is False and view.reason == ("stall_timeout" if failure == "timeout" else "native_unknown")
+    assert view.items == [] and view.complete is False
+    assert view.reason == ("stall_timeout" if isinstance(failure, TimeoutError) else "native_unknown")
 
 
 @pytest.mark.invariant
@@ -1229,8 +1242,10 @@ async def test_a_session_replaced_between_the_summarys_native_await_and_the_stal
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failures", [[ValueError("activity_context_limit"), OSError("read failed")], ["timeout"]],
-                         ids=["errors", "timeout"])
+@pytest.mark.parametrize("failures", [
+    [ValueError("activity_context_limit"), OSError("read failed")],
+    [TimeoutError("baseline capture timed out")],
+], ids=["errors", "timeout"])
 async def test_a_failed_early_summary_capture_is_untrusted_and_never_replaced(tmp_path, monkeypatch, failures):
     # Scenario: The summary's first native capture fails (ValueError, OSError) or times out.
     # The two injected errors enter the same first-capture handler and share this case; the timeout is its own case.
@@ -1247,17 +1262,16 @@ async def test_a_failed_early_summary_capture_is_untrusted_and_never_replaced(tm
 
 
 async def _case_a_failed_early_summary_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
+    from app.services import agent_team_summary_service as summary_module
     from app.services.mail_request_stall_service import mail_request_stall_service
 
     team, people = await bound_fixture(db, monkeypatch, pid=19603)
-    monkeypatch.setattr(mail_request_stall_service, "deadline_seconds", 0.5)
+    monkeypatch.setattr(summary_module, "asyncio", _freeze_failed_capture_clock(monkeypatch))
     original, calls = mail_request_stall_service._coherent_snapshot, []
 
     async def failing(*args):
         calls.append(1)
         if len(calls) == 1:
-            if failure == "timeout":
-                await asyncio.sleep(2)
             raise failure
         return await original(*args)
 
@@ -1274,7 +1288,8 @@ async def _case_a_failed_early_summary_capture_is_untrusted_and_never_replaced(d
     view = summary.supervisor_observation.unanswered_requests
     assert seen == [None]                          # a FAILED capture is passed as None, not as omitted
     assert len(calls) == 1                         # no replacement baseline was ever taken
-    assert view.items == [] and view.complete is False and view.reason == ("stall_timeout" if failure == "timeout" else "native_unknown")
+    assert view.items == [] and view.complete is False
+    assert view.reason == ("stall_timeout" if isinstance(failure, TimeoutError) else "native_unknown")
     assert not [item for item in summary.attention if item.code == "unanswered_request"]
 
 

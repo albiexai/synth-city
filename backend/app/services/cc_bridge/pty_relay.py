@@ -121,8 +121,11 @@ def resize_pty(fd: int, rows: int, cols: int) -> Optional[Exception]:
 class PtyRelay:
     """Bridges a tmux session to a WebSocket via a pseudo-terminal."""
 
-    def __init__(self, target: str, read_only: bool = True):
+    def __init__(self, target: str, read_only: bool = True, attach_target: str | None = None):
         self.target = target
+        # #2191: tmux attaches by this stable pane id when given. The relay stays registered and logged under the
+        # requested target, which is what is_target_interactive is asked about.
+        self.attach_target = attach_target
         self.read_only = read_only
         self._interactive_granted = not read_only
         self.master_fd: Optional[int] = None
@@ -225,7 +228,7 @@ class PtyRelay:
             # stderr is a pipe, not the pty: sudo and wrapper errors go to the log,
             # not into the terminal the person is looking at.
             self.process = subprocess.Popen(
-                [TMUX_BINARY, "attach-session", "-t", self.target],
+                [TMUX_BINARY, "attach-session", "-t", self.attach_target or self.target],
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=subprocess.PIPE,

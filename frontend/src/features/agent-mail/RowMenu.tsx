@@ -1,79 +1,94 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useId, useRef, useState, type KeyboardEvent } from 'react'
 import { MoreHorizontal } from 'lucide-react'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
 
 export interface RowMenuItem {
   label: string
   onSelect: () => void
   disabled?: boolean
+  reason?: string | null
 }
 
-/**
- * A small action menu for one roster row. The button has `aria-haspopup`.
- * Arrow keys move between items, Escape closes the menu and returns focus to
- * the button, and a click outside closes it.
- */
+const FOCUSABLE_ITEM = '[role="menuitem"]:not(:disabled)'
+
+/** A roster action menu with keyboard navigation and readable permission refusals. */
 export function RowMenu({ label, items }: { label: string; items: RowMenuItem[] }) {
   const [open, setOpen] = useState(false)
-  const root = useRef<HTMLDivElement>(null)
-  const button = useRef<HTMLButtonElement>(null)
-
-  useEffect(() => {
-    if (!open) return
-    const close = (event: MouseEvent) => {
-      if (!root.current?.contains(event.target as Node)) setOpen(false)
+  const id = useId()
+  const menu = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const notices = new Map<string, string>()
+  for (const { reason } of items) {
+    if (reason && !notices.has(reason)) {
+      notices.set(reason, `${id}-${notices.size}`)
     }
-    document.addEventListener('mousedown', close)
-    queueMicrotask(() => root.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus())
-    return () => document.removeEventListener('mousedown', close)
-  }, [open])
+  }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape' && open) {
-      event.preventDefault()
-      setOpen(false)
-      button.current?.focus()
-      return
-    }
-    if (!open || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
     event.preventDefault()
-    const entries = [...(root.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [])]
-    const index = entries.indexOf(document.activeElement as HTMLButtonElement)
+    const entries = [...(menu.current?.querySelectorAll<HTMLButtonElement>(FOCUSABLE_ITEM) ?? [])]
+    const index = entries.indexOf(event.target as HTMLButtonElement)
     const next = event.key === 'ArrowDown' ? index + 1 : index - 1
     entries[(next + entries.length) % entries.length]?.focus()
   }
 
   return (
-    <div ref={root} className="relative" onKeyDown={onKeyDown}>
-      <button
-        ref={button}
-        type="button"
-        aria-label={label}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-        className="rounded-md border p-1.5 hover:bg-accent focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          ref={trigger}
+          type="button"
+          aria-label={label}
+          aria-haspopup="menu"
+          className="rounded-md border p-1.5 hover:bg-accent focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        role="presentation"
+        className="max-h-[var(--radix-popover-content-available-height)] w-64 max-w-[calc(100vw-2rem)] overflow-y-auto"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          const target = menu.current?.querySelector<HTMLButtonElement>(FOCUSABLE_ITEM) ?? menu.current
+          target?.focus()
+        }}
+        onCloseAutoFocus={(event) => event.preventDefault()}
+        onEscapeKeyDown={(event) => {
+          event.preventDefault()
+          setOpen(false)
+          trigger.current?.focus()
+        }}
       >
-        <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
-      </button>
-      {open && (
-        <div role="menu" aria-label={label} className="absolute right-0 z-20 mt-1 min-w-44 rounded-md border bg-popover p-1 text-popover-foreground shadow-md">
+        <div ref={menu} role="menu" aria-label={label} tabIndex={-1} onKeyDown={onKeyDown}>
           {items.map((item) => (
             <button
               key={item.label}
               type="button"
               role="menuitem"
               disabled={item.disabled}
+              aria-disabled={item.reason ? true : undefined}
+              aria-describedby={item.reason ? notices.get(item.reason) : undefined}
               onClick={() => {
+                if (item.reason) return
                 setOpen(false)
                 item.onSelect()
               }}
-              className="block w-full rounded px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-hidden disabled:opacity-50"
+              className="block w-full rounded px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-hidden disabled:opacity-50 aria-disabled:opacity-50"
             >
               {item.label}
             </button>
           ))}
         </div>
-      )}
-    </div>
+        {notices.size > 0 && (
+          <div className="space-y-1.5 border-t px-2 py-2">
+            {[...notices].map(([reason, noticeId]) => <ReadOnlyNotice key={reason} id={noticeId} reason={reason} />)}
+          </div>
+        )}
+      </PopoverContent>
+    </Popover>
   )
 }

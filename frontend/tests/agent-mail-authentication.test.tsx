@@ -178,7 +178,8 @@ describe('Harness Mail key entry', () => { // invariant
 
   it('recovers once with a changed key after a refusal', async () => {
     setOperatorToken('refused-director-key')
-    vi.mocked(fetchAgentMailInstallStatus).mockRejectedValueOnce(new ApiHttpError('Refused', 401))
+    // The backend refuses a key with 401 operator_token_invalid (#2089: only that outcome clears the stored key).
+    vi.mocked(fetchAgentMailInstallStatus).mockRejectedValueOnce(new ApiHttpError('Refused', 401, undefined, undefined, undefined, 'operator_token_invalid'))
     render(<HarnessSetupProbe />)
     await waitFor(() => expect(fetchAgentMailInstallStatus).toHaveBeenCalledTimes(1))
     fireEvent.click(await screen.findByRole('button', { name: 'Enter the Director key' }))
@@ -192,7 +193,7 @@ describe('Harness Mail key entry', () => { // invariant
 
   it('refuses another protected read when the entered key is unchanged', async () => {
     setOperatorToken('refused-director-key')
-    vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(new ApiHttpError('Refused', 401))
+    vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(new ApiHttpError('Refused', 401, undefined, undefined, undefined, 'operator_token_invalid'))
     render(<HarnessSetupProbe />)
     await waitFor(() => expect(fetchAgentMailInstallStatus).toHaveBeenCalledTimes(1))
     fireEvent.click(await screen.findByRole('button', { name: 'Enter the Director key' }))

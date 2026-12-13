@@ -6,6 +6,7 @@ with their reason. A repository that can't be read leaves the membership incompl
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
@@ -105,6 +106,36 @@ class World:
 async def world(db):
     """Team A watches o/a1 and o/a2; team B watches o/b1."""
     return await _seed_world(db)
+
+
+async def _drain_snapshot_state():
+    active = snapshots._live_build
+    task = active[1] if active is not None else None
+    if task is not None and task.get_loop().is_closed():
+        # A closed loop can no longer run cancellation or completion callbacks.
+        snapshots._live_build = None
+    elif task is not None:
+        assert task.get_loop() is asyncio.get_running_loop(), "live snapshot build belongs to another open event loop"
+    # Shutdown clears failure markers for workers that already finished.
+    failures = len(snapshots._live_failures)
+    try:
+        await snapshots.stop_live_snapshot_reads()
+        if task is not None:
+            assert task.done(), "live snapshot build outlived its test's event loop"
+            if not task.cancelled():
+                task.result()
+        assert failures == 0, f"{failures} detached snapshot build failure(s) went unconsumed"
+    finally:
+        snapshots.clear_cache()
+
+
+@asynccontextmanager
+async def isolated_snapshot_state():
+    await _drain_snapshot_state()
+    try:
+        yield
+    finally:
+        await _drain_snapshot_state()
 
 
 @asynccontextmanager

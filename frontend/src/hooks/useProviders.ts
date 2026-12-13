@@ -4,6 +4,7 @@ import { useLocation } from 'react-router-dom'
 import { withoutClaudeVersion } from '@/features/harnesses/versionLine'
 import { providerOperationKeys } from '@/types/providers'
 import { apiClient } from '@/lib/api'
+import { useReadsHeld } from '@/features/auth/useSession'
 import type {
   AgentProviderId,
   AgentProviderStatus,
@@ -185,6 +186,8 @@ export function useProviders() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const requests = useRef(0)
+  // #2221: with sign-in on and no credential, the registry is not read (nor polled) until a session or key exists.
+  const held = useReadsHeld()
 
   const refresh = useCallback(async () => {
     const request = ++requests.current
@@ -206,10 +209,11 @@ export function useProviders() {
   }, [])
 
   useEffect(() => {
+    if (held) return
     refresh()
     const timer = setInterval(refresh, POLL_INTERVAL_MS)
     return () => clearInterval(timer)
-  }, [refresh, scopeKey]) // a scope change fetches again at once, under the new scope
+  }, [refresh, scopeKey, held]) // a scope change fetches again at once, under the new scope
 
   // While the registry on hand belongs to another scope, it carries no Claude Code version: never the old user's, and
   // never the controller's in its place.

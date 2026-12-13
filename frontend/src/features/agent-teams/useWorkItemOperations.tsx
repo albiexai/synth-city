@@ -8,7 +8,9 @@ import {
   abandonGithubWorkItem, cancelGithubActiveRevision, fetchGithubWorkspaces,
   forceReleaseGithubWorkspace, releaseGithubRecoveryCheckpoint, resumeGithubWorkItem,
 } from './api'
+import { useTeamAction } from './teamActionPermissions'
 import type { ItemOperatorAction } from './WorkItemActions'
+import type { DirectorCredential } from '@/lib/authHeaders'
 
 /** Item handlers. Every request, method and body is the one the Autonomy tab sent. */
 export function useWorkItemOperations({
@@ -20,12 +22,14 @@ export function useWorkItemOperations({
   onCancelContinuationRequest,
 }: {
   presetId: number
-  withOperatorToken: <Result>(action: (token: string) => Promise<Result>) => Promise<Result>
+  withOperatorToken: <Result>(action: (credential: DirectorCredential) => Promise<Result>) => Promise<Result>
   onRefresh: () => Promise<void>
-  onRetryWorkItem?: (item: GithubWorkItem, operatorToken: string) => Promise<void>
-  onFetchScopeRevisions: (itemId: number, operatorToken: string) => Promise<GithubScopeRevision[]>
-  onCancelContinuationRequest: (item: GithubWorkItem, requestId: number, operatorToken: string) => Promise<void>
+  onRetryWorkItem?: (item: GithubWorkItem, credential: DirectorCredential) => Promise<void>
+  onFetchScopeRevisions: (itemId: number, credential: DirectorCredential) => Promise<GithubScopeRevision[]>
+  onCancelContinuationRequest: (item: GithubWorkItem, requestId: number, credential: DirectorCredential) => Promise<void>
 }) {
+  const director = useTeamAction('team_director', presetId)
+  const workspaceRead = useTeamAction('admin')
   const [retryingWorkItemId, setRetryingWorkItemId] = useState<number | null>(null)
   const [retryTarget, setRetryTarget] = useState<GithubWorkItem | null>(null)
 
@@ -40,11 +44,15 @@ export function useWorkItemOperations({
     reason: string,
     reassignToSlotId?: number
   ) => {
+    director.assertAllowed()
+    if (action.kind === 'force_release') workspaceRead.assertAllowed()
     let resultMessage: string | undefined
     await withOperatorToken(async (token) => {
+      director.assertAllowed()
       if (action.kind === 'abandon') return abandonGithubWorkItem(item.id, reason, token)
       if (action.kind === 'resume') return resumeGithubWorkItem(presetId, item.id, token, reassignToSlotId)
       if (action.kind === 'force_release') {
+        workspaceRead.assertAllowed()
         const released = await forceReleaseGithubWorkspace(item.scope_id, action.workspace, reason, token)
         const discardedCount = released.discarded_paths?.split('\n').filter(Boolean).length
         resultMessage = `Released workspace from item #${released.released_item_id}. Local paths flagged: ${discardedCount ?? 'unknown'}; unpushed commits: ${released.unpushed_commits ?? 'unknown'}.`
@@ -66,14 +74,22 @@ export function useWorkItemOperations({
     return resultMessage
   }
 
-  const fetchWorkspaces = (scopeId: number) =>
-    withOperatorToken((token) => fetchGithubWorkspaces(scopeId, token))
+  const fetchWorkspaces = async (scopeId: number) => {
+    workspaceRead.assertAllowed()
+    return withOperatorToken((token) => {
+      workspaceRead.assertAllowed()
+      return fetchGithubWorkspaces(scopeId, token)
+    })
+  }
 
   const retryWorkItem = async (item: GithubWorkItem) => {
-    if (retryingWorkItemId !== null) return
+    if (retryingWorkItemId !== null || !director.isAllowed()) return
     setRetryingWorkItemId(item.id)
     try {
-      if (onRetryWorkItem) await withOperatorToken((token) => onRetryWorkItem(item, token))
+      if (onRetryWorkItem) await withOperatorToken((token) => {
+        director.assertAllowed()
+        return onRetryWorkItem(item, token)
+      })
     } catch {
       // Parent handlers surface the error toast.
     } finally {
@@ -82,7 +98,7 @@ export function useWorkItemOperations({
   }
 
   const retryDialog = (
-      <AlertDialog open={retryTarget !== null} onOpenChange={(open) => { if (!open) setRetryTarget(null) }}>
+      <AlertDialog open={retryTarget !== null && director.allowed} onOpenChange={(open) => { if (!open) setRetryTarget(null) }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Retry issue #{retryTarget?.issue_number}?</AlertDialogTitle>

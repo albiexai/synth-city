@@ -85,11 +85,27 @@ async def _check_old_observation_has_shared_online_idle_and_actual_wake_refusal(
     team,slot,member,pane,mcp,item,workspace,idle_at = await seed_agent(db,monkeypatch)
     before = (pane.last_seen_at,mcp.last_seen_at,item.dispatch_status,item.last_nudge_at,
               item.ack_received_at,workspace.lease_token,workspace.lease_last_owner_contact_at)
-    async def no_input(*_args, **_kwargs):
-        raise AssertionError("A status read must not send input")
+    def no_input(*_args, **_kwargs):
+        raise AssertionError("An expired observation must not send input")
+
+    async def keep_observation(_db):
+        pass
+
+    async def unread_mail(_db, _member_id):
+        return 1, 0
+
+    with monkeypatch.context() as wake:
+        wake.setattr(agent_mail_service, "sync_observed_sessions", keep_observation)
+        wake.setattr(agent_mail_service, "counts_for_member", unread_mail)
+        wake.setattr(agent_mail_service, "_send_tmux_inbox_check", no_input)
+        result = await agent_mail_service.wake_members_with_results(db, {member.id})
+        assert result[member.id] == {
+            "wake_attempted": False,
+            "wake_succeeded": False,
+            "wake_error": "wake_target_stale",
+        }
+
     monkeypatch.setattr(agent_mail_service,"_wake_member",no_input)
-    with pytest.raises(MailWakeError,match="wake_target_unbound"):
-        await agent_mail_service._nudge_session_for_member(db,member.id,datetime.utcnow())
     mail = next(m for m in await agent_mail_service.list_team(db) if m.id==member.id)
     live = (await _project_mail_wake_state([{"provider":slot.provider,"tmux_target":pane.tmux_target,
                   "pane_id":pane.pane_id,"cwd":slot.repo_path,"pid":str(pane.pid)}],db))[0]
@@ -101,7 +117,7 @@ async def _check_old_observation_has_shared_online_idle_and_actual_wake_refusal(
         assert status["session_state"]=="online"
         assert status["activity_state"]=="idle"
         assert status["wake_state"]=="cannot_wake"
-        assert status["wake_reason"]=="wake_target_unbound"
+        assert status["wake_reason"]=="wake_target_stale"
         assert status["idle_since"]==idle_at.isoformat().replace("+00:00","Z")
     await db.refresh(pane)
     await db.refresh(mcp)
@@ -123,7 +139,7 @@ async def _check_factory_session_uses_the_same_display_facts(db,monkeypatch):
     assert status.session_state=="online"
     assert status.activity_state=="idle"
     assert status.wake_state=="cannot_wake"
-    assert status.wake_reason=="wake_target_unbound"
+    assert status.wake_reason=="wake_target_stale"
     assert status.idle_since==idle_at
 
 

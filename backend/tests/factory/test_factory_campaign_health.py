@@ -1,6 +1,6 @@
 """#1256: the read-only health route behind the Overview campaign health block."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
@@ -16,7 +16,7 @@ from app.models.schemas import FactoryMetricSample
 from app.services.campaign_cost_service import CampaignCost, UnattributedCost
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
-from tests.agent_teams.test_campaign_record import db, world  # noqa: F401  (fixtures)
+from tests.agent_teams.test_campaign_record import db, isolated_snapshot_state, world  # noqa: F401  (fixtures)
 from tests.factory.test_factory_campaign_bottlenecks import _rankings
 
 pytestmark = pytest.mark.asyncio
@@ -26,21 +26,10 @@ CUTOFF = START + timedelta(hours=10)
 ROUTE_TEST_BUDGET = 10.0
 
 
-@asynccontextmanager
-async def _isolated_snapshot_state():
-    await snapshots.stop_live_snapshot_reads()
-    snapshots.clear_cache()
-    try:
-        yield
-    finally:
-        await snapshots.stop_live_snapshot_reads()
-        snapshots.clear_cache()
-
-
 @pytest_asyncio.fixture(autouse=True)
-async def fresh_cache(monkeypatch):
+async def fresh_cache(db, monkeypatch):
     monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", ROUTE_TEST_BUDGET)
-    async with _isolated_snapshot_state():
+    async with isolated_snapshot_state():
         yield
 
 
@@ -144,6 +133,18 @@ async def test_live_health_and_list_project_only_the_fields_they_expose(db, worl
                                    {"repo": "o/a2", "issues": None, "reason": "cutoff_gap"}]
 
 
+async def test_snapshot_isolation_discards_a_build_from_a_closed_loop(monkeypatch):
+    async def earlier_build():
+        task = asyncio.create_task(asyncio.sleep(0))
+        await task
+        return task
+
+    task = await asyncio.to_thread(asyncio.run, earlier_build())
+    monkeypatch.setattr(snapshots, "_live_build", ((), task))
+    async with isolated_snapshot_state():
+        assert snapshots._live_build is None
+
+
 async def test_snapshot_isolation_drains_a_detached_build_before_the_next_route_read(db, world, client, monkeypatch):
     campaign = await _campaign(db, world)
     snapshot = _snapshot(campaign)
@@ -165,13 +166,13 @@ async def test_snapshot_isolation_drains_a_detached_build_before_the_next_route_
 
     monkeypatch.setattr(snapshots, "_build", unfinished_build)
     try:
-        async with _isolated_snapshot_state():
+        async with isolated_snapshot_state():
             with monkeypatch.context() as short_budget:
                 short_budget.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
                 assert (await client.get(health_url)).json()["source"] == "building"
             await asyncio.wait_for(started.wait(), timeout=ROUTE_TEST_BUDGET)
 
-        async with _isolated_snapshot_state():
+        async with isolated_snapshot_state():
             response = await client.get(page_url, params={"repository": "o/a1"})
             assert response.status_code == 200 and response.json()["source"] == "live"
             assert stopped.is_set()
@@ -179,6 +180,30 @@ async def test_snapshot_isolation_drains_a_detached_build_before_the_next_route_
         release.set()
         if started.is_set():
             await asyncio.wait_for(stopped.wait(), timeout=ROUTE_TEST_BUDGET)
+
+
+async def test_snapshot_isolation_reports_an_unconsumed_detached_failure(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    release = asyncio.Event()
+    failure = RuntimeError("detached build failed")
+
+    async def failing_build(*args):
+        await release.wait()
+        raise failure
+
+    monkeypatch.setattr(snapshots, "_build", failing_build)
+    monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(isolated_snapshot_state())
+        response = await client.get(f"{PATH}/{campaign.id}/health")
+        assert response.status_code == 200 and response.json()["source"] == "building"
+        _, task = snapshots._live_build
+        release.set()
+        done, _ = await asyncio.wait((task,), timeout=ROUTE_TEST_BUDGET)
+        assert task in done
+        assert task.exception() is failure
+        with pytest.raises(AssertionError, match="1 detached snapshot build failure"):
+            await stack.aclose()
 
 
 @pytest.mark.parametrize("rebuild", ["record_change", "expiry"])

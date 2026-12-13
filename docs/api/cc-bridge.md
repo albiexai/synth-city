@@ -8,8 +8,10 @@ Monitor and manage live Claude Code terminal sessions in Albiex Synth City.
 
 ## Authentication
 
-- **Public reads:** `GET /sessions`, `GET /sessions/{target}/preview`, and `GET /token?purpose=readonly` require no credential.
-- **Strict Operator token (`require_operator`):** `GET /token?purpose=interactive`, `POST /sessions`, and `DELETE /sessions/{target}` strictly require `X-Synth-City-Operator-Token` (`503 operator_token_unconfigured` if `OPERATOR_TOKEN` is unset; `401` if missing/invalid). Agent session tokens are never accepted.
+With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin authority. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority#cc-bridge).
+
+- **Reads:** With sign-in off, `GET /sessions`, `GET /sessions/{target}/preview`, and `GET /token?purpose=readonly` require no credential. With sign-in on, listing sessions needs a signed-in user. The preview and a read-only token need a discovered session and either an admin, the emergency key, or a member who directs the team of the pane's current slot (`403 admin_required` otherwise).
+- **Admin:** `GET /token?purpose=interactive`, `POST /sessions`, and `DELETE /sessions/{target}` require Admin authority. With sign-in off, that is the Director key (`503 operator_token_unconfigured` if `OPERATOR_TOKEN` is unset; `401` if missing/invalid). With sign-in on, a signed-in admin or the emergency key. Agent session tokens are never accepted.
 - **WebSocket:** Requires a single-use 30-second token sent in `Sec-WebSocket-Protocol: deck-terminal.{token}` and passes same-origin validation when `Origin` is present.
 
 ## REST Endpoints
@@ -28,7 +30,7 @@ Returns discovered Claude Code tmux sessions.
 GET /api/v1/cc-bridge/sessions/{target}/preview
 ```
 
-Returns a text snapshot of the terminal pane.
+Returns a text snapshot of the terminal pane. With sign-in on, an admin or the operator key can preview any discovered session. A member can preview only a session bound to a current slot of a team they direct (`403 admin_required` otherwise). An undiscovered target returns `404 session_not_found`.
 
 ### Generate WebSocket Token
 
@@ -36,7 +38,7 @@ Returns a text snapshot of the terminal pane.
 GET /api/v1/cc-bridge/token?target={target}&purpose=readonly
 ```
 
-Returns a 30-second, single-use token for one exact tmux target and purpose. `purpose=interactive` requires `X-Synth-City-Operator-Token`; agent session tokens do not grant interactive access. Read-only tokens cannot be upgraded by a WebSocket query or mode frame. The modern Agent Bridge uses the same policy.
+Returns a 30-second, single-use token for one exact tmux target and purpose. `purpose=interactive` requires Admin authority (the Director key with sign-in off; a signed-in admin or the emergency key with sign-in on); agent session tokens do not grant interactive access. Read-only tokens cannot be upgraded by a WebSocket query or mode frame. The modern Agent Bridge uses the same policy.
 
 ### Spawn Session
 

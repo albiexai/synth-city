@@ -20,8 +20,8 @@ from app.database import (
     _sqlite_rebuild_agent_team_slots,
 )
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, FactoryContextKey, GithubCheckRunHistory, GithubMilestoneWait, GithubWorkItem,
-    MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryContextKey, FactoryUser, GithubCheckRunHistory, GithubMilestoneWait, GithubWorkItem,
+    MailAgentSession, MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.services.campaign_ask_service import _requests
 
@@ -1196,15 +1196,91 @@ async def test_legacy_external_actor_credentials_are_preserved_on_migration():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
+            await conn.execute(text("""CREATE TABLE factory_users (
+                id INTEGER PRIMARY KEY, github_login VARCHAR, github_user_id BIGINT, github_avatar_url VARCHAR,
+                display_name VARCHAR NOT NULL, role VARCHAR NOT NULL, is_bootstrap BOOLEAN NOT NULL,
+                created_at DATETIME NOT NULL, removed_at DATETIME, last_signed_in_at DATETIME
+            )"""))
+            await conn.execute(text("""INSERT INTO factory_users (id, display_name, role, is_bootstrap, created_at)
+                VALUES (1, 'Legacy user', 'admin', 0, CURRENT_TIMESTAMP)"""))
             await conn.execute(text("CREATE TABLE mail_external_actors (id INTEGER PRIMARY KEY, token_hash TEXT)"))
-            await conn.execute(text("INSERT INTO mail_external_actors VALUES (1, 'fixture-digest')"))
-            row = text("SELECT token_hash, revoked_at, revoked_by FROM mail_external_actors")
-            await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(row)).one() == ("fixture-digest", None, None)
             await conn.execute(text(
-                "UPDATE mail_external_actors SET revoked_at='2026-11-27 12:00:00', revoked_by='fixture-operator'"))
+                "INSERT INTO mail_external_actors VALUES (1, 'fixture-digest'), (2, 'other-fixture-digest')"
+            ))
+            await conn.execute(text(
+                "CREATE TABLE agent_team_presets (id INTEGER PRIMARY KEY, supervisor_actor_id INTEGER)"
+            ))
+            await conn.run_sync(AgentTeamSlot.__table__.create, checkfirst=True)
+            await conn.execute(text("INSERT INTO agent_team_presets VALUES (1, 1)"))
+            row = text(
+                "SELECT token_hash, revoked_at, revoked_by, was_bound_as_supervisor, browser_user_id, browser_admission "
+                "FROM mail_external_actors ORDER BY id"
+            )
             await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(row)).one() == ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator")
+            assert (await conn.execute(row)).all() == [
+                ("fixture-digest", None, None, 1, None, None), ("other-fixture-digest", None, None, 0, None, None),
+            ]
+            assert await conn.scalar(text("SELECT browser_actor_admission FROM factory_users WHERE id = 1")) == 0
+            await conn.execute(text("UPDATE factory_users SET browser_actor_admission = 3 WHERE id = 1"))
+            await conn.execute(text("UPDATE agent_team_presets SET supervisor_actor_id=NULL"))
+            await conn.execute(text(
+                "UPDATE mail_external_actors SET revoked_at='2026-11-27 12:00:00', revoked_by='fixture-operator' "
+                "WHERE id=1"
+            ))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(row)).all() == [
+                ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator", 1, None, None),
+                ("other-fixture-digest", None, None, 0, None, None),
+            ]
+            assert await conn.scalar(text("SELECT browser_actor_admission FROM factory_users WHERE id = 1")) == 3
+            plan = (await conn.execute(text(
+                "EXPLAIN QUERY PLAN SELECT id FROM mail_external_actors "
+                "WHERE token_hash = :digest AND revoked_at IS NULL"
+            ), {"digest": "other-fixture-digest"})).all()
+            assert any("SEARCH mail_external_actors USING INDEX ix_mail_external_actors_token_hash" in row[3]
+                       for row in plan)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_retires_stale_and_excess_browser_actors_without_erasing_history():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    when = datetime(2026, 12, 1)
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(FactoryUser.__table__.create)
+            await conn.run_sync(MailExternalActor.__table__.create)
+            owner_id = await conn.scalar(
+                FactoryUser.__table__.insert().values(
+                    display_name="Current admission", role="member", browser_actor_admission=1,
+                ).returning(FactoryUser.id)
+            )
+            actor = MailExternalActor.__table__
+            await conn.execute(actor.insert(), [
+                {
+                    "actor_key": f"upgrade-fixture-{index}", "display_name": "Upgrade fixture tab",
+                    "token_hash": hashlib.sha256(f"fixture-{index}".encode()).hexdigest(),
+                    "browser_user_id": owner_id if index else None,
+                    "browser_admission": None if index == 0 else (0 if index == 1 else 1),
+                    "created_at": when,
+                }
+                for index in range(11)
+            ])
+            await conn.commit()
+
+            await _run_sqlite_compat_migrations(conn)
+            states = (await conn.execute(select(actor.c.actor_key, actor.c.revoked_at, actor.c.revoked_by)
+                                         .order_by(actor.c.id))).all()
+            assert len(states) == 11
+            assert {row.actor_key for row in states if row.revoked_at is None} == {
+                "upgrade-fixture-0", *(f"upgrade-fixture-{index}" for index in range(3, 11)),
+            }
+            assert states[1].revoked_by == "system:browser_actor_admission"
+            assert states[2].revoked_by == "system:browser_actor_capacity"
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(select(actor.c.actor_key, actor.c.revoked_at, actor.c.revoked_by)
+                                       .order_by(actor.c.id))).all() == states
     finally:
         await engine.dispose()
 
@@ -2282,5 +2358,75 @@ async def test_the_normal_startup_order_keeps_every_team_and_gives_each_a_key(tm
             names = [row[0] for row in (await conn.execute(text("SELECT name FROM agent_team_presets ORDER BY id"))).all()]
             assert names == ["Old one", "Old two"]
             assert sorted(team_id for team_id, _, is_active in await _team_keys(conn) if is_active) == [1, 2]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_acknowledgements_table_from_the_compat_pass_alone():
+    # #2073 (IH-4b): a database from before acknowledgements existed gets the table, its index and its foreign keys
+    # from the compatibility pass itself, without another create_all; a second pass changes nothing.
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("PRAGMA foreign_keys=ON"))
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("DROP TABLE installation_acknowledgements"))
+            await _run_sqlite_compat_migrations(conn)
+            ddl = await conn.scalar(text(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='installation_acknowledgements'"))
+            assert ddl is not None
+            keys = {(row["table"], row["on_delete"]) for row in (await conn.execute(
+                text("PRAGMA foreign_key_list(installation_acknowledgements)"))).mappings().all()}
+            assert keys == {("team_github_scopes", "CASCADE"), ("factory_users", "SET NULL")}
+            indexes = {row["name"] for row in (await conn.execute(
+                text("PRAGMA index_list(installation_acknowledgements)"))).mappings().all()}
+            assert "ix_installation_acknowledgements_scope_code" in indexes
+            await _run_sqlite_compat_migrations(conn)
+            assert await conn.scalar(text(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='installation_acknowledgements'")) == ddl
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_users_and_directors_schema_on_a_pre_step_one_database():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("PRAGMA foreign_keys=ON"))
+            await conn.execute(text("""CREATE TABLE agent_team_presets (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_by TEXT,
+                created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+            )"""))
+            await conn.execute(text("""INSERT INTO agent_team_presets
+                VALUES (1, 'Legacy fixture', 'fixture-client', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""))
+            # Startup creates missing tables, then upgrades the existing team table.
+            await conn.run_sync(Base.metadata.create_all)
+            assert "created_by_user_id" not in await _sqlite_columns(conn, "agent_team_presets")
+            await _run_sqlite_compat_migrations(conn)
+
+            tables = set((await conn.scalars(text("SELECT name FROM sqlite_master WHERE type='table'"))).all())
+            assert {"factory_users", "team_directors"} <= tables
+            assert "created_by_user_id" in await _sqlite_columns(conn, "agent_team_presets")
+            assert (await conn.execute(text("SELECT created_by, created_by_user_id FROM agent_team_presets"))).one() == (
+                "fixture-client", None,
+            )
+            indexes = (await conn.execute(text("PRAGMA index_list(factory_users)"))).mappings().all()
+            assert any(row["name"] == "uix_factory_users_bootstrap" and row["unique"] and row["partial"]
+                       for row in indexes)
+            creator_keys = (await conn.execute(text("PRAGMA foreign_key_list(agent_team_presets)"))).mappings().all()
+            assert any(row["from"] == "created_by_user_id" and row["table"] == "factory_users"
+                       and row["on_delete"] == "SET NULL" for row in creator_keys)
+            await conn.execute(text("""INSERT INTO factory_users
+                (id, display_name, role, is_bootstrap, created_at)
+                VALUES (100, 'Creator fixture', 'member', 0, CURRENT_TIMESTAMP)"""))
+            await conn.execute(text("UPDATE agent_team_presets SET created_by_user_id = 100 WHERE id = 1"))
+            await conn.execute(text("DELETE FROM factory_users WHERE id = 100"))
+            assert await conn.scalar(text("SELECT created_by_user_id FROM agent_team_presets WHERE id = 1")) is None
+            with pytest.raises(IntegrityError):
+                await conn.execute(text("""INSERT INTO factory_users
+                    (display_name, role, is_bootstrap, created_at)
+                    VALUES ('Invalid fixture', 'owner', 0, CURRENT_TIMESTAMP)"""))
     finally:
         await engine.dispose()

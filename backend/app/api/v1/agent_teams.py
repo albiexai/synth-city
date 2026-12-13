@@ -11,7 +11,9 @@ from typing import NamedTuple
 import httpx
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from app.models.api_model import format_utc_time
 from sqlalchemy import String, and_, cast, delete, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -19,21 +21,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.api.v1.deps import (
-    enforce_director_access_path,
     mail_session,
     operator_audit_actor as _write_actor,
     require_mail_session_or_operator,
+    route_authority_identity,
+    route_mail_session,
+    route_principal,
     operator_write_context,
-    require_director_action,
     require_operator,
     require_session_slot,
     resolve_request_pane_detailed,
+)
+from app.api.v1.read_authority import (
+    ActorReadIdentity, ReadIdentity, read_identity, read_team_scope, require_user_or_legacy_operator,
 )
 from app.config import settings
 from app.database import get_db
 from app.models.factory_schemas import AgentTeamSummaryResponse
 from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
+from app.services.principal import Principal
+from app.services.user_sessions import signin_enabled
 from app.models.database import (
     AgentTeamSlot,
     AgentTeamPreset,
@@ -47,6 +55,8 @@ from app.models.database import (
     MailAgentSession,
     MailMessage,
     MailTeamMember,
+    FactoryUser,
+    InstallationAcknowledgement,
     TeamGithubScope,
 )
 from app.services.github_leader_recovery_service import (
@@ -375,8 +385,7 @@ async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
     return observation
 
 
-@router.put("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation,
-            dependencies=[Depends(require_director_action())])
+@router.put("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation)
 async def update_supervisor(preset_id: int, request: SupervisorBindingRequest,
                             db: AsyncSession = Depends(get_db),
                             write_context: dict | None = Depends(operator_write_context)):
@@ -1877,22 +1886,41 @@ async def list_github_work_item_initial_approvals(
     return [_approval_authority_response(approval) for approval in approvals]
 
 
+async def _scope_revision_read_identity(
+    request: Request,
+    x_synth_city_session_token: str | None = Header(default=None),
+    x_synth_city_operator_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> ReadIdentity | None:
+    if signin_enabled():
+        return read_identity(request)
+    return await require_mail_session_or_operator(
+        x_synth_city_session_token, x_synth_city_operator_token, db,
+    )
+
+
 @router.get(
     "/github-work-items/{item_id}/scope-revisions",
     response_model=list[GithubScopeRevisionResponse],
 )
 async def list_github_work_item_scope_revisions(
     item_id: int,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: ReadIdentity | None = Depends(_scope_revision_read_identity),
     db: AsyncSession = Depends(get_db),
 ):
+    if principal is None and signin_enabled():
+        raise HTTPException(401, detail="signin_required")
+    mail_principal = principal if isinstance(principal, MailAgentSession) else None
+    member_read = isinstance(principal, ActorReadIdentity) or (
+        isinstance(principal, Principal) and principal.role == "member"
+    )
     item = await db.get(GithubWorkItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="work_item_not_found")
     scope = await db.get(TeamGithubScope, item.scope_id)
     if scope is None:
         raise HTTPException(status_code=404, detail="scope_not_found")
-    if principal is not None and principal.team_preset_id != scope.preset_id:
+    if mail_principal is not None and mail_principal.team_preset_id != scope.preset_id:
         raise HTTPException(status_code=403, detail="not_team_member")
     revisions = (
         await db.execute(
@@ -1923,14 +1951,14 @@ async def list_github_work_item_scope_revisions(
         for approval in approvals
         if approval.scope_revision_id is not None
     }
-    return [
+    response = [
         _scope_revision_response(
             revision,
-            include_commands=(
-                principal is None
+            include_commands=not member_read and (
+                mail_principal is None
                 or (
-                    principal.member_id == revision.owner_member_id
-                    and principal.team_slot_id == revision.owner_slot_id
+                    mail_principal.member_id == revision.owner_member_id
+                    and mail_principal.team_slot_id == revision.owner_slot_id
                     and item.owner_slot_id == revision.owner_slot_id
                 )
             ),
@@ -1939,6 +1967,26 @@ async def list_github_work_item_scope_revisions(
         )
         for revision in revisions
     ]
+    if member_read:
+        # The writable approval context and free-form evidence can contain
+        # private commands. Keep the existing full schema for privileged reads.
+        return JSONResponse([
+            {
+                **revision.model_dump(mode="json", exclude={
+                    "allowed_commands": True,
+                    "tool_fallbacks": True,
+                    "dispatch_nonce": True,
+                    "summary": True,
+                    "result_summary": True,
+                    "cancellation_reason": True,
+                    "evidence": True,
+                    "approval_request": {"dispatch_nonce", "reason"},
+                }),
+                "details_redacted": True,
+            }
+            for revision in response
+        ])
+    return response
 
 
 @router.post(
@@ -1949,7 +1997,6 @@ async def cancel_github_work_item_initial_approval(
     item_id: int,
     request_id: int,
     request: GithubInitialApprovalCancelRequest,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -1987,7 +2034,7 @@ async def cancel_github_work_item_initial_approval(
 async def cancel_github_work_item_continuation_request(
     item_id: int,
     request_id: int,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -2037,7 +2084,6 @@ async def release_github_recovery_checkpoint(
     item_id: int,
     revision_number: int,
     request: GithubRecoveryCheckpointReleaseRequest,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -2077,7 +2123,6 @@ async def cancel_active_github_work_item_scope_revision(
     item_id: int,
     revision_number: int,
     request: GithubActiveContinuationCancelRequest,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -2504,18 +2549,23 @@ async def read_configuration_observation(
 
 
 @router.get("/presets", response_model=AgentTeamPresetListResponse)
-async def list_presets(db: AsyncSession = Depends(get_db)):
-    return AgentTeamPresetListResponse(presets=await agent_team_service.list_presets(db))
+async def list_presets(db: AsyncSession = Depends(get_db), request: Request = None):
+    scope = read_team_scope(request)
+    presets = await agent_team_service.list_presets(db)
+    return AgentTeamPresetListResponse(
+        presets=[preset for preset in presets if scope is None or preset.id in scope],
+    )
 
 
 @router.post("/presets", response_model=AgentTeamPresetResponse)
 async def create_preset(
     request: AgentTeamPresetCreate,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
+    http_request: Request = None,
 ):
     try:
-        return await agent_team_service.create_preset(db, request)
+        principal = route_principal(http_request) if http_request is not None else None
+        return await agent_team_service.create_preset(db, request, principal=principal)
     except ValueError as exc:
         raise _bad_request(exc) from exc
 
@@ -2523,11 +2573,11 @@ async def create_preset(
 @router.post("/presets/from-agent-mail", response_model=AgentTeamPresetResponse)
 async def create_preset_from_agent_mail(
     request: AgentTeamCreateFromMailRequest,
-    _operator: None = Depends(require_director_action()),
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await agent_team_service.create_from_agent_mail(db, request)
+        return await agent_team_service.create_from_agent_mail(db, request, principal=route_principal(http_request))
     except ValueError as exc:
         raise _bad_request(exc) from exc
 
@@ -2535,11 +2585,11 @@ async def create_preset_from_agent_mail(
 @router.post("/presets/from-agent-bridge", response_model=AgentTeamPresetResponse)
 async def create_preset_from_agent_bridge(
     request: AgentTeamCreateFromBridgeRequest,
-    _operator: None = Depends(require_director_action()),
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await agent_team_service.create_from_agent_bridge(db, request)
+        return await agent_team_service.create_from_agent_bridge(db, request, principal=route_principal(http_request))
     except ValueError as exc:
         raise _bad_request(exc) from exc
 
@@ -2595,29 +2645,11 @@ async def get_team_activity(preset_id: int, response: Response, db: AsyncSession
     return await observe_team(db, preset_id, record_input_waits=False)
 
 
-async def _check_preset_mail_write(
-    preset_id: int,
-    request: AgentTeamPresetUpdate,
-    x_synth_city_operator_token: str | None = Header(default=None),
-    db: AsyncSession = Depends(get_db),
-    write_context: dict | None = Depends(operator_write_context),
-) -> AgentTeamPresetUpdate:
-    director_change = request.autonomy_enabled is True or bool(
-        request.model_fields_set.intersection(("backlog_milestone", "planned_decisions")),
-    )
-    if director_change and write_context is not None:
-        await enforce_director_access_path(
-            db, write_context, operator_token=x_synth_city_operator_token,
-            source="director_action.update_preset", preset_id=preset_id,
-        )
-    return request
-
-
 @router.patch("/presets/{preset_id}", response_model=AgentTeamPresetResponse)
 async def update_preset(
     preset_id: int,
-    request: AgentTeamPresetUpdate = Depends(_check_preset_mail_write),
-    _operator: None = Depends(require_operator),
+    request: AgentTeamPresetUpdate,
+    _operator: None = Depends(route_authority_identity),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -2658,8 +2690,7 @@ async def update_preset(
     return response
 
 
-@router.put("/presets/{preset_id}/dispatch-pause", response_model=AgentTeamPresetResponse,
-            dependencies=[Depends(require_director_action())])
+@router.put("/presets/{preset_id}/dispatch-pause", response_model=AgentTeamPresetResponse)
 async def set_team_dispatch_pause(
     preset_id: int,
     request: AgentTeamDispatchPauseRequest,
@@ -2717,7 +2748,6 @@ async def read_team_work_settings(
 async def set_preset_leader(
     preset_id: int,
     request: AgentTeamLeaderUpdateRequest,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -2751,7 +2781,6 @@ async def set_preset_leader(
 @router.delete("/presets/{preset_id}", status_code=204)
 async def delete_preset(
     preset_id: int,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -2796,7 +2825,7 @@ async def list_github_scopes(preset_id: int, db: AsyncSession = Depends(get_db))
 async def create_github_scope(
     preset_id: int,
     request: TeamGithubScopeCreate,
-    _operator: None = Depends(require_director_action()),
+    _operator: None = Depends(route_authority_identity),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -2836,7 +2865,7 @@ async def read_github_scope_settings(
     scope_id: int,
     limit: int = Query(25, ge=1, le=100),
     before_id: int | None = Query(None, ge=1, le=2**63 - 1),
-    _operator: None = Depends(require_operator),
+    _identity=Depends(require_user_or_legacy_operator),
     db: AsyncSession = Depends(get_db),
 ):
     from app.services import factory_audit_service as audit
@@ -2900,7 +2929,7 @@ def _widens_safety_bound(name, before, after):
 async def update_github_scope(
     scope_id: int,
     request: TeamGithubScopeUpdate,
-    _operator: None = Depends(require_director_action()),
+    _operator: None = Depends(route_authority_identity),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -3071,7 +3100,6 @@ async def update_github_scope(
 async def update_github_scope_continuation_policy(
     scope_id: int,
     request: TeamGithubContinuationPolicyUpdate,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -3156,7 +3184,6 @@ async def get_github_recovery_gate(
 @router.delete("/github-scopes/{scope_id}", status_code=204)
 async def delete_github_scope(
     scope_id: int,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
 ):
     scope = await db.get(TeamGithubScope, scope_id)
@@ -3217,7 +3244,6 @@ async def get_github_workspace_readiness(
 async def create_github_workspace(
     scope_id: int,
     request: GithubWorkspaceCreate,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
 ):
     scope = await db.get(TeamGithubScope, scope_id)
@@ -3274,7 +3300,7 @@ async def create_github_workspace(
 async def reprobe_github_workspace(
     scope_id: int,
     workspace_id: int,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(route_authority_identity),
     db: AsyncSession = Depends(get_db),
 ):
     scope = await db.get(TeamGithubScope, scope_id)
@@ -3325,7 +3351,6 @@ async def force_release_github_workspace(
     scope_id: int,
     workspace_id: int,
     request: GithubWorkspaceForceReleaseRequest,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -3413,8 +3438,7 @@ async def force_release_github_workspace(
     )
 
 
-@router.put("/github-work-items/{work_item_id}/difficulty", response_model=IssueDifficultyProvenance,
-            dependencies=[Depends(require_director_action())])
+@router.put("/github-work-items/{work_item_id}/difficulty", response_model=IssueDifficultyProvenance)
 async def set_director_issue_difficulty(
     work_item_id: int,
     request: IssueDifficultyWrite,
@@ -3491,7 +3515,7 @@ async def list_github_work_items(
 async def retry_github_work_item(
     work_item_id: int,
     request: GithubWorkItemRetryRequest | None = None,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
 ):
     item = await db.get(GithubWorkItem, work_item_id)
@@ -3552,7 +3576,6 @@ async def resume_github_work_item_attempt(
     preset_id: int,
     item_id: int,
     request: GithubWorkItemResumeAttemptRequest,
-    _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
@@ -3596,7 +3619,6 @@ async def abandon_github_work_item(
     work_item_id: int,
     request: GithubWorkItemAbandonRequest | None = None,
     db: AsyncSession = Depends(get_db),
-    _operator: None = Depends(require_operator),
     write_context: dict | None = Depends(operator_write_context),
 ):
     item = await db.get(GithubWorkItem, work_item_id)
@@ -3648,11 +3670,13 @@ async def abandon_github_work_item(
 async def duplicate_preset(
     preset_id: int,
     request: AgentTeamPresetUpdate,
-    _operator: None = Depends(require_director_action()),
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await agent_team_service.duplicate_preset(db, preset_id, name=request.name)
+        return await agent_team_service.duplicate_preset(
+            db, preset_id, name=request.name, principal=route_principal(http_request),
+        )
     except ValueError as exc:
         raise _bad_request(exc) from exc
 
@@ -3661,7 +3685,6 @@ async def duplicate_preset(
 async def add_slot(
     preset_id: int,
     request: AgentTeamSlotCreate,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3674,7 +3697,6 @@ async def add_slot(
 async def update_slot(
     slot_id: int,
     request: AgentTeamSlotUpdate,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3686,7 +3708,6 @@ async def update_slot(
 @router.delete("/slots/{slot_id}", response_model=AgentTeamPresetResponse)
 async def delete_slot(
     slot_id: int,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3699,7 +3720,6 @@ async def delete_slot(
 async def reorder_slots(
     preset_id: int,
     request: AgentTeamSlotReorderRequest,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3737,6 +3757,79 @@ def _require_safe_agent_launch(
         )
 
 
+class ReadinessAcknowledgementRequest(BaseModel):
+    reason: str
+
+
+@router.post("/github-scopes/{scope_id}/readiness-warnings/{code}/acknowledge")
+async def acknowledge_readiness_warning(
+    scope_id: int,
+    code: str,
+    request: ReadinessAcknowledgementRequest,
+    http_request: Request,
+    db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
+):
+    """#2073 (IH-4b, plan H3): a Director acknowledges one readiness warning for this scope, with a reason.
+
+    The acknowledgement holds for the check's current fingerprint and lapses when it changes. It is audited with the
+    reason. Who may do this is the route-authority table's team_director rule.
+    """
+    from app.services import factory_audit_service as _audit
+    from app.services.installation import acknowledgements as installation_acks
+    from app.services.installation import readiness as installation_readiness
+    from app.services.installation import runner as installation_runner
+    from app.services.user_bootstrap import bootstrap_user_id
+
+    reason = request.reason.strip()
+    if not 1 <= len(reason) <= 500:
+        raise HTTPException(status_code=422, detail={
+            "code": "acknowledgement_reason_invalid", "message": "Give a reason of 1 to 500 characters."})
+    if code not in installation_readiness.WARNING_CODES:
+        raise HTTPException(status_code=422, detail={
+            "code": "readiness_warning_unknown", "message": "This is not a readiness warning that can be acknowledged."})
+    # V1 review 1057: the reason is validated as typed, then kept, returned and audited only after the audit's own
+    # redaction, so a credential pasted into it is never stored or shown.
+    reason = _audit.sanitize_reason(reason)
+    scope = await db.get(TeamGithubScope, scope_id)
+    if scope is None:
+        raise HTTPException(status_code=404, detail="GitHub scope not found")
+    principal = route_principal(http_request)
+    user_id = await bootstrap_user_id(db) if principal.is_bootstrap_operator else principal.user_id
+    user = await db.get(FactoryUser, user_id) if user_id is not None else None
+    if principal.credential == "emergency_key":
+        label = installation_acks.EMERGENCY_KEY_LABEL
+    else:
+        label = (user.github_login or user.display_name) if user is not None else "a user who has since left"
+    _state, results = installation_runner.installation_runner.cached_checks()
+    result = installation_readiness.warning_result(scope.id, results, code)
+    now = datetime.now(timezone.utc)
+    row = InstallationAcknowledgement(
+        scope_id=scope.id, code=code, fingerprint=installation_acks.current_fingerprint(result), reason=reason,
+        evidence=dict(result.evidence) if result is not None else {}, actor_kind="operator",
+        actor_credential=principal.credential, actor_label=label, actor_user_id=user_id,
+        acknowledged_at=now.replace(tzinfo=None),
+    )
+    db.add(row)
+    await _audit.record_event(
+        db,
+        event_kind="installation.warning_acknowledged",
+        source="agent_teams.acknowledge_readiness_warning",
+        occurred_at=now,
+        actor=_write_actor(write_context),
+        scope_id=scope.id,
+        # The audit keeps allowlisted values only: the warning code as `kind`, the reason (sanitized) as the event's
+        # reason, and the fingerprint in the correlation id.
+        after_values={"kind": code, "status": "acknowledged"},
+        sanitized_reason=reason,
+        action_outcome="applied",
+        correlation_id=f"installation_ack:{scope.id}:{code}:{row.fingerprint}",
+    )
+    await db.commit()
+    return {"code": code, "acknowledged": True, "acknowledged_by": label,
+            "acknowledged_at": now.isoformat(), "reason": reason}
+
+
 @router.get("/github-scopes/{scope_id}/activation-readiness")
 async def read_activation_readiness(
     scope_id: int,
@@ -3750,7 +3843,13 @@ async def read_activation_readiness(
     rows. No planner execution and no session synchronization run here. An
     incomplete observation blocks readiness and omits nothing silently.
     """
+    return await evaluate_activation_readiness(scope_id, db)
+
+
+async def evaluate_activation_readiness(scope_id: int, db: AsyncSession):
     from app.services.github_coordination_service import MCP_HEARTBEAT_TTL_SECONDS
+    from app.services.installation.acknowledgements import load_acknowledgements
+    from app.services.installation.readiness import cached_readiness
 
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
@@ -3784,6 +3883,7 @@ async def read_activation_readiness(
             "status": "blocked",
             "observed_at": observed_at,
             "blockers": blockers,
+            **cached_readiness(scope_id, acknowledgements=await load_acknowledgements(db, scope_id)),
         }
     heartbeat_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
         seconds=MCP_HEARTBEAT_TTL_SECONDS)
@@ -4174,6 +4274,7 @@ async def read_activation_readiness(
         "status": "blocked" if blockers else "ready",
         "observed_at": observed_at,
         "blockers": blockers,
+        **cached_readiness(scope_id, acknowledgements=await load_acknowledgements(db, scope_id)),
     }
 
 
@@ -4181,7 +4282,7 @@ async def read_activation_readiness(
 async def plan_launch(
     preset_id: int,
     request: AgentTeamLaunchRequest | None = None,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
 ):
     _require_safe_agent_launch(request, principal)
@@ -4199,7 +4300,7 @@ async def plan_launch(
 async def plan_launch_compat(
     preset_id: int,
     request: AgentTeamLaunchRequest | None = None,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
 ):
     return await plan_launch(preset_id, request, principal, db)
@@ -4209,7 +4310,6 @@ async def plan_launch_compat(
 async def launch_preset(
     preset_id: int,
     request: AgentTeamLaunchRequest,
-    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:

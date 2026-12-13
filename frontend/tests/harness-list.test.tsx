@@ -8,7 +8,8 @@ import { resetProviderOperations } from '../src/hooks/useProviders'
 import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 import type { AgentProviderId, ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
-import { fixtureFetch, jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { fixtureFetch } from './helpers/authStatus'
 
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/features/agent-teams/api')>()),

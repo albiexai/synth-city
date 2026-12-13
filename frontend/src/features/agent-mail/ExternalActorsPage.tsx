@@ -9,8 +9,11 @@ import { Button } from '@/components/ui/button'
 import {
   Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog'
-import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { storedCredential } from '@/lib/authHeaders'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
+import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
+import { useAdminReadAccess } from '@/features/auth/usePermissions'
 import { changeExternalActor, fetchExternalActors, type ExternalActor, type ExternalActorAction } from './api'
 import { formatDateTime } from './utils'
 
@@ -21,6 +24,8 @@ const actions = {
 }
 
 export function ExternalActorsPage() {
+  const { allowed, isAllowed, assertAllowed, reason, id, aria } = useTeamAction('admin')
+  const canRead = useAdminReadAccess()
   const { withOperatorToken, tokenDialog } = useOperatorTokenFlow('to manage external actors')
   const [actors, setActors] = useState<ExternalActor[] | null>(null)
   const [busy, setBusy] = useState(false)
@@ -30,29 +35,39 @@ export function ExternalActorsPage() {
   const [copyMessage, setCopyMessage] = useState('')
 
   const loadActors = useCallback(async () => {
+    if (!isAllowed()) return
     setBusy(true)
     setError(null)
     try {
-      setActors(await withOperatorToken(fetchExternalActors))
+      const current = await withOperatorToken((credential) => {
+        assertAllowed()
+        return fetchExternalActors(credential)
+      })
+      if (isAllowed()) setActors(current)
     } catch {
       setError('Could not load external actors. Check your Director access and try again.')
     } finally {
       setBusy(false)
     }
-  }, [withOperatorToken])
+  }, [assertAllowed, isAllowed, withOperatorToken])
 
   useEffect(() => {
-    if (!getOperatorToken()) return
+    if (!canRead || !storedCredential()) return
     let cancelled = false
     queueMicrotask(() => { if (!cancelled) void loadActors() })
     return () => { cancelled = true }
-  }, [loadActors])
+  }, [canRead, loadActors])
 
   async function applyAction(actor: ExternalActor, action: ExternalActorAction) {
+    if (!isAllowed()) return
     setBusy(true)
     setError(null)
     try {
-      const result = await withOperatorToken((token) => changeExternalActor(actor.id, action, token))
+      const result = await withOperatorToken((token) => {
+        assertAllowed()
+        return changeExternalActor(actor.id, action, token)
+      })
+      if (!isAllowed()) return
       const updatedActor = 'actor' in result ? result.actor : result
       setActors((rows) => rows?.map((row) => row.id === actor.id ? updatedActor : row) ?? null)
       if ('token' in result) {
@@ -67,6 +82,7 @@ export function ExternalActorsPage() {
   }
 
   async function copyToken(token: string) {
+    if (!isAllowed()) return
     try {
       await navigator.clipboard.writeText(token)
       setCopyMessage('Copied')
@@ -77,19 +93,20 @@ export function ExternalActorsPage() {
 
   return (
     <section className="mx-auto max-w-5xl space-y-4">
-      {tokenDialog}
+      {allowed && tokenDialog}
       <Link className="text-sm text-primary underline" to="/agent-mail">Back to Agent Mail</Link>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-3xl font-bold">External actors</h1>
-        <Button variant="outline" disabled={busy} onClick={() => void loadActors()}>
-          {actors ? 'Refresh' : 'Load external actors'}
+        <Button variant="outline" disabled={busy} onClick={() => void loadActors()} {...aria}>
+          {allowed && actors ? 'Refresh' : 'Load external actors'}
         </Button>
       </div>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <ReadOnlyNotice id={id} reason={reason} />
+      {allowed && error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {busy && <p role="status" className="text-sm text-muted-foreground">Working…</p>}
-      {actors?.length === 0 && <p className="text-muted-foreground">No external actors.</p>}
+      {allowed && actors?.length === 0 && <p className="text-muted-foreground">No external actors.</p>}
       <ul className="space-y-3">
-        {actors?.map((actor) => {
+        {allowed && actors?.map((actor) => {
           const actorActions: ExternalActorAction[] = actor.revoked_at ? ['restore'] : ['rotate', 'revoke']
           return (
             <li key={actor.id} className="space-y-3 rounded-lg border bg-card p-4 text-card-foreground">
@@ -122,7 +139,7 @@ export function ExternalActorsPage() {
         })}
       </ul>
 
-      <AlertDialog open={confirmation !== null} onOpenChange={(open) => { if (!open) setConfirmation(null) }}>
+      <AlertDialog open={allowed && confirmation !== null} onOpenChange={(open) => { if (!open) setConfirmation(null) }}>
         {confirmation && (
           <AlertDialogContent>
             <AlertDialogHeader>
@@ -141,7 +158,7 @@ export function ExternalActorsPage() {
         )}
       </AlertDialog>
 
-      <Dialog open={newToken !== null} onOpenChange={(open) => { if (!open) setNewToken(null) }}>
+      <Dialog open={allowed && newToken !== null} onOpenChange={(open) => { if (!open) setNewToken(null) }}>
         {newToken && (
           <DialogContent>
             <DialogHeader>

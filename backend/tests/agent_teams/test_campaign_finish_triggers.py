@@ -24,6 +24,7 @@ from tests.agent_teams.test_campaign_finish import path, start
 from tests.agent_teams.test_campaign_finish import client as client
 from tests.agent_teams.test_campaign_finish import github as github
 from tests.agent_teams.test_campaign_record import db as db
+from tests.agent_teams.test_campaign_record import isolated_snapshot_state
 from tests.agent_teams.test_campaign_record import world as world
 from tests.agent_teams.test_campaign_snapshot import OPERATOR, _second_session
 from tests.test_audit_via import SESSION_TOKEN, _session
@@ -479,7 +480,9 @@ async def page(client, github, monkeypatch):
         response = await client.get(f"/api/v1/factory/campaigns/{campaign.id}/snapshot", params=params)
         assert response.status_code == 200, response.text
         return response.json()
-    return read
+
+    async with isolated_snapshot_state():
+        yield read
 
 
 @pytest.mark.invariant

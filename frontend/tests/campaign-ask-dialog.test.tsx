@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../src/contexts/ThemeContext";
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import { resetFactoryReads } from "../src/features/factory/reads";
+import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
 import askListRoute from "./fixtures/factory/campaign-asks-route.json";
 import askCreateRoute from "./fixtures/factory/campaign-ask-create-route.json";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
@@ -96,6 +97,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  clearUserSession();
   clearOperatorToken();
   resetFactoryReads();
   vi.unstubAllGlobals();
@@ -111,6 +113,16 @@ describe("where Ask shows", () => { // invariant
     expect(screen.queryByRole("button", { name: /^Ask/ })).not.toBeInTheDocument();
     act(() => setOperatorToken("director-key"));
     expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+  });
+
+  it("offers the frozen pace request with a session alone", async () => {
+    clearOperatorToken();
+    setUserSession("session-fixture");
+    const frozen = { ...live, source: "frozen", campaign: { ...campaign, status: "finished" } };
+    serve({ page: frozen });
+    mount();
+    const pace = within(await screen.findByRole("region", { name: "Pace at a glance" }));
+    expect(await pace.findByRole("button", { name: "Ask", exact: true })).toBeVisible();
   });
 
   it("keeps the frozen Agents' views read-only even with a Director key", async () => {
@@ -167,6 +179,22 @@ describe("where Ask shows", () => { // invariant
 });
 
 describe("sending", () => { // invariant
+  it("sends an Ask with a session alone without the key-entry recheck", async () => {
+    clearOperatorToken();
+    setUserSession("session-fixture");
+    const fixture = serve();
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const dlg = await dialog();
+    const readsBefore = fixture.requests.filter((request) => request.path === "factory/campaigns/41/snapshot").length;
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(fixture.posted).toHaveLength(1));
+    const post = fixture.requests.findIndex((request) => request.method === "POST" && request.path === ASKS);
+    expect(post).toBeGreaterThanOrEqual(0);
+    expect(fixture.requests.slice(0, post).filter((request) => request.path === "factory/campaigns/41/snapshot")).toHaveLength(readsBefore);
+    expect(screen.queryByRole("dialog", { name: "Director key" })).not.toBeInTheDocument();
+  });
+
   it("sends the request that the shared route fixture names, then reads the asks again and shows the new card", async () => {
     let list: unknown[] = [];
     const reads = () => fixture.requests.filter((r) => r.path === ASKS && r.method === "GET").length;

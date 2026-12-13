@@ -1,10 +1,12 @@
 # Troubleshooting
 
-This guide maps concrete error codes and symptoms in Albiex Synth City **v4.4.4** to their verified causes and fixes.
+This guide maps concrete error codes and symptoms in Albiex Synth City **v4.5** to their verified causes and fixes.
 
-::: info Automated host diagnostics (`synth-city doctor`) are coming in v4.5
-Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/install/status` (requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is set in strict mode), and the runbooks below to diagnose host issues. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md) for v4.5 installation health checks.
+::: tip Start with installation health
+Run `bash scripts/synth-city doctor` in the Synth City checkout, or open the **Installation** page in the web UI. Both use the same installation checks and show the fix for a check when it has one. The doctor runs without starting the controller. See [Installation health](/guide/installation-health).
 :::
+
+If the checks pass, use `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/install/status`, and the runbooks below. With sign-in off, `install/status` requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is set in strict mode. With sign-in on, `health/findings` requires a signed-in user and `install/status` requires an admin or the emergency key.
 
 ## Installation and startup
 
@@ -36,7 +38,7 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 
 ### `503 operator_token_unconfigured`
 
-- **Cause:** A strict operator route (`require_operator`, `require_director_action`, or `GET /api/v1/agent-bridge/token?purpose=interactive`) was called while `OPERATOR_TOKEN` is empty in `backend/.env`.
+- **Cause:** With sign-in off, a route that needs the operator key (a strict operator route, an admin or Director action, or `GET /api/v1/agent-bridge/token?purpose=interactive`) was called while `OPERATOR_TOKEN` is empty in `backend/.env`. Sign-in cannot be on without `OPERATOR_TOKEN`, so this refusal only occurs with sign-in off.
 - **Fix:** Generate a secret, store it in `backend/.env`, lock permissions, and restart:
 
   ```bash
@@ -51,10 +53,11 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 - **Fix:**
   - In the UI, click **Set Director key** (or **Clear Director key** and re-enter it). The browser stores the key in `sessionStorage` per tab, so opening a new tab requires entering it again.
   - In API scripts, send `-H "X-Synth-City-Operator-Token: $OPERATOR_TOKEN"`.
+- **With sign-in on:** a request with no credential is refused with `401 signin_required` instead. Sign in with GitHub, or choose **Use the emergency key** on the sign-in page. A wrong emergency key still returns `401 operator_token_invalid`.
 
 ### `403 director_action_not_via_mail` or `400 director_confirmation_required`
 
-- **`director_action_not_via_mail`:** A Director-only endpoint (`require_director_action`) was called with a current `X-Synth-City-Session-Token` header. Call it from the UI or directly via the operator API without an Agent Mail session header.
+- **`director_action_not_via_mail`:** An admin or Director endpoint was called with a current `X-Synth-City-Session-Token` header. Call it from the UI or directly via the operator API without an Agent Mail session header. With sign-in on, use a signed-in session or the emergency key.
 - **`director_confirmation_required`:** The endpoint requires a typed confirmation string. Read the expected `"confirm"` value from the error payload and include `"confirm": "<exact-string>"` in the JSON request body.
 
 ### `403 path_not_allowed` or `403 project_not_registered`
@@ -65,7 +68,11 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 ### `400 wake_principal_ambiguous`
 
 - **Cause:** Both `X-Synth-City-Operator-Token` and `X-Synth-City-Session-Token` were sent to `POST /api/v1/agent-mail/members/{member_id}/queue-inbox-check`.
-- **Fix:** Send only one credential header.
+- **Fix:** Send only one credential header: the named member's own Mail session or the emergency operator key.
+
+### Sign-in refusals (`signin_required`, `not_admitted`, `admin_required`, `not_team_director`)
+
+With sign-in on, Synth City refuses a request that has no valid session, comes from an account that is not admitted, or lacks the role or Director assignment the action needs. Read the code in the response, then follow [Refusals and what to do](/guide/users-and-team-directors#refusals-and-what-to-do). The [v4.5 refusal reference](/reference/v4.5-refusals) lists the HTTP status, cause, and next step for each code. The [API authority inventory](/api/v4.5-authority) lists the authority each route requires.
 
 ## Two-user installs, harness scope, and live terminals
 
@@ -96,7 +103,7 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 - **Symptom:** Agents report missing `deck_*` tools, or `GET /api/v1/agent-mail/install/status` shows `incomplete` or `needs_attention`.
 - **Cause:** v4.0.0 renamed all Agent Mail tools to `synth_city_*` under the `albiex-synth-city-mail` MCP server with no aliases, or an automatic provider upgrade could not verify a hand-edited config.
 - **Fix:**
-  1. Inspect `GET /api/v1/agent-mail/install/status` (send `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`) and `~/.albiex-synth-city/provider-upgrade-status.json`.
+  1. Inspect `GET /api/v1/agent-mail/install/status` (with sign-in off, send `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`; with sign-in on, use an admin session or the emergency key) and `~/.albiex-synth-city/provider-upgrade-status.json`.
   2. Resolve the state reported for the provider:
      - **`incomplete`:** Fix the transient condition named in `stage` (such as a missing provider CLI or unwritable config directory) and **restart Synth City** so startup `upgrade_providers()` retries and verifies the upgrade (the UI hides **Set up** and the install API refuses changes while an upgrade is blocked).
      - **`needs_attention`:** Inspect `~/.albiex-synth-city/provider-upgrade-status.json` and the provider's config file to resolve the unrecognized or conflicting entry manually, then restart Synth City.
@@ -118,14 +125,14 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 ### Pi extension not ready, or `oh-my-pi` real-provider launch blocked
 
 - **Pi (`pi-cli`):** Run `npm ci` inside `integrations/pi-agent-mail`, confirm Node.js `22.19.0+` and Pi `0.87.1`, and re-check **Harnesses → Pi**.
-- **oh-my-pi (`omp-cli`):** Real-provider launches are intentionally blocked in v4.4.4. `oh-my-pi` is restricted to isolated loopback-stub test trials (`kitstub/stub`) via the [Isolated Runtime Kit](/guide/isolated-runtime-kit#oh-my-pi).
+- **oh-my-pi (`omp-cli`):** Real-provider launches are intentionally blocked in v4.5. `oh-my-pi` is restricted to isolated loopback-stub test trials (`kitstub/stub`) via the [Isolated Runtime Kit](/guide/isolated-runtime-kit#oh-my-pi).
 
 ## Autonomous dispatch, workspaces, and rate limits
 
 ### `github_rate_limited` in `/health` or work-item notes
 
 - **Cause:** GitHub API requests hit the primary or secondary rate limit.
-- **Fix:** Check `GET /api/v1/health` for `github_rate_limit.remaining` and `github_rate_limit.retry_at`. Polling resumes automatically after `retry_at`. If rate limiting recurs, increase `GITHUB_DISPATCH_INTERVAL_SECONDS` (default `60`) or switch from a shared PAT to a dedicated GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`).
+- **Fix:** Check `GET /api/v1/health` (with sign-in on, as a signed-in user) for `github_rate_limit.remaining` and `github_rate_limit.retry_at`. Polling resumes automatically after `retry_at`. If rate limiting recurs, increase `GITHUB_DISPATCH_INTERVAL_SECONDS` (default `60`) or switch from a shared PAT to a dedicated GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`).
 
 ### Dispatch halted with `hold`, `recovery_only`, or `hold_unavailable`
 
@@ -144,8 +151,8 @@ Version 4.4.4 does not ship a `synth-city doctor` CLI. Use `GET /health`, `GET /
 
 - **Cause:** A work item ended abnormally or a pane exited while holding a dispatch workspace lease (the automatic stale-lease backstop `GITHUB_STALE_LEASE_BACKSTOP_SECONDS` defaults to 6 hours).
 - **Fix:**
-  - Inspect the workspace under **Repositories → `<scope>`** (requires Director key for workspace status and release actions).
-  - Operator release: `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` (send `{"force": true, "expected_leased_at": "...", "reason": "..."}` using `expected_leased_at` from the workspace record and `X-Synth-City-Operator-Token`).
+  - Inspect the workspace under **Repositories → `<scope>`** (with sign-in off, workspace status and release actions require the Director key; with sign-in on, workspace status requires an admin and release requires a Director of the scope's team, or the emergency key).
+  - Operator release: `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` (send `{"force": true, "expected_leased_at": "...", "reason": "..."}` using `expected_leased_at` from the workspace record and `X-Synth-City-Operator-Token`, or with sign-in on a Team Director's session).
   - Leader recovery release: `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace` (from the current Leader's session).
 
 ## Operations findings, SQLite locks, and load shedding
@@ -157,6 +164,8 @@ Query `GET /api/v1/health/findings` to see open findings first, followed by rece
 ```bash
 curl -fsS http://127.0.0.1:8000/api/v1/health/findings
 ```
+
+With sign-in on, `GET /health` returns only `{"status": "running"}` for liveness, and `/api/v1/health` and `/api/v1/health/findings` require a signed-in user. Send `X-Synth-City-User-Session`, or the emergency key in `X-Synth-City-Operator-Token`.
 
 | Reason code | Trigger | What to check |
 |---|---|---|
@@ -180,7 +189,7 @@ curl -fsS http://127.0.0.1:8000/api/v1/health/findings
 ### `429 read_budget_exceeded` or `429 read_pool_busy`
 
 - **Cause:** A client exceeded the process-local admission budget or concurrency limit on shared Factory read projections (tightened by `FACTORY_READ_OVERLOAD_FACTOR` whenever `team_summary_overload` is open).
-- **Fix:** Respect the `Retry-After` header, send `If-None-Match` with the previous response's `ETag` (`304 Not Modified`), check `read_admission` on `GET /health`, and tune `FACTORY_READ_*` in `backend/.env` only if legitimate traffic requires higher concurrency.
+- **Fix:** Respect the `Retry-After` header, send `If-None-Match` with the previous response's `ETag` (`304 Not Modified`), check `read_admission` on `GET /health` (with sign-in on, on `GET /api/v1/health`), and tune `FACTORY_READ_*` in `backend/.env` only if legitimate traffic requires higher concurrency.
 
 ### Diagnosing controller memory growth
 
@@ -192,7 +201,7 @@ curl -fsS http://127.0.0.1:8000/api/v1/health/findings
    ```
 
 2. Restart the backend. Samples are appended as NDJSON to `~/.albiex-synth-city/memory-diagnostics.jsonl` (capped at 1 MiB per file with one rotated backup `memory-diagnostics.jsonl.1`, up to 2 MiB total; recording RSS, cgroup current/peak memory, and the top 20 `tracemalloc` allocation diffs).
-3. Fetch the log through the operator API:
+3. Fetch the log through the operator API (with sign-in on, a signed-in admin session also works):
 
    ```bash
    curl -fsS -H "X-Synth-City-Operator-Token: $OPERATOR_TOKEN" \
@@ -204,6 +213,8 @@ curl -fsS http://127.0.0.1:8000/api/v1/health/findings
 ## See also
 
 - [Installation](/guide/installation)
+- [Installation health](/guide/installation-health)
+- [Users and team Directors](/guide/users-and-team-directors)
 - [Environment variables and configuration](/reference/environment-variables)
 - [Security model](/guide/security)
 - [Upgrades and factory backups](/guide/upgrades-and-backups)

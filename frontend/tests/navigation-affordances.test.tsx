@@ -12,7 +12,8 @@ import { WorkDetailPage } from '../src/features/factory/pages/WorkDetailPage'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import { resetProviderOperations } from '../src/hooks/useProviders'
 import { clearNativeCatalogs, updateNativeMetadata } from '../src/features/native-settings/surfaceRegistry'
-import { fixtureFetch, jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
+import { fixtureFetch } from './helpers/authStatus'
 import work from './fixtures/factory/v1/work-items.json'
 import detail from './fixtures/factory/v1/work-item.json'
 import overview from './fixtures/factory/v1/overview.json'
@@ -91,7 +92,7 @@ describe('navigation hierarchy preserves destinations and actions', () => { // i
     expect(within(nav).getByRole('link', { name: 'Overview' })).not.toHaveAttribute('aria-current')
     fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }))
     expect(screen.getByRole('button', { name: 'Expand sidebar' })).toBeInTheDocument()
-    expect(within(nav).getAllByRole('link')).toHaveLength(8)
+    expect(within(nav).getAllByRole('link')).toHaveLength(9)
     expect(within(nav).queryByRole('link', { name: 'Local projects' })).not.toBeInTheDocument()
     for (const link of within(nav).getAllByRole('link')) expect(link).toHaveAttribute('title', link.getAttribute('aria-label'))
     fireEvent.click(within(nav).getByRole('link', { name: 'Harnesses' })); await settle()

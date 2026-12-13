@@ -1,21 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiHttpError } from '@/lib/api'
-import { clearOperatorToken, getOperatorToken, OperatorTokenRequiredError, setOperatorToken, useOperatorKeyStored } from './operatorAuth'
+import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
+import { useDirectorCredential } from '@/features/auth/usePermissions'
+import { clearOperatorToken, OperatorTokenRequiredError, setOperatorToken } from './operatorAuth'
 import { OperatorTokenDialog } from './OperatorTokenDialog'
 
-/** The Director key state and prompt that the Autonomy tab and the Work item page share. */
+/**
+ * The Director credential and key prompt that the Director actions share. #2089 (step 3 plan R1): an action runs with
+ * the signed-in person's session when one is stored, with no prompt; otherwise with the stored Director key, or the
+ * key the prompt asks for, exactly as before sign-in existed.
+ */
 export function useOperatorTokenFlow(reason: string) {
-  const operatorTokenStored = useOperatorKeyStored()
+  const directorCredential = useDirectorCredential()
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
   const [tokenInput, setTokenInput] = useState('')
   const [tokenError, setTokenError] = useState<string | null>(null)
-  const tokenResolverRef = useRef<((token: string | null) => void) | null>(null)
-  const tokenPromiseRef = useRef<Promise<string | null> | null>(null)
-  const requestToken = useCallback((message: string | null = null): Promise<string | null> => {
-    const stored = getOperatorToken()
+  const tokenResolverRef = useRef<((credential: DirectorCredential | null) => void) | null>(null)
+  const tokenPromiseRef = useRef<Promise<DirectorCredential | null> | null>(null)
+  const requestToken = useCallback((message: string | null = null): Promise<DirectorCredential | null> => {
+    // The session first, then the stored key, read now; only with neither does the key prompt open.
+    const stored = storedCredential()
     if (stored) return Promise.resolve(stored)
     if (tokenPromiseRef.current) return tokenPromiseRef.current
-    const pending = new Promise<string | null>((resolve) => {
+    const pending = new Promise<DirectorCredential | null>((resolve) => {
       tokenResolverRef.current = resolve
     })
     tokenPromiseRef.current = pending
@@ -30,8 +37,8 @@ export function useOperatorTokenFlow(reason: string) {
     tokenPromiseRef.current = null
   }, [])
 
-  const settleTokenDialog = (token: string | null) => {
-    tokenResolverRef.current?.(token)
+  const settleTokenDialog = (credential: DirectorCredential | null) => {
+    tokenResolverRef.current?.(credential)
     tokenResolverRef.current = null
     tokenPromiseRef.current = null
     setTokenDialogOpen(false)
@@ -43,7 +50,7 @@ export function useOperatorTokenFlow(reason: string) {
     const token = tokenInput.trim()
     if (!token) return
     setOperatorToken(token)
-    settleTokenDialog(token)
+    settleTokenDialog({ kind: 'key', token })
   }
 
   const clearStoredToken = () => {
@@ -51,15 +58,17 @@ export function useOperatorTokenFlow(reason: string) {
   }
 
   const withOperatorToken = useCallback(async <Result,>(
-    action: (token: string) => Promise<Result>
+    action: (credential: DirectorCredential) => Promise<Result>
   ): Promise<Result> => {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const token = await requestToken(attempt > 0 ? 'The Director key was rejected. Enter a valid key to retry.' : null)
-      if (!token) throw new OperatorTokenRequiredError()
+      const credential = await requestToken(attempt > 0 ? 'The Director key was rejected. Enter a valid key to retry.' : null)
+      if (!credential) throw new OperatorTokenRequiredError()
       try {
-        return await action(token)
+        return await action(credential)
       } catch (error) {
         if (!(error instanceof ApiHttpError) || error.status !== 401) throw error
+        // A refused session is not a refused key: the stored key stays, and no key prompt opens (R1).
+        if (credential.kind === 'session') throw error
         clearOperatorToken()
         if (attempt === 1) throw error
       }
@@ -79,5 +88,5 @@ export function useOperatorTokenFlow(reason: string) {
     />
   )
 
-  return { operatorTokenStored, requestToken, clearStoredToken, withOperatorToken, tokenDialog }
+  return { directorCredential, requestToken, clearStoredToken, withOperatorToken, tokenDialog }
 }

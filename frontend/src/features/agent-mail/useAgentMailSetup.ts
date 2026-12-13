@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
+import { useAdminReadAccess } from '@/features/auth/usePermissions'
 import { toast } from 'sonner'
-import { ApiHttpError } from '@/lib/api'
+import { ApiHttpError, keyWasRefused } from '@/lib/api'
+import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import { clearOperatorToken, getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import type { AgentMailInstallStatus, AgentMailSnippets } from '@/types/agentMail'
@@ -74,27 +77,42 @@ export function useAgentMailAuthenticationStatus() {
 
 /** The Agent Mail install status, the fallback snippets on demand, and the Set up and Remove actions. */
 export function useAgentMailSetup() {
+  const { allowed, isAllowed, assertAllowed } = useTeamAction('settings')
+  const canRead = useAdminReadAccess()
+  const mayRead = useRef(canRead)
+  useLayoutEffect(() => { mayRead.current = canRead }, [canRead])
   const { directorKeyConfigured, requiresDirectorKey, readAuthenticationStatus } = useAgentMailAuthenticationStatus()
-  const { requestToken, tokenDialog } = useOperatorTokenFlow('to set up Agent Mail')
+  const { directorCredential, requestToken, tokenDialog } = useOperatorTokenFlow('to set up Agent Mail')
+  const usesSession = directorCredential?.kind === 'session'
   const protectedReadsBlocked = useRef(false)
   const refusedKey = useRef<string | null>(null)
+  // #2089 (R1): whether the refused read showed the stored key itself was refused. A refused session never clears the key.
+  const refusedKeyRejected = useRef(false)
   const loadPromise = useRef<Promise<void> | null>(null)
-  const [needsKey, setNeedsKey] = useState(() => !getOperatorToken())
+  const [needsKey, setNeedsKey] = useState(() => !storedCredential())
   const [status, setStatus] = useState<AgentMailInstallStatus | null>(null)
   const [snippets, setSnippets] = useState<AgentMailSnippets | null>(null)
   const [loading, setLoading] = useState(true)
 
-  const stopRefusedReads = useCallback(async (error: unknown, key: string | null, preserveStatus = false) => {
+  // `key` is the stored key when the read began; `sent` is the credential the read carried (the session first).
+  const stopRefusedReads = useCallback(async (error: unknown, key: string | null, sent: DirectorCredential | null, preserveStatus = false) => {
     if (error instanceof ApiHttpError && (error.status === 401 || error.status === 403 || error.status === 503)) {
       protectedReadsBlocked.current = true
       refusedKey.current = key
+      refusedKeyRejected.current = keyWasRefused(error, sent)
       setNeedsKey(true)
       if (!preserveStatus) {
         setStatus(null)
         setSnippets(null)
       }
+      // #2214 (R4): a refused session is answered by signing in again (the central handler sends this tab to the sign-in
+      // page), never by the Director key prompt; the stored key is kept.
+      if (error.status === 401 && sent?.kind === 'session') {
+        setNeedsKey(false)
+        return
+      }
       if (error.status === 401) {
-        if (getOperatorToken() === key) clearOperatorToken()
+        if (refusedKeyRejected.current && getOperatorToken() === key) clearOperatorToken()
         try { await readAuthenticationStatus(true) } catch { /* Keep protected reads stopped. */ }
       }
       setNeedsKey(requiresDirectorKey())
@@ -102,23 +120,27 @@ export function useAgentMailSetup() {
   }, [readAuthenticationStatus, requiresDirectorKey])
 
   const load = useCallback(async (deliberate = false) => {
+    if (!isAllowed()) return
     if (loadPromise.current) return loadPromise.current
     setLoading(true)
     const pending = Promise.resolve().then(async () => {
       let key: string | null = null
+      let sent: DirectorCredential | null = null
       try {
         const configured = await readAuthenticationStatus()
+        if (!isAllowed() || !mayRead.current) return
         key = getOperatorToken()
-        if ((configured && !key) || (protectedReadsBlocked.current && key === refusedKey.current && (configured || !deliberate))) {
+        sent = storedCredential()
+        if ((configured && !sent) || (protectedReadsBlocked.current && key === refusedKey.current && (configured || !deliberate))) {
           setNeedsKey(configured)
           return
         }
         protectedReadsBlocked.current = false
         const next = await fetchAgentMailInstallStatus()
-        setStatus(isCompleteInstallStatus(next) ? next : null)
+        if (isAllowed()) setStatus(isCompleteInstallStatus(next) ? next : null)
         setNeedsKey(false)
       } catch (error) {
-        await stopRefusedReads(error, key)
+        await stopRefusedReads(error, key, sent)
         toast.error(error instanceof Error ? error.message : 'Failed to load install status')
       } finally {
         setLoading(false)
@@ -127,16 +149,18 @@ export function useAgentMailSetup() {
     })
     loadPromise.current = pending
     return pending
-  }, [readAuthenticationStatus, stopRefusedReads])
+  }, [isAllowed, readAuthenticationStatus, stopRefusedReads])
 
   const enterKey = useCallback(async () => {
+    if (!isAllowed()) return
     if (!await readAuthenticationStatus()) { await load(true); return }
-    if (protectedReadsBlocked.current && getOperatorToken() === refusedKey.current) clearOperatorToken()
+    if (!isAllowed()) return
+    if (protectedReadsBlocked.current && refusedKeyRejected.current && getOperatorToken() === refusedKey.current) clearOperatorToken()
     const token = await requestToken(protectedReadsBlocked.current
       ? 'The Director key was rejected. Enter a valid key to retry.' : null)
     if (!token) return
     await load()
-  }, [load, requestToken, readAuthenticationStatus])
+  }, [isAllowed, load, requestToken, readAuthenticationStatus])
 
   useEffect(() => {
     let cancelled = false
@@ -146,22 +170,26 @@ export function useAgentMailSetup() {
     return () => {
       cancelled = true
     }
-  }, [load])
+  }, [canRead, load])
 
   const loadSnippets = useCallback(async () => {
     const key = getOperatorToken()
-    if (snippets || (!key && requiresDirectorKey()) || needsKey || protectedReadsBlocked.current) return
+    const sent = storedCredential()
+    if (!canRead || !isAllowed() || snippets || (!sent && requiresDirectorKey()) || needsKey || protectedReadsBlocked.current) return
     try {
-      setSnippets(await fetchAgentMailSnippets())
+      const current = await fetchAgentMailSnippets()
+      if (isAllowed()) setSnippets(current)
     } catch (error) {
-      await stopRefusedReads(error, key)
+      await stopRefusedReads(error, key, sent)
       toast.error(error instanceof Error ? error.message : 'Failed to load the fallback snippets')
     }
-  }, [snippets, needsKey, requiresDirectorKey, stopRefusedReads])
+  }, [canRead, isAllowed, snippets, needsKey, requiresDirectorKey, stopRefusedReads])
 
   const run = useCallback(async (harness: MailActionHarness, mode: MailActionMode) => {
+    assertAllowed()
     const action = ACTIONS[harness][mode]
     const key = getOperatorToken()
+    const sent = storedCredential()
     try {
       const next = await action.run()
       setStatus(isCompleteInstallStatus(next) ? next : null)
@@ -169,14 +197,19 @@ export function useAgentMailSetup() {
       toast.success(action.label)
     } catch (error) {
       if (error instanceof ApiHttpError && (error.status === 401 || error.status === 403)) {
-        await stopRefusedReads(error, key, true)
+        await stopRefusedReads(error, key, sent, true)
       }
       toast.error(error instanceof Error ? error.message : 'Install action failed')
       throw error
     }
-  }, [load, stopRefusedReads])
+  }, [assertAllowed, load, stopRefusedReads])
 
-  return { status, snippets, loading, needsKey, recommendKey: directorKeyConfigured === false, enterKey, tokenDialog, reload: load, loadSnippets, run }
+  return {
+    status: allowed && canRead ? status : null,
+    snippets: allowed && canRead ? snippets : null,
+    loading, needsKey: needsKey && !usesSession, recommendKey: !usesSession && directorKeyConfigured === false,
+    enterKey, tokenDialog: allowed ? tokenDialog : null, reload: load, loadSnippets, run,
+  }
 }
 
 export type AgentMailSetup = ReturnType<typeof useAgentMailSetup>

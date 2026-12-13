@@ -10,12 +10,14 @@ Liveness probes, operational self-diagnostics, system header status, and multi-u
 GET /health
 ```
 
-Unauthenticated root liveness endpoint (outside `/api/v1`). Deploy tooling and local scripts check `"status": "running"`.
+Unauthenticated root liveness endpoint (outside `/api/v1`). Deploy tooling and local scripts check `"status": "running"`. It stays public with sign-in on.
+
+With sign-in off, it returns the full body. The `version` value below is illustrative; the response shows the configured `app_version` setting.
 
 ```json
 {
   "name": "Albiex Synth City",
-  "version": "4.4.4",
+  "version": "4.5.0",
   "status": "running",
   "read_admission": {
     "max_concurrent": 3,
@@ -30,6 +32,7 @@ Unauthenticated root liveness endpoint (outside `/api/v1`). Deploy tooling and l
 - `read_admission` reports current heavy-read admission limits (`overloaded` becomes `true` when `team_summary_overload` is open, scaling `requests_per_second` and `burst` by `FACTORY_READ_OVERLOAD_FACTOR`).
 - When any operational finding or GitHub rate-limit degradation is active (`reasons` non-empty), the response merges `health` (`"degraded"`), `reasons`, `open_findings`, and (when applicable) `github_rate_limit`.
 - When running an isolated test instance (`TEST_INSTANCE=true`), the response also includes `test_instance: {"root": "...", "token": "..."}`.
+- With [sign-in](/guide/users-and-team-directors) on, the response is `{"status": "running"}` only (plus `test_instance` on a test instance). Name, version, read admission and health reasons move to `GET /api/v1/health`, which requires a signed-in user. See [Installation health](/guide/installation-health#sign-in-off-vs-sign-in-on).
 
 ### API v1 Health
 
@@ -37,7 +40,7 @@ Unauthenticated root liveness endpoint (outside `/api/v1`). Deploy tooling and l
 GET /api/v1/health
 ```
 
-Unauthenticated v1 health endpoint. Always returns `status: "ok"` alongside the operational health summary:
+Unauthenticated v1 health endpoint with sign-in off. With sign-in on, it requires a signed-in user. Always returns `status: "ok"` alongside the operational health summary:
 
 ```json
 {
@@ -48,7 +51,9 @@ Unauthenticated v1 health endpoint. Always returns `status: "ok"` alongside the 
 }
 ```
 
-When operational findings are open, cannot be read (`findings_unreadable`), or GitHub polling quota is degraded, `health` becomes `"degraded"`, `reasons` lists the sorted reason codes, and `github_rate_limit` is included when rate-limit telemetry is present.
+When operational findings are open, cannot be read (`findings_unreadable`), or GitHub polling quota is degraded, `health` becomes `"degraded"`, `reasons` lists the sorted reason codes, and `github_rate_limit` is included when rate-limit telemetry is present. File-backed installation checks can add `installation_check_failed` and `installation_checks_unknown` (see [Installation health](/guide/installation-health)).
+
+With sign-in on, the response also includes `name`, `version` and `read_admission`, the fields that `/health` no longer shows.
 
 ### Operations Findings
 
@@ -56,7 +61,7 @@ When operational findings are open, cannot be read (`findings_unreadable`), or G
 GET /api/v1/health/findings?limit=50
 ```
 
-Public-safe, read-only detail behind the health reason codes. `limit` accepts `1` to `200` (default `50`). Open findings appear first (newest first), followed by the most recently resolved findings. Findings contain identifiers and counts only — never prompts, tokens, or raw error text.
+Public-safe, read-only detail behind the health reason codes. With sign-in on, it requires a signed-in user. `limit` accepts `1` to `200` (default `50`). Open findings appear first (newest first), followed by the most recently resolved findings. Findings contain identifiers and counts only — never prompts, tokens, or raw error text.
 
 Returns:
 
@@ -85,7 +90,7 @@ GET /api/v1/health/memory-diagnostics
 X-Synth-City-Operator-Token: <operator_token>
 ```
 
-Operator-protected (`require_operator`) diagnostic stream returning newline-delimited JSON (`Content-Type: application/x-ndjson`, `Cache-Control: no-store`) of recorded process memory diagnostic samples when `MEMORY_DIAGNOSTICS_ENABLED=true`. Returns `503 operator_token_unconfigured` if `OPERATOR_TOKEN` is unset, or `401` if missing/invalid.
+Operator-protected (`require_operator`; with sign-in on, a signed-in admin or the emergency key) diagnostic stream returning newline-delimited JSON (`Content-Type: application/x-ndjson`, `Cache-Control: no-store`) of recorded process memory diagnostic samples when `MEMORY_DIAGNOSTICS_ENABLED=true`. Returns `503 operator_token_unconfigured` if `OPERATOR_TOKEN` is unset, or `401` if missing/invalid.
 
 ## System Status
 
@@ -95,7 +100,7 @@ Operator-protected (`require_operator`) diagnostic stream returning newline-deli
 GET /api/v1/status
 ```
 
-Unauthenticated read endpoint used by the UI header indicators. Returns `SystemStatusResponse`:
+Read endpoint used by the UI header indicators. Unauthenticated with sign-in off; with sign-in on, it requires a signed-in user. Returns `SystemStatusResponse`:
 
 - `claude_code_version`: detected Claude Code CLI version (cached in-process for 5 minutes), or `null`
 - `active_sessions`: integer counter (currently returns `0`; use [Agent Bridge](/api/agent-bridge) for live session counts)
@@ -111,7 +116,7 @@ Unauthenticated read endpoint used by the UI header indicators. Returns `SystemS
 GET /api/v1/harness-scope
 ```
 
-Unauthenticated read endpoint returning the OS users whose global `~/.claude` directory can be viewed on Harness pages, plus which user is the default:
+Read endpoint (unauthenticated with sign-in off; admin with sign-in on) returning the OS users whose global `~/.claude` directory can be viewed on Harness pages, plus which user is the default:
 
 ```json
 {
@@ -143,7 +148,7 @@ Unauthenticated read endpoint returning the OS users whose global `~/.claude` di
 
 ### `X-Harness-Scope-User` Header Contract
 
-Routers mounted with `SCOPED` (`sessions`, `context`, `plans`) or `SCOPED_SETTINGS` (`config`, `mcp`, `commands`, `plugins`, `hooks`, `permissions`, `agents`, `output-styles`, `usage`, `memory`) — plus `GET /api/v1/providers` and `GET /api/v1/providers/{provider_id}/status` — run `apply_harness_scope`:
+Routers mounted with `SCOPED` (`sessions`, `context`, `plans`) or `SCOPED_ROUTE_GUARD` (`config`, `mcp`, `commands`, `plugins`, `hooks`, `permissions`, `agents`, `output-styles`, `usage`, `memory`) — plus `GET /api/v1/providers` and `GET /api/v1/providers/{provider_id}/status` — run `apply_harness_scope`:
 
 - **Default:** Uses `HARNESS_AGENT_USER` when configured, otherwise the controller OS user.
 - **Override:** Send `X-Harness-Scope-User: <username>` matching one of the users returned by `GET /api/v1/harness-scope`.
