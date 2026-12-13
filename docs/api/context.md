@@ -1,6 +1,11 @@
 # Context API
 
-Monitor context window usage across active sessions.
+Monitor Claude Code context window usage across active sessions.
+
+## Authentication and Scope
+
+- **Router guard (`SCOPED`):** Read-only. With sign-in off, no operator token is required. With sign-in on, reads need a signed-in admin or the emergency key.
+- **Harness scope (`X-Harness-Scope-User`):** Reads follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Endpoints
 

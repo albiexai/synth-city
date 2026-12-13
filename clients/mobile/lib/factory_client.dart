@@ -5,7 +5,9 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 
+part 'attention_models.dart';
 part 'campaign_models.dart';
+part 'retrospective_models.dart';
 part 'team_models.dart';
 part 'terminal_watch.dart';
 part 'work_items.dart';
@@ -102,12 +104,17 @@ final class OverviewAutomation {
 }
 
 final class Overview {
-  Overview._(this.generatedAt, Map<String, int> counts, this.automation)
-    : counts = Map.unmodifiable(counts);
+  Overview._(
+    this.generatedAt,
+    Map<String, int> counts,
+    this.automation,
+    this.attentionPreview,
+  ) : counts = Map.unmodifiable(counts);
 
   final DateTime generatedAt;
   final Map<String, int> counts;
   final OverviewAutomation automation;
+  final AttentionPreview attentionPreview;
 
   static const _categories = [
     'total',
@@ -136,10 +143,12 @@ final class Overview {
       if (value is! int || value < 0) throw const FactoryReadException();
       counts[category] = value;
     }
+    final automation = OverviewAutomation._decode(envelope.data['automation']);
     return Overview._(
       envelope.generatedAt,
       counts,
-      OverviewAutomation._decode(envelope.data['automation']),
+      automation,
+      _overviewAttention(envelope, automation),
     );
   }
 }
@@ -257,6 +266,7 @@ final class FactoryClient {
         notFound: const UnknownTeam(),
       ),
       id,
+      now(),
     );
   }
 
@@ -282,6 +292,29 @@ final class FactoryClient {
       },
     );
     return CampaignPage._decode(envelope.data, status);
+  }
+
+  Future<CampaignHealth> campaignHealth(Uri origin, Campaign campaign) async {
+    // The health route can start a live snapshot build for unfinished campaigns.
+    if (campaign.status != CampaignStatus.finished) {
+      throw const FactoryReadException();
+    }
+    return CampaignHealth._decode(
+      await _getJson(origin, '/api/v1/factory/campaigns/${campaign.id}/health'),
+      campaign.id,
+    );
+  }
+
+  Future<CampaignPace?> campaignPace(Uri origin, Campaign campaign) async {
+    if (campaign.status != CampaignStatus.finished) {
+      throw const FactoryReadException();
+    }
+    return CampaignPace._decode(
+      await _getJson(
+        origin,
+        '/api/v1/agent-teams/campaigns/${campaign.id}/pace-summary',
+      ),
+    );
   }
 
   static const _workPath = '/api/v1/factory/work-items';
@@ -321,8 +354,10 @@ final class FactoryClient {
     return item;
   }
 
-  static bool _allowsRead(Uri base) =>
-      base.scheme == 'https' || (kDebugMode && base.host == '127.0.0.1');
+  /// Transport policy for a controller address validated by [parseOrigin].
+  static bool allowsRead(Uri base) =>
+      base.scheme == 'https' ||
+      (kDebugMode && base.scheme == 'http' && base.host == '127.0.0.1');
 
   Stream<TerminalWatchEvent> watchTerminal(
     Uri origin, {
@@ -386,7 +421,7 @@ final class FactoryClient {
       // Match the emulator's debug network policy even on platforms where
       // dart:io can open cleartext sockets independently of that policy.
       if (_closed ||
-          !_allowsRead(base) ||
+          !allowsRead(base) ||
           (authorization != null &&
               (authorization.isEmpty ||
                   _invalidHeader.hasMatch(authorization)))) {

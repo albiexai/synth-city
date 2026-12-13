@@ -4,10 +4,8 @@ import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
 import 'navigation_controls.dart';
+import 'relative_time.dart' show compactLocalTime;
 import 'visible_refresh.dart';
-
-String localStamp(DateTime time) =>
-    time.toLocal().toIso8601String().split('.').first.replaceFirst('T', ' ');
 
 class ReadRefreshIndicator extends StatelessWidget {
   const ReadRefreshIndicator({
@@ -87,7 +85,7 @@ class _ReadScaffoldState extends State<ReadScaffold> {
     final canRefresh = current && widget.canRead && !limited;
     Future<void> refresh() => VisibleRefresh.manual(context);
     final rateLimit = limited
-        ? 'Rate limited. Try again at ${localStamp(widget.client.now().add(remaining))}.'
+        ? 'Rate limited. Try again at ${compactLocalTime(context, widget.client.now().add(remaining))}.'
         : null;
     return Scaffold(
       resizeToAvoidBottomInset: false,

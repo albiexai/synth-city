@@ -8,7 +8,7 @@ Each JSON line records `sampled_at` in UTC, `rss_bytes`, `cgroup_memory_current_
 
 The controller writes `~/.albiex-synth-city/memory-diagnostics.jsonl` with mode 0600. The state directory must be owned by the controller user and writable only by that user. Both log generations must be private, single-link regular files. The controller caps each file at 1 MiB, keeps one rotated file, and repairs an incomplete final line before appending.
 
-Read validated samples from oldest to newest at `GET /api/v1/health/memory-diagnostics` with the configured `X-Synth-City-Operator-Token` header. The endpoint requires a configured operator key.
+Read validated samples from oldest to newest at `GET /api/v1/health/memory-diagnostics` with the configured `X-Synth-City-Operator-Token` header. With sign-in off, the endpoint requires a configured operator key. With sign-in on, it requires admin authority: a signed-in admin or the emergency key.
 
 For the six-hour post-release trial, the Supervisor records the workload and reviews the RSS trend, cgroup peak and repeated allocation sites. Summarize the observed growth and the sites that account for it in the follow-up issue. Disable collection after the trial.
 

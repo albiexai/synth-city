@@ -112,6 +112,41 @@ ThemeData _buildTheme(Brightness brightness) {
   return ThemeData(
     useMaterial3: true,
     colorScheme: scheme,
+    // Override the used roles, not the platform typeface. Material supplies
+    // the native font and fallback glyphs for each locale.
+    textTheme: TextTheme(
+      headlineMedium: const TextStyle(
+        fontSize: 28,
+        height: 1.15,
+        fontWeight: FontWeight.w600,
+        fontFeatures: [FontFeature.tabularFigures()],
+      ),
+      titleLarge: const TextStyle(
+        fontSize: 22,
+        height: 1.25,
+        fontWeight: FontWeight.w600,
+      ),
+      titleMedium: const TextStyle(
+        fontSize: 16,
+        height: 1.25,
+        fontWeight: FontWeight.w600,
+      ),
+      bodyMedium: const TextStyle(fontSize: 14, height: 1.4),
+      bodySmall: TextStyle(fontSize: 12, height: 1.4, color: p.mutedForeground),
+      labelLarge: const TextStyle(
+        fontSize: 14,
+        height: 1.25,
+        fontWeight: FontWeight.w600,
+        fontFeatures: [FontFeature.tabularFigures()],
+      ),
+      labelMedium: TextStyle(
+        fontSize: 12,
+        height: 1.3,
+        fontWeight: FontWeight.w600,
+        letterSpacing: 0.4,
+        color: p.mutedForeground,
+      ),
+    ),
     extensions: [
       BlueHourRoles._(
         success: p.success,

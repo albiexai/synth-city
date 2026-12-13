@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 
+import 'attention_preview.dart';
 import 'blue_hour.dart';
 import 'campaign_headline.dart';
 import 'overview_status_strip.dart';
 import 'overview_controller.dart';
 import 'read_components.dart';
-import 'read_scaffold.dart' show ReadRefreshIndicator, localStamp;
+import 'read_scaffold.dart' show ReadRefreshIndicator;
 import 'relative_time.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart' show workCategoryLabels;
@@ -17,12 +18,14 @@ class OverviewDashboard extends StatelessWidget {
     required this.controller,
     required this.openWork,
     required this.openCampaign,
+    required this.openItem,
     required this.changeController,
   });
 
   final OverviewController controller;
   final ValueChanged<String> openWork;
   final ValueChanged<int> openCampaign;
+  final ValueChanged<int> openItem;
   final VoidCallback changeController;
 
   @override
@@ -35,14 +38,19 @@ class OverviewDashboard extends StatelessWidget {
       final limited = wait > Duration.zero;
       final canRefresh = controller.canRefresh && !limited;
       Future<void> refresh() => VisibleRefresh.manual(context);
-      final rateNotice = limited && controller.status != OverviewStatus.signInRequired
-          ? Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text(
-                'Rate limited · retry after ${localStamp(controller.now().add(wait))} (local)',
-              ),
-            )
+      final rateMessage = limited
+          ? 'Rate limited · retry after ${compactLocalTime(context, controller.now().add(wait))} (local)'
           : null;
+      final cachedMessage = controller.status == OverviewStatus.stale
+          ? 'Refresh failed. Showing the last overview.'
+          : controller.discovery == CampaignDiscovery.stale
+              ? 'Showing the last active campaign list.'
+              : controller.headlines.any((row) => row.stale)
+                  ? 'Some campaign progress could not be refreshed.'
+                  : null;
+      final bannerMessage = rateMessage == null
+          ? cachedMessage
+          : '${cachedMessage ?? 'Showing the last overview.'} $rateMessage';
       return Align(
         alignment: Alignment.topCenter,
         child: ConstrainedBox(
@@ -62,9 +70,13 @@ class OverviewDashboard extends StatelessWidget {
                     observedAt: observation.generatedAt,
                     clock: controller.now,
                     builder: (context, now) {
-                      final fresh = controller.status == OverviewStatus.current &&
+                      final fresh = !limited && controller.status == OverviewStatus.current &&
                           isRecentObservation(now.difference(observation.generatedAt));
                       final counts = observation.counts;
+                      final preview = observation.attentionPreview;
+                      final clear = fresh && preview.complete && preview.rows.isEmpty &&
+                          preview.contextNote == null && counts['attention'] == 0 &&
+                          counts['review'] == 0 && counts['unknown'] == 0;
                       return Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -74,20 +86,31 @@ class OverviewDashboard extends StatelessWidget {
                             now: now,
                             fresh: fresh,
                           ),
-                          if (rateNotice != null) Semantics(container: true, child: rateNotice),
+                          if (bannerMessage != null)
+                            ReadStaleBanner(
+                              message: bannerMessage,
+                              onRetry: canRefresh ? refresh : null,
+                            ),
                           const _SectionHeading('Needs you'),
-                          if (fresh && counts['attention'] == 0 && counts['review'] == 0)
+                          if (clear)
                             Semantics(
                               container: true,
                               child: const Text('No work items need attention or review.'),
                             )
-                          else
+                          else ...[
                             _CountGrid(
                               categories: const ['attention', 'review'],
                               counts: counts,
                               openWork: openWork,
                               maxColumns: 2,
                             ),
+                            AttentionSection(
+                              preview: preview,
+                              fresh: fresh,
+                              emptyLabel: 'No item-specific reminder reported.',
+                              onOpen: (reason) => openItem(reason.workItemId!),
+                            ),
+                          ],
                         ],
                       );
                     },
@@ -95,8 +118,6 @@ class OverviewDashboard extends StatelessWidget {
                   if (controller.headlines.isNotEmpty ||
                       controller.discovery != CampaignDiscovery.current) ...[
                     const _SectionHeading('Active campaigns'),
-                    if (controller.discovery == CampaignDiscovery.stale)
-                      const Text('Active campaign list is stale'),
                     for (final row in controller.headlines)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 8),
@@ -136,9 +157,11 @@ class OverviewDashboard extends StatelessWidget {
                     maxColumns: 3,
                   ),
                 ] else ...[
-                  if (controller.status == OverviewStatus.unavailable)
-                    const _StatusMark(label: 'Unavailable', icon: Icons.cloud_off_outlined),
-                  if (rateNotice != null) rateNotice,
+                  if (rateMessage != null && controller.status != OverviewStatus.signInRequired)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(rateMessage),
+                    ),
                   Padding(
                     padding: const EdgeInsets.only(top: 20),
                     child: switch (controller.status) {
@@ -152,6 +175,7 @@ class OverviewDashboard extends StatelessWidget {
                             'This prototype can only read from a disposable controller that does not require sign-in.',
                         action: 'Change controller',
                         onAction: changeController,
+                        primaryAction: true,
                       ),
                       _ => ReadNotice(
                         icon: Icons.cloud_off_outlined,
@@ -160,6 +184,7 @@ class OverviewDashboard extends StatelessWidget {
                             'No observation has been received. Check the controller address and connection.',
                         action: 'Retry',
                         onAction: canRefresh ? refresh : null,
+                        primaryAction: true,
                       ),
                     },
                   ),
@@ -173,26 +198,6 @@ class OverviewDashboard extends StatelessWidget {
   );
 }
 
-class _StatusMark extends StatelessWidget {
-  const _StatusMark({required this.label, required this.icon});
-  final String label;
-  final IconData icon;
-
-  @override
-  Widget build(BuildContext context) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Icon(
-        icon,
-        size: 20,
-        color: Theme.of(context).colorScheme.onSurfaceVariant,
-      ),
-      const SizedBox(width: 6),
-      Flexible(child: Text(label, style: Theme.of(context).textTheme.labelLarge)),
-    ],
-  );
-}
-
 class _SectionHeading extends StatelessWidget {
   const _SectionHeading(this.title, {this.action});
   final String title;
@@ -203,7 +208,7 @@ class _SectionHeading extends StatelessWidget {
     final heading = Semantics(
       container: true,
       header: true,
-      child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+      child: Text(title, style: Theme.of(context).textTheme.labelMedium),
     );
     return Padding(
       padding: EdgeInsets.only(top: 16, bottom: action == null ? 8 : 0),

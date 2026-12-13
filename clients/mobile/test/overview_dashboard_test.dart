@@ -5,10 +5,12 @@ import 'dart:ui' show SemanticsAction;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
+import 'package:synth_mobile/campaign_headline.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/overview_controller.dart';
 import 'package:synth_mobile/overview_dashboard.dart';
-import 'package:synth_mobile/read_scaffold.dart' show localStamp;
+import 'package:synth_mobile/read_components.dart';
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'factory_fixture.dart';
 import 'overview_campaign_fixture.dart';
@@ -39,6 +41,7 @@ class _Observation implements FactoryTransport {
   _Observation(this.observed);
   DateTime observed;
   Map<String, int> counts = _counts;
+  Map<String, Object?>? evidence;
   int status = 200;
   int reads = 0;
   FutureOr<FactoryResponse> Function(Uri)? campaignRead;
@@ -60,6 +63,7 @@ class _Observation implements FactoryTransport {
           'schema_version': 1,
           'generated_at': observed.toUtc().toIso8601String(),
           'counts': counts,
+          ...(evidence ?? quietAttention(observed)),
         }),
       ),
     );
@@ -87,6 +91,7 @@ Future<void> _open(
   double scale = 1,
   ValueChanged<String>? openWork,
   ValueChanged<int>? openCampaign,
+  ValueChanged<int>? openItem,
 }) async {
   t.view.devicePixelRatio = 1;
   t.view.physicalSize = const Size(390, 844);
@@ -101,6 +106,7 @@ Future<void> _open(
           controller: controller,
           openWork: openWork ?? (_) => fail('Unexpected navigation'),
           openCampaign: openCampaign ?? (_) => fail('Unexpected campaign navigation'),
+          openItem: openItem ?? (_) => fail('Unexpected item navigation'),
           changeController: () => fail('Unexpected controller change'),
         ),
       ),
@@ -112,6 +118,48 @@ Finder _tile(String category) => find.byKey(ValueKey('tile-$category'));
 Finder _number(String category) => find.byKey(ValueKey('count-$category'));
 
 void main() {
+  testWidgets('a partial preview keeps verified item links but never issues an all-clear', (t) async {
+    final wire = _Observation(t.binding.clock.now())
+      ..counts = {for (final key in _counts.keys) key: 0}
+      ..evidence = {
+        ...quietAttention(t.binding.clock.now()),
+        'reminder_attention_complete': false,
+        'reminder_attention': [
+          for (var n = 1; n <= 4; n++)
+            {'kind': 'workspace_release', 'scope_id': 9, 'work_item_id': n + 20,
+             'issue_number': n, 'reminder_count': 3, 'reminder_cap': 3},
+        ],
+      };
+    final controller = _controller(t, wire);
+    final opened = <int>[];
+    await controller.refresh();
+    await _open(t, controller, scale: 2, openItem: opened.add);
+    final clear = find.text('No work items need attention or review.');
+    expect(clear, findsNothing);
+    expect(find.text('Other reasons unknown · observation is incomplete.'), findsOneWidget);
+    expect(find.textContaining('Workspace release overdue'), findsNWidgets(3));
+    for (var n = 1; n <= 3; n++) {
+      final label = find.text('Workspace release overdue · #$n');
+      await Scrollable.ensureVisible(t.element(label), alignment: .5);
+      await t.pumpAndSettle();
+      await t.tap(label.hitTestable());
+      expect(opened.last, n + 20);
+    }
+    expect(wire.reads, 1);
+    wire.status = 503;
+    await controller.refresh();
+    await t.pump();
+    expect(find.text('Reasons unknown · observation is stale.'), findsOneWidget);
+    expect(find.textContaining('Workspace release overdue'), findsNothing);
+    expect(clear, findsNothing);
+    wire.status = 200;
+    wire.evidence = {}; // Older controller: unreported is not empty.
+    await controller.refresh();
+    await t.pump();
+    expect(find.text('Reasons unknown · observation is incomplete.'), findsOneWidget);
+    expect(clear, findsNothing);
+  });
+
   testWidgets('only live team summaries supply team-specific headlines', (
     t,
   ) async {
@@ -172,7 +220,7 @@ void main() {
       final team = find.text(label);
       await t.ensureVisible(team);
       await t.pump();
-      final card = find.bySemanticsLabel(RegExp('^milestone:$id, '));
+      final card = find.bySemanticsLabel(RegExp('^$id, Milestone, '));
       expect(t.getSemantics(card).getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
       await t.tap(team);
       expect(opened.last, id);
@@ -224,7 +272,8 @@ void main() {
     await t.pump();
     expect(find.text('Campaign progress is stale · refresh failed'), findsOneWidget);
     expect(find.text('12 of 18 done'), findsOneWidget);
-    final staleCard = find.bySemanticsLabel(RegExp('^milestone:1, '));
+    expect(find.byType(ReadStaleBanner), findsOneWidget);
+    final staleCard = find.bySemanticsLabel(RegExp('^1, Milestone, '));
     expect(t.getSemantics(staleCard).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
     expect(t.widget<Text>(_number('attention')).data, '3');
     listStatus = 200;
@@ -265,6 +314,7 @@ void main() {
     await refresh();
     expect(find.text('2 of 18 done'), findsOneWidget);
     expect(stale, findsOneWidget);
+    expect(find.byType(ReadStaleBanner), findsOneWidget);
     expect(unavailable, findsNothing);
     await t.tap(find.text('2 of 18 done'));
     expect(opened, [11]);
@@ -274,6 +324,7 @@ void main() {
     await refresh();
     expect(find.text('5 of 18 done'), findsOneWidget);
     expect(stale, findsNothing);
+    expect(find.byType(ReadStaleBanner), findsNothing);
 
     status = 503;
     campaignId = 12;
@@ -319,10 +370,12 @@ void main() {
     await t.pump();
     expect(summaryReads, ['/api/v1/agent-teams/presets/1/summary']);
     expect(find.textContaining('Rate limited'), findsOneWidget);
+    final retry = find.widgetWithText(TextButton, 'Retry');
+    expect(t.widget<TextButton>(retry).onPressed, isNull);
     for (final id in [1, 2, 3]) {
       final team = find.text('Crew $id · #$id');
       await t.scrollUntilVisible(team, 160);
-      final card = find.ancestor(of: team, matching: find.byType(Card));
+      final card = find.ancestor(of: team, matching: find.byType(OverviewCampaignCard));
       expect(find.descendant(
         of: card, matching: find.text(id == 3 ? 'Campaign progress unavailable' : '$id of 18 done'),
       ), findsOneWidget);
@@ -380,10 +433,10 @@ void main() {
     final missing = find.text('Campaign progress unavailable');
     expect(missing, findsNWidgets(3));
     for (final id in [11, 12, 23]) {
-      final title = find.text('milestone:$id');
+      final title = find.text('$id');
       await t.ensureVisible(title);
       await t.pump();
-      final card = find.bySemanticsLabel(RegExp('^milestone:$id, '));
+      final card = find.bySemanticsLabel(RegExp('^$id, Milestone, '));
       expect(t.getSemantics(card).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
     }
   });
@@ -399,7 +452,7 @@ void main() {
     await _open(t, controller, openCampaign: opened.add);
     expect(find.text('Some active campaigns could not be read'), findsOneWidget);
     expect(find.text('Campaign progress unavailable'), findsOneWidget);
-    final unknown = find.bySemanticsLabel(RegExp('^milestone:11, '));
+    final unknown = find.bySemanticsLabel(RegExp('^11, Milestone, '));
     expect(t.getSemantics(unknown).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
     await t.ensureVisible(find.text('12 of 18 done'));
     await t.tap(find.text('12 of 18 done'));
@@ -535,14 +588,17 @@ void main() {
       await controller.refresh();
       await _open(t, controller);
       expect(find.text('Stale'), findsOneWidget);
+      expect(find.byType(ReadStaleBanner), findsNothing,
+          reason: 'An older controller observation is not a failed read.');
       expect(find.text('Live'), findsNothing);
       expect(find.text('Read just now'), findsOneWidget);
       expect(find.text('Observed 3 h ago'), findsOneWidget);
       await t.pump(const Duration(minutes: 2));
       expect(wire.reads, 1, reason: 'Age changes must not cause another read.');
-      final readStamp = 'Last successful read: ${localStamp(read)} (local)';
+      final context = t.element(find.text('Observed 3 h ago'));
+      final readStamp = 'Last successful read: ${compactLocalTime(context, read)} (local)';
       final observationStamp =
-          'Observation time: ${localStamp(wire.observed)} (local)';
+          'Observation time: ${compactLocalTime(context, wire.observed)} (local)';
       expect(find.semantics.byLabel('Read 2 min ago. $readStamp'), findsOne);
       expect(
         find.semantics.byLabel('Observed 3 h ago. $observationStamp'),
@@ -553,6 +609,33 @@ void main() {
       expect(find.text(readStamp), findsOneWidget);
     },
   );
+
+  testWidgets('a cached overview respects a deadline inherited from another tab', (t) async {
+    final now = t.binding.clock.now;
+    final wire = _Observation(now())
+      ..counts = {..._counts, 'attention': 0, 'review': 0};
+    final client = FactoryClient(transport: wire, now: now);
+    final origin = Uri.https('disposable.invalid');
+    final controller = OverviewController(client, origin, clock: now);
+    addTearDown(controller.dispose);
+    await controller.refresh();
+    wire.campaignRead = (_) => const FactoryResponse(429, [], retryAfter: '60');
+    await expectLater(
+      client.campaigns(origin, status: CampaignFilter.live),
+      throwsA(isA<FactoryRateLimited>()),
+    );
+    await _open(t, controller);
+    final banner = find.byType(ReadStaleBanner);
+    expect(find.descendant(of: banner, matching: find.textContaining('Rate limited')), findsOneWidget);
+    final retry = find.descendant(of: banner, matching: find.text('Retry'));
+    expect(t.getSemantics(retry).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+    expect(find.text('No work items need attention or review.'), findsNothing);
+    expect(t.widget<Text>(_number('attention')).data, '0');
+    expect(find.text('Stale'), findsOneWidget);
+    expect(find.byTooltip(RegExp('Observation time')), findsOneWidget);
+    expect(find.byTooltip(RegExp('Last successful read')), findsOneWidget);
+    expect(wire.reads, 1);
+  });
 
   testWidgets(
     'a recent observation ages out; a failed refresh or future clock is never live',
@@ -583,6 +666,9 @@ void main() {
       await controller.refresh();
       await t.pump();
       expect(find.text('Stale'), findsOneWidget);
+      expect(find.byType(ReadStaleBanner), findsOneWidget);
+      expect(find.byTooltip(RegExp('Observation time')), findsOneWidget);
+      expect(find.byTooltip(RegExp('Last successful read')), findsOneWidget);
       expect(clear, findsNothing);
       expect(t.widget<Text>(_number('attention')).data, '0');
       wire.status = 200;
@@ -615,8 +701,8 @@ void main() {
     expect(_tile('total'), findsNothing);
     await controller.refresh();
     await t.pump();
-    expect(find.text('Unavailable'), findsOneWidget);
-    expect(find.text('Retry'), findsOneWidget);
+    expect(find.textContaining(RegExp('unavailable', caseSensitive: false)), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, 'Retry'), findsOneWidget);
     expect(_tile('attention'), findsNothing);
     expect(find.textContaining('Read just now'), findsNothing);
     expect(find.text('Live'), findsNothing);
@@ -624,7 +710,7 @@ void main() {
     await controller.refresh();
     await t.pump();
     expect(find.text('Sign-in required'), findsOneWidget);
-    expect(find.text('Change controller'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, 'Change controller'), findsOneWidget);
     expect(find.text('Retry'), findsNothing);
     expect(_tile('total'), findsNothing);
   });

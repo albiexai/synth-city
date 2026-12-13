@@ -69,6 +69,44 @@ final class _Relay {
   }
 }
 
+// Map only the final network hop. WebSocket.connect and the production
+// exact-destination check still see the logical controller URL.
+final class _RelayOverrides extends HttpOverrides {
+  _RelayOverrides(this.origin, this.relay);
+  final Uri origin;
+  final Uri relay;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      _RelayClient(super.createHttpClient(context), origin, relay);
+}
+
+final class _RelayClient implements HttpClient {
+  _RelayClient(this.client, this.origin, this.relay);
+  final HttpClient client;
+  final Uri origin;
+  final Uri relay;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) {
+    if (url.origin != origin.origin) throw StateError('Unexpected origin');
+    return client.getUrl(
+      url.replace(scheme: relay.scheme, host: relay.host, port: relay.port),
+    );
+  }
+
+  @override
+  set autoUncompress(bool value) => client.autoUncompress = value;
+  @override
+  set connectionTimeout(Duration? value) => client.connectionTimeout = value;
+  @override
+  set findProxy(String Function(Uri)? value) => client.findProxy = value;
+  @override
+  void close({bool force = false}) => client.close(force: force);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   late _Relay relay;
   late FactoryClient client;
@@ -88,6 +126,33 @@ void main() {
     addTearDown(() => relay.server.close(force: true));
     addTearDown(client.close);
   });
+
+  for (final address in [
+    'https://controller.invalid',
+    'https://controller.invalid:8443',
+    'http://127.0.0.1',
+  ]) {
+    test('attaches read-only at the effective port of $address', () async {
+      final origin = Uri.parse(address);
+      final events = await HttpOverrides.runWithHttpOverrides(
+        () => client.watchTerminal(origin, teamId: 2, slotId: 4).toList(),
+        _RelayOverrides(origin, relay.origin),
+      );
+      expect(events.first, isA<TerminalConnected>());
+      expect(events.whereType<TerminalOutput>().map((e) => e.text), [
+        'attached',
+      ]);
+      final [_, grant, socket] = relay.requests;
+      expect(grant.uri.queryParameters['purpose'], 'readonly');
+      expect(socket.uri.queryParameters['mode'], 'readonly');
+      expect(socket.headers.value('origin'), origin.origin);
+      expect(
+        socket.headers.value('sec-websocket-protocol'),
+        'deck-terminal.grant-1',
+      );
+      expect(credentialLookups, 0);
+    });
+  }
 
   test(
     'watches the exact member anonymously, decodes split UTF-8, sends nothing',

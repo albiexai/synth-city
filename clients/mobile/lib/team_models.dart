@@ -94,10 +94,21 @@ final class TeamMember {
 }
 
 final class TeamPreset {
-  const TeamPreset._(this.id, this.name);
+  const TeamPreset._(
+    this.id,
+    this.name,
+    this.description,
+    this.autonomyEnabled,
+    this.dispatchPaused,
+    this.memberCount,
+  );
 
   final int id;
   final String name;
+  final String? description;
+  final bool? autonomyEnabled, dispatchPaused;
+  // All configured slots (including disabled ones), not live sessions.
+  final int? memberCount;
 
   static List<TeamPreset> _roster(_Json data) {
     final rows = _expect<List<Object?>>(data['presets']);
@@ -110,21 +121,30 @@ final class TeamPreset {
         if (!ids.add(id) || name.trim().isEmpty) {
           throw const FactoryReadException();
         }
-        return TeamPreset._(id, name);
+        final description = _expect<String?>(row['description'])?.trim();
+        return TeamPreset._(
+          id,
+          name,
+          description == null || description.isEmpty ? null : description,
+          _expect<bool?>(row['autonomy_enabled']),
+          _expect<bool?>(row['dispatch_paused']),
+          _expect<List<Object?>?>(row['slots'])?.length,
+        );
       }),
     );
   }
 }
 
 final class TeamSummary {
-  const TeamSummary._(this.supervisor, this.activeCampaign);
+  const TeamSummary._(this.supervisor, this.activeCampaign, this.attentionPreview);
 
   // Null means that the controller supplied no observation, not that it
   // observed an unbound team. The legacy `supervisor: "none"` is not a report.
   final SupervisorObservation? supervisor;
   final TeamCampaignProgress? activeCampaign;
+  final AttentionPreview attentionPreview;
 
-  static TeamSummary _decode(_Json data, int requestedId) {
+  static TeamSummary _decode(_Json data, int requestedId, DateTime now) {
     if (_positiveId(data['preset_id']) != requestedId) {
       throw const FactoryReadException();
     }
@@ -132,6 +152,7 @@ final class TeamSummary {
     return TeamSummary._(
       value == null ? null : SupervisorObservation._decode(value),
       TeamCampaignProgress._active(data['campaign']),
+      _teamAttention(data, now),
     );
   }
 }

@@ -34,13 +34,13 @@ features:
 
 ## How it works
 
-You, the Director, write the features as GitHub issues and choose which team builds them. Each team has a Leader, builders and verifiers. A builder writes a plan, the Leader approves it, the builder does the work, and a verifier reviews the result. A pull request merges only when its required checks pass and a verifier accepted that exact commit.
+You, the Director, write the features as GitHub issues and choose which team builds them. Each team has a Leader, builders and verifiers. A builder writes a plan, the Leader approves it, the builder does the work, and a verifier reviews the result. Under automatic merge, a pull request merges only when its required checks pass, no review hold is active, and a verifier accepted that exact commit.
 
 You stay in charge throughout. You decide what the teams work on, with which tools and under which rules, and the factory asks you when a decision is yours. [Start here](/guide/how-it-works) explains the ideas in a few minutes, and the [Glossary](/guide/glossary) defines each term.
 
 ## Where to go next
 
-- **New to Synth City?** Read [Start here: how Synth City works](/guide/how-it-works), then follow the [Quick start](/guide/quick-start).
+- **New to Synth City?** Read [Start here: how Synth City works](/guide/how-it-works), follow [Installation](/guide/installation), then open the [Quick start](/guide/quick-start).
 - **Setting up a factory?** See [Installation](/guide/installation) and [Configure the factory](/guide/configure-the-factory).
 - **Supervising a team?** The [Supervisor guide](/guide/supervisor-guide) and the [Supervised factory playbook](/guide/supervised-factory-playbook) cover day-to-day running.
 - **Looking something up?** The [Features](/features/dashboard) pages describe each screen, and the [API reference](/api/) describes each route.

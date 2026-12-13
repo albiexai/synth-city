@@ -1,25 +1,24 @@
 # Output Styles
 
-Configure custom output formatting to shape how Claude responds.
+Configure custom output formatting to shape how Claude Code responds at **Harnesses → Claude Code → Output styles** (`/harnesses/claude-code/output-styles`). This native page is Claude Code only.
 
 ## Overview
 
-Output styles are markdown files with formatting instructions that control Claude's response style — conciseness, verbosity, markdown flavor, code block preferences, etc.
+Output styles are markdown files with formatting instructions that control Claude Code's response style — conciseness, verbosity, markdown flavor, code block preferences, and tone.
 
 ## How to Use
 
 ### Browsing Styles
 
-The Output Styles page lists all configured styles with name, description, and scope badge. A stat card shows the total count and how many have the "keep coding instructions" flag enabled.
+The Output Styles page lists all configured styles with name, description, and scope badge. Stat cards show total styles and how many have **Keep Coding Instructions** enabled.
 
 ### Creating a Style
 
-Click **"New Style"** to open the wizard:
+Click **New Style** to open the 3-step wizard:
 
-1. Enter a name and description
-2. Choose the scope (user or project)
-3. Toggle "Keep coding instructions" if desired
-4. Write formatting instructions in markdown
+1. **Name & Scope** — enter a style name (lowercase letters, numbers, and hyphens only), choose scope (`user` or `project`), and add an optional description
+2. **Options** — toggle **Keep Coding Instructions** if you want Claude Code to retain its default coding instructions alongside the style
+3. **Instructions** — write markdown formatting instructions
 
 ### Style Format
 
@@ -39,16 +38,19 @@ keep-coding-instructions: true
 | Property | Description |
 |----------|-------------|
 | `description` | Short description of the style |
-| `keep-coding-instructions` | Preserve coding-related instructions when this style is active |
+| `keep-coding-instructions` | Preserve default coding-related instructions when this style is active |
 
-## Configuration
+## Configuration and Access
 
 | Location | Scope |
 |----------|-------|
 | `~/.claude/output-styles/` | User styles |
-| `.claude/output-styles/` | Project styles |
+| `<project>/.claude/output-styles/` | Project styles |
+
+- **Director key:** Creating, updating, or deleting output styles requires the Director key (`X-Synth-City-Operator-Token`) whenever one is configured.
+- **Global scope:** User-scope output styles follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 
 ## Tips
 
-- Enable **keep-coding-instructions** to preserve code formatting rules while changing the response tone.
-- Use project-scoped styles to enforce consistent output within a team.
+- Enable **Keep Coding Instructions** to preserve code quality and formatting rules while changing response tone.
+- Use project-scoped styles to enforce consistent output formatting within a team.

@@ -63,7 +63,7 @@ Albiex Synth City 4.4.4 is a short release that ran alongside planning for 4.5. 
 
 - **Delivering accepted work after the continuation budget is exhausted.** A maintenance API action, `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/merge-accepted-delivery`, takes the full expected head SHA. It verifies the tracked pull request, a current independent acceptance, the required checks and the delivery policy at that exact head. It records an operator audit event and settles the work item through the normal merge and issue-closure path (#1956).
 
-- **oh-my-pi (`omp-cli`) as a harness for isolated trials.** It appears in Teams, Live sessions, Harnesses and the CLI. It launches plain or resumes an exact session, and reads team activity from its bound tmux pane. Agent Mail works through a trusted shared extension, with authenticated startup, heartbeat and shutdown, and the harness page shows launch readiness. Unattended sessions cannot stop on a question: `ask` is disabled and denied, answerable tool approvals are denied, and a verified host-only wait is escalated. The design is in `docs/superpowers/specs/2026-12-05-omp-harness-design.md`. Real-provider use is not enabled: it waits for an OAuth-only credential boundary and the Director's terms decision (#2021, #2022, #2023).
+- **oh-my-pi (`omp-cli`) as a harness for isolated trials.** It appears in Teams, Live sessions, Harnesses and the Go TUI/CLI client (`clients/synth`). It launches plain or resumes an exact session, and reads team activity from its bound tmux pane. Agent Mail works through a trusted shared extension, with authenticated startup, heartbeat and shutdown, and the harness page shows launch readiness. Unattended sessions cannot stop on a question: `ask` is disabled and denied, answerable tool approvals are denied, and a verified host-only wait is escalated. The design is in `docs/superpowers/specs/2026-12-05-omp-harness-design.md`. Real-provider use is not enabled: it waits for an OAuth-only credential boundary and the Director's terms decision (#2021, #2022, #2023).
 
 - **An opt-in controller memory diagnostic.** With `memory_diagnostics_enabled` (off by default; `memory_diagnostics_interval_seconds` defaults to 600), the controller samples its 20 fastest-growing allocation sites, its resident memory and the readable cgroup v2 memory. It keeps the samples in private rotating JSON lines, readable only through an operator-authenticated route (#1576).
 
@@ -489,7 +489,7 @@ Albiex Synth City 4.1.0 makes the delivery factory steadier: owners can amend an
 
 - Several of these changes were checked with unit, component, mocked-render and hosted CI evidence. This entry makes no claim about a live check with a real OpenCode member or about OpenCode working and idle states; the Harnesses page lists those as not yet available.
 
-## [4.0.0]
+## [4.0.0] - 2026-11-12
 
 # Albiex Synth City v4.0.0 — formerly Claude Deck
 
@@ -670,21 +670,19 @@ v3.1 makes the factory pages readable for a Director, and hardens the local API.
 ## [1.2.0] - 2026-04-22
 
 ### Added
-- **CC Bridge**: Live terminal bridge to Claude Code sessions running in tmux
-  - Multi-terminal grid layout supporting up to 4 simultaneous panes (auto-layout: 1, 2-column, or 2x2 grid)
-  - Per-pane read-only/interactive mode toggle, fullscreen, attach/detach, and close controls
-  - Active terminal focus indicator — green glow on the focused pane
-  - Session discovery via `tmux list-panes` with auto-refresh polling
-  - Spawn new Claude Code sessions (plain, worktree, or resume mode) from the UI
-  - Kill sessions with optional worktree cleanup
-  - WebSocket-based PTY relay with xterm.js (WebGL rendering, web links)
-- **Projects**: Discover projects from `~/.claude/projects/` session history
-- **Dashboard**: Cache stats in context to avoid re-fetching on navigation
-- **Documentation**: VitePress documentation site with guide, features, and API reference
+- **Presence Dashboard**: Real-time multi-session monitoring via Claude Code HTTP hooks with user prompt previews, file type coloring, and status accuracy improvements
+- **Header System Status**: Live system status indicators in the application header
+- **Settings Editor Updates**: Additional Claude Code settings cards, split settings modules, hook editor improvements, and structured `fileSuggestion` object editor (command + timeout)
+- **Usage Export**: Export daily, session, monthly, billing-block, and summary usage data to JSON or CSV
+- **Context Window Analysis**: Tool usage patterns table and 1M context window / category alignment with Claude Code `/context`
+- **CC Bridge**: Suggest configured projects in the New Session directory field
+- **Dev Server**: `--host` flag in `scripts/dev.sh` for binding to non-loopback interfaces
 
 ### Fixed
-- **CC Bridge**: Prevent orphaned `tmux attach-session` processes from accumulating on server reload/crash via `PR_SET_PDEATHSIG` and startup cleanup
-- **CC Bridge**: Fix terminal not rendering in React StrictMode due to race condition in async attach flow
+- **Presence & Sessions**: Performance bottleneck fixes for session listing and presence status updates, plus filtering generic notifications and avoiding reactivation of stopped sessions
+- **CC Bridge**: Allow terminal WebSockets from non-loopback origins and prevent Resume mode from overflowing the New Session dialog
+- **Context Window**: Fix Skills and Custom Agents category over-counting compared to Claude Code `/context`
+- **Dev Server & Config**: Clean up descendant processes on Ctrl-C in `scripts/dev.sh`, guard array editors against non-array values, and resolve crashes in MCP servers, dashboard, CC Bridge, and hook parsing
 
 ## [1.1.0] - 2026-03-03
 
@@ -726,11 +724,22 @@ v3.1 makes the factory pages readable for a Director, and hardens the local API.
 - RESTful API at `/api/v1/`
 - CORS configured for local development
 
-[Unreleased]: https://github.com/adrirubio/claude-deck/compare/v2.0.1...HEAD
-[2.0.1]: https://github.com/adrirubio/claude-deck/compare/v2.0.0...v2.0.1
-[2.0.0]: https://github.com/adrirubio/claude-deck/compare/v1.3.1...v2.0.0
-[1.3.1]: https://github.com/adrirubio/claude-deck/compare/v1.3.0...v1.3.1
-[1.3.0]: https://github.com/adrirubio/claude-deck/compare/v1.2.0...v1.3.0
-[1.2.0]: https://github.com/adrirubio/claude-deck/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/adrirubio/claude-deck/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/adrirubio/claude-deck/releases/tag/v1.0.0
+[Unreleased]: https://github.com/albiexai/synth-city/compare/v4.4.4...HEAD
+[4.4.4]: https://github.com/albiexai/synth-city/compare/v4.4.3...v4.4.4
+[4.4.3]: https://github.com/albiexai/synth-city/compare/v4.4.2...v4.4.3
+[4.4.2]: https://github.com/albiexai/synth-city/compare/v4.4.1...v4.4.2
+[4.4.1]: https://github.com/albiexai/synth-city/compare/v4.4.0...v4.4.1
+[4.4.0]: https://github.com/albiexai/synth-city/compare/v4.3.0...v4.4.0
+[4.3.0]: https://github.com/albiexai/synth-city/compare/v4.2.0...v4.3.0
+[4.2.0]: https://github.com/albiexai/synth-city/compare/v4.1.0...v4.2.0
+[4.1.0]: https://github.com/albiexai/synth-city/compare/v4.0.0...v4.1.0
+[4.0.0]: https://github.com/albiexai/synth-city/compare/v3.1.0...v4.0.0
+[3.1.0]: https://github.com/albiexai/synth-city/compare/v3.0.0...v3.1.0
+[3.0.0]: https://github.com/albiexai/synth-city/compare/v2.0.1...v3.0.0
+[2.0.1]: https://github.com/albiexai/synth-city/compare/v2.0.0...v2.0.1
+[2.0.0]: https://github.com/albiexai/synth-city/compare/v1.3.1...v2.0.0
+[1.3.1]: https://github.com/albiexai/synth-city/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/albiexai/synth-city/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/albiexai/synth-city/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/albiexai/synth-city/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/albiexai/synth-city/releases/tag/v1.0.0

@@ -1,10 +1,10 @@
 # Multi-Provider and Codex CLI
 
-Albiex Synth City supports mixed local harness workflows with separate factory observations, native adapters and provider APIs. Codex includes sessions, safe TOML settings, diagnostics, MCP/plugin inventory and supported CLI-backed mutations. Native coverage differs from Claude Code; unsupported data remains unavailable.
+Albiex Synth City supports eight registered harnesses (see [Harnesses](/features/harnesses)) with separate factory observations, native adapters, and provider APIs. This page focuses on the multi-provider contract and Codex CLI native integration. Codex includes sessions, safe TOML settings, diagnostics, MCP/plugin inventory and supported CLI-backed mutations. Native coverage differs from Claude Code; unsupported data remains unavailable.
 
 ## Browser pages in the product integration build
 
-Use Harnesses for Codex Configuration summary, Config, MCP, Plugins and read-only Plans. Config can expose guarded diagnostic/feature information and safe settings edits; nested MCP/plugins have separate access checks. No Codex Backup, Usage, Context or transcript adapter is registered here.
+Use **Harnesses** for the Codex harness page (`/harnesses/codex-cli`), Config, MCP, Plugins and read-only Plans. Config can expose guarded diagnostic/feature information and safe settings edits; nested MCP/plugins have separate access checks. No Codex Backup, Usage, Context or transcript adapter is registered here.
 
 The existing capability table describes CLI/API contracts, not browser-page permission. A positive capability flag cannot create an absent adapter; read-only access cannot authorize a write. Summary/Plans remain read-only. Factory filters are independent of the native preference.
 
@@ -63,7 +63,7 @@ Some local Codex files are useful for support diagnostics but are not stable pro
 
 History and model cache diagnostics may report file existence, size, parse status, root keys, row counts, and whether metric-like key names appear. They must not return prompt text, session ids, raw history rows, model ids, raw model cache payloads, auth data, or SQLite contents.
 
-Usage and context parity are not supported for Codex. Synth City should not present Codex token usage, cost, billing block, or context-window metrics until Codex exposes a stable source that can be read without sensitive prompt or cache data.
+Native **Usage** and **Context Window** browser pages are not supported for Codex (they remain Claude Code only). Synth City does not present live Codex token usage, billing blocks, or context-window metrics on those pages until Codex exposes a stable source that can be read without sensitive prompt or cache data. Separately, **Campaign Retrospectives** ([Insights](/features/insights) and [Factory audit and metrics](/guide/factory-audit-and-metrics)) estimate API-equivalent campaign cost across readable Claude Code and Codex CLI session rollout files when local logs are accessible.
 
 ## Backup and Restore Policy
 

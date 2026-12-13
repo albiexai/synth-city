@@ -8,6 +8,7 @@ import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
+import 'recent_history_fixture.dart';
 import 'overview_campaign_fixture.dart';
 
 const _origin = 'http://127.0.0.1:18765';
@@ -85,6 +86,7 @@ void _expectIdentity(WidgetTester tester, Finder root, String? name) {
 }
 
 void main() {
+  setUp(mockRecentControllerHistory);
   final toolbar = find.byType(AppBar);
   final about = find.byType(AboutScreen);
   for (final (label, response, name) in [
