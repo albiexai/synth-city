@@ -118,6 +118,23 @@ void main() {
     expect(transport.visits, hasLength(2));
   });
 
+  testWidgets('403 shows a plain string detail code', (t) async {
+    final transport = _Transport()
+      ..replies.add(() => FactoryResponse(403, '{"detail":"not_team_member"}'.codeUnits));
+    await open(t, transport);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.textContaining('Reason: not_team_member'), findsOneWidget);
+  });
+
+  testWidgets('403 does not display free-form string detail', (t) async {
+    final transport = _Transport()
+      ..replies.add(() => FactoryResponse(403, '{"detail":"private message"}'.codeUnits));
+    await open(t, transport);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.textContaining('Reason:'), findsNothing);
+    expect(find.textContaining('private message'), findsNothing);
+  });
+
   testWidgets('403 without a usable code never displays the raw body', (t) async {
     final transport = _Transport()
       ..replies.add(() => FactoryResponse(403, '{"detail":{"code":"unsafe text"}}'.codeUnits));

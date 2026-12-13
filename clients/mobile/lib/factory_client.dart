@@ -59,7 +59,8 @@ final class ReadForbidden extends FactoryReadException {
     if (body.isNotEmpty && body.length <= _maxRefusalBytes) {
       try {
         final value = jsonDecode(utf8.decode(body));
-        if (value case {'detail': {'code': final String code}}) {
+        if (value case {'detail': final String code} ||
+            {'detail': {'code': final String code}}) {
           if (_code.hasMatch(code)) return ReadForbidden(code);
         }
       } on FormatException {
