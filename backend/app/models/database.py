@@ -1,5 +1,6 @@
 """SQLAlchemy database models."""
 from datetime import datetime
+from uuid import UUID
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     Index,
     Text,
     UniqueConstraint,
+    Uuid,
     event,
     false,
     func,
@@ -1010,6 +1012,15 @@ class MailExternalActor(Base):
     was_bound_as_supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     browser_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
     browser_admission: Mapped[int | None] = mapped_column(Integer)
+
+
+class FactoryInstance(Base):
+    """Persist the UUID used to recognize this factory across controller restarts."""
+
+    __tablename__ = "factory_instance"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    instance_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
 
 
 class FactoryUser(Base):

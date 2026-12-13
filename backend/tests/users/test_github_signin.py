@@ -562,13 +562,19 @@ async def test_device_rejects_malformed_handles_before_lookup(device, monkeypatc
 async def test_device_requires_opt_in_and_signin_settings(web, user_store, monkeypatch):
     client, provider = web
     status_path = "/api/v1/auth/status"
-    assert (await client.get(status_path)).json() == {"signin_enabled": True, "device_flow_enabled": False}
+    status = (await client.get(status_path)).json()
+    instance_id = status["instance_id"]
+    assert status == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id}
     assert refusal(await client.post(DEVICE_START)) == (404, "signin_not_configured")
     assert refusal(await device_poll(client, "x" * 43)) == (404, "signin_not_configured")
     monkeypatch.setattr(settings, "github_device_flow_enabled", True)
-    assert (await client.get(status_path)).json() == {"signin_enabled": True, "device_flow_enabled": True}
+    assert (await client.get(status_path)).json() == {
+        "signin_enabled": True, "device_flow_enabled": True, "instance_id": instance_id,
+    }
     monkeypatch.setattr(settings, "operator_token", "")
-    assert (await client.get(status_path)).json() == {"signin_enabled": False, "device_flow_enabled": False}
+    assert (await client.get(status_path)).json() == {
+        "signin_enabled": False, "device_flow_enabled": False, "instance_id": instance_id,
+    }
     assert refusal(await client.post(DEVICE_START)) == (404, "signin_not_configured")
     assert refusal(await device_poll(client, "x" * 43)) == (404, "signin_not_configured")
     assert provider.calls == []
