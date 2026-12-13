@@ -36,6 +36,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Campaign retrospectives retain incomplete check evidence and correctly aggregate check time and file-change values. [#1581](https://github.com/albiexai/synth-city/issues/1581), [#2113](https://github.com/albiexai/synth-city/issues/2113), [#2114](https://github.com/albiexai/synth-city/issues/2114), [#2115](https://github.com/albiexai/synth-city/issues/2115)
 - A recovery merge's work-remaining block points to the landed source head. [#2024](https://github.com/albiexai/synth-city/issues/2024)
 
+### Fixes from the release review
+
+- UR-F1: with sign-in on, a member can preview, watch or attach only sessions bound to a team they direct, on both bridges. [#2278](https://github.com/albiexai/synth-city/issues/2278), [#2289](https://github.com/albiexai/synth-city/pull/2289)
+- UR-F2: each user keeps up to eight live browser Agent Mail actors per admission. Extra actors are retired, and their records are kept. A tab reuses its actor, and credentials are looked up by hash. [#2279](https://github.com/albiexai/synth-city/issues/2279), [#2291](https://github.com/albiexai/synth-city/pull/2291)
+- UR-F3: the anonymous sign-in endpoints are rate-limited, a browser sign-in state completes only once, and device polls that fail or are cancelled no longer stay claimed. [#2280](https://github.com/albiexai/synth-city/issues/2280), [#2288](https://github.com/albiexai/synth-city/pull/2288), [#2297](https://github.com/albiexai/synth-city/issues/2297), [#2300](https://github.com/albiexai/synth-city/pull/2300)
+- UR-F4: with sign-in off, an agent can paste attachments into its own bound session again, an outside tool never bound to a team sees the full roster, and a removed user can be added again. [#2281](https://github.com/albiexai/synth-city/issues/2281), [#2293](https://github.com/albiexai/synth-city/pull/2293)
+- UR-F5: `/clear` keeps the MCP wake session through native hook lifecycle events. [#2282](https://github.com/albiexai/synth-city/issues/2282), [#2294](https://github.com/albiexai/synth-city/pull/2294)
+- UR-F6: installation health no longer degrades on fresh harness results that are only not measurable; failed required observations and stale checks still degrade it. Fixed findings resolve, acknowledgements stay stable and the checks make fewer GitHub reads. [#2283](https://github.com/albiexai/synth-city/issues/2283), [#2298](https://github.com/albiexai/synth-city/pull/2298)
+- UR-F7: a slot keeps its launch mode, the Users page and Sign out stay available after a failed read, and sign-out clears navigation state. [#2284](https://github.com/albiexai/synth-city/issues/2284), [#2287](https://github.com/albiexai/synth-city/pull/2287)
+- UR-F8: the Installation page asks for a Director key after a key refusal and does not go blank when the same credential's auth state refreshes. With a replacement credential, the page waits only while that credential's auth read is pending; the server then decides whether the checks can be read. [#2285](https://github.com/albiexai/synth-city/issues/2285), [#2295](https://github.com/albiexai/synth-city/pull/2295)
+- UR-F9: file downloads revoke their temporary link later so Safari can finish them, the page switcher uses the standard modal size, and team labels are consistent. [#2286](https://github.com/albiexai/synth-city/issues/2286), [#2296](https://github.com/albiexai/synth-city/pull/2296)
+- UR-F10: the obsolete Milestone moves card is removed from Teams → Autonomy. [#2290](https://github.com/albiexai/synth-city/issues/2290), [#2299](https://github.com/albiexai/synth-city/pull/2299)
+
 ## [4.4.4] - 2026-12-05
 
 Albiex Synth City 4.4.4 is a short release that ran alongside planning for 4.5. It makes the campaign retrospectives' numbers right, adds a way to deliver accepted work after its budget runs out, and brings oh-my-pi (omp) in as a harness for isolated trials.
