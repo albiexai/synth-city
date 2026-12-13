@@ -34,8 +34,10 @@ class CampaignListController extends ChangeNotifier {
   CampaignRead? get failed => _failed;
   bool _signInRequired = false;
   bool get signInRequired => _signInRequired;
+  ReadForbidden? _refusal;
+  ReadForbidden? get refusal => _refusal;
   bool _disposed = false;
-  bool get eligible => !_disposed && !_signInRequired;
+  bool get eligible => !_disposed && !_signInRequired && _refusal == null;
   bool get canRefresh => eligible && _pending == null;
   bool get hasMore => _next != null;
 
@@ -44,6 +46,16 @@ class CampaignListController extends ChangeNotifier {
 
   Future<void> loadMore({bool Function()? isVisible}) =>
       _read(CampaignRead.nextPage, isVisible);
+
+  void _clearWindow() {
+    _items.clear();
+    _ids.clear();
+    _loadedPages = 0;
+    _next = null;
+    _total = null;
+    _lastRead = null;
+    _failed = null;
+  }
 
   Future<void> _read(CampaignRead mode, bool Function()? isVisible) async {
     final refresh = mode == CampaignRead.firstPage;
@@ -84,12 +96,8 @@ class CampaignListController extends ChangeNotifier {
           (pages.isEmpty || (refresh && pages.length < _loadedPages)));
 
       // A refresh follows fresh cursors over the entire loaded window. Publish
-      // only a complete window, keeping old rows and cursor on failure/pause.
-      if (refresh) {
-        _items.clear();
-        _ids.clear();
-        _loadedPages = 0;
-      }
+      // only a complete window, keeping old rows on transient failure/pause.
+      if (refresh) _clearWindow();
       for (final page in pages) {
         for (final row in page.items) {
           // A campaign can move between filters during pagination.
@@ -103,16 +111,16 @@ class CampaignListController extends ChangeNotifier {
       _failed = null;
     } on SignInRequired {
       if (!_disposed) {
-        _items.clear();
-        _ids.clear();
-        _next = null;
-        _total = null;
-        _lastRead = null;
-        _failed = null;
+        _clearWindow();
         _signInRequired = true;
       }
       // A late 401 still belongs to the session, even after navigation.
       onSignInRequired();
+    } on ReadForbidden catch (error) {
+      if (!_disposed) {
+        _clearWindow();
+        _refusal = error;
+      }
     } on FactoryReadException {
       if (!_disposed) _failed = mode;
     } finally {

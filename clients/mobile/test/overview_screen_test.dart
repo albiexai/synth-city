@@ -90,6 +90,80 @@ Future<void> switchTo(WidgetTester t, String origin) async {
 
 void main() {
   setUp(mockRecentControllerHistory);
+  testWidgets('401 requires sign-in, not permission or network recovery', (t) async {
+    final transport = _Transport()
+      ..replies.add(() => FactoryResponse(401, '{"detail":{"code":"signin_required"}}'.codeUnits));
+    await open(t, transport);
+    expect(find.text('Sign-in required'), findsOneWidget);
+    expect(find.text('Not allowed'), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+  });
+
+  testWidgets('403 replaces old counts, names the reason and stops polling', (t) async {
+    final transport = _Transport()
+      ..replies.addAll([
+        () => counts(5),
+        () => FactoryResponse(403, '{"detail":{"code":"admin_required"}}'.codeUnits),
+      ]);
+    await open(t, transport);
+    _expectAttention(5);
+    await t.pump(const Duration(seconds: 31));
+    await t.pumpAndSettle();
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.textContaining('admin_required'), findsOneWidget);
+    expect(find.text('Change controller'), findsOneWidget);
+    expect(find.text('Retry'), findsNothing);
+    expect(_tile('attention'), findsNothing);
+    await t.pump(const Duration(minutes: 2));
+    expect(transport.visits, hasLength(2));
+  });
+
+  testWidgets('403 shows a plain string detail code', (t) async {
+    final transport = _Transport()
+      ..replies.add(() => FactoryResponse(403, '{"detail":"not_team_member"}'.codeUnits));
+    await open(t, transport);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.textContaining('Reason: not_team_member'), findsOneWidget);
+  });
+
+  testWidgets('403 does not display free-form string detail', (t) async {
+    final transport = _Transport()
+      ..replies.add(() => FactoryResponse(403, '{"detail":"private message"}'.codeUnits));
+    await open(t, transport);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.textContaining('Reason:'), findsNothing);
+    expect(find.textContaining('private message'), findsNothing);
+  });
+
+  testWidgets('403 without a usable code never displays the raw body', (t) async {
+    final transport = _Transport()
+      ..replies.add(() => FactoryResponse(403, '{"detail":{"code":"unsafe text"}}'.codeUnits));
+    await open(t, transport);
+    expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.textContaining('unsafe'), findsNothing);
+    expect(find.text('Overview unavailable'), findsNothing);
+  });
+
+  testWidgets('campaign refusal leaves permitted Overview counts available', (t) async {
+    final transport = _Transport()
+      ..replies.add(() => counts(5))
+      ..campaignRead = (_) => const FactoryResponse(403, [255]);
+    await open(t, transport);
+    _expectAttention(5);
+    await t.scrollUntilVisible(find.text('Not allowed'), 200);
+    expect(find.text('Campaign progress unavailable'), findsNothing);
+  });
+
+  for (final error in [const SocketException('offline'), HandshakeException()]) {
+    testWidgets('${error.runtimeType} still offers connection recovery', (t) async {
+      final transport = _Transport()..replies.add(() => throw error);
+      await open(t, transport);
+      expect(find.text('Overview unavailable'), findsOneWidget);
+      expect(find.text('Retry'), findsOneWidget);
+      expect(find.text('Not allowed'), findsNothing);
+    });
+  }
+
   for (final leaveTab in [true, false]) {
     testWidgets('interrupted Overview discovery resumes ($leaveTab)', (t) async {
       final page = Completer<FactoryResponse>();

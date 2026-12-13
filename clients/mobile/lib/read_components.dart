@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
+import 'factory_client.dart' show ReadForbidden;
 
 const _radius = BorderRadius.all(Radius.circular(12));
 
@@ -184,6 +185,26 @@ class StatusChip extends StatelessWidget {
       ),
     );
   }
+}
+
+class NotAllowedNotice extends StatelessWidget {
+  const NotAllowedNotice(this.refusal, {this.changeController, super.key});
+
+  final ReadForbidden refusal;
+  final VoidCallback? changeController;
+
+  @override
+  Widget build(BuildContext context) => ReadNotice(
+    icon: Icons.lock_outline,
+    title: 'Not allowed',
+    message: [
+      'You don’t have permission to view this information.',
+      if (refusal.code != null) 'Reason: ${refusal.code}',
+    ].join('\n'),
+    action: changeController == null ? null : 'Change controller',
+    onAction: changeController,
+    primaryAction: true,
+  );
 }
 
 class ReadNotice extends StatelessWidget {

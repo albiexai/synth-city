@@ -328,6 +328,43 @@ void main() {
   });
 
   for (final phase in ['listing', 'grant', 'upgrade']) {
+    test('$phase 403 is a local refusal without renewal', () async {
+      Future<void> refuse(HttpRequest r) {
+        r.response.statusCode = HttpStatus.forbidden;
+        return _Relay.json(r, {
+          'detail': {'code': 'admin_required', 'message': _secret},
+        });
+      }
+
+      switch (phase) {
+        case 'listing':
+          relay.listing = refuse;
+        case 'grant':
+          relay.grant = refuse;
+        case 'upgrade':
+          relay.upgrade = refuse;
+      }
+      await expectLater(
+        watch(),
+        emitsInOrder([
+          emitsError(
+            isA<ReadForbidden>()
+                .having(
+                  (e) => e.code,
+                  'code',
+                  phase == 'upgrade' ? null : 'admin_required',
+                )
+                .having((e) => e.message, 'message', isNot(contains(_secret))),
+          ),
+          emitsDone,
+        ]),
+      );
+      expect(credentialLookups, 0);
+      expect(relay.listings, 1);
+      expect(relay.grants, phase == 'listing' ? 0 : 1);
+      expect(relay.upgrades, phase == 'upgrade' ? 1 : 0);
+    });
+
     test(
       'never follows $phase redirects, including to a second origin',
       () async {
@@ -437,13 +474,9 @@ void main() {
     expect(relay.grants, 1);
   });
 
-  for (final failure in ['control', 'oversize', '4403', 'http']) {
+  for (final failure in ['control', 'oversize', '4403']) {
     test('redacts $failure failure and does not reconnect', () async {
       relay.upgrade = (r) async {
-        if (failure == 'http') {
-          await _Relay.reject(r, 403);
-          return;
-        }
         final ws = await _Relay.accept(r);
         if (failure == 'control')
           ws.add(jsonEncode({'type': 'error', 'message': _secret}));
@@ -456,7 +489,7 @@ void main() {
       await expectLater(
         watch(),
         emitsInOrder([
-          if (failure != 'http') isA<TerminalConnected>(),
+          isA<TerminalConnected>(),
           emitsError(
             isA<TerminalWatchUnavailable>().having(
               (e) => e.message,
