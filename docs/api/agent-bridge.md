@@ -4,7 +4,7 @@ Provider-aware live terminal monitoring for Claude Code, Codex CLI, GitHub Copil
 
 ## Authentication
 
-With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin authority, and reads need no credential. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority#agent-bridge).
+With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin authority. Listing sessions, the preview, and issuing a read-only or attachment ticket need no credential. An interactive ticket needs Admin authority, and the attachment routes, including the attachment list, need a fresh attachment ticket, as the table shows. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority#agent-bridge).
 
 | Route | Access with sign-in off | Access with sign-in on |
 | --- | --- | --- |

@@ -92,7 +92,7 @@ If `sqlite3` is not installed, **stop Synth City first** and copy `backend/synth
 
 ### Upgrading to v4.5
 
-The v4.5 upgrade keeps GitHub sign-in off until an admin configures it, so the factory keeps working as before with the existing operator key. One exception: a request that carries a current Agent Mail session is now refused with `403 director_action_not_via_mail` on Admin and Settings authority routes, even with a valid key. The Agent Mail MCP server never sends the operator key, so agents that use it are not affected. On first start, the upgrade creates the bootstrap admin and makes it a Director of the existing teams. See [Upgrading or turning on sign-in](/guide/users-and-team-directors#upgrading-or-turning-on-sign-in).
+The v4.5 upgrade keeps GitHub sign-in off until an admin configures it, so the factory keeps working as before with the existing operator key. One exception: actions that go through the route-authority check (Admin, Team Director and User actions, and Settings authority writes when a key is configured) refuse a request that carries a current Agent Mail session with `403 director_action_not_via_mail`, even with a valid operator key. Routes that keep a direct operator-key check, such as `GET /api/v1/health/memory-diagnostics`, are not affected. Routes whose authority admits an eligible Mail session keep that path, for example a current MCP session pasting into its own live pane. The Agent Mail MCP server never sends the operator key, so agents that use it are not affected. On first start, the upgrade creates the bootstrap admin and makes it a Director of the existing teams. See [Upgrading or turning on sign-in](/guide/users-and-team-directors#upgrading-or-turning-on-sign-in).
 
 ### What happens automatically on startup
 
