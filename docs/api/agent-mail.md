@@ -219,7 +219,7 @@ POST /api/v1/agent-mail/install/antigravity/apply
 POST /api/v1/agent-mail/install/antigravity/uninstall
 ```
 
-Install and uninstall endpoints mutate real user configuration and create best-effort backups before changes. Every `POST /install/*/apply` and `/uninstall` endpoint requires `{"confirmed": true}` in the JSON request body (`400` otherwise) and requires `X-Synth-City-Operator-Token` whenever `OPERATOR_TOKEN` is configured (`require_mail_director`). `GET /install/status` and `GET /install/snippets` require `X-Synth-City-Operator-Token` in strict mode (`require_mail_install_operator`).
+Install and uninstall endpoints mutate real user configuration and create best-effort backups before changes. Every `POST /install/*/apply` and `/uninstall` endpoint requires `{"confirmed": true}` in the JSON request body (`400` otherwise) and needs Settings authority: with sign-in off, `X-Synth-City-Operator-Token` whenever `OPERATOR_TOKEN` is configured; with sign-in on, a signed-in admin or the emergency key. `GET /install/status` and `GET /install/snippets` are Admin reads: with sign-in off, they require `X-Synth-City-Operator-Token` in strict mode (`require_mail_install_operator`); with sign-in on, they need a signed-in admin or the emergency key.
 
 ## External Local Orchestration
 

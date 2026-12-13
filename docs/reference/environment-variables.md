@@ -51,7 +51,7 @@ See [Installation health](/guide/installation-health) for the layout file and th
 
 ### Shared Factory read admission
 
-These four process-local controls govern the shared cached Factory read projections (`GET /api/v1/factory/overview`, `/work-items`, `/work-items/{item_id}`, `/campaigns`, `/campaigns/{campaign_id}/health`, and `GET /api/v1/agent-teams/presets/{preset_id}/human-actions` when `include_templates=false`). Clients exceeding the token bucket or concurrency limit receive HTTP `429` (`read_budget_exceeded` or `read_pool_busy`) with a `Retry-After` header. Current effective limits are reported under `read_admission` on `GET /health`.
+These four process-local controls govern the shared cached Factory read projections (`GET /api/v1/factory/overview`, `/work-items`, `/work-items/{item_id}`, `/campaigns`, `/campaigns/{campaign_id}/health`, and `GET /api/v1/agent-teams/presets/{preset_id}/human-actions` when `include_templates=false`). Clients exceeding the token bucket or concurrency limit receive HTTP `429` (`read_budget_exceeded` or `read_pool_busy`) with a `Retry-After` header. Current effective limits are reported under `read_admission` on `GET /health` with sign-in off, and on the authenticated `GET /api/v1/health` with sign-in on.
 
 | Variable | Type | Default | Bounds / Notes |
 |---|---|---|---|

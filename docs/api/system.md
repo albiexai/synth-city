@@ -12,7 +12,7 @@ GET /health
 
 Unauthenticated root liveness endpoint (outside `/api/v1`). Deploy tooling and local scripts check `"status": "running"`. It stays public with sign-in on.
 
-With sign-in off, it returns the full body:
+With sign-in off, it returns the full body. The `version` value below is illustrative; the response shows the configured `app_version` setting.
 
 ```json
 {

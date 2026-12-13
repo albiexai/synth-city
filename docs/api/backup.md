@@ -8,7 +8,7 @@ This API archives Claude Code configuration files (and redacted Codex exports) o
 
 ## Authentication and Scope
 
-- **Router guard (`ROUTE_GUARD`):** All write methods (`POST`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Router guard (`ROUTE_GUARD`):** All write methods (`POST`, `DELETE`) need Settings authority. With sign-in off, they require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`, and read methods (`GET`) stay open. With sign-in on, writes need a signed-in admin or the emergency key, and reads need an admin.
 - **Registered projects (`registered_project`):** `GET /api/v1/backup/{backup_id}/plan` and `POST /api/v1/backup/{backup_id}/restore` validate `project_path` against projects registered in Synth City (`403 project_not_registered` otherwise).
 - **Controller home only:** Backups read from and restore to the controller user's home directory (`~/.albiex-synth-city/backups/` and `~/.claude/`); this router does not use `X-Harness-Scope-User`.
 

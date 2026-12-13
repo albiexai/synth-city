@@ -4,7 +4,7 @@ Provider endpoints expose installed agent CLI metadata, capabilities, diagnostic
 
 ## Authentication and Scope
 
-- **Router guard (`ROUTE_GUARD`):** All write methods (`POST`, `DELETE`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Router guard (`ROUTE_GUARD`):** All write methods (`POST`, `DELETE`) need Settings authority. With sign-in off, they require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`, and read methods (`GET`) stay open. With sign-in on, writes need a signed-in admin or the emergency key. `GET /api/v1/providers` and `GET /api/v1/providers/{provider_id}/operations` need a signed-in user, and the other reads need an admin.
 - **Harness scope (`X-Harness-Scope-User`):** `GET /api/v1/providers` and `GET /api/v1/providers/{provider_id}/status` apply `X-Harness-Scope-User` (`apply_harness_scope`, defaulting to `HARNESS_AGENT_USER` when set). Other `/providers/*` routes run in the controller user's environment.
 
 ## Endpoints

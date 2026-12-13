@@ -4,7 +4,7 @@ Manage Claude Code MCP server connections, test connectivity, configure approval
 
 ## Authentication and Scope
 
-- **Router guard (`SCOPED_ROUTE_GUARD`):** All write and action methods (`POST`, `PUT`, `DELETE` — including `/test`, `/test-all`, `/toggle`, `/auth/start`, `/approval-settings`, and `/registry/install`) require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`; read methods (`GET`) stay open.
+- **Router guard (`SCOPED_ROUTE_GUARD`):** All write and action methods (`POST`, `PUT`, `DELETE` — including `/test`, `/test-all`, `/toggle`, `/auth/start`, `/approval-settings`, and `/registry/install`) need Settings authority. With sign-in off, they require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`, and read methods (`GET`) stay open. With sign-in on, writes need a signed-in admin or the emergency key, and reads need an admin.
 - **Harness scope (`X-Harness-Scope-User`):** User-scope MCP config reads and writes follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set).
 
 ## Server Management
