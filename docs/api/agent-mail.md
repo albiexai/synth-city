@@ -192,7 +192,7 @@ POST /api/v1/external/agent-mail/requests/{message_id}/ack
 
 Operator-key actor registration is loopback-only. With sign-in configured, a verified user session can provision its own tab actor through the same endpoint. The server records the user and current admission from the verified session. Repeating a tab key within one admission rotates the existing credential. A different user or a new admission gets a separate actor and separate threads. External send endpoints require the actor's bearer token.
 
-The external members endpoint returns participants from the teams currently bound to the bearer actor as Supervisor. An actor without team bindings receives an empty list.
+The external members endpoint returns participants from the teams currently bound to the bearer actor as Supervisor. With sign-in off, an actor that has never been bound as a Supervisor receives the full legacy roster. With sign-in on, or once an actor has been bound, an actor without current team bindings receives an empty list.
 
 Once the factory records an actor's Supervisor binding, the actor can send messages, context requests, handoffs, replies and broadcasts only within its current bound teams. Removing its last binding ends its ability to send Mail. The upgrade records bindings that are active at migration time. Bindings removed earlier fall outside the backfill.
 

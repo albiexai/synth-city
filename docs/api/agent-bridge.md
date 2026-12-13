@@ -57,7 +57,7 @@ The `mail_*` values are a redacted, per-pane projection. A member is included on
 GET /api/v1/agent-bridge/sessions/{target}/preview
 ```
 
-Returns a captured pane preview.
+Returns a captured pane preview. With sign-in on, an admin or the operator key can preview any discovered session. A member can preview only a session bound to a current slot of a team they direct (`403 admin_required` otherwise). An undiscovered target returns `404 session_not_found`.
 
 ### Get Terminal Token
 
@@ -118,6 +118,8 @@ X-Synth-City-Terminal-Token: {token}
 ```
 
 `submit: true` sends Enter after a short delay. Generated prompt text strips newlines so `submit: false` cannot submit accidentally.
+
+In either sign-in mode, an admin can paste to any target. A current MCP Agent Mail session can paste only into its own live bound pane; any other target returns `403 attachment_target_not_owned`.
 
 When `require_interactive_relay` is `true`, the backend rejects the paste with `409` unless an active websocket relay for that target exists and is currently interactive. The web UI sets this flag so read-only mode is enforced server-side for UI paste actions.
 
