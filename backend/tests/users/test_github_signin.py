@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy import delete, func, select, update
 
 from app.api.v1 import auth_github, auth_github_device
@@ -381,13 +381,58 @@ async def test_mobile_device_start_fixes_the_session_client(device, user_store):
 
 
 @pytest.mark.asyncio
-async def test_device_start_rejects_an_invalid_client_without_echoing_it(device):
+@pytest.mark.parametrize("body", [b'{"client":"synthetic-invalid-client"}', b'synthetic-invalid-json'])
+async def test_device_start_rejects_invalid_input_without_echoing_it(device, body):
     client, provider = device
-    response = await client.post(DEVICE_START, json={"client": "synthetic-invalid-client"})
+    response = await client.post(DEVICE_START, content=body)
     assert refusal(response) == (400, "github_state_invalid")
     assert response.headers["cache-control"] == "no-store"
-    assert "synthetic-invalid-client" not in response.text
+    assert "synthetic-invalid" not in response.text
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_device_start_applies_the_rate_limit_before_reading(monkeypatch):
+    limiter = github_device_signin.SigninStartLimiter(per_minute=0, per_hour=0)
+    monkeypatch.setattr(github_device_signin, "_start_limiter", limiter)
+
+    async def receive():
+        pytest.fail("The rate-limited request must not read the body")
+
+    request = Request({"type": "http", "client": ("192.0.2.1", 123)}, receive)
+    with pytest.raises(HTTPException) as raised:
+        await auth_github_device.start(request, None)
+    assert raised.value.status_code == 429
+    assert raised.value.detail == "too_many_signin_attempts"
+    assert raised.value.headers == {"Cache-Control": "no-store"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("extra_bytes", "status"), [(0, 200), (1, 413)])
+async def test_device_start_caps_streamed_body(device, user_store, monkeypatch, extra_bytes, status):
+    client, provider = device
+    assert auth_github_device._DEVICE_START_MAX_BYTES == 1024
+    limit = 32
+    monkeypatch.setattr(auth_github_device, "_DEVICE_START_MAX_BYTES", limit)
+    payload = b'{"client":"mobile"}'
+
+    async def chunks():
+        yield payload
+        yield b" " * (limit - len(payload) + extra_bytes)
+        if extra_bytes:
+            pytest.fail("The handler must stop receiving at the body limit")
+
+    response = await client.post(DEVICE_START, content=chunks())
+    assert response.status_code == status
+    assert response.headers["cache-control"] == "no-store"
+    async with user_store() as db:
+        stored_client = await db.scalar(select(SigninAttempt.flow))
+    if extra_bytes:
+        assert refusal(response) == (413, "github_state_invalid")
+        assert provider.calls == [] and stored_client is None
+    else:
+        assert provider.calls == [("POST", "/login/device/code")]
+        assert stored_client == "mobile"
 
 
 @pytest.mark.asyncio

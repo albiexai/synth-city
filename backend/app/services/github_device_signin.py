@@ -81,6 +81,10 @@ class SigninStartLimiter:
 _start_limiter = SigninStartLimiter()
 
 
+def check_device_start_rate_limit(address: str) -> None:
+    _start_limiter.acquire(address)
+
+
 @dataclass(frozen=True)
 class DeviceProgress:
     status: Literal["pending", "slow_down"]
@@ -150,8 +154,7 @@ async def _reserve_start(db: AsyncSession, handle_hash: str, client: DeviceClien
         raise SigninError(429, "too_many_signin_attempts")
 
 
-async def start_device_signin(db: AsyncSession, address: str, *, client: DeviceClient = "device") -> dict[str, str | int]:
-    _start_limiter.acquire(address)
+async def start_device_signin(db: AsyncSession, *, client: DeviceClient = "device") -> dict[str, str | int]:
     handle = token_urlsafe(32)
     handle_hash = sha256(handle.encode()).hexdigest()
     await _reserve_start(db, handle_hash, client)
