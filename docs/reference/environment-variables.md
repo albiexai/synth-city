@@ -22,7 +22,7 @@ All 66 `Settings` fields in v4.5 are grouped below.
 | Variable | Type | Default | Notes |
 |---|---|---|---|
 | `APP_NAME` | `str` | `"Albiex Synth City"` | FastAPI title and `name` field on `/health` and fallback `/` |
-| `APP_VERSION` | `str` | `"4.4.4"` | FastAPI version and `version` field on `/health` and fallback `/` |
+| `APP_VERSION` | `str` | `"4.5.0"` | FastAPI version and `version` field on `/health` and fallback `/` |
 | `DEBUG` | `bool` | `false` | Enables SQLAlchemy SQL statement logging (`echo=DEBUG`); bound parameter values stay redacted (`hide_parameters=True`) |
 | `API_V1_PREFIX` | `str` | `"/api/v1"` | URL prefix for all v1 API routes |
 | `CORS_ORIGINS` | `list[str]` | `["http://localhost:5173", "http://127.0.0.1:5173"]` | Allowed CORS origins; also used for `ui` vs `api` audit attribution when checking the browser `Origin` header |

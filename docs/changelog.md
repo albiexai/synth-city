@@ -9,16 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-13
+
+Albiex Synth City 4.5.0 lets more than one person use a factory. People sign in with GitHub, each has a role, and each team has its own Directors. It also adds installation health, so a factory can check its own setup and show how to fix what is wrong.
+
+- **Sign-in is optional.** With sign-in off (the default), a factory works like 4.4.4 with the Director key, with one exception described under Compatibility.
+- **Users, roles and team Directors.** Admins admit GitHub accounts as admins or members. Team actions need a Director of that team. The operator key becomes an audited emergency key.
+- **Installation health** in the web app and as `synth-city doctor`, with findings, fixes and readiness checks before a team starts.
+- **A grouped sidebar** with recent pages and a Ctrl+K page switcher.
+- **Fixes from a full release review** (UR-F1 to UR-F10).
+
+### Compatibility
+
+- With sign-in off, actions that go through the new authority check (Admin, Team Director and User actions, and Settings writes when a key is configured) refuse a request that also carries a current Agent Mail session, with `403 director_action_not_via_mail`, even when the operator key is valid. Agents that use the Agent Mail MCP server never send the key, so they are not affected. Routes with a direct key check are unchanged.
+
 ### Multi-user
 
 - Admins can admit GitHub accounts, manage admins and members, and assign team Directors. The team page identifies the creator and Directors. Guards protect the bootstrap admin, the last admin and the last Director of each team. [#2081](https://github.com/albiexai/synth-city/issues/2081), [#2090](https://github.com/albiexai/synth-city/issues/2090), [#2093](https://github.com/albiexai/synth-city/issues/2093)
 - GitHub browser and device sign-in use revocable sessions and pin the account by GitHub user ID. The emergency operator key can claim or unlink the bootstrap admin. [#2083](https://github.com/albiexai/synth-city/issues/2083), [#2084](https://github.com/albiexai/synth-city/issues/2084), [#2085](https://github.com/albiexai/synth-city/issues/2085), [#2088](https://github.com/albiexai/synth-city/issues/2088)
 - Reads and actions use the current user, role and team assignment. The web app waits for sign-in before protected reads and updates its session and permissions after relevant refusals. Terminal viewing uses discovered sessions and scoped tickets. [#2086](https://github.com/albiexai/synth-city/issues/2086), [#2087](https://github.com/albiexai/synth-city/issues/2087), [#2191](https://github.com/albiexai/synth-city/issues/2191), [#2214](https://github.com/albiexai/synth-city/issues/2214), [#2219](https://github.com/albiexai/synth-city/issues/2219), [#2221](https://github.com/albiexai/synth-city/issues/2221), [#2258](https://github.com/albiexai/synth-city/issues/2258)
-- The docs cover [users and Directors](https://github.com/albiexai/synth-city/blob/release/v4.5/docs/guide/users-and-team-directors.md), [API authority](https://github.com/albiexai/synth-city/blob/release/v4.5/docs/api/v4.5-authority.md), and [refusal codes](https://github.com/albiexai/synth-city/blob/release/v4.5/docs/reference/v4.5-refusals.md). [#2208](https://github.com/albiexai/synth-city/issues/2208), [#2210](https://github.com/albiexai/synth-city/issues/2210)
+- The docs cover [users and Directors](https://github.com/albiexai/synth-city/blob/v4.5.0/docs/guide/users-and-team-directors.md), [API authority](https://github.com/albiexai/synth-city/blob/v4.5.0/docs/api/v4.5-authority.md), and [refusal codes](https://github.com/albiexai/synth-city/blob/v4.5.0/docs/reference/v4.5-refusals.md). [#2208](https://github.com/albiexai/synth-city/issues/2208), [#2210](https://github.com/albiexai/synth-city/issues/2210)
 
 ### Installation health
 
-- Use `synth-city doctor` or the [Installation page guide](https://github.com/albiexai/synth-city/blob/release/v4.5/docs/guide/installation-health.md) to check the machine, repository, harnesses, team, and sign-in setup. Settings in force shows effective settings and flags those that require a restart. [#2068](https://github.com/albiexai/synth-city/issues/2068), [#2069](https://github.com/albiexai/synth-city/issues/2069), [#2070](https://github.com/albiexai/synth-city/issues/2070), [#2072](https://github.com/albiexai/synth-city/issues/2072), [#2074](https://github.com/albiexai/synth-city/issues/2074), [#2075](https://github.com/albiexai/synth-city/issues/2075), [#2209](https://github.com/albiexai/synth-city/issues/2209)
+- Use `synth-city doctor` or the [Installation page guide](https://github.com/albiexai/synth-city/blob/v4.5.0/docs/guide/installation-health.md) to check the machine, repository, harnesses, team, and sign-in setup. Settings in force shows effective settings and flags those that require a restart. [#2068](https://github.com/albiexai/synth-city/issues/2068), [#2069](https://github.com/albiexai/synth-city/issues/2069), [#2070](https://github.com/albiexai/synth-city/issues/2070), [#2072](https://github.com/albiexai/synth-city/issues/2072), [#2074](https://github.com/albiexai/synth-city/issues/2074), [#2075](https://github.com/albiexai/synth-city/issues/2075), [#2209](https://github.com/albiexai/synth-city/issues/2209)
 - Health and activation readiness surface required findings and warnings. Directors can acknowledge eligible warnings with a reason. Admins can preview and run registered fixes, including refreshing checks and rechecking scope readiness. [#2071](https://github.com/albiexai/synth-city/issues/2071), [#2073](https://github.com/albiexai/synth-city/issues/2073), [#2227](https://github.com/albiexai/synth-city/issues/2227), [#2228](https://github.com/albiexai/synth-city/issues/2228), [#2229](https://github.com/albiexai/synth-city/issues/2229), [#2242](https://github.com/albiexai/synth-city/issues/2242)
 
 ### Navigation
@@ -37,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Users page can open the account that already owns a login, and the Directors panel labels a Director's self-removal action. [#2235](https://github.com/albiexai/synth-city/issues/2235), [#2238](https://github.com/albiexai/synth-city/issues/2238), [#2240](https://github.com/albiexai/synth-city/issues/2240)
 - Campaign retrospectives retain incomplete check evidence and correctly aggregate check time and file-change values. [#1581](https://github.com/albiexai/synth-city/issues/1581), [#2113](https://github.com/albiexai/synth-city/issues/2113), [#2114](https://github.com/albiexai/synth-city/issues/2114), [#2115](https://github.com/albiexai/synth-city/issues/2115)
 - A recovery merge's work-remaining block points to the landed source head. [#2024](https://github.com/albiexai/synth-city/issues/2024)
+- Repository label checks follow GitHub's pagination links for repositories with more than 100 labels, so the ready and lane labels are no longer reported as unknown. [#2303](https://github.com/albiexai/synth-city/pull/2303)
 
 ### Fixes from the release review
 
@@ -50,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - UR-F8: the Installation page asks for a Director key after a key refusal and does not go blank when the same credential's auth state refreshes. With a replacement credential, the page waits only while that credential's auth read is pending; the server then decides whether the checks can be read. [#2285](https://github.com/albiexai/synth-city/issues/2285), [#2295](https://github.com/albiexai/synth-city/pull/2295)
 - UR-F9: file downloads revoke their temporary link later so Safari can finish them, the page switcher uses the standard modal size, and team labels are consistent. [#2286](https://github.com/albiexai/synth-city/issues/2286), [#2296](https://github.com/albiexai/synth-city/pull/2296)
 - UR-F10: the obsolete Milestone moves card is removed from Teams → Autonomy. [#2290](https://github.com/albiexai/synth-city/issues/2290), [#2299](https://github.com/albiexai/synth-city/pull/2299)
+
+### Documentation
+
+- The documentation refreshed after 4.4.4 now covers both sign-in modes: every route's authority, the security model, troubleshooting with `synth-city doctor`, the glossary and the settings reference. [#2304](https://github.com/albiexai/synth-city/pull/2304)
 
 ## [4.4.4] - 2026-12-05
 
