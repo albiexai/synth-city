@@ -93,7 +93,6 @@ async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedIte
     response.headers["Cache-Control"] = "no-store"
     item, scope = await context(db, preset_id, item_id)
     principal = route_principal(http_request)
-    scope_id = scope.id
     authorized = False
 
     async def settlement_authority() -> None:
@@ -101,7 +100,7 @@ async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedIte
         if authorized:
             return  # The first fence holds these locks until the settlement commits.
         await serialize_policy_write(db)
-        team_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
+        team_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope.id))
         if team_id != preset_id:
             raise ValueError("end_stopped_item_context_changed")
         await check_recovery_caller(db, http_request, principal, preset_id, allow_admin_without_directorship=True)

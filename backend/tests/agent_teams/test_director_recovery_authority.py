@@ -123,3 +123,40 @@ async def test_end_stopped_settlement_authority_removal(read_client, user_store,
     if revoke.await_count != 1:
         pytest.fail("The inert release boundary was not reached.")
     assert response.status_code == 403
+
+
+async def trace_end_stopped_policy_lock(read_client, user_store, tmp_path, monkeypatch, *, remove_lock=False):
+    trace = []
+    take_policy_lock = factory_maintenance.serialize_policy_write
+    check_caller = factory_maintenance.check_recovery_caller
+
+    async def lock_policy(db):
+        if not remove_lock:
+            await take_policy_lock(db)
+            trace.append("lock")
+
+    async def read_caller(*args, **kwargs):
+        trace.append("read")
+        await check_caller(*args, **kwargs)
+
+    monkeypatch.setattr(factory_maintenance, "serialize_policy_write", lock_policy)
+    monkeypatch.setattr(factory_maintenance, "check_recovery_caller", read_caller)
+    response, revoke = await end_stopped_during_director_removal(read_client, user_store, tmp_path, monkeypatch)
+    if response.status_code != 403 or response.json()["detail"]["code"] != "not_team_director":
+        pytest.fail("The final authority read did not refuse the departing Director.")
+    revoke.assert_not_awaited()
+    if trace.count("read") != 1:
+        pytest.fail("The settlement fence did not re-read the caller exactly once.")
+    return trace
+
+
+async def test_end_stopped_policy_lock_precedes_caller_recheck(read_client, user_store, tmp_path, monkeypatch):
+    assert await trace_end_stopped_policy_lock(read_client, user_store, tmp_path, monkeypatch) == ["lock", "read"]
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="End-stopped must take the policy lock before rechecking the caller.")
+async def test_end_stopped_policy_lock_removal(read_client, user_store, tmp_path, monkeypatch):
+    assert await trace_end_stopped_policy_lock(
+        read_client, user_store, tmp_path, monkeypatch, remove_lock=True,
+    ) == ["lock", "read"]
