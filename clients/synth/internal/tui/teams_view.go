@@ -90,11 +90,11 @@ func (m *model) receiveTeamsRoster(msg teamsResult, now time.Time) tea.Cmd {
 			p.row = i
 		}
 	}
-	return m.readTeamDetail(now)
+	return m.readTeamDetail()
 }
 
 // readTeamDetail reads the highlighted team once. A cached team is not read again until r.
-func (m *model) readTeamDetail(now time.Time) tea.Cmd {
+func (m *model) readTeamDetail() tea.Cmd {
 	p := m.teams
 	if p.reading != nil {
 		p.reading.cancel()
@@ -109,7 +109,7 @@ func (m *model) readTeamDetail(now time.Time) tea.Cmd {
 	client := m.client
 	return func() tea.Msg {
 		d.members, d.membersErr = client.TeamMembers(ctx, d.team)
-		d.summary, d.summaryErr = client.TeamSummary(ctx, d.team, now)
+		d.summary, d.summaryErr = client.TeamSummary(ctx, d.team, time.Now)
 		return teamDetailResult{p, d}
 	}
 }
@@ -130,7 +130,7 @@ func (m *model) receiveTeamDetail(msg teamDetailResult, now time.Time) {
 	p.details[msg.detail.team] = msg.detail
 }
 
-func (m *model) teamsKey(key string, now time.Time) tea.Cmd {
+func (m *model) teamsKey(key string) tea.Cmd {
 	p := m.teams
 	move := func(row int) tea.Cmd {
 		row = max(0, min(row, len(p.roster)-1))
@@ -138,7 +138,7 @@ func (m *model) teamsKey(key string, now time.Time) tea.Cmd {
 			return nil
 		}
 		p.row, p.scroll = row, 0
-		return m.readTeamDetail(now)
+		return m.readTeamDetail()
 	}
 	switch key {
 	case "esc", "T":

@@ -124,7 +124,7 @@ func TestTeamSummaryCampaignAndSupervisor(t *testing.T) {
 		{"another team's summary", `{"preset_id":4}`, nil, true},
 	}
 	for _, tc := range tests {
-		s, err := teamClient(t, map[string]string{teamsPath + "/3/summary": tc.body}).TeamSummary(t.Context(), 3, now)
+		s, err := teamClient(t, map[string]string{teamsPath + "/3/summary": tc.body}).TeamSummary(t.Context(), 3, func() time.Time { return now })
 		if tc.invalid {
 			if !errors.Is(err, ErrSchema) {
 				t.Errorf("%s: err %v, want a schema error", tc.name, err)
@@ -133,7 +133,7 @@ func TestTeamSummaryCampaignAndSupervisor(t *testing.T) {
 			t.Errorf("%s: %+v, %v", tc.name, s, err)
 		}
 	}
-	if _, err := teamClient(t, nil).TeamSummary(t.Context(), 3, now); !errors.Is(err, ErrUnknownTeam) {
+	if _, err := teamClient(t, nil).TeamSummary(t.Context(), 3, func() time.Time { return now }); !errors.Is(err, ErrUnknownTeam) {
 		t.Errorf("unknown team: %v", err)
 	}
 }

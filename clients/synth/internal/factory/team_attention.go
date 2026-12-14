@@ -268,7 +268,7 @@ func teamAttention(data map[string]any, now time.Time) AttentionPreview {
 	})
 	e.rows(data["waiting_input"], func(row map[string]any) {
 		slot := positiveID(row["slot_id"])
-		reason := row["reason"]
+		reason, _ := row["reason"].(string)
 		refusal := reason == "provider_refusal"
 		want := "Waiting for input"
 		if refusal {
@@ -281,7 +281,7 @@ func teamAttention(data map[string]any, now time.Time) AttentionPreview {
 			e.notes["Provider refused a member request"] = true
 			return
 		}
-		wait := map[any]string{"question": "has an unanswered prompt", "sign_in": "is waiting for sign-in", "trust": "is waiting for workspace trust"}[reason]
+		wait := map[string]string{"question": "has an unanswered prompt", "sign_in": "is waiting for sign-in", "trust": "is waiting for workspace trust"}[reason]
 		if wait == "" {
 			reject()
 		}

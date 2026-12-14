@@ -3,8 +3,10 @@ package factory
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -190,4 +192,53 @@ func TestTeamAttentionFollowsAndroidCases(t *testing.T) {
 			t.Errorf("expired window %v", expired.ValidUntil)
 		}
 	})
+}
+
+func TestTeamAttentionNeverCrashesOnUnreadableValues(t *testing.T) {
+	odd := []any{[]any{"x"}, wire{"x": 1}}
+	for _, v := range odd {
+		for name, mutate := range map[string]func(wire){
+			"waiting_input reason": func(w wire) { w["waiting_input"] = []any{wire{"slot_id": 1, "reason": v}} },
+			"action kind":          func(w wire) { w["human_actions"] = []any{actionWire(wire{"kind": v})} },
+			"action state":         func(w wire) { w["human_actions"] = []any{actionWire(wire{"state": v})} },
+			"action source":        func(w wire) { w["human_actions"] = []any{actionWire(wire{"source": v})} },
+			"hold_code":            func(w wire) { w["hold_code"] = v },
+			"attention code":       func(w wire) { w["attention"] = []any{wire{"code": v}} },
+			"next_actors entry":    func(w wire) { w["next_actors"] = []any{v} },
+			"CI reason":            func(w wire) { w["required_ci_unreadable"] = []any{wire{"code": "required_ci_unreadable", "reason": v}} },
+		} {
+			team := teamWire()
+			mutate(team)
+			if previewOf(t, team).Complete {
+				t.Errorf("%s = %v still looks complete", name, v)
+			}
+		}
+	}
+}
+
+func TestTeamSummaryJudgesValidityWhenTheResponseArrives(t *testing.T) {
+	start := attentionNow
+	team := teamWire()
+	// The controller stamps the summary while it handles the request, so the stamp is later than a clock read before the request.
+	team["checked_at"], team["valid_until"] = start.Add(2*time.Second).Format(time.RFC3339), start.Add(17*time.Second).Format(time.RFC3339)
+	team["human_actions"] = []any{actionWire(nil)}
+	body, err := json.Marshal(team)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var responded atomic.Bool
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		responded.Store(true)
+		w.Write(body)
+	})
+	clock := func() time.Time {
+		if responded.Load() {
+			return start.Add(3 * time.Second)
+		}
+		return start
+	}
+	s, err := c.TeamSummary(t.Context(), 8, clock)
+	if err != nil || !s.Attention.Complete || len(s.Attention.Reasons) != 1 || s.Attention.ValidUntil.IsZero() {
+		t.Fatalf("a summary stamped after the read began lost its reasons: %+v, %v", s.Attention, err)
+	}
 }

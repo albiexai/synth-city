@@ -335,8 +335,10 @@ func (c *Client) TeamMembers(ctx context.Context, team int64) ([]TeamMember, err
 }
 
 // TeamSummary reads a team's attention preview, active campaign and Supervisor
-// observation. now is the viewer's clock, used only to judge the summary's validity.
-func (c *Client) TeamSummary(ctx context.Context, team int64, now time.Time) (TeamSummary, error) {
+// observation. clock is the viewer's clock, read after the response arrives and
+// used only to judge the summary's validity: the controller stamps the summary
+// when it handles the request, so a time taken before the request is too early.
+func (c *Client) TeamSummary(ctx context.Context, team int64, clock func() time.Time) (TeamSummary, error) {
 	if team <= 0 {
 		return TeamSummary{}, ErrUnknownTeam
 	}
@@ -353,7 +355,7 @@ func (c *Client) TeamSummary(ctx context.Context, team int64, now time.Time) (Te
 			s.Supervisor = decodeTeamSupervisor(data["supervisor_observation"])
 		}
 		s.Campaign = decodeTeamCampaign(data["campaign"])
-		s.Attention = teamAttention(data, now)
+		s.Attention = teamAttention(data, clock())
 	})
 	return s, err
 }
