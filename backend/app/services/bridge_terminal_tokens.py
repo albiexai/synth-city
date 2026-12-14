@@ -18,12 +18,36 @@ def token_from_protocol_header(value: str) -> str:
 
 
 @dataclass(frozen=True)
+class TicketPrincipal:
+    user_id: int
+    session_id: int | None
+    emergency_key: bool
+
+
+@dataclass(frozen=True)
+class MailTicketPrincipal:
+    member_id: int
+    session_id: int
+    pane_id: str | None
+    pane_pid: int | None
+    pane_proc_start: str | None
+
+
+@dataclass(frozen=True)
+class ActorTicketPrincipal:
+    actor_id: int
+    team_id: int
+
+
+TerminalPrincipal = TicketPrincipal | MailTicketPrincipal | ActorTicketPrincipal
+
+
+@dataclass(frozen=True)
 class TerminalGrant:
     issued_at: float
     target: str
     purpose: TerminalPurpose
-    # A member grant carries its caller's identity for the attach-time team check.
-    member_user_id: int | None = None
+    principal: TerminalPrincipal | None = None
 
 
 class TerminalTokenStore:
@@ -31,7 +55,7 @@ class TerminalTokenStore:
         self._ttl_seconds = ttl_seconds
         self._tokens: dict[str, TerminalGrant] = {}
 
-    def issue(self, target: str, purpose: TerminalPurpose, *, member_user_id: int | None = None) -> str:
+    def issue(self, target: str, purpose: TerminalPurpose, *, principal: TerminalPrincipal | None = None) -> str:
         now = time.monotonic()
         self._tokens = {
             token: grant
@@ -39,7 +63,7 @@ class TerminalTokenStore:
             if now - grant.issued_at <= self._ttl_seconds
         }
         token = secrets.token_urlsafe(32)
-        self._tokens[token] = TerminalGrant(now, target, purpose, member_user_id)
+        self._tokens[token] = TerminalGrant(now, target, purpose, principal)
         return token
 
     def consume_grant(self, token: str, target: str, purpose: TerminalPurpose) -> TerminalGrant | None:

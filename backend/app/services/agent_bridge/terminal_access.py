@@ -14,7 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentPaneBinding, AgentTeamSlot, TeamDirector
 from app.services.agent_bridge import discovery
+from app.services.bridge_terminal_tokens import TicketPrincipal
 from app.services.principal import Principal
+from app.services.user_bootstrap import bootstrap_user_id
 from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 
@@ -47,13 +49,17 @@ def discovered_pane(target: str) -> DiscoveredPane | None:
     return DiscoveredPane(pane_id, pid)
 
 
-async def pane_slot_binding(db: AsyncSession, pane: DiscoveredPane) -> int | None:
-    """The team slot this live pane is bound to, or None when any step is missing, stale or ambiguous."""
+async def pane_start(pane: DiscoveredPane) -> str | None:
     panes = [entry for entry in await asyncio.to_thread(peer_process.list_tmux_panes) if entry.pane_id == pane.pane_id]
     if len(panes) != 1 or panes[0].dead or panes[0].pid != pane.pid:
         return None
-    start = peer_process.live_tmux_pane_start(panes[0])
-    if start is None:
+    return peer_process.live_tmux_pane_start(panes[0])
+
+
+async def pane_slot_binding(db: AsyncSession, pane: DiscoveredPane, expected_start: str | None = None) -> int | None:
+    """The team slot this live pane is bound to, or None when any step is missing, stale or ambiguous."""
+    start = await pane_start(pane)
+    if start is None or (expected_start is not None and expected_start != start):
         return None
     slots = await _bound_slots(db, pane.pid, start)
     return slots[0] if len(slots) == 1 else None
@@ -75,8 +81,10 @@ async def _bound_slots(db: AsyncSession, pid: int, start: str) -> list[int]:
     )).scalars().all())
 
 
-async def _directs_bound_pane(db: AsyncSession, pane: DiscoveredPane, user_id: int) -> bool:
-    slot_id = await pane_slot_binding(db, pane)
+async def _directs_bound_pane(
+    db: AsyncSession, pane: DiscoveredPane, user_id: int, expected_start: str | None = None,
+) -> bool:
+    slot_id = await pane_slot_binding(db, pane, expected_start)
     director_id = await db.scalar(
         select(TeamDirector.user_id)
         .join(AgentTeamSlot, AgentTeamSlot.preset_id == TeamDirector.preset_id)
@@ -85,16 +93,16 @@ async def _directs_bound_pane(db: AsyncSession, pane: DiscoveredPane, user_id: i
     return director_id is not None
 
 
-async def attach_member_authorized(pane: DiscoveredPane, user_id: int) -> bool:
-    """Check current pane authority in a database session closed before starting the relay."""
-    from app import database
+async def user_ticket_principal(db: AsyncSession, identity: Principal | str) -> TicketPrincipal:
+    if identity == "emergency_key":
+        return TicketPrincipal(await bootstrap_user_id(db), None, True)
+    if isinstance(identity, Principal):
+        return TicketPrincipal(identity.user_id, identity.session_id, identity.credential == "emergency_key")
+    raise HTTPException(403, detail={"code": "admin_required"})
 
-    async with database.AsyncSessionLocal() as db:
-        return await _directs_bound_pane(db, pane, user_id)
 
-
-async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: str) -> int | None:
-    """Authorize a sign-in-on ticket and return the member identity to recheck at attach, if applicable."""
+async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: str) -> TicketPrincipal:
+    """Authorize a sign-in-on ticket and retain the user's authenticated identity."""
     # The read gate skips this inline-authority route, so authenticate the caller with the gate's own rules.
     from app.api.v1.read_authority import _authenticate_read
 
@@ -102,11 +110,13 @@ async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: 
     pane = discovered_pane(target)
     if pane is None:
         raise HTTPException(status_code=404, detail="session_not_found")
-    if identity == "emergency_key" or (isinstance(identity, Principal) and identity.role == "admin"):
-        return None
-    if not isinstance(identity, Principal) or not await _directs_bound_pane(db, pane, identity.user_id):
-        raise HTTPException(status_code=403, detail={"code": "admin_required"})
-    return identity.user_id
+    if identity == "emergency_key":
+        return await user_ticket_principal(db, identity)
+    if isinstance(identity, Principal) and (
+        identity.role == "admin" or await _directs_bound_pane(db, pane, identity.user_id)
+    ):
+        return await user_ticket_principal(db, identity)
+    raise HTTPException(status_code=403, detail={"code": "admin_required"})
 
 
 async def require_preview_pane_id(target: str, request: Request) -> str:

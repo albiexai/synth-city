@@ -44,6 +44,11 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def session_is_idle(client: str, last_used_at: datetime, now: datetime) -> bool:
+    idle_minutes = settings.mobile_session_idle_minutes if client == "mobile" else settings.user_session_idle_minutes
+    return last_used_at < now - timedelta(minutes=idle_minutes)
+
+
 async def create_session(
     db: AsyncSession, user_id: int, client: SessionClient, user_agent: str | None,
 ) -> str:
@@ -92,8 +97,7 @@ async def resolve_session_identity(
     if match is None:
         return None
     user, session_id, last_used_at, client = match
-    idle_minutes = settings.mobile_session_idle_minutes if client == "mobile" else settings.user_session_idle_minutes
-    if last_used_at < now - timedelta(minutes=idle_minutes):
+    if session_is_idle(client, last_used_at, now):
         return None
     touch_cutoff = now - _TOUCH_INTERVAL
     if touch and last_used_at <= touch_cutoff:

@@ -62,7 +62,9 @@ class FakeWebSocket:
         if self.fail_send:
             raise RuntimeError("send failed")
 
-    async def close(self):
+    async def close(self, code=1000, reason=""):
+        self.close_code = code
+        self.close_reason = reason
         self.closed = True
         self.client_state = WebSocketState.DISCONNECTED
 
@@ -85,6 +87,34 @@ def fake_relay_io(monkeypatch):
     )
     monkeypatch.setattr(loop, "remove_reader", lambda fd: removed_fds.append(fd))
     return callbacks, removed_fds, processes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_authority_close_uses_4401_and_relay_unregisters(monkeypatch, revoked):
+    from app.services import access_revocation
+    from app.services.bridge_terminal_tokens import TicketPrincipal
+
+    _, _, processes = fake_relay_io(monkeypatch)
+    websocket = FakeWebSocket(disconnect_first=not revoked)
+    relay = pty_relay.PtyRelay("fixture:0.0", principal=TicketPrincipal(1, None, False))
+    allowed = True
+
+    async def current_authority(_conn):
+        return allowed
+
+    monkeypatch.setattr(access_revocation, "connection_allowed", current_authority)
+    task = asyncio.create_task(relay.run(websocket))
+    await asyncio.wait_for(websocket.receive_started.wait(), timeout=1)
+    allowed = False
+    if revoked:
+        assert await access_revocation.recheck() == 1
+    await asyncio.wait_for(task, timeout=1)
+
+    if revoked:
+        assert (websocket.close_code, websocket.close_reason) == (4401, "access_ended")
+    assert processes[0].terminate_calls == 1
+    assert await access_revocation.recheck() == 0
 
 
 def test_parse_control_message_resize():
