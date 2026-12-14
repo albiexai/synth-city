@@ -548,34 +548,7 @@ async def _route(db, monkeypatch, client):
 OPERATOR = {"X-Synth-City-Operator-Token": "synthetic-operator"}
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("case", "code"), [
-    ("accepted", None),
-    ("no operator credential", "operator_token_required"),
-    ("head moved", "revision_review_head_changed"),
-    ("head moved during checks", "revision_review_head_changed"),
-    ("stale verifier", "current_accepted_review_required"),
-    ("review replaced during checks", "current_accepted_review_required"),
-    ("red", "required_checks_not_successful"),
-    ("missing", "required_checks_not_successful"),
-    ("wrong app", "required_checks_not_successful"),
-    ("wrong check head", "required_checks_not_successful"),
-    ("operator HOLD during checks", "operator_hold"),
-    ("draft", "accepted_delivery_pr_ineligible"),
-    ("review hold", "accepted_delivery_pr_ineligible"),
-    ("different base", "accepted_delivery_pr_ineligible"),
-    ("human merge policy", "accepted_delivery_policy_blocked"),
-    ("policy changed during checks", "accepted_delivery_context_changed"),
-    ("no current Leader approval", "accepted_delivery_approval_required"),
-    ("github declined", "accepted_delivery_merge_refused"),
-])
-async def test_operator_delivers_accepted_work_after_the_continuation_budget_is_spent(
-    db, tmp_path, monkeypatch, case, code,
-):
-    from app.api.v1 import factory_maintenance
-    from app.models.database import AgentTeamSlot, GithubMergeAttempt
-    from app.services import github_accepted_delivery_service as accepted_delivery
+async def stopped_accepted_delivery(db, monkeypatch, tmp_path):
     from app.services.github_ci_watch_service import github_ci_watch_service
     from app.services.github_client import github_client
     from app.services.github_head_acceptance_service import record_head_review
@@ -614,6 +587,43 @@ async def test_operator_delivers_accepted_work_after_the_continuation_budget_is_
     review_args = dict(dispatch_nonce=a.item.dispatch_nonce, head_sha=a.head, reviewer_member_id=reviewer.id,
                        summary="Independent exact head review", evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-11")
     review = await record_head_review(db, a.item, verdict="accepted", **review_args)
+    return a, revision, service_client, review, review_args, reviewer_slot
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "code"), [
+    ("accepted", None),
+    ("no operator credential", "operator_token_required"),
+    ("head moved", "revision_review_head_changed"),
+    ("head moved during checks", "revision_review_head_changed"),
+    ("stale verifier", "current_accepted_review_required"),
+    ("review replaced during checks", "current_accepted_review_required"),
+    ("red", "required_checks_not_successful"),
+    ("missing", "required_checks_not_successful"),
+    ("wrong app", "required_checks_not_successful"),
+    ("wrong check head", "required_checks_not_successful"),
+    ("operator HOLD during checks", "operator_hold"),
+    ("draft", "accepted_delivery_pr_ineligible"),
+    ("review hold", "accepted_delivery_pr_ineligible"),
+    ("different base", "accepted_delivery_pr_ineligible"),
+    ("human merge policy", "accepted_delivery_policy_blocked"),
+    ("policy changed during checks", "accepted_delivery_context_changed"),
+    ("no current Leader approval", "accepted_delivery_approval_required"),
+    ("github declined", "accepted_delivery_merge_refused"),
+])
+async def test_operator_delivers_accepted_work_after_the_continuation_budget_is_spent(
+    db, tmp_path, monkeypatch, case, code,
+):
+    from app.api.v1 import factory_maintenance
+    from app.models.database import AgentTeamSlot, GithubMergeAttempt
+    from app.services import github_accepted_delivery_service as accepted_delivery
+    from app.services.github_head_acceptance_service import record_head_review
+    from tests.agent_teams.test_scope_amendments import green_runs
+
+    a, revision, service_client, review, review_args, reviewer_slot = await stopped_accepted_delivery(
+        db, monkeypatch, tmp_path,
+    )
     review_id = review.id
     service_client.check_runs = green_runs(a.head, ["required"])
     moved = "f" * 40
@@ -681,6 +691,78 @@ async def test_operator_delivers_accepted_work_after_the_continuation_budget_is_
         assert await db.scalar(select(GithubMergeAttempt.status)) == "merged"
     else:
         assert a.item.dispatch_status == "escalated" and not deliveries
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_name,merge_policy,refusal", [
+    ("ACCEPTED_DELIVERY", "auto", "accepted_delivery_policy_blocked"),
+    ("RECOVERY_MERGE_DIRECTOR", "human", None),
+    ("RECOVERY_MERGE_SUPERVISOR", "auto", None),
+    ("RECOVERY_MERGE_SUPERVISOR", "human", "recovery_merge_human_policy_supervisor"),
+])
+async def test_delivery_policies_with_autonomy_off(db, tmp_path, monkeypatch, policy_name, merge_policy, refusal):
+    from app.services import github_accepted_delivery_service as delivery
+    from app.services.github_approval_service import GithubApprovalError
+
+    a, *_ = await stopped_accepted_delivery(db, monkeypatch, tmp_path)
+    a.preset.autonomy_enabled = False
+    a.scope.merge_policy = merge_policy
+    await db.commit()
+    policy = getattr(delivery, policy_name)
+    if refusal is None:
+        await delivery._check_authority(db, a.item, a.scope, policy=policy)
+    else:
+        with pytest.raises(GithubApprovalError, match=refusal):
+            await delivery._check_authority(db, a.item, a.scope, policy=policy)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condition,invalid,code", [
+    ("hold", True, "operator_hold"),
+    ("dispatch_status", "pending", "accepted_delivery_item_ineligible"),
+    ("attempt_phase", "diagnostic", "accepted_delivery_item_ineligible"),
+    ("issue_type", "design", "accepted_delivery_item_ineligible"),
+    ("pr_number", None, "accepted_delivery_item_ineligible"),
+    ("dispatch_nonce", None, "accepted_delivery_item_ineligible"),
+    ("dispatch_head_ref", None, "accepted_delivery_item_ineligible"),
+    ("dispatch_base_ref", None, "accepted_delivery_item_ineligible"),
+    ("handoff_state", "offered", "accepted_delivery_item_ineligible"),
+    ("scope", False, "recovery_merge_scope_disabled"),
+    ("pause", "waiting", "observation_pause_active"),
+    ("pause", "paused", "observation_pause_active"),
+    ("approval", "pending", "pending_approval_blocks_settlement"),
+    ("approval_gate", False, "accepted_delivery_approval_required"),
+    ("cap", 1, "auto_merge_cap_reached"),
+])
+async def test_recovery_keeps_other_authority_checks(db, tmp_path, monkeypatch, condition, invalid, code):
+    from datetime import timedelta
+    from app.models.database import AgentTeamSlot, GithubOwnerObservationPause
+    from app.services import github_accepted_delivery_service as delivery
+    from app.services.github_approval_service import GithubApprovalError
+
+    a, *_ = await stopped_accepted_delivery(db, monkeypatch, tmp_path)
+    if condition == "hold":
+        monkeypatch.setattr(delivery, "hold_code", lambda: "hold")
+    elif condition == "scope":
+        a.scope.enabled = invalid
+    elif condition == "pause":
+        db.add(GithubOwnerObservationPause(
+            work_item_id=a.item.id, wait_key="synthetic-wait", authority_sha256="fixture",
+            status=invalid, deadline=datetime.utcnow() + timedelta(minutes=5),
+        ))
+    elif condition == "approval":
+        a.approval.status = invalid
+    elif condition == "approval_gate":
+        (await db.get(AgentTeamSlot, a.leader.team_slot_id)).enabled = invalid
+    elif condition == "cap":
+        a.scope.max_auto_merges_per_day = invalid
+        await _item(db, a.scope, issue_number=2, dispatch_status="merged", auto_merged_at=datetime.utcnow())
+    else:
+        setattr(a.item, condition, invalid)
+    with pytest.raises(GithubApprovalError, match=code):
+        await delivery._check_authority(db, a.item, a.scope, policy=delivery.RECOVERY_MERGE_DIRECTOR)
 
 
 @pytest.mark.invariant

@@ -1,5 +1,6 @@
 """Deliver a stopped implementation PR using the existing merge evidence gates."""
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import select
@@ -21,7 +22,17 @@ from app.services.github_terminal_revision_service import lock_terminal_transiti
 from app.services.github_verification_service import github_verification_service as verification
 
 
-SOURCE = "factory_maintenance.merge_accepted_delivery"
+@dataclass(frozen=True)
+class DeliveryPolicy:
+    require_autonomy: bool
+    require_auto_merge_policy: bool
+    source: str
+
+
+ACCEPTED_DELIVERY = DeliveryPolicy(True, True, "factory_maintenance.merge_accepted_delivery")
+RECOVERY_MERGE_DIRECTOR = DeliveryPolicy(False, False, "recovery_merge.director")
+RECOVERY_MERGE_SUPERVISOR = DeliveryPolicy(False, True, "recovery_merge.supervisor")
+
 ITEM_BINDING = (
     "scope_id", "dispatch_nonce", "dispatch_status", "launch_id", "owner_slot_id", "active_scope_revision",
     "attempt_phase", "pr_number", "dispatch_head_ref", "dispatch_base_ref", "handoff_state", "escalation_reason",
@@ -30,7 +41,7 @@ SCOPE_BINDING = ("preset_id", "repo_owner", "repo_name", "github_auth_mode", "me
 
 
 async def _check_authority(db: AsyncSession, item: GithubWorkItem, scope: TeamGithubScope, *,
-                           claim: bool = False) -> None:
+                           claim: bool = False, policy: DeliveryPolicy = ACCEPTED_DELIVERY) -> None:
     if hold_code():
         raise GithubApprovalError("operator_hold")
     if (item.dispatch_status != "escalated" or item.attempt_phase != "implementation" or item.issue_type != "code"
@@ -39,8 +50,16 @@ async def _check_authority(db: AsyncSession, item: GithubWorkItem, scope: TeamGi
         raise GithubApprovalError("accepted_delivery_item_ineligible")
     team = select(AgentTeamPreset.autonomy_enabled).where(AgentTeamPreset.id == scope.preset_id)
     autonomy = await db.scalar(team.with_for_update() if claim else team)
-    if not autonomy or not scope.enabled or scope.merge_policy != "auto":
+    if autonomy is None or (policy.require_autonomy and not autonomy):
         raise GithubApprovalError("accepted_delivery_policy_blocked")
+    if not scope.enabled:
+        code = ("accepted_delivery_policy_blocked" if policy == ACCEPTED_DELIVERY
+                else "recovery_merge_scope_disabled")
+        raise GithubApprovalError(code)
+    if policy.require_auto_merge_policy and scope.merge_policy != "auto":
+        code = ("accepted_delivery_policy_blocked" if policy == ACCEPTED_DELIVERY
+                else "recovery_merge_human_policy_supervisor")
+        raise GithubApprovalError(code)
     if await db.scalar(select(GithubOwnerObservationPause.id).where(
         GithubOwnerObservationPause.work_item_id == item.id,
         GithubOwnerObservationPause.status.in_(("waiting", "paused")),
@@ -146,10 +165,10 @@ async def merge_accepted_delivery(db: AsyncSession, item: GithubWorkItem, scope:
         if merged is not True:
             raise GithubClientResponseError("GitHub merge response did not confirm an outcome")
         confirmed = True
-        await verification._mark_merged_with_fact(db, item, pull, source=SOURCE)
+        await verification._mark_merged_with_fact(db, item, pull, source=ACCEPTED_DELIVERY.source)
         item.auto_merged_at = datetime.utcnow()
         await audit.record_event(
-            db, event_kind="accepted_delivery_merge", source=SOURCE, occurred_at=datetime.utcnow(), actor=actor,
+            db, event_kind="accepted_delivery_merge", source=ACCEPTED_DELIVERY.source, occurred_at=datetime.utcnow(), actor=actor,
             item_id=item.id, action_outcome="applied", fact_source="github_actions_checks",
             before_values={"dispatch_status": "escalated"},
             after_values={"dispatch_status": "merged", "head_sha": head, "review_id": review_id, "verdict": "accepted"},

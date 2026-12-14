@@ -187,6 +187,8 @@ const operatorErrorMessages: Record<string, string> = {
   browser_actor_not_assignable: 'A browser Agent Mail actor cannot be assigned as a Supervisor.',
   external_actor_send_forbidden: 'This Agent Mail credential cannot send to that destination.',
   installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
+  recovery_merge_scope_disabled: 'Enable this repository scope before using recovery merge.',
+  recovery_merge_human_policy_supervisor: 'A team Director must perform this recovery merge.',
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
 }
 
