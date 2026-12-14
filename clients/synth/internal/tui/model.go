@@ -25,6 +25,7 @@ type screen struct {
 	Total                                  int
 	Selected                               int64
 	Detail                                 *factory.Work
+	DetailAt                               time.Time // when Detail was last read; zero when unknown
 	DetailScroll                           int
 	Inspect, Follow, Frozen, Loading, Help bool
 	Category, Sort, Status, Note           string
@@ -472,6 +473,17 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 			return issueLink(key, work, nil)
 		}
 		return m.readIssue(work)
+	case "P":
+		work := m.selected.work
+		if m.inspect != nil {
+			work = m.inspect.work
+		}
+		url := pullURL(work)
+		if url == "" {
+			m.notice("No pull request for this selection", now)
+			return nil
+		}
+		return openURL(url, nil)
 	case "t":
 		if m.inspect == nil {
 			return m.pickTeam(false)
@@ -775,10 +787,10 @@ func (m *model) screen(now time.Time) screen {
 	if m.inspect != nil {
 		s.Selected, s.DetailScroll = m.inspect.id, m.inspect.scroll
 		if m.inspect.work.ID != 0 {
-			s.Detail = &m.inspect.work
+			s.Detail, s.DetailAt = &m.inspect.work, m.inspect.at
 		}
 	} else if m.selected.work.ID != 0 {
-		s.Detail = &m.selected.work
+		s.Detail, s.DetailAt = &m.selected.work, m.selected.at
 	}
 	if !m.follow && s.Note == "" && s.Selected != 0 && !m.reads[board].lastGood.IsZero() {
 		if _, ok := m.index[s.Selected]; !ok {

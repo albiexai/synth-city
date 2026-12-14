@@ -24,6 +24,7 @@ type projection struct {
 		ID          int64
 		IssueNumber int64   `json:"issue_number"`
 		Priority    int     `json:"dispatch_priority"`
+		PR          int64   `json:"pr_number"`
 		Title       *string `json:"issue_title"`
 		Status      *string `json:"dispatch_status"`
 	}
@@ -62,6 +63,9 @@ func (p projection) work() (Work, error) {
 	}
 	if ref := p.Repository.GitHub; githubissue.ValidRef(ref.Owner, ref.Name, p.Item.IssueNumber) {
 		w.GitHubOwner, w.GitHubRepo, w.IssueNumber = ref.Owner, ref.Name, p.Item.IssueNumber
+		if p.Item.PR > 0 {
+			w.PR = p.Item.PR
+		}
 	}
 	if p.Owner != nil {
 		if p.Owner.Name == nil {

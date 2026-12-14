@@ -1,9 +1,11 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -458,6 +460,9 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	if ref := work.GitHubRef(); ref != "" {
 		add("GitHub", ref, link)
 	}
+	if work.PR > 0 {
+		add("PR", fmt.Sprintf("#%d %s", work.PR, pullURL(*work)), link)
+	}
 	add("State", work.Category, stateStyle(work.Category))
 	if work.Priority != 0 {
 		add("Priority", strconv.Itoa(work.Priority), heading)
@@ -474,9 +479,28 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	add("Team", work.Team, text)
 	add("Repo", work.Repository, text)
 	add("Session", work.Session, text)
+	add("", observedLabel(s.DetailAt, s.Now), quiet)
 	limit := max(0, len(facts)-height)
 	offset := min(max(s.DetailScroll, 0), limit)
 	return append(rows, facts[offset:min(offset+height, len(facts))]...), limit
+}
+
+// observedLabel says how old the last observation of an item is. A missing
+// observation is unknown, never "just now".
+func observedLabel(at, now time.Time) string {
+	if at.IsZero() {
+		return "observed unknown"
+	}
+	d := max(time.Duration(0), now.Sub(at))
+	switch {
+	case d >= 24*time.Hour:
+		return fmt.Sprintf("observed %d d ago", d/(24*time.Hour))
+	case d >= time.Hour:
+		return fmt.Sprintf("observed %d h ago", d/time.Hour)
+	case d >= time.Minute:
+		return fmt.Sprintf("observed %d min ago", d/time.Minute)
+	}
+	return "observed just now"
 }
 
 // maxDetailScroll uses the same wrapping and chrome budgets as the display so
@@ -522,6 +546,7 @@ func keyStrip(s screen, p ink) string {
 		endWidth += len("? help  ")
 	}
 	var hints []string
+	hasPR := s.Detail != nil && s.Detail.PR > 0
 	feedHint := "v hide changes"
 	if s.FeedHidden {
 		feedHint = "v show changes"
@@ -530,9 +555,17 @@ func keyStrip(s screen, p ink) string {
 	case s.Help:
 		hints = []string{"? close", "Esc back"}
 	case s.Follow:
-		hints = []string{"i issue", "m agents", feedHint, "p campaigns", "o browser", "y copy URL", "j/k scroll"}
+		hints = []string{"i issue", "m agents", feedHint, "p campaigns", "o browser", "y copy URL"}
+		if hasPR {
+			hints = append(hints, "P open PR")
+		}
+		hints = append(hints, "j/k scroll")
 	case s.Inspect:
-		hints = []string{"d hide", "i issue", "m agents", feedHint, "p campaigns", "Esc back", "j/k scroll", "o browser", "y copy URL", "a attention"}
+		hints = []string{"d hide", "i issue", "m agents", feedHint, "p campaigns", "Esc back", "j/k scroll", "o browser", "y copy URL"}
+		if hasPR {
+			hints = append(hints, "P open PR")
+		}
+		hints = append(hints, "a attention")
 	default:
 		hints = []string{"Enter details", "n needs you", "i issue", "/ find", "m agents", "S Supervisor", feedHint}
 		if s.CanRecall {
@@ -576,6 +609,7 @@ func helpRows(s screen, p ink) []string {
 	bind("v", "Hide / show observed changes")
 	bind("o", "Open GitHub issue in browser")
 	bind("y", "Copy GitHub issue URL to clipboard")
+	bind("P", "Open the pull request in browser")
 	if !s.Follow {
 		bind("n", "Open Needs you for the current team filter")
 		bind("S", "Observe the team's Supervisor (read-only)")
