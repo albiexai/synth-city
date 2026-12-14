@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import pty
+import pwd
 import re
+import subprocess
 from pathlib import Path
 
 from app.services.installation.engine import CheckContext, Fix
@@ -12,6 +16,30 @@ from . import DEDICATED, MachineCheck, Reading, effective_agent_user, read_comma
 PROC_ROOT = Path("/proc")
 PTRACE_SCOPE = Path("/proc/sys/kernel/yama/ptrace_scope")
 _REQUIRED_CAPS = (1 << 19) | (1 << 2)  # CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH
+
+
+def _probe_wrapper_terminal(controller_user: str, agent_user: str, wrapper: str) -> bool:
+    try:
+        if pwd.getpwnam(controller_user).pw_uid != os.getuid():
+            return False
+        master, slave = pty.openpty()
+        try:
+            terminal = os.fstat(slave)
+            expected = f"agent-tmux-stdin-tty={terminal.st_dev}:{terminal.st_ino}:{terminal.st_rdev}\n"
+            # Give sudo the same controlling terminal and stdio layout as a relay attach.
+            # An old wrapper sees -V first, so tmux exits without contacting a server.
+            result = subprocess.run(
+                ("setsid", "--ctty", "--wait", "--", "sudo", "-n", "-u", agent_user, "--",
+                 wrapper, "-V", "--probe-stdin-tty"),
+                stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=3,
+                env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C", "TERM": "xterm-256color"},
+            )
+        finally:
+            os.close(slave)
+            os.close(master)
+    except (KeyError, OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stderr == expected.encode("ascii")
 
 
 async def _sudo_rule(ctx: CheckContext, *, helper: bool) -> Reading:
@@ -51,9 +79,21 @@ async def _sudo_rule(ctx: CheckContext, *, helper: bool) -> Reading:
     wanted = helper_rule if helper else wrapper
     if wanted not in commands:
         return Reading("fail", "The installation's command-scoped sudo grant is missing")
-    scoped_lines = {line.strip() for line in listing.splitlines()}
-    if not helper and f"Defaults!{wrapper} !use_pty" not in scoped_lines:
-        return Reading("unknown", "The command-scoped sudo terminal setting could not be verified")
+    if not helper:
+        version = await read_command("sudo", "--version")
+        if (version or "").startswith("sudo-rs"):
+            if await asyncio.to_thread(_probe_wrapper_terminal, layout.controller_user, agent_user, wrapper):
+                return Reading("pass", "sudo-rs does not insert a terminal")
+            return Reading(
+                "unknown", "The sudo-rs terminal behavior could not be verified",
+                fix=Fix(kind="info", text=(
+                    "Verify that sudo-rs leaves the terminal connected through the wrapper. "
+                    "Follow the attach-and-resize steps in Checking a setup in docs/features/agent-bridge.md."
+                )),
+            )
+        scoped_lines = {line.strip() for line in listing.splitlines()}
+        if f"Defaults!{wrapper} !use_pty" not in scoped_lines:
+            return Reading("unknown", "The command-scoped sudo terminal setting could not be verified")
     return Reading("pass", "The command-scoped sudo grant is present")
 
 

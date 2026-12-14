@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,6 +53,21 @@ def test_default_uses_live_socket_and_sanitized_environment(monkeypatch):
     _module, calls, code = _run(monkeypatch, ["list-sessions"])
     assert code == 0
     assert calls == [("/usr/bin/tmux", ["tmux", "-S", LIVE_SOCKET, "list-sessions"], {"SANITIZED": "yes"})]
+
+
+@pytest.mark.parametrize("has_terminal", [True, False])
+def test_stdin_terminal_probe_reports_identity_without_contacting_tmux(monkeypatch, capsys, has_terminal):
+    module, calls = _load(monkeypatch)
+    monkeypatch.setattr(module, "os", SimpleNamespace(
+        isatty=lambda fd: fd == 0 and has_terminal,
+        fstat=lambda fd: SimpleNamespace(st_dev=31, st_ino=4, st_rdev=34818) if fd == 0 else None,
+    ))
+
+    assert module.main(["-V", "--probe-stdin-tty"]) == (0 if has_terminal else 1)
+    assert calls == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ("agent-tmux-stdin-tty=31:4:34818\n" if has_terminal else "")
 
 
 def test_team_spawn_marks_the_client_path_it_passes_to_tmux(monkeypatch, capsys):

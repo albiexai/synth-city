@@ -1,4 +1,7 @@
+import os
+import pty
 import sqlite3
+import subprocess
 from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -74,8 +77,11 @@ async def test_tmux_sudo_listing_requires_the_scoped_rule(machine, monkeypatch, 
     wrapper = machine.layout.layout.install_root / "libexec/agent-tmux"
 
     async def listing(*argv):
+        if argv == ("sudo", "--version"):
+            assert not extra_rule
+            return "Sudo version 1.9.15p5\n"
         assert argv == ("sudo", "-n", "-l")
-        defaults = f"    Defaults!{wrapper} !use_pty\n" if scoped_default else ""
+        defaults = f"Runas and Command-specific defaults:\n    Defaults!{wrapper} !use_pty\n" if scoped_default else ""
         return (
             f"Matching Defaults entries:\n{defaults}"
             f"User controller may run the following commands:\n    (agent) NOPASSWD: {wrapper}\n"
@@ -85,6 +91,56 @@ async def test_tmux_sudo_listing_requires_the_scoped_rule(machine, monkeypatch, 
     monkeypatch.setattr(permissions, "read_command", listing)
     result = await check(machine, "permissions.agent_tmux_sudoers")
     assert result.state == state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["matches", "different-tty", "no-proof", "refused", "unavailable", "wrong-user"])
+async def test_sudo_rs_requires_wrapper_terminal_proof(machine, monkeypatch, outcome):
+    wrapper = machine.layout.layout.install_root / "libexec/agent-tmux"
+    monkeypatch.setattr(settings, "team_workspace_trust_helper_enabled", False)
+
+    async def read(*argv):
+        if argv == ("sudo", "--version"):
+            return "sudo-rs 0.2.13\n"
+        assert argv == ("sudo", "-n", "-l")
+        return f"User controller may run the following commands:\n    (agent) NOPASSWD: {wrapper}\n"
+
+    def account(user):
+        assert user == "controller"
+        return SimpleNamespace(pw_uid=os.getuid() + (outcome == "wrong-user"))
+
+    def run(argv, *, stdin, stdout, stderr, timeout, env):
+        if outcome == "wrong-user":
+            pytest.fail("The probe must start as the configured controller.")
+        assert argv == ("setsid", "--ctty", "--wait", "--", "sudo", "-n", "-u", "agent", "--",
+                        str(wrapper), "-V", "--probe-stdin-tty")
+        assert stdin == stdout and os.isatty(stdin) and stderr == subprocess.PIPE
+        if outcome == "unavailable":
+            raise FileNotFoundError("setsid")
+        terminal = os.fstat(stdin)
+        if outcome == "different-tty":
+            master, slave = pty.openpty()
+            try:
+                terminal = os.fstat(slave)
+            finally:
+                os.close(slave)
+                os.close(master)
+        proof = f"agent-tmux-stdin-tty={terminal.st_dev}:{terminal.st_ino}:{terminal.st_rdev}\n".encode("ascii")
+        return SimpleNamespace(returncode=int(outcome == "refused"), stderr=b"" if outcome == "no-proof" else proof)
+
+    monkeypatch.setattr(permissions, "read_command", read)
+    monkeypatch.setattr(permissions.pwd, "getpwnam", account)
+    monkeypatch.setattr(permissions.subprocess, "run", run)
+    result = await check(machine, "permissions.agent_tmux_sudoers")
+
+    if outcome == "matches":
+        assert result.state == "pass"
+        assert result.summary == "sudo-rs does not insert a terminal"
+    else:
+        assert result.state == "unknown"
+        assert result.fix.kind == "info"
+        assert "sudo-rs" in result.fix.text
+        assert "Checking a setup" in result.fix.text and "docs/features/agent-bridge.md" in result.fix.text
 
 
 @pytest.mark.asyncio
