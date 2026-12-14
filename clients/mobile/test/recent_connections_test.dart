@@ -29,6 +29,7 @@ class _Transport implements FactoryTransport {
   String? offline;
   bool enabled = true, deviceFlow = true;
   Completer<FactoryResponse>? pendingMe;
+  Completer<FactoryResponse>? pendingSignOut;
   Completer<FactoryResponse>? lateName;
   Completer<FactoryResponse>? lateOverview;
 
@@ -51,10 +52,13 @@ class _Transport implements FactoryTransport {
       isTrue,
       reason: 'Wrong credential on ${uri.path}',
     );
+    if (uri.path == AuthPost.signOut.path) {
+      expect(post, isEmpty);
+      return pendingSignOut?.future ?? const FactoryResponse(204, []);
+    }
     if (uri.path == refuse) return const FactoryResponse(401, []);
     return switch (uri.path) {
       '/health' => ok({'status': 'running'}),
-      '/api/v1/auth/sign-out' => const FactoryResponse(204, []),
       _status => ok({
         'instance_id': _id,
         'signin_enabled': enabled,
@@ -323,18 +327,28 @@ void main() {
           AuthPost.start.path,
           AuthPost.poll.path,
           _me,
+          AuthPost.signOut.path,
         ]);
+        expect(wire.visits.map((uri) => uri.origin).toSet(), {_first});
       },
     );
   }
 
   testWidgets(
-    'restored identity mismatch deletes the session before any overview',
+    'restored mismatch signs out the saved session before local deletion',
     (t) async {
       wire.instanceId = _otherId;
+      wire.pendingSignOut = Completer();
       await start(t);
       expect(wire.stored.keys, [_second]);
-      expect(paths(), [_status, _me]);
+      expect(paths(), [_status, _me, AuthPost.signOut.path]);
+      expect(wire.visits.map((uri) => uri.origin).toSet(), {_first});
+      expect(
+        find.text('This is not the factory the code described'),
+        findsOneWidget,
+      );
+      wire.pendingSignOut!.completeError(const SocketException('offline'));
+      await t.pumpAndSettle();
       expect(
         find.text('This is not the factory the code described'),
         findsOneWidget,
