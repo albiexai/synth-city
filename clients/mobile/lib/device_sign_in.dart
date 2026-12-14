@@ -428,7 +428,7 @@ class _DeviceSignInState extends State<DeviceSignIn>
                     const SizedBox(height: 8),
                     TextButton(
                       onPressed: _confirming ? null : widget.changeController,
-                      child: const Text('Change controller'),
+                      child: const Text('Factories'),
                     ),
                   ],
                 ),

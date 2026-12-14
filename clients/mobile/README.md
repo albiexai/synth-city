@@ -4,7 +4,7 @@ Android-first Flutter app for read-only factory work, teams, campaign progress a
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
-Choose **Change controller**, check the full HTTPS address and tap **Connect**. Confirm that address again when you tap **Sign in**. Open `https://github.com/login/device` and enter only the code on your phone. Return to Synth City to finish. Polling pauses while GitHub is in front; if you close the app, start again. The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.
+Choose **Factories → Add factory**, check the full HTTPS address and tap **Connect**. Confirm that address again when you tap **Sign in**. Open `https://github.com/login/device` and enter only the code on your phone. Return to Synth City to finish. Polling pauses while GitHub is in front; if you close the app, start again. The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.
 
 ## Run on an Android emulator
 
@@ -29,11 +29,11 @@ flutter run -d "$EMULATOR"
 
 The default address is `http://127.0.0.1:18765`. The reverse mapping lets the app use its own loopback; **do not** expose the controller on your LAN or broaden Android's cleartext policy. Debug HTTP is limited to `127.0.0.1`. For any other host use HTTPS with a trusted certificate.
 
-Use **More options → Change controller** to enter an address. Only the debug emulator’s loopback controller can be used anonymously. The app remembers up to eight recent addresses, most recent first. Tap a shortcut, check its full address, then tap **Connect**. Forget a shortcut to remove it. No observations are saved.
+Use **More options → Factories** from any tab. With two or more saved factories the app starts here; with one, it opens that factory directly. With none, enter an address (debug builds open the default loopback controller). Only debug loopback can be used anonymously. The list remembers up to eight addresses, most recent first. Tap a row to open its tabs.
 
-Each factory has its own read-only session, encrypted using Android Keystore on an unlocked Android 9+ device. Shortcuts and sessions are excluded from backup and transfer. Forgetting a shortcut or replacing the oldest shortcut removes its associated session first. Changing an address never transfers a session. The app does not follow redirects or save GitHub credentials.
+While visible, the list checks one factory at a time. It checks reachability first, then reads **Needs you** and **In review** from Overview only with that factory’s session. The list waits independently for each factory’s rate limit. A network failure is not a sign-out. A `401` clears only the affected session. The list saves identity, address, sign-in state and timestamps, not work counts.
 
-On launch, the app opens the most recent address and verifies any saved session. With no saved factory, use **Change controller** (debug builds open the default loopback address). If the selected controller is unreachable, the app never tries other factories automatically. A `401` clears only that factory’s session. Switching factories discards the previous factory’s observations.
+Each factory has its own read-only session, encrypted using Android Keystore on an unlocked Android 9+ device. Factories and sessions are excluded from backup and transfer. **Remove** asks for confirmation. Removal and replacement of the oldest entry both try to sign out at that address before deleting the local session and entry. If the request fails, local removal still proceeds; the remote session may remain valid until revoked or expired. Switching factories discards the previous factory’s observations. Changing an address never transfers a session.
 
 The bottom bar opens **Overview**, **Work**, **Teams** and **Campaigns**. Switching destinations keeps your place. Android Back returns from detail to its list, then from a root tab to Overview. Only the screen in front refreshes: on opening, then 30 seconds after its previous refresh completes. Pull down for an earlier read, or tap **Refresh** in the Overview toolbar. On narrower layouts, at larger text sizes, and on other tabs, use **More options → Refresh**. A menu, dialog, another screen, or putting the app in the background pauses automatic reads. Returning to a screen refreshes it once if due; missed intervals do not queue up. **More options → About** shows the app version and connected controller.
 
@@ -69,7 +69,7 @@ On a **finished** card, choose **View retrospective** to read the stored pace su
 
 A `429` pauses reads across **all** screens for that factory, including manual refresh. The app waits for `Retry-After` (one minute if missing or invalid), up to one hour per refusal. Only the visible screen retries. Other factories have independent waits. The device sign-in poll has its own interval and handles slow-down responses independently.
 
-To exercise sign-in on an unlocked, clean emulator, start the isolated instance above with `E2E_SIGNIN=1`. From `clients/mobile`, run `EMULATOR="$EMULATOR" bash tool/test_disposable_signin.sh`. The test driver approves a synthetic account with the instance’s fake provider, verifies Overview after a restart, and forgets the session. It never opens GitHub.
+To exercise the list with a clean, unlocked emulator, start two isolated instances as above, both with `E2E_SIGNIN=1`, one on `E2E_PORT=18765` and the other on `E2E_PORT=18766`. From `clients/mobile`, run `EMULATOR="$EMULATOR" bash tool/test_disposable_signin.sh` (`E2E_PORT` and `E2E_SECOND_PORT` override the host ports). The test approves synthetic accounts using the fixtures’ fake providers, checks both startup paths and counts, switches factories and removes them. It never opens GitHub.
 
 ## Verify
 

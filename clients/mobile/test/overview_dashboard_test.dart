@@ -710,7 +710,7 @@ void main() {
     await controller.refresh();
     await t.pump();
     expect(find.text('Sign-in required'), findsOneWidget);
-    expect(find.widgetWithText(FilledButton, 'Change controller'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, 'Factories'), findsOneWidget);
     expect(find.text('Retry'), findsNothing);
     expect(_tile('total'), findsNothing);
   });

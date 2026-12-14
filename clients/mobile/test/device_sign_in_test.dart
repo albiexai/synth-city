@@ -101,7 +101,7 @@ void main() {
       expect(find.text(fakeCode), findsNothing);
       expect(find.text('Cancel'), findsNothing);
       expect(find.text('Checking factory'), findsOneWidget);
-      await _tap(t, 'Change controller');
+      await _tap(t, 'Factories');
       expect(changes, 0);
       await _advance(t, 60);
       expect(transport.polls, 1);
@@ -373,7 +373,7 @@ void main() {
       },
     );
     await _tap(t, 'Sign in');
-    await _tap(t, 'Change controller');
+    await _tap(t, 'Factories');
     await _advance(t, 20);
     expect(transport.polls, 0);
     Navigator.pop(t.element(find.byType(AlertDialog)));

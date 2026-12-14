@@ -81,7 +81,9 @@ Future<void> open(WidgetTester t, _Transport transport) async {
 }
 
 Future<void> switchTo(WidgetTester t, String origin) async {
-  await chooseOverflow(t, 'Change controller');
+  await chooseOverflow(t, 'Factories');
+  await t.pumpAndSettle();
+  await t.tap(find.byTooltip('Add factory'));
   await t.pumpAndSettle();
   await t.enterText(find.byType(TextField), origin);
   await t.tap(find.text('Connect'));
@@ -111,7 +113,7 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Not allowed'), findsOneWidget);
     expect(find.textContaining('admin_required'), findsOneWidget);
-    expect(find.text('Change controller'), findsOneWidget);
+    expect(find.text('Factories'), findsOneWidget);
     expect(find.text('Retry'), findsNothing);
     expect(_tile('attention'), findsNothing);
     await t.pump(const Duration(minutes: 2));
@@ -380,7 +382,9 @@ void main() {
       expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
       expect(find.text('Overview unavailable'), findsNothing);
       await expectRefreshDisabled(t);
-      await chooseOverflow(t, 'Change controller');
+      await chooseOverflow(t, 'Factories');
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('Add factory'));
       await t.pumpAndSettle();
       expect(find.byType(TextField), findsOneWidget);
       await t.enterText(find.byType(TextField), 'http://127.0.0.1:18767');

@@ -182,7 +182,7 @@ class OverviewDashboard extends StatelessWidget {
                         title: 'Sign-in required',
                         message:
                             'Check the factory address to sign in with GitHub.',
-                        action: checkSignIn == null ? 'Change controller' : 'Check sign-in',
+                        action: checkSignIn == null ? 'Factories' : 'Check sign-in',
                         onAction: checkSignIn ?? changeController,
                         primaryAction: true,
                       ),

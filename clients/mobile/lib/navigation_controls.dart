@@ -76,7 +76,7 @@ class ReadOverflow extends StatelessWidget {
         if (shell != null) ...[
           const PopupMenuItem(
             value: _Action.controller,
-            child: Text('Change controller'),
+            child: Text('Factories'),
           ),
           const PopupMenuItem(value: _Action.about, child: Text('About')),
         ],
