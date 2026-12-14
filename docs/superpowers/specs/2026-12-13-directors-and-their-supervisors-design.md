@@ -1,6 +1,6 @@
 # Directors and their Supervisors: v4.6 and v4.7
 
-**Status:** revision 3, for the Director's approval, 2026-12-14. Reviewed by a builder check (answers in Decisions and Known limits) and by two independent reviews; their findings were checked against the code and are addressed in revisions 2 and 3 (decisions 8–12). Where this design and the multi-user factory design disagree (for example, the factory Supervisor running checkpoints or upgrades, or a Director binding the factory actor directly), this design supersedes it. Builds on [the multi-user factory design](2026-12-04-multi-user-factory-design.md) (steps 1–3 shipped in v4.5.0) and the [TUI Supervisor screen and launcher plan](../../plans/tui-supervisor-screen-and-launcher.md) (#1943).
+**Status:** revision 4, approved by the Director 2026-12-14 (revision 4 adds decisions 13–14 from the plan simplification review). Reviewed by a builder check (answers in Decisions and Known limits) and by two independent reviews; their findings were checked against the code and are addressed in revisions 2 and 3 (decisions 8–12). Where this design and the multi-user factory design disagree (for example, the factory Supervisor running checkpoints or upgrades, or a Director binding the factory actor directly), this design supersedes it. Builds on [the multi-user factory design](2026-12-04-multi-user-factory-design.md) (steps 1–3 shipped in v4.5.0) and the [TUI Supervisor screen and launcher plan](../../plans/tui-supervisor-screen-and-launcher.md) (#1943).
 
 ## Intent
 
@@ -70,19 +70,19 @@ Each person directs teams and works with **their own Supervisor** the way the Di
 | | Supervisor in tmux (chosen) | Sandboxed runner (later) |
 |---|---|---|
 | Reuses | the team launch machinery: provider launch contracts (Claude Code subscription, Bedrock, Codex), plain-then-resume, Mail shims, pane discovery, the terminal relay, bridge attachments | the per-run unit, PTY owner and reservation |
-| Missing | user ownership, a confined input path (#2160), a short-lived grant | network policy, harness login in the sandbox, a live input and output stream, a WebSocket relay, attachments |
+| Missing | user ownership, a confined input path (#2160), the scoped grant | network policy, harness login in the sandbox, a live input and output stream, a WebSocket relay, attachments |
 | Isolation | shares the agent account with the builders (accepted by the multi-user trust model) | a dynamic user per run |
 
 **How it runs:**
 - **A Supervisor session per Supervisor actor**, in its own tmux session on the agent tmux server, started under the agent account through the same provider launch path as team members. It is not a slot of one team: one Supervisor may serve several of its user's teams.
 - **A binding of the pane to its Supervisor:** actor, owning user, pane id, pane PID and process start time, recorded at launch. Every attach and every write checks the live binding; a reused pane id after a restart is refused.
 - **Working directory:** a writable checkout per Supervisor under the agent account, with GitHub access through the factory's GitHub identity, as team agents in token mode have today (decision 5). The per-lease credential helper is not used: it needs a work item lease and App mode. No personal login.
-- **Mail and the grant:** the Supervisor's Mail session and its grant token are bound to its pane, as team members' Mail sessions are bound to their slot. A token reaches the harness through a credential helper or a run-private file removed at stop, never an environment variable or argv, and expires; restarting the Supervisor rebinds.
+- **Mail and the grant:** the Supervisor is identified **per request** by its pane, as `/agent-teams/git-credential` identifies a builder: a loopback connection whose calling process belongs to the Supervisor's recorded pane (PID, process start time and boot id). Its Mail and its scoped grant follow from that identity. There is no Supervisor token to store, pass or leak (decision 14).
 - **Questions:** unlike unattended members, a Supervisor may ask its owner a question in its terminal. The Supervisor page and the TUI show **Waiting for input** when a known prompt signature appears (#1943 L4); nothing answers it automatically.
 - **Duplicate runs:** one live Supervisor session per actor. Launch refuses while another is live, and while an external Supervisor for the same actor checked in recently unless the owner confirms they stopped it (#1943 L1).
 - **Lifecycle guarantees** (#1943's launcher requirements, carried over to tmux):
   - **Launch exactly once:** a launch is a reservation committed before the tmux session starts; a retried or concurrent launch for the same actor finds the reservation and refuses.
-  - **Crash cleanup:** a reservation whose pane is gone, or whose pane PID and start time no longer match, is released by the reconciler and audited; the grant token and run-private files go with it.
+  - **Crash cleanup:** a reservation whose pane is gone, or whose pane PID and start time no longer match, is released by the reconciler and audited; its pane identity stops working at once.
   - **Stop only what is proven:** stop and restart act on a pane only while its recorded PID and process start time still match. Otherwise they refuse and report.
   - **Two Supervisors at once:** a managed session and an external check-in for the same actor within the check-in window raise an operations finding; nothing is stopped automatically.
   - **Upgrades:** a factory upgrade or restart keeps Supervisor sessions running like team panes; after it, the reconciler re-verifies every binding before any attach or write is allowed.
@@ -108,6 +108,11 @@ Revision 3 (Director, 2026-12-14, after the second review):
 11. **The factory Supervisor acts only on teams its admin directs** (and that have no Supervisor of their own). An admin who wants it to cover a team adds themselves as that team's Director first, as today's routes already expect. Admins gain no new authority.
 12. **On teams that merge by hand** (`merge_policy = human`), the recovery merge is the Director's only. A Supervisor's recovery merge there is refused.
 
+Revision 4 (Director, 2026-12-14, after the plan simplification review):
+
+13. **The recovery merge checks the merge commit's parents only.** GitHub's merge API merges the exact accepted head and cannot add edits, so a full tree comparison would only re-check GitHub. The route records the merge commit and checks that its second parent is the accepted head.
+14. **No grant token.** A Supervisor's calls are identified per request by its pane (loopback plus the calling process's pane identity, re-checked on every request), as git credentials are today. Stopping, losing or replacing the pane ends its authority at once.
+
 ## Known limits (accepted for 4.6 and 4.7)
 
 - **Shared agent account.** Every Supervisor and builder runs as the same OS user. A Supervisor's harness can run shell commands, so a determined user could, through their own Supervisor, send keys to builders' panes or another user's Supervisor, or read another Supervisor's run-private files while they exist. The factory's own terminal paths are strict; the shell is not. Accepted for factories shared by family and co-founders. Fix: the locked-down Supervisor (5.0+).
@@ -122,16 +127,16 @@ Revision 3 (Director, 2026-12-14, after the second review):
 - **Creating an owned actor:** launching a Supervisor creates (or reuses) the user's own actor. An admin may assign an unowned actor to a user. Nobody can claim an actor that is owned or bound to another user's team.
 - **Upgrade:** ownership is assigned only where it is unambiguous. On a factory with one user, bound actors become that user's. Otherwise an actor bound only to teams whose Directors are exactly one user becomes that user's. Every other bound actor stays unowned and keeps working as an external Supervisor (Mail only, no grant), and the Supervisor page lists it for an admin to assign. Nothing is assigned to the first admin by default.
 - **External Supervisors** (run outside the factory, like today's) keep Mail. The grant is issued only to Supervisor sessions the factory launched, and the emergency key is for humans only (decision 9).
-- **The factory Supervisor** is owned by the admin who binds it. It is the admin's delegate, stored as a factory-level binding (multi-user design, decision 4). It acts on a team only if that team has no Supervisor bound **and its admin is a Director of that team** (decision 11). One rule, **the effective Supervisor of a team** (the team's own; else the factory Supervisor if its admin directs the team; else none), is used everywhere: escalations, the Supervisor inbox and threads, sends, the operations-health notice, the grant's checks, Mail shim reads (`read_authority.py`), and the other sites that read `supervisor_actor_id` today (`github_verification_service.py`, `agent_activity_service.py`, `opencode_input_wait.py`, `installation/checks/scopes.py`); the builder lists every such site in item 2. With none, escalations become an operations finding.
+- **The factory Supervisor** is owned by the admin who binds it. It is the admin's delegate, stored as a factory-level binding (multi-user design, decision 4) and written as an ordinary binding, marked as the factory's, onto each uncovered team its admin directs; it is re-synced whenever bindings, Directors or the admin's role change. It acts on a team only if that team has no Supervisor bound **and its admin is a Director of that team** (decision 11). One rule, **the effective Supervisor of a team** (the team's own; else the factory Supervisor if its admin directs the team; else none), is used everywhere: escalations, the Supervisor inbox and threads, sends, the operations-health notice, the grant's checks, Mail shim reads (`read_authority.py`), and the other sites that read `supervisor_actor_id` today (`github_verification_service.py`, `agent_activity_service.py`, `opencode_input_wait.py`, `installation/checks/scopes.py`); the builder lists every such site in item 2. With none, escalations become an operations finding.
 - **Supervisor Mail authority stays per actor**, not per Mail session: a Mail session carries one `team_preset_id`, while a Supervisor serves several teams.
-- **Revocation is immediate.** These events end access at once, including live terminal connections, unused tickets, grant tokens and Slack links, and each is audited:
+- **Revocation is immediate.** These events end access at once, including live terminal connections, unused tickets and Slack links, and each is audited:
   - the user loses the Director role on a team: that team leaves their Supervisor (the binding is cleared), and their watch connections to Supervisors of that team close;
   - the user is removed: their Supervisor is stopped and unbound everywhere (removal of a team's last Director stays refused, as today);
   - the user signs out, or their browser or device session is revoked or expires: every connection opened with that session closes;
   - an admin is demoted to member: their admin watch connections close, and their factory Supervisor loses any team they do not direct;
   - a team is rebound to another Supervisor: watchers who could see the old Supervisor only through that team are disconnected;
-  - a Supervisor actor's credential is revoked or rotated: its grant token is revoked and its Mail session ends;
-  - a Supervisor is stopped or its pane binding fails verification: its grant token is revoked.
+  - a Supervisor actor's credential is revoked: its pane identity no longer acts for it;
+  - a Supervisor is stopped or its pane binding fails verification: its pane identity stops working.
   **Mechanism:** every terminal connection and ticket records the user and session that opened it (admin tickets included; today they carry no user). A per-connection registry lets each trigger close the affected connections. Every attach, write and grant call also re-checks the live binding, role and session.
 - Supervisor Mail to teams the user does not direct is refused (#1965).
 
@@ -142,7 +147,7 @@ Revision 3 (Director, 2026-12-14, after the second review):
 - a named allowlist of writes: end-stopped (the factory-maintenance route `POST /agent-teams/presets/{preset_id}/work-items/{item_id}/end-stopped`, admin-only today), the work item disposition `PUT` (already Director or agent), retry, dispatch pause and resume, snapshot recompute, and a **recovery merge route that checks the evidence itself** (exact-head acceptance and green required checks) and records it;
 - **the factory Supervisor's grant** covers the team allowlist on teams without their own Supervisor that its admin directs (decision 11). Admin-only factory actions (checkpoints, upgrades, settings) stay with admins;
 - everything else stays Director-only: settings, roster, models, budget, campaign start and finish, releases, credentials.
-- The grant is **short-lived**: the Supervisor's session fetches a token bound to its pane binding through a factory credential helper. Never an environment variable, a file outside the run, or a log.
+- **No token:** the grant attaches to the Supervisor's pane identity, checked on every request (decision 14). Nothing to put in an environment variable, a file or a log.
 
 **The recovery merge and accepted delivery.** The recovery merge is a new route that reuses accepted delivery's checks (`github_accepted_delivery_service.py`) and drops exactly two of them. Every check is listed; anything not listed as dropped is kept.
 
@@ -164,7 +169,7 @@ Revision 3 (Director, 2026-12-14, after the second review):
 | Context unchanged, rechecked under the item lock before merging | kept |
 | Dispatch not paused | not checked by either |
 
-**After the merge** (new; accepted delivery does not do it): the route checks that the merge commit's second parent is the accepted head and that its tree equals the merge of the base and that head, and records both with the evidence. The admin route for accepted delivery (`merge-accepted-delivery`) stays as it is.
+**After the merge** (new; accepted delivery does not do it): the route checks that the merge commit's second parent is the accepted head and records the merge commit with the evidence (decision 13).
 
 **Authority matrix.** A Supervisor's grant call is allowed only if the action is in this table and its user could do it on that team. Every row gets a test that a Supervisor of a user without the authority is refused.
 
@@ -221,7 +226,7 @@ A Supervisor uses the factory's configured harness logins and provider settings 
 | 0 | **Spike** (throwaway): a confined pane transport for typing and watching; passes when no key sequence escapes the bound pane and a watcher cannot resize it | — | — |
 | 1 | Supervisor ownership: actors owned by users; bind checks the owner; safe upgrade assignment; immediate revocation with the per-connection registry | #1965 (part) | — |
 | 2 | The effective Supervisor rule (factory Supervisor fallback where its admin directs) at every site that reads the team's Supervisor; Supervisor Mail limited to the user's teams | #1965 | 1 |
-| 3 | Directors' recovery authority on own teams (decision 8) and the scoped Supervisor grant: authority matrix, read routes, allowlisted writes, recovery merge, short-lived token | #1953, #1292 | 1 |
+| 3 | Directors' recovery authority on own teams (decision 8) and the scoped Supervisor grant: authority matrix, read routes, allowlisted writes, recovery merge, per-request pane identity | #1953, #1292 | 1 |
 | 4 | Supervisor sessions in tmux: launch, stop, reconnect, resume by the owner; pane binding; lifecycle guarantees; writable checkout; Mail and grant bound to the pane | #1943 PR 3 (re-scoped from the runner to tmux) | 1, 3 |
 | 5 | Confined interactive terminal for the Supervisor pane, built on the spike: owner types, Directors watch; one writer reservation across all input paths; audit; attachments | #2160 | 0, 4 |
 | 6 | Web: Supervisor page with launch and the terminal | — | 4, 5 |
@@ -240,7 +245,7 @@ Items 1–5 are a security chain: each gets a removal probe per guard and review
 - A is added as a second Director of TB, then removed: A's watch connection to B's Supervisor closes and nothing else changes; B (TB's last Director) cannot be removed;
 - a second launch of the same Supervisor is refused; a factory restart leaves both running and re-verified;
 - a recovery merge with autonomy off succeeds with evidence and a verified tree; it is refused under the review hold, under the operator hold, at a head other than the accepted one, and for a Supervisor on a `human` merge-policy team;
-- the grant token appears in no process environment or command line (checked with `/proc/<pid>/environ` and `cmdline`), and the agent account cannot read the emergency key;
+- no Supervisor credential appears in any process environment or command line (checked with `/proc/<pid>/environ` and `cmdline`), and the agent account cannot read the emergency key;
 - a single-user factory upgraded to this release behaves as before until its admin launches a Supervisor.
 
 ### v4.7
@@ -261,4 +266,4 @@ Before Tizalia starts: the two-user rehearsal passed; v4.6 released; the factory
 
 ## Left to the builder
 
-Schema for actor ownership and the factory Supervisor binding; the grant token format and lifetime; the writer reservation's timeout; route and ticket names; the TUI key map; the web layout of the Supervisor page (a mockup first); how the phone exception is expressed in C0's guard; which confined transport, chosen by the spike.
+Schema for actor ownership and the factory Supervisor binding; the writer reservation's timeout; route and ticket names; the TUI key map; the web layout of the Supervisor page (a mockup first); how the phone exception is expressed in C0's guard; which confined transport, chosen by the spike.
