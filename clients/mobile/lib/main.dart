@@ -6,8 +6,8 @@ import 'package:flutter/services.dart';
 import 'blue_hour.dart';
 import 'brand.dart';
 import 'campaigns_screen.dart';
-import 'controller_picker.dart';
 import 'device_sign_in.dart';
+import 'factories_screen.dart';
 import 'factory_client.dart';
 import 'navigation_controls.dart';
 import 'overview_controller.dart';
@@ -31,12 +31,12 @@ class SynthMobile extends StatefulWidget {
   State<SynthMobile> createState() => _SynthMobileState();
 }
 
-enum _Access { checking, blocked, signIn, signedIn, anonymous }
+enum _Access { checking, factories, blocked, signIn, signedIn, anonymous }
 
 class _SynthMobileState extends State<SynthMobile> {
   static const sessions = SessionStore();
   static final loopback = Uri.parse('http://127.0.0.1:18765');
-  final recents = RecentControllers();
+  late final recents = RecentControllers(client: client);
   final navigator = GlobalKey<NavigatorState>();
   late final FactoryClient client = widget.client ?? FactoryClient();
   late final controller = OverviewController(
@@ -62,33 +62,22 @@ class _SynthMobileState extends State<SynthMobile> {
   Future<void> _restoreController() async {
     await recents.load();
     if (!mounted) return;
+    if (recents.entries.length > 1 ||
+        (recents.entries.isEmpty && !FactoryClient.allowsRead(loopback))) {
+      _showFactories();
+      return;
+    }
     await _select(recents.entries.firstOrNull?.origin ?? loopback);
   }
 
-  Future<void> changeController(BuildContext context) async {
-    final next = await showDialog<Uri>(
-      context: context,
-      animationStyle: MediaQuery.disableAnimationsOf(context)
-          ? AnimationStyle.noAnimation
-          : null,
-      builder: (_) => ControllerPicker(
-        current: origin,
-        recents: recents,
-        showNamesFor: (uri) =>
-            uri == origin &&
-            (access == _Access.signedIn ||
-                access == _Access.anonymous && !denied),
-        onForget: (forgotten) {
-          if (forgotten != origin) return;
-          rememberAnonymous = false;
-          if (access == _Access.signedIn) {
-            _reset(origin);
-            _block('Choose a factory to continue.');
-          }
-        },
-      ),
-    );
-    if (mounted && next != null) await _select(next, explicit: true);
+  void _showFactories() {
+    _reset(loopback);
+    setState(() => access = _Access.factories);
+  }
+
+  Future<void> _expireSession(Uri target) async {
+    await recents.expire(target);
+    if (recents.storageFailed) throw PlatformException(code: 'storage');
   }
 
   // Invalidate all old route callbacks before awaiting any new identity read.
@@ -143,6 +132,14 @@ class _SynthMobileState extends State<SynthMobile> {
           'This factory has sign-in off. The app connects only to factories with sign-in.',
         );
       } else {
+        final knownId = recents.entries
+            .where((e) => e.origin == next)
+            .firstOrNull
+            ?.instanceId;
+        if (knownId != null && knownId != status.instanceId) {
+          _block('This address now points to a different factory.');
+          return;
+        }
         instanceId = status.instanceId;
         phoneSignIn = status.deviceFlow;
         if (saved != null) {
@@ -150,10 +147,10 @@ class _SynthMobileState extends State<SynthMobile> {
             await _confirm(saved, current, restore: true);
             return;
           } on SignInRequired {
-            await sessions.delete(next);
+            await _expireSession(next);
             if (!mounted || current != selection) return;
           } on FactoryIdentityMismatch {
-            await sessions.delete(next);
+            await _expireSession(next);
             if (mounted && current == selection) {
               _block('This is not the factory the code described');
             }
@@ -202,8 +199,9 @@ class _SynthMobileState extends State<SynthMobile> {
       if (uri != candidate.origin) throw const SignInRequired();
       return candidate;
     }, onUnauthorized: controller.onSignInRequired);
-    setState(() => access = _Access.signedIn);
-    unawaited(recents.remember(origin, name));
+    await recents.remember(origin, name, instanceId: identity.instanceId);
+    if (mounted && current == selection)
+      setState(() => access = _Access.signedIn);
   }
 
   Future<void> _expire() async {
@@ -211,7 +209,7 @@ class _SynthMobileState extends State<SynthMobile> {
     client.selectAccess((_) => throw const SignInRequired());
     setState(() => access = _Access.checking);
     try {
-      await sessions.delete(origin);
+      await _expireSession(origin);
       if (!mounted || current != selection) return;
       if (phoneSignIn) {
         setState(() => access = _Access.signIn);
@@ -251,6 +249,11 @@ class _SynthMobileState extends State<SynthMobile> {
   Widget _home(BuildContext context) {
     final current = selection;
     return switch (access) {
+      _Access.factories => FactoriesScreen(
+        recents: recents,
+        client: client,
+        onOpen: (next) => _select(next, explicit: true),
+      ),
       _Access.checking => const Scaffold(
         body: Center(child: SquareMark(size: 96)),
       ),
@@ -259,7 +262,7 @@ class _SynthMobileState extends State<SynthMobile> {
         client: client,
         origin: origin,
         onSession: (candidate) => _confirm(candidate, current),
-        changeController: () => changeController(context),
+        changeController: _showFactories,
       ),
       _Access.blocked => Scaffold(
         appBar: AppBar(title: const Text('Connect to a factory')),
@@ -274,8 +277,8 @@ class _SynthMobileState extends State<SynthMobile> {
               Text(problem!, style: Theme.of(context).textTheme.titleLarge),
               const SizedBox(height: 24),
               FilledButton(
-                onPressed: () => changeController(context),
-                child: const Text('Change controller'),
+                onPressed: _showFactories,
+                child: const Text('Factories'),
               ),
               if (FactoryClient.allowsRead(origin))
                 TextButton(
@@ -290,7 +293,8 @@ class _SynthMobileState extends State<SynthMobile> {
         key: ValueKey((current, denied)),
         controller: controller,
         client: client,
-        changeController: changeController,
+        changeController: _showFactories,
+        backToFactories: recents.entries.length > 1,
         checkSignIn: () => _select(origin, checkSignIn: true),
       ),
     };

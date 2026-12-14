@@ -41,7 +41,10 @@ class _Transport implements FactoryTransport {
     visits.add(uri);
     if (uri.origin == offline) throw const SocketException('offline');
     final anonymous =
-        uri.path == _status || post != null || uri.scheme == 'http';
+        uri.path == '/health' ||
+        uri.path == _status ||
+        uri.path.startsWith('/api/v1/auth/github/') ||
+        uri.scheme == 'http';
     final expected = anonymous ? null : stored[uri.origin] ?? 'fixture-new';
     expect(
       session == expected,
@@ -50,6 +53,8 @@ class _Transport implements FactoryTransport {
     );
     if (uri.path == refuse) return const FactoryResponse(401, []);
     return switch (uri.path) {
+      '/health' => ok({'status': 'running'}),
+      '/api/v1/auth/sign-out' => const FactoryResponse(204, []),
       _status => ok({
         'instance_id': _id,
         'signin_enabled': enabled,
@@ -80,7 +85,10 @@ class _Transport implements FactoryTransport {
 }
 
 Future<void> _select(WidgetTester t, String origin) async {
-  await chooseOverflow(t, 'Change controller');
+  await chooseOverflow(t, 'Factories');
+  await t.pumpAndSettle();
+  await t.tap(find.byTooltip('Add factory'));
+  await t.pumpAndSettle();
   await t.enterText(find.byType(TextField), origin);
   await t.tap(find.text('Connect'));
   await t.pumpAndSettle();
@@ -96,7 +104,6 @@ void main() {
   final saved = jsonEncode([
     {'origin': 'http://insecure.invalid'},
     {'origin': _first, 'name': 'Outdated alias'},
-    {'origin': _second},
   ]);
   setUp(() {
     disk = saved;
@@ -197,7 +204,7 @@ void main() {
     expect(find.text('Not reachable from this network'), findsOneWidget);
     expect(paths(), [_status]);
     expect(wire.stored.keys, contains(_first));
-    await t.tap(find.text('Change controller'));
+    await t.tap(find.text('Factories'));
     await t.pumpAndSettle();
     expect(find.text('Outdated alias'), findsNothing);
   });
@@ -205,16 +212,31 @@ void main() {
   testWidgets('forgetting active entry removes access now and on restart', (
     t,
   ) async {
+    disk = jsonEncode([
+      {'origin': _first},
+      {'origin': _second},
+    ]);
     await start(t);
-    await chooseOverflow(t, 'Change controller');
-    final forget = find.byTooltip('Forget $_first');
+    expect(find.text('Factories'), findsOneWidget);
+    expect(paths(), ['/health', _overview, '/health', _overview]);
+    expect(find.text('Signed in'), findsNWidgets(2));
+    await t.tap(find.text(_first));
+    await t.pumpAndSettle();
+    expect(find.text('Workshop 8443'), findsWidgets);
+    await chooseOverflow(t, 'Factories');
+    await t.pumpAndSettle();
+    final forget = find.byTooltip('Remove $_first');
     await t.ensureVisible(forget);
     await t.tap(forget);
     await t.pumpAndSettle();
-    await t.tap(find.text('Cancel'));
+    await t.tap(find.text('Remove'));
     await t.pumpAndSettle();
     expect(find.text('Needs you', skipOffstage: false), findsNothing);
     expect(wire.stored.keys, [_second]);
+    expect(
+      wire.visits.where((u) => u.path == AuthPost.signOut.path).single.origin,
+      _first,
+    );
     await t.pumpWidget(const SizedBox.shrink());
     wire.visits.clear();
     await start(t);

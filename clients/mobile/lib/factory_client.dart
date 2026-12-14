@@ -298,6 +298,38 @@ final class FactoryClient {
   Future<Overview> overview(Uri origin) async =>
       Overview._decode(await _read(origin, '/api/v1/factory/overview'));
 
+  Future<void> health(Uri origin) async {
+    // Nothing else in the public health response belongs in the list.
+    final response = await _request(origin, '/health');
+    if (response.statusCode != HttpStatus.ok) throw const FactoryReadException();
+  }
+
+  // List reads and removal never borrow the selected tab's credential or
+  // change its identity. The session itself supplies the only destination.
+  Future<({int attention, int review})> factoryCounts(PhoneSession session) async {
+    final response = await _request(
+      session.origin, '/api/v1/factory/overview', candidate: session,
+    );
+    try {
+      if (_decodeJson(response) case {
+        'schema_version': 1,
+        'counts': {'attention': final int attention, 'review': final int review},
+      } when attention >= 0 && review >= 0) {
+        return (attention: attention, review: review);
+      }
+    } on FormatException {
+      throw const FactoryReadException();
+    }
+    throw const FactoryReadException();
+  }
+
+  Future<void> signOut(PhoneSession session) async {
+    await _request(
+      session.origin, AuthPost.signOut.path,
+      route: AuthPost.signOut, post: const {}, candidate: session,
+    );
+  }
+
   static final _nonDisplayText = RegExp(r'[\p{C}\u2028\u2029]', unicode: true);
 
   /// Project the public status response to its display label only. Older
@@ -501,6 +533,9 @@ final class FactoryClient {
     caseSensitive: false,
   );
 
+  static String? parseInstanceId(Object? value) =>
+      value is String && _instanceId.hasMatch(value) ? value.toLowerCase() : null;
+
   Future<FactoryAuthStatus?> authStatus(Uri origin) async {
     final response = await _request(origin, '/api/v1/auth/status');
     if (response.statusCode == HttpStatus.notFound) return null;
@@ -508,8 +543,11 @@ final class FactoryClient {
       'signin_enabled': final bool enabled,
       'device_flow_enabled': final bool deviceFlow,
       'instance_id': final String id,
-    } when _instanceId.hasMatch(id)) {
-      return (enabled: enabled, deviceFlow: deviceFlow, instanceId: id.toLowerCase());
+    }) {
+      final instanceId = parseInstanceId(id);
+      if (instanceId != null) {
+        return (enabled: enabled, deviceFlow: deviceFlow, instanceId: instanceId);
+      }
     }
     throw const FormatException('Unsupported factory identity');
   }
@@ -524,7 +562,7 @@ final class FactoryClient {
     final id = identity['instance_id'];
     final name = identity['factory_name'];
     return (
-      instanceId: id is String && _instanceId.hasMatch(id) ? id.toLowerCase() : null,
+      instanceId: parseInstanceId(id),
       name: name is String && name.trim().isNotEmpty && name.length <= 128 &&
           !_nonDisplayText.hasMatch(name) ? name.trim() : null,
     );
@@ -551,9 +589,12 @@ final class FactoryClient {
       final base = parseOrigin(origin.toString());
       if (!allowsRead(base)) throw const FactoryReadException();
       final polling = route == AuthPost.poll;
-      if (!polling) _respectBackoff(base);
+      // Removal attempts revocation even when observation reads are paused.
+      final checkBackoff = !polling && route != AuthPost.signOut;
+      if (checkBackoff) _respectBackoff(base);
       final source = _credentialSource;
-      final public = path == '/api/v1/auth/status' || route == AuthPost.start || polling;
+      final public = path == '/health' || path == '/api/v1/auth/status' ||
+          route == AuthPost.start || polling;
       final credential = public ? null : candidate ??
           await Future<PhoneSession?>.sync(() => source(base)).timeout(_readTimeout);
       if (_closed || (route == AuthPost.signOut && credential == null)) {
@@ -561,7 +602,7 @@ final class FactoryClient {
       }
       // Test the final destination, not just the address used for lookup.
       final uri = base.replace(path: path, queryParameters: query);
-      if (!polling) _respectBackoff(base);
+      if (checkBackoff) _respectBackoff(base);
       if (!identical(source, _credentialSource)) throw const FactoryReadException();
       beforeSend?.call();
       final response = await (transport ?? _transport).request(

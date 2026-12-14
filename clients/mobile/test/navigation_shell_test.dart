@@ -272,7 +272,7 @@ void main() {
     },
   );
 
-  testWidgets('overflow, About and controller dialog pause all due reads', (
+  testWidgets('overflow, About and Factories pause the previous tab', (
     t,
   ) async {
     final wire = _Wire();
@@ -293,7 +293,10 @@ void main() {
       _teams,
       _teams,
     ]);
-    await chooseOverflow(t, 'Change controller');
+    await chooseOverflow(t, 'Factories');
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('Add factory'));
+    await t.pumpAndSettle();
     await t.pump(const Duration(minutes: 2));
     expect(wire.visits.length, 4);
     await t.enterText(find.byType(TextField), 'http://127.0.0.1:18766');
