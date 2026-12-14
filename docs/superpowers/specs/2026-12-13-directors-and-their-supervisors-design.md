@@ -1,6 +1,6 @@
 # Directors and their Supervisors: v4.6 and v4.7
 
-**Status:** for the Director's approval, 2026-12-13. Reviewed by a builder check; its open questions are answered in Decisions and Known limits. Builds on [the multi-user factory design](2026-12-04-multi-user-factory-design.md) (steps 1–3 shipped in v4.5.0) and the [TUI Supervisor screen and launcher plan](../../plans/tui-supervisor-screen-and-launcher.md) (#1943).
+**Status:** revision 2, for the Director's approval, 2026-12-14. Reviewed by a builder check (answers in Decisions and Known limits) and by an independent review (verdict: revise; its findings were checked against the code and are addressed in revision 2, decisions 8–10). Builds on [the multi-user factory design](2026-12-04-multi-user-factory-design.md) (steps 1–3 shipped in v4.5.0) and the [TUI Supervisor screen and launcher plan](../../plans/tui-supervisor-screen-and-launcher.md) (#1943).
 
 ## Intent
 
@@ -12,7 +12,7 @@ Three small factories are planned, each shared by two or three people:
 | Tizalia (a rental platform for teachers) | a second machine | two Directors, one or more teams |
 | A startup factory | a rented VPS | two founders |
 
-Each person directs teams and works with **their own Supervisor** the way the Director works with theirs today: a full, interactive harness session (type, watch tools run, interrupt, paste a screenshot, approve or refuse). Tizalia goes first, in about two weeks, and waits until this works.
+Each person directs teams and works with **their own Supervisor** the way the Director works with theirs today: a full, interactive harness session (type, watch tools run, interrupt, paste a screenshot, approve or refuse). Tizalia goes first. It starts when a two-user rehearsal on v4.6's critical path passes, not on a date (decision 10).
 
 ## Goals
 
@@ -34,6 +34,8 @@ Each person directs teams and works with **their own Supervisor** the way the Di
 - Through the factory's terminal paths, a Director can type into, or stop, a Supervisor that is not their own, or reach any other terminal on the host by any key sequence. (What a Supervisor's own shell can reach is a known limit, below.)
 - A Supervisor acts on a team its user does not direct. The one exception is the factory Supervisor, on teams with no Supervisor of their own.
 - A single-user factory changes behaviour before its admin binds a factory Supervisor or launches a managed Supervisor.
+- A Supervisor can do something its user cannot do through the factory.
+- Access survives its revocation: a removed role, a removed user, a rebinding or a stopped Supervisor leaves a live connection, ticket or token working.
 - The Supervisor's recovery credential is long-lived, in an environment variable, in a log, or readable by other users' agents after its session ends.
 - Slack text reaches a Supervisor from anyone but its owner.
 
@@ -41,7 +43,11 @@ Each person directs teams and works with **their own Supervisor** the way the Di
 
 - **Users and Directors (v4.5):** `FactoryUser`, `UserSession` (browser and device), `TeamDirector`; route authority for writes; reads require sign-in once configured.
 - **Supervisor binding:** `PUT /agent-teams/presets/{id}/supervisor` binds an external actor with a compare-and-set on `supervisor_binding_version`. It does not check who owns the actor. External actors have no owning user, except per-browser-tab actors (`browser_user_id`).
-- **Terminals:** tickets (`readonly`, `interactive`, `attachment`; single-use, 30 s) and a WebSocket relay that runs `tmux attach-session` on a PTY. Interactive tickets are admin-only on both bridges. The relay enforces read-only by dropping input. The web app (`features/cc-bridge`) and the Go TUI agent picker both attach this way.
+- **Terminals:** tickets (`readonly`, `interactive`, `attachment`; single-use, 30 s) and a WebSocket relay that runs `tmux attach-session` on a PTY. Interactive tickets are admin-only on both bridges. The relay enforces read-only by dropping input; an interactive relay is a full tmux client (`docs/features/agent-bridge.md`). Pasting an attachment into a pane is a separate admin route that Mail sessions may also use (`route_authority.py`). Relays have no exclusive writer registration. The web app (`features/cc-bridge`) and the Go TUI agent picker both attach this way.
+- **Admin-only today:** ending a stopped item, accepted-delivery (merge) actions, session delete, attachment paste, and reading a team's Supervisor binding (`read_authority.py`).
+- **Merging:** accepted delivery merges only while autonomy is on, the scope is enabled and its merge policy is `auto` (`github_accepted_delivery_service.py`).
+- **GitHub credential helper:** serves a token only to a current workspace lease, and only in GitHub App mode (otherwise 501 `app_auth_not_available`). A Supervisor has neither.
+- **Operations health** skips teams with no Supervisor bound (`operations_health_service.py`).
 - **Managed Supervisor runner (#1958, PR 2 of #1943):** a transient systemd unit per run under a dynamic user, sandboxed (read-only checkout, reporting-only network, no harness login), owning its own PTY with a 48 KiB tail. It has no input path, no stream and no launcher. One live run per external actor.
 - **TUI:** the Supervisor screen (#1954) shows check-in health and says "No managed console". The only credential is the operator token.
 - **Android:** M17a merged (origin-bound session storage); C0 (#2127) and C1 (merged) in progress; M17b–M19 wait for C0.
@@ -66,10 +72,16 @@ Each person directs teams and works with **their own Supervisor** the way the Di
 **How it runs:**
 - **A Supervisor session per Supervisor actor**, in its own tmux session on the agent tmux server, started under the agent account through the same provider launch path as team members. It is not a slot of one team: one Supervisor may serve several of its user's teams.
 - **A binding of the pane to its Supervisor:** actor, owning user, pane id, pane PID and process start time, recorded at launch. Every attach and every write checks the live binding; a reused pane id after a restart is refused.
-- **Working directory:** a writable checkout per Supervisor under the agent account, with GitHub access through the existing per-lease credential helper. No personal login.
+- **Working directory:** a writable checkout per Supervisor under the agent account, with GitHub access through the factory's GitHub identity, as team agents in token mode have today (decision 5). The per-lease credential helper is not used: it needs a work item lease and App mode. No personal login.
 - **Mail and the grant:** the Supervisor's Mail session and its grant token are bound to its pane, as team members' Mail sessions are bound to their slot. A token reaches the harness through a credential helper or a run-private file removed at stop, never an environment variable or argv, and expires; restarting the Supervisor rebinds.
 - **Questions:** unlike unattended members, a Supervisor may ask its owner a question in its terminal. The Supervisor page and the TUI show **Waiting for input** when a known prompt signature appears (#1943 L4); nothing answers it automatically.
 - **Duplicate runs:** one live Supervisor session per actor. Launch refuses while another is live, and while an external Supervisor for the same actor checked in recently unless the owner confirms they stopped it (#1943 L1).
+- **Lifecycle guarantees** (#1943's launcher requirements, carried over to tmux):
+  - **Launch exactly once:** a launch is a reservation committed before the tmux session starts; a retried or concurrent launch for the same actor finds the reservation and refuses.
+  - **Crash cleanup:** a reservation whose pane is gone, or whose pane PID and start time no longer match, is released by the reconciler and audited; the grant token and run-private files go with it.
+  - **Stop only what is proven:** stop and restart act on a pane only while its recorded PID and process start time still match. Otherwise they refuse and report.
+  - **Two Supervisors at once:** a managed session and an external check-in for the same actor within the check-in window raise an operations finding; nothing is stopped automatically.
+  - **Upgrades:** a factory upgrade or restart keeps Supervisor sessions running like team panes; after it, the reconciler re-verifies every binding before any attach or write is allowed.
 
 ## Decisions (Director, 2026-12-13)
 
@@ -80,6 +92,12 @@ Each person directs teams and works with **their own Supervisor** the way the Di
 5. **GitHub:** a Supervisor uses the factory's GitHub identity, as today. Bounded GitHub tokens for Supervisors go with 5.0.
 6. **Recovery actions:** managed Supervisors hold the scoped grant. This reverses the 2026-12-03 "observation and reporting only" decision (#1943 L5).
 7. **Releases:** 4.6 makes Tizalia possible (web and TUI); 4.7 adds the phone terminal, Slack and the dependency graph. Installation, HTTPS, team kits and push instead of poll wait for 5.0. The three factories are installed by hand on a tailnet.
+
+Revision 2 (Director, 2026-12-14, after the independent review):
+
+8. **A Supervisor never exceeds its user.** Directors gain, on teams they direct, the recovery actions that are admin-only today: ending a stopped item and the recovery merge (retry, dispatch pause and snapshot recompute are Director actions already). The Supervisor's grant is then a subset of its user's authority, checked action by action (the authority matrix below).
+9. **The emergency key is for humans only.** No Supervisor holds it on a factory with more than one user. External Supervisors keep Mail; recovery actions go through a factory-launched Supervisor's grant. Synth City's current external Supervisor keeps working as today until its admin launches a managed Supervisor, and must stop using the key before a second user joins.
+10. **Spike first, then a narrower critical path.** A short spike proves the confined terminal before item 5 is planned. The 4.6 critical path is items 1–7 below; the phone and the fillers run beside it. Tizalia starts when a two-user rehearsal on that path passes.
 
 ## Known limits (accepted for 4.6 and 4.7)
 
@@ -93,34 +111,71 @@ Each person directs teams and works with **their own Supervisor** the way the Di
 - An external actor used as a Supervisor gains an **owning user**. A user creates or claims their Supervisor actor; the bind route refuses to bind an actor whose owner is not a Director of the team (the admin's emergency key keeps today's behaviour).
 - A user may have one Supervisor serving several of their teams (today's one-actor-many-teams model). A team has one Supervisor.
 - **Creating an owned actor:** launching a Supervisor creates (or reuses) the user's own actor. An admin may assign an unowned actor to a user. Nobody can claim an actor that is owned or bound to another user's team.
-- **Upgrade:** actors already bound to teams become owned by the first admin, so a single-user factory is unchanged.
-- **External Supervisors** (run outside the factory, like today's) keep today's model: Mail, plus the operator key for the admin's own. The grant is issued only to Supervisor sessions the factory launched.
-- **The factory Supervisor** is owned by the admin who binds it. It is the admin's delegate, stored as a factory-level binding (multi-user design, decision 4). It acts on a team only if that team has no Supervisor bound; escalations go to the team's Supervisor, else the factory Supervisor, else an operations finding.
-- Losing the Director role on a team removes that team from the user's Supervisor at once (the binding is cleared and audited).
+- **Upgrade:** ownership is assigned only where it is unambiguous. On a factory with one user, bound actors become that user's. Otherwise an actor bound only to teams whose Directors are exactly one user becomes that user's. Every other bound actor stays unowned and keeps working as an external Supervisor (Mail only, no grant), and the Supervisor page lists it for an admin to assign. Nothing is assigned to the first admin by default.
+- **External Supervisors** (run outside the factory, like today's) keep Mail. The grant is issued only to Supervisor sessions the factory launched, and the emergency key is for humans only (decision 9).
+- **The factory Supervisor** is owned by the admin who binds it. It is the admin's delegate, stored as a factory-level binding (multi-user design, decision 4). It acts on a team only if that team has no Supervisor bound. One rule, **the effective Supervisor of a team** (the team's own, else the factory Supervisor), is used everywhere: escalations, the Supervisor inbox and threads, sends, notices, the grant's checks and operations health (which today skips unbound teams). With neither, escalations become an operations finding.
+- **Revocation is immediate.** These events end access at once, including live terminal connections, unused tickets, grant tokens and Slack links, and each is audited:
+  - the user loses the Director role on a team: that team leaves their Supervisor (the binding is cleared);
+  - the user is removed or disabled: their Supervisor is stopped and unbound everywhere;
+  - a team is rebound to another Supervisor: connections watching or typing through the old binding close;
+  - a Supervisor is stopped or its pane binding fails verification: its grant token is revoked.
+  Every attach, write and grant call re-checks the live binding and role; a connection is closed, not just refused on its next request.
 - Supervisor Mail to teams the user does not direct is refused (#1965).
 
 ### What a Supervisor may do: the scoped Supervisor grant
 
 #1953, rebased on users (#1965):
 - read-only API routes for everything today's Supervisor reads from the database (work items, Mail, exact-head acceptance, presets, slots, leases);
-- a named allowlist of writes: work item disposition (split, end-stopped), retry, dispatch pause and resume, snapshot recompute, and a **recovery merge route that checks the evidence itself** (exact-head acceptance and green required checks) and records it;
-- **the recovery merge refuses** while the review-hold label is on the PR or a Director approval is pending. It is allowed while autonomy is off or dispatch is paused, because that is when recovery is needed;
+- a named allowlist of writes: work item disposition (end-stopped), retry, dispatch pause and resume, snapshot recompute, and a **recovery merge route that checks the evidence itself** (exact-head acceptance and green required checks) and records it;
 - **the factory Supervisor's grant** covers the team allowlist on teams without their own Supervisor. Admin-only factory actions (checkpoints, upgrades, settings) stay with admins;
 - everything else stays Director-only: settings, roster, models, budget, campaign start and finish, releases, credentials.
-- The grant is **short-lived**: the Supervisor's session fetches a token bound to its run (or pane) through a credential helper, like the per-lease GitHub tokens. Never an environment variable, a file outside the run, or a log.
+- The grant is **short-lived**: the Supervisor's session fetches a token bound to its pane binding through a factory credential helper. Never an environment variable, a file outside the run, or a log.
+
+**The recovery merge and accepted delivery.** The recovery merge is a new route, not a call into accepted delivery. Compared with accepted delivery's checks:
+
+| Check | Accepted delivery (today) | Recovery merge |
+|---|---|---|
+| Exact-head acceptance recorded | required | required |
+| Required checks green at that head | required | required |
+| Review-hold label absent | required | required |
+| No pending Director approval | required | required |
+| Scope enabled | required | required |
+| Autonomy on | required | **not required**: recovery is needed when it is off |
+| Merge policy `auto` | required | **not required**: it is a deliberate, single merge |
+| Dispatch not paused | not checked | not checked |
+| Merge commit, then tree verified | yes | yes, recorded with the evidence |
+
+**Authority matrix.** A Supervisor's grant call is allowed only if the action is in this table and its user could do it on that team. Every row gets a test that a Supervisor of a user without the authority is refused.
+
+| Action | Admin | Director (own teams) | Member | Supervisor (grant) |
+|---|---|---|---|---|
+| Reads listed above | all teams | own teams | own teams | its user's teams |
+| Read the team's Supervisor binding and status | yes | yes (new) | no | yes |
+| End-stopped (supersedes pending approvals) | yes | **yes (new)** | no | yes |
+| Retry | yes | yes | no | yes |
+| Dispatch pause and resume | yes | yes | no | yes |
+| Snapshot recompute | yes | yes | no | yes |
+| Recovery merge | yes | **yes (new)** | no | yes |
+| Attachment paste into a pane | yes | own Supervisor only (new) | no | no |
+| Settings, roster, models, budget, campaigns, releases, credentials | yes | as today | no | no |
+| Checkpoints, upgrades, factory settings | yes | no | no | no |
+
+The builder confirms the "Director (own teams)" column against today's route authority; a "yes" there that is admin-only today is a change this design makes (decision 8) and gets its own route-authority test.
 
 This reverses the Director's 2026-12-03 decision that managed Supervisors observe only (#1943 L5): a managed Supervisor holds the grant.
 
 ### Connecting to your Supervisor
 
-- **Who:** the Supervisor's owning user may **type**. Every Director of a team the Supervisor serves may **watch**. Signed-in admins may watch any Supervisor but not type into it. The emergency key keeps break-glass access (type and stop), audited as such.
-- **The existing terminal paths** (`agent-bridge` and `cc-bridge` interactive tickets, and session delete) refuse Supervisor panes for everyone except the emergency key, so there is only one writer, through one transport.
-- **One writer at a time.** A second writer is refused; typing is an explicit mode, as in the existing relay's mode message.
-- **Confinement:** input reaches the Supervisor's terminal only. No tmux client, no key bindings, no session switching; a reused terminal identifier after a restart is refused (#2160's requirements, applied to the Supervisor).
+- **Who:** the Supervisor's owning user may **type**. Every Director of a team the Supervisor serves may **watch**. Signed-in admins may watch any Supervisor but not type into it. A human holding the emergency key keeps break-glass access (type and stop), audited as such.
+- **The existing terminal paths** (`agent-bridge` and `cc-bridge` interactive tickets, attachment paste, and session delete) refuse Supervisor panes for everyone except the emergency key.
+- **One writer at a time, across every input path.** A single writer reservation per Supervisor pane, taken atomically, covers the confined terminal, attachment paste, the Slack bridge (4.7) and emergency-key access. Any input from a path that does not hold the reservation is refused. Typing is an explicit mode, as in the existing relay's mode message; the reservation is released on detach, disconnect, revocation or a timeout without heartbeats.
+- **Confinement:** input reaches the Supervisor's terminal only. No tmux client, no key bindings, no session switching; a reused terminal identifier after a restart is refused (#2160's requirements, applied to the Supervisor). Today's interactive relay is a full tmux client, so this is new engineering: **a spike proves the transport first** (decision 10). Candidates: a relay that reads the pane with `pipe-pane` or `capture-pane` and writes with `send-keys -l` to the bound pane id only, or a control-mode client restricted to that pane. The spike passes when no key sequence typed through it reaches another pane, window or session, or tmux's command prompt.
 - **Audit:** who attached, in which mode, to which Supervisor, when. Never the console contents.
 - **Screenshots:** the web app can attach an image to the Supervisor's session (the existing bridge attachment path).
 - **Launch, stop, reconnect, resume:** the owning user launches their Supervisor on the factory host (choosing checkout, harness and model from the factory's configured providers), reconnects to the same process, and resumes a verified harness session (#1943 L2: exact session id, no "latest" fallback).
 - **Clients:** web (terminal view, now with typing for the owner), TUI (Supervisor screen gains Watch, Type, Launch, Stop, Reconnect; `Ctrl-]` detaches), phone (watch in 4.6; type in 4.7 through one narrow exception to C0: an interactive ticket for the user's own Supervisor only).
+- **TUI sign-in:** every TUI read and write is authenticated with the user's device session (#2307); the operator token is no longer the TUI's only credential.
+- **Phone transport:** Android release builds refuse plain HTTP, so the phone reaches the factory over HTTPS using the tailnet's own certificates, as this factory's web UI already does. No public HTTPS (5.0).
 
 ### Model account
 
@@ -129,10 +184,11 @@ A Supervisor uses the factory's configured harness logins and provider settings 
 ### Slack bridge (v4.7)
 
 - A Slack app in **Socket Mode** (an outbound connection; no public HTTPS, works on a tailnet). One channel per team.
-- **In:** a message from the Slack user linked to the Supervisor's owner is pasted into that Supervisor's session through the same confined input path. Other Directors of the team read the channel but cannot write to the Supervisor. Images become session attachments. Anyone else is refused and nothing reaches the Supervisor.
+- **Linking:** a signed-in user links their Slack user id from the factory (a one-time code posted from Slack); unlinking and user removal revoke it at once.
+- **In:** a message from the Slack user linked to the Supervisor's owner is pasted into that Supervisor's session through the same confined input path, holding the writer reservation for the paste. If someone holds it, the message waits and the channel says so. Slack event ids are recorded, so a redelivered event is not pasted twice. Other Directors of the team read the channel but cannot write to the Supervisor. Images become session attachments. Anyone else is refused and nothing reaches the Supervisor. The detailed design of linking, delivery and retries goes in the 4.7 plan.
 - **Out:** the Supervisor answers with a factory tool ("reply to Directors"), and the factory posts it to the channel. The terminal stays the place for live output and interrupting.
 - The Slack token is a secret: stored like other factory secrets, never in an environment, log or Mail. Slack text is untrusted input to the Supervisor.
-- **Stopgap until then:** the Supervisor reads and posts to a Slack channel through a connector on a timer. Outside the factory's authority; acceptable for the first weeks.
+- **Stopgap until then:** the Supervisor reads and posts to a Slack channel through a connector on a timer. Outside the factory's authority, and it cannot guarantee owner-only input: the Supervisor must act only on messages from its owner's Slack user and treat everything else as untrusted. Acceptable for the first weeks.
 
 ## Releases
 
@@ -140,17 +196,27 @@ A Supervisor uses the factory's configured harness logins and provider settings 
 
 | # | Item | Issues | Depends on |
 |---|---|---|---|
-| 1 | Supervisor ownership: actors owned by users; bind checks the owner; role loss unbinds | #1965 (part) | — |
-| 2 | The factory Supervisor binding and escalation fallback; Supervisor Mail limited to the user's teams | #1965 | 1 |
-| 3 | The scoped Supervisor grant: read routes, allowlisted writes, evidence-checking recovery merge, short-lived per-session token | #1953, #1292 | 1 |
-| 4 | Supervisor sessions in tmux: launch, stop, reconnect, resume by the owner; pane binding; writable checkout; Mail and grant bound to the pane | #1943 PR 3 (re-scoped from the runner to tmux) | 1, 3 |
-| 5 | Confined interactive terminal for the Supervisor pane: owner types, Directors watch; audit; attachments | #2160 | 4 |
+| # | Item | Issues | Depends on |
+|---|---|---|---|
+| 0 | **Spike** (throwaway): a confined pane transport; passes when no key sequence escapes the bound pane | — | — |
+| 1 | Supervisor ownership: actors owned by users; bind checks the owner; safe upgrade assignment; immediate revocation | #1965 (part) | — |
+| 2 | The effective Supervisor rule (factory Supervisor fallback) across escalations, inbox, threads, sends, notices and operations health; Supervisor Mail limited to the user's teams | #1965 | 1 |
+| 3 | Directors' recovery authority on own teams (decision 8) and the scoped Supervisor grant: authority matrix, read routes, allowlisted writes, recovery merge, short-lived token | #1953, #1292 | 1 |
+| 4 | Supervisor sessions in tmux: launch, stop, reconnect, resume by the owner; pane binding; lifecycle guarantees; writable checkout; Mail and grant bound to the pane | #1943 PR 3 (re-scoped from the runner to tmux) | 1, 3 |
+| 5 | Confined interactive terminal for the Supervisor pane, built on the spike: owner types, Directors watch; one writer reservation across all input paths; audit; attachments | #2160 | 0, 4 |
 | 6 | Web: Supervisor page with launch and the terminal | — | 4, 5 |
-| 7 | TUI: device-flow sign-in and session; Director views; Supervisor Watch/Type/Launch | #2307 | 5 |
-| 8 | Phone: C0 (in flight), C2 QR (#2129), M17b–M19 read-only, watching the Supervisor | #2127, #2129 | C0 |
-| — | Fillers: v4.5 follow-ups and cleanup (#2140, #2141, #2153, #2203, #2215, #2230, #2256, #2262, #1413, #1420, #1664–#1684, #1287, #1288, #1159, #1161) and the memory growth bug #2111 | | |
+| 7 | TUI: device-flow sign-in, authenticated reads; Director views; Supervisor Watch/Type/Launch | #2307 | 5 |
+| 8 | Beside the critical path — Phone: C0 (in flight), C2 QR (#2129), M17b–M19 read-only, watching the Supervisor over tailnet HTTPS | #2127, #2129 | C0 |
+| — | Beside the critical path — Fillers: v4.5 follow-ups and cleanup (#2140, #2141, #2153, #2203, #2215, #2230, #2256, #2262, #1413, #1420, #1664–#1684, #1287, #1288, #1159, #1161) and the memory growth bug #2111 | | |
 
-Items 1–5 are a security chain: each gets a removal probe per guard and review by both verifiers.
+Items 1–5 are a security chain: each gets a removal probe per guard and review by both verifiers. Builders take the phone and fillers only when no critical-path item is ready.
+
+**Two-user rehearsal** (the gate for Tizalia), on a test factory with two Directors, each with a team and a Supervisor:
+- each launches, watches and types into their own Supervisor from the web and the TUI, and is refused on the other's;
+- each Supervisor's grant works on its user's team and is refused on the other's;
+- removing a Director's role closes their live connection and revokes their Supervisor's token at once;
+- a factory restart leaves both Supervisors running and re-verified;
+- a recovery merge with autonomy off succeeds with evidence, and is refused under the review hold.
 
 ### v4.7
 
@@ -166,8 +232,8 @@ Items 1–5 are a security chain: each gets a removal probe per guard and review
 
 ## Tizalia readiness
 
-Before Tizalia starts: v4.6 released; the factory installed by hand on its host with sign-in configured (GitHub OAuth App), both Directors signed in, a team created, each Director's Supervisor launched from the web or TUI and reachable over the tailnet; the Slack stopgap if wanted.
+Before Tizalia starts: the two-user rehearsal passed; v4.6 released; the factory installed by hand on its host with sign-in configured (GitHub OAuth App), both Directors signed in, a team created, each Director's Supervisor launched from the web or TUI and reachable over the tailnet; the Slack stopgap if wanted.
 
 ## Left to the builder
 
-Schema for actor ownership and the factory Supervisor binding; the grant token format and lifetime; route and ticket names; the TUI key map; the web layout of the Supervisor page (a mockup first); how the phone exception is expressed in C0's guard.
+Schema for actor ownership and the factory Supervisor binding; the grant token format and lifetime; the writer reservation's timeout; route and ticket names; the TUI key map; the web layout of the Supervisor page (a mockup first); how the phone exception is expressed in C0's guard; which confined transport, chosen by the spike.
