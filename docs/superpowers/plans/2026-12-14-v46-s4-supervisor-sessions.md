@@ -36,23 +36,23 @@
 ### Task 1: Schema and the pane fence (before launch exists)
 
 **Files:**
-- Modify: `models/database.py` — `SupervisorSession` (table `supervisor_sessions`): `id`, `actor_id` FK `mail_external_actors.id`, `owner_user_id` FK `factory_users.id`, `preset_id`, `scope_id` FK `team_github_scopes.id`, `provider`, `model`, `effort`, `state` (`starting|running|stopping|stopped|lost|failed`), `tmux_session`, `pane_id`, `pane_pid`, `pane_proc_start`, `boot_id`, `checkout_path`, `harness_session_id`, `launch_mode` (`plain|resume`), `waiting_input_reason`, `waiting_input_since`, `verified_at`, `created_at`, `started_at`, `ended_at`, `end_reason`; the partial unique index; compat migrations
+- Modify: `models/database.py` — `SupervisorSession` (table `supervisor_sessions`): `id`, `actor_id` FK `mail_external_actors.id`, `owner_user_id` FK `factory_users.id`, `preset_id`, `scope_id` FK `team_github_scopes.id`, `provider`, `model`, `effort`, `state` (`starting|running|stopping|stopped|lost|failed`), `tmux_session`, `pane_id`, `pane_pid`, `pane_proc_start`, `boot_id`, `checkout_path`, `harness_session_id`, `launch_mode` (`plain|resume`), `waiting_input_reason`, `waiting_input_since`, `verified_at`, `created_at`, `started_at`, `ended_at`, `end_reason`; the partial unique index; `AgentTeamPreset.supervisor_checkin_via` (`token|pane`, default `token`; S3b sets `pane`); compat migrations
 - Create: `backend/app/services/supervisor_sessions/__init__.py`, `store.py`
-- Modify: one dependency `refuse_supervisor_pane` on the agent-bridge and cc-bridge routers and both terminal WebSockets: a target whose tmux session name starts `synth-supervisor-` is refused 403 `supervisor_pane_fenced` unless the emergency key is used; discovery (`agent_bridge/discovery.py:108-150`) marks such sessions `supervisor: true`; team reuse/adopt (`agent_team_service.py:1181-1207, 1794-1813`) skips them; `spawn_session` refuses the prefix from any other caller
+- Modify: one dependency `refuse_supervisor_pane` on the agent-bridge and cc-bridge routers and both terminal WebSockets: it **resolves the target through tmux** (`display-message -p -t <target> '#{session_name}'` through the agent-tmux wrapper), because tmux accepts unique prefixes, globs and `$`/`@`/`%` ids; a resolved session name starting `synth-supervisor-`, or a target that does not resolve, is refused 403 `supervisor_pane_fenced` unless the emergency key is used. Covered routes include session delete (`agent_bridge/router.py:586-591`), attachment paste (`:456-488`), token, preview and both WebSockets; discovery (`agent_bridge/discovery.py:108-150`) marks such sessions `supervisor: true`; team reuse/adopt (`agent_team_service.py:1181-1207, 1794-1813`) skips them; `spawn_session` refuses the prefix from any other caller
 - Test: `backend/tests/supervisor_sessions/test_pane_fence.py`, extend `tests/test_sqlite_compat_migrations.py`
 
-- [ ] **Step 1:** Failing tests: two live rows for one actor violate the index, `ended_at` frees it; each bridge router and WebSocket refuses a `synth-supervisor-*` target and allows the emergency key; team adoption skips it; other callers cannot spawn the prefix; ordinary team panes unchanged; a removal probe on the dependency.
+- [ ] **Step 1:** Failing tests: two live rows for one actor violate the index, `ended_at` frees it; each fenced route refuses a Supervisor session named exactly, by unique prefix, by glob, and by `$id`, `@id` and `%id`, refuses an unresolvable target, and allows the emergency key; team adoption skips it; other callers cannot spawn the prefix; ordinary team panes unchanged; a removal probe on the dependency.
 - [ ] **Step 2–4:** Run, implement, run.
 - [ ] **Step 5:** Commit `feat(supervisor): fence Supervisor panes from the bridges`.
 
 ### Task 2: Spawner and checkout
 
 **Files:**
-- Modify: `backend/app/services/agent_bridge/spawn.py:108-248` — `spawn_session(..., session_name: str | None = None)`: when given, it replaces `_session_name_for(directory)` (`:125`), validated `^[a-z0-9-]{1,64}$`; the return dict gains `pane_id` (the `-P -F` format already prints `#{pane_id}`)
+- Modify: `backend/app/services/agent_bridge/spawn.py:108-248` — `spawn_session(..., session_name: str | None = None)`: when given, it replaces `_session_name_for(directory)` (`:125`), validated `^[a-z0-9-]{1,64}$` (it already returns `pane_id`, `spawn.py:230`)
 - Modify: `backend/app/services/github_workspace_service.py` — `async def prepare_supervisor_checkout(self, scope: TeamGithubScope, actor_id: int) -> Path`: a worktree at `<workspace root>/supervisors/<actor_id>` from the scope's clone, branch `supervisor/<actor_id>`, configured like `configure_dispatch_worktree` but **without** the per-lease credential helper; on reuse, verify its remote and repository match the scope, else 409 `supervisor_checkout_mismatch`
-- Test: extend the spawn tests (`tests/agent_bridge/`), `backend/tests/supervisor_sessions/test_checkout.py`
+- Test: extend `backend/tests/test_agent_bridge_spawn.py`; `backend/tests/supervisor_sessions/test_checkout.py`
 
-- [ ] **Step 1–4:** Tests: custom session name used and validated; `pane_id` returned; existing callers unchanged; checkout created without a credential helper; reuse verified; mismatch refused. Run, implement, run.
+- [ ] **Step 1–4:** Tests: custom session name used and validated; existing callers unchanged; checkout created without a credential helper; reuse verified; mismatch refused. Run, implement, run.
 - [ ] **Step 5:** Commit `feat(supervisor): named spawns and Supervisor checkouts`.
 
 ### Task 3: Launch
@@ -69,13 +69,13 @@
 - `async def launch(db, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner) -> SupervisorSessionView`:
   1. The user directs `preset_id` (`not_team_director`).
   2. The actor: the user's owned actor bound to the preset, else their owned actor bound to another team they direct, else `stage_owned_actor`. Never a browser actor.
-  3. Refuse 409 `external_supervisor_recent` if the actor checked in within its grace period and `confirm_external_stopped` is false; 409 `team_has_other_supervisor` if the preset is bound to a different actor with `source="team"` (a factory binding is replaced).
+  3. Refuse 409 `external_supervisor_recent` if the actor's last check-in on the preset was a token check-in (`supervisor_checkin_via == "token"`) within its grace period and `confirm_external_stopped` is false (a managed Supervisor's own pane check-ins never block a restart); 409 `team_has_other_supervisor` if the preset is bound to a different actor with `source="team"` (a factory binding is replaced).
   4. **One transaction:** the actor (if new), the `starting` row, and the team binding via `apply_binding`. Commit. The unique index refuses a second live session → 409 `supervisor_session_active`.
-  5. `prepare_supervisor_checkout`; Claude Code gets a generated `harness_session_id = str(uuid4())` as `SpawnCommandOptions.session_id` (becomes `--session-id`, `providers/claude_code.py:79-80`); spawn with `session_name=f"synth-supervisor-{actor_id}"` and `extra_env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": str(id)}`; the Mail MCP is installed for the provider as for team members (`agent_mail_install_service`), in actor mode.
-  6. Record `pane_id`, `pane_pid`, `pane_proc_start` (`read_proc_stat`), `boot_id` (`/proc/sys/kernel/random/boot_id`), `state="running"`, `verified_at`. A spawn failure sets `failed`, `ended_at`, `end_reason`.
+  5. `prepare_supervisor_checkout`; Claude Code gets a generated `harness_session_id = str(uuid4())` as `SpawnCommandOptions.session_id` (becomes `--session-id`, `app/services/providers/claude_code.py:79-80`); spawn with `session_name=f"synth-supervisor-{actor_id}-{id}"` and `extra_env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": str(id)}`. No Mail MCP is installed until S4c.
+  6. Record `pane_id`, `pane_pid`, `pane_proc_start` (`read_proc_stat`), `boot_id` (`/proc/sys/kernel/random/boot_id`), `state="running"`, `verified_at`. A spawn failure sets `failed`, `ended_at`, `end_reason`, unbinds the preset if this launch bound it, and runs `sync_factory_supervisor` (so a replaced factory binding returns), in one transaction.
 - Routes: `POST /supervisor-sessions` (`Authority("any_user")`; the service checks); `GET /supervisor-sessions` (`user`: own sessions, admins all); `GET /supervisor-sessions/{session_id}` (owner and admins; S5 adds watchers). Audit `supervisor_session.launch` (actor, owner, provider, model; never the prompt).
 
-- [ ] **Step 1:** Failing tests: creates an owned actor, binding and session in one commit; concurrent launches → one wins, the other `supervisor_session_active` and the spawner is called once; each 409 refusal; a factory binding is replaced; non-Director refused; spawn failure frees the actor; no token-like value in the spawner's arguments; a removal probe for the external-recent refusal.
+- [ ] **Step 1:** Failing tests: creates an owned actor, binding and session in one commit; concurrent launches → one wins, the other `supervisor_session_active` and the spawner is called once; each 409 refusal; a factory binding is replaced; non-Director refused; spawn failure frees the actor and restores the factory binding it replaced; a leftover `lost` session's tmux session does not block a relaunch (names differ); no token-like value in the spawner's arguments; a removal probe for the external-recent refusal.
 - [ ] **Step 2–4:** `pytest tests/supervisor_sessions -v` FAIL, implement, PASS.
 - [ ] **Step 5:** Commit `feat(supervisor): launch a Supervisor`.
 
@@ -90,10 +90,10 @@
 - Owner only (`supervisor_session_not_owner`, 403); the emergency key may stop (audited `break_glass`).
 - **Stop:** `stopping`; verify PID, start time and boot id, else 409 `supervisor_identity_unproven` with state unchanged; `kill_session`; `stopped` only when it returns `killed=True` and the pane is gone (else stays `stopping`); `recheck_after_commit(db)` so live connections to the pane re-check. Its pane identity stops working the moment the state leaves `running` (S3b).
 - **Restart:** stop, then launch a new session with the same actor, scope and provider.
-- **Resume:** Claude Code only with the recorded `harness_session_id` and only if `<agent home>/.claude/projects/<checkout key>/<id>.jsonl` exists → `--resume <id>`. Codex only with a recorded `harness_session_id` (captured by the reconciler, Task 2) → `codex resume <id>` (`providers/codex_cli.py:125-132`). Otherwise 409 `supervisor_resume_unverified`. Never `--continue`, `--last` or `use_last`. File access through an injected `HarnessRecords` reader.
-- **User removed:** `team_directors_service.remove_user` stops every running session the user owns, after its commit, through the stop above; unprovable identity → `lost` plus an operations finding `supervisor_stop_unproven`.
+- **Resume:** Claude Code only with the recorded `harness_session_id` and only if `<agent home>/.claude/projects/<checkout key>/<id>.jsonl` exists → `--resume <id>`. Codex only with a recorded `harness_session_id` (captured by the reconciler, Task 2) → `codex resume <id>` (`app/services/providers/codex_cli.py:125-132`). Otherwise 409 `supervisor_resume_unverified`. Never `--continue`, `--last` or `use_last`. File access through an injected `HarnessRecords` reader.
+- **User removed:** the user-removal route (`DELETE /users/{user_id}`), after its commit, calls `stop_owned_sessions(user_id)`, which stops every running session the user owns through the stop above; unprovable identity → `lost` plus an operations finding `supervisor_stop_unproven`.
 
-- [ ] **Step 1–4:** Tests: stop; stop with PID reuse refused; `killed=False` stays `stopping`; pane identity refused after stop; restart; resume with and without a record; Codex without a captured id → 409; non-owner refused; emergency-key stop; removed user's Supervisor stopped. Run, implement, run.
+- [ ] **Step 1–4:** Tests: stop; stop with PID reuse refused; `killed=False` stays `stopping`; restart after the Supervisor's own check-ins is not refused; resume with and without a record; Codex without a captured id → 409; non-owner refused; emergency-key stop; removed user's Supervisor stopped. Run, implement, run.
 - [ ] **Step 5:** Commit `feat(supervisor): stop, restart and verified resume`.
 
 ### Task 2: The reconciler
@@ -101,7 +101,7 @@
 **Files:** `supervisor_sessions/reconcile.py` — `async def reconcile_all(db, *, probe: PaneProbe, now: datetime) -> dict[str, int]`; `app/main.py` lifespan — once at startup before serving, then every 30 s (it also runs `sync_factory_supervisor`, S2a, replacing S2a's interim loop). **Test:** `backend/tests/supervisor_sessions/test_reconcile.py`
 
 - `running`, identity matches → `verified_at = now`; for Codex with no `harness_session_id`, read it with `_new_codex_rollout(pid, …)` (`agent_activity_service.py:278`) and store it. Mismatch or pane gone → `lost`, `ended_at`, `end_reason="pane_lost"`, `recheck_after_commit`, audit.
-- `starting` older than 60 s: a tmux session `synth-supervisor-<actor_id>` exists → `lost` with `end_reason="launch_incomplete_orphan_pane"` and an operations finding (never killed without proof); else `failed`, `ended_at`.
+- `starting` older than 60 s: its tmux session `synth-supervisor-<actor_id>-<id>` exists → `lost` with `end_reason="launch_incomplete_orphan_pane"` and an operations finding (never killed without proof); else `failed`, `ended_at`.
 - `stopping` → retry the stop's checks.
 - Never kills what it cannot prove; never touches team panes.
 
@@ -114,7 +114,7 @@
 
 ### Task 1: Actor mode in the Mail shim, and an API tool
 
-**Files:** `backend/mcp_shim/agent_mail_server.py` (`:140-165`, `:225-239`, `:298-354`); create `backend/mcp_shim/supervisor_api.py`. **Tests:** `backend/tests/mcp_shim/test_agent_mail_server_actor_mode.py`
+**Files:** `backend/mcp_shim/agent_mail_server.py` (`:140-165`, `:225-239`, `:298-354`); create `backend/mcp_shim/supervisor_api.py`; launch (S4a Task 3) now installs the Mail MCP for the provider as for team members (`agent_mail_install_service`), in actor mode. **Tests:** `backend/tests/mcp_shim/test_agent_mail_server_actor_mode.py`
 
 - When `SYNTH_CITY_SUPERVISOR_SESSION_ID` is set the shim runs in **actor mode**: it never registers a Mail session or slot; it uses the external-actor tools; it sends `X-Synth-City-Supervisor-Session: <id>` and no bearer token on `agent-mail`, `agent-teams` and `external/agent-mail` calls (never `agent-bridge`); `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` is ignored.
 - `supervisor_api.py <METHOD> <path> [--json <file>]` calls `/api/v1/...` on `SYNTH_CITY_URL` with the same header; refuses other paths.
