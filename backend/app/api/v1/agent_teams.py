@@ -11,7 +11,7 @@ from typing import NamedTuple
 import httpx
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from app.models.api_model import format_utc_time
@@ -41,7 +41,7 @@ from app.models.factory_schemas import AgentTeamSummaryResponse
 from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.principal import Principal
-from app.services.user_sessions import signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity, signin_enabled
 from app.models.database import (
     AgentTeamSlot,
     AgentTeamPreset,
@@ -58,6 +58,7 @@ from app.models.database import (
     FactoryUser,
     InstallationAcknowledgement,
     TeamGithubScope,
+    UserSession,
 )
 from app.services.github_leader_recovery_service import (
     CancelRevisionRequest, FinalizeMergedLeaderRequest, ReleaseWorkspaceRequest, WorkspaceReleaseContext,
@@ -3528,6 +3529,67 @@ async def list_github_work_items(
     )
 
 
+class RecoveryMerge(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    reason: str = Field(min_length=1, max_length=500)
+
+
+async def _check_recovery_director(
+    db: AsyncSession, request: Request, principal: Principal, preset_id: int,
+) -> None:
+    from app.services.supervisor_ownership import is_active_team_director
+
+    if principal.credential == "emergency_key":
+        await require_operator(request.headers.get("x-synth-city-operator-token"))
+        return
+    # Per-session revocation takes the session row, independently of the team policy lock.
+    await db.scalar(select(UserSession.id).where(UserSession.id == principal.session_id).with_for_update())
+    token = request.headers.get(USER_SESSION_HEADER, "")
+    identity = await resolve_session_identity(db, token, datetime.now(timezone.utc), touch=False)
+    if not signin_enabled() or identity is None:
+        raise HTTPException(401, detail="user_session_invalid")
+    user, session_id = identity
+    await db.refresh(user, attribute_names=["role"])
+    if (user.id, session_id, user.role) != (principal.user_id, principal.session_id, principal.role):
+        raise HTTPException(401, detail="user_session_invalid")
+    if not await is_active_team_director(db, preset_id, user.id):
+        raise HTTPException(403, detail={"code": "not_team_director"})
+
+
+@router.post("/presets/{preset_id}/work-items/{item_id}/recovery-merge")
+async def recovery_merge_route(
+    preset_id: int, item_id: int, request: RecoveryMerge, http_request: Request, response: Response,
+    db: AsyncSession = Depends(get_db), write_context: dict = Depends(operator_write_context),
+):
+    from app.api.v1.factory_maintenance import context
+    from app.services.github_accepted_delivery_service import RECOVERY_MERGE_DIRECTOR
+    from app.services.github_check_observation import GithubCheckObservationError
+    from app.services.github_recovery_merge_service import recovery_merge
+
+    response.headers["Cache-Control"] = "no-store"
+    principal = route_principal(http_request)
+    item, scope = await context(db, preset_id, item_id)
+
+    async def authority_check(session: AsyncSession) -> None:
+        await _check_recovery_director(session, http_request, principal, preset_id)
+
+    try:
+        return await recovery_merge(
+            db, item, scope, github_client, head=request.expected_head_sha, reason=request.reason,
+            actor=_write_actor(write_context), policy=RECOVERY_MERGE_DIRECTOR, authority_check=authority_check,
+        )
+    except GithubApprovalError as error:
+        await db.rollback()
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from None
+    except (TimeoutError, GithubClientResponseError, GithubCheckObservationError, httpx.HTTPError):
+        await db.rollback()
+        raise HTTPException(409, detail="accepted_delivery_evidence_unavailable") from None
+    except (ValueError, IntegrityError, OperationalError):
+        await db.rollback()
+        raise HTTPException(409, detail="accepted_delivery_context_changed") from None
+
+
 @router.post(
     "/github-work-items/{work_item_id}/retry",
     response_model=GithubWorkItemResponse,
@@ -3537,7 +3599,10 @@ async def retry_github_work_item(
     request: GithubWorkItemRetryRequest | None = None,
     principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
+    write_context: dict = Depends(operator_write_context),
 ):
+    from app.services import factory_audit_service as audit
+
     item = await db.get(GithubWorkItem, work_item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="GitHub work item not found")
@@ -3582,8 +3647,18 @@ async def retry_github_work_item(
     if not eligibility.allowed:
         raise _retry_conflict(item, eligibility.block_code or "retry_blocked")
     await github_dispatch_service.reset_for_retry(db, item)
-    if request is not None and request.reason:
-        item.pending_reason = f"retry requested: {request.reason}"
+    reason = request.reason if request is not None else None
+    if reason:
+        item.pending_reason = f"retry requested: {reason}"
+    actor = _write_actor(write_context) if principal is None else audit.derive_actor(
+        actor_kind="member", member_id=principal.member_id, session_id=principal.id, via="mail_tool",
+    )
+    await audit.record_event(
+        db, event_kind="work_item_retry", source="agent_teams.retry_github_work_item",
+        occurred_at=datetime.now(timezone.utc), actor=actor, item_id=item.id, action_outcome="applied",
+        sanitized_reason=reason, before_values={"dispatch_status": "escalated"},
+        after_values={"dispatch_status": item.dispatch_status},
+    )
     await db.commit()
     return await _reload_work_item_response(db, item.id)
 

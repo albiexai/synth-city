@@ -144,29 +144,47 @@ class OperationsHealthService:
         self, db: AsyncSession, *, kind: str, subject: str, detail: str,
         scope_id: int | None = None, work_item_id: int | None = None,
     ) -> bool:
-        """Open the finding, or refresh it while it stays open. Returns True when a new one was opened."""
+        """Open or refresh a finding in a detector's own transaction."""
+        try:
+            created = await self._stage_finding(db, kind=kind, subject=subject, detail=detail,
+                                                scope_id=scope_id, work_item_id=work_item_id)
+            await db.commit()
+            return created
+        except BaseException:
+            await db.rollback()
+            raise
+
+    async def _stage_finding(
+        self, db: AsyncSession, *, kind: str, subject: str, detail: str,
+        scope_id: int | None, work_item_id: int | None,
+    ) -> bool:
         now = datetime.utcnow()
         existing = await db.scalar(select(OperationsFinding).where(
             OperationsFinding.kind == kind, OperationsFinding.subject == subject,
             OperationsFinding.status == "open"))
         if existing is not None:
             existing.last_seen_at = now
-            existing.occurrences = existing.occurrences + 1
+            existing.occurrences += 1
             existing.detail = detail
-            await db.commit()
             return False
-        try:
-            finding = OperationsFinding(
-                kind=kind, subject=subject, detail=detail, scope_id=scope_id, work_item_id=work_item_id,
-                first_seen_at=now, last_seen_at=now)
-            db.add(finding)
-            await db.flush()
-            await self._add_operator_notice(db, finding, scope_id, now)
-            await db.commit()  # the finding and its notice persist together or not at all
-        except BaseException:
-            await db.rollback()
-            raise
+        finding = OperationsFinding(
+            kind=kind, subject=subject, detail=detail, scope_id=scope_id, work_item_id=work_item_id,
+            first_seen_at=now, last_seen_at=now)
+        db.add(finding)
+        await db.flush()
+        await self._add_operator_notice(db, finding, scope_id, now)
         return True
+
+    async def record_recovery_merge_parent_mismatch(
+        self, db: AsyncSession, *, scope_id: int, item_id: int, merge_sha: str | None,
+        expected_head: str, parent_check: str,
+    ) -> None:
+        await self._stage_finding(
+            db, kind="recovery_merge_parent_mismatch", subject=f"work_item:{item_id}",
+            scope_id=scope_id, work_item_id=item_id,
+            detail=(f"Recovery merge parent check was {parent_check} for work item {item_id}. "
+                    f"Merge commit: {merge_sha or 'unavailable'}. Expected second parent: {expected_head}."),
+        )
 
     async def _add_operator_notice(
         self, db: AsyncSession, finding: OperationsFinding, scope_id: int | None, now: datetime,

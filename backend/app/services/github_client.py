@@ -640,7 +640,7 @@ class GithubClient:
                 await client.aclose()
 
     async def _read_git_object(
-        self, endpoint: str, *, token: str, label: str,
+        self, endpoint: str, *, token: str | None, label: str,
         params: dict[str, int | str] | None = None, max_response_bytes: int | None = None,
     ) -> dict:
         if max_response_bytes is not None:
@@ -681,6 +681,20 @@ class GithubClient:
             sha=response_sha,
             tree_sha=self._git_sha(tree.get("sha"), "commit tree"),
         )
+
+    async def get_commit_parents(
+        self, owner: str, repo: str, sha: str, *, token: str | None = None,
+    ) -> tuple[str, ...]:
+        """Read the ordered parents of the exact requested commit."""
+        requested_sha = self._git_sha(sha, "commit request")
+        endpoint = f"/repos/{owner}/{repo}/git/commits/{requested_sha}"
+        body = await self._read_git_object(endpoint, token=token, label="commit")
+        if self._git_sha(body.get("sha"), "commit response") != requested_sha:
+            raise GithubClientResponseError("GitHub commit response did not match the requested SHA")
+        parents = body.get("parents")
+        if not isinstance(parents, list) or any(not isinstance(parent, dict) for parent in parents):
+            raise GithubClientResponseError("GitHub commit response did not contain valid parents")
+        return tuple(self._git_sha(parent.get("sha"), "commit parent") for parent in parents)
 
     async def is_commit_ancestor(
         self, owner: str, repo: str, ancestor: str, descendant: str, *, token: str,
