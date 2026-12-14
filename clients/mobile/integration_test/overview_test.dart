@@ -180,11 +180,25 @@ void main() {
       await tester.pumpAndSettle();
       final boundName = teams.singleWhere((team) => team['id'] == bound)['name'] as String;
       expect(find.widgetWithText(AppBar, boundName), findsOneWidget);
+
+      // The route can settle before the team summary arrives.
+      // All Supervisor fields share one timeout.
+      final summaryWait = Stopwatch()..start();
+      Future<void> waitForField(Finder field) async {
+        const timeout = Duration(seconds: 10);
+        const step = Duration(milliseconds: 100);
+        while (field.evaluate().isEmpty) {
+          final remaining = timeout - summaryWait.elapsed;
+          if (remaining <= Duration.zero) break;
+          await tester.pump(remaining < step ? remaining : step);
+        }
+      }
+
+      await waitForField(find.text(supervisor['name'] as String));
       expect(find.text(supervisor['name'] as String), findsOneWidget);
-      expect(
-        find.textContaining('Actor #${supervisor['actor_id']}'),
-        findsOneWidget,
-      );
+      final actor = find.textContaining('Actor #${supervisor['actor_id']}');
+      await waitForField(actor);
+      expect(actor, findsOneWidget);
       final expectedStatus = switch (supervisor['status']) {
         'healthy' => 'Check-in: Healthy',
         'late' => 'Check-in: Late',
@@ -193,6 +207,7 @@ void main() {
           'Unexpected bound Supervisor status from the disposable seed',
         ),
       };
+      await waitForField(find.text(expectedStatus));
       expect(find.text(expectedStatus), findsOneWidget);
       final context = tester.element(find.text(expectedStatus));
       for (final field in ['checked_at', 'next_check_at']) {
@@ -202,12 +217,15 @@ void main() {
         final hours = offset.inHours.abs().toString().padLeft(2, '0');
         final minutes = (offset.inMinutes.abs() % 60).toString().padLeft(2, '0');
         final zone = "UTC${offset.isNegative ? '-' : '+'}$hours:$minutes";
-        expect(find.byTooltip('$local $zone'), findsOneWidget);
+        final tooltip = find.byTooltip('$local $zone');
+        await waitForField(tooltip);
+        expect(tooltip, findsOneWidget);
       }
-      expect(
-        find.text(supervisor['note'] as String? ?? 'No report provided'),
-        findsOneWidget,
+      final report = find.text(
+        supervisor['note'] as String? ?? 'No report provided',
       );
+      await waitForField(report);
+      expect(report, findsOneWidget);
       final members = find.text('Team members');
       await tester.ensureVisible(members);
       await tester.tap(members);
