@@ -22,6 +22,7 @@ type teamsPanel struct {
 	roster  []factory.TeamPreset
 	err     error
 	cancel  context.CancelFunc // roster read in flight
+	readAt  time.Time          // when the roster was read; zero when it was not
 	row     int
 	scroll  int
 	details map[int64]*teamDetail
@@ -35,6 +36,7 @@ type teamDetail struct {
 	membersErr error
 	summary    factory.TeamSummary
 	summaryErr error
+	readAt     time.Time // when a part was read; zero when both reads failed
 }
 
 type teamsResult struct {
@@ -72,7 +74,7 @@ func (m *model) closeTeams() {
 	m.teams = nil
 }
 
-func (m *model) receiveTeamsRoster(msg teamsResult) tea.Cmd {
+func (m *model) receiveTeamsRoster(msg teamsResult, now time.Time) tea.Cmd {
 	p := m.teams
 	if msg.panel != p || p == nil {
 		return nil
@@ -82,6 +84,7 @@ func (m *model) receiveTeamsRoster(msg teamsResult) tea.Cmd {
 	if msg.err != nil {
 		return nil
 	}
+	p.readAt = now
 	for i, t := range p.roster {
 		if t.ID == m.query.Team {
 			p.row = i
@@ -111,7 +114,7 @@ func (m *model) readTeamDetail() tea.Cmd {
 	}
 }
 
-func (m *model) receiveTeamDetail(msg teamDetailResult) {
+func (m *model) receiveTeamDetail(msg teamDetailResult, now time.Time) {
 	p := m.teams
 	if msg.panel != p || p == nil || p.reading != msg.detail {
 		return // The row changed, so this read was cancelled or superseded.
@@ -120,6 +123,9 @@ func (m *model) receiveTeamDetail(msg teamDetailResult) {
 	msg.detail.cancel()
 	if errors.Is(msg.detail.membersErr, context.Canceled) || errors.Is(msg.detail.summaryErr, context.Canceled) {
 		return
+	}
+	if msg.detail.membersErr == nil || msg.detail.summaryErr == nil {
+		msg.detail.readAt = now
 	}
 	p.details[msg.detail.team] = msg.detail
 }
@@ -169,12 +175,16 @@ func renderTeams(s screen, p ink) string {
 	lines := []string{section(p, "Teams", w)}
 	if t.cancel != nil {
 		lines = append(lines, p.apply(quiet, clip("Reading teams…", w)))
-	} else if t.err != nil {
-		lines = append(lines, p.apply(danger, clip("Could not load teams: "+plain(t.err.Error()), w)))
-	} else if len(t.roster) == 0 {
-		lines = append(lines, p.apply(quiet, "No teams available."))
 	} else {
-		lines = append(lines, teamLines(s, p)...)
+		lines = append(lines, p.apply(quiet, clip(observedLabel(t.readAt, s.Now), w)))
+		switch {
+		case t.err != nil:
+			lines = append(lines, p.apply(danger, clip("Could not load teams: "+plain(t.err.Error()), w)))
+		case len(t.roster) == 0:
+			lines = append(lines, p.apply(quiet, "No teams available."))
+		default:
+			lines = append(lines, teamLines(s, p)...)
+		}
 	}
 	hints := []string{"Enter filter board", "Esc close", "↑/↓ select", "PgUp/PgDn scroll", "r reload"}
 	if t.cancel != nil {
@@ -211,7 +221,7 @@ func teamLines(s screen, p ink) []string {
 			lines = append(lines, teamDetailLines(s, p, t.details[team.ID])...)
 		}
 	}
-	room := max(1, s.Height-2)
+	room := max(1, s.Height-3)
 	first := max(0, selected-min(selected, room/4)) + t.scroll
 	first = min(first, max(0, len(lines)-room))
 	return lines[first:min(first+room, len(lines))]
@@ -252,6 +262,7 @@ func teamDetailLines(s screen, p ink, d *teamDetail) []string {
 	add := func(style lipgloss.Style, text string) {
 		lines = append(lines, wrapText(p, indent, text, w, style)...)
 	}
+	add(quiet, observedLabel(d.readAt, s.Now))
 	field := func(label, value string) { add(quiet, label+": "+value) }
 	if d.summaryErr != nil {
 		add(danger, teamReadFailure("Team summary unavailable", d.summaryErr))

@@ -19,6 +19,7 @@ func TestTeamsViewGolden(t *testing.T) {
 			{Name: "CB1", Role: "builder", Harness: "Claude Code", Model: "sonnet", Effort: "high"},
 			{}, // Nothing reported: every fact is unknown, never a default.
 		},
+		readAt: now.Add(-3 * time.Minute),
 		summary: factory.TeamSummary{
 			Campaign:   &factory.TeamCampaign{Done: &done, InScope: &scope, Closed: &closed, BacklogStale: true},
 			Supervisor: &factory.TeamSupervisor{Status: "late", ActorID: 1, ActorName: "Sue", CheckedAt: now.Add(-3 * time.Hour), NextCheckAt: now.Add(-30 * time.Minute), Overdue: true},
@@ -28,8 +29,8 @@ func TestTeamsViewGolden(t *testing.T) {
 		name  string
 		panel *teamsPanel
 	}{
-		{"teams_empty", &teamsPanel{}},
-		{"teams_one_team", &teamsPanel{roster: []factory.TeamPreset{team}, details: map[int64]*teamDetail{3: detail}}},
+		{"teams_empty", &teamsPanel{readAt: now.Add(-time.Minute)}},
+		{"teams_one_team", &teamsPanel{readAt: now.Add(-time.Minute), roster: []factory.TeamPreset{team}, details: map[int64]*teamDetail{3: detail}}},
 		{"teams_error", &teamsPanel{err: errors.New("Factory HTTP 503")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -43,17 +44,17 @@ func TestTeamsViewFiltersBoardAndCancelsSupersededRead(t *testing.T) {
 	m.width, m.height = 90, 30
 	api.roster = []factory.TeamPreset{{ID: 42, Name: "Alpha"}, {ID: 99, Name: "Beta"}}
 	sendPage(m, epoch, row(7, "active"))
-	firstRead := m.receiveTeamsRoster(m.key("T", epoch)().(teamsResult))
+	firstRead := m.receiveTeamsRoster(m.key("T", epoch)().(teamsResult), epoch)
 	if firstRead == nil {
 		t.Fatal("the highlighted team was not read")
 	}
 	stale := firstRead().(teamDetailResult)
 	secondRead := m.key("j", epoch)
-	m.receiveTeamDetail(stale)
+	m.receiveTeamDetail(stale, epoch)
 	if m.teams.details[42] != nil {
 		t.Fatal("a read superseded by a row change was cached")
 	}
-	m.receiveTeamDetail(secondRead().(teamDetailResult))
+	m.receiveTeamDetail(secondRead().(teamDetailResult), epoch)
 	if m.teams.details[99] == nil || !strings.Contains(m.View(), "Beta") {
 		t.Fatalf("the current team was not shown:\n%s", m.View())
 	}
@@ -61,5 +62,28 @@ func TestTeamsViewFiltersBoardAndCancelsSupersededRead(t *testing.T) {
 	m.apply(m.key("enter", epoch)().(result), epoch)
 	if q := api.queries[len(api.queries)-1]; q.Team != 99 || m.teams != nil {
 		t.Fatalf("Enter did not filter the board to the team and close the view: %+v", q)
+	}
+}
+
+func TestTeamsViewShowsAgeOfCachedReads(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	m, api := testModel(t, 0)
+	m.width, m.height = 90, 30
+	api.roster = []factory.TeamPreset{{ID: 42, Name: "Alpha"}}
+	read := m.receiveTeamsRoster(m.key("T", epoch)().(teamsResult), epoch)
+	if v := render(m.screen(epoch)); !strings.Contains(v, "observed just now") || !strings.Contains(v, "Reading team details") {
+		t.Fatalf("a fresh roster read, and a detail still reading, were not shown:\n%s", v)
+	}
+	m.receiveTeamDetail(read().(teamDetailResult), epoch)
+	later := epoch.Add(3 * time.Minute)
+	if v := render(m.screen(later)); strings.Count(v, "observed 3 min ago") != 2 {
+		t.Fatalf("the roster and the cached detail should each show their age:\n%s", v)
+	}
+	// A detail whose reads both failed has no read time: unknown, never "just now".
+	failed := &teamDetail{team: 42, cancel: func() {}, membersErr: errors.New("down"), summaryErr: errors.New("down")}
+	m.teams.reading = failed
+	m.receiveTeamDetail(teamDetailResult{m.teams, failed}, epoch)
+	if v := render(m.screen(later)); !strings.Contains(v, "observed unknown") || strings.Count(v, "observed 3 min ago") != 1 {
+		t.Fatalf("a detail without a read time must show unknown:\n%s", v)
 	}
 }
