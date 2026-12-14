@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import String, and_, cast, func, literal, or_, select, text, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,7 @@ from app.database import AsyncSessionLocal, Base
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
+    FactoryAuditEvent,
     GithubRequiredCheckWatch,
     GithubWorkItem,
     MailMessage,
@@ -48,8 +49,9 @@ CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
 ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
+RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
-         ITEM_SKIPPED, POLL_ROLLED_BACK, TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
+         ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -144,47 +146,64 @@ class OperationsHealthService:
         self, db: AsyncSession, *, kind: str, subject: str, detail: str,
         scope_id: int | None = None, work_item_id: int | None = None,
     ) -> bool:
-        """Open or refresh a finding in a detector's own transaction."""
-        try:
-            created = await self._stage_finding(db, kind=kind, subject=subject, detail=detail,
-                                                scope_id=scope_id, work_item_id=work_item_id)
-            await db.commit()
-            return created
-        except BaseException:
-            await db.rollback()
-            raise
-
-    async def _stage_finding(
-        self, db: AsyncSession, *, kind: str, subject: str, detail: str,
-        scope_id: int | None, work_item_id: int | None,
-    ) -> bool:
+        """Open the finding, or refresh it while it stays open. Returns True when a new one was opened."""
         now = datetime.utcnow()
         existing = await db.scalar(select(OperationsFinding).where(
             OperationsFinding.kind == kind, OperationsFinding.subject == subject,
             OperationsFinding.status == "open"))
         if existing is not None:
             existing.last_seen_at = now
-            existing.occurrences += 1
+            existing.occurrences = existing.occurrences + 1
             existing.detail = detail
+            await db.commit()
             return False
-        finding = OperationsFinding(
-            kind=kind, subject=subject, detail=detail, scope_id=scope_id, work_item_id=work_item_id,
-            first_seen_at=now, last_seen_at=now)
-        db.add(finding)
-        await db.flush()
-        await self._add_operator_notice(db, finding, scope_id, now)
+        try:
+            finding = OperationsFinding(
+                kind=kind, subject=subject, detail=detail, scope_id=scope_id, work_item_id=work_item_id,
+                first_seen_at=now, last_seen_at=now)
+            db.add(finding)
+            await db.flush()
+            await self._add_operator_notice(db, finding, scope_id, now)
+            await db.commit()  # the finding and its notice persist together or not at all
+        except BaseException:
+            await db.rollback()
+            raise
         return True
 
-    async def record_recovery_merge_parent_mismatch(
-        self, db: AsyncSession, *, scope_id: int, item_id: int, merge_sha: str | None,
-        expected_head: str, parent_check: str,
+    async def reconcile_recovery_merge_findings(
+        self, db: AsyncSession, *, item_id: int | None = None, repository: tuple[str, str] | None = None,
     ) -> None:
-        await self._stage_finding(
-            db, kind="recovery_merge_parent_mismatch", subject=f"work_item:{item_id}",
-            scope_id=scope_id, work_item_id=item_id,
-            detail=(f"Recovery merge parent check was {parent_check} for work item {item_id}. "
-                    f"Merge commit: {merge_sha or 'unavailable'}. Expected second parent: {expected_head}."),
+        """Publish missing findings from the committed, exact-merge audit."""
+        subject = literal("recovery_merge:") + cast(FactoryAuditEvent.id, String)
+        recorded = select(OperationsFinding.id).where(
+            OperationsFinding.kind == RECOVERY_MERGE_PARENT_MISMATCH,
+            OperationsFinding.subject == subject,
+        ).exists()
+        pending = select(
+            FactoryAuditEvent.id, FactoryAuditEvent.scope_id, FactoryAuditEvent.item_id, FactoryAuditEvent.after_values,
+        ).where(
+            FactoryAuditEvent.event_kind == "recovery_merge",
+            FactoryAuditEvent.item_id.is_not(None),
+            FactoryAuditEvent.after_values["parent_check"].as_string().in_(("mismatch", "unavailable")),
+            ~recorded,
         )
+        if item_id is not None:
+            pending = pending.where(FactoryAuditEvent.item_id == item_id)
+        if repository is not None:
+            owner, repo = repository
+            pending = pending.join(TeamGithubScope, TeamGithubScope.id == FactoryAuditEvent.scope_id).where(
+                TeamGithubScope.repo_owner == owner, TeamGithubScope.repo_name == repo,
+            )
+        events = (await db.execute(pending.order_by(FactoryAuditEvent.id).limit(SWEEP_LIMIT))).all()
+        for event in events:
+            evidence = event.after_values
+            merge_sha = evidence.get("merge_commit_sha") or "unavailable"
+            await self._open(
+                db, kind=RECOVERY_MERGE_PARENT_MISMATCH, subject=f"recovery_merge:{event.id}",
+                scope_id=event.scope_id, work_item_id=event.item_id,
+                detail=(f"Recovery merge parent check was {evidence['parent_check']} for work item "
+                        f"{event.item_id}. Merge commit: {merge_sha}. Expected second parent: {evidence['head_sha']}."),
+            )
 
     async def _add_operator_notice(
         self, db: AsyncSession, finding: OperationsFinding, scope_id: int | None, now: datetime,
@@ -449,6 +468,7 @@ class OperationsHealthService:
             async with self._session() as db:
                 await self._resolve(db, await self._open_findings(
                     db, POLL_ROLLED_BACK, subject=f"repo:{owner}/{repo}"))
+                await self.reconcile_recovery_merge_findings(db, repository=(owner, repo))
         except Exception:
             self._failed("poll success record")
 

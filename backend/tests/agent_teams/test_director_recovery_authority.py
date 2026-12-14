@@ -6,7 +6,10 @@ import pytest
 from sqlalchemy import select
 
 from app.api.v1 import deps, factory_maintenance
-from app.models.database import FactoryAuditEvent, TeamDirector
+from app.models.database import FactoryAuditEvent, GithubWorkItem, GithubWorkspace, TeamDirector
+from app.services import team_directors_service
+from app.services.github_workspace_service import GithubWorkspaceConfigError, github_workspace_service
+from app.services.principal import Principal
 from tests.agent_teams.test_end_stopped_work_item import _body, _stopped
 from tests.users.test_read_authority import API, read_client as read_client
 from tests.users.test_user_sessions import issue_session, signin_config as signin_config
@@ -64,4 +67,59 @@ async def test_end_stopped_team_guard_removal(read_client, user_store, tmp_path,
     )
     if end.await_count != 1:
         pytest.fail("The inert handler did not run.")
+    assert response.status_code == 403
+
+
+async def end_stopped_during_director_removal(read_client, user_store, tmp_path, monkeypatch, *, remove_guard=False):
+    caller_id, _, caller = await issue_session(user_store, "departing-director")
+    admin_id, _, _ = await issue_session(user_store, "continuing-director", role="admin")
+    async with user_store() as db:
+        preset, _, item, workspace = await _stopped(db, tmp_path)
+        team_id, item_id, workspace_id = preset.id, item.id, workspace.id
+        db.add_all(TeamDirector(preset_id=team_id, user_id=user) for user in (caller_id, admin_id))
+        await db.commit()
+
+    checks = 0
+
+    async def inspect_workspace(*_args):
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            async with user_store.begin() as db:
+                await team_directors_service.remove_director(
+                    db, Principal(admin_id, "admin", "session", "api"), team_id, caller_id,
+                )
+
+    revoke = AsyncMock(side_effect=GithubWorkspaceConfigError("Inert release boundary"))
+    monkeypatch.setattr(github_workspace_service, "delegated_release_blocker", inspect_workspace)
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", revoke)
+    if remove_guard:
+        monkeypatch.setattr(factory_maintenance, "check_recovery_caller", AsyncMock())
+
+    response = await read_client.post(
+        f"{API}/agent-teams/presets/{team_id}/work-items/{item_id}/end-stopped",
+        json=_body(item_id, "deferred"), headers=caller,
+    )
+    if checks == 0:
+        pytest.fail("The request did not reach the workspace evidence check.")
+    async with user_store() as db:
+        assert (await db.get(GithubWorkItem, item_id)).dispatch_status == "escalated"
+        assert (await db.get(GithubWorkspace, workspace_id)).leased_item_id == item_id
+    return response, revoke
+
+
+async def test_end_stopped_rechecks_directorship_before_workspace_release(read_client, user_store, tmp_path, monkeypatch):
+    response, revoke = await end_stopped_during_director_removal(read_client, user_store, tmp_path, monkeypatch)
+    assert response.status_code == 403 and response.json()["detail"]["code"] == "not_team_director"
+    revoke.assert_not_awaited()
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="End-stopped must recheck the caller before release.")
+async def test_end_stopped_settlement_authority_removal(read_client, user_store, tmp_path, monkeypatch):
+    response, revoke = await end_stopped_during_director_removal(
+        read_client, user_store, tmp_path, monkeypatch, remove_guard=True,
+    )
+    if revoke.await_count != 1:
+        pytest.fail("The inert release boundary was not reached.")
     assert response.status_code == 403

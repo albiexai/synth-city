@@ -1,5 +1,6 @@
 """Recovery merge gates and evidence, with inert GitHub calls."""
 
+import asyncio
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
@@ -10,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.api.v1 import agent_teams, deps
+from app.api.v1 import agent_teams, deps, factory_maintenance
 from app.config import settings
 from app.models.database import FactoryAuditEvent, GithubMergeAttempt, OperationsFinding, TeamDirector, UserSession
 from app.services import github_accepted_delivery_service as delivery, team_directors_service, user_sessions
@@ -18,6 +19,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_verification_service import github_verification_service
+from app.services.operations_health_service import operations_health_service
 from app.services.principal import Principal
 from tests.agent_mail.test_api import _dispatch_approval_fixture
 from tests.agent_teams.test_github_verification_service import db as db
@@ -86,6 +88,87 @@ async def test_recovery_merge_records_parent_evidence(db, stopped_merge, parent_
     assert [finding.kind for finding in findings] == ([] if parent_check == "ok" else [FINDING])
     if findings:
         assert findings[0].work_item_id == a.item.id and MERGE_SHA in findings[0].detail
+
+
+async def test_recovery_merge_finding_failure_preserves_settlement(db, stopped_merge, monkeypatch):
+    a, github, app, url, (_, _, headers), *_ = stopped_merge
+    github.get_commit_parents.side_effect = TimeoutError("Synthetic parent timeout")
+    publish_notice = operations_health_service._add_operator_notice
+    monkeypatch.setattr(operations_health_service, "_add_operator_notice", AsyncMock(
+        side_effect=RuntimeError("Synthetic finding publication failure")))
+    response = await submit(app, url, a.head, headers)
+    assert response.status_code == 200 and response.json()["parent_check"] == "unavailable"
+    await db.refresh(a.item)
+    await db.refresh(a.scope)
+    assert a.item.dispatch_status == "merged" and a.item.auto_merged_at
+    assert await github_verification_service._auto_merge_budget_exhausted(db, a.scope)
+    audit = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "recovery_merge"))
+    assert audit.after_values["parent_check"] == "unavailable" and audit.after_values["merge_commit_sha"] == MERGE_SHA
+    assert await db.scalar(select(GithubMergeAttempt.status)) == "merged"
+    assert await db.scalar(select(OperationsFinding)) is None
+
+    monkeypatch.setattr(operations_health_service, "_add_operator_notice", publish_notice)
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+    monkeypatch.setattr(operations_health_service, "_session", sessions)
+    await db.commit()
+    for _ in range(2):
+        await operations_health_service.record_poll_success(a.scope.repo_owner, a.scope.repo_name)
+    async with sessions() as view:
+        findings = (await view.scalars(select(OperationsFinding))).all()
+        assert [(finding.kind, finding.work_item_id) for finding in findings] == [(FINDING, a.item.id)]
+        assert findings[0].occurrences == 1
+
+
+async def recovery_at_request_deadline(stopped_merge, monkeypatch, *, remove_settlement_protection=False):
+    a, github, app, url, (_, _, headers), *_ = stopped_merge
+    timeout_at = asyncio.timeout_at
+    budget = None
+    original_merge = github.merge_pull
+
+    def track_budget(when):
+        nonlocal budget
+        budget = timeout_at(when)
+        if remove_settlement_protection:
+            reschedule = budget.reschedule
+
+            def keep_expiry(deadline):
+                if deadline is not None:
+                    reschedule(deadline)
+
+            monkeypatch.setattr(budget, "reschedule", keep_expiry)
+        return budget
+
+    async def confirm_at_expiry(*args, **kwargs):
+        result = await original_merge(*args, **kwargs)
+        budget.reschedule(asyncio.get_running_loop().time())
+        return result
+
+    async def parent_timeout(*_args):
+        await asyncio.sleep(0)
+        raise TimeoutError("Synthetic parent timeout")
+
+    monkeypatch.setattr(asyncio, "timeout_at", track_budget)
+    monkeypatch.setattr(github, "merge_pull", confirm_at_expiry)
+    github.get_commit_parents.side_effect = parent_timeout
+    response = await submit(app, url, a.head, headers)
+    if github.merge_head_shas != [a.head]:
+        pytest.fail("The fake GitHub merge was not confirmed.")
+    return response
+
+
+async def test_recovery_settles_after_confirmation_at_the_merge_deadline(db, stopped_merge, monkeypatch):
+    response = await recovery_at_request_deadline(stopped_merge, monkeypatch)
+    assert response.status_code == 200 and response.json()["parent_check"] == "unavailable"
+    a, *_ = stopped_merge
+    await db.refresh(a.item)
+    assert a.item.dispatch_status == "merged" and a.item.auto_merged_at
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The request deadline must not roll back a confirmed merge.")
+async def test_confirmed_merge_deadline_guard_removal(stopped_merge, monkeypatch):
+    response = await recovery_at_request_deadline(stopped_merge, monkeypatch, remove_settlement_protection=True)
+    assert response.status_code == 200
 
 
 async def prepare_refusal(db, stopped_merge, monkeypatch, case):
@@ -167,13 +250,13 @@ async def test_recovery_merge_guard_removal(db, stopped_merge, monkeypatch, case
         from app.services import supervisor_ownership
         monkeypatch.setattr(supervisor_ownership, "is_active_team_director", AsyncMock(return_value=True))
     else:
-        original_resolver = agent_teams.resolve_session_identity
+        original_resolver = factory_maintenance.resolve_session_identity
         _, _, original_headers = stopped_merge[4]
         user_and_session = await original_resolver(db, original_headers["X-Synth-City-User-Session"],
                                                    datetime.now(timezone.utc), touch=False)
         if user_and_session is None:
             pytest.fail("The synthetic session was not initially valid.")
-        monkeypatch.setattr(agent_teams, "resolve_session_identity", AsyncMock(return_value=user_and_session))
+        monkeypatch.setattr(factory_maintenance, "resolve_session_identity", AsyncMock(return_value=user_and_session))
     request_merge = AsyncMock(return_value={"merged": False})
     monkeypatch.setattr(github, "merge_pull", request_merge)
     response = await submit(app, url, head, headers)
@@ -205,7 +288,7 @@ async def trace_recovery_authority_lock(db, stopped_merge, monkeypatch, lock_kin
         monkeypatch.setattr(agent_teams, "_check_recovery_director", read_director)
     else:
         scalar = db.scalar
-        resolve_session = agent_teams.resolve_session_identity
+        resolve_session = factory_maintenance.resolve_session_identity
 
         async def observe_session_query(statement, *args, **kwargs):
             columns = getattr(statement, "column_descriptions", ())
@@ -224,7 +307,7 @@ async def trace_recovery_authority_lock(db, stopped_merge, monkeypatch, lock_kin
             return await resolve_session(*args, **kwargs)
 
         monkeypatch.setattr(db, "scalar", observe_session_query)
-        monkeypatch.setattr(agent_teams, "resolve_session_identity", read_session)
+        monkeypatch.setattr(factory_maintenance, "resolve_session_identity", read_session)
 
     response = await submit(app, url, a.head, headers)
     if inert_merge.await_count != 1 or response.json()["detail"] != "accepted_delivery_merge_refused":

@@ -41,7 +41,7 @@ from app.models.factory_schemas import AgentTeamSummaryResponse
 from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.principal import Principal
-from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity, signin_enabled
+from app.services.user_sessions import signin_enabled
 from app.models.database import (
     AgentTeamSlot,
     AgentTeamPreset,
@@ -58,7 +58,6 @@ from app.models.database import (
     FactoryUser,
     InstallationAcknowledgement,
     TeamGithubScope,
-    UserSession,
 )
 from app.services.github_leader_recovery_service import (
     CancelRevisionRequest, FinalizeMergedLeaderRequest, ReleaseWorkspaceRequest, WorkspaceReleaseContext,
@@ -3538,23 +3537,9 @@ class RecoveryMerge(BaseModel):
 async def _check_recovery_director(
     db: AsyncSession, request: Request, principal: Principal, preset_id: int,
 ) -> None:
-    from app.services.supervisor_ownership import is_active_team_director
+    from app.api.v1.factory_maintenance import check_recovery_caller
 
-    if principal.credential == "emergency_key":
-        await require_operator(request.headers.get("x-synth-city-operator-token"))
-        return
-    # Per-session revocation takes the session row, independently of the team policy lock.
-    await db.scalar(select(UserSession.id).where(UserSession.id == principal.session_id).with_for_update())
-    token = request.headers.get(USER_SESSION_HEADER, "")
-    identity = await resolve_session_identity(db, token, datetime.now(timezone.utc), touch=False)
-    if not signin_enabled() or identity is None:
-        raise HTTPException(401, detail="user_session_invalid")
-    user, session_id = identity
-    await db.refresh(user, attribute_names=["role"])
-    if (user.id, session_id, user.role) != (principal.user_id, principal.session_id, principal.role):
-        raise HTTPException(401, detail="user_session_invalid")
-    if not await is_active_team_director(db, preset_id, user.id):
-        raise HTTPException(403, detail={"code": "not_team_director"})
+    await check_recovery_caller(db, request, principal, preset_id)
 
 
 @router.post("/presets/{preset_id}/work-items/{item_id}/recovery-merge")
