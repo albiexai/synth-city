@@ -109,7 +109,7 @@ func (m *model) readTeamDetail() tea.Cmd {
 	client := m.client
 	return func() tea.Msg {
 		d.members, d.membersErr = client.TeamMembers(ctx, d.team)
-		d.summary, d.summaryErr = client.TeamSummary(ctx, d.team)
+		d.summary, d.summaryErr = client.TeamSummary(ctx, d.team, time.Now)
 		return teamDetailResult{p, d}
 	}
 }
@@ -268,6 +268,10 @@ func teamDetailLines(s screen, p ink, d *teamDetail) []string {
 		add(danger, teamReadFailure("Team summary unavailable", d.summaryErr))
 	} else {
 		sum := d.summary
+		add(heading, "Why it needs you")
+		for _, line := range attentionText(sum.Attention, s.Now) {
+			add(quiet, line)
+		}
 		if c := sum.Campaign; c != nil {
 			add(heading, "Active campaign")
 			switch {
@@ -321,6 +325,33 @@ func teamReadFailure(what string, err error) string {
 		return err.Error()
 	}
 	return what + ": " + plain(err.Error())
+}
+
+// attentionText is the "Why it needs you" body. A summary past its validity
+// time is stale; one with no validity window is incomplete, never clear.
+func attentionText(a factory.AttentionPreview, now time.Time) []string {
+	if a.ValidUntil.IsZero() {
+		a = factory.AttentionPreview{}
+	} else if !now.Before(a.ValidUntil) {
+		return []string{"Reasons unknown · observation is stale."}
+	}
+	var lines []string
+	if !a.Complete {
+		lines = append(lines, "Other reasons unknown · observation is incomplete.")
+		if len(a.Reasons) == 0 {
+			lines[0] = "Reasons unknown · observation is incomplete."
+		}
+	}
+	if a.ContextNote != "" {
+		lines = append(lines, a.ContextNote)
+	}
+	if a.Complete && len(a.Reasons) == 0 && a.ContextNote == "" {
+		lines = append(lines, "No Director action reported.")
+	}
+	for _, r := range a.Reasons {
+		lines = append(lines, "· "+r.Label)
+	}
+	return lines
 }
 
 func supervisorText(o *factory.TeamSupervisor, now time.Time) []string {

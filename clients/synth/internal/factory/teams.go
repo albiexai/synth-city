@@ -55,6 +55,7 @@ type TeamSupervisor struct {
 type TeamSummary struct {
 	Campaign   *TeamCampaign   // nil when no campaign is active or finishing
 	Supervisor *TeamSupervisor // nil when the controller reported none
+	Attention  AttentionPreview
 }
 
 // readError marks a response the client rejects; it never escapes this package.
@@ -127,6 +128,14 @@ func count(v any) int {
 	return int(i)
 }
 
+func optionalID(v any) *int64 {
+	if v == nil {
+		return nil
+	}
+	i := positiveID(v)
+	return &i
+}
+
 func optionalCount(v any) *int {
 	if v == nil {
 		return nil
@@ -176,14 +185,15 @@ func text(v any) string {
 
 var instantPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$`)
 
-// parseInstant reads a controller time. The controller stores UTC and may omit the offset.
-func parseInstant(v any) time.Time {
+// parseInstant reads a controller time. The controller stores UTC and may omit
+// the offset; naiveUTC says whether that is accepted.
+func parseInstant(v any, naiveUTC bool) time.Time {
 	s, ok := v.(string)
 	if !ok {
 		reject()
 	}
 	m := instantPattern.FindStringSubmatch(s)
-	if m == nil {
+	if m == nil || (m[1] == "" && !naiveUTC) {
 		reject()
 	}
 	if m[1] == "" {
@@ -200,7 +210,7 @@ func optionalInstant(v any) time.Time {
 	if v == nil {
 		return time.Time{}
 	}
-	return parseInstant(v)
+	return parseInstant(v, true)
 }
 
 func (c *Client) readTeamObject(ctx context.Context, path string) (map[string]any, error) {
@@ -324,8 +334,11 @@ func (c *Client) TeamMembers(ctx context.Context, team int64) ([]TeamMember, err
 	return members, err
 }
 
-// TeamSummary reads a team's active campaign and Supervisor observation.
-func (c *Client) TeamSummary(ctx context.Context, team int64) (TeamSummary, error) {
+// TeamSummary reads a team's attention preview, active campaign and Supervisor
+// observation. clock is the viewer's clock, read after the response arrives and
+// used only to judge the summary's validity: the controller stamps the summary
+// when it handles the request, so a time taken before the request is too early.
+func (c *Client) TeamSummary(ctx context.Context, team int64, clock func() time.Time) (TeamSummary, error) {
 	if team <= 0 {
 		return TeamSummary{}, ErrUnknownTeam
 	}
@@ -342,6 +355,7 @@ func (c *Client) TeamSummary(ctx context.Context, team int64) (TeamSummary, erro
 			s.Supervisor = decodeTeamSupervisor(data["supervisor_observation"])
 		}
 		s.Campaign = decodeTeamCampaign(data["campaign"])
+		s.Attention = teamAttention(data, clock())
 	})
 	return s, err
 }

@@ -50,7 +50,7 @@ type reader interface {
 	Teams(context.Context) ([]factory.Team, error)
 	TeamRoster(context.Context) ([]factory.TeamPreset, error)
 	TeamMembers(context.Context, int64) ([]factory.TeamMember, error)
-	TeamSummary(context.Context, int64) (factory.TeamSummary, error)
+	TeamSummary(context.Context, int64, func() time.Time) (factory.TeamSummary, error)
 	Campaigns(context.Context, int64) ([]factory.CampaignProgress, error)
 	SearchIssue(context.Context, factory.Query, int64) ([]factory.Work, error)
 	AgentPanes(context.Context, int64) ([]factory.AgentPane, error)

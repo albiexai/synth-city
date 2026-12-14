@@ -21,6 +21,11 @@ func TestTeamsViewGolden(t *testing.T) {
 		},
 		readAt: now.Add(-3 * time.Minute),
 		summary: factory.TeamSummary{
+			Attention: factory.AttentionPreview{
+				Reasons:     []factory.AttentionReason{{Label: "PR review requested · #3", WorkItemID: 54}, {Label: "Team on hold"}},
+				ValidUntil:  now.Add(time.Minute),
+				ContextNote: "Work owner stalled",
+			},
 			Campaign:   &factory.TeamCampaign{Done: &done, InScope: &scope, Closed: &closed, BacklogStale: true},
 			Supervisor: &factory.TeamSupervisor{Status: "late", ActorID: 1, ActorName: "Sue", CheckedAt: now.Add(-3 * time.Hour), NextCheckAt: now.Add(-30 * time.Minute), Overdue: true},
 		},
@@ -34,7 +39,7 @@ func TestTeamsViewGolden(t *testing.T) {
 		{"teams_error", &teamsPanel{err: errors.New("Factory HTTP 503")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assertGolden(t, tc.name, render(screen{Width: 90, Height: 34, Now: now, teams: tc.panel}))
+			assertGolden(t, tc.name, render(screen{Width: 90, Height: 40, Now: now, teams: tc.panel}))
 		})
 	}
 }
@@ -85,5 +90,27 @@ func TestTeamsViewShowsAgeOfCachedReads(t *testing.T) {
 	m.receiveTeamDetail(teamDetailResult{m.teams, failed}, epoch)
 	if v := render(m.screen(later)); !strings.Contains(v, "observed unknown") || strings.Count(v, "observed 3 min ago") != 1 {
 		t.Fatalf("a detail without a read time must show unknown:\n%s", v)
+	}
+}
+
+func TestAttentionTextSaysWhatIsKnownAndUnknown(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	fresh, expired := now.Add(time.Minute), now.Add(-time.Second)
+	reasons := []factory.AttentionReason{{Label: "Team on hold"}}
+	for _, tc := range []struct {
+		name string
+		in   factory.AttentionPreview
+		want []string
+	}{
+		{"known empty", factory.AttentionPreview{Complete: true, ValidUntil: fresh}, []string{"No Director action reported."}},
+		{"known empty with a note", factory.AttentionPreview{Complete: true, ValidUntil: fresh, ContextNote: "Work owner stalled"}, []string{"Work owner stalled"}},
+		{"stale hides every reason", factory.AttentionPreview{Complete: true, ValidUntil: expired, Reasons: reasons}, []string{"Reasons unknown · observation is stale."}},
+		{"no validity window is incomplete, never clear", factory.AttentionPreview{Complete: true, Reasons: reasons}, []string{"Reasons unknown · observation is incomplete."}},
+		{"incomplete and empty", factory.AttentionPreview{ValidUntil: fresh}, []string{"Reasons unknown · observation is incomplete."}},
+		{"incomplete with reasons", factory.AttentionPreview{ValidUntil: fresh, Reasons: reasons}, []string{"Other reasons unknown · observation is incomplete.", "· Team on hold"}},
+	} {
+		if got := attentionText(tc.in, now); strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
