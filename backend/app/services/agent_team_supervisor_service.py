@@ -160,12 +160,11 @@ async def observe_supervisor(db, preset_id: int, *, now: datetime | None = None)
     return observation
 
 
-async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
-                          grace_seconds: int | None, set_grace: bool, now: datetime | None = None,
-                          expected_binding_version: int | None = None,
-                          expected_team_context_key: str | None = None,
-                          recording_actor: dict | None = None) -> dict:
-    """Register an operator-selected actor without changing team permissions.
+async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_seconds: int | None,
+                        set_grace: bool, recording_actor: dict | None, expected_binding_version: int | None = None,
+                        expected_team_context_key: str | None = None, now: datetime | None = None,
+                        reason: str | None = None) -> dict:
+    """Apply a binding and its audit event in the caller’s transaction.
 
     ``expected_binding_version`` and ``expected_team_context_key``: when given (they come together), the write applies only to
     the binding that the caller reviewed, in the team lifetime (the active context key) that the caller reviewed. The key is
@@ -180,7 +179,6 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
     protected = expected_binding_version is not None
     if protected and (expected_binding_version != team.supervisor_binding_version
             or expected_team_context_key != await audit.current_context_key(db, "team", preset_id)):
-        await db.rollback()
         raise ValueError("supervisor_binding_changed")
     actor = await db.get(MailExternalActor, actor_id) if actor_id is not None else None
     if actor_id is not None and actor is None:
@@ -189,10 +187,9 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
     expected_binding = _current_binding(team)
     # Mail sends lock the actor before reading its bound teams. Keep that lock order here.
     actor_ids = {bound_id for bound_id in (old_actor, actor_id) if bound_id is not None}
-    for bound_id in sorted(actor_ids):
-        await db.execute(
-            update(MailExternalActor).where(MailExternalActor.id == bound_id).values(was_bound_as_supervisor=True)
-        )
+    if actor_ids:
+        await db.execute(select(MailExternalActor.id).where(MailExternalActor.id.in_(actor_ids))
+                         .order_by(MailExternalActor.id).with_for_update())
     values = {"supervisor_actor_id": actor_id, "updated_at": current.replace(tzinfo=None),
               "supervisor_last_run_id": None,
               "supervisor_binding_version": AgentTeamPreset.supervisor_binding_version + 1}
@@ -207,16 +204,38 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
     result = await db.execute(update(AgentTeamPreset).where(*expected_binding, *key_still_active)
         .values(**values).execution_options(synchronize_session=False))
     if result.rowcount != 1:
-        await db.rollback()
         raise ValueError("supervisor_binding_changed")
-    await _commit_event(db, event_kind="policy_change", source="agent_team_supervisor.registration",
+    if actor_ids:
+        await db.execute(update(MailExternalActor).where(MailExternalActor.id.in_(actor_ids))
+                         .values(was_bound_as_supervisor=True))
+    new_grace = values.get("supervisor_grace_seconds", old_grace)
+    await audit.record_event(db, event_kind="policy_change", source="agent_team_supervisor.registration",
         occurred_at=current, actor=recording_actor or audit.derive_actor(actor_kind="operator"), team_preset_id=preset_id,
         before_values={"supervisor_actor_id": old_actor, "supervisor_grace_seconds": old_grace},
-        after_values={"supervisor_actor_id": actor_id,
-                      "supervisor_grace_seconds": values.get("supervisor_grace_seconds", old_grace)},
-        sanitized_reason="supervisor_registered" if actor_id is not None else "supervisor_removed")
-    observation = await observe_supervisor(db, preset_id, now=current)
-    return observation
+        after_values={"supervisor_actor_id": actor_id, "supervisor_grace_seconds": new_grace},
+        sanitized_reason=reason if reason is not None else (
+            "supervisor_registered" if actor_id is not None else "supervisor_removed"
+        ))
+    return {"actor_id": actor_id, "grace_seconds": new_grace,
+            "binding_version": team.supervisor_binding_version + 1}
+
+
+async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
+                          grace_seconds: int | None, set_grace: bool, now: datetime | None = None,
+                          expected_binding_version: int | None = None,
+                          expected_team_context_key: str | None = None,
+                          recording_actor: dict | None = None) -> dict:
+    """Commit an operator-selected binding, then observe its current status."""
+    current = utc_datetime(now or datetime.now(timezone.utc))
+    try:
+        await apply_binding(db, preset_id, actor_id=actor_id, grace_seconds=grace_seconds,
+            set_grace=set_grace, recording_actor=recording_actor, expected_binding_version=expected_binding_version,
+            expected_team_context_key=expected_team_context_key, now=current)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+    return await observe_supervisor(db, preset_id, now=current)
 
 
 async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,

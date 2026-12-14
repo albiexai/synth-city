@@ -31,6 +31,7 @@ build-backend = "setuptools.build_meta"
 pythonpath = ["."]
 markers = [
     "invariant: guards a protected behavior",
+    "removal_probe: checks that an isolated assertion requires its guard",
 ]
 filterwarnings = [
     'ignore:^datetime\.datetime\.utcnow\(\) is deprecated:DeprecationWarning',

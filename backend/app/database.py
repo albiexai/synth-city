@@ -878,6 +878,7 @@ async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
     indexes = {
         "mail_external_actors": (
             ("ix_mail_external_actors_token_hash", {"token_hash"}, "token_hash"),
+            ("ix_mail_external_actors_owner_user_id", {"owner_user_id"}, "owner_user_id"),
             ("ix_mail_external_actors_browser_pool",
              {"browser_user_id", "browser_admission", "revoked_at", "created_at", "id"},
              "browser_user_id, browser_admission, revoked_at, created_at, id"),
@@ -986,6 +987,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
         ("browser_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
         ("browser_admission", "INTEGER"),
+        ("owner_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
     ):
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
@@ -1676,6 +1678,14 @@ async def init_db() -> None:
                 await conn.execute(text(
                     "CREATE INDEX IF NOT EXISTS ix_mail_external_actors_browser_pool ON mail_external_actors "
                     "(browser_user_id, browser_admission, revoked_at, created_at, id)"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
+                    "owner_user_id INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_mail_external_actors_owner_user_id "
+                    "ON mail_external_actors (owner_user_id)"
                 ))
                 await _backfill_supervisor_mail_actor_provenance(conn)
                 await conn.execute(text(

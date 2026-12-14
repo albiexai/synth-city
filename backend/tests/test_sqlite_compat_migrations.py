@@ -2430,3 +2430,28 @@ async def test_users_and_directors_schema_on_a_pre_step_one_database():
                     VALUES ('Invalid fixture', 'owner', 0, CURRENT_TIMESTAMP)"""))
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_owner_column_is_nullable_indexed_and_preserves_old_rows():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql(
+                "CREATE TABLE mail_external_actors (id INTEGER PRIMARY KEY, actor_key VARCHAR, "
+                "display_name VARCHAR, kind VARCHAR, token_hash VARCHAR, created_at DATETIME)"
+            )
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.exec_driver_sql(
+                "INSERT INTO mail_external_actors (actor_key, display_name, kind, token_hash, created_at) "
+                "VALUES ('legacy', 'Legacy', 'external_tool', 'synthetic-digest', CURRENT_TIMESTAMP)"
+            )
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.exec_driver_sql("SELECT owner_user_id FROM mail_external_actors")).one() == (None,)
+            indexes = (await conn.exec_driver_sql("PRAGMA index_list(mail_external_actors)")).all()
+            assert any(row[1] == "ix_mail_external_actors_owner_user_id" for row in indexes)
+            foreign_keys = (await conn.exec_driver_sql("PRAGMA foreign_key_list(mail_external_actors)")).all()
+            assert any(row[2:5] == ("factory_users", "owner_user_id", "id") and row[6] == "SET NULL"
+                       for row in foreign_keys)
+    finally:
+        await engine.dispose()

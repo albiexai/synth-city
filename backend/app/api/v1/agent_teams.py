@@ -386,15 +386,33 @@ async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.put("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation)
-async def update_supervisor(preset_id: int, request: SupervisorBindingRequest,
+async def update_supervisor(preset_id: int, request: SupervisorBindingRequest, http_request: Request,
                             db: AsyncSession = Depends(get_db),
                             write_context: dict | None = Depends(operator_write_context)):
     from app.services.agent_team_supervisor_service import bind_supervisor
+    from app.services.supervisor_ownership import SupervisorOwnershipError, check_bind_owner
+    from app.services.team_directors_service import serialize_policy_write
+
     try:
+        if signin_enabled():
+            principal = route_principal(http_request)
+            if principal.credential == "session":
+                # Finish the authentication touch before taking the user-policy lock.
+                await db.commit()
+            await serialize_policy_write(db)
+            current = (await db.execute(select(AgentTeamPreset.supervisor_actor_id).where(
+                AgentTeamPreset.id == preset_id,
+            ))).one_or_none()
+            if current is None:
+                raise ValueError("supervisor_team_missing")
+            if request.actor_id is not None and request.actor_id != current.supervisor_actor_id:
+                await check_bind_owner(db, request.actor_id, preset_id, principal)
         return await bind_supervisor(db, preset_id, actor_id=request.actor_id,
             grace_seconds=request.grace_seconds, set_grace="grace_seconds" in request.model_fields_set,
             expected_binding_version=request.expected_binding_version,
             expected_team_context_key=request.expected_team_context_key, recording_actor=_write_actor(write_context))
+    except SupervisorOwnershipError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     except ValueError as exc:
         code = str(exc)
         raise HTTPException(status_code=409 if code == "supervisor_binding_changed" else 404,
