@@ -696,9 +696,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case teamResult:
 		m.receiveTeams(msg)
 	case teamsResult:
-		cmd = m.receiveTeamsRoster(msg)
+		cmd = m.receiveTeamsRoster(msg, now)
 	case teamDetailResult:
-		m.receiveTeamDetail(msg)
+		m.receiveTeamDetail(msg, now)
 	case result:
 		m.apply(msg, now)
 	case wake:
