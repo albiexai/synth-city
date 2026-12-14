@@ -25,6 +25,38 @@
 4. A recovery merge while autonomy is off and dispatch is paused: allowed if every kept check passes. (S3b Task 2.)
 5. A member (non-Director) with a valid session calling the recovery merge: 403 `not_team_director`. (S3a/S3b.)
 
+## Revision 2026-12-14 (after an independent review). This section wins over the task text below.
+
+**Splits.** S3c1 = S3c Tasks 1–2 (with the default-deny and audit rules below); S3c2 = S3c Task 3 (with the allowlists below).
+
+**Grants are default-deny (S3c1).**
+- `resolve_principal(request, db, *, allow_grant: bool = False)`: the grant source runs only when `allow_grant=True`. A request carrying a grant to any other authenticator — `_authenticate_read`, `authorize_terminal_ticket`, `authorize_attachment_ticket`, `require_operator`, the bridge WebSockets — is refused `supervisor_grant_route_not_allowed` (403). Only `_authorize_user_route` and `_enforce_read_authority` pass `allow_grant=True`, and only after `enforce_grant_scope`.
+- `_authenticate_read` (`read_authority.py:286-302`) gains a grant branch: with a grant header and no other credential it returns the grant principal (refused unless the route is in `GRANT_READS`).
+- Refusal tests (S3c2): `GET /agent-bridge/token` for `readonly`, `interactive`, `attachment`; `GET /cc-bridge/token`; attachment upload, list, paste, delete; preview routes; both terminal WebSockets — every one refused for a grant.
+
+**Grant reads are a hand-written allowlist (S3c2), replacing `grant_reads()`.** `GRANT_READS: dict[tuple[str, str], tuple[tuple[TargetKind, str], ...] | Literal["filter"]]`:
+- with targets: `/agent-teams/presets/{preset_id}`, `.../activity`, `.../directors`, `.../github-scopes`, `.../terminal-revisions`, `.../supervisor` (preset); `/agent-teams/github-scopes/{scope_id}/coordination`, `.../settings`, `/factory/repositories/{scope_id}` (scope); `/agent-teams/github-work-items/{item_id}/progress`, `.../approval-requests`, `/factory/work-items/{item_id}` (work_item); `/agent-teams/campaigns/{campaign_id}/asks`, `.../pace-summary`, `/factory/campaigns/{campaign_id}/snapshot`, `.../health`, `.../bottlenecks` (campaign);
+- `"filter"` (the handler filters to `teams_served`; add the filter where missing): `/factory/work-items`, `/factory/campaigns`;
+- actor reads, where a grant yields `ActorReadIdentity(actor_id, frozenset(teams_served))` exactly as a bearer actor token does today (`read_authority.py:316-318, 366-369, 379-383` gain the grant branch): `/external/agent-mail/actors/me`, `/members`, `/requests/{message_id}/status`, `/requests/{message_id}/wait`, `/supervisor-inbox`, `/threads/{message_id}`, and the `_SHIM_READ_TARGETS` reads.
+- Everything else is refused, including `/agent-bridge/*`, `/cc-bridge/*`, `/factory/audit-events`, `/users`, `/providers*`, `/factory/overview`, `/factory/metrics`. A read the Supervisor later needs is added here with its targets, by a reviewed change.
+
+**Served and directed (S3c2).** `enforce_grant_scope` requires the team to be in `teams_served(actor)` **and** a `TeamDirector(team, owner)` row, and ignores `allow_admin_without_directorship` for grant principals.
+
+**Audit (S3c1).** `factory_audit_service.derive_actor` (`:323`) and `record_event` (`:1072-1073`) record `actor_credential="supervisor_grant"` and `external_actor_id` for grant principals; never `emergency_key`. A test per `GRANT_WRITES` entry asserts the audit row.
+
+**Reissue (S3c1).** `issue_grant` does **not** revoke earlier grants; grants of a `binding_key` are revoked only by `revoke_grants` (stop, credential change, user removal). `test_two_clients_keep_working` (shim and CLI each fetch a grant; both work).
+
+**Live binding (S3c1 + S4b1).** `resolve_grant` takes an optional `binding_check: Callable[[AsyncSession, str], Awaitable[bool]]`; S4b1 registers one that requires the `supervisor-session:<id>` session to be `running` with `verified_at` within 60 s. Until S4b1, grants with any other `binding_key` prefix are refused (tests use `test:`).
+
+**Sign-in off.** Grants are refused when sign-in is not configured (`supervisor_grant_signin_required`, 409).
+
+**Recovery merge verification (S3b Task 3).**
+- GitHub's compare endpoint lists at most 300 files: any compare with 300 or more files gives `unverified_too_large`; drop `GithubCompareTooLarge` and the 3,000 threshold.
+- Verification runs after the merge commit, outside the route's 45 s timeout, in its own audit event (`recovery_merge_verification`); it never raises; any failure records `unverified_unavailable`.
+- It records a plain operations finding (`recovery_merge_unverified` / `recovery_merge_tree_mismatch`); S2b1 routes findings to the effective Supervisor. S3b does not depend on S2a.
+
+**Test paths.** Accepted-delivery coverage lives in `tests/agent_teams/test_merged_item_settlement.py`; extend that file in S3b Task 1.
+
 ---
 
 <a id="s3a"></a>

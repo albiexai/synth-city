@@ -24,6 +24,19 @@
 4. A revocation event raised inside a transaction that later rolls back: connections are closed only after commit. (S1b Task 2.)
 5. Browser actors (`browser_user_id` set) are not Supervisor-owned actors and are unaffected by ownership rules. (S1a Task 1.)
 
+## Revision 2026-12-14 (after an independent review). This section wins over the task text below.
+
+- **S1a Task 2:** `check_bind_owner(db, actor_id, preset_id, principal)` runs only when the bound actor **changes**; editing grace seconds on an existing binding is unaffected. `principal=None` means an internal caller (S1a Task 4, S2a): no owner check.
+- **S1a Task 4:** `bind_supervisor` commits and rolls back by itself (`agent_team_supervisor_service.py:129-136, 204-206`). Extract `async def _apply_binding(db, preset_id, *, actor_id, grace_seconds, set_grace, recording_actor, expected_binding_version=None, expected_team_context_key=None, now=None) -> dict` that stages the update and the audit row **without committing**; `bind_supervisor` becomes `_apply_binding` + commit. `unbind_teams_no_longer_directed` uses `_apply_binding`; `remove_director` and `remove_user` commit once at the end. Add `test_remove_user_two_teams_failure_rolls_back_all` (inject a failure on the second team; the user is not removed and both teams stay bound).
+- **S1a tests:** use `seed_directed_team` from `tests/users/test_users_api.py:80`. Register the `removal_probe` marker in `backend/pyproject.toml` (`[tool.pytest.ini_options] markers`).
+- **S1b Task 1:** `terminal_access.authorize_terminal_ticket` (`agent_bridge/terminal_access.py:96-109`) returns `None` for admins and the emergency key; change it to return `TicketPrincipal(user_id: int | None, session_id: int | None, role: str)` for every caller, and add `terminal_access.py` to the files.
+- **S1b Task 2:**
+  - `ConnectionKey` gains `pane_id: str | None`. Matching for `director_removed` and `admin_demoted` uses `terminal_access._bound_slots(pane_pid, pane_proc_start)` and `_directs_bound_pane`, not `authorize_terminal_ticket` (it needs a `Request`).
+  - `queue` registers SQLAlchemy `after_commit` and `after_rollback` listeners on the session's `sync_session`; `after_commit` schedules `asyncio.get_running_loop().create_task(apply(event))` per event and clears `db.info["revocations"]`; `after_rollback` clears it. Tests await the scheduled tasks (`await access_revocation.drain()`, a test helper that awaits pending tasks).
+- **S1b Task 3:** drop the "expired session on read" trigger (`resolve_session_identity` filters expired rows out, `user_sessions.py:80-87`, and its caller never commits). Remove `test_expired_session_closes_on_next_read`.
+- **S1b Task 4:** the sweep closes connections whose session is revoked, past `expires_at`, **or idle** beyond `user_session_idle_minutes` / `mobile_session_idle_minutes` (`user_sessions.py:96-98`), calling `apply` directly (no transaction). Tests: one per case.
+- New test directory `backend/tests/agent_bridge/` needs an `__init__.py` and a `conftest.py` with the `db` fixture copied from `tests/agent_teams/conftest.py:16`.
+
 ---
 
 <a id="s1a"></a>

@@ -26,6 +26,32 @@
 4. An external Supervisor for the same actor checks in while the managed one runs: an operations finding `two_supervisors`, nothing stopped. (S4b Task 3.)
 5. Resume after a stop where the harness session record is missing: refused `supervisor_resume_unverified`, with a plain launch offered; never "latest". (S4a Task 3.)
 
+## Revision 2026-12-14 (after an independent review). This section wins over the task text below.
+
+**Splits.** S4a1 = Tasks 1–2; S4a2 = Tasks 3–4; S4b1 = S4b Tasks 1–2; S4b2 = S4b Task 3.
+
+**Spawner (S4a1).** Add `backend/app/services/agent_bridge/spawn.py` to the files:
+- `spawn_session(..., session_name: str | None = None)`: when given, it replaces `_session_name_for(directory)` (`spawn.py:125`); validate `^[a-z0-9-]{1,64}$`.
+- The `tmux new-session -P -F` format already prints `#{pane_id}`; return it as `pane_id`.
+- Claude Code: the launch generates `harness_session_id = str(uuid4())` and passes it as `SpawnCommandOptions.session_id` (becomes `--session-id`, `providers/claude_code.py:79-80`). Codex: `harness_session_id` stays NULL until the resume lookup finds the nonce.
+- Process start time and boot id are read by the service after spawn (`read_proc_stat(pane_pid)`), not by `spawn_session`.
+
+**Launch binds the team (S4a1).** After the reservation and before spawn, if `preset_id` has no Supervisor, launch binds the actor to it through `_apply_binding` (S1a revision; owner check passes because the launcher directs the team). If the team is bound to a different actor, launch refuses `team_has_other_supervisor` (409); the owner rebinds explicitly first.
+
+**New actors (S4a1).** Create through `ExternalAgentMailService.create_actor` with a random token that is discarded (never returned or logged), `owner_user_id` set, `was_bound_as_supervisor=False` until the bind.
+
+**Runner coexistence (S4a1).** Launch refuses `managed_run_active` (409) if a `ManagedSupervisorRun` with `ended_at IS NULL` exists for the actor.
+
+**Sign-in (S4a1).** All `/supervisor-sessions` routes refuse `supervisor_sessions_require_signin` (409) when sign-in is not configured.
+
+**User removed (S4a2).** Register a revocation handler: `user_removed` stops every running session the user owns through the identity-checked stop; a stop that cannot prove identity marks the session `lost` and raises an operations finding (`supervisor_stop_unproven`). Test: `test_removed_user_supervisor_stopped`.
+
+**Live binding (S4b1).** Register the `resolve_grant` binding check described in the S3 plan's revision.
+
+**Mail shim (S4b1).** Send the grant only for `agent-mail`, `agent-teams` and `external/agent-mail` calls — **not** `agent-bridge` (the matrix gives a Supervisor no bridge access). On a 401 the shim refetches the grant once.
+
+**Test layout.** New directories `backend/tests/supervisor_sessions/` and `backend/tests/mcp_shim/` each need `__init__.py` and a `conftest.py` with the `db` fixture from `tests/agent_teams/conftest.py:16`.
+
 ---
 
 ## S4a: Sessions, launch, stop, resume, reconcile

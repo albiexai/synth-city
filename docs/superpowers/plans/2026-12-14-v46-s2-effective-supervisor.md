@@ -25,6 +25,14 @@
 4. Activity input-wait routing races a rebind (the existing `same_route` compare-and-set on `supervisor_actor_id`): the compare-and-set must compare the effective actor, not the column. (S2b Task 1.)
 5. Sign-in off (single-user factory) with no factory Supervisor bound: every site behaves as today. (Both.)
 
+## Revision 2026-12-14 (after an independent review). This section wins over the task text below.
+
+- **S2a Task 1:** `effective_supervisor` returns `source="factory"` only if the factory actor's owner is not removed, **has `role == "admin"`**, and directs the team; it does not rely on the demotion handler.
+- **S2a Task 2:** `bind_factory_supervisor` sets `was_bound_as_supervisor=True` on the actor (otherwise, with sign-in off, a never-bound actor keeps legacy unscoped sends, `agent_mail_service.py:1665-1667`).
+- **S2a Task 3** also covers `agent_mail_service.py:1098-1109` (the Supervisor address given to members) and the whole of `send_supervisor_message` and its classifiers (`agent_team_supervisor_service.py:278-443`).
+- **S2b1** = S2b Task 1 for `github_verification_service`, `agent_activity_service`, `opencode_input_wait`, `operations_health_service`, `github_dispatch_service` (incl. `:1853`), `provider_refusal_notice_service`. **S2b2** = S2b Task 1 for `github_watcher_service`, `campaign_ask_service`, `campaign_pace_service`, `wake_followup_service`, `github_effort_limit_service`, `github_leader_recovery_service:274,297`, plus S2b Task 2. S2b2's summary test extends `tests/agent_teams/test_agent_team_summary.py`; its installation test is a new `tests/installation/test_scope_supervisor_check.py`.
+- **Inventory test (S2a):** `tests/agent_teams/test_supervisor_reader_inventory.py` greps `backend/app` for `supervisor_actor_id` and fails on any file:function not in a classified list (`AUTHORITY`, `NOTICE`, `DISPLAY`, `STORAGE`, `RUNNER`). `supervisor_runner/store.py:43-48` is classified `RUNNER` (left as is: no launch routes are registered). S2b1/S2b2 move entries from a `PENDING` list as they land; the release gate requires `PENDING` empty.
+
 ---
 
 ## S2a: The rule, the factory binding, and authority sites
