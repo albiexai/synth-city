@@ -23,7 +23,7 @@ from app.config import settings
 from app.main import app
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, MailAgentSession, MailExternalActor,
-    MailMessage, MailTeamMember, SigninAttempt,
+    MailMessage, MailTeamMember, SigninAttempt, TeamDirector,
 )
 from app.services import agent_mail_install_service, github_device_signin, github_signin
 from app.services.agent_mail_service import agent_mail_service
@@ -497,7 +497,7 @@ async def test_anonymous_read_401_everywhere_but_public(read_client):
     effects = []
     with _record_external_effects(effects):
         for (method, path), authority in READ_AUTHORITY.items():
-            if authority in {"user", "admin", "agent_or_user"}:
+            if authority in {"user", "admin", "admin_or_team_director", "agent_or_user"}:
                 response = await read_client.request(method, re.sub(r"\{[^}]+\}", "0", path))
                 assert response.status_code == 401, (method, path, response.status_code)
     assert effects == []
@@ -827,3 +827,49 @@ async def test_mail_install_reads_accept_only_admin_or_key(
     assert refusal(await read_client.get(url, headers=admin)) == (401, "operator_token_required")
     assert refusal(await read_client.get(url, headers=WRONG_KEY)) == (401, "operator_token_invalid")
     assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_supervisor_status_requires_a_director_of_the_team_or_admin(read_client, user_store):
+    await add_team(user_store, 1, "Directed team")
+    await add_team(user_store, 2, "Other team")
+    director_id, _, director = await issue_session(user_store, "supervisor-status-director")
+    _, _, admin = await issue_session(user_store, "supervisor-status-admin", role="admin")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+
+    def status(team):
+        return f"{API}/agent-teams/presets/{team}/supervisor"
+
+    assert (await read_client.get(status(1), headers=director)).status_code == 200
+    denied = await read_client.get(status(2), headers=director)
+    assert denied.status_code == 403 and denied.json()["detail"]["code"] == "not_team_director"
+    assert (await read_client.get(status(2), headers=admin)).status_code == 200
+    assert (await read_client.get(status(2), headers=OPERATOR)).status_code == 200
+    assert (await read_client.get(status(1))).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_supervisor_status_still_requires_the_legacy_key(read_client, user_store, signin_config):
+    signin_config.github_oauth_client_secret = ""
+    await add_team(user_store, 1, "Legacy team")
+    url = f"{API}/agent-teams/presets/1/supervisor"
+    assert (await read_client.get(url)).status_code == 401
+    assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Supervisor status must check the target team.")
+async def test_supervisor_status_team_guard_removal(read_client, user_store, monkeypatch):
+    await add_team(user_store, 1, "Inert team")
+    _, _, member = await issue_session(user_store, "supervisor-status-member")
+    monkeypatch.setattr(read_authority, "is_active_team_director", _allow_inert_supervisor_read)
+    response = await read_client.get(f"{API}/agent-teams/presets/1/supervisor", headers=member)
+    if response.status_code != 200:
+        pytest.fail("The inert Supervisor status fixture was not read.")
+    assert response.status_code == 403
+
+
+async def _allow_inert_supervisor_read(_db, _team_id, _user_id):
+    return True

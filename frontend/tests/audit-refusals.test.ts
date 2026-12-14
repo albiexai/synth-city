@@ -39,6 +39,13 @@ describe("plain reasons for refused requests", () => { // invariant
     expect(apiErrorMessage({ detail: { code: "admin_required" } })).toBe("Only an admin can do this.");
   });
 
+  it("explains refusals from the recovery merge policies", () => {
+    expect(apiErrorMessage({ detail: "recovery_merge_scope_disabled" }))
+      .toBe("Enable this repository scope before using recovery merge.");
+    expect(apiErrorMessage({ detail: "recovery_merge_human_policy_supervisor" }))
+      .toBe("A team Director must perform this recovery merge.");
+  });
+
   it("maps session refusals to plain language", () => {
     expect(apiErrorMessage({ detail: "signin_required" })).toBe("Sign in to continue.");
     expect(apiErrorMessage({ detail: "signin_not_configured" })).toBe("Sign-in is unavailable on this factory.");

@@ -17,10 +17,11 @@ from app.config import settings
 from app.database import get_db
 from app.models.database import AgentTeamPreset, MailAgentSession
 from app.services.principal import Principal, resolve_principal, validate_supplied_operator_key
+from app.services.supervisor_ownership import is_active_team_director
 from app.services.team_targets import team_for_route
 from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 
-ReadAuthority = Literal["public", "user", "admin", "agent_or_user", "ticket"]
+ReadAuthority = Literal["public", "user", "admin", "admin_or_team_director", "agent_or_user", "ticket"]
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,10 @@ _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
     "/agent-teams/presets/{preset_id}/github-work-items": (("preset", "preset_id"),),
     "/agent-teams/presets/{preset_id}/human-actions": (("preset", "preset_id"),),
     "/agent-teams/presets/{preset_id}/summary": (("preset", "preset_id"),),
+}
+
+_DIRECTOR_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
+    "/agent-teams/presets/{preset_id}/supervisor": (("preset", "preset_id"),),
 }
 
 # Explicit inventory: adding a read requires deciding who can use it. The
@@ -103,7 +108,6 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/agent-teams/github-scopes/{scope_id}/delivery-policy/history",
         "/agent-teams/github-scopes/{scope_id}/workspaces",
         "/agent-teams/github-scopes/{scope_id}/workspaces/readiness",
-        "/agent-teams/presets/{preset_id}/supervisor",
         "/agent-teams/presets/{preset_id}/work-items/{item_id}/accepted-source-imports",
         "/agent-teams/presets/{preset_id}/work-items/{item_id}/observation-pauses",
         "/agent-teams/presets/{preset_id}/work-settings",
@@ -200,6 +204,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/usage/summary",
         "/users/github/{login}",
     ),
+    "admin_or_team_director": tuple(_DIRECTOR_READ_TARGETS),
     "agent_or_user": (
         *_SHIM_READ_TARGETS,
         "/agent-mail/authentication-status",
@@ -385,6 +390,12 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
     if authority == "admin" and identity != "emergency_key":
         if not isinstance(identity, Principal) or identity.role != "admin":
             raise HTTPException(403, detail={"code": "admin_required"})
+    if authority == "admin_or_team_director" and isinstance(identity, Principal) and identity.role != "admin":
+        targets = _DIRECTOR_READ_TARGETS[path.removeprefix(settings.api_v1_prefix)]
+        async with _read_db(request) as db:
+            team_id = await team_for_route(db, targets, request.path_params)
+            if team_id is None or not await is_active_team_director(db, team_id, identity.user_id):
+                raise HTTPException(403, detail={"code": "not_team_director"})
     request.state.read_authority_identity = identity
 
 
