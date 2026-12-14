@@ -116,6 +116,7 @@ Revision 4 (Director, 2026-12-14, after the plan simplification review):
 ## Known limits (accepted for 4.6 and 4.7)
 
 - **Shared agent account.** Every Supervisor and builder runs as the same OS user. A Supervisor's harness can run shell commands, so a determined user could, through their own Supervisor, send keys to builders' panes or another user's Supervisor, or read another Supervisor's run-private files while they exist. The factory's own terminal paths are strict; the shell is not. Accepted for factories shared by family and co-founders. Fix: the locked-down Supervisor (5.0+).
+- **Pane identity covers the whole pane.** Any process running under the Supervisor's pane acts as the Supervisor (decision 14). Browser requests, forwarding proxies and non-loopback hosts are refused, but a forwarder the Supervisor starts that strips forwarding headers would pass on what it receives. This is the same boundary as a token the pane could fetch.
 - **GitHub is not bounded.** With the factory's GitHub identity, a Supervisor can merge, edit issues and change labels directly. The evidence-checking recovery merge route is the supported path and is audited, but it is not a barrier. Fix: bounded GitHub tokens (5.0).
 
 ## The model
