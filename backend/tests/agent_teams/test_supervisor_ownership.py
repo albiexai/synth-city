@@ -397,3 +397,117 @@ async def test_role_loss_unbind_removal(read_client, user_store, monkeypatch, ki
             await assert_unbound_teams(db, teams, [None, actor if kind == "director" else None], f"{kind}_removed")
         finally:
             await db.rollback()
+
+
+async def trace_ownership_policy_reads(monkeypatch, operation, *, remove_lock=False):
+    from app.api.v1 import agent_teams
+    from app.models.schemas import SupervisorBindingRequest
+    from app.services import supervisor_ownership, team_directors_service as users
+    from app.services.principal import Principal
+
+    calls = []
+
+    async def lock_policy(_db):
+        calls.append("lock")
+
+    async def read_eligibility(*_args):
+        calls.append("read")
+        return None
+
+    # Replace the lock and the reads with trace points. The probe drops the lock trace point.
+    monkeypatch.setattr(users, "serialize_policy_write", AsyncMock() if remove_lock else lock_policy)
+    if operation == "bind":
+        principal = Principal(1, "member", "session", "api")
+        request = SimpleNamespace(state=SimpleNamespace(route_authority_identity=principal))
+        current = SimpleNamespace(one_or_none=lambda: SimpleNamespace(supervisor_actor_id=None))
+        db = SimpleNamespace(commit=AsyncMock(), execute=AsyncMock(return_value=current))
+        monkeypatch.setattr(agent_teams, "signin_enabled", lambda: True)
+        monkeypatch.setattr(supervisor_ownership, "check_bind_owner", read_eligibility)
+        monkeypatch.setattr(binding, "bind_supervisor", AsyncMock())
+        await agent_teams.update_supervisor(1, SupervisorBindingRequest(actor_id=1), request, db, None)
+    else:
+        db = SimpleNamespace(scalar=read_eligibility)
+        with pytest.raises(supervisor_ownership.SupervisorOwnershipError, match="User not found"):
+            await supervisor_ownership.assign_owner(db, actor_id=1, user_id=1)
+    if "read" not in calls:
+        pytest.fail("The fixture did not reach the eligibility read.")
+    return calls
+
+
+@pytest.mark.parametrize("operation", ["bind", "assign"])
+async def test_supervisor_policy_lock_precedes_eligibility_read(monkeypatch, operation):
+    assert await trace_ownership_policy_reads(monkeypatch, operation) == ["lock", "read"]
+
+
+@pytest.mark.parametrize("operation", ["bind", "assign"])
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The eligibility read needs the user-policy lock.")
+async def test_ownership_policy_lock_removal(monkeypatch, operation):
+    assert await trace_ownership_policy_reads(monkeypatch, operation, remove_lock=True) == ["lock", "read"]
+
+
+async def shared_team_with_another_owner(read_client, user_store, owner, admin):
+    foreign_owner, _, director = await issue_session(user_store, "another-supervisor-owner")
+    async with user_store.begin() as db:
+        team = await seed_directed_team(db, "Team with another owner's Supervisor", owner)
+        db.add(TeamDirector(preset_id=team, user_id=foreign_owner))
+    async with user_store() as db:
+        actor = await make_actor(db, "another-owners-supervisor")
+    assigned = await read_client.put(f"{ACTORS}/{actor}/owner", json={"user_id": foreign_owner}, headers=admin)
+    assert assigned.status_code == 204
+    bound = await read_client.put(binding_path(team), json={"actor_id": actor}, headers=director)
+    assert bound.status_code == 200
+    return team, actor
+
+
+async def test_user_removal_preserves_another_owners_binding(read_client, user_store):
+    owner, teams, _, admin, _ = await departing_supervisor_fixture(read_client, user_store)
+    shared, foreign_actor = await shared_team_with_another_owner(read_client, user_store, owner, admin)
+    assert (await read_client.delete(removal_path(owner, teams, "user"), headers=admin)).status_code == 204
+    async with user_store() as db:
+        await assert_unbound_teams(db, teams + [shared], [None, None, foreign_actor], "user_removed")
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The owner predicate prevents a foreign unbind.")
+async def test_role_loss_owner_predicate_removal(read_client, user_store, monkeypatch):
+    from sqlalchemy import true
+
+    from app.services import team_directors_service as users
+    from app.services.principal import Principal
+
+    owner, owned_teams, _, admin, _ = await departing_supervisor_fixture(read_client, user_store)
+    shared, _ = await shared_team_with_another_owner(read_client, user_store, owner, admin)
+    owner_column = MailExternalActor.owner_user_id
+    column_type = type(owner_column)
+    original_equality = column_type.__eq__
+
+    def without_owner_filter(column, value):
+        if column is owner_column and isinstance(value, int) and value == owner:
+            return true()
+        return original_equality(column, value)
+
+    applied = []
+
+    async def inspect_unbind(_db, preset_id, **_kwargs):
+        applied.append(preset_id)
+        return {}
+
+    unbind = users.unbind_teams_no_longer_directed
+
+    async def probe_unbind(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(column_type, "__eq__", without_owner_filter)
+            return await unbind(*args, **kwargs)
+
+    # Substitute only the unbind selector and observe its targets without changing a binding.
+    monkeypatch.setattr(users, "unbind_teams_no_longer_directed", probe_unbind)
+    monkeypatch.setattr(binding, "apply_binding", inspect_unbind)
+    async with user_store() as db:
+        try:
+            await users.remove_user(db, Principal(owner, "admin", "emergency_key", "api"), owner)
+            if not set(owned_teams) <= set(applied):
+                pytest.fail("The fixture did not reach both owned bindings.")
+            assert shared not in applied
+        finally:
+            await db.rollback()
