@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import and_, distinct, exists, func, or_, select, text, update
+from sqlalchemy import and_, distinct, exists, func, or_, select, update
 
 from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor, TeamDirector
 from app.services import agent_team_supervisor_service as binding
@@ -81,13 +81,9 @@ async def assign_owner(db, actor_id: int, user_id: int) -> None:
 
 async def assign_owners_on_upgrade(conn) -> dict[str, int]:
     """Claim the migration stamp and assign eligible actors in the same transaction."""
-    await conn.execute(text("CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
-                            "name VARCHAR PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"))
-    claimed = await conn.scalar(text(
-        "INSERT INTO deck_compat_migrations (name, applied_at) VALUES (:name, CURRENT_TIMESTAMP) "
-        "ON CONFLICT (name) DO NOTHING RETURNING name"
-    ), {"name": "v46_supervisor_owner_assignment"})
-    if claimed is None:
+    from app.database import record_compat_migration
+
+    if not await record_compat_migration(conn, "v46_supervisor_owner_assignment", if_absent=True):
         return {"assigned": 0}
 
     user_ids = (await conn.scalars(select(FactoryUser.id).where(FactoryUser.removed_at.is_(None)).limit(2))).all()

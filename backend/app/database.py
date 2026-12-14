@@ -541,14 +541,30 @@ async def _sqlite_reconcile_historical_approvals(conn) -> bool:
 _APPROVAL_RECONCILIATION_MIGRATION = "pr1_historical_approval_reconciliation"
 
 
-async def _sqlite_approval_reconciliation_pending(conn) -> bool:
-    # Frozen bookkeeping name: existing applied rows must still prevent replay.
-    await conn.execute(
-        text(
-            "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
-            "name VARCHAR PRIMARY KEY, applied_at DATETIME NOT NULL)"
-        )
+async def _ensure_compat_migration_table(conn) -> None:
+    # The bookkeeping name is shared by upgrades from earlier releases.
+    timestamp_type = "TIMESTAMP" if conn.dialect.name == "postgresql" else "DATETIME"
+    await conn.execute(text(
+        "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
+        f"name VARCHAR PRIMARY KEY, applied_at {timestamp_type} NOT NULL)"
+    ))
+
+
+async def record_compat_migration(conn, name: str, *, if_absent: bool = False) -> bool:
+    """Record an applied migration or claim it atomically inside the caller's transaction."""
+    statement = (
+        "INSERT INTO deck_compat_migrations (name, applied_at) "
+        "VALUES (:name, CURRENT_TIMESTAMP)"
     )
+    if if_absent:
+        await _ensure_compat_migration_table(conn)
+        statement += " ON CONFLICT (name) DO NOTHING RETURNING name"
+    result = await conn.execute(text(statement), {"name": name})
+    return not if_absent or result.first() is not None
+
+
+async def _sqlite_approval_reconciliation_pending(conn) -> bool:
+    await _ensure_compat_migration_table(conn)
     return (
         await conn.execute(
             text(
@@ -1135,10 +1151,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "ORDER BY slot.position, slot.id LIMIT 1) "
                 "WHERE leader_slot_id IS NULL"
             ))
-            await conn.execute(text(
-                "INSERT INTO deck_compat_migrations (name, applied_at) "
-                "VALUES (:name, CURRENT_TIMESTAMP)"
-            ), {"name": leader_migration})
+            await record_compat_migration(conn, leader_migration)
 
     result = await conn.execute(text("PRAGMA table_info(team_github_scopes)"))
     scope_columns = {row[1] for row in result.fetchall()}
