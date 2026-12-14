@@ -190,6 +190,9 @@ func render(s screen) string {
 	if s.issue != nil {
 		return renderIssue(s, p)
 	}
+	if s.teams != nil {
+		return renderTeams(s, p)
+	}
 	if s.picker != nil {
 		return renderPicker(s, p)
 	}
@@ -571,7 +574,7 @@ func keyStrip(s screen, p ink) string {
 		if s.CanRecall {
 			hints = append(hints, "d recall")
 		}
-		hints = append(hints, "p campaigns", "o browser", "y copy URL", "t team", "j/k move", "a attention", "c category")
+		hints = append(hints, "p campaigns", "o browser", "y copy URL", "t team", "T teams", "j/k move", "a attention", "c category")
 		if s.HasPrev || s.HasNext {
 			hints = append(hints, "[ ] pages")
 		}
@@ -621,6 +624,7 @@ func helpRows(s screen, p ink) []string {
 		bind("Esc", "Back to previous view")
 		bind("a", "Jump to latest attention")
 		bind("t", "Filter board by team")
+		bind("T", "Browse teams, members and campaigns (read-only)")
 		bind("c", "Cycle board category")
 		bind("[ / ]", "Previous / next page")
 	} else {

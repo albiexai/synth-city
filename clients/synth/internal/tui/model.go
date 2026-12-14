@@ -39,6 +39,7 @@ type screen struct {
 	picker                                 *teamPicker
 	issue                                  *issueReader
 	campaigns                              *campaignPanel
+	teams                                  *teamsPanel
 	search                                 *issueSearch
 	agents                                 *agentPicker
 }
@@ -47,6 +48,9 @@ type reader interface {
 	List(context.Context, factory.Query) (factory.Page, error)
 	Show(context.Context, int64) (factory.Detail, error)
 	Teams(context.Context) ([]factory.Team, error)
+	TeamRoster(context.Context) ([]factory.TeamPreset, error)
+	TeamMembers(context.Context, int64) ([]factory.TeamMember, error)
+	TeamSummary(context.Context, int64) (factory.TeamSummary, error)
 	Campaigns(context.Context, int64) ([]factory.CampaignProgress, error)
 	SearchIssue(context.Context, factory.Query, int64) ([]factory.Work, error)
 	AgentPanes(context.Context, int64) ([]factory.AgentPane, error)
@@ -122,6 +126,7 @@ type model struct {
 	picker               *teamPicker
 	issue                *issueReader
 	campaigns            *campaignPanel
+	teams                *teamsPanel
 	search               *issueSearch
 	agents               *agentPicker
 	inbox                *inboxPanel
@@ -389,6 +394,7 @@ func (m *model) changePage(cursor string, selection sample) tea.Cmd {
 func (m *model) key(key string, now time.Time) tea.Cmd {
 	if key == "q" || key == "ctrl+c" {
 		m.closePicker()
+		m.closeTeams()
 		m.closeIssue()
 		m.closeCampaigns()
 		m.closeSearch()
@@ -413,6 +419,9 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 			return issueLink(key, m.issue.work, m.issue)
 		}
 		return m.issueKey(key)
+	}
+	if m.teams != nil {
+		return m.teamsKey(key)
 	}
 	if m.picker != nil {
 		return m.teamKey(key)
@@ -484,6 +493,10 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 			return nil
 		}
 		return openURL(url, nil)
+	case "T":
+		if m.inspect == nil {
+			return m.openTeams()
+		}
 	case "t":
 		if m.inspect == nil {
 			return m.pickTeam(false)
@@ -682,6 +695,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveCampaigns(msg, now)
 	case teamResult:
 		m.receiveTeams(msg)
+	case teamsResult:
+		cmd = m.receiveTeamsRoster(msg)
+	case teamDetailResult:
+		m.receiveTeamDetail(msg)
 	case result:
 		m.apply(msg, now)
 	case wake:
@@ -774,6 +791,7 @@ func (m *model) screen(now time.Time) screen {
 	s.agents = m.agents
 	s.issue = m.issue
 	s.campaigns = m.campaigns
+	s.teams = m.teams
 	if m.inspect == nil {
 		s.search = m.search
 	}

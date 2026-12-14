@@ -29,6 +29,11 @@ type script struct {
 	searchNumber  int64
 	panes         []factory.AgentPane
 	panesTeam     int64
+	roster        []factory.TeamPreset
+	rosterErr     error
+	members       []factory.TeamMember
+	memberReads   []int64
+	summary       factory.TeamSummary
 }
 
 func (s *script) List(ctx context.Context, q factory.Query) (factory.Page, error) {
@@ -42,6 +47,19 @@ func (s *script) Show(ctx context.Context, id int64) (factory.Detail, error) {
 	return factory.Detail{Work: s.detail}, nil
 }
 func (s *script) Teams(context.Context) ([]factory.Team, error) { return s.teams, nil }
+func (s *script) TeamRoster(ctx context.Context) ([]factory.TeamPreset, error) {
+	s.lastCtx = ctx
+	return s.roster, s.rosterErr
+}
+func (s *script) TeamMembers(ctx context.Context, team int64) ([]factory.TeamMember, error) {
+	s.lastCtx = ctx
+	s.memberReads = append(s.memberReads, team)
+	return s.members, nil
+}
+func (s *script) TeamSummary(ctx context.Context, team int64) (factory.TeamSummary, error) {
+	s.lastCtx = ctx
+	return s.summary, nil
+}
 func (s *script) Campaigns(ctx context.Context, team int64) ([]factory.CampaignProgress, error) {
 	s.progressTeam, s.lastCtx = team, ctx
 	return s.progress, nil
