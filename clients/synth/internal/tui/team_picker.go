@@ -106,13 +106,19 @@ func (m *model) teamKey(key string) tea.Cmd {
 		if p.forSupervisor {
 			return m.openSupervisor(team)
 		}
-		if m.query.Team != team.ID {
-			m.query.Team, m.teamName = team.ID, team.Name
-			m.pages, m.events, m.attention = nil, observe.Feed{}, sample{}
-			return m.changePage("", sample{})
-		}
+		return m.applyTeamFilter(team)
 	}
 	return nil
+}
+
+// applyTeamFilter narrows the workboard to one team, for the picker and the Teams view.
+func (m *model) applyTeamFilter(team factory.Team) tea.Cmd {
+	if m.query.Team == team.ID {
+		return nil
+	}
+	m.query.Team, m.teamName = team.ID, team.Name
+	m.pages, m.events, m.attention = nil, observe.Feed{}, sample{}
+	return m.changePage("", sample{})
 }
 
 func renderPicker(s screen, p ink) string {

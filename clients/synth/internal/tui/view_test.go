@@ -117,11 +117,22 @@ func TestViewNeverPrintsUntrustedControlsOrOverflows(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	bad := "開始\n\x1b[31mred\x1b[0m\x1b]2;spoof\a\u202eabc\u2066hidden\u2028next\t\r\u009b" + strings.Repeat("界👩‍💻e\u0301", 30)
 	w := factory.Work{ID: 123, Title: bad, Category: bad, Team: bad, Repository: bad, Owner: bad, Waiting: bad, Actor: bad, Status: bad, Session: bad}
+	yes := true
+	teams := &teamsPanel{
+		roster: []factory.TeamPreset{{ID: 1, Name: bad, Description: bad, Autonomy: &yes}},
+		details: map[int64]*teamDetail{1: {
+			members: []factory.TeamMember{{Name: bad, Role: bad, Harness: bad, Model: bad, Effort: bad}},
+			summary: factory.TeamSummary{Supervisor: &factory.TeamSupervisor{Status: "absent", ActorID: 1, ActorName: bad, Note: bad}},
+		}},
+	}
 	s := screen{Selected: w.ID, Items: []factory.Work{w}, Detail: &w, Status: bad, Note: bad, Category: bad, TeamLabel: bad, Events: []string{bad}, Counts: map[string]int{"attention": 1}}
 	for _, size := range [][2]int{{0, 8}, {40, 0}, {1, 1}, {2, 10}, {12, 5}, {32, 16}, {80, 24}, {100, 12}, {183, 55}} {
 		s.Width, s.Height = size[0], size[1]
-		for _, mode := range []string{"board", "inspection", "follow", "help", "picker"} {
-			s.picker = nil
+		for _, mode := range []string{"board", "inspection", "follow", "help", "picker", "teams"} {
+			s.picker, s.teams = nil, nil
+			if mode == "teams" {
+				s.teams = teams
+			}
 			if mode == "picker" {
 				s.picker = &teamPicker{teams: []factory.Team{{ID: 1, Name: bad}}, row: 1}
 			}
@@ -243,21 +254,26 @@ func TestWorkDetailGolden(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := screen{Width: 130, Height: 20, Now: now, Selected: tc.work.ID, Items: []factory.Work{tc.work}, Detail: &tc.work, DetailAt: tc.at, Inspect: true}
-			got := render(s)
-			path := filepath.Join("testdata", tc.name+".golden")
-			if *update {
-				if err := os.MkdirAll("testdata", 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			want, err := os.ReadFile(path)
-			if err != nil || string(want) != got {
-				t.Fatalf("%s differs from the render (run go test -run TestWorkDetailGolden -update):\n%s", path, got)
-			}
+			assertGolden(t, tc.name, render(s))
 		})
+	}
+}
+
+// assertGolden compares a render with testdata/<name>.golden. The -update flag rewrites the file.
+func assertGolden(t *testing.T, name, got string) {
+	t.Helper()
+	path := filepath.Join("testdata", name+".golden")
+	if *update {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil || string(want) != got {
+		t.Fatalf("%s differs from the render (run go test -update):\n%s", path, got)
 	}
 }
 
