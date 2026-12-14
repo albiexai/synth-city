@@ -37,6 +37,14 @@
 - **S1b Task 4:** the sweep closes connections whose session is revoked, past `expires_at`, **or idle** beyond `user_session_idle_minutes` / `mobile_session_idle_minutes` (`user_sessions.py:96-98`), calling `apply` directly (no transaction). Tests: one per case.
 - New test directory `backend/tests/agent_bridge/` needs an `__init__.py` and a `conftest.py` with the `db` fixture copied from `tests/agent_teams/conftest.py:16`.
 
+## Revision 2 — 2026-12-14 (second review). Wins over revision 1 and the task text.
+
+- **Unused tickets (S1b Task 1).** `TerminalTokenStore` gains `revoke_where(predicate: Callable[[TerminalGrant], bool]) -> int`; `apply` calls it with the same matching rules as for connections. At **consumption** (`consume_grant`, the attachment path in `agent_bridge/router.py:360-369`, and both WebSockets `agent_bridge/router.py:384-401`, `cc_bridge/router.py:118-135`) the route re-validates: the ticket's session is still valid (`resolve_session_identity` by session id), the user's role, and for members `_directs_bound_pane`; admin and emergency-key tickets included. Tests: `test_unused_ticket_refused_after_sign_out`, `..._after_demotion`, `..._after_director_removed`, `test_attachment_ticket_revalidated_on_use`.
+- **Demotion (S1b Task 2):** `admin_demoted` closes the user's **interactive** connections on every pane they no longer may type into, even where read-only watch remains allowed; read-only connections close only where watch is no longer allowed.
+- **Expiry (S1b Task 4):** each registered connection with a session schedules its own close at the session's `expires_at` (`loop.call_at`), so expiry closes on time; the 30 s sweep stays as the backstop for revocations and idle timeouts.
+- **Fixtures:** `issue_session` takes a session factory (`tests/users/test_user_sessions.py:67-72`), not the single session that `supervisor_client` uses; build signed-in cases with `read_client` (`tests/users/test_read_authority.py:220-224`).
+- **Grant revocation is transactional, not a handler (with S3c1):** the events that revoke grants (`actor_credential_changed`, `user_removed`, `supervisor_stopped`) revoke them in the **same transaction** as the triggering change, by calling `supervisor_grant.revoke_grants` directly at the call site; the post-commit handler only closes connections.
+
 ---
 
 <a id="s1a"></a>

@@ -47,6 +47,6 @@
 - [ ] **Step 2:** Pane identity: kill the target pane, create a new one that gets the same pane id if tmux reuses it (or simulate with a fresh server), and assert `write` refuses.
 - [ ] **Step 3:** Watch fidelity: run `vim`, `htop` (or `top`), a Claude-Code-like TUI (`python -m curses` demo) and a long scrolling log in the target pane; record whether the watcher view is usable (colours, cursor position, full-screen redraws) and the latency of input echo (median and p95 over 200 keystrokes).
 - [ ] **Step 4:** Resize: a watcher's `resize` leaves `#{pane_width}x#{pane_height}` unchanged.
-- [ ] **Step 5:** Run: `python3 -I scripts/spikes/confined-pane/run_checks.py` — Expected: a table per candidate, every escape row `contained`, identity row `refused`, resize row `unchanged`.
+- [ ] **Step 5:** Run: `python3 scripts/spikes/confined-pane/run_checks.py` (not `-I`: it imports sibling modules) — Expected: a table per candidate, every escape row `contained`, identity row `refused`, resize row `unchanged`.
 - [ ] **Step 6:** Write the report: the table, the fidelity notes, latencies, the chosen candidate and why, the exact tmux commands the product relay will use, and the special-key allowlist. If neither candidate passes every row, say so and propose the next option; S5 is not planned until one passes.
 - [ ] **Step 7:** Commit `scripts/spikes/confined-pane/` and the report; open the PR. Merge is the spike's acceptance.

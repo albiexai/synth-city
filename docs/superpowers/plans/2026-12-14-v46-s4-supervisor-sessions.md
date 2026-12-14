@@ -52,6 +52,22 @@
 
 **Test layout.** New directories `backend/tests/supervisor_sessions/` and `backend/tests/mcp_shim/` each need `__init__.py` and a `conftest.py` with the `db` fixture from `tests/agent_teams/conftest.py:16`.
 
+## Revision 2 — 2026-12-14 (second review). Wins over revision 1 and the task text.
+
+**Pane fence first (S4a1, before launch exists).** `async def supervisor_pane(pane_pid: int, pane_proc_start: str) -> int | None` (active session id) in `supervisor_sessions/store.py`, used by: agent-bridge and cc-bridge discovery (`agent_bridge/discovery.py:108-150`) to mark Supervisor panes; ticket issue, both WebSockets, preview, attachment ticket/upload/list/paste/delete, and session delete (`agent_bridge/router.py:586-591`, cc-bridge equivalents) to refuse them with 403 `supervisor_pane_fenced` except for the emergency key; team launch reuse/adopt (`agent_team_service.py:1181-1207, 1794-1813`) to skip them. Also refuse tmux session names starting `synth-supervisor-` in those routes (covers the window before the pane is recorded). Tests for each route; a test that an existing interactive legacy client cannot `switch-client` to a Supervisor session is out of scope for unit tests and is a Gate B live check.
+
+**Atomic launch (S4a1).** Replace `create_actor` (commits, no owner) with a non-committing `ExternalAgentMailService.stage_owned_actor(db, *, owner_user_id) -> MailExternalActor` (random discarded token). One transaction stages the actor (if new), the reservation and the team binding (`_apply_binding`), then commits; only then spawn. A replayed `request_key` must match owner, actor, scope, provider, model and effort, else 409 `request_key_conflict`. Failed reservations set `ended_at`.
+
+**Scope and provider (S4a1).** The request names `scope_id` (must belong to `preset_id`; a preset can have several scopes, `models/database.py:274-285`), not only `preset_id`. Provider platform settings (subscription or Bedrock) come from the factory's provider configuration, as for team slots; the request cannot override them. The checkout moves into S4a1; on reuse, verify the worktree's remote and repository match the scope, else 409 `supervisor_checkout_mismatch`.
+
+**Reconcile intermediate states (S4a2).** `reserved` older than 60 s: if a tmux session named `synth-supervisor-<actor_id>` exists → `lost` with `end_reason="launch_incomplete_orphan_pane"` and an operations finding to the owner (never killed without proof); else `failed`, `ended_at` set. `stopping`: `kill_session` must return `killed=True` (`agent_bridge/spawn.py:249-264`) **and** the pane must be gone before `stopped`; otherwise stay `stopping` and retry on the next pass. Test: user removed during launch → the launch commits nothing or is stopped by the handler.
+
+**Codex resume (S4a2).** Find the rollout with the nonce using `agent_activity_service.py:278-323`'s rollout reader, persist the exact rollout session id as `harness_session_id` on first discovery, and resume with `codex resume <id>` (`providers/codex_cli.py:125-132`) only for that id.
+
+**Shim contract (S4b1).** In grant mode the shim runs in **actor mode**: it does not register a Mail session or slot (`mcp_shim/agent_mail_server.py:298-354`), uses the external-actor tools, and sends check-ins through the grant (replacing the separate bearer request at `:225-239`). The helper prints one JSON line `{"grant": ..., "expires_at": ...}` read only by the shim or CLI; the shim redacts the grant from every error message and log line (test: an HTTP error path never contains the token). Check-ins through a grant are tagged so S4b2's overlap detection can tell grant check-ins from actor-token check-ins.
+
+**Fixtures.** `issue_session` takes a session factory (`tests/users/test_user_sessions.py:67-72`); use the `read_client` fixture (`tests/users/test_read_authority.py:220-224`) for signed-in grant tests rather than `supervisor_client`.
+
 ---
 
 ## S4a: Sessions, launch, stop, resume, reconcile

@@ -57,6 +57,33 @@
 
 **Test paths.** Accepted-delivery coverage lives in `tests/agent_teams/test_merged_item_settlement.py`; extend that file in S3b Task 1.
 
+## Revision 2 — 2026-12-14 (second review). Wins over revision 1 and the task text.
+
+**One grant gate (S3c1), replacing the `allow_grant` design above.**
+- `async def grant_gate(request: Request) -> None` in `app/api/v1/supervisor_grant_authority.py`, mounted as an app-level dependency **before** `require_read_authority` (`app/main.py:129`) and therefore before every route guard and inline authenticator.
+- With no grant header it does nothing. With a grant header: (1) any other credential header → 400 `supervisor_grant_mixed_credentials`; (2) `resolve_grant` (live checks below) else 401 `supervisor_grant_invalid`; (3) look up the **mounted** route key (method, `path_format`); (4) dispatch: key in `GRANT_WRITES` → resolve targets with `team_for_route`, require team ∈ `teams_acting(actor)`, set `request.state.grant_principal = Principal(owner, role, "supervisor_grant", via="supervisor_grant", supervisor_actor_id=actor)`; key in `GRANT_READS` or `GRANT_MAIL` → set `request.state.grant_actor = ActorReadIdentity(actor, frozenset(teams_acting(actor)))`; otherwise 403 `supervisor_grant_route_not_allowed`.
+- Every authenticator (`resolve_principal`, `_authenticate_read`, `authorize_terminal_ticket`, `authorize_attachment_ticket`, `require_operator`, `external_actor`, `mail_session`) refuses a grant header unless the gate set `grant_principal` / `grant_actor`, and then uses exactly that.
+- **S3c1 ships the gate with empty `GRANT_WRITES`, `GRANT_READS` and `GRANT_MAIL`**: every grant request is refused. S3c2 fills writes and Mail; S3d fills reads.
+- Grant **reads** always use the `ActorReadIdentity`, so `factory_read_visibility` (`api/v1/deps.py:196-208`) partitions their cache by actor and team set, never the shared operator partition. Test: a warm admin cache, then a grant read of the same list sees only its teams; after revocation, the next read is refused.
+
+**Mail permissions (S3c2).** `GRANT_MAIL` lists the external-actor routes a grant may use, each requiring the target team (or the thread's team) ∈ `teams_acting`: send, reply, supervisor inbox, threads, request status and wait, acknowledgements, check-in, issue difficulty, campaign summaries and pace submissions. **Broadcasts are excluded** (factory-wide). Every other `external_agent_mail.py` route is refused for a grant (parametrized test).
+
+**Grant credential generation and live binding (S3c1).**
+- `mail_external_actors.credential_generation` (Integer, default 0) increments on revoke, rotate and restore (`external_agent_mail_service.py:235-279`). `supervisor_grants` stores `actor_generation`, `owner_user_id`, and for session grants `pane_pid`, `pane_proc_start`, `boot_id`.
+- `resolve_grant` requires: not expired or revoked; actor not revoked, `credential_generation` equal, owner equal and not removed; and a **registered binding validator** for the `binding_key` prefix (no validator → refused). S4b1's validator checks the exact session is `running` and that the recorded pane PID's `/proc` start time and the boot id still match **at resolve time** (not `verified_at`).
+- Revocation is in the triggering transaction (see the S1 plan's revision 2).
+
+**S3a Task 2 corrected.** Keep the handler's `require_operator` path when sign-in is off (the read gate returns early, `read_authority.py:392-393`). With sign-in on, the binding read allows **admins** (matrix: yes) and the team's Directors, so the new read kind is `"admin_or_team_director"`.
+
+**S3b corrections.**
+- **Caller authority at the lock:** `_merge_flow` takes `authority_check: Callable[[AsyncSession], Awaitable[None]]`, run inside the locked transition after `_check_authority(claim=True)`: for a Director it re-reads the principal's session, role and `TeamDirector` row; for a grant it re-runs `resolve_grant` and `teams_acting`. Tests: Director removed, grant revoked, actor rotated, Supervisor stopped, team rebound — each during the GitHub checks → refused, nothing merged.
+- **Head moved:** the expected code is `revision_review_head_changed` (as pinned in `tests/agent_teams/test_merged_item_settlement.py:556-557`), not `accepted_delivery_context_changed`.
+- **Tree verification uses full tree entries:** read `get_recursive_tree` for the merge base, base, head and merge commit (as `github_verification_service.py:153-159, 204-224` do), comparing mode, type and sha. Compute `both = changed(mb→base) ∩ changed(mb→head)` independently; any `both` path → `unverified_both_sides`. Otherwise for every path changed on either side: base-only paths must equal base's entry in the merge, head-only paths head's entry; and no other path may differ between head and merge. Pass `token=` to `get_merge_base` (`github_client.py:722-724`). Truncated trees → `unverified_too_large`. This replaces the compare-based algorithm.
+- **Storage:** `github_merge_attempts` gains `verification_status` and `verification_detail` (JSON); add `verification_status`, `merge_sha`, `correlation_id` and `recovery_reason` to the audit projection's allowed fields (`factory_audit_service.py:203-222`).
+- **Retry audit:** the retry route (`agent_teams.py:3564-3568`) records an audit event for every caller (it records none today); grant-write audit tests live in S3c2.
+
+**S3d: grant reads and projections.** `GRANT_READS` as in revision 1, but the shim reads are enumerated individually (`_SHIM_READ_TARGETS` includes `/agent-bridge/token`, which stays refused). New read-only projections for what the design says the Supervisor reads and no grant-readable route offers today: `GET /agent-teams/presets/{preset_id}/supervisor-view/workspaces` (leases: item, slot, state, no tokens) and `GET /agent-teams/presets/{preset_id}/work-items/{item_id}/supervisor-view/acceptance` (exact-head acceptance: head sha, verdict, verifier slot, time). Tests assert a successful response for every `GRANT_READS` entry with a grant, and a refusal on a team not acting.
+
 ---
 
 <a id="s3a"></a>

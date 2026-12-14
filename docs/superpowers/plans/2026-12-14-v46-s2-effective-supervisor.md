@@ -33,6 +33,14 @@
 - **S2b1** = S2b Task 1 for `github_verification_service`, `agent_activity_service`, `opencode_input_wait`, `operations_health_service`, `github_dispatch_service` (incl. `:1853`), `provider_refusal_notice_service`. **S2b2** = S2b Task 1 for `github_watcher_service`, `campaign_ask_service`, `campaign_pace_service`, `wake_followup_service`, `github_effort_limit_service`, `github_leader_recovery_service:274,297`, plus S2b Task 2. S2b2's summary test extends `tests/agent_teams/test_agent_team_summary.py`; its installation test is a new `tests/installation/test_scope_supervisor_check.py`.
 - **Inventory test (S2a):** `tests/agent_teams/test_supervisor_reader_inventory.py` greps `backend/app` for `supervisor_actor_id` and fails on any file:function not in a classified list (`AUTHORITY`, `NOTICE`, `DISPLAY`, `STORAGE`, `RUNNER`). `supervisor_runner/store.py:43-48` is classified `RUNNER` (left as is: no launch routes are registered). S2b1/S2b2 move entries from a `PENDING` list as they land; the release gate requires `PENDING` empty.
 
+## Revision 2 — 2026-12-14 (second review). Wins over revision 1 and the task text.
+
+- **Splits:** S2a1 = S2a Tasks 1–2 plus the inventory test; S2a2 = S2a Task 3 plus the items below.
+- **Served ∩ directed:** add `async def teams_acting(db, actor_id) -> set[int] | None` = `teams_served(actor) ∩ {teams the actor's owner directs}` for owned actors, `None` (legacy behaviour) for unowned actors. `lock_actor_send_scope`, `_scope_shim_read`, `list_team` and every S2a2 site use `teams_acting`, not `teams_served` (the emergency key can bind an owned actor to a team its owner does not direct).
+- **Historical access (S2a2):** external thread reads, request status and wait, acknowledgements (`external_agent_mail_service.py:468-480`) and campaign submissions (`campaign_pace_service.py:235-244`, and the campaign-summary route) re-check that the thread's or request's team is in `teams_acting(actor)` now; authorship alone is not enough. Add these files to the inventory test as `AUTHORITY` even though they do not read `supervisor_actor_id`.
+- **Status and promises (S2a2):** `observe_supervisor` and the check-in compare-and-set (`agent_team_supervisor_service.py:51-55, 98-106, 145, 236-244`) include the factory binding's `binding_version` when the team's effective Supervisor is the factory one; a factory rebind or a directorship change invalidates the inherited check-in promise (status becomes `absent`).
+- **Uncovered escalations (S2b1):** where a notice site returns silently with no Supervisor (`github_verification_service.py:4335-4337` and the others in the inventory), it records an operations finding instead when there is no effective Supervisor.
+
 ---
 
 ## S2a: The rule, the factory binding, and authority sites
