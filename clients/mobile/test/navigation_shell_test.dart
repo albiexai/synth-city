@@ -31,7 +31,7 @@ final class _Wire implements FactoryTransport {
       case _teams:
         return ok({
           'presets': [
-            {'id': 1, 'name': 'Roster at ${uri.host}'},
+            {'id': 1, 'name': 'Roster at ${uri.authority}'},
           ],
         });
       case '$_teams/1/summary':
@@ -296,14 +296,14 @@ void main() {
     await chooseOverflow(t, 'Change controller');
     await t.pump(const Duration(minutes: 2));
     expect(wire.visits.length, 4);
-    await t.enterText(find.byType(TextField), 'https://other.invalid');
+    await t.enterText(find.byType(TextField), 'http://127.0.0.1:18766');
     await t.tap(find.text('Connect'));
     await t.pumpAndSettle();
-    expect(wire.visits.last.host, 'other.invalid');
+    expect(wire.visits.last.port, 18766);
     expect(wire.visits.last.path, _campaigns);
-    expect(find.text('Roster at 127.0.0.1', skipOffstage: false), findsNothing);
+    expect(find.text('Roster at 127.0.0.1:18765', skipOffstage: false), findsNothing);
     await _tab(t, 'teams');
-    expect(find.text('Roster at other.invalid'), findsOneWidget);
+    expect(find.text('Roster at 127.0.0.1:18766'), findsOneWidget);
     expect(wire.visits.length, 7);
   });
 

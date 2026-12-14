@@ -359,7 +359,7 @@ void main() {
   }
 
   testWidgets(
-    'signin_required explains the preview limit and lets you switch factories',
+    'anonymous loopback 401 offers a sign-in check and lets you switch factories',
     (t) async {
       final transport = _Transport()
         ..replies.addAll([
@@ -369,13 +369,10 @@ void main() {
         ]);
       await open(t, transport);
       _expectAttention(12);
-      await switchTo(t, 'https://second.invalid');
+      await switchTo(t, 'http://127.0.0.1:18766');
       await t.pump(const Duration(hours: 2));
       expect(find.text('Sign-in required'), findsOneWidget);
-      expect(
-        find.text('This factory requires sign-in. The Android preview does not support sign-in yet.'),
-        findsOneWidget,
-      );
+      expect(find.text('Check sign-in'), findsOneWidget);
       expect(find.text('Retry'), findsNothing);
       expect(_tile('attention'), findsNothing);
       expect(_tile('total'), findsNothing);
@@ -383,19 +380,15 @@ void main() {
       expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
       expect(find.text('Overview unavailable'), findsNothing);
       await expectRefreshDisabled(t);
-      await t.tap(find.text('Change controller'));
+      await chooseOverflow(t, 'Change controller');
       await t.pumpAndSettle();
       expect(find.byType(TextField), findsOneWidget);
-      await t.enterText(find.byType(TextField), 'https://other.invalid');
+      await t.enterText(find.byType(TextField), 'http://127.0.0.1:18767');
       await t.tap(find.text('Connect'));
       await t.pumpAndSettle();
       _expectAttention(3);
       expect(find.text('Sign-in required'), findsNothing);
-      expect(transport.visits.map((uri) => uri.host), [
-        '127.0.0.1',
-        'second.invalid',
-        'other.invalid',
-      ]);
+      expect(transport.visits.map((uri) => uri.port), [18765, 18766, 18767]);
     },
   );
 
@@ -429,7 +422,7 @@ void main() {
     await open(t, transport);
     await tapRefresh(t);
     await expectRefreshDisabled(t);
-    await switchTo(t, 'https://next.invalid');
+    await switchTo(t, 'http://127.0.0.1:18768');
     delayed.complete(counts(99));
     await t.pumpAndSettle();
     _expectAttention(3);

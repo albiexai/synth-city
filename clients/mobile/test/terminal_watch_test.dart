@@ -16,6 +16,19 @@ const _member = {
 };
 const _bridge = '/api/v1/agent-bridge';
 const _secret = 'private-controller-detail';
+const _session = 'synthetic-phone-session';
+
+// Assert on booleans so even failed expectations cannot print credentials.
+void _expectHeader(HttpRequest request, String name, String? expected) {
+  final values = request.headers[name];
+  expect(
+    expected == null
+        ? values == null
+        : values != null && values.length == 1 && values.single == expected,
+    isTrue,
+    reason: 'Unexpected $name header',
+  );
+}
 
 typedef _Handler = FutureOr<void> Function(HttpRequest request);
 
@@ -50,6 +63,21 @@ final class _Relay {
     ws.add(utf8.encode('attached'));
     await ws.close(WebSocketStatus.normalClosure);
   };
+
+  void expectCredentials({bool signedIn = true}) {
+    for (final request in requests) {
+      final socket = WebSocketTransformer.isUpgradeRequest(request);
+      _expectHeader(
+        request,
+        'x-synth-city-user-session',
+        signedIn && !socket ? _session : null,
+      );
+      _expectHeader(request, 'authorization', null);
+      _expectHeader(request, 'cookie', null);
+      _expectHeader(request, 'x-synth-city-operator-token', null);
+      expect(request.uri.toString().contains(_session), isFalse);
+    }
+  }
 
   static Future<WebSocket> accept(HttpRequest request) =>
       WebSocketTransformer.upgrade(request, protocolSelector: (p) => p.single);
@@ -111,16 +139,18 @@ void main() {
   late _Relay relay;
   late FactoryClient client;
   late int credentialLookups;
+  late bool signedIn;
   Stream<TerminalWatchEvent> watch() =>
       client.watchTerminal(relay.origin, teamId: 2, slotId: 4);
 
   setUp(() async {
     relay = _Relay(await HttpServer.bind(InternetAddress.loopbackIPv4, 0));
     credentialLookups = 0;
+    signedIn = true;
     client = FactoryClient(
       credentialSource: (origin) {
         credentialLookups++;
-        return PhoneSession(origin, 'synthetic');
+        return signedIn ? PhoneSession(origin, _session) : null;
       },
     );
     addTearDown(() => relay.server.close(force: true));
@@ -145,18 +175,17 @@ void main() {
       final [_, grant, socket] = relay.requests;
       expect(grant.uri.queryParameters['purpose'], 'readonly');
       expect(socket.uri.queryParameters['mode'], 'readonly');
-      expect(socket.headers.value('origin'), origin.origin);
-      expect(
-        socket.headers.value('sec-websocket-protocol'),
-        'deck-terminal.grant-1',
-      );
-      expect(credentialLookups, 0);
+      _expectHeader(socket, 'origin', origin.origin);
+      _expectHeader(socket, 'sec-websocket-protocol', 'deck-terminal.grant-1');
+      relay.expectCredentials();
+      expect(credentialLookups, 2);
     });
   }
 
   test(
     'watches the exact member anonymously, decodes split UTF-8, sends nothing',
     () async {
+      signedIn = false;
       relay.rows = [
         {
           ..._member,
@@ -189,17 +218,9 @@ void main() {
         'A€B',
       );
       expect(await received.future, isEmpty);
-      expect(credentialLookups, 0);
+      expect(credentialLookups, 2);
       expect(relay.requests.map((r) => r.method), ['GET', 'GET', 'GET']);
-      for (final request in relay.requests) {
-        for (final key in [
-          'authorization',
-          'cookie',
-          'x-synth-city-operator-token',
-        ]) {
-          expect(request.headers[key], isNull);
-        }
-      }
+      relay.expectCredentials(signedIn: false);
       final [listing, grant, socket] = relay.requests;
       expect(listing.uri.toString(), '$_bridge/sessions');
       expect(grant.uri.path, '$_bridge/token');
@@ -218,11 +239,9 @@ void main() {
       expect(socket.uri.queryParametersAll, {
         'mode': ['readonly'],
       });
-      expect(socket.headers['sec-websocket-protocol'], [
-        'deck-terminal.grant-1',
-      ]);
-      expect(socket.headers['origin'], [relay.origin.origin]);
-      expect(socket.headers['sec-websocket-extensions'], isNull);
+      _expectHeader(socket, 'sec-websocket-protocol', 'deck-terminal.grant-1');
+      _expectHeader(socket, 'origin', relay.origin.origin);
+      _expectHeader(socket, 'sec-websocket-extensions', null);
     },
   );
 
@@ -327,6 +346,26 @@ void main() {
     expect(relay.requests, isEmpty);
   });
 
+  test(
+    'rechecks privacy after waiting for credentials, even anonymously',
+    () async {
+      final previous = HttpClient.enableTimelineLogging;
+      addTearDown(() => HttpClient.enableTimelineLogging = previous);
+      final delayed = FactoryClient(
+        credentialSource: (_) async {
+          HttpClient.enableTimelineLogging = true;
+          return null;
+        },
+      );
+      addTearDown(delayed.close);
+      await expectLater(
+        delayed.watchTerminal(relay.origin, teamId: 2, slotId: 4),
+        emitsError(isA<TerminalWatchUnavailable>()),
+      );
+      expect(relay.requests.isEmpty, isTrue);
+    },
+  );
+
   for (final phase in ['listing', 'grant', 'upgrade']) {
     test('$phase 403 is a local refusal without renewal', () async {
       Future<void> refuse(HttpRequest r) {
@@ -359,7 +398,8 @@ void main() {
           emitsDone,
         ]),
       );
-      expect(credentialLookups, 0);
+      expect(credentialLookups, phase == 'listing' ? 1 : 2);
+      relay.expectCredentials();
       expect(relay.listings, 1);
       expect(relay.grants, phase == 'listing' ? 0 : 1);
       expect(relay.upgrades, phase == 'upgrade' ? 1 : 0);
@@ -390,40 +430,87 @@ void main() {
     );
   }
 
-  test('discovery authorization is sign-in, not grant renewal', () async {
-    relay.listing = (r) => _Relay.reject(r, 401);
-    await expectLater(watch(), emitsError(isA<SignInRequired>()));
-    expect(relay.grants, 0);
-  });
+  for (final phase in ['listing', 'grant']) {
+    test('$phase 401 requires sign-in without grant renewal', () async {
+      Future<void> refuse(HttpRequest r) => _Relay.reject(r, 401);
+      if (phase == 'listing') {
+        relay.listing = refuse;
+      } else {
+        relay.grant = refuse;
+      }
+      await expectLater(
+        watch(),
+        emitsInOrder([emitsError(isA<SignInRequired>()), emitsDone]),
+      );
+      expect(relay.listings, 1);
+      expect(relay.grants, phase == 'listing' ? 0 : 1);
+      expect(relay.upgrades, 0);
+      relay.expectCredentials();
+    });
+  }
 
-  for (final phase in ['grant', 'upgrade', 'live']) {
+  for (final status in [401, 403]) {
+    test('live 4401 ends with $status from the renewed ticket', () async {
+      final issue = relay.grant;
+      relay.grant = (r) =>
+          relay.grants == 1 ? issue(r) : _Relay.reject(r, status);
+      relay.upgrade = (r) async {
+        final socket = await _Relay.accept(r);
+        socket.add(utf8.encode('streaming'));
+        await socket.close(4401, _secret);
+      };
+      await expectLater(
+        watch(),
+        emitsInOrder([
+          isA<TerminalConnected>(),
+          isA<TerminalOutput>().having((e) => e.text, 'text', 'streaming'),
+          isA<TerminalReconnecting>(),
+          emitsError(
+            status == 401 ? isA<SignInRequired>() : isA<ReadForbidden>(),
+          ),
+          emitsDone,
+        ]),
+      );
+      expect(relay.listings, 1);
+      expect(relay.grants, 2);
+      expect(relay.upgrades, 1);
+      expect(credentialLookups, 3);
+      relay.expectCredentials();
+      for (final request in relay.requests.where(
+        (r) => r.uri.path == '$_bridge/token',
+      )) {
+        expect(request.uri.queryParameters, {
+          'target': _target,
+          'purpose': 'readonly',
+        });
+      }
+    });
+  }
+
+  for (final phase in ['upgrade', 'live']) {
     for (final alwaysExpired in [false, true]) {
       test(
         '$phase expiry renews exactly once (persistent=$alwaysExpired)',
         () async {
           final normal = relay.upgrade;
-          if (phase == 'grant') {
-            relay.grant = (r) => alwaysExpired || relay.grants == 1
-                ? _Relay.reject(r, 401)
-                : _Relay.json(r, {'token': 'grant-${relay.grants}'});
-          } else {
-            relay.upgrade = (r) async {
-              expect(r.headers['sec-websocket-protocol'], [
-                'deck-terminal.grant-${relay.grants}',
-              ]);
-              if (!alwaysExpired && relay.upgrades == 2) {
-                await normal(r);
-              } else if (phase == 'upgrade') {
-                await _Relay.reject(r, 401);
-              } else {
-                await (await _Relay.accept(r)).close(4401, _secret);
-              }
-            };
-          }
+          relay.upgrade = (r) async {
+            _expectHeader(
+              r,
+              'sec-websocket-protocol',
+              'deck-terminal.grant-${relay.grants}',
+            );
+            if (!alwaysExpired && relay.upgrades == 2) {
+              await normal(r);
+            } else if (phase == 'upgrade') {
+              await _Relay.reject(r, 401);
+            } else {
+              await (await _Relay.accept(r)).close(4401, _secret);
+            }
+          };
           if (alwaysExpired) {
             await expectLater(
               watch().drain<void>(),
-              throwsA(isA<TerminalWatchUnavailable>()),
+              throwsA(isA<ReadForbidden>()),
             );
           } else {
             final output = (await watch().toList()).whereType<TerminalOutput>();
@@ -431,24 +518,12 @@ void main() {
           }
           expect(relay.listings, 1);
           expect(relay.grants, 2);
-          expect(
-            relay.upgrades,
-            phase == 'grant' ? (alwaysExpired ? 0 : 1) : 2,
-          );
+          expect(relay.upgrades, 2);
+          relay.expectCredentials();
         },
       );
     }
   }
-
-  test('the auth budget is shared between grant and socket', () async {
-    relay.grant = (r) => relay.grants == 1
-        ? _Relay.reject(r, 401)
-        : _Relay.json(r, {'token': 'new'});
-    relay.upgrade = (r) => _Relay.reject(r, 401);
-    await expectLater(watch(), emitsError(isA<TerminalWatchUnavailable>()));
-    expect(relay.grants, 2);
-    expect(relay.upgrades, 1);
-  });
 
   test('never forwards or retries unsafe grants', () async {
     for (final token in [
@@ -525,7 +600,7 @@ void main() {
           throwsA(isA<FactoryRateLimited>()),
         );
         await expectLater(watch(), emitsError(isA<FactoryRateLimited>()));
-        expect(credentialLookups, 0);
+        expect(credentialLookups, phase == 'listing' ? 1 : 2);
         expect(relay.listings, 1);
         expect(relay.grants, phase == 'listing' ? 0 : 1);
         expect(relay.upgrades, 0);

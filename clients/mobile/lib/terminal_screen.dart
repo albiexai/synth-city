@@ -56,7 +56,8 @@ enum _Status {
   connecting('Connecting', Icons.hourglass_empty, ChipTone.quiet),
   live('Live', Icons.sensors, ChipTone.success),
   ended('Ended', Icons.stop_circle_outlined, ChipTone.quiet),
-  forbidden('Restricted', Icons.lock_outline, ChipTone.warning),
+  signIn('Sign in needed', Icons.login, ChipTone.warning),
+  forbidden('Not allowed', Icons.lock_outline, ChipTone.warning),
   failed('Failed', Icons.error_outline, ChipTone.warning);
 
   const _Status(this.label, this.icon, this.tone);
@@ -139,7 +140,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   void _interrupt() {
     _stop();
     _protected = false;
-    if (_status == _Status.forbidden) return;
+    if (_status == _Status.forbidden || _status == _Status.signIn) return;
     _status = _Status.ended;
     _message = 'Terminal cleared. Reconnect to watch again.';
   }
@@ -181,10 +182,13 @@ class _TerminalScreenState extends State<TerminalScreen>
         (event) {
           if (!_current(generation)) return;
           switch (event) {
+            case TerminalReconnecting():
+              setState(() {
+                _forgetTerminal();
+                _status = _Status.connecting;
+              });
             case TerminalConnected():
               setState(() {
-                // The relay can reconnect once after a grant expiry.
-                _forgetTerminal();
                 _terminal = _WatchTerminal();
                 _hasWatched = true;
                 _status = _Status.live;
@@ -217,9 +221,14 @@ class _TerminalScreenState extends State<TerminalScreen>
     if (!_current(generation)) return;
     _stop();
     setState(() {
-      _status = error is ReadForbidden ? _Status.forbidden : _Status.failed;
+      _status = switch (error) {
+        SignInRequired() => _Status.signIn,
+        ReadForbidden() => _Status.forbidden,
+        _ => _Status.failed,
+      };
       _message = switch (error) {
-        ReadForbidden() => error.message,
+        SignInRequired() => null,
+        ReadForbidden(:final code) => code == null ? null : 'Reason: $code',
         TerminalWatchUnavailable() => error.message,
         _ => 'Unable to watch this terminal.',
       };
@@ -240,48 +249,51 @@ class _TerminalScreenState extends State<TerminalScreen>
   Widget build(BuildContext context) {
     final terminal = _terminal;
     final canReconnect = _status == _Status.ended || _status == _Status.failed;
-    final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
+    final landscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
     final landscapeLive = landscape && _status == _Status.live;
     final hideSystemBars = landscape && _hasWatched && !_showLandscapeControls;
     final fullscreen = landscapeLive && !_showLandscapeControls;
     void toggleControls() =>
         setState(() => _showLandscapeControls = !_showLandscapeControls);
     return Scaffold(
-      appBar: fullscreen ? null : AppBar(
-        title: Text(
-          _protected ? widget.memberName : 'Watch terminal',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        actions: [
-          if (landscapeLive)
-            IconButton(
-              tooltip: 'Hide terminal controls',
-              onPressed: toggleControls,
-              icon: const Icon(Icons.fullscreen),
+      appBar: fullscreen
+          ? null
+          : AppBar(
+              title: Text(
+                _protected ? widget.memberName : 'Watch terminal',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              actions: [
+                if (landscapeLive)
+                  IconButton(
+                    tooltip: 'Hide terminal controls',
+                    onPressed: toggleControls,
+                    icon: const Icon(Icons.fullscreen),
+                  ),
+                if (_zoomSteps > 0)
+                  IconButton(
+                    tooltip: 'Fit terminal to width',
+                    onPressed: () => setState(() => _zoomSteps = 0),
+                    icon: const Icon(Icons.fit_screen),
+                  ),
+                IconButton(
+                  tooltip: 'Decrease terminal text size',
+                  onPressed: terminal != null && _zoomSteps > 0
+                      ? () => setState(() => _zoomSteps--)
+                      : null,
+                  icon: const Icon(Icons.text_decrease),
+                ),
+                IconButton(
+                  tooltip: 'Increase terminal text size',
+                  onPressed: terminal != null && _zoomSteps < 8
+                      ? () => setState(() => _zoomSteps++)
+                      : null,
+                  icon: const Icon(Icons.text_increase),
+                ),
+              ],
             ),
-          if (_zoomSteps > 0)
-            IconButton(
-              tooltip: 'Fit terminal to width',
-              onPressed: () => setState(() => _zoomSteps = 0),
-              icon: const Icon(Icons.fit_screen),
-            ),
-          IconButton(
-            tooltip: 'Decrease terminal text size',
-            onPressed: terminal != null && _zoomSteps > 0
-                ? () => setState(() => _zoomSteps--)
-                : null,
-            icon: const Icon(Icons.text_decrease),
-          ),
-          IconButton(
-            tooltip: 'Increase terminal text size',
-            onPressed: terminal != null && _zoomSteps < 8
-                ? () => setState(() => _zoomSteps++)
-                : null,
-            icon: const Icon(Icons.text_increase),
-          ),
-        ],
-      ),
       body: SafeArea(
         top: fullscreen,
         child: Column(
@@ -289,34 +301,34 @@ class _TerminalScreenState extends State<TerminalScreen>
           children: [
             if (hideSystemBars) const _ImmersiveBars(),
             if (!fullscreen)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  const StatusChip(
-                    label: 'Read-only',
-                    icon: Icons.visibility_outlined,
-                  ),
-                  Semantics(
-                    liveRegion: true,
-                    child: StatusChip(
-                      label: _status.label,
-                      icon: _status.icon,
-                      tone: _status.tone,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    const StatusChip(
+                      label: 'Read-only',
+                      icon: Icons.visibility_outlined,
                     ),
-                  ),
-                  if (canReconnect)
-                    TextButton.icon(
-                      onPressed: _visible ? _start : null,
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('Reconnect'),
+                    Semantics(
+                      liveRegion: true,
+                      child: StatusChip(
+                        label: _status.label,
+                        icon: _status.icon,
+                        tone: _status.tone,
+                      ),
                     ),
-                ],
+                    if (canReconnect)
+                      TextButton.icon(
+                        onPressed: _visible ? _start : null,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Reconnect'),
+                      ),
+                  ],
+                ),
               ),
-            ),
             if (_message case final message?)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -328,7 +340,9 @@ class _TerminalScreenState extends State<TerminalScreen>
                   : Semantics(
                       label: 'Read-only terminal output',
                       hint: landscapeLive
-                          ? (fullscreen ? 'Show terminal controls' : 'Hide terminal controls')
+                          ? (fullscreen
+                                ? 'Show terminal controls'
+                                : 'Hide terminal controls')
                           : null,
                       onTap: landscapeLive ? toggleControls : null,
                       excludeSemantics: true,
@@ -349,7 +363,9 @@ class _TerminalScreenState extends State<TerminalScreen>
                             simulateScroll: false,
                             shortcuts: const {},
                             onCopy: (_) async {},
-                            onTapUp: landscapeLive ? (_, _) => toggleControls() : null,
+                            onTapUp: landscapeLive
+                                ? (_, _) => toggleControls()
+                                : null,
                             onPaste: () async {},
                             onLongPressStart: (_, _) {},
                           ),
@@ -412,29 +428,40 @@ class _WatchViewport extends StatelessWidget {
       textScaler: MediaQuery.textScalerOf(context),
     );
     final padding = view.padding!;
-    final width = (cell.width * view.terminal.viewWidth).ceilToDouble() + padding.horizontal;
-    final height = (cell.height * view.terminal.viewHeight).ceilToDouble() + padding.vertical;
-    return LayoutBuilder(builder: (context, box) {
-      if (box.maxWidth <= 0 || box.maxHeight <= 0) return const SizedBox.shrink();
-      final displayWidth = box.maxWidth * zoom;
-      final scale = displayWidth / width;
-      final displayHeight = math.max(box.maxHeight, height * scale);
-      Widget canvas = SizedBox(
-        width: displayWidth,
-        height: displayHeight,
-        child: FittedBox(
-          fit: BoxFit.fill,
-          child: SizedBox(width: width, height: displayHeight / scale, child: view),
-        ),
-      );
-      if (displayHeight > box.maxHeight) {
-        canvas = SingleChildScrollView(primary: false, child: canvas);
-      }
-      return SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: canvas,
-      );
-    });
+    final width =
+        (cell.width * view.terminal.viewWidth).ceilToDouble() +
+        padding.horizontal;
+    final height =
+        (cell.height * view.terminal.viewHeight).ceilToDouble() +
+        padding.vertical;
+    return LayoutBuilder(
+      builder: (context, box) {
+        if (box.maxWidth <= 0 || box.maxHeight <= 0)
+          return const SizedBox.shrink();
+        final displayWidth = box.maxWidth * zoom;
+        final scale = displayWidth / width;
+        final displayHeight = math.max(box.maxHeight, height * scale);
+        Widget canvas = SizedBox(
+          width: displayWidth,
+          height: displayHeight,
+          child: FittedBox(
+            fit: BoxFit.fill,
+            child: SizedBox(
+              width: width,
+              height: displayHeight / scale,
+              child: view,
+            ),
+          ),
+        );
+        if (displayHeight > box.maxHeight) {
+          canvas = SingleChildScrollView(primary: false, child: canvas);
+        }
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: canvas,
+        );
+      },
+    );
   }
 }
 

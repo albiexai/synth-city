@@ -1,0 +1,442 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'brand.dart';
+import 'factory_client.dart';
+import 'read_components.dart';
+import 'visible_refresh.dart';
+
+final class FactoryIdentityMismatch implements Exception {
+  const FactoryIdentityMismatch();
+}
+
+const _github = MethodChannel('synth_mobile/github');
+const _devicePage = 'https://github.com/login/device';
+const _expired = 'The code expired. Sign in again for a new code.';
+const _failed = 'Could not complete sign-in. Please try again.';
+
+Object? _json(FactoryResponse response) =>
+    jsonDecode(utf8.decode(response.body));
+
+// Only the short user code belongs on screen. Neither the opaque handle nor
+// verification_uri is display text, and neither goes to the browser.
+final class _Challenge {
+  _Challenge(
+    this.code,
+    this.handle,
+    this.interval,
+    this.expiresAt,
+    DateTime now,
+  ) : nextPoll = now.add(interval);
+
+  static final _code = RegExp(r'^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$');
+  static const _maxSeconds = 0x7fffffff;
+
+  factory _Challenge.decode(FactoryResponse response, DateTime now) {
+    if (response.statusCode != 200) throw const FactoryReadException();
+    if (_json(response)
+        case {
+          'user_code': final String code,
+          'handle': final String handle,
+          'interval': final int seconds,
+          'expires_in': final int lifetime,
+        }
+        when _code.hasMatch(code) &&
+            handle.trim().isNotEmpty &&
+            seconds > 0 &&
+            seconds <= _maxSeconds &&
+            lifetime > 0 &&
+            lifetime <= _maxSeconds) {
+      return _Challenge(
+        code,
+        handle,
+        Duration(seconds: seconds),
+        now.add(Duration(seconds: lifetime)),
+        now,
+      );
+    }
+    throw const FactoryReadException();
+  }
+
+  final String code, handle;
+  final DateTime expiresAt;
+  Duration interval;
+  DateTime? nextPoll; // null while the controller owns the outstanding poll
+
+  void _slowDown([Object? seconds]) {
+    interval =
+        seconds is int && seconds > interval.inSeconds && seconds <= _maxSeconds
+        ? Duration(seconds: seconds)
+        : interval + const Duration(seconds: 5);
+  }
+
+  void defer(FactoryResponse response, DateTime now) {
+    var pause = Duration.zero;
+    if (response.statusCode == 429) {
+      final limited = response.detailCode == 'too_many_signin_attempts';
+      if (!limited) _slowDown();
+      if (limited || response.retryAfter != null)
+        pause = response.retryDelay(now);
+    } else if (response.body.isNotEmpty) {
+      // 202 alone means pending, even when the response body was lost.
+      try {
+        final progress = _json(response);
+        if (progress is Map<String, Object?> &&
+            progress['status'] == 'slow_down') {
+          _slowDown(progress['interval_seconds']);
+        }
+      } on FormatException {
+        // Keep the last known interval.
+      }
+    }
+    nextPoll = now.add(pause > interval ? pause : interval);
+  }
+}
+
+class DeviceSignIn extends StatefulWidget {
+  const DeviceSignIn({
+    super.key,
+    required this.client,
+    required this.origin,
+    required this.onSession,
+    required this.changeController,
+  });
+
+  final FactoryClient client;
+  final Uri origin;
+  final Future<void> Function(PhoneSession) onSession;
+  final VoidCallback changeController;
+
+  @override
+  State<DeviceSignIn> createState() => _DeviceSignInState();
+}
+
+class _DeviceSignInState extends State<DeviceSignIn>
+    with WidgetsBindingObserver {
+  Timer? _timer;
+  Object? _starting;
+  _Challenge? _challenge;
+  PhoneSession? _approved;
+  bool _confirming = false;
+  String? _problem;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didUpdateWidget(DeviceSignIn oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.origin != oldWidget.origin ||
+        widget.client != oldWidget.client) {
+      _reset();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Subscribe to changes in the covering route, including the picker dialog.
+    ModalRoute.isCurrentOf(context);
+    _schedule();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _schedule();
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _reset();
+    super.dispose();
+  }
+
+  void _reset([String? problem]) {
+    _timer?.cancel();
+    _starting = null;
+    _challenge = null;
+    _approved = null;
+    _confirming = false;
+    _problem = problem;
+  }
+
+  void _stop([String? problem]) => setState(() => _reset(problem));
+
+  Future<void> _start() async {
+    if (_starting != null ||
+        _challenge != null ||
+        _confirming ||
+        !VisibleRefresh.isVisible(context))
+      return;
+    final request = Object();
+    setState(() {
+      _starting = request;
+      _problem = null;
+    });
+    try {
+      final response = await widget.client.postAuth(
+        widget.origin,
+        AuthPost.start,
+        body: const {'client': 'mobile'},
+      );
+      if (_starting != request) return;
+      final challenge = _Challenge.decode(response, widget.client.now());
+      setState(() {
+        _starting = null;
+        _challenge = challenge;
+      });
+      _schedule();
+    } on Exception catch (error) {
+      if (_starting != request) return;
+      _stop(switch (error) {
+        FactoryRateLimited() => 'Too many sign-in attempts. Try again later.',
+        ReadForbidden() => 'Not allowed',
+        _ => _failed,
+      });
+    }
+  }
+
+  // One deadline, never periodic ticks. A covered route keeps its deadline
+  // and a completed approval, but neither polls nor starts an identity read.
+  void _schedule() {
+    _timer?.cancel();
+    final challenge = _challenge;
+    if (challenge == null || !VisibleRefresh.isVisible(context)) return;
+    final next = challenge.nextPoll;
+    final deadline = next != null && next.isBefore(challenge.expiresAt)
+        ? next
+        : challenge.expiresAt;
+    final delay = _approved != null
+        ? Duration.zero
+        : deadline.difference(widget.client.now());
+    _timer = Timer(delay, () {
+      if (!VisibleRefresh.isVisible(context)) return;
+      if (_approved case final session?) {
+        unawaited(_confirm(session));
+      } else if (!widget.client.now().isBefore(challenge.expiresAt)) {
+        _stop(_expired);
+      } else if (challenge.nextPoll != null) {
+        unawaited(_poll(challenge));
+      }
+    });
+  }
+
+  Future<void> _poll(_Challenge challenge) async {
+    challenge.nextPoll = null;
+    _schedule();
+    try {
+      final response = await widget.client.postAuth(
+        widget.origin,
+        AuthPost.poll,
+        body: {'handle': challenge.handle},
+      );
+      if (_challenge != challenge) return;
+      final now = widget.client.now();
+      if (!now.isBefore(challenge.expiresAt)) {
+        _stop(_expired);
+        return;
+      }
+      switch (response.statusCode) {
+        case 202 || 429:
+          challenge.defer(response, now);
+          _schedule();
+        case 200:
+          if (_json(response) case {'session_token': final String token}) {
+            final session = PhoneSession(widget.origin, token);
+            if (VisibleRefresh.isVisible(context)) return _confirm(session);
+            _approved = session;
+            _schedule();
+          } else {
+            _stop(_failed);
+          }
+        case 410:
+          _stop(_expired);
+        case 400 when response.detailCode == 'github_state_invalid':
+          _stop(_expired);
+        case 403:
+          _stop(
+            response.detailCode == 'access_denied'
+                ? 'Sign-in was denied on GitHub.'
+                : 'Not allowed',
+          );
+        default:
+          _stop(_failed);
+      }
+    } on Exception {
+      if (_challenge == challenge) _stop(_failed);
+    }
+  }
+
+  Future<void> _confirm(PhoneSession session) async {
+    setState(() {
+      _reset();
+      _confirming = true;
+    });
+    try {
+      await widget.onSession(session);
+    } on Exception catch (error) {
+      if (!mounted || !_confirming) return;
+      _stop(switch (error) {
+        FactoryIdentityMismatch() =>
+          'This is not the factory the code described',
+        SignInRequired() => 'Your sign-in expired. Sign in again.',
+        ReadForbidden() => 'Not allowed',
+        _ => _failed,
+      });
+    }
+  }
+
+  Future<void> _open(_Challenge challenge) async {
+    try {
+      if (await _github.invokeMethod<bool>('openExternal', _devicePage) == true)
+        return;
+    } on PlatformException {
+      // Keep the address and code available for entry on another device.
+    } on MissingPluginException {
+      // No registered browser launcher.
+    }
+    if (_challenge == challenge) {
+      setState(
+        () =>
+            _problem = 'Could not open GitHub. Enter the address in a browser.',
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final challenge = _challenge;
+    final active = _starting != null || challenge != null;
+    final title = _confirming
+        ? 'Checking factory'
+        : challenge != null
+        ? 'Waiting for approval'
+        : 'Sign in needed';
+    return PopScope(
+      canPop: !active,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && active) _stop();
+      },
+      child: Scaffold(
+        body: SafeArea(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 640),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        const SquareMark(),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: FactoryIdentity(
+                            origin: widget.origin,
+                            name: null,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 24),
+                    ReadCard(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Semantics(
+                            header: true,
+                            liveRegion: true,
+                            child: Text(
+                              title,
+                              style: theme.textTheme.titleLarge,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          if (challenge != null) ...[
+                            const Text(
+                              'Enter this code on GitHub, then return here.',
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              challenge.code,
+                              key: const ValueKey('device-user-code'),
+                              textDirection: TextDirection.ltr,
+                              style: theme.textTheme.headlineMedium!.copyWith(
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              _devicePage,
+                              textDirection: TextDirection.ltr,
+                              style: theme.textTheme.bodyMedium!.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ] else
+                            Text(
+                              _confirming
+                                  ? 'Confirming the factory’s identity…'
+                                  : _starting != null
+                                  ? 'Requesting a GitHub code…'
+                                  : 'Check the address above. Sign in with GitHub for read-only access to this factory.',
+                            ),
+                          if (_problem case final message?) ...[
+                            const SizedBox(height: 12),
+                            Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                message,
+                                style: theme.textTheme.bodyMedium!.copyWith(
+                                  color: theme.colorScheme.error,
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (!_confirming && _starting == null) ...[
+                            const SizedBox(height: 16),
+                            FilledButton(
+                              style: FilledButton.styleFrom(
+                                minimumSize: const Size(48, 48),
+                              ),
+                              onPressed: challenge == null
+                                  ? _start
+                                  : () => _open(challenge),
+                              child: Text(
+                                challenge == null ? 'Sign in' : 'Open GitHub',
+                              ),
+                            ),
+                          ],
+                          if (active) ...[
+                            const SizedBox(height: 8),
+                            TextButton(
+                              onPressed: () => _stop(),
+                              child: const Text('Cancel'),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton(
+                      onPressed: _confirming ? null : widget.changeController,
+                      child: const Text('Change controller'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

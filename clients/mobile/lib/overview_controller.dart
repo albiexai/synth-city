@@ -79,13 +79,13 @@ class OverviewController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void selectOrigin(Uri origin) {
-    if (origin == _origin) return;
+  void selectOrigin(Uri origin, {bool reconnect = false, String? verifiedName}) {
+    if (!reconnect && origin == _origin) return;
     _generation++;
     _origin = origin;
-    _factoryName = null;
+    _factoryName = verifiedName;
     _refusal = null;
-    _nameRequested = false;
+    _nameRequested = verifiedName != null;
     _observation = null;
     _lastRead = null;
     _clearHeadlines();

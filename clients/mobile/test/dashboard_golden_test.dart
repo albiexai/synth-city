@@ -1,15 +1,12 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
-import 'dart:typed_data' as data;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show FontLoader;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
+import 'golden_fonts.dart';
 import 'overflow_actions.dart';
 import 'recent_history_fixture.dart';
 import 'retrospective_fixture.dart';
@@ -200,39 +197,10 @@ final class _Seed implements FactoryTransport {
   void close() => pending?.complete(const FactoryResponse(503, []));
 }
 
-// Use Android's typeface rather than Ahem boxes. These files already ship in
-// the Flutter SDK; no host fonts, font downloads or application assets added.
-Future<void> _loadSdkFonts() async {
-  final config = File('.dart_tool/package_config.json');
-  final packages = jsonDecode(await config.readAsString())['packages'] as List;
-  final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
-  final root = config.absolute.uri.resolve('${flutter['rootUri']}/');
-  final fonts = root.resolve('../../bin/cache/artifacts/material_fonts/');
-  const mono = '../../dart-sdk/bin/resources/devtools/assets/fonts/Roboto_Mono';
-  for (final (family, files) in [
-    ('Roboto', ['Roboto-Regular.ttf', 'Roboto-Medium.ttf', 'Roboto-Bold.ttf']),
-    ('MaterialIcons', ['MaterialIcons-Regular.otf']),
-    (
-      'monospace',
-      ['$mono/RobotoMono-Regular.ttf', '$mono/RobotoMono-Medium.ttf'],
-    ),
-  ]) {
-    final loader = FontLoader(family);
-    for (final file in files) {
-      loader.addFont(
-        File.fromUri(
-          fonts.resolve(file),
-        ).readAsBytes().then(data.ByteData.sublistView),
-      );
-    }
-    await loader.load();
-  }
-}
-
 void main() {
   setUp(mockRecentControllerHistory);
   TestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(_loadSdkFonts);
+  setUpAll(loadSdkFonts);
 
   for (final mode in Brightness.values) {
     for (final (screen, scale) in [
