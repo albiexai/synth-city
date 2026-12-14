@@ -376,7 +376,7 @@ router = APIRouter()
 
 
 @router.get("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation,
-            dependencies=[Depends(require_operator)])
+            dependencies=[Depends(require_user_or_legacy_operator)])
 async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
     from app.services.agent_team_supervisor_service import observe_supervisor
     observation = await observe_supervisor(db, preset_id)
