@@ -56,7 +56,7 @@ func (s *script) TeamMembers(ctx context.Context, team int64) ([]factory.TeamMem
 	s.memberReads = append(s.memberReads, team)
 	return s.members, nil
 }
-func (s *script) TeamSummary(ctx context.Context, team int64) (factory.TeamSummary, error) {
+func (s *script) TeamSummary(ctx context.Context, team int64, _ time.Time) (factory.TeamSummary, error) {
 	s.lastCtx = ctx
 	return s.summary, nil
 }
