@@ -197,6 +197,7 @@ const userPolicyMessages: Record<string, string> = {
   last_admin: 'The factory must have at least one admin.',
   bootstrap_user_fixed: 'The bootstrap admin cannot be demoted or removed.',
   last_team_director: 'Each team must have at least one Director.',
+  supervisor_binding_changed: 'The Supervisor binding changed. Refresh and try again.',
 }
 
 export function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import false, select
 
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, MailExternalActor
+from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, MailExternalActor, TeamDirector
 from app.services import agent_team_supervisor_service as binding
 from tests.agent_teams.test_agent_team_supervisor import make_actor, supervisor_member
 from tests.users.test_read_authority import read_client as read_client
@@ -244,3 +244,156 @@ async def test_assignment_guard_removal(monkeypatch, owner, browser, foreign_tea
 
     monkeypatch.setattr(supervisor_ownership, "_assignment_refusal", without_one_guard)
     assert await supervisor_ownership._assignment_refusal(db, actor, 1) == code
+
+
+async def departing_supervisor_fixture(read_client, user_store, *, replacement=True):
+    owner, _, director = await issue_session(user_store, "departing-director")
+    other, _, admin = await issue_session(user_store, "remaining-director", role="admin")
+    async with user_store.begin() as db:
+        teams = [await seed_directed_team(db, name, owner) for name in ("First", "Second")]
+        if replacement:
+            db.add_all(TeamDirector(preset_id=team, user_id=other) for team in teams)
+    async with user_store() as db:
+        actor_id = await make_actor(db, "departing-owner-supervisor")
+    assert (await read_client.put(f"{ACTORS}/{actor_id}/owner", json={"user_id": owner}, headers=admin)).status_code == 204
+    for team in teams:
+        assert (await read_client.put(binding_path(team), json={"actor_id": actor_id}, headers=director)).status_code == 200
+    return owner, teams, actor_id, admin, director
+
+
+def removal_path(owner, teams, kind):
+    if kind == "director":
+        return f"/api/v1/agent-teams/presets/{teams[0]}/directors/{owner}"
+    return f"/api/v1/users/{owner}"
+
+
+async def assert_unbound_teams(db, teams, expected, reason):
+    bindings = (await db.scalars(select(AgentTeamPreset.supervisor_actor_id).where(
+        AgentTeamPreset.id.in_(teams),
+    ).order_by(AgentTeamPreset.id))).all()
+    assert bindings == expected
+    audited_teams = (await db.scalars(select(FactoryAuditEvent.team_preset_id).where(
+        FactoryAuditEvent.sanitized_reason == reason,
+    ).order_by(FactoryAuditEvent.team_preset_id))).all()
+    assert audited_teams == [team for team, actor in zip(teams, expected) if actor is None]
+
+
+@pytest.mark.parametrize("kind", ["director", "user"])
+async def test_role_loss_unbinds_only_affected_presets(read_client, user_store, kind):
+    owner, teams, actor, admin, _ = await departing_supervisor_fixture(read_client, user_store)
+    response = await read_client.delete(removal_path(owner, teams, kind), headers=admin)
+    assert response.status_code == 204
+    async with user_store() as db:
+        await assert_unbound_teams(db, teams, [None, actor if kind == "director" else None], f"{kind}_removed")
+
+
+@pytest.mark.parametrize("kind", ["director", "user"])
+async def test_refusing_last_director_removal_keeps_bindings(read_client, user_store, kind):
+    owner, teams, actor, admin, director = await departing_supervisor_fixture(read_client, user_store, replacement=False)
+    response = await read_client.delete(removal_path(owner, teams, kind), headers=director if kind == "director" else admin)
+    assert refusal(response) == (409, "last_team_director")
+    async with user_store() as db:
+        await assert_unbound_teams(db, teams, [actor, actor], f"{kind}_removed")
+
+
+async def test_second_unbind_failure_rolls_back_user_directors_and_both_presets(read_client, user_store, monkeypatch):
+    owner, teams, actor, admin, _ = await departing_supervisor_fixture(read_client, user_store)
+    original = binding.apply_binding
+
+    async def fail_second(db, preset_id, **kwargs):
+        if preset_id == teams[1]:
+            raise RuntimeError("Synthetic second binding failure")
+        return await original(db, preset_id, **kwargs)
+
+    monkeypatch.setattr(binding, "apply_binding", fail_second)
+    with pytest.raises(RuntimeError, match="Synthetic second binding failure"):
+        await read_client.delete(removal_path(owner, teams, "user"), headers=admin)
+    async with user_store() as db:
+        assert (await db.get(FactoryUser, owner)).removed_at is None
+        assert (await db.scalars(select(TeamDirector.preset_id).where(
+            TeamDirector.user_id == owner,
+        ).order_by(TeamDirector.preset_id))).all() == teams
+        await assert_unbound_teams(db, teams, [actor, actor], "user_removed")
+
+
+@pytest.mark.parametrize("misses", [2, 3])
+async def test_role_loss_retries_binding_conflicts_up_to_three_times(read_client, user_store, monkeypatch, misses):
+    owner, teams, actor, admin, _ = await departing_supervisor_fixture(read_client, user_store)
+    original = binding.apply_binding
+    attempts = []
+
+    async def changing_binding(db, preset_id, **kwargs):
+        attempts.append(preset_id)
+        if len(attempts) <= misses:
+            raise ValueError("supervisor_binding_changed")
+        return await original(db, preset_id, **kwargs)
+
+    monkeypatch.setattr(binding, "apply_binding", changing_binding)
+    response = await read_client.delete(removal_path(owner, teams, "director"), headers=admin)
+    assert attempts == [teams[0]] * 3
+    async with user_store() as db:
+        if misses == 3:
+            assert refusal(response) == (409, "supervisor_binding_changed")
+            assert await db.get(TeamDirector, (teams[0], owner)) is not None
+            await assert_unbound_teams(db, teams, [actor, actor], "director_removed")
+        else:
+            assert response.status_code == 204
+            await assert_unbound_teams(db, teams, [None, actor], "director_removed")
+
+
+@pytest.mark.parametrize("kind", ["director", "user"])
+async def test_role_loss_lock_order(read_client, user_store, monkeypatch, kind):
+    from app.services import team_directors_service as users
+    from app.services.principal import Principal
+
+    owner, teams, _, _, _ = await departing_supervisor_fixture(read_client, user_store)
+    principal = Principal(owner, "admin", "emergency_key", "api")
+    actual = []
+    serialize = users.serialize_policy_write
+
+    async def policy_lock(db):
+        actual.append("user policy")
+        await serialize(db)
+
+    monkeypatch.setattr(users, "serialize_policy_write", policy_lock)
+    async with user_store.begin() as db:
+        execute = db.execute
+
+        async def watch(statement, *args, **kwargs):
+            if getattr(statement, "_for_update_arg", None) is not None:
+                model = statement.column_descriptions[0]["entity"]
+                assert tuple(statement._order_by_clauses) == (model.id.expression,)
+                actual.append(model)
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(db, "execute", watch)
+        if kind == "director":
+            await users.remove_director(db, principal, teams[0], owner)
+        else:
+            await users.remove_user(db, principal, owner)
+    assert actual[:3] == ["user policy", MailExternalActor, AgentTeamPreset]
+
+
+@pytest.mark.parametrize("kind", ["director", "user"])
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Authority loss requires the in-transaction unbind.")
+async def test_role_loss_unbind_removal(read_client, user_store, monkeypatch, kind):
+    from app.services import team_directors_service as users
+    from app.services.principal import Principal
+
+    owner, teams, actor, _, _ = await departing_supervisor_fixture(read_client, user_store)
+    principal = Principal(owner, "admin", "emergency_key", "api")
+    inert_unbind = AsyncMock(return_value=[])
+    monkeypatch.setattr(users, "unbind_teams_no_longer_directed", inert_unbind)
+    # The substituted path runs inside a rolled-back synthetic transaction.
+    async with user_store() as db:
+        try:
+            if kind == "director":
+                await users.remove_director(db, principal, teams[0], owner)
+            else:
+                await users.remove_user(db, principal, owner)
+            if not inert_unbind.await_count:
+                pytest.fail("The fixture did not reach the unbind step.")
+            await assert_unbound_teams(db, teams, [None, actor if kind == "director" else None], f"{kind}_removed")
+        finally:
+            await db.rollback()

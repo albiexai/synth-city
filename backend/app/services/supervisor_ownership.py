@@ -1,10 +1,12 @@
 """Ownership rules for external actors used as Supervisors."""
 
 from datetime import datetime
+from typing import Literal
 
 from sqlalchemy import and_, distinct, exists, func, or_, select, text, update
 
 from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor, TeamDirector
+from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.principal import Principal
 from app.services.user_sessions import signin_enabled
@@ -106,3 +108,33 @@ async def assign_owners_on_upgrade(conn) -> dict[str, int]:
         statement = update(actor).where(actor.id == candidates.c.actor_id).values(owner_user_id=candidates.c.owner_user_id)
     result = await conn.execute(statement)
     return {"assigned": result.rowcount}
+
+
+async def unbind_teams_no_longer_directed(
+    db, user_id: int, *, reason: Literal["director_removed", "user_removed"], recording_actor: dict,
+) -> list[int]:
+    """Clear the affected bindings within the locked Director or user transaction."""
+    from app.services.team_directors_service import UserPolicyError
+
+    directs = exists().where(TeamDirector.preset_id == AgentTeamPreset.id, TeamDirector.user_id == user_id)
+    affected = select(AgentTeamPreset.id).join(
+        MailExternalActor, MailExternalActor.id == AgentTeamPreset.supervisor_actor_id,
+    ).where(MailExternalActor.owner_user_id == user_id, ~directs)
+    preset_ids = (await db.scalars(affected.order_by(AgentTeamPreset.id))).all()
+    unbound = []
+    for preset_id in preset_ids:
+        for attempt in range(3):
+            if attempt and await db.scalar(affected.where(AgentTeamPreset.id == preset_id)) is None:
+                break
+            try:
+                await binding.apply_binding(db, preset_id, actor_id=None, grace_seconds=None, set_grace=False,
+                                            recording_actor=recording_actor, reason=reason)
+            except ValueError as exc:
+                if str(exc) != "supervisor_binding_changed":
+                    raise
+            else:
+                unbound.append(preset_id)
+                break
+        else:
+            raise UserPolicyError(409, "supervisor_binding_changed")
+    return unbound
