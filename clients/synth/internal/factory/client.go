@@ -93,7 +93,7 @@ type Work struct {
 	Priority                                                                  int   // 1..9999; zero means no recorded priority.
 	OwnerSlotID, TeamID                                                       int64 `json:"-"`
 	GitHubOwner, GitHubRepo                                                   string
-	IssueNumber                                                               int64
+	IssueNumber, PR                                                           int64 // PR is zero when the item has no valid pull request.
 	Title, Category, Team, Repository, Owner, Waiting, Actor, Status, Session string
 }
 

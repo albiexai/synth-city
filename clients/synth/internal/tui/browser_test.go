@@ -10,7 +10,7 @@ import (
 	"synth.local/client/internal/factory"
 )
 
-func TestBrowserOpensSelectedInspectedAndPinnedIssue(t *testing.T) {
+func TestBrowserOpensSelectedInspectedAndPinnedIssueAndPullRequest(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("uses a POSIX desktop opener fixture")
 	}
@@ -26,7 +26,7 @@ func TestBrowserOpensSelectedInspectedAndPinnedIssue(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, _ := testModel(t, 0)
-	a := factory.Work{ID: 91, IssueNumber: 7, GitHubOwner: "first", GitHubRepo: "notes"}
+	a := factory.Work{ID: 91, IssueNumber: 7, PR: 31, GitHubOwner: "first", GitHubRepo: "notes"}
 	b := factory.Work{ID: 92, IssueNumber: 12, GitHubOwner: "second", GitHubRepo: "review"}
 	sendPage(m, epoch, a, b)
 	const first = "https://github.com/first/notes/issues/7\n"
@@ -52,8 +52,24 @@ func TestBrowserOpensSelectedInspectedAndPinnedIssue(t *testing.T) {
 	open()
 	m.key("esc", epoch)
 	open()
+	// P opens the pull request only for an item that has one.
+	if cmd := m.key("P", epoch); cmd != nil || !strings.Contains(m.note, "No pull request") {
+		t.Fatalf("P without a pull request: cmd %v, note %q", cmd != nil, m.note)
+	}
+	m.selected.work = a
+	if m.inspect != nil {
+		m.inspect.work = a
+	}
+	cmd := m.key("P", epoch)
+	if cmd == nil {
+		t.Fatal("no browser action for the pull request")
+	}
+	if msg := cmd(); msg != nil {
+		t.Fatal(msg)
+	}
+	const pull = "https://github.com/first/notes/pull/31\n"
 	got, err := os.ReadFile(log)
-	if err != nil || string(got) != strings.Repeat(first, 4)+second {
+	if err != nil || string(got) != strings.Repeat(first, 4)+second+pull {
 		t.Fatalf("urls: %q, err: %v", got, err)
 	}
 }

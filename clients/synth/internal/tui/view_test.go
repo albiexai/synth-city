@@ -1,9 +1,13 @@
 package tui
 
 import (
+	"flag"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -218,5 +222,62 @@ func TestIssueShortcutDiscoverableInBoardInspectAndFollow(t *testing.T) {
 		if v := render(s); !strings.Contains(v, "Read GitHub issue") {
 			t.Fatalf("missing issue shortcut in help:\n%s", v)
 		}
+	}
+}
+
+var update = flag.Bool("update", false, "rewrite the golden files in testdata")
+
+func TestWorkDetailGolden(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	base := factory.Work{ID: 91, GitHubOwner: "team", GitHubRepo: "project", IssueNumber: 720, Title: "Build index", Category: "active", Status: "running", Team: "Core", Repository: "team/project", Session: "bound"}
+	withPR := base
+	withPR.PR = 731
+	for _, tc := range []struct {
+		name string
+		work factory.Work
+		at   time.Time
+	}{
+		{"work_detail_with_pr", withPR, now.Add(-3 * time.Minute)},
+		{"work_detail_without_pr", base, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := screen{Width: 130, Height: 20, Now: now, Selected: tc.work.ID, Items: []factory.Work{tc.work}, Detail: &tc.work, DetailAt: tc.at, Inspect: true}
+			got := render(s)
+			path := filepath.Join("testdata", tc.name+".golden")
+			if *update {
+				if err := os.MkdirAll("testdata", 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want, err := os.ReadFile(path)
+			if err != nil || string(want) != got {
+				t.Fatalf("%s differs from the render (run go test -run TestWorkDetailGolden -update):\n%s", path, got)
+			}
+		})
+	}
+}
+
+func TestObservedLabelAge(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		ago  time.Duration
+		want string
+	}{
+		{-time.Minute, "observed just now"},
+		{30 * time.Second, "observed just now"},
+		{3*time.Minute + 59*time.Second, "observed 3 min ago"},
+		{5 * time.Hour, "observed 5 h ago"},
+		{49 * time.Hour, "observed 2 d ago"},
+	} {
+		if got := observedLabel(now.Add(-tc.ago), now); got != tc.want {
+			t.Errorf("age %v: %q, want %q", tc.ago, got, tc.want)
+		}
+	}
+	if got := observedLabel(time.Time{}, now); got != "observed unknown" {
+		t.Errorf("missing observation: %q", got)
 	}
 }

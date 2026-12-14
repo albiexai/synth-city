@@ -213,6 +213,17 @@ func TestIssueReferenceIndependentOfBoardIdentity(t *testing.T) {
 	if err != nil || d.Work.GitHubOwner != "fixture" || d.Work.GitHubRepo != "shared" || d.Work.IssueNumber != 87 {
 		t.Fatalf("wrong canonical issue reference: %+v, %v", d.Work, err)
 	}
+	if d.Work.PR != 0 {
+		t.Fatalf("an item without a pull request reported PR %d", d.Work.PR)
+	}
+	withPR := bytes.Replace(raw, []byte(`"pr_number": null`), []byte(`"pr_number": 31`), 1)
+	if d, err := decodeDetail(withPR, 1); err != nil || d.Work.PR != 31 {
+		t.Fatalf("pull request number lost: %+v, %v", d.Work, err)
+	}
+	// Without a validated repository the PR number cannot name a URL.
+	if d, err := decodeDetail(bytes.Replace(withPR, []byte(`"github"`), []byte(`"unused"`), 1), 1); err != nil || d.Work.PR != 0 {
+		t.Fatalf("pull request kept without a repository: %+v, %v", d.Work, err)
+	}
 	for _, field := range []string{`"github"`, `"issue_number"`} {
 		d, err := decodeDetail(bytes.Replace(raw, []byte(field), []byte(`"unused"`), 1), 1)
 		if err != nil || d.Work.ID != 1 || d.Work.Repository != "Local project" || d.Work.IssueNumber != 0 {

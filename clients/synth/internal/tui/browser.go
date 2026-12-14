@@ -26,6 +26,18 @@ func issueLink(key string, work factory.Work, reader *issueReader) tea.Cmd {
 			return issueLinkNotice{reader, "Clipboard unavailable: " + url}
 		}
 	}
+	return openURL(url, reader)
+}
+
+// A pull request URL needs the same validated repository as the issue URL.
+func pullURL(work factory.Work) string {
+	if work.PR <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("https://github.com/%s/%s/pull/%d", work.GitHubOwner, work.GitHubRepo, work.PR)
+}
+
+func openURL(url string, reader *issueReader) tea.Cmd {
 	return func() tea.Msg {
 		var cmd *exec.Cmd
 		switch runtime.GOOS {
