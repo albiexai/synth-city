@@ -1,10 +1,10 @@
 # Synth City mobile · Factory overview, work, teams and campaigns
 
-Android-first Flutter prototype for read-only factory work, teams, campaign progress and Supervisor status. Use a **disposable controller**. There is no operator key field, sign-in flow or factory write action. iOS is not configured.
+Android-first Flutter app for read-only factory work, teams, campaign progress and Supervisor status. Real factories require HTTPS and a read-only phone session on Synth City 4.6 or later. There is no operator key field or factory write action. iOS is not configured.
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
-If a factory requires sign-in, choose **Change controller** to open another factory. The Android preview cannot sign in yet.
+Choose **Change controller**, check the full HTTPS address and tap **Connect**. Confirm that address again when you tap **Sign in**. Open `https://github.com/login/device` and enter only the code on your phone. Return to Synth City to finish. Polling pauses while GitHub is in front; if you close the app, start again. The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.
 
 ## Run on an Android emulator
 
@@ -29,15 +29,15 @@ flutter run -d "$EMULATOR"
 
 The default address is `http://127.0.0.1:18765`. The reverse mapping lets the app use its own loopback; **do not** expose the controller on your LAN or broaden Android's cleartext policy. Debug HTTP is limited to `127.0.0.1`. For any other host use HTTPS with a trusted certificate.
 
-Use **More options → Change controller** to enter an address. After a successful Overview read, the app remembers up to eight recently connected addresses on this phone, most recent first. Shortcuts show the factory name when available and the full address so you can distinguish factories with the same name. Tap a shortcut, check its address, then tap **Connect**. Forget a shortcut to remove it. Only names and origins are saved, outside Android backups; there are no saved credentials or observations.
+Use **More options → Change controller** to enter an address. Only the debug emulator’s loopback controller can be used anonymously. The app remembers up to eight recent addresses, most recent first. Tap a shortcut, check its full address, then tap **Connect**. Forget a shortcut to remove it. No observations are saved.
 
-The preview still connects anonymously. The session store is exercised only with synthetic test values. It requires Android 9 or later and an unlocked device, uses Android Keystore encryption, and is excluded from backup and device transfer. Forgetting a shortcut or replacing the oldest shortcut removes its associated session first. Changing an address never transfers a session.
+Each factory has its own read-only session, encrypted using Android Keystore on an unlocked Android 9+ device. Shortcuts and sessions are excluded from backup and transfer. Forgetting a shortcut or replacing the oldest shortcut removes its associated session first. Changing an address never transfers a session. The app does not follow redirects or save GitHub credentials.
 
-On launch, Overview opens the most recently used controller still in that list. With no valid saved address, it opens the default loopback address. If the selected controller is offline, the app stays there and offers **Change controller**; it never tries other factories automatically. A `401` removes the affected shortcut, and switching factories discards the previous factory’s observations.
+On launch, the app opens the most recent address and verifies any saved session. With no saved factory, use **Change controller** (debug builds open the default loopback address). If the selected controller is unreachable, the app never tries other factories automatically. A `401` clears only that factory’s session. Switching factories discards the previous factory’s observations.
 
 The bottom bar opens **Overview**, **Work**, **Teams** and **Campaigns**. Switching destinations keeps your place. Android Back returns from detail to its list, then from a root tab to Overview. Only the screen in front refreshes: on opening, then 30 seconds after its previous refresh completes. Pull down for an earlier read, or tap **Refresh** in the Overview toolbar. On narrower layouts, at larger text sizes, and on other tabs, use **More options → Refresh**. A menu, dialog, another screen, or putting the app in the background pauses automatic reads. Returning to a screen refreshes it once if due; missed intervals do not queue up. **More options → About** shows the app version and connected controller.
 
-Overview leads with the controller’s **observation age**, not the time of the last successful phone read. When stale, it shows both times; long-press a time for its absolute local timestamp, also available to TalkBack. Scheduler state and repository intake eligibility are independent: a running scheduler need not have any eligible repositories. A failed refresh retains the last observation and labels it stale. With no observation, the app shows unavailable instead of zero. A `401` clears prior data and shows **Sign-in required**, with no automatic or manual retries while sign-in is required.
+Overview leads with the controller’s **observation age**, not the time of the last successful phone read. When stale, it shows both times; long-press a time for its absolute local timestamp, also available to TalkBack. Scheduler state and repository intake eligibility are independent: a running scheduler need not have any eligible repositories. A failed refresh retains the last observation and labels it stale. With no observation, the app shows unavailable instead of zero. A `401` clears prior data. Only an explicit tap starts sign-in.
 
 A `403` shows **Not allowed** and the controller’s reason code when available. It does not mean the factory is offline. Other permitted views remain available.
 
@@ -53,7 +53,7 @@ In the work list or an item’s details, tap **#1234** to open its issue or **PR
 
 From **Teams → Team members**, tap a member marked **Watch terminal**. You can also choose **Watch terminal** in an assigned work item’s details to watch its owner. A member without a unique slot ID for the selected team remains visible but cannot be opened. The viewer connects only when exactly one live terminal matches the team and slot, never by display name.
 
-Watching is read-only. All 80 columns fit the phone’s width, even after rotation, and the 24-row grid keeps status bars in place. Scroll vertically for history. Increase the text size to zoom in and pan sideways, then choose **Fit terminal to width** to see every column again. These gestures never resize the agent’s terminal or send input. Leaving the view or backgrounding the app disconnects it; reconnect explicitly for a new grant. The app does not save terminal output or credentials. Android blocks screenshots and Recents previews from the first watch until this app activity is destroyed.
+Watching is read-only. All 80 columns fit the phone’s width, even after rotation, and the 24-row grid keeps status bars in place. Scroll vertically for history. Increase the text size to zoom in and pan sideways, then choose **Fit terminal to width** to see every column again. These gestures never resize the agent’s terminal or send input. Leaving the view or backgrounding the app disconnects it; reconnect explicitly for a new grant. The app does not save terminal output or tickets. Android blocks screenshots and Recents previews from the first watch until this app activity is destroyed.
 
 Rotate a live terminal to landscape for full-screen output. Tap the terminal to show or hide its controls. Rotate back to portrait to restore the usual layout, or use Android Back to leave the viewer. If Android’s first full-screen prompt interrupts the stream, dismiss it and tap **Reconnect**.
 
@@ -67,7 +67,9 @@ Dates use English month names and local time with the phone’s 12/24-hour setti
 
 On a **finished** card, choose **View retrospective** to read the stored pace summary and final snapshot measurements. **Not recorded** means the factory has no stored record, not that a read failed. Active and finishing campaigns have no retrospective action. Opening or refreshing a retrospective never requests a snapshot build, a new summary or GitHub data.
 
-A `429` pauses reads across **all** screens for that factory, including manual refresh. The app waits for `Retry-After` (one minute if missing or invalid), up to one hour per refusal. Only the visible screen retries. Other factories have independent waits.
+A `429` pauses reads across **all** screens for that factory, including manual refresh. The app waits for `Retry-After` (one minute if missing or invalid), up to one hour per refusal. Only the visible screen retries. Other factories have independent waits. The device sign-in poll has its own interval and handles slow-down responses independently.
+
+To exercise sign-in on an unlocked, clean emulator, start the isolated instance above with `E2E_SIGNIN=1`. From `clients/mobile`, run `EMULATOR="$EMULATOR" bash tool/test_disposable_signin.sh`. The test driver approves a synthetic account with the instance’s fake provider, verifies Overview after a restart, and forgets the session. It never opens GitHub.
 
 ## Verify
 

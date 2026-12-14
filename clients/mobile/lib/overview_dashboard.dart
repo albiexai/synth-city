@@ -20,6 +20,7 @@ class OverviewDashboard extends StatelessWidget {
     required this.openCampaign,
     required this.openItem,
     required this.changeController,
+    this.checkSignIn,
   });
 
   final OverviewController controller;
@@ -27,6 +28,7 @@ class OverviewDashboard extends StatelessWidget {
   final ValueChanged<int> openCampaign;
   final ValueChanged<int> openItem;
   final VoidCallback changeController;
+  final VoidCallback? checkSignIn;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -179,9 +181,9 @@ class OverviewDashboard extends StatelessWidget {
                         icon: Icons.lock_outline,
                         title: 'Sign-in required',
                         message:
-                            'This factory requires sign-in. The Android preview does not support sign-in yet.',
-                        action: 'Change controller',
-                        onAction: changeController,
+                            'Check the factory address to sign in with GitHub.',
+                        action: checkSignIn == null ? 'Change controller' : 'Check sign-in',
+                        onAction: checkSignIn ?? changeController,
                         primaryAction: true,
                       ),
                       _ => ReadNotice(

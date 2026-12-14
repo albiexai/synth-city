@@ -44,7 +44,7 @@ final class PhoneSession {
 
 typedef CredentialSource = FutureOr<PhoneSession?> Function(Uri origin);
 
-/// POST is not a general write API. No UI invokes these routes in the preview.
+/// POST is limited to authentication, never factory operations.
 enum AuthPost {
   start('/api/v1/auth/github/device/start'),
   poll('/api/v1/auth/github/device/poll'),
@@ -69,6 +69,9 @@ final class FactoryResponse {
   final int statusCode;
   final List<int> body;
   final String? retryAfter;
+
+  Duration retryDelay(DateTime now) =>
+      _retryDeadline(retryAfter, now.toUtc()).difference(now);
 
   // Only surface a short machine-readable reason, never arbitrary error text.
   static final _code = RegExp(r'^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$');
@@ -238,6 +241,8 @@ DateTime _parseInstant(Object? value, {bool allowNaiveUtc = false}) {
   return DateTime.parse(match[4] == null ? '${value}Z' : value);
 }
 
+typedef FactoryAuthStatus = ({bool enabled, bool deviceFlow, String instanceId});
+
 final class FactoryClient {
   FactoryClient({
     FactoryTransport? transport,
@@ -248,7 +253,15 @@ final class FactoryClient {
        now = now ?? DateTime.now;
 
   final FactoryTransport _transport;
-  final CredentialSource _credentialSource;
+  CredentialSource _credentialSource;
+  void Function()? _onUnauthorized;
+
+  // Each selection has its own source. A late refusal from a previous
+  // selection must never revoke a replacement session at the same origin.
+  void selectAccess(CredentialSource source, {void Function()? onUnauthorized}) {
+    _credentialSource = source;
+    _onUnauthorized = onUnauthorized;
+  }
 
   /// The clock for this client's read deadlines and screen refresh decisions.
   final DateTime Function() now;
@@ -483,6 +496,40 @@ final class FactoryClient {
     }
   }
 
+  static final _instanceId = RegExp(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+    caseSensitive: false,
+  );
+
+  Future<FactoryAuthStatus?> authStatus(Uri origin) async {
+    final response = await _request(origin, '/api/v1/auth/status');
+    if (response.statusCode == HttpStatus.notFound) return null;
+    if (_decodeJson(response) case {
+      'signin_enabled': final bool enabled,
+      'device_flow_enabled': final bool deviceFlow,
+      'instance_id': final String id,
+    } when _instanceId.hasMatch(id)) {
+      return (enabled: enabled, deviceFlow: deviceFlow, instanceId: id.toLowerCase());
+    }
+    throw const FormatException('Unsupported factory identity');
+  }
+
+  // Verify a candidate in isolation. It is not yet a credential for normal
+  // reads and cannot survive process death before identity confirmation.
+  Future<({String? instanceId, String? name})> authMe(PhoneSession candidate) async {
+    final response = await _request(
+      candidate.origin, '/api/v1/auth/me', candidate: candidate,
+    );
+    final identity = _decodeJson(response);
+    final id = identity['instance_id'];
+    final name = identity['factory_name'];
+    return (
+      instanceId: id is String && _instanceId.hasMatch(id) ? id.toLowerCase() : null,
+      name: name is String && name.trim().isNotEmpty && name.length <= 128 &&
+          !_nonDisplayText.hasMatch(name) ? name.trim() : null,
+    );
+  }
+
   Future<FactoryResponse> postAuth(
     Uri origin,
     AuthPost route, {
@@ -495,6 +542,9 @@ final class FactoryClient {
     Map<String, String>? query,
     AuthPost? route,
     Map<String, Object?>? post,
+    PhoneSession? candidate,
+    FactoryTransport? transport,
+    void Function()? beforeSend,
   }) async {
     if (_closed) throw const FactoryReadException();
     try {
@@ -502,24 +552,29 @@ final class FactoryClient {
       if (!allowsRead(base)) throw const FactoryReadException();
       final polling = route == AuthPost.poll;
       if (!polling) _respectBackoff(base);
-      // Start and poll are anonymous. Never attach a previous session.
-      final credential = route == null || route == AuthPost.signOut
-          ? await Future<PhoneSession?>.sync(
-              () => _credentialSource(base),
-            ).timeout(_readTimeout)
-          : null;
+      final source = _credentialSource;
+      final public = path == '/api/v1/auth/status' || route == AuthPost.start || polling;
+      final credential = public ? null : candidate ??
+          await Future<PhoneSession?>.sync(() => source(base)).timeout(_readTimeout);
       if (_closed || (route == AuthPost.signOut && credential == null)) {
         throw const FactoryReadException();
       }
       // Test the final destination, not just the address used for lookup.
       final uri = base.replace(path: path, queryParameters: query);
       if (!polling) _respectBackoff(base);
-      final response = await _transport.request(
+      if (!identical(source, _credentialSource)) throw const FactoryReadException();
+      beforeSend?.call();
+      final response = await (transport ?? _transport).request(
         uri,
         session: credential?.tokenFor(uri),
         post: post,
       );
       if (_closed) throw const FactoryReadException();
+      // Only a signed read can invalidate the selected credential.
+      if (response.statusCode == HttpStatus.unauthorized && credential != null &&
+          candidate == null && identical(source, _credentialSource)) {
+        _onUnauthorized?.call();
+      }
       // The device poller owns slow_down, not the shared read cooldown.
       if (!polling) _checkReadStatus(base, response);
       return response;

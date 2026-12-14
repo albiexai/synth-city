@@ -6,11 +6,13 @@ class _Shell extends StatefulWidget {
     required this.controller,
     required this.client,
     required this.changeController,
+    required this.checkSignIn,
   });
 
   final OverviewController controller;
   final FactoryClient client;
   final Future<void> Function(BuildContext) changeController;
+  final VoidCallback checkSignIn;
 
   @override
   State<_Shell> createState() => _ShellState();
@@ -139,6 +141,7 @@ class _ShellState extends State<_Shell> {
                   onSignInRequired: controller.onSignInRequired,
                 ),
                 changeController: changeController,
+                checkSignIn: widget.checkSignIn,
               ),
             ),
           ),

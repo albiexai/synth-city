@@ -11,27 +11,66 @@ import 'package:synth_mobile/main.dart';
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
 import 'overview_campaign_fixture.dart';
-import 'recent_history_fixture.dart';
+
+const _status = '/api/v1/auth/status';
+const _me = '/api/v1/auth/me';
+const _overview = '/api/v1/factory/overview';
+const _id = '6033ba6a-cc31-4153-bfff-7dd22a7802ee';
+const _otherId = 'c22f4218-4ed1-4284-8aa7-84c91bfa19d2';
+const _first = 'https://workshop.invalid:8443';
+const _second = 'https://workshop.invalid:9443';
+const _loopback = 'http://127.0.0.1:18765';
 
 class _Transport implements FactoryTransport {
-  final names = <String, Future<FactoryResponse>>{};
-  final rejected = <String>{};
-  final offline = <String>{};
   final visits = <Uri>[];
+  final stored = <String, String>{_first: 'fixture-a', _second: 'fixture-b'};
+  String? refuse;
+  String? instanceId = _id;
+  String? offline;
+  bool enabled = true, deviceFlow = true;
+  Completer<FactoryResponse>? pendingMe;
+  Completer<FactoryResponse>? lateName;
+  Completer<FactoryResponse>? lateOverview;
 
   @override
-  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+  Future<FactoryResponse> request(
+    Uri uri, {
+    String? session,
+    Map<String, Object?>? post,
+  }) async {
     visits.add(uri);
-    expect(session, isNull);
-    if (offline.contains(uri.host)) throw const SocketException('offline');
+    if (uri.origin == offline) throw const SocketException('offline');
+    final anonymous =
+        uri.path == _status || post != null || uri.scheme == 'http';
+    final expected = anonymous ? null : stored[uri.origin] ?? 'fixture-new';
+    expect(
+      session == expected,
+      isTrue,
+      reason: 'Wrong credential on ${uri.path}',
+    );
+    if (uri.path == refuse) return const FactoryResponse(401, []);
     return switch (uri.path) {
-      '/api/v1/status' =>
-        await (names[uri.host] ?? Future.value(_name(uri.host))),
-      '/api/v1/factory/overview' =>
-        rejected.contains(uri.host)
-            ? FactoryResponse(401, [])
-            : ok(fixture('overview', 'normal')),
+      _status => ok({
+        'instance_id': _id,
+        'signin_enabled': enabled,
+        'device_flow_enabled': deviceFlow,
+      }),
+      _me =>
+        pendingMe?.future ??
+            ok({
+              'instance_id': instanceId,
+              'factory_name': 'Workshop ${uri.port}',
+            }),
+      '/api/v1/status' => lateName?.future ?? const FactoryResponse(404, []),
+      _overview => lateOverview?.future ?? ok(fixture('overview', 'normal')),
       campaignListPath => liveCampaignPage(const []),
+      '/api/v1/auth/github/device/start' => ok({
+        'user_code': 'ABCD-EFGH',
+        'interval': 1,
+        'expires_in': 120,
+        'handle': 'synthetic',
+      }),
+      '/api/v1/auth/github/device/poll' => ok({'session_token': 'fixture-new'}),
       _ => throw StateError('Unexpected read: ${uri.path}'),
     };
   }
@@ -39,10 +78,6 @@ class _Transport implements FactoryTransport {
   @override
   void close() {}
 }
-
-FactoryResponse _name(String label) => ok({
-  'instance': {'name_configured': true, 'name': label},
-});
 
 Future<void> _select(WidgetTester t, String origin) async {
   await chooseOverflow(t, 'Change controller');
@@ -53,13 +88,18 @@ Future<void> _select(WidgetTester t, String origin) async {
 
 void main() {
   const channel = MethodChannel('synth_mobile/recent_controllers');
+  const sessions = MethodChannel('synth_mobile/sessions');
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   late String disk;
   late _Transport wire;
+  final saved = jsonEncode([
+    {'origin': 'http://insecure.invalid'},
+    {'origin': _first, 'name': 'Outdated alias'},
+    {'origin': _second},
+  ]);
   setUp(() {
-    mockShortcutSessions();
-    disk = '[]';
+    disk = saved;
     wire = _Transport();
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'read') return disk;
@@ -67,55 +107,66 @@ void main() {
       disk = call.arguments as String;
       return null;
     });
-  });
-  tearDown(() => messenger.setMockMethodCallHandler(channel, null));
-
-  Future<void> start(WidgetTester t) async {
-    await t.pumpWidget(SynthMobile(client: FactoryClient(transport: wire)));
-    await t.pumpAndSettle();
-  }
-
-  const first = 'https://workshop.invalid:8443';
-  const second = 'https://workshop.invalid:9443';
-  const loopback = 'http://127.0.0.1:18765';
-  final saved = jsonEncode([
-    {'origin': 'http://insecure.invalid'},
-    {'origin': first, 'name': 'Outdated alias'},
-    {'origin': second},
-  ]);
-
-  void expectOnlyOrigin(String origin) {
-    expect(wire.visits.map((uri) => uri.origin).toSet(), {origin});
-    expect(
-      wire.visits.map((uri) => uri.path),
-      containsAll(['/api/v1/status', '/api/v1/factory/overview']),
-    );
-  }
-
-  testWidgets('cold launch waits for history before any controller read', (
-    t,
-  ) async {
-    final history = Completer<String>();
-    final identity = Completer<FactoryResponse>();
-    wire.names[Uri.parse(first).host] = identity.future;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      if (call.method == 'read') return history.future;
-      if (call.method == 'write') return null;
-      throw StateError('Unexpected storage method');
+    messenger.setMockMethodCallHandler(sessions, (call) async {
+      final origin = call.arguments['origin'] as String;
+      switch (call.method) {
+        case 'read':
+          return wire.stored[origin];
+        case 'delete':
+          wire.stored.remove(origin);
+        case 'write':
+          wire.stored[origin] = call.arguments['token'] as String;
+        default:
+          throw StateError('Unexpected session method');
+      }
+      return null;
     });
-    await t.pumpWidget(SynthMobile(client: FactoryClient(transport: wire)));
-    await t.pump(const Duration(seconds: 1));
-    expect(wire.visits, isEmpty);
-
-    history.complete(saved);
-    await t.pumpAndSettle();
-    expectOnlyOrigin(first);
-    expect(find.textContaining('Outdated alias'), findsNothing);
-    identity.complete(_name('Live workshop'));
-    await t.pumpAndSettle();
-    expect(find.text('Live workshop'), findsWidgets);
-    expectOnlyOrigin(first);
   });
+  tearDown(() {
+    messenger.setMockMethodCallHandler(channel, null);
+    messenger.setMockMethodCallHandler(sessions, null);
+  });
+  Future<void> start(WidgetTester t) async {
+    await t.pumpWidget(
+      SynthMobile(
+        client: FactoryClient(transport: wire, now: t.binding.clock.now),
+      ),
+    );
+    await t.pumpAndSettle();
+  }
+
+  Iterable<String> paths() => wire.visits.map((uri) => uri.path);
+  Future<void> approve(WidgetTester t) async {
+    await t.tap(find.text('Sign in'));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 1));
+    await t.pumpAndSettle();
+  }
+
+  testWidgets(
+    'cold launch waits for history and authenticated identity before data',
+    (t) async {
+      final history = Completer<String>();
+      wire.pendingMe = Completer();
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => call.method == 'read' ? history.future : null,
+      );
+      await start(t);
+      expect(wire.visits, isEmpty);
+      history.complete(saved);
+      await t.pumpAndSettle();
+      expect(paths(), [_status, _me]);
+      expect(find.text('Outdated alias'), findsNothing);
+      wire.pendingMe!.complete(
+        ok({'instance_id': _id, 'factory_name': 'Live workshop'}),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('Live workshop'), findsWidgets);
+      expect(paths(), [_status, _me, _overview, campaignListPath]);
+      expect(wire.visits.map((u) => u.origin).toSet(), {_first});
+    },
+  );
 
   for (final (scenario, snapshot) in [
     ('fresh', null),
@@ -123,117 +174,167 @@ void main() {
     ('unreadable', PlatformException(code: 'storage_unavailable')),
     ('invalid-only', '[{"origin":"http://insecure.invalid"}]'),
   ]) {
-    testWidgets('$scenario history opens only the original loopback', (
-      t,
-    ) async {
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        expect(call.method, 'read');
-        if (snapshot is PlatformException) throw snapshot;
-        return snapshot;
-      });
-      await start(t);
-      expectOnlyOrigin(loopback);
-    });
+    testWidgets(
+      '$scenario history opens only the original anonymous loopback',
+      (t) async {
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          expect(call.method, 'read');
+          if (snapshot is PlatformException) throw snapshot;
+          return snapshot;
+        });
+        await start(t);
+        expect(wire.visits.map((u) => u.origin).toSet(), {_loopback});
+        expect(paths(), [_overview, '/api/v1/status', campaignListPath]);
+      },
+    );
   }
 
-  for (final denied in [false, true]) {
-    final failure = denied ? '401' : 'offline';
-    testWidgets('restored $failure controller does not fail over', (t) async {
-      disk = saved;
-      (denied ? wire.rejected : wire.offline).add(Uri.parse(first).host);
-      await start(t);
-      expect(
-        find.text(denied ? 'Sign-in required' : 'Overview unavailable'),
-        findsOneWidget,
-      );
-      expect(find.textContaining('Outdated alias'), findsNothing);
-      expectOnlyOrigin(first);
-      if (denied) {
-        expect((jsonDecode(disk) as List).map((e) => e['origin']), [second]);
-      }
-    });
-  }
-
-  testWidgets('cold restart skips the controller forgotten in the picker', (
+  testWidgets('unreachable factory does not fail over or reveal cached names', (
     t,
   ) async {
-    disk = saved;
+    wire.offline = _first;
     await start(t);
-    expectOnlyOrigin(first);
+    expect(find.text('Not reachable from this network'), findsOneWidget);
+    expect(paths(), [_status]);
+    expect(wire.stored.keys, contains(_first));
+    await t.tap(find.text('Change controller'));
+    await t.pumpAndSettle();
+    expect(find.text('Outdated alias'), findsNothing);
+  });
+
+  testWidgets('forgetting active entry removes access now and on restart', (
+    t,
+  ) async {
+    await start(t);
     await chooseOverflow(t, 'Change controller');
-    final forget = find.byTooltip('Forget $first');
+    final forget = find.byTooltip('Forget $_first');
     await t.ensureVisible(forget);
     await t.tap(forget);
     await t.pumpAndSettle();
     await t.tap(find.text('Cancel'));
     await t.pumpAndSettle();
-    expectOnlyOrigin(first);
-
+    expect(find.text('Needs you', skipOffstage: false), findsNothing);
+    expect(wire.stored.keys, [_second]);
     await t.pumpWidget(const SizedBox.shrink());
-    wire = _Transport();
+    wire.visits.clear();
     await start(t);
-    expectOnlyOrigin(second);
+    expect(wire.visits.map((uri) => uri.origin).toSet(), {_second});
+    expect(find.text('Workshop 9443'), findsWidgets);
   });
 
-  testWidgets('a late identity can only label its own successful selection', (
-    t,
-  ) async {
-    const first = 'https://one.invalid';
-    const second = 'https://two.invalid:8443';
-    final lateName = Completer<FactoryResponse>();
-    wire.names['one.invalid'] = lateName.future;
-    wire.names['two.invalid'] = Future.value(_name('North workshop'));
+  testWidgets('late public name cannot relabel a signed selection', (t) async {
+    disk = '[]';
     await start(t);
-    expect(jsonDecode(disk), isEmpty); // No shortcut for the implicit default.
-    await _select(t, first);
-    await _select(t, second);
-    lateName.complete(_name('Stale name'));
+    expect(jsonDecode(disk), isEmpty);
+    wire.lateName = Completer();
+    const local = 'http://127.0.0.1:18766';
+    await _select(t, local);
+    await _select(t, _second);
+    wire.lateName!.complete(
+      ok({
+        'instance': {'name_configured': true, 'name': 'Stale name'},
+      }),
+    );
     await t.pumpAndSettle();
     final entries = jsonDecode(disk) as List;
-    expect(entries.map((e) => e['origin']), [second, first]);
-    expect(entries.first['name'], 'North workshop');
+    expect(entries.map((e) => e['origin']), [_second, local]);
+    expect(entries.first['name'], 'Workshop 9443');
     expect(disk, isNot(contains('Stale name')));
-    expect(
-      wire.visits.where((u) => u.host == 'two.invalid').map((u) => u.path),
-      unorderedEquals([
-        '/api/v1/status',
-        '/api/v1/factory/overview',
-        campaignListPath,
-      ]),
-    );
   });
 
+  for (final path in [_me, _overview, campaignListPath]) {
+    testWidgets(
+      '401 at $path erases only this session and waits for a new tap',
+      (t) async {
+        wire.refuse = path;
+        await start(t);
+        expect(find.text('Sign in needed'), findsOneWidget);
+        expect(find.text('Needs you', skipOffstage: false), findsNothing);
+        expect(wire.stored.keys, [_second]);
+        final previous = paths().toList();
+        await t.pump(const Duration(minutes: 5));
+        expect(paths(), previous);
+        wire.refuse = null;
+        await approve(t);
+        expect(find.text('Needs you'), findsOneWidget);
+        expect(wire.stored.containsKey(_first), isTrue);
+        wire.refuse = _overview;
+        await refreshVisible(t);
+        expect(find.text('Sign in needed'), findsOneWidget);
+        expect(wire.stored.keys, [_second]);
+      },
+    );
+  }
+
+  testWidgets('late 401 after changing ports cannot revoke another selection', (
+    t,
+  ) async {
+    await start(t);
+    final late = Completer<FactoryResponse>();
+    wire.lateOverview = late;
+    await tapRefresh(t);
+    wire.lateOverview = null;
+    await _select(t, _second);
+    late.complete(const FactoryResponse(401, []));
+    await t.pumpAndSettle();
+    expect(find.text('Workshop 9443'), findsWidgets);
+    expect(wire.stored.containsKey(_second), isTrue);
+  });
+
+  for (final id in [_otherId, null]) {
+    testWidgets(
+      'missing or mismatched identity ($id) never saves an unconfirmed candidate',
+      (t) async {
+        wire.stored.remove(_first);
+        wire.instanceId = id;
+        await start(t);
+        expect(paths(), [_status]);
+        expect(find.text(_first), findsOneWidget);
+        await approve(t);
+        expect(
+          find.text('This is not the factory the code described'),
+          findsOneWidget,
+        );
+        expect(wire.stored.keys, [_second]);
+        expect(paths(), [
+          _status,
+          AuthPost.start.path,
+          AuthPost.poll.path,
+          _me,
+        ]);
+      },
+    );
+  }
+
   testWidgets(
-    'late name upgrades host fallback; 401 removes only its own shortcut',
+    'restored identity mismatch deletes the session before any overview',
     (t) async {
-      const denied = 'https://old.invalid';
-      const other = 'https://other.invalid';
-      final lateName = Completer<FactoryResponse>();
-      wire.names['old.invalid'] = lateName.future;
+      wire.instanceId = _otherId;
       await start(t);
-      await _select(t, other);
-      await _select(t, denied);
-      expect((jsonDecode(disk) as List).first['origin'], denied);
-      lateName.complete(_name('Old workshop'));
-      await t.pumpAndSettle();
-      expect((jsonDecode(disk) as List).first['name'], 'Old workshop');
-      wire.rejected.add('old.invalid');
-      await refreshVisible(t);
-      expect(find.text('Sign-in required'), findsOneWidget);
-      expect((jsonDecode(disk) as List).map((e) => e['origin']), [other]);
-      expect(disk, isNot(contains('Old workshop')));
+      expect(wire.stored.keys, [_second]);
+      expect(paths(), [_status, _me]);
+      expect(
+        find.text('This is not the factory the code described'),
+        findsOneWidget,
+      );
     },
   );
 
-  testWidgets(
-    'a public name alone cannot create a shortcut for a denied factory',
-    (t) async {
-      wire.rejected.add('denied.invalid');
-      wire.names['denied.invalid'] = Future.value(_name('Private label'));
-      await start(t);
-      await _select(t, 'https://denied.invalid');
-      expect(find.text('Sign-in required'), findsOneWidget);
-      expect(jsonDecode(disk), isEmpty);
-    },
-  );
+  for (final enabled in [false, true]) {
+    testWidgets(
+      'disabled ${enabled ? 'device flow' : 'sign-in'} does not fall back to anonymous HTTPS',
+      (t) async {
+        wire.stored.remove(_first);
+        wire.enabled = enabled;
+        wire.deviceFlow = false;
+        await start(t);
+        expect(paths(), [_status]);
+        expect(
+          find.textContaining(enabled ? 'not enabled' : 'sign-in off'),
+          findsOneWidget,
+        );
+        expect(find.text('Sign in'), findsNothing);
+      },
+    );
+  }
 }

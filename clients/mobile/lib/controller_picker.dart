@@ -8,12 +8,14 @@ class ControllerPicker extends StatefulWidget {
     required this.current,
     required this.recents,
     this.onForget,
+    this.showNamesFor,
     super.key,
   });
 
   final Uri current;
   final RecentControllers recents;
   final ValueChanged<Uri>? onForget;
+  final bool Function(Uri)? showNamesFor;
 
   @override
   State<ControllerPicker> createState() => _ControllerPickerState();
@@ -50,6 +52,10 @@ class _ControllerPickerState extends State<ControllerPicker> {
   void submit() {
     try {
       final origin = FactoryClient.parseOrigin(input.text.trim());
+      if (!FactoryClient.allowsRead(origin)) {
+        setState(() => error = 'Use HTTPS for this factory.');
+        return;
+      }
       Navigator.pop(context, origin);
     } on FormatException {
       setState(
@@ -83,7 +89,7 @@ class _ControllerPickerState extends State<ControllerPicker> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const Text(
-            'Use a disposable controller. HTTP is for the debug emulator loopback only.',
+            'Check the full HTTPS address before connecting. Sign-in gives this phone read-only access.',
           ),
           const SizedBox(height: 16),
           TextField(
@@ -130,7 +136,8 @@ class _ControllerPickerState extends State<ControllerPicker> {
                     for (final entry in entries)
                       ListTile(
                         contentPadding: EdgeInsets.zero,
-                        title: Text(entry.name ?? entry.origin.host),
+                        title: Text(widget.showNamesFor?.call(entry.origin) == false
+                            ? entry.origin.host : entry.name ?? entry.origin.host),
                         subtitle: Text(
                           entry.origin.toString(),
                           textDirection: TextDirection.ltr,

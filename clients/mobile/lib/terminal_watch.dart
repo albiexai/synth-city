@@ -8,6 +8,11 @@ final class TerminalConnected extends TerminalWatchEvent {
   const TerminalConnected();
 }
 
+/// Discard the previous pane while the factory rechecks access.
+final class TerminalReconnecting extends TerminalWatchEvent {
+  const TerminalReconnecting();
+}
+
 final class TerminalOutput extends TerminalWatchEvent {
   const TerminalOutput(this.text);
   final String text;
@@ -143,8 +148,8 @@ final class _TerminalWatch {
   final int team;
   final int slot;
   final events = StreamController<TerminalWatchEvent>();
-  // Dedicated anonymous transports: no cookies, credentials, proxy, shared
-  // connection pool, or need to cancel another screen's read on teardown.
+  // Keep the HTTP reads cancellable independently of other screens. Only the
+  // short-lived grant crosses into the separate WebSocket transport.
   final _http = _IoTransport();
   _UpgradeClient? _upgrade;
   WebSocket? _socket;
@@ -156,16 +161,22 @@ final class _TerminalWatch {
     if (_stopped || client._closed) throw const TerminalWatchUnavailable();
   }
 
-  Future<_Json> _get(Uri base, Uri uri, {bool grant = false}) async {
-    _requireActive();
-    client._respectBackoff(base);
-    _requirePrivateHttp();
-    final response = await _http.request(uri);
-    _requireActive();
-    if (grant && response.statusCode == HttpStatus.unauthorized) {
-      throw const _ExpiredGrant();
+  Future<_Json> _get(Uri base, Uri uri) async {
+    void requireReady() {
+      _requireActive();
+      _requirePrivateHttp();
     }
-    client._checkReadStatus(base, response);
+
+    requireReady();
+    final response = await client._request(
+      base,
+      uri.path,
+      query: uri.hasQuery ? uri.queryParameters : null,
+      transport: _http,
+      // The watch may have stopped while waiting for the session.
+      beforeSend: requireReady,
+    );
+    _requireActive();
     return FactoryClient._decodeJson(response);
   }
 
@@ -192,7 +203,6 @@ final class _TerminalWatch {
               path: '$_bridgePath/token',
               queryParameters: {'target': target, 'purpose': 'readonly'},
             ),
-            grant: true,
           );
           final token = grant['token'];
           if (token is! String || !_grantToken.hasMatch(token)) throw _badGrant;
@@ -200,7 +210,10 @@ final class _TerminalWatch {
           await _attach(base, target, 'deck-terminal.$token');
           break;
         } on _ExpiredGrant {
-          if (attempt != 0) throw _badGrant;
+          // A ticket HTTP refusal is authoritative and propagates directly.
+          // A socket alone can reject a grant, not invalidate the session.
+          if (attempt != 0) throw const ReadForbidden(null);
+          events.add(const TerminalReconnecting());
         } finally {
           _releaseRelay();
         }
