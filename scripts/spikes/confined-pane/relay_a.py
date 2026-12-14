@@ -5,22 +5,24 @@ Output: ``pipe-pane -O`` streams the pane's output into a FIFO, after a
 Input: the client's bytes are parsed into printable text (sent with
 ``send-keys -H``, one hex byte per argument, so no text is ever parsed by tmux)
 and a fixed allowlist of key names. Everything else is dropped.
-Every write runs inside one ``if-shell -F`` in the server, which re-checks the
-pane's PID and that the pane is not in a mode, so the check and the send are a
-single server-side step.
+Snapshots, pipe setup and writes check the bound pane before submitting a
+server-side conditional command. Writes also require the pane's normal mode.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shlex
-import subprocess
 import tempfile
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
-TMUX = "/usr/bin/tmux"
+from harness import Server
+
+_PANE_ID = re.compile(r"%[0-9]+")
+_REFUSAL = "S0_BOUND_PANE_REFUSED"
 
 # Escape sequences an xterm-like client sends for allowlisted keys.
 SEQUENCES: dict[bytes, str] = {
@@ -128,32 +130,31 @@ def translate(data: bytes) -> list[tuple[str, object]]:
 
 
 def _start_time(pid: int) -> str:
-    stat = Path(f"/proc/{pid}/stat").read_text()
-    return stat[stat.rindex(")") + 2:].split()[19]  # field 22: starttime
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rindex(")") + 2:].split()[19]  # field 22: starttime
+    except (OSError, ValueError, IndexError):
+        raise Refused("pane process identity is unavailable") from None
 
 
 @dataclass
 class Relay:
-    socket_path: str
+    server: Server
     pane_id: str
     pane_pid: int
     pane_start: str
     fifo: Path
-    fd: int
-    env: dict = field(repr=False, default_factory=dict)
-    guard: bool = True  # False only for the negative control in run_checks
-
-    def _tmux(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([TMUX, "-S", self.socket_path, *args], env=self.env,
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    fd: int | None
 
     # -- output --------------------------------------------------------------
     def snapshot(self) -> bytes:
         """The visible screen, as bytes that redraw it on an empty terminal."""
-        f = self._tmux("display-message", "-p", "-t", self.pane_id,
-                       "#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}").stdout.split()
+        f = self._bound_tmux(shlex.join([
+            "display-message", "-p", "-t", self.pane_id,
+            "#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}",
+        ])).split()
         alt, cx, cy, visible = (int(v) for v in f)
-        lines = self._tmux("capture-pane", "-p", "-e", "-N", "-t", self.pane_id).stdout.rstrip(b"\n").split(b"\n")
+        lines = self._bound_tmux(f"capture-pane -p -e -N -t {self.pane_id}").rstrip(b"\n").split(b"\n")
         out = b"\x1b[?1049h" if alt else b""
         # capture-pane -e carries attributes across line ends: do not reset between lines.
         out += b"\x1b[0m\x1b[H\x1b[2J" + b"\r\n".join(lines) + b"\x1b[0m"
@@ -161,35 +162,36 @@ class Relay:
         return out
 
     def read(self) -> bytes:
+        if self.fd is None:
+            raise Refused("relay is closed")
         try:
             return os.read(self.fd, 65536)
         except BlockingIOError:
             return b""
 
-    # -- input ---------------------------------------------------------------
-    def _check_identity(self) -> None:
-        try:
-            if _start_time(self.pane_pid) != self.pane_start:
-                raise Refused("pane process start time changed")
-        except (FileNotFoundError, ProcessLookupError):
-            raise Refused("pane process is gone")
+    def _bound_tmux(self, command: str, *, extra_condition: str | None = None) -> bytes:
+        if self.fd is None:
+            raise Refused("relay is closed")
+        if _start_time(self.pane_pid) != self.pane_start:
+            raise Refused("pane process start time changed")
+        pane_is_bound = f"#{{==:#{{pane_id}},{self.pane_id}}}"
+        pid_is_bound = f"#{{==:#{{pane_pid}},{self.pane_pid}}}"
+        pane_is_alive = "#{==:#{pane_dead},0}"
+        condition = f"#{{&&:{pane_is_bound},#{{&&:{pid_is_bound},{pane_is_alive}}}}}"
+        if extra_condition is not None:
+            condition = f"#{{&&:{condition},{extra_condition}}}"
+        result = self.server.run(
+            "if-shell", "-F", "-t", self.pane_id, condition, command, f"display-message -p {_REFUSAL}",
+        )
+        if result.returncode != 0 or result.stdout.strip() == _REFUSAL.encode():
+            raise Refused("tmux refused the bound pane command")
+        return result.stdout
 
+    # -- input ---------------------------------------------------------------
     def _send(self, commands: list[str]) -> None:
-        body = " ; ".join(commands)
-        if self.guard:
-            cond = (f"#{{&&:#{{==:#{{pane_pid}},{self.pane_pid}}},"
-                    f"#{{&&:#{{==:#{{pane_in_mode}},0}},#{{==:#{{pane_dead}},0}}}}}}")
-            r = self._tmux("if-shell", "-F", "-t", self.pane_id, cond, body, "display-message -p REFUSED")
-        else:
-            r = self._tmux(*_split_cmds(commands))
-        if r.returncode != 0:
-            raise Refused(r.stderr.decode(errors="replace").strip() or "tmux failed")
-        if b"REFUSED" in r.stdout:
-            raise Refused("pane identity or mode check failed in the server")
+        self._bound_tmux(" ; ".join(commands), extra_condition="#{==:#{pane_in_mode},0}")
 
     def write(self, data: bytes) -> None:
-        if self.guard:
-            self._check_identity()
         commands: list[str] = []
         size = 0
         for kind, value in translate(data):
@@ -216,42 +218,47 @@ class Relay:
         return None
 
     def close(self) -> None:
-        r = self._tmux("display-message", "-p", "-t", self.pane_id, "#{pane_pid}")
-        if r.returncode == 0 and r.stdout.strip() == str(self.pane_pid).encode():
-            self._tmux("pipe-pane", "-t", self.pane_id)  # no command: closes the pipe
-        os.close(self.fd)
-        self.fifo.unlink(missing_ok=True)
-        self.fifo.parent.rmdir()
+        if self.fd is None:
+            return
+        try:
+            self._bound_tmux(f"pipe-pane -t {self.pane_id}")
+        except Refused:
+            pass  # The bound pane is gone. Clean up the local reader only.
+        finally:
+            os.close(self.fd)
+            self.fd = None
+            self.fifo.unlink(missing_ok=True)
+            self.fifo.parent.rmdir()
 
 
-def _split_cmds(commands: list[str]) -> list[str]:
-    """argv form of several tmux commands (negative control only)."""
-    argv: list[str] = []
-    for c in commands:
-        if argv:
-            argv.append(";")
-        argv += shlex.split(c)
-    return argv
-
-
-def open_relay(socket_path: str, pane_id: str, env: dict, guard: bool = True) -> Relay:
-    def tmux(*args: str) -> bytes:
-        r = subprocess.run([TMUX, "-S", socket_path, *args], env=env,
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
-        if r.returncode != 0:
-            raise Refused(r.stderr.decode(errors="replace").strip())
-        return r.stdout
-
-    resolved, pid, piped = tmux("display-message", "-p", "-t", pane_id,
-                                "#{pane_id} #{pane_pid} #{pane_pipe}").decode().split()
-    if resolved != pane_id:
-        raise Refused(f"{pane_id} resolved to {resolved}")
+def open_relay(server: Server, pane_id: str) -> Relay:
+    if not _PANE_ID.fullmatch(pane_id):
+        raise Refused("a tmux pane ID is required")
+    parts = server.tmux("display-message", "-p", "-t", pane_id,
+                        "#{pane_id} #{pane_pid} #{pane_pipe} #{pane_dead}").split()
+    if len(parts) != 4:
+        raise Refused("pane identity is unavailable")
+    resolved, pid, piped, dead = parts
+    if resolved != pane_id or not pid.isascii() or not pid.isdecimal() or int(pid) <= 0 or dead != "0":
+        raise Refused("the selected pane is unavailable")
     if piped != "0":
-        raise Refused("pane already has a pipe (one pipe per pane: the product needs one fan-out)")
-    start = _start_time(int(pid))
-    d = Path(tempfile.mkdtemp(prefix="spike-relay-"))
-    fifo = d / "out"
-    os.mkfifo(fifo, 0o600)
-    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-    tmux("pipe-pane", "-O", "-t", pane_id, f"exec cat > {shlex.quote(str(fifo))}")
-    return Relay(socket_path, pane_id, int(pid), start, fifo, fd, env, guard)
+        raise Refused("the selected pane already has an output pipe")
+    pane_pid = int(pid)
+    start = _start_time(pane_pid)
+    directory = Path(tempfile.mkdtemp(prefix="relay-", dir=server.root))
+    fifo = directory / "out"
+    fd = None
+    try:
+        os.mkfifo(fifo, 0o600)
+        fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        relay = Relay(server, pane_id, pane_pid, start, fifo, fd)
+        relay._bound_tmux(shlex.join([
+            "pipe-pane", "-O", "-t", pane_id, f"exec /bin/cat > {shlex.quote(str(fifo))}",
+        ]), extra_condition="#{==:#{pane_pipe},0}")
+        return relay
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        fifo.unlink(missing_ok=True)
+        directory.rmdir()
+        raise
