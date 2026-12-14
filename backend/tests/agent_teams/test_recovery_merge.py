@@ -7,11 +7,12 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.v1 import agent_teams, deps
 from app.config import settings
-from app.models.database import FactoryAuditEvent, GithubMergeAttempt, OperationsFinding, TeamDirector
+from app.models.database import FactoryAuditEvent, GithubMergeAttempt, OperationsFinding, TeamDirector, UserSession
 from app.services import github_accepted_delivery_service as delivery, team_directors_service, user_sessions
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_client import GithubClient, GithubClientResponseError
@@ -179,6 +180,72 @@ async def test_recovery_merge_guard_removal(db, stopped_merge, monkeypatch, case
     if request_merge.await_count != 1 or response.json()["detail"] != "accepted_delivery_merge_refused":
         pytest.fail("The inert merge boundary was not reached.")
     assert request_merge.await_count == 0
+
+
+async def trace_recovery_authority_lock(db, stopped_merge, monkeypatch, lock_kind, *, remove_lock=False):
+    a, github, app, url, (_, session_id, headers), *_ = stopped_merge
+    trace = []
+    inert_merge = AsyncMock(return_value={"merged": False})
+    monkeypatch.setattr(github, "merge_pull", inert_merge)
+
+    if lock_kind == "team policy":
+        policy_lock = delivery.serialize_policy_write
+        check_authority = agent_teams._check_recovery_director
+
+        async def take_policy_lock(session):
+            if not remove_lock:
+                await policy_lock(session)
+                trace.append("lock")
+
+        async def read_director(*args):
+            trace.append("read")
+            await check_authority(*args)
+
+        monkeypatch.setattr(delivery, "serialize_policy_write", take_policy_lock)
+        monkeypatch.setattr(agent_teams, "_check_recovery_director", read_director)
+    else:
+        scalar = db.scalar
+        resolve_session = agent_teams.resolve_session_identity
+
+        async def observe_session_query(statement, *args, **kwargs):
+            columns = getattr(statement, "column_descriptions", ())
+            if not any(column["entity"] is UserSession for column in columns):
+                return await scalar(statement, *args, **kwargs)
+            if remove_lock:
+                statement = select(UserSession.id).where(statement.whereclause)
+            selected_id = await scalar(statement, *args, **kwargs)
+            sql = str(statement.compile(dialect=postgresql.dialect()))
+            if selected_id == session_id and sql.endswith("FOR UPDATE"):
+                trace.append("lock")
+            return selected_id
+
+        async def read_session(*args, **kwargs):
+            trace.append("read")
+            return await resolve_session(*args, **kwargs)
+
+        monkeypatch.setattr(db, "scalar", observe_session_query)
+        monkeypatch.setattr(agent_teams, "resolve_session_identity", read_session)
+
+    response = await submit(app, url, a.head, headers)
+    if inert_merge.await_count != 1 or response.json()["detail"] != "accepted_delivery_merge_refused":
+        pytest.fail("The inert merge boundary was not reached.")
+    if trace.count("read") != 1:
+        pytest.fail("The caller authority was not re-read exactly once.")
+    return trace
+
+
+@pytest.mark.parametrize("lock_kind", ["team policy", "user session"])
+async def test_recovery_authority_lock_precedes_lookup(db, stopped_merge, monkeypatch, lock_kind):
+    assert await trace_recovery_authority_lock(db, stopped_merge, monkeypatch, lock_kind) == ["lock", "read"]
+
+
+@pytest.mark.parametrize("lock_kind", ["team policy", "user session"])
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The final caller read requires its serialization lock.")
+async def test_recovery_authority_lock_removal(db, stopped_merge, monkeypatch, lock_kind):
+    assert await trace_recovery_authority_lock(
+        db, stopped_merge, monkeypatch, lock_kind, remove_lock=True,
+    ) == ["lock", "read"]
 
 
 @pytest.mark.parametrize("caller", ["director", "operator", "leader"])
