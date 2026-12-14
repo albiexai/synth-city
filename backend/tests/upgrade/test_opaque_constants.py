@@ -82,6 +82,11 @@ async def test_t_o1_existing_compat_marker_prevents_destructive_replay(v31_insta
         # survive startup. Replaying the old migration would assign it again.
         connection.execute("UPDATE agent_team_presets SET leader_slot_id = NULL WHERE id = ?", (preset,))
     before = SemanticSnapshot.capture(copied)
+    existing_migrations = before.records["deck_compat_migrations"]
+    owner_migration = "v46_supervisor_owner_assignment"
+    owner_marker_id = json.dumps([owner_migration])
+    assert owner_marker_id not in existing_migrations
+    owner_marker = None
     engine = create_async_engine(f"sqlite+aiosqlite:///{copied}")
     monkeypatch.setattr(database, "engine", engine)
     monkeypatch.setattr(database.settings, "database_url", f"sqlite+aiosqlite:///{copied}")
@@ -90,7 +95,15 @@ async def test_t_o1_existing_compat_marker_prevents_destructive_replay(v31_insta
             await database.init_db()
             after = SemanticSnapshot.capture(copied)
             before.assert_preserved(after)
-            assert after.records["deck_compat_migrations"] == before.records["deck_compat_migrations"]
+            migrations = after.records["deck_compat_migrations"]
+            assert migrations.keys() == existing_migrations.keys() | {owner_marker_id}
+            assert {key: migrations[key] for key in existing_migrations} == existing_migrations
+            marker = migrations[owner_marker_id]
+            assert marker["name"] == owner_migration
+            assert marker["applied_at"] is not None
+            if owner_marker is not None:
+                assert marker == owner_marker
+            owner_marker = marker
             assert "synth_city_compat_migrations" not in after.records
             with sqlite3.connect(copied) as connection:
                 assert connection.execute("SELECT leader_slot_id FROM agent_team_presets WHERE id = ?", (preset,)).fetchone() == (None,)

@@ -2430,3 +2430,121 @@ async def test_users_and_directors_schema_on_a_pre_step_one_database():
                     VALUES ('Invalid fixture', 'owner', 0, CURRENT_TIMESTAMP)"""))
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_owner_column_is_nullable_indexed_and_preserves_old_rows():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql(
+                "CREATE TABLE mail_external_actors (id INTEGER PRIMARY KEY, actor_key VARCHAR, "
+                "display_name VARCHAR, kind VARCHAR, token_hash VARCHAR, created_at DATETIME)"
+            )
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.exec_driver_sql(
+                "INSERT INTO mail_external_actors (actor_key, display_name, kind, token_hash, created_at) "
+                "VALUES ('legacy', 'Legacy', 'external_tool', 'synthetic-digest', CURRENT_TIMESTAMP)"
+            )
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.exec_driver_sql("SELECT owner_user_id FROM mail_external_actors")).one() == (None,)
+            indexes = (await conn.exec_driver_sql("PRAGMA index_list(mail_external_actors)")).all()
+            assert any(row[1] == "ix_mail_external_actors_owner_user_id" for row in indexes)
+            foreign_keys = (await conn.exec_driver_sql("PRAGMA foreign_key_list(mail_external_actors)")).all()
+            assert any(row[2:5] == ("factory_users", "owner_user_id", "id") and row[6] == "SET NULL"
+                       for row in foreign_keys)
+    finally:
+        await engine.dispose()
+
+
+async def seed_supervisor_owner_upgrade(conn, one_user):
+    from app.models.database import TeamDirector
+
+    await conn.run_sync(Base.metadata.create_all)
+    await conn.execute(FactoryUser.__table__.insert(), [
+        {"id": 1, "display_name": "Sole Director", "role": "admin", "is_bootstrap": True,
+         "removed_at": None},
+        {"id": 2, "display_name": "Other Director", "role": "member", "is_bootstrap": False,
+         "removed_at": datetime(2026, 12, 12) if one_user else None},
+    ])
+    actor_rows = [
+        (1, "shared", False, None, None), (2, "ambiguous", False, None, None),
+        (3, "historical", True, None, None), (4, "browser", True, 1, 0),
+        (5, "unused", False, None, None), (6, "uncovered-team", False, None, None),
+        (7, "partly-uncovered", False, None, None),
+    ]
+    await conn.execute(MailExternalActor.__table__.insert(), [
+        {"id": actor_id, "actor_key": key, "display_name": key, "token_hash": "synthetic-digest",
+         "was_bound_as_supervisor": historical, "browser_user_id": browser_user, "browser_admission": admission}
+        for actor_id, key, historical, browser_user, admission in actor_rows
+    ])
+    await conn.execute(AgentTeamPreset.__table__.insert(), [
+        {"id": team_id, "name": f"Fixture team {team_id}", "supervisor_actor_id": actor_id}
+        for team_id, actor_id in enumerate((1, 1, 2, 2, 6, 7, 7), 1)
+    ])
+    await conn.execute(TeamDirector.__table__.insert(), [
+        {"preset_id": team_id, "user_id": user_id}
+        for team_id, user_id in ((1, 1), (2, 1), (3, 1), (4, 2), (6, 1))
+    ])
+    await conn.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_user", [True, False])
+async def test_upgrade_assigns_only_unambiguous_supervisor_owners_and_runs_once(one_user):
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await seed_supervisor_owner_upgrade(conn, one_user)
+            await _run_sqlite_compat_migrations(conn)
+            owners = (await conn.execute(select(MailExternalActor.owner_user_id).order_by(MailExternalActor.id))).scalars().all()
+            expected = [1, 1, 1, None, None, 1, 1] if one_user else [1, None, None, None, None, None, None]
+            assert owners == expected
+
+            await conn.execute(MailExternalActor.__table__.update().where(MailExternalActor.id == 1)
+                               .values(owner_user_id=None))
+            await conn.commit()
+            await _run_sqlite_compat_migrations(conn)
+            assert await conn.scalar(select(MailExternalActor.owner_user_id).where(MailExternalActor.id == 1)) is None
+            assert await conn.scalar(text("SELECT count(*) FROM deck_compat_migrations "
+                                          "WHERE name = 'v46_supervisor_owner_assignment'")) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="A bound team without a Director prevents ownership assignment.")
+async def test_upgrade_every_team_has_a_director_guard_removal(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import Select
+
+    from app.services.supervisor_ownership import assign_owners_on_upgrade
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await seed_supervisor_owner_upgrade(conn, one_user=False)
+            captured = []
+            original_having = Select.having
+
+            def without_every_team_predicate(statement, same_director, _every_team_has_director):
+                candidate = original_having(statement, same_director)
+                captured.append(candidate)
+                return candidate
+
+            monkeypatch.setattr(Select, "having", without_every_team_predicate)
+            # Run the real candidate read against the fixtures. Substitute every write in the migration.
+            result = SimpleNamespace(first=lambda: ("v46_supervisor_owner_assignment",), rowcount=0)
+            inert_conn = SimpleNamespace(dialect=conn.dialect, scalars=conn.scalars, execute=AsyncMock(return_value=result))
+            await assign_owners_on_upgrade(inert_conn)
+            if len(captured) != 1:
+                pytest.fail("The fixture did not reach the migration eligibility query.")
+            eligible = (await conn.execute(captured[0])).scalars().all()
+            if 1 not in eligible:
+                pytest.fail("The fixture did not retain the eligible Supervisor.")
+            assert 7 not in eligible
+    finally:
+        await engine.dispose()

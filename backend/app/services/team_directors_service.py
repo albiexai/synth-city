@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor, TeamDirector
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
+from app.services.supervisor_ownership import unbind_teams_no_longer_directed
 from app.services.user_sessions import revoke_user_sessions
 
 if TYPE_CHECKING:
@@ -262,9 +263,20 @@ async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
     return changed
 
 
+async def _lock_teams_for_role_removal(db: AsyncSession, user_id: int, affected_directorships) -> None:
+    actors = (await db.execute(select(MailExternalActor.id).where(MailExternalActor.owner_user_id == user_id)
+                               .order_by(MailExternalActor.id).with_for_update())).scalars().all()
+    await db.execute(select(AgentTeamPreset.id).where(
+        or_(affected_directorships, AgentTeamPreset.supervisor_actor_id.in_(actors)),
+    ).order_by(AgentTeamPreset.id).with_for_update())
+
+
 async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) -> None:
+    # Take the user-policy lock, then owned actors by ID, then team rows by ID.
     await serialize_policy_write(db)
     user = await _active_user(db, user_id)
+    directorships = select(TeamDirector.preset_id).where(TeamDirector.user_id == user_id)
+    await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id.in_(directorships))
     sole_teams = _teams_without_another_director(user_id)
     removed = await db.scalar(
         update(FactoryUser)
@@ -291,6 +303,8 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
     team_ids = (await db.scalars(
         delete(TeamDirector).where(TeamDirector.user_id == user_id).returning(TeamDirector.preset_id)
     )).all()
+    await unbind_teams_no_longer_directed(db, user_id, reason="user_removed",
+                                        recording_actor=derive_actor(actor_kind="operator", via=principal.via))
     for team_id in sorted(team_ids) or [None]:
         await _record_change(db, principal, "Removed", user_id, team_id)
 
@@ -332,8 +346,10 @@ async def add_director(db: AsyncSession, principal: "Principal", preset_id: int,
 
 
 async def remove_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> None:
+    # Take the user-policy lock, then owned actors by ID, then team rows by ID.
     await serialize_policy_write(db)
-    await _team(db, preset_id, for_update=True)
+    await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id == preset_id)
+    await _team(db, preset_id)
     active_count = (
         select(func.count()).select_from(TeamDirector)
         .join(FactoryUser, FactoryUser.id == TeamDirector.user_id)
@@ -349,4 +365,6 @@ async def remove_director(db: AsyncSession, principal: "Principal", preset_id: i
         if await db.get(TeamDirector, (preset_id, user_id), populate_existing=True) is None:
             raise UserPolicyError(404, "Director assignment not found")
         raise UserPolicyError(409, "last_team_director")
+    await unbind_teams_no_longer_directed(db, user_id, reason="director_removed",
+                                        recording_actor=derive_actor(actor_kind="operator", via=principal.via))
     await _record_change(db, principal, "Removed a Director assignment for", user_id, preset_id)

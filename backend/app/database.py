@@ -541,14 +541,30 @@ async def _sqlite_reconcile_historical_approvals(conn) -> bool:
 _APPROVAL_RECONCILIATION_MIGRATION = "pr1_historical_approval_reconciliation"
 
 
-async def _sqlite_approval_reconciliation_pending(conn) -> bool:
-    # Frozen bookkeeping name: existing applied rows must still prevent replay.
-    await conn.execute(
-        text(
-            "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
-            "name VARCHAR PRIMARY KEY, applied_at DATETIME NOT NULL)"
-        )
+async def _ensure_compat_migration_table(conn) -> None:
+    # The bookkeeping name is shared by upgrades from earlier releases.
+    timestamp_type = "TIMESTAMP" if conn.dialect.name == "postgresql" else "DATETIME"
+    await conn.execute(text(
+        "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
+        f"name VARCHAR PRIMARY KEY, applied_at {timestamp_type} NOT NULL)"
+    ))
+
+
+async def record_compat_migration(conn, name: str, *, if_absent: bool = False) -> bool:
+    """Record an applied migration or claim it atomically inside the caller's transaction."""
+    statement = (
+        "INSERT INTO deck_compat_migrations (name, applied_at) "
+        "VALUES (:name, CURRENT_TIMESTAMP)"
     )
+    if if_absent:
+        await _ensure_compat_migration_table(conn)
+        statement += " ON CONFLICT (name) DO NOTHING RETURNING name"
+    result = await conn.execute(text(statement), {"name": name})
+    return not if_absent or result.first() is not None
+
+
+async def _sqlite_approval_reconciliation_pending(conn) -> bool:
+    await _ensure_compat_migration_table(conn)
     return (
         await conn.execute(
             text(
@@ -878,6 +894,7 @@ async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
     indexes = {
         "mail_external_actors": (
             ("ix_mail_external_actors_token_hash", {"token_hash"}, "token_hash"),
+            ("ix_mail_external_actors_owner_user_id", {"owner_user_id"}, "owner_user_id"),
             ("ix_mail_external_actors_browser_pool",
              {"browser_user_id", "browser_admission", "revoked_at", "created_at", "id"},
              "browser_user_id, browser_admission, revoked_at, created_at, id"),
@@ -986,6 +1003,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
         ("browser_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
         ("browser_admission", "INTEGER"),
+        ("owner_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
     ):
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
@@ -1133,10 +1151,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "ORDER BY slot.position, slot.id LIMIT 1) "
                 "WHERE leader_slot_id IS NULL"
             ))
-            await conn.execute(text(
-                "INSERT INTO deck_compat_migrations (name, applied_at) "
-                "VALUES (:name, CURRENT_TIMESTAMP)"
-            ), {"name": leader_migration})
+            await record_compat_migration(conn, leader_migration)
 
     result = await conn.execute(text("PRAGMA table_info(team_github_scopes)"))
     scope_columns = {row[1] for row in result.fetchall()}
@@ -1626,6 +1641,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         from app.services.user_bootstrap import ensure_bootstrap_admin
 
         await ensure_bootstrap_admin(conn)
+    if user_columns and preset_columns and external_actor_columns and await _sqlite_columns(conn, "team_directors"):
+        from app.services.supervisor_ownership import assign_owners_on_upgrade
+
+        await assign_owners_on_upgrade(conn)
     await conn.commit()
 
 
@@ -1639,6 +1658,7 @@ async def init_db() -> None:
     from app.services.github_merge_attempt_service import install_merge_attempt_coverage
     from app.services.github_rate_limit_history import install_rate_limit_history_coverage
     from app.services.instance_identity import install_factory_instance
+    from app.services.supervisor_ownership import assign_owners_on_upgrade
     from app.services.user_bootstrap import ensure_bootstrap_admin
     from app.upgrade_references import reference_startup, complete_reference_upgrade
 
@@ -1677,6 +1697,14 @@ async def init_db() -> None:
                     "CREATE INDEX IF NOT EXISTS ix_mail_external_actors_browser_pool ON mail_external_actors "
                     "(browser_user_id, browser_admission, revoked_at, created_at, id)"
                 ))
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
+                    "owner_user_id INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_mail_external_actors_owner_user_id "
+                    "ON mail_external_actors (owner_user_id)"
+                ))
                 await _backfill_supervisor_mail_actor_provenance(conn)
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
@@ -1710,6 +1738,7 @@ async def init_db() -> None:
 
                 await reconcile_browser_actors_on_upgrade(conn)
                 await ensure_bootstrap_admin(conn)
+                await assign_owners_on_upgrade(conn)
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)

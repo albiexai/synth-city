@@ -3,13 +3,15 @@ import logging
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import (
     enforce_director_access_path, operator_audit_actor, operator_write_context, require_operator,
-    route_authority_identity,
+    route_authority_identity, route_principal,
 )
+from app.api.v1.read_authority import require_user_or_legacy_operator
 from app.database import get_db
 from app.models.database import MailExternalActor
 from app.models.schemas import (
@@ -43,6 +45,7 @@ from app.services.campaign_pace_catalog import Submission
 from app.services.mail_redaction import redact_lease_thread
 from app.services.principal import Principal
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
+from app.services.supervisor_ownership import SupervisorOwnershipError, assign_owner, unowned_supervisors
 
 from app.services.github_coordination_service import CoordinationError
 from app.services.github_issue_difficulty_service import set_issue_difficulty
@@ -182,16 +185,47 @@ async def restore_external_actor(
     return await _change_actor_credential(db, actor_id, "restore", write_context)
 
 
-@router.get("/actors", response_model=list[MailExternalActorInventoryEntry],
-            dependencies=[Depends(require_operator)])
-async def list_external_actors(response: Response, db: AsyncSession = Depends(get_db)):
-    response.headers["Cache-Control"] = "no-store"
+class SupervisorOwnerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: int = Field(gt=0, le=2**63 - 1, strict=True)
+
+
+@router.put("/actors/{actor_id}/owner", status_code=204)
+async def assign_supervisor_owner(
+    actor_id: ActorId, payload: SupervisorOwnerRequest, request: Request, db: AsyncSession = Depends(get_db),
+):
+    principal = route_principal(request)
+    if principal.credential == "session":
+        # Release the session touch before assign_owner takes the user-policy lock.
+        await db.commit()
+    try:
+        await assign_owner(db, actor_id, payload.user_id, principal=principal)
+    except SupervisorOwnershipError as exc:
+        detail = {"code": exc.code} if exc.code == "admin_required" else exc.code
+        raise HTTPException(status_code=exc.status, detail=detail) from exc
+
+
+async def _actor_inventory(db, *filters):
     fields = MailExternalActor
     rows = await db.execute(select(
         fields.id, fields.actor_key, fields.display_name, fields.kind,
         fields.created_at, fields.last_used_at, fields.revoked_at,
-    ).order_by(fields.actor_key))
+    ).where(*filters).order_by(fields.actor_key))
     return [MailExternalActorInventoryEntry.model_validate(row) for row in rows.mappings()]
+
+
+@router.get("/actors", response_model=list[MailExternalActorInventoryEntry],
+            dependencies=[Depends(require_operator)])
+async def list_external_actors(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return await _actor_inventory(db)
+
+
+@router.get("/actors/unowned-supervisors", response_model=list[MailExternalActorInventoryEntry],
+            dependencies=[Depends(require_user_or_legacy_operator)])
+async def list_unowned_supervisors(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return await _actor_inventory(db, unowned_supervisors())
 
 
 @router.get("/actors/me", response_model=MailExternalActorResponse)
