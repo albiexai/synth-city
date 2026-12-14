@@ -23,6 +23,7 @@ from app.models.schemas import (
 )
 from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.agent_mail_service import TMUX_ENTER_DELAY_SECONDS
+from app.utils.tmux_text import literal_send_commands
 
 _SAFE_SEGMENT_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
 _PROMPT_TEMPLATES = {
@@ -270,13 +271,8 @@ class AgentBridgeAttachmentService:
 
     def _send_tmux_prompt(self, target: str, prompt_text: str, *, submit: bool) -> None:
         try:
-            subprocess.run(
-                ["tmux", "send-keys", "-t", target, "-l", prompt_text],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=True,
-            )
+            for command in literal_send_commands(target, prompt_text):
+                subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
             if submit:
                 time.sleep(TMUX_ENTER_DELAY_SECONDS)
                 subprocess.run(

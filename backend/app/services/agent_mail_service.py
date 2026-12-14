@@ -55,6 +55,7 @@ from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
+from app.utils.tmux_text import literal_send_commands
 from app.services.team_communication_policy import team_communication_guidance
 
 logger = logging.getLogger(__name__)
@@ -2605,14 +2606,9 @@ class AgentMailService:
                 self._require_opencode_2_pane(session)
 
         try:
-            require_current_pane()
-            subprocess.run(
-                ["tmux", "send-keys", "-t", session.pane_id, "-l", nudge_prompt],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=True,
-            )
+            for command in literal_send_commands(session.pane_id, nudge_prompt):
+                require_current_pane()
+                subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
             time.sleep(TMUX_ENTER_DELAY_SECONDS)
             require_current_pane()
             subprocess.run(
@@ -2676,12 +2672,11 @@ class AgentMailService:
         if not session.tmux_target or not session.pane_id or session.pid is None:
             raise MailWakeError("wake_target_unbound")
         try:
-            await current()
-            # Once text may have been written, a failed guard or syscall is uncertain.
-            staged = True
-            await asyncio.to_thread(subprocess.run,
-                ["tmux", "send-keys", "-t", session.pane_id, "-l", nudge_prompt],
-                capture_output=True, text=True, timeout=5, check=True)
+            for command in literal_send_commands(session.pane_id, nudge_prompt):
+                await current()
+                # Once text may have been written, a failed guard or syscall is uncertain.
+                staged = True
+                await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=5, check=True)
             await asyncio.sleep(TMUX_ENTER_DELAY_SECONDS)
             await current()
             await asyncio.to_thread(subprocess.run,
