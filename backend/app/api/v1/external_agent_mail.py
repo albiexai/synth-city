@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import (
     enforce_director_access_path, operator_audit_actor, operator_write_context, require_operator,
-    route_authority_identity,
+    route_authority_identity, route_principal,
 )
 from app.api.v1.read_authority import require_user_or_legacy_operator
 from app.database import get_db
@@ -194,14 +194,15 @@ class SupervisorOwnerRequest(BaseModel):
 async def assign_supervisor_owner(
     actor_id: ActorId, payload: SupervisorOwnerRequest, request: Request, db: AsyncSession = Depends(get_db),
 ):
-    principal = route_authority_identity(request)
-    if isinstance(principal, Principal) and principal.credential == "session":
+    principal = route_principal(request)
+    if principal.credential == "session":
         # Release the session touch before assign_owner takes the user-policy lock.
         await db.commit()
     try:
-        await assign_owner(db, actor_id, payload.user_id)
+        await assign_owner(db, actor_id, payload.user_id, principal=principal)
     except SupervisorOwnershipError as exc:
-        raise HTTPException(status_code=exc.status, detail=exc.code) from exc
+        detail = {"code": exc.code} if exc.code == "admin_required" else exc.code
+        raise HTTPException(status_code=exc.status, detail=detail) from exc
 
 
 async def _actor_inventory(db, *filters):

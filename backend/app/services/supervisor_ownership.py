@@ -27,12 +27,22 @@ async def check_bind_owner(db, actor_id: int, preset_id: int, principal: Princip
         raise SupervisorOwnershipError(404, "supervisor_actor_missing")
     if actor.owner_user_id is None:
         raise SupervisorOwnershipError(403, "supervisor_actor_unowned")
-    director = await db.scalar(select(TeamDirector.user_id).join(FactoryUser, FactoryUser.id == TeamDirector.user_id).where(
-        TeamDirector.preset_id == preset_id, TeamDirector.user_id == actor.owner_user_id,
-        FactoryUser.removed_at.is_(None),
-    ))
-    if director is None:
+    if not await is_active_team_director(db, preset_id, actor.owner_user_id):
         raise SupervisorOwnershipError(403, "supervisor_owner_not_team_director")
+
+
+async def is_active_team_director(db, preset_id: int, user_id: int) -> bool:
+    director = await db.scalar(select(TeamDirector.user_id).join(FactoryUser, FactoryUser.id == TeamDirector.user_id).where(
+        TeamDirector.preset_id == preset_id, TeamDirector.user_id == user_id, FactoryUser.removed_at.is_(None),
+    ))
+    return director is not None
+
+
+async def is_active_admin(db, user_id: int) -> bool:
+    admin = await db.scalar(select(FactoryUser.id).where(
+        FactoryUser.id == user_id, FactoryUser.role == "admin", FactoryUser.removed_at.is_(None),
+    ))
+    return admin is not None
 
 
 def unowned_supervisors():
@@ -56,10 +66,12 @@ async def _assignment_refusal(db, actor, user_id: int) -> str | None:
     return None
 
 
-async def assign_owner(db, actor_id: int, user_id: int) -> None:
+async def assign_owner(db, actor_id: int, user_id: int, *, principal: Principal) -> None:
     from app.services.team_directors_service import serialize_policy_write
 
     await serialize_policy_write(db)
+    if principal.credential == "session" and not await is_active_admin(db, principal.user_id):
+        raise SupervisorOwnershipError(403, "admin_required")
     owner = await db.scalar(select(FactoryUser.id).where(FactoryUser.id == user_id, FactoryUser.removed_at.is_(None)))
     if owner is None:
         raise SupervisorOwnershipError(404, "User not found")

@@ -414,6 +414,10 @@ async def trace_ownership_policy_reads(monkeypatch, operation, *, remove_lock=Fa
         calls.append("read")
         return None
 
+    async def read_caller_authority(*_args):
+        calls.append("caller")
+        return True
+
     # Replace the lock and the reads with trace points. The probe drops the lock trace point.
     monkeypatch.setattr(users, "serialize_policy_write", AsyncMock() if remove_lock else lock_policy)
     if operation == "bind":
@@ -422,13 +426,16 @@ async def trace_ownership_policy_reads(monkeypatch, operation, *, remove_lock=Fa
         current = SimpleNamespace(one_or_none=lambda: SimpleNamespace(supervisor_actor_id=None))
         db = SimpleNamespace(commit=AsyncMock(), execute=AsyncMock(return_value=current))
         monkeypatch.setattr(agent_teams, "signin_enabled", lambda: True)
+        monkeypatch.setattr(supervisor_ownership, "is_active_team_director", read_caller_authority)
         monkeypatch.setattr(supervisor_ownership, "check_bind_owner", read_eligibility)
         monkeypatch.setattr(binding, "bind_supervisor", AsyncMock())
         await agent_teams.update_supervisor(1, SupervisorBindingRequest(actor_id=1), request, db, None)
     else:
         db = SimpleNamespace(scalar=read_eligibility)
+        principal = Principal(1, "admin", "session", "api")
+        monkeypatch.setattr(supervisor_ownership, "is_active_admin", read_caller_authority)
         with pytest.raises(supervisor_ownership.SupervisorOwnershipError, match="User not found"):
-            await supervisor_ownership.assign_owner(db, actor_id=1, user_id=1)
+            await supervisor_ownership.assign_owner(db, actor_id=1, user_id=1, principal=principal)
     if "read" not in calls:
         pytest.fail("The fixture did not reach the eligibility read.")
     return calls
@@ -436,14 +443,14 @@ async def trace_ownership_policy_reads(monkeypatch, operation, *, remove_lock=Fa
 
 @pytest.mark.parametrize("operation", ["bind", "assign"])
 async def test_supervisor_policy_lock_precedes_eligibility_read(monkeypatch, operation):
-    assert await trace_ownership_policy_reads(monkeypatch, operation) == ["lock", "read"]
+    assert await trace_ownership_policy_reads(monkeypatch, operation) == ["lock", "caller", "read"]
 
 
 @pytest.mark.parametrize("operation", ["bind", "assign"])
 @pytest.mark.removal_probe
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="The eligibility read needs the user-policy lock.")
 async def test_ownership_policy_lock_removal(monkeypatch, operation):
-    assert await trace_ownership_policy_reads(monkeypatch, operation, remove_lock=True) == ["lock", "read"]
+    assert await trace_ownership_policy_reads(monkeypatch, operation, remove_lock=True) == ["lock", "caller", "read"]
 
 
 async def shared_team_with_another_owner(read_client, user_store, owner, admin):
@@ -511,3 +518,86 @@ async def test_role_loss_owner_predicate_removal(read_client, user_store, monkey
             assert shared not in applied
         finally:
             await db.rollback()
+
+
+async def supervisor_write_after_caller_role_loss(user_store, monkeypatch, operation, *, remove_guard=False):
+    from fastapi import HTTPException
+
+    from app.api.v1 import agent_teams, external_agent_mail
+    from app.models.schemas import SupervisorBindingRequest
+    from app.services import supervisor_ownership, team_directors_service as users
+    from app.services.principal import Principal
+    from tests.users.test_users_api import seed_user
+
+    async with user_store.begin() as db:
+        target = await seed_user(db, "retained-supervisor-director", role="admin")
+        caller = await seed_user(db, "departing-supervisor-caller", role="member" if operation == "bind" else "admin")
+        team = await seed_directed_team(db, "Team with retained authority", target.id)
+        db.add(TeamDirector(preset_id=team, user_id=caller.id))
+        row = MailExternalActor(actor_key="role-loss-supervisor", display_name="Synthetic Supervisor",
+                                token_hash="synthetic-role-loss-digest", owner_user_id=target.id if operation == "bind" else None)
+        db.add(row)
+        await db.flush()
+        actor_id, target_id = row.id, target.id
+        prior_caller = Principal(caller.id, caller.role, "session", "api")
+        operator = Principal(target.id, "admin", "session", "api")
+
+    # Capture an authenticated caller from before a legitimate policy change.
+    async with user_store.begin() as db:
+        if operation == "bind":
+            await users.remove_director(db, operator, team, prior_caller.user_id)
+        else:
+            await users.update_user(db, operator, prior_caller.user_id, role="member", display_name=None)
+    request = SimpleNamespace(state=SimpleNamespace(route_authority_identity=prior_caller))
+
+    async with user_store() as db:
+        with monkeypatch.context() as patch:
+            if operation == "bind":
+                inert_write = AsyncMock()
+                patch.setattr(binding, "bind_supervisor", inert_write)
+                if remove_guard:
+                    active_director = supervisor_ownership.is_active_team_director
+
+                    async def waive_caller_check(db, preset_id, user_id):
+                        if user_id == prior_caller.user_id:
+                            return True
+                        return await active_director(db, preset_id, user_id)
+
+                    patch.setattr(supervisor_ownership, "is_active_team_director", waive_caller_check)
+                write = agent_teams.update_supervisor(team, SupervisorBindingRequest(actor_id=actor_id), request, db, None)
+            else:
+                inert_write = AsyncMock()
+                patch.setattr(supervisor_ownership.audit, "record_event", inert_write)
+                # Substitute the assignment row so the probe cannot persist owner changes.
+                patch.setattr(db, "get", AsyncMock(return_value=SimpleNamespace(
+                    id=actor_id, owner_user_id=None, browser_user_id=None, browser_admission=None,
+                )))
+                if remove_guard:
+                    patch.setattr(supervisor_ownership, "is_active_admin", AsyncMock(return_value=True))
+                write = external_agent_mail.assign_supervisor_owner(
+                    actor_id, external_agent_mail.SupervisorOwnerRequest(user_id=target_id), request, db,
+                )
+            refused = None
+            try:
+                await write
+            except HTTPException as exc:
+                refused = exc.status_code, exc.detail
+            if remove_guard and not inert_write.await_count:
+                pytest.fail("The fixture did not reach the inert write with the caller guard removed.")
+            return refused, inert_write.await_count
+
+
+@pytest.mark.parametrize(("operation", "code"), [("bind", "not_team_director"), ("assign", "admin_required")])
+async def test_supervisor_write_refuses_caller_who_lost_authority(user_store, signin_config, monkeypatch, operation, code):
+    refusal, writes = await supervisor_write_after_caller_role_loss(user_store, monkeypatch, operation)
+    assert refusal == (403, {"code": code})
+    assert writes == 0
+
+
+@pytest.mark.parametrize(("operation", "code"), [("bind", "not_team_director"), ("assign", "admin_required")])
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The write depends on the fresh caller-authority guard.")
+async def test_supervisor_caller_authority_guard_removal(user_store, signin_config, monkeypatch, operation, code):
+    refusal, writes = await supervisor_write_after_caller_role_loss(user_store, monkeypatch, operation, remove_guard=True)
+    assert refusal == (403, {"code": code})
+    assert writes == 0

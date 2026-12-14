@@ -390,7 +390,7 @@ async def update_supervisor(preset_id: int, request: SupervisorBindingRequest, h
                             db: AsyncSession = Depends(get_db),
                             write_context: dict | None = Depends(operator_write_context)):
     from app.services.agent_team_supervisor_service import bind_supervisor
-    from app.services.supervisor_ownership import SupervisorOwnershipError, check_bind_owner
+    from app.services.supervisor_ownership import SupervisorOwnershipError, check_bind_owner, is_active_team_director
     from app.services.team_directors_service import serialize_policy_write
 
     try:
@@ -405,6 +405,8 @@ async def update_supervisor(preset_id: int, request: SupervisorBindingRequest, h
             ))).one_or_none()
             if current is None:
                 raise ValueError("supervisor_team_missing")
+            if principal.credential == "session" and not await is_active_team_director(db, preset_id, principal.user_id):
+                raise HTTPException(status_code=403, detail={"code": "not_team_director"})
             if request.actor_id is not None and request.actor_id != current.supervisor_actor_id:
                 await check_bind_owner(db, request.actor_id, preset_id, principal)
         return await bind_supervisor(db, preset_id, actor_id=request.actor_id,
