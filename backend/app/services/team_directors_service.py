@@ -7,6 +7,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor, TeamDirector
+from app.services import access_revocation
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
 from app.services.supervisor_ownership import unbind_teams_no_longer_directed
@@ -236,6 +237,7 @@ async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
     await revoke_user_sessions(db, user.id, reason="bootstrap_unclaimed")
     await retire_stale_browser_actors(db, user.id, datetime.utcnow())
     await _record_change(db, principal, "Unclaimed bootstrap", user.id)
+    access_revocation.recheck_after_commit(db, user_id=user.id)
 
 
 async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
@@ -260,6 +262,8 @@ async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
     if changed is None:
         raise UserPolicyError(409, "bootstrap_user_fixed" if user.is_bootstrap else "last_admin")
     await _record_change(db, principal, "Updated", user_id)
+    if "role" in changes:
+        access_revocation.recheck_after_commit(db, user_id=user_id)
     return changed
 
 
@@ -307,6 +311,7 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
                                         recording_actor=derive_actor(actor_kind="operator", via=principal.via))
     for team_id in sorted(team_ids) or [None]:
         await _record_change(db, principal, "Removed", user_id, team_id)
+    access_revocation.recheck_after_commit(db, user_id=user_id)
 
 
 def _director_view(assignment: TeamDirector, display_name: str) -> dict:
@@ -368,3 +373,4 @@ async def remove_director(db: AsyncSession, principal: "Principal", preset_id: i
     await unbind_teams_no_longer_directed(db, user_id, reason="director_removed",
                                         recording_actor=derive_actor(actor_kind="operator", via=principal.via))
     await _record_change(db, principal, "Removed a Director assignment for", user_id, preset_id)
+    access_revocation.recheck_after_commit(db, user_id=user_id)
