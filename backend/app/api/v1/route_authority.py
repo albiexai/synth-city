@@ -415,6 +415,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "settings", allow_user_session=True,
         reason="A signed-in user can provision their own tab actor. Other registration uses settings authority.",
     ),
+    ("PUT", "/external/agent-mail/actors/{actor_id}/owner"): Authority(
+        "admin", reason="Assign a Supervisor actor to a user.",
+    ),
     ("POST", "/external/agent-mail/actors/{actor_id}/revoke"): Authority("admin"),
     ("POST", "/external/agent-mail/actors/{actor_id}/rotate"): Authority("admin"),
     ("POST", "/external/agent-mail/actors/{actor_id}/restore"): Authority("admin"),

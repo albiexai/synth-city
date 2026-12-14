@@ -1628,6 +1628,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         from app.services.user_bootstrap import ensure_bootstrap_admin
 
         await ensure_bootstrap_admin(conn)
+    if user_columns and preset_columns and external_actor_columns and await _sqlite_columns(conn, "team_directors"):
+        from app.services.supervisor_ownership import assign_owners_on_upgrade
+
+        await assign_owners_on_upgrade(conn)
     await conn.commit()
 
 
@@ -1641,6 +1645,7 @@ async def init_db() -> None:
     from app.services.github_merge_attempt_service import install_merge_attempt_coverage
     from app.services.github_rate_limit_history import install_rate_limit_history_coverage
     from app.services.instance_identity import install_factory_instance
+    from app.services.supervisor_ownership import assign_owners_on_upgrade
     from app.services.user_bootstrap import ensure_bootstrap_admin
     from app.upgrade_references import reference_startup, complete_reference_upgrade
 
@@ -1720,6 +1725,7 @@ async def init_db() -> None:
 
                 await reconcile_browser_actors_on_upgrade(conn)
                 await ensure_bootstrap_admin(conn)
+                await assign_owners_on_upgrade(conn)
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)

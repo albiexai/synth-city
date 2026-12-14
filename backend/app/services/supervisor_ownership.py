@@ -1,8 +1,11 @@
 """Ownership rules for external actors used as Supervisors."""
 
-from sqlalchemy import select
+from datetime import datetime
 
-from app.models.database import FactoryUser, MailExternalActor, TeamDirector
+from sqlalchemy import and_, distinct, exists, func, or_, select, text, update
+
+from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor, TeamDirector
+from app.services import factory_audit_service as audit
 from app.services.principal import Principal
 from app.services.user_sessions import signin_enabled
 
@@ -28,3 +31,78 @@ async def check_bind_owner(db, actor_id: int, preset_id: int, principal: Princip
     ))
     if director is None:
         raise SupervisorOwnershipError(403, "supervisor_owner_not_team_director")
+
+
+def unowned_supervisors():
+    actor = MailExternalActor
+    bound = exists().where(AgentTeamPreset.supervisor_actor_id == actor.id).correlate(actor)
+    return and_(actor.owner_user_id.is_(None), actor.browser_user_id.is_(None), actor.browser_admission.is_(None),
+                or_(actor.was_bound_as_supervisor, bound))
+
+
+async def _assignment_refusal(db, actor, user_id: int) -> str | None:
+    if actor.browser_user_id is not None or actor.browser_admission is not None:
+        return "browser_actor_not_assignable"
+    if actor.owner_user_id is not None and actor.owner_user_id != user_id:
+        return "actor_owned_by_other_user"
+    directs = exists().where(TeamDirector.preset_id == AgentTeamPreset.id, TeamDirector.user_id == user_id)
+    other_team = await db.scalar(select(AgentTeamPreset.id).where(
+        AgentTeamPreset.supervisor_actor_id == actor.id, ~directs,
+    ).limit(1))
+    if other_team is not None:
+        return "actor_bound_to_other_users_team"
+    return None
+
+
+async def assign_owner(db, actor_id: int, user_id: int) -> None:
+    from app.services.team_directors_service import serialize_policy_write
+
+    await serialize_policy_write(db)
+    owner = await db.scalar(select(FactoryUser.id).where(FactoryUser.id == user_id, FactoryUser.removed_at.is_(None)))
+    if owner is None:
+        raise SupervisorOwnershipError(404, "User not found")
+    actor = await db.get(MailExternalActor, actor_id, populate_existing=True, with_for_update=True)
+    if actor is None:
+        raise SupervisorOwnershipError(404, "supervisor_actor_missing")
+    refusal = await _assignment_refusal(db, actor, user_id)
+    if refusal is not None:
+        raise SupervisorOwnershipError(409, refusal)
+    if actor.owner_user_id == user_id:
+        return
+    actor.owner_user_id = user_id
+    await audit.record_event(db, event_kind="policy_change", source="supervisor_ownership.assignment",
+        occurred_at=datetime.utcnow(), actor=audit.derive_actor(actor_kind="operator"),
+        before_values={"supervisor_actor_id": actor_id, "owner_user_id": None},
+        after_values={"supervisor_actor_id": actor_id, "owner_user_id": user_id},
+        sanitized_reason="supervisor_owner_assigned")
+
+
+async def assign_owners_on_upgrade(conn) -> dict[str, int]:
+    """Claim the migration stamp and assign eligible actors in the same transaction."""
+    await conn.execute(text("CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
+                            "name VARCHAR PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"))
+    claimed = await conn.scalar(text(
+        "INSERT INTO deck_compat_migrations (name, applied_at) VALUES (:name, CURRENT_TIMESTAMP) "
+        "ON CONFLICT (name) DO NOTHING RETURNING name"
+    ), {"name": "v46_supervisor_owner_assignment"})
+    if claimed is None:
+        return {"assigned": 0}
+
+    user_ids = (await conn.scalars(select(FactoryUser.id).where(FactoryUser.removed_at.is_(None)).limit(2))).all()
+    actor = MailExternalActor
+    if len(user_ids) == 1:
+        statement = update(actor).where(unowned_supervisors()).values(owner_user_id=user_ids[0])
+    else:
+        active = select(TeamDirector.preset_id, TeamDirector.user_id).join(
+            FactoryUser, FactoryUser.id == TeamDirector.user_id,
+        ).where(FactoryUser.removed_at.is_(None)).subquery()
+        candidates = select(actor.id.label("actor_id"), func.min(active.c.user_id).label("owner_user_id")).join(
+            AgentTeamPreset, AgentTeamPreset.supervisor_actor_id == actor.id,
+        ).outerjoin(active, active.c.preset_id == AgentTeamPreset.id).where(unowned_supervisors()).group_by(
+            actor.id,
+        ).having(
+            func.count(distinct(active.c.user_id)) == 1, func.count(active.c.user_id) == func.count(),
+        ).subquery()
+        statement = update(actor).where(actor.id == candidates.c.actor_id).values(owner_user_id=candidates.c.owner_user_id)
+    result = await conn.execute(statement)
+    return {"assigned": result.rowcount}

@@ -2455,3 +2455,53 @@ async def test_supervisor_owner_column_is_nullable_indexed_and_preserves_old_row
                        for row in foreign_keys)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_user", [True, False])
+async def test_upgrade_assigns_only_unambiguous_supervisor_owners_and_runs_once(one_user):
+    from app.models.database import TeamDirector
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(FactoryUser.__table__.insert(), [
+                {"id": 1, "display_name": "Sole Director", "role": "admin", "is_bootstrap": True,
+                 "removed_at": None},
+                {"id": 2, "display_name": "Other Director", "role": "member", "is_bootstrap": False,
+                 "removed_at": datetime(2026, 12, 12) if one_user else None},
+            ])
+            actor_rows = [
+                (1, "shared", False, None, None), (2, "ambiguous", False, None, None),
+                (3, "historical", True, None, None), (4, "browser", True, 1, 0),
+                (5, "unused", False, None, None), (6, "uncovered-team", False, None, None),
+            ]
+            await conn.execute(MailExternalActor.__table__.insert(), [
+                {"id": actor_id, "actor_key": key, "display_name": key, "token_hash": "synthetic-digest",
+                 "was_bound_as_supervisor": historical, "browser_user_id": browser_user, "browser_admission": admission}
+                for actor_id, key, historical, browser_user, admission in actor_rows
+            ])
+            await conn.execute(AgentTeamPreset.__table__.insert(), [
+                {"id": team_id, "name": f"Fixture team {team_id}", "supervisor_actor_id": actor_id}
+                for team_id, actor_id in enumerate((1, 1, 2, 2, 6), 1)
+            ])
+            await conn.execute(TeamDirector.__table__.insert(), [
+                {"preset_id": team_id, "user_id": user_id}
+                for team_id, user_id in ((1, 1), (2, 1), (3, 1), (4, 2))
+            ])
+            await conn.commit()
+            await _run_sqlite_compat_migrations(conn)
+            owners = (await conn.execute(select(MailExternalActor.owner_user_id).order_by(MailExternalActor.id))).scalars().all()
+            expected = [1, 1, 1, None, None, 1] if one_user else [1, None, None, None, None, None]
+            assert owners == expected
+
+            await conn.execute(MailExternalActor.__table__.update().where(MailExternalActor.id == 1)
+                               .values(owner_user_id=None))
+            await conn.commit()
+            await _run_sqlite_compat_migrations(conn)
+            assert await conn.scalar(select(MailExternalActor.owner_user_id).where(MailExternalActor.id == 1)) is None
+            assert await conn.scalar(text("SELECT count(*) FROM deck_compat_migrations "
+                                          "WHERE name = 'v46_supervisor_owner_assignment'")) == 1
+    finally:
+        await engine.dispose()
