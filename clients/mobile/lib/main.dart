@@ -187,7 +187,12 @@ class _SynthMobileState extends State<SynthMobile> {
     final identity = await client.authMe(candidate);
     if (!mounted || current != selection) return;
     if (identity.instanceId == null || identity.instanceId != instanceId) {
-      throw FactoryIdentityMismatch();
+      // Start revocation with the rejected candidate, not the active session.
+      // A slow or unreachable issuer must not delay the mismatch screen.
+      unawaited(
+        client.signOut(candidate).onError<FactoryReadException>((_, _) {}),
+      );
+      throw const FactoryIdentityMismatch();
     }
     // Never persist an unverified session, even if the app dies mid-check.
     if (!restore) await sessions.write(candidate);

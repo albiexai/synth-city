@@ -73,14 +73,16 @@ final class _Challenge {
         : interval + const Duration(seconds: 5);
   }
 
-  void defer(FactoryResponse response, DateTime now) {
+  void defer(FactoryResponse? response, DateTime now) {
     var pause = Duration.zero;
-    if (response.statusCode == 429) {
+    if (response != null && response.statusCode == 429) {
       final limited = response.detailCode == 'too_many_signin_attempts';
       if (!limited) _slowDown();
       if (limited || response.retryAfter != null)
         pause = response.retryDelay(now);
-    } else if (response.body.isNotEmpty) {
+    } else if (response != null &&
+        response.statusCode == 202 &&
+        response.body.isNotEmpty) {
       // 202 alone means pending, even when the response body was lost.
       try {
         final progress = _json(response);
@@ -229,23 +231,25 @@ class _DeviceSignInState extends State<DeviceSignIn>
   Future<void> _poll(_Challenge challenge) async {
     challenge.nextPoll = null;
     _schedule();
+    FactoryResponse? response;
     try {
-      final response = await widget.client.postAuth(
+      response = await widget.client.postAuth(
         widget.origin,
         AuthPost.poll,
         body: {'handle': challenge.handle},
       );
-      if (_challenge != challenge) return;
-      final now = widget.client.now();
-      if (!now.isBefore(challenge.expiresAt)) {
-        _stop(_expired);
-        return;
-      }
-      switch (response.statusCode) {
-        case 202 || 429:
-          challenge.defer(response, now);
-          _schedule();
-        case 200:
+    } on FactoryReadException {
+      // No response: the controller can still accept this code on the next poll.
+    }
+    if (_challenge != challenge) return;
+    final now = widget.client.now();
+    if (!now.isBefore(challenge.expiresAt)) {
+      _stop(_expired);
+      return;
+    }
+    switch (response) {
+      case FactoryResponse(statusCode: 200):
+        try {
           if (_json(response) case {'session_token': final String token}) {
             final session = PhoneSession(widget.origin, token);
             if (VisibleRefresh.isVisible(context)) return _confirm(session);
@@ -254,21 +258,23 @@ class _DeviceSignInState extends State<DeviceSignIn>
           } else {
             _stop(_failed);
           }
-        case 410:
-          _stop(_expired);
-        case 400 when response.detailCode == 'github_state_invalid':
-          _stop(_expired);
-        case 403:
-          _stop(
-            response.detailCode == 'access_denied'
-                ? 'Sign-in was denied on GitHub.'
-                : 'Not allowed',
-          );
-        default:
+        } on FormatException {
           _stop(_failed);
-      }
-    } on Exception {
-      if (_challenge == challenge) _stop(_failed);
+        } on FactoryReadException {
+          _stop(_failed);
+        }
+      case FactoryResponse(statusCode: 410):
+      case FactoryResponse(statusCode: 400, detailCode: 'github_state_invalid'):
+        _stop(_expired);
+      case FactoryResponse(statusCode: 403):
+        _stop(
+          response.detailCode == 'access_denied'
+              ? 'Sign-in was denied on GitHub.'
+              : 'Not allowed',
+        );
+      default:
+        challenge.defer(response, now);
+        _schedule();
     }
   }
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -212,12 +213,70 @@ void main() {
     },
   );
 
+  for (final (label, failure) in [
+    ('502', () => _reply(502, '{"detail":"github_unavailable"}')),
+    ('503', () => _reply(503, '{"detail":"signin_misconfigured"}')),
+    ('network error', () => throw const SocketException('offline')),
+  ]) {
+    testWidgets('$label keeps the same code and interval until approval', (
+      t,
+    ) async {
+      final transport = DeviceTransport(poll: failure);
+      var approvals = 0;
+      await _show(
+        t,
+        transport,
+        onSession: (session) async {
+          expect(session.origin, deviceOrigin);
+          approvals++;
+        },
+      );
+      await _tap(t, 'Sign in');
+      await _advance(t, 5);
+      expect(find.text(fakeCode), findsOneWidget);
+      transport.poll = _approved;
+      await _advance(t, 4);
+      expect(transport.polls, 1);
+      await _advance(t, 1);
+      expect(transport.polls, 2);
+      expect(transport.starts, 1);
+      expect(transport.valid, isTrue);
+      expect(approvals, 1);
+    });
+  }
+
+  testWidgets(
+    'transient failures preserve slow-down and cannot extend expiry',
+    (t) async {
+      final transport = DeviceTransport(
+        start: () => deviceStart({'expires_in': 24}),
+        poll: () => _reply(202, '{"status":"slow_down","interval_seconds":9}'),
+      );
+      await _show(t, transport);
+      await _tap(t, 'Sign in');
+      await _advance(t, 5);
+      transport.poll = () => throw const SocketException('offline');
+      await _advance(t, 9);
+      expect(transport.polls, 2);
+      expect(find.text(fakeCode), findsOneWidget);
+      transport.poll = () => const FactoryResponse(502, []);
+      await _advance(t, 8);
+      expect(transport.polls, 2);
+      await _advance(t, 1);
+      expect(transport.polls, 3);
+      await _advance(t, 1);
+      expect(find.textContaining('The code expired'), findsOneWidget);
+      expect(find.text(fakeCode), findsNothing);
+      await _advance(t, 60);
+      expect(transport.polls, 3);
+    },
+  );
+
   for (final (status, detail, message) in [
     (410, 'expired_token', 'The code expired'),
     (400, 'github_state_invalid', 'The code expired'),
     (403, 'access_denied', 'Sign-in was denied on GitHub'),
     (403, 'not_admitted', 'Not allowed'),
-    (503, 'signin_misconfigured', 'Could not complete sign-in'),
   ]) {
     testWidgets('$detail discards the code and requires a fresh tap', (
       t,
