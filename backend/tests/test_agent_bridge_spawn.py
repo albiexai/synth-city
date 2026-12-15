@@ -815,3 +815,57 @@ def test_supervisor_spawn_only_accepts_a_session_id_in_extra_env(tmp_path, monke
     with pytest.raises(ValueError, match="only a session ID"):
         spawn.spawn_session("codex-cli", options, session_name="synth-supervisor-1-2", supervisor=True,
                             extra_env={"UNRECOGNIZED": "fixture"})
+
+
+@pytest.mark.parametrize(
+    ("name", "provider_id", "mode"),
+    [
+        pytest.param(None, "codex-cli", "plain", id="explicit-name-required"),
+        pytest.param("synth-supervisor-7-8", "fixture-provider", "plain", id="provider-restricted"),
+        pytest.param("synth-supervisor-7-8", "codex-cli", "worktree", id="plain-mode-required"),
+    ],
+)
+def test_managed_spawn_rejects_each_invalid_shape_before_tmux(monkeypatch, tmp_path, name, provider_id, mode):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    provider = SimpleNamespace(
+        id=provider_id, display_name="Fixture",
+        build_spawn_command=lambda _: ["synthetic-harness"], build_spawn_env=lambda _: {},
+    )
+    monkeypatch.setattr(spawn, "get_provider", lambda _: provider)
+    # Exercise the explicit-name check independently of the prefix check.
+    monkeypatch.setattr(spawn, "_session_name_for", lambda _: "synth-supervisor-7-8")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An invalid managed launch reached tmux")
+
+    monkeypatch.setattr(spawn.subprocess, "run", unexpected)
+    options = SpawnCommandOptions(directory=str(tmp_path), mode=mode)
+    with pytest.raises(ValueError, match="requires an explicit name and a supported plain launch"):
+        spawn.spawn_session(provider_id, options, session_name=name, supervisor=True)
+
+
+def test_managed_kill_uses_an_exact_name(monkeypatch):
+    from app.services.agent_bridge import spawn
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    assert spawn.kill_session("synth-supervisor-7-8", supervisor=True) == {"killed": True}
+    assert calls == [["tmux", "--supervisor-server", "kill-session", "-t", "=synth-supervisor-7-8"]]
+
+
+def test_managed_kill_refuses_a_name_outside_its_namespace(monkeypatch):
+    from app.services.agent_bridge import spawn
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A non-Supervisor name reached tmux")
+
+    monkeypatch.setattr(spawn.subprocess, "run", unexpected)
+    with pytest.raises(ValueError, match="managed Supervisor name is required"):
+        spawn.kill_session("ordinary-fixture", supervisor=True)

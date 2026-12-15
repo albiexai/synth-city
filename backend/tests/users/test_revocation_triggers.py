@@ -303,6 +303,8 @@ async def attachment_principal(db, kind, monkeypatch):
 ])
 async def test_attachment_ticket_checks_current_authority(user_store, signin_config, monkeypatch, kind, remove_guard):
     target = "fixture:0.0"
+    monkeypatch.setattr(access_revocation.terminal_access, "_resolve_legacy_session",
+                        lambda requested: "fixture" if requested == target else None)
     store = TerminalTokenStore()
     monkeypatch.setattr(agent_bridge, "_terminal_tokens", store)
     request = Request({"type": "http", "headers": []})

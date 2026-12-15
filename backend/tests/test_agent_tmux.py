@@ -6,6 +6,8 @@ executed and no tmux server is started.
 import importlib.machinery
 import importlib.util
 import os
+import stat
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -328,3 +330,78 @@ def test_supervisor_selector_refuses_socket_overrides(monkeypatch):
     module, calls = _load(monkeypatch)
     assert module.main(["--supervisor-server", "-L", "fixture", "list-panes"]) != 0
     assert calls == []
+
+
+def test_unstubbed_bridge_tmux_is_blocked_before_starting_a_process(monkeypatch):
+    from app.services.agent_bridge import discovery, spawn, terminal_access
+
+    def reached_process(*args, **kwargs):
+        raise AssertionError("The test reached the real subprocess boundary")
+
+    monkeypatch.setattr(subprocess, "run", reached_process)
+    assert discovery.discover_agent_sessions() == []
+    assert discovery.capture_pane_preview("fixture:0.0") == ""
+    with pytest.raises(pytest.fail.Exception, match="Unstubbed bridge tmux subprocess"):
+        terminal_access._resolve_legacy_session("fixture:0.0")
+    with pytest.raises(pytest.fail.Exception, match="Unstubbed bridge tmux subprocess"):
+        spawn.kill_session("fixture")
+
+
+def test_supervisor_selector_refuses_a_symlink_even_to_a_different_path(monkeypatch, tmp_path):
+    module, calls = _load(monkeypatch)
+    ordinary = tmp_path / "ordinary.sock"
+    other = tmp_path / "other.sock"
+    supervisor = tmp_path / "supervisor.sock"
+    supervisor.symlink_to(other)
+    monkeypatch.setattr(module, "LIVE_SOCKET", str(ordinary))
+    monkeypatch.setattr(module, "SUPERVISOR_SOCKET", str(supervisor))
+    monkeypatch.setattr(module, "sanitized_env", lambda: {})
+
+    assert module.main(["--supervisor-server", "list-panes"]) == 1
+    assert calls == []
+
+
+def test_supervisor_selector_refuses_a_path_resolving_to_the_ordinary_socket(monkeypatch, tmp_path):
+    module, calls = _load(monkeypatch)
+    ordinary = str(tmp_path / "ordinary.sock")
+    supervisor = str(tmp_path / "supervisor.sock")
+    monkeypatch.setattr(module, "LIVE_SOCKET", ordinary)
+    monkeypatch.setattr(module, "SUPERVISOR_SOCKET", supervisor)
+    monkeypatch.setattr(module, "sanitized_env", lambda: {})
+    realpath = os.path.realpath
+
+    def resolve(path, *args, **kwargs):
+        return ordinary if path == supervisor else realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os.path, "realpath", resolve)
+
+    assert module.main(["--supervisor-server", "list-panes"]) == 1
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "foreign_owner", "expected_code"),
+    [
+        pytest.param(stat.S_IFREG, False, 1, id="ordinary-file"),
+        pytest.param(stat.S_IFSOCK, True, 1, id="foreign-owner"),
+        pytest.param(stat.S_IFSOCK, False, 0, id="owned-socket"),
+    ],
+)
+def test_supervisor_socket_probe_reports_only_an_owned_socket(
+    monkeypatch, tmp_path, capsys, mode, foreign_owner, expected_code,
+):
+    module, calls = _load(monkeypatch)
+    supervisor = str(tmp_path / "supervisor.sock")
+    monkeypatch.setattr(module, "LIVE_SOCKET", str(tmp_path / "ordinary.sock"))
+    monkeypatch.setattr(module, "SUPERVISOR_SOCKET", supervisor)
+    real_stat = os.stat
+    fake_socket = SimpleNamespace(st_mode=mode | 0o600, st_uid=os.geteuid() + int(foreign_owner))
+
+    def observe(path, *args, **kwargs):
+        return fake_socket if path == supervisor else real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "stat", observe)
+
+    assert module.main(["--supervisor-server", "--probe-socket-state"]) == expected_code
+    assert calls == []
+    assert capsys.readouterr().out == ("present\n" if expected_code == 0 else "")

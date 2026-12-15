@@ -201,6 +201,8 @@ async def bound_attachment(request, client, db, monkeypatch):
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
     monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    target_names = {"snazzyemail:0.0": "snazzyemail", "other:0.0": "other"}
+    monkeypatch.setattr("app.services.agent_bridge.terminal_access._resolve_legacy_session", target_names.get)
     operator = {"X-Synth-City-Operator-Token": settings.operator_token}
     upload = await client.post(
         "/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments",
