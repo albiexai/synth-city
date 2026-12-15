@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- The release workflow checks the Android version and prepares a signed APK with its checksum and certificate fingerprint. [#2332](https://github.com/albiexai/synth-city/issues/2332)
-
 ## [4.5.0] - 2026-12-13
 
 Albiex Synth City 4.5.0 lets more than one person use a factory. People sign in with GitHub, each has a role, and each team has its own Directors. It also adds installation health, so a factory can check its own setup and show how to fix what is wrong.
