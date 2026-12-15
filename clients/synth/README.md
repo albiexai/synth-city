@@ -8,6 +8,26 @@
 - A running Albiex Synth City controller (defaults to `http://127.0.0.1:8000`)
 - Optional: local GitHub credentials (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`) if you want `i` to read private GitHub issues
 
+## Install a release build
+
+Each GitHub release attaches static binaries, so you do not need Go. The assets are `synth-linux-amd64`, `synth-linux-arm64`, `synth-darwin-amd64`, `synth-darwin-arm64` and one checksum file, `synth-SHA256SUMS`.
+
+Download the binary for your system and `synth-SHA256SUMS` from the release page, then check the binary before you run it:
+
+```bash
+# Linux (use your binary's name)
+grep synth-linux-amd64 synth-SHA256SUMS | sha256sum -c -
+# macOS (use your binary's name)
+grep synth-darwin-arm64 synth-SHA256SUMS | shasum -a 256 -c -
+
+chmod +x synth-linux-amd64    # use your binary's name
+./synth-linux-amd64 --version
+```
+
+The `grep` keeps only the line for your own binary, so the check does not ask for the files you did not download. The check command ends with a failure status, and prints `FAILED`, if the binary does not match. Run the binary only when it prints `OK`.
+
+`--version` prints `synth` and the release version on its first line, for example `synth 4.6.0`.
+
 ## Build and test
 
 From `clients/synth/`:
@@ -21,7 +41,7 @@ Optional overrides and local release artifacts:
 
 ```bash
 make build OUT=/usr/local/bin VERSION=4.4.4
-make release    # builds dist/synth-linux-amd64, dist/synth-linux-arm64, and dist/SHA256SUMS locally
+make release    # builds dist/synth-{linux,darwin}-{amd64,arm64} and dist/SHA256SUMS locally
 ```
 
 `make release` writes binaries and `SHA256SUMS` locally; it does not tag or publish releases.
