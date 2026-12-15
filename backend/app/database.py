@@ -1422,6 +1422,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "ALTER TABLE github_work_items ADD COLUMN continuation_nudged_at DATETIME"
             )
         )
+    if work_item_columns and "recovery_escalated_at" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN recovery_escalated_at DATETIME"))
     for column, definition in (
         ("effort_estimate_minutes", "INTEGER"),
         ("effort_limit_minutes", "INTEGER"),
@@ -1705,6 +1707,9 @@ async def init_db() -> None:
             await conn.run_sync(Base.metadata.create_all)
             await install_factory_instance(conn)
             if conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"
+                ))
                 await _repair_open_findings_index(conn)
                 client_constraint = await conn.scalar(text(
                     "SELECT pg_get_constraintdef(oid) FROM pg_constraint "

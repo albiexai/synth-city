@@ -473,8 +473,9 @@ async def end_submitted_revision(db, item, *, review_id, leader_member_id, dispa
         .values(status='superseded', completed_at=datetime.utcnow()).execution_options(synchronize_session=False))
     stopped = update(GithubWorkItem).where(GithubWorkItem.id == item.id).values(ack_received_at=None)
     if capped:
+        now = datetime.utcnow()
         stopped = stopped.values(dispatch_status='escalated', escalation_reason='amendment_budget_exhausted',
-            updated_at=datetime.utcnow(),
+            updated_at=now, recovery_escalated_at=now,
             status_note='The Leader settled changes required after the attempt reached an amendment limit. '
                         'The owner can request a bounded continuation within the remaining budgets.')
         context.update(dispatch_status='escalated', escalation_reason='amendment_budget_exhausted')

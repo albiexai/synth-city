@@ -258,6 +258,7 @@ async def integration_outcome(preset_id: int, item_id: int, request: Integration
         )
         if request.outcome=="needs_coordination":
             claim=claim.values(dispatch_status="escalated",escalation_reason="integration_update_conflict",
+                recovery_escalated_at=datetime.now(timezone.utc).replace(tzinfo=None),
                 status_note="The accepted integration update needs coordination. Preserve the owner, commits, conflicts, approval and finite budgets.")
         else:
             claim=claim.values(updated_at=GithubWorkItem.updated_at)

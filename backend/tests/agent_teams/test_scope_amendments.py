@@ -1269,6 +1269,8 @@ async def test_third_amendment_settlement_opens_the_normal_continuation_route(db
     await db.refresh(fact)
     assert a.item.dispatch_status == "escalated"
     assert a.item.escalation_reason == "amendment_budget_exhausted"
+    escalation_at = a.item.recovery_escalated_at
+    assert escalation_at is not None
     assert a.item.active_scope_revision == 3 and a.item.ack_received_at is None
     assert a.revision.status == "superseded" and fact.status == "consumed"
     assert before == (a.item.dispatch_nonce, a.item.pr_number, a.item.approval_round_count,
@@ -1277,6 +1279,8 @@ async def test_third_amendment_settlement_opens_the_normal_continuation_route(db
     settled_at = a.revision.completed_at
     replay = await end_submitted_revision(db, a.item, **decision)
     assert replay.id == a.revision.id and replay.completed_at == settled_at
+    await db.refresh(a.item)
+    assert a.item.recovery_escalated_at == escalation_at
     with pytest.raises(GithubApprovalError, match="current_leader_and_review_required"):
         await end_submitted_revision(db, a.item, **{**decision, "reason": "A different disposition"})
 

@@ -3681,6 +3681,7 @@ class GithubApprovalService:
             .values(
                 dispatch_status="escalated",
                 escalation_reason=new_escalation_reason,
+                recovery_escalated_at=now,
                 status_note=(
                     f"Continuation revision {revision.revision} was cancelled by "
                     f"the operator. {next_step_note} Reason: {canonical_reason}"
