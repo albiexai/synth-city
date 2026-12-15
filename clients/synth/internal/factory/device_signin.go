@@ -103,6 +103,9 @@ func (c *Client) BeginSignIn(ctx context.Context) (Challenge, error) {
 	if ch.instance == "" {
 		return Challenge{}, ErrSignInOff
 	}
+	if c.expectedID != "" && ch.instance != c.expectedID {
+		return Challenge{}, ErrWrongFactory
+	}
 	raw, _, err = c.postJSON(ctx, "/api/v1/auth/github/device/start", map[string]string{"client": "device"}, false)
 	if err != nil {
 		return Challenge{}, err
@@ -250,13 +253,14 @@ func (c *Client) readIdentity(ctx context.Context, session string) (Identity, st
 		return Identity{}, "", err
 	}
 	var id Identity
-	var instance string
+	var instance, factoryName string
 	err = guard("identity", func() {
 		me, ok := decodeObject(raw)
 		if !ok {
 			reject()
 		}
 		id.Name = Plain(strings.TrimSpace(requiredString(me["display_name"])))
+		factoryName, _ = me["factory_name"].(string)
 		id.Role = requiredString(me["role"])
 		if id.Name == "" || (id.Role != "admin" && id.Role != "member") {
 			reject()
@@ -268,6 +272,12 @@ func (c *Client) readIdentity(ctx context.Context, session string) (Identity, st
 			reject()
 		}
 	})
+	if err == nil && c.expectedID != "" {
+		if instance != c.expectedID {
+			return Identity{}, "", ErrWrongFactory
+		}
+		c.rememberName(Plain(strings.TrimSpace(factoryName)))
+	}
 	return id, instance, err
 }
 

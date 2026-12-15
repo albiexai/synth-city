@@ -640,6 +640,7 @@ func helpRows(s screen, p ink) []string {
 	bind("y", "Copy GitHub issue URL to clipboard")
 	bind("P", "Open the pull request in browser")
 	if !s.Follow {
+		bind("F", "Open Factories to add, switch or remove")
 		bind("n", "Open Needs you for the current team filter")
 		bind("S", "Observe the team's Supervisor (read-only)")
 		bind("I", "Sign in with GitHub")

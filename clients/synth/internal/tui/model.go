@@ -132,6 +132,7 @@ type model struct {
 	query                factory.Query
 	allTime              bool
 	follow, frozen, help bool
+	switchFactory        bool
 	feedHidden           bool
 	picker               *teamPicker
 	issue                *issueReader
@@ -483,6 +484,11 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		return nil
 	}
 	switch key {
+	case "F":
+		if !m.follow && m.inspect == nil {
+			m.switchFactory = true
+			return m.key("q", now)
+		}
 	case "I":
 		return m.openSignIn(now)
 	case "O":
@@ -717,7 +723,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		k := msg.String()
 		cmd = m.key(k, now)
-		if k == "q" || k == "ctrl+c" {
+		if k == "q" || k == "ctrl+c" || m.switchFactory {
 			return m, cmd
 		}
 	case issueLinkNotice:

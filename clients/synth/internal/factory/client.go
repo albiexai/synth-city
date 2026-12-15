@@ -35,6 +35,7 @@ type Client struct {
 	http       *http.Client
 	credential credentialSource
 	sessions   SessionStore
+	expectedID string // Set only on a selection from the factory list.
 
 	mu         sync.Mutex
 	signinOn   bool // the controller said sign-in is on; kept for the life of the client

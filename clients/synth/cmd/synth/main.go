@@ -35,7 +35,8 @@ Sign in uses GitHub's device flow: open the address it prints and enter the code
 $XDG_CONFIG_HOME/synth/sessions.json (default ~/.config/synth/sessions.json), for this controller only.
 With sign-in on, the operator token is never sent. On the workboard, press I to sign in and O to sign out.
 
-Without a command, open the live workboard. A terminal is required for watch.
+With saved factories, synth opens Factories unless you give --server.
+Press F on the workboard to add, switch or remove factories. Watch requires a terminal.
 Work list returns one page; pass its next cursor with the same filters to continue.
 Work show and watch work take a Factory work item ID, not a GitHub issue number.
 On the workboard, press / and enter a GitHub issue number to search across pages within your filters.
@@ -72,6 +73,7 @@ type options struct {
 	interval                             time.Duration
 	command                              string
 	json, version, help                  bool
+	explicitServer                       bool
 }
 
 func parse(args []string) (options, error) {
@@ -130,6 +132,8 @@ func parse(args []string) (options, error) {
 	var invalid error
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "server":
+			o.explicitServer = true
 		case "team", "category", "attention":
 			if !filters {
 				invalid = fmt.Errorf("--%s is a list filter", f.Name)
@@ -211,11 +215,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if !ok || !term.IsTerminal(int(f.Fd())) || !term.IsTerminal(int(os.Stdin.Fd())) {
 			return errors.New("watch needs an interactive terminal; use synth work list --json for a snapshot")
 		}
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		p := tea.NewProgram(tui.New(ctx, c, q, o.id, o.interval, o.serverName, version), tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithAltScreen())
-		_, err := p.Run()
-		return err
+		return tui.Watch(ctx, c, q, o.id, o.interval, o.serverName, version, o.explicitServer,
+			tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithAltScreen())
 	case "list":
 		page, err := c.List(ctx, q)
 		if err = checkVersion(err); err != nil {
