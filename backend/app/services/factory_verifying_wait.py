@@ -135,11 +135,17 @@ def _role(value) -> str:
 
 
 def _join(revision: str, head: str) -> str:
-    """The revision-review reading and the head-review reading of the same head."""
+    """The revision-review reading and the head-review reading of the same head.
+
+    An acceptance of an earlier head is history: current evidence replaces it. A settled revision review ("accepted" or
+    "not_current") counts only when no head review exists at this head, as the acceptance gate reads it.
+    """
     if revision == "none" or revision == head:
         return head
-    if head == "none":
+    if head in ("none", "earlier_head"):
         return revision
+    if revision in ("accepted", "not_current") and head in ("accepted", "not_current", "negative", "unclear"):
+        return head
     return "unsettled" if {revision, head} == {"unsettled", "accepted"} else "unclear"
 
 
@@ -260,7 +266,8 @@ async def load_verifying_facts(db, rows, now: datetime) -> dict[int, VerifyingFa
                 readings.add("unsettled")
             elif (r.review_status == "consumed" and r.review_verdict == "accepted" and r.settled_by is not None
                     and r.rev_status == "completed" and r.completed_at is not None):
-                readings.add("accepted")
+                # The gate needs a fresh eligible acceptance: a settled review of a verifier who can no longer act is stale.
+                readings.add("accepted" if eligible(r.reviewer_member_id, item, scope, team) else "not_current")
             elif r.review_status == "active" and r.review_verdict == "changes_required" and r.rev_status == "submitted":
                 # Only the reviewer the watch binds can dispose of it; any other reviewer's negative is not the owner's step.
                 readings.add("negative" if bound is not None and r.reviewer_member_id == bound
