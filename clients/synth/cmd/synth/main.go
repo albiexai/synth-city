@@ -53,7 +53,7 @@ Private issues use your local GitHub credentials, not the controller's Director 
   --server-name  machine name to show in watch (use for SSH-forwarded ports)
   --category     all, open, attention, review, active, queued, waiting, split, finished, unknown
   --json         original versioned Factory response on stdout; errors on stderr
-  --version      print the client version
+  --version      print the TUI version and last known controller version offline
   --help         show this help
 
 Workboard: ↑/↓ select · Enter details · d hide/recall · Esc back · a latest attention · c category
@@ -170,12 +170,21 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		_, err = io.WriteString(out, help)
 		return err
 	}
-	if o.version {
-		_, err = fmt.Fprintln(out, "synth", version)
-		return err
-	}
 	c, err := factory.New(o.server)
 	if err != nil {
+		return err
+	}
+	if o.version {
+		_, err = fmt.Fprintf(out, "synth %s\nController (last seen): %s\nController support: %s\n", version, c.LastVersion(), (factory.Versions{TUI: version}).Supported())
+		return err
+	}
+	checkVersion := func(err error) error {
+		if err == nil || errors.Is(err, factory.ErrSchema) {
+			v := c.CheckVersions(ctx, version)
+			if warning := v.Warning(); err != nil && warning != "" {
+				return errors.New(warning)
+			}
+		}
 		return err
 	}
 	q := factory.Query{Team: o.team, Category: o.category, Cursor: o.cursor}
@@ -187,12 +196,12 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		p := tea.NewProgram(tui.New(ctx, c, q, o.id, o.interval, o.serverName), tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithAltScreen())
+		p := tea.NewProgram(tui.New(ctx, c, q, o.id, o.interval, o.serverName, version), tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithAltScreen())
 		_, err := p.Run()
 		return err
 	case "list":
 		page, err := c.List(ctx, q)
-		if err != nil {
+		if err = checkVersion(err); err != nil {
 			return err
 		}
 		if o.json {
@@ -218,7 +227,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	default:
 		d, err := c.Show(ctx, o.id)
-		if err != nil {
+		if err = checkVersion(err); err != nil {
 			return err
 		}
 		if o.json {

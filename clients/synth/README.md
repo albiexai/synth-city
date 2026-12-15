@@ -56,8 +56,16 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 | `--cursor TOKEN` | `work list` | none | Pagination cursor from the previous page (pass with the same filters) |
 | `--interval DURATION` | `watch`, `watch work` | `5s` | Polling interval (minimum `1s`) |
 | `--json` | `work list`, `work show` | `false` | Write raw versioned Factory JSON to stdout (errors go to stderr) |
-| `--version` | all | — | Print the client version |
+| `--version` | all | — | Print the TUI version, the last known controller version and the supported range offline |
 | `--help`, `-h` | all | — | Show usage and keybindings |
+
+### Controller versions
+
+Press `?` in watch to see both versions. A release supports its own minor version and the previous minor version within the same major version. For example, TUI 4.6 supports controllers 4.5 and 4.6. A warning tells you which component to update. With a `dev` build, the check is advisory only.
+
+Watch checks `/health` at startup. Work list and show also check after a successful read or a schema error. With a stored session, the client can also read `controller_version` from `/api/v1/auth/me` if needed. If the controller omits its version, watch shows **Unknown** and makes no compatibility claim.
+
+`synth --server URL --version` reads the last known version for that server from the user cache. The cache keeps only the version label per server. Live warnings never use cached versions.
 
 ## Interactive keyboard shortcuts
 
