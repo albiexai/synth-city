@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import require_route_authority, route_principal
+from app.config import settings
 from app.database import get_db
 from app.models.database import FactoryUser, UserSession
 from app.services.instance_identity import configured_factory_name, read_factory_instance_id
@@ -47,6 +48,8 @@ class UserIdentity(BaseModel):
 class AuthenticatedFactoryIdentity(UserIdentity):
     instance_id: UUID4
     factory_name: str | None
+    # #2402: signed-in clients compare their version with this one; the public /health omits it with sign-in on.
+    controller_version: str
 
 
 class AuthStatus(BaseModel):
@@ -98,6 +101,7 @@ async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactor
         **identity.model_dump(),
         instance_id=await read_factory_instance_id(db),
         factory_name=configured_factory_name(),
+        controller_version=settings.app_version,
     )
 
 
