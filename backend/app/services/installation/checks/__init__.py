@@ -32,7 +32,7 @@ EXPECTED_CHECK_IDS: frozenset[str] = frozenset({
     "github.agent_token_rights",
     "harness.binary", "harness.login", "harness.agent_mail", "harness.codex_login_expiry",
     "scope.ready_label", "scope.lane_labels", "scope.auto_merge_requirements", "scope.supervisor_bound",
-    "scope.first_campaign_caution", "scope.usable_workspace",
+    "scope.first_campaign_caution", "scope.usable_workspace", "scope.workspace_group_write",
     "teams.workspaces", "teams.members_registered", "teams.supervisor_checkin",
     "users.first_admin", "users.every_team_has_director", "signin.configured", "signin.allowlist",
 })

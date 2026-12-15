@@ -72,7 +72,7 @@ bash scripts/synth-city doctor --scope N
 
 - `scripts/synth-city doctor` switches into `<install_root>/backend` and runs `backend/venv/bin/python -m app.cli.doctor`, so `backend/.env` is loaded even when you invoke the script from another working directory.
 - It opens its own **read-only** database connection from `database_url` (SQLite URI `mode=ro` plus `PRAGMA query_only = ON`, or `SET TRANSACTION READ ONLY` on non-SQLite databases). It never creates or modifies the database file.
-- It checks that every expected check ID in `EXPECTED_CHECK_IDS` (42 checks) is registered, runs all checks applicable to the active layout mode concurrently, and prints every result.
+- It checks that every expected check ID in `EXPECTED_CHECK_IDS` (43 checks) is registered, runs all checks applicable to the active layout mode concurrently, and prints every result.
 - `--scope N` (integer `>= 1`) keeps all shared/unscoped checks and filters scope-bound checks (`subject` starting with `scope:`) to `scope:N`. It also appends an `Activation readiness (display only)` section listing `Would block` and `Warnings`, and loads that scope's saved warning acknowledgements from the same read-only connection (if they cannot be read, warnings show as not acknowledged), so `readiness.warnings[]` agrees with `activation-readiness`.
 
 ### Output format
@@ -288,7 +288,7 @@ When `cache_state` is not `fresh`, a status line appears: `Installation check re
 
 ## Check catalogue
 
-All 42 checks registered in `EXPECTED_CHECK_IDS` are listed below with their exact IDs, modes, severities, subjects, emitted messages, evidence keys, and fixes.
+All 43 checks registered in `EXPECTED_CHECK_IDS` are listed below with their exact IDs, modes, severities, subjects, emitted messages, evidence keys, and fixes.
 
 ### Machine checks
 
@@ -388,7 +388,7 @@ In Dedicated mode, checks never read the controller's own home directory: they s
 
 #### Scopes (card: **Repositories and GitHub**)
 
-Runs once per enabled `TeamGithubScope` (`subject`: `scope:<id>`).
+Runs once per enabled `TeamGithubScope` (`subject`: `scope:<id>`), except `scope.workspace_group_write`, which runs once per enabled dispatch workspace of an enabled scope (`subject`: `workspace:<id>`; `doctor --scope` does not filter it).
 
 | Check ID | Modes / Severity | What it checks & why it matters | Exact messages (`state`: message) & evidence | Fix |
 | --- | --- | --- | --- | --- |
@@ -398,6 +398,7 @@ Runs once per enabled `TeamGithubScope` (`subject`: `scope:<id>`).
 | `scope.supervisor_bound` | Both · `recommended` | Warns if the scope's team has `autonomy_enabled = true` with no Supervisor bound (`supervisor_actor_id` is `null`). Mapped to readiness `warnings`. | `pass`: `A Supervisor is bound, or autonomy is off`<br>`warn`: `No Supervisor is bound to a team with autonomy on` | `info`: `Bind a Supervisor to the team on the Teams page.` |
 | `scope.first_campaign_caution` | Both · `recommended` | Warns if the scope has no previously merged work item yet and either `merge_policy == "auto"` or `max_auto_merges_per_day > 10`. Mapped to readiness `warnings`. | `pass`: `No first-campaign merge risk`<br>`warn`: `Auto merge or a high daily cap on the team's first campaign` (`merge_policy`, `max_auto_merges_per_day`) | `info`: `Start with human merges and a daily cap of 10 or less.` |
 | `scope.usable_workspace` | Both · `required` | Reads workspace readiness for the scope and requires at least one workspace in state `free` or `leased`. Mapped to readiness `would_block`. | `pass`: `The scope has a usable dispatch workspace` (`usable`)<br>`fail`: `The scope has no usable dispatch workspace` (`reasons`, defaulting to `no_workspace`) | `action` (`refresh_checks`): `Add or repair a dispatch workspace for the scope, then refresh installation checks.` |
+| `scope.workspace_group_write` | `dedicated` · `recommended` | Read-only. Walks each enabled dispatch workspace without following symbolic links, skipping every entry named `.git` (folder or worktree file) at any depth, and counts entries the shared group cannot write: an entry not in `shared_group`, without group write, or a folder without group search. Workspace resets run as the controller and need that access. At most 100,000 entries are checked per workspace; a folder that cannot be listed is not read. Neither a reached limit nor an unread folder gives `pass`. Not mapped to readiness. | `pass`: `The shared group can write every workspace entry`<br>`warn`: `A dispatch workspace has entries the shared group cannot write` (`entries`), or with `; counting stopped at the entry limit` appended when the limit is reached (`entries` is then a lower bound)<br>`unknown`: `Counting stopped at the entry limit before the whole workspace was checked`<br>`unknown`: `Part of the dispatch workspace could not be read` (`unread`)<br>`unknown`: `The dispatch workspace could not be read` (missing or not a folder)<br>`unknown`: `The shared group could not be read` (one result, no subject)<br>Evidence on workspace results: `path`, `scope_id`, `checked`, and when applicable `unread`, `limit_reached`, `limit`. | `info`: `A workspace reset restores group access to files the agent user owns; other entries need an administrator.` |
 
 #### Teams (card: **Teams**)
 
