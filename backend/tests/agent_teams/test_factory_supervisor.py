@@ -12,10 +12,9 @@ from sqlalchemy.sql import Select, Update
 
 from app.database import _backfill_supervisor_binding_source
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, MailExternalActor, TeamDirector
-from app.services import factory_supervisor, team_directors_service
+from app.services import agent_team_supervisor_service, factory_supervisor, team_directors_service
 from app.services.factory_audit_service import derive_actor
 from app.services.principal import Principal
-from app.services.team_directors_service import UserPolicyError
 from tests.agent_teams.test_agent_team_supervisor import make_actor
 from tests.test_test_instance import startup_calls as startup_calls
 from tests.users.test_read_authority import read_client as read_client
@@ -251,54 +250,73 @@ async def test_sync_rechecks_factory_admin_role(read_client, user_store, monkeyp
 
 @pytest.mark.parametrize("guard", ("caller-admin", "owner-admin", "initial-version"))
 @pytest.mark.parametrize("guard_removed", [False, _removed_guard("eligibility-or-version", True)])
-async def test_registration_rechecks_authority_and_initial_version(user_store, monkeypatch, guard, guard_removed):
-    admin, other, member, actor, _, _, _ = await setup_factory(user_store)
+async def test_registration_rechecks_authority_and_initial_version(read_client, user_store, monkeypatch,
+                                                                     guard, guard_removed):
+    admin, _, member, actor, headers, _, _ = await setup_factory(user_store)
     actor_id, expected_version, expected = None, 0, (403, "admin_required")
-    principal = Principal(member, "admin", "session", "api")  # Authenticated before demotion.
+    if guard == "caller-admin":
+        policy_lock = factory_supervisor.serialize_policy_write
+
+        async def demote_before_policy_lock(db):
+            async with user_store.begin() as writer:
+                (await writer.get(FactoryUser, admin)).role = "member"
+            await policy_lock(db)
+
+        monkeypatch.setattr(factory_supervisor, "serialize_policy_write", demote_before_policy_lock)
     if guard == "owner-admin":
         async with user_store.begin() as db:
             (await db.get(MailExternalActor, actor)).owner_user_id = member
-        principal = Principal(other, "admin", "emergency_key", "api")
+        headers = OPERATOR
         actor_id, expected = actor, (403, "factory_supervisor_not_owned")
     if guard == "initial-version":
-        principal = Principal(admin, "admin", "session", "api")
         expected_version, expected = 1, (409, "factory_supervisor_binding_changed")
     if guard_removed:
         if guard == "initial-version":
             monkeypatch.setattr(factory_supervisor, "_check_initial_registration_version", lambda _: None)
         else:
             monkeypatch.setattr(factory_supervisor, "is_active_admin", AsyncMock(return_value=True))
-    async with user_store() as db:
-        try:
-            await factory_supervisor.bind_factory_supervisor(
-                db, principal=principal, actor_id=actor_id, expected_binding_version=expected_version,
-            )
-        except UserPolicyError as error:
-            detail = error.detail["code"] if isinstance(error.detail, dict) else error.detail
-            observed = (error.status, detail)
-        else:
-            observed = (200, None)
-    assert observed == expected
+    response = await register(read_client, headers, actor_id, expected_version)
+    if guard_removed and response.status_code != 200:
+        pytest.fail("The substituted registration check did not admit the fixture request.")
+    assert refusal(response) == expected
 
 
 @pytest.mark.parametrize(("operation", "skip"), [
-    ("register", None), ("add", None), ("remove", None),
+    ("register", None), ("registered", None), ("add", None), ("remove", None), ("unbind", None),
     _removed_guard("policy", "register", "policy"),
     _removed_guard("registration-actor", "register", "actor"),
-    _removed_guard("registered-actor", "add", "actor"),
+    _removed_guard("registered-helper", "registered", "actor"),
+    _removed_guard("add-policy", "add", "policy"),
+    _removed_guard("add-registered-actor-call", "add", "add-call"),
+    _removed_guard("add-team", "add", "team"),
     _removed_guard("role-removal-actor", "remove", "actor"),
+    _removed_guard("role-removal-factory-actor", "remove", "factory-filter"),
+    _removed_guard("unbind-policy", "unbind", "policy"),
+    _removed_guard("unbind-registered-actor", "unbind", "actor"),
 ])
-async def test_policy_and_actor_locks_precede_team_locks(read_client, user_store, operation, skip):
+async def test_policy_and_actor_locks_precede_team_locks(read_client, user_store, monkeypatch, operation, skip):
     admin, other, _, actor, headers, _, _ = await setup_factory(user_store)
     principal = Principal(admin, "admin", "session", "api")
     expected = ["policy", "actor"]
-    if operation != "register":
+    if operation in {"add", "remove", "unbind"}:
         async with user_store.begin() as db:
-            team_id = await seed_directed_team(db, "Lock order fixture", other)
+            director = admin if operation == "unbind" else other
+            team_id = await seed_directed_team(db, "Lock order fixture", director)
             if operation == "remove":
                 db.add(TeamDirector(preset_id=team_id, user_id=admin))
-        assert (await register(read_client, headers, actor)).is_success
+        if operation == "unbind":
+            async with user_store() as db:
+                team_actor = await make_actor(db, "team-binding-lock-fixture")
+            binding = await read_client.put(f"{PRESETS}/{team_id}/supervisor", headers=OPERATOR,
+                                            json={"actor_id": team_actor})
+            assert binding.is_success
+            expected.append("actor")
         expected.append("team")
+    if operation != "register":
+        assert (await register(read_client, headers, actor)).is_success
+    if skip == "add-call":
+        removed_call = AsyncMock()
+        monkeypatch.setattr(factory_supervisor, "lock_registered_actor", removed_call)
 
     observed = []
     skipped = False
@@ -309,6 +327,8 @@ async def test_policy_and_actor_locks_precede_team_locks(read_client, user_store
             statement = state.statement
             if isinstance(statement, Update) and statement.table.name == "factory_users":
                 step = "policy"
+            elif isinstance(statement, Update) and statement.table.name == "agent_team_presets":
+                step = "team"
             elif isinstance(statement, Select) and statement._for_update_arg is not None:
                 model = statement.column_descriptions[0].get("entity")
                 step = {MailExternalActor: "actor", AgentTeamPreset: "team"}.get(model)
@@ -316,9 +336,24 @@ async def test_policy_and_actor_locks_precede_team_locks(read_client, user_store
                 return
             if step is None:
                 return
+            if operation == "remove" and step == "actor" and skip != "actor":
+                if skip == "factory-filter":
+                    state.statement = select(MailExternalActor.id).where(
+                        MailExternalActor.owner_user_id == other,
+                    ).order_by(MailExternalActor.id).with_for_update()
+                    skipped = True
+                locked = state.invoke_statement().freeze()
+                if actor in locked().scalars().all():
+                    observed.append("actor")
+                return locked()
             if step == skip and not skipped:
                 skipped = True
-                state.statement = select(literal(1))  # Drop the lock in this isolated transaction.
+                if step == "team":
+                    statement = statement._generate()
+                    statement._for_update_arg = None  # The fixture still needs the team row.
+                    state.statement = statement
+                else:
+                    state.statement = select(literal(1))  # Drop the lock in this isolated transaction.
             else:
                 observed.append(step)
 
@@ -326,11 +361,19 @@ async def test_policy_and_actor_locks_precede_team_locks(read_client, user_store
             await factory_supervisor.bind_factory_supervisor(
                 db, principal=principal, actor_id=actor, expected_binding_version=0,
             )
+        elif operation == "registered":
+            await team_directors_service.serialize_policy_write(db)
+            await factory_supervisor.lock_registered_actor(db)
+        elif operation == "unbind":
+            await agent_team_supervisor_service.bind_supervisor(db, team_id, actor_id=None, grace_seconds=None,
+                                                                set_grace=False)
         else:
             operation_fn = (team_directors_service.add_director if operation == "add"
                             else team_directors_service.remove_director)
-            await operation_fn(db, principal, team_id, admin)
+            await operation_fn(db, principal, team_id, other if operation == "remove" else admin)
             await db.commit()
+    if skip == "add-call":
+        skipped = removed_call.await_count == 1
     if skip and not skipped:
         pytest.fail("The fixture did not reach the lock under test.")
     assert observed[:len(expected)] == expected

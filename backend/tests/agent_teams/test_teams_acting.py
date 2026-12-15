@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import delete, event, literal, select
+from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.sql import Select, Update
 
 from app.models.database import (
     AgentTeamPreset, CampaignPaceRequest, CampaignSnapshot, FactoryUser, GithubWorkItem, MailAgentSession,
@@ -16,7 +18,7 @@ from app.services import campaign_pace_service as pace
 from app.services import campaign_snapshot_service as snapshots
 from app.services import github_issue_difficulty_service as difficulty
 from app.services import github_leader_recovery_service as recovery
-from app.services import supervisor_ownership
+from app.services import agent_team_supervisor_service, external_agent_mail_service, supervisor_ownership
 from app.services.agent_mail_service import agent_mail_service
 from tests.agent_teams.test_agent_team_supervisor import make_actor
 from tests.agent_teams.test_campaign_pace_summary import NOW, _payload, _submission
@@ -24,6 +26,7 @@ from tests.agent_teams.test_campaign_pace_summary import db as db
 from tests.agent_teams.test_campaign_pace_summary import fresh_cache as fresh_cache
 from tests.agent_teams.test_campaign_pace_summary import team as team
 from tests.agent_teams.test_campaign_pace_summary import world as world
+from tests.agent_teams.test_factory_supervisor import _removed_guard
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import signin_config as signin_config
@@ -36,6 +39,24 @@ EXTERNAL = "/api/v1/external/agent-mail"
 PRESETS = "/api/v1/agent-teams/presets"
 ACTOR_KEY = "owned-actor-fixture"
 ACTOR_HEADERS = {"Authorization": f"Bearer {ACTOR_KEY}"}
+
+
+def _observe_owned_actor_lock(db, remove_lock):
+    steps = []
+
+    @event.listens_for(db.sync_session, "do_orm_execute")
+    def observe(state):
+        statement = state.statement
+        if isinstance(statement, Update) and statement.table.name == MailExternalActor.__tablename__:
+            if remove_lock:
+                steps.append("omitted")
+                state.statement = select(literal(1))
+            else:
+                steps.append("lock")
+        elif isinstance(statement, Select) and set(statement.selected_columns.keys()) == {"owner_user_id", "team_id"}:
+            steps.append("scope")
+
+    return steps
 
 
 @pytest_asyncio.fixture
@@ -134,6 +155,86 @@ async def test_scope_guard_removal(read_client, scoped_actor, monkeypatch):
     assert response.status_code == 403
 
 
+@pytest.mark.parametrize("remove_fence", [False, _removed_guard("unbound-owned-send", True)])
+async def test_unbound_owned_actor_send_fence(read_client, user_store, scoped_actor, signin_config,
+                                              monkeypatch, remove_fence):
+    actor_key = "unbound-owned-actor-fixture"
+    async with user_store() as db:
+        actor_id = await make_actor(db, actor_key)
+    async with user_store.begin() as db:
+        (await db.get(MailExternalActor, actor_id)).owner_user_id = scoped_actor.owner
+    signin_config.github_oauth_client_id = ""
+    if remove_fence:
+        monkeypatch.setattr(supervisor_ownership, "teams_acting", AsyncMock(return_value=None))
+    response = await read_client.post(f"{EXTERNAL}/messages", headers={"Authorization": f"Bearer {actor_key}"}, json={
+        "recipient_member_id": scoped_actor.directed.member, "body_markdown": "Unbound fixture message",
+    })
+    if remove_fence and response.status_code != 200:
+        pytest.fail("The substituted policy did not admit the fixture send.")
+    assert response.status_code == 403
+    assert response.json()["detail"] == "supervisor_actor_not_bound"
+
+
+@pytest.mark.parametrize("operation", ("owned-row", "checkin", "legacy-ack", "actor-ack"))
+@pytest.mark.parametrize("remove_lock", [False, _removed_guard("owned-actor-lock", True)])
+async def test_owned_actor_writes_lock_before_checking_scope(user_store, scoped_actor, operation, remove_lock):
+    target = scoped_actor.directed
+    mail = external_agent_mail_service.external_agent_mail_service
+    async with user_store() as db:
+        actor = await db.get(MailExternalActor, scoped_actor.id)
+        steps = _observe_owned_actor_lock(db, remove_lock)
+        if operation == "owned-row":
+            await supervisor_ownership.lock_owned_actor(db, actor.id)
+        elif operation == "checkin":
+            await agent_team_supervisor_service.supervisor_checkin(db, actor, target.preset,
+                                                                  datetime.now(timezone.utc) + timedelta(minutes=5))
+        else:
+            request = mail.acknowledge_external_request if operation == "legacy-ack" else mail.acknowledge_actor_request
+            await request(db, actor, target.sent)
+    if remove_lock and "omitted" not in steps:
+        pytest.fail("The fixture did not reach the actor lock under test.")
+    assert "lock" in steps
+    if operation != "owned-row":
+        assert steps[steps.index("lock") + 1] == "scope"
+
+
+@pytest.mark.parametrize("remove_recheck", [False, _removed_guard("checkin-scope-recheck", True)])
+async def test_checkin_rechecks_directorship_after_lock(user_store, scoped_actor, monkeypatch, remove_recheck):
+    target = scoped_actor.directed
+    lock, allows = supervisor_ownership.lock_owned_actor, supervisor_ownership.owned_actor_allows_team
+    lost_directorship = False
+
+    async def lose_directorship_at_lock(db, actor_id):
+        nonlocal lost_directorship
+        await db.commit()
+        async with user_store.begin() as policy_db:
+            await policy_db.execute(delete(TeamDirector).where(
+                TeamDirector.preset_id == target.preset, TeamDirector.user_id == scoped_actor.owner,
+            ))
+        lost_directorship = True
+        await lock(db, actor_id)
+
+    async def scope(db, actor_id, preset_id):
+        if remove_recheck and lost_directorship:
+            return True
+        return await allows(db, actor_id, preset_id)
+
+    monkeypatch.setattr(supervisor_ownership, "lock_owned_actor", lose_directorship_at_lock)
+    monkeypatch.setattr(supervisor_ownership, "owned_actor_allows_team", scope)
+    async with user_store() as db:
+        actor = await db.get(MailExternalActor, scoped_actor.id)
+        try:
+            await agent_team_supervisor_service.supervisor_checkin(db, actor, target.preset,
+                                                                  datetime.now(timezone.utc) + timedelta(minutes=5))
+        except PermissionError as error:
+            result = str(error)
+        else:
+            result = "accepted"
+    if not lost_directorship:
+        pytest.fail("The fixture did not reach the lock after the initial scope check.")
+    assert result == "supervisor_actor_not_bound"
+
+
 async def test_owned_request_wait_can_poll_pending_status(read_client, user_store, scoped_actor):
     root_id = scoped_actor.directed.sent
     async with user_store.begin() as db:
@@ -141,6 +242,44 @@ async def test_owned_request_wait_can_poll_pending_status(read_client, user_stor
     response = await read_client.get(f"{EXTERNAL}/requests/{root_id}/wait?timeout_seconds=1", headers=ACTOR_HEADERS)
     assert response.status_code == 200
     assert response.json()["request_status"] == "pending"
+
+
+@pytest.mark.parametrize("change", ("revoked_at", "token_hash"))
+@pytest.mark.parametrize("remove_recheck", [False, _removed_guard("wait-credential-recheck", True)])
+async def test_owned_request_wait_rechecks_credential(user_store, scoped_actor, monkeypatch, change, remove_recheck):
+    root_id, actor_id = scoped_actor.directed.sent, scoped_actor.id
+    async with user_store.begin() as db:
+        (await db.get(MailMessage, root_id)).request_status = "pending"
+
+    async def change_credential(_seconds):
+        async with user_store.begin() as db:
+            actor = await db.get(MailExternalActor, actor_id)
+            setattr(actor, change, datetime.utcnow() if change == "revoked_at" else "0" * 64)
+            (await db.get(MailMessage, root_id)).request_status = "answered"
+
+    monkeypatch.setattr(external_agent_mail_service, "asyncio", SimpleNamespace(sleep=change_credential))
+    async with user_store() as db:
+        actor = await db.get(MailExternalActor, actor_id)
+        if remove_recheck:
+            refresh = db.refresh
+            previous = getattr(actor, change)
+
+            async def mask_credential_change(row, *args, **kwargs):
+                await refresh(row, *args, **kwargs)
+                set_committed_value(row, change, previous)
+
+            monkeypatch.setattr(db, "refresh", mask_credential_change)
+        try:
+            reply = await external_agent_mail_service.external_agent_mail_service.wait_for_request_status(
+                db, actor, root_id, timeout_seconds=2,
+            )
+        except PermissionError as error:
+            observed = str(error)
+        else:
+            observed = reply.request_status
+    if remove_recheck and observed != "answered":
+        pytest.fail("The substituted credential view did not reach the fixture answer.")
+    assert observed == "external_actor_credential_changed"
 
 
 @pytest.mark.parametrize("directed", (False, True))
@@ -178,8 +317,10 @@ async def test_difficulty_and_leader_recovery_authority(user_store, scoped_actor
                 await recovery._assert_authority(db, ctx)
 
 
-@pytest.mark.parametrize("directed", (False, True))
-async def test_campaign_submission_checks_current_team_scope(db, team, directed):
+@pytest.mark.parametrize(("directed", "remove_lock"), [
+    (False, False), (True, False), _removed_guard("campaign-actor-lock", True, True),
+])
+async def test_campaign_submission_checks_current_team_scope(db, team, directed, remove_lock):
     campaign, actor = team.campaign, team.actor
     user = FactoryUser(github_login="pace-owner", display_name="Pace owner", role="member")
     db.add(user)
@@ -194,9 +335,13 @@ async def test_campaign_submission_checks_current_team_scope(db, team, directed)
     campaign_id, actor_id = campaign.id, actor.id
     await pace.ask_again(db, campaign_id, now=NOW)
     request_id = await db.scalar(select(CampaignPaceRequest.mail_root_id))
+    steps = _observe_owned_actor_lock(db, remove_lock)
     if directed:
         assert (await pace.submit(db, request_id, _submission(), actor_id=actor_id, now=NOW))["author_role"] == "supervisor"
     else:
         with pytest.raises(pace.PaceError, match="campaign_summary_wrong_author"):
             await pace.submit(db, request_id, _submission(), actor_id=actor_id, now=NOW)
         assert (await db.get(MailMessage, request_id)).request_status == "pending"
+    if remove_lock and "omitted" not in steps:
+        pytest.fail("The fixture did not reach the campaign actor lock under test.")
+    assert steps == ["lock", "scope"]
