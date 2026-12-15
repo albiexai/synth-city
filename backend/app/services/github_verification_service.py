@@ -12,6 +12,7 @@ from hashlib import sha256
 
 import httpx
 from sqlalchemy import JSON, Select, and_, exists, func, inspect, or_, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -85,6 +86,7 @@ _CAP_FALLBACK_PREFIX = "Auto-merge budget exhausted"
 _STALL_FALLBACK_PREFIX = "Auto-merge blocked: GitHub checks stalled"
 _MERGE_TRANSIENT_STATUS_CODES = {405, 409, 422}
 _INITIAL_PLAN_UNVERIFIABLE = "initial_paths_inconclusive: the approved first plan could not be verified."
+_CI_OBSERVATION_DEFERRED = "Required CI observation was deferred. The controller will check again."
 # Escalations a late PR legitimately resolves: the agent said it was stuck, or Albiex Synth City
 # inferred it from a timer. Anything not listed stays rejected by default.
 _PR_OPENED_RECOVERABLE_ESCALATIONS = frozenset(
@@ -2964,6 +2966,23 @@ class GithubVerificationService:
         return await self._validate_polled_pull_identity(db, scope, item, client, current,
             retry_status=item.dispatch_status, revision=revision)
 
+    @staticmethod
+    async def _record_deferred_ci_observation(db, context, previous_note):
+        """Explain a deferred poll without overwriting a newer attempt or observation."""
+        from app.services.github_coordination_service import hold_code
+
+        if context is None or previous_note == _CI_OBSERVATION_DEFERRED or hold_code():
+            return
+        try:
+            await db.execute(update(GithubWorkItem).where(
+                *github_ci_watch_service.conditions(context),
+                _same_value(GithubWorkItem.status_note, previous_note),
+            ).values(status_note=_CI_OBSERVATION_DEFERRED).execution_options(synchronize_session=False))
+            await db.commit()
+        except OperationalError:
+            # A contended observation can also prevent this note from being written.
+            await db.rollback()
+
     async def _verify_item(
         self,
         db: AsyncSession,
@@ -3072,9 +3091,11 @@ class GithubVerificationService:
             return
         if ci_context is not None:
             ci_context["verification_head_sha"] = item.verification_head_sha
+        previous_note = item.status_note
         owner_notice_sent = await github_ci_watch_service.observe(
             db, scope, item, head_sha, checks, policy, context=ci_context)
         if owner_notice_sent is None:
+            await self._record_deferred_ci_observation(db, ci_context, previous_note)
             return  # The observation fence changed or its database snapshot was contended.
         required_ci_attention.note_readable(item)
         blockers = required_check_blockers(policy, checks, head_sha)
@@ -3952,9 +3973,11 @@ class GithubVerificationService:
         if ci_context is not None and policy.required_checks and not await self._completion_head_is_current(
                 db, scope, item, client, head_sha):
             return True
+        previous_note = item.status_note
         observed = await github_ci_watch_service.observe(
             db, scope, item, head_sha, checks, policy, context=ci_context)
         if observed is None:
+            await self._record_deferred_ci_observation(db, ci_context, previous_note)
             return True
         status = await client.get_combined_status_for_ref(
             scope.repo_owner, scope.repo_name, head_sha,
