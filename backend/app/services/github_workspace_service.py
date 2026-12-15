@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import pathlib
+import pwd
 import re
 import secrets
 import shlex
@@ -20,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services.agent_bridge.discovery import discover_agent_sessions
+from app.services.agent_config_client import AgentConfigError, restore_dispatch_group_access_via_helper
 from app.services.agent_mail_install_service import synth_city_base_url
 from app.services.github_app_auth_service import (
     GithubAppAuthError,
@@ -103,9 +105,25 @@ class GithubWorkspaceRemoteError(GithubWorkspaceError):
         super().__init__(message, "workspace_remote_invalid")
 
 
+def _dedicated_agent_helper_applies(path: str) -> bool:
+    """True when a separate agent user owns agent files and its helper may act in this work root."""
+    agent_name = (settings.harness_agent_user or "").strip()
+    if not agent_name or not settings.team_workspace_trust_helper_enabled:
+        return False
+    try:
+        if pwd.getpwnam(agent_name).pw_uid == os.geteuid():
+            return False
+    except KeyError:
+        return False
+    policy = settings.agent_config
+    return (agent_name == policy.agent_config_agent_user
+            and pathlib.Path(path).is_relative_to(policy.agent_config_work_root))
+
+
 class GithubWorkspaceService:
-    def __init__(self, runner=None):
+    def __init__(self, runner=None, group_access_helper=None):
         self._runner = runner or self._run_git
+        self._group_access_helper = group_access_helper or restore_dispatch_group_access_via_helper
         self._config_locks: dict[int, asyncio.Lock] = {}
 
     def config_lock(self, workspace_id: int) -> asyncio.Lock:
@@ -1348,6 +1366,16 @@ class GithubWorkspaceService:
         if workspace.kind == "primary":
             return
 
+        restore_error = None
+        if _dedicated_agent_helper_applies(workspace.path):
+            # #2394: agent tools can leave files only their owner may change. The agent user gives the shared group
+            # access back before the controller resets. A refusal is not fatal: the reset itself decides.
+            try:
+                info = os.lstat(workspace.path)
+                await asyncio.to_thread(self._group_access_helper, workspace.path, scope.repo_path,
+                                        (info.st_dev, info.st_ino))
+            except (AgentConfigError, OSError) as exc:
+                restore_error = getattr(exc, "code", "agent_config_refused")
         commands = [
             ["-C", workspace.path, "fetch", "origin", "--prune"],
             ["-C", workspace.path, "switch", "--detach", "--force", scope.base_ref],
@@ -1359,6 +1387,8 @@ class GithubWorkspaceService:
             if return_code == 0:
                 continue
             message = output.strip() or f"git {' '.join(command)} failed"
+            if restore_error is not None:
+                message = f"group access restore failed ({restore_error}): {message}"
             workspace.provision_error = message
             workspace.updated_at = datetime.utcnow()
             transient = index == 0

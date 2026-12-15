@@ -2123,6 +2123,80 @@ async def test_reset_error_reports_transient_classification(db, tmp_path):
     assert exc_info.value.transient is True
 
 
+def _dedicated_reset(monkeypatch, tmp_path, *, agent_uid_offset=1):
+    """Configure a Dedicated split-user install and record the helper and git calls in order."""
+    from types import SimpleNamespace
+
+    from app.services import github_workspace_service as service
+    from app.services.agent_config_settings import AgentConfigSettings
+
+    monkeypatch.setattr(service.settings, "harness_agent_user", "fixture-agent")
+    monkeypatch.setattr(service.settings, "team_workspace_trust_helper_enabled", True)
+    monkeypatch.setattr(service.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.geteuid() + agent_uid_offset))
+    policy = AgentConfigSettings(agent_config_agent_user="fixture-agent", agent_config_work_root=str(tmp_path))
+    monkeypatch.setattr(type(service.settings), "agent_config", property(lambda _: policy))
+    events, runner = [], FakeGitRunner()
+
+    async def git(args):
+        events.append(("git", args[2]))
+        return await runner(args)
+
+    def helper(folder, repo, identity):
+        events.append(("helper", folder, repo, identity))
+        return True
+
+    return events, runner, git, helper
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("install", ["dedicated", "single-user"])
+async def test_dedicated_reset_restores_group_access_as_the_agent_before_git(db, tmp_path, monkeypatch, install):
+    """#2394: agent files only their owner may change are opened to the shared group before the controller resets."""
+    scope, _, _ = await _context(db, tmp_path / "repo")
+    destination = tmp_path / "dispatch-1"
+    destination.mkdir()
+    workspace = GithubWorkspace(scope_id=scope.id, path=str(destination))
+    events, _, git, helper = _dedicated_reset(monkeypatch, tmp_path, agent_uid_offset=int(install == "dedicated"))
+
+    await GithubWorkspaceService(runner=git, group_access_helper=helper).reset_workspace(db, scope, workspace)
+
+    git_steps = [("git", step) for step in ("fetch", "switch", "reset", "clean")]
+    if install == "single-user":
+        assert events == git_steps
+        return
+    identity = destination.lstat()
+    assert events == [("helper", str(destination), scope.repo_path, (identity.st_dev, identity.st_ino)), *git_steps]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset_fails", [False, True])
+async def test_refused_group_access_restore_is_reported_only_with_a_failed_reset(db, tmp_path, monkeypatch, reset_fails):
+    from app.services.agent_config_client import AgentConfigError
+
+    scope, _, _ = await _context(db, tmp_path / "repo")
+    destination = tmp_path / "dispatch-1"
+    destination.mkdir()
+    workspace = GithubWorkspace(scope_id=scope.id, path=str(destination), provision_error="old failure")
+    _, runner, git, _ = _dedicated_reset(monkeypatch, tmp_path)
+
+    def refuse(*_args):
+        raise AgentConfigError
+
+    if reset_fails:
+        runner.failures["switch"] = "unable to unlink 'node_modules/package/index.js': Permission denied"
+        with pytest.raises(GithubWorkspaceResetError):
+            await GithubWorkspaceService(runner=git, group_access_helper=refuse).reset_workspace(db, scope, workspace)
+        assert workspace.enabled is False
+        assert workspace.provision_error == (
+            "group access restore failed (agent_config_refused): "
+            "unable to unlink 'node_modules/package/index.js': Permission denied")
+        return
+    await GithubWorkspaceService(runner=git, group_access_helper=refuse).reset_workspace(db, scope, workspace)
+    assert workspace.provision_error is None
+
+
 @pytest.mark.asyncio
 async def test_git_runner_is_noninteractive_and_timed(monkeypatch):
     captured = {}

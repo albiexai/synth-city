@@ -49,11 +49,18 @@ def prepare_dispatch_git_trust_via_helper(folder: str, repo: str, identity: tupl
                               "device": identity[0], "inode": identity[1]})
 
 
-def _run_agent_config(request: dict[str, str | int]) -> bool:
+def restore_dispatch_group_access_via_helper(folder: str, repo: str, identity: tuple[int, int]) -> bool:
+    """#2394: the agent user gives the shared group access to its files in one dispatch worktree."""
+    # A worktree can hold tens of thousands of entries, for example a node_modules folder.
+    return _run_agent_config({"operation": "restore_group_access", "folder": folder, "repo": repo,
+                              "device": identity[0], "inode": identity[1]}, timeout=120)
+
+
+def _run_agent_config(request: dict[str, str | int], *, timeout: int = 6) -> bool:
     try:
         result = subprocess.run(
             settings.agent_config.command(), input=json.dumps(request), capture_output=True, encoding="utf-8", check=False,
-            cwd="/", env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}, timeout=6,
+            cwd="/", env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}, timeout=timeout,
         )
         lines = result.stdout.splitlines()
         reply = json.loads(lines[0]) if len(lines) == 1 else None
