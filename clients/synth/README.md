@@ -56,12 +56,24 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 | `--cursor TOKEN` | `work list` | none | Pagination cursor from the previous page (pass with the same filters) |
 | `--interval DURATION` | `watch`, `watch work` | `5s` | Polling interval (minimum `1s`) |
 | `--json` | `work list`, `work show` | `false` | Write raw versioned Factory JSON to stdout (errors go to stderr) |
-| `--version` | all | — | Print the client version |
+| `--version` | all | — | Print the TUI version, the last known controller version and the supported range offline |
 | `--help`, `-h` | all | — | Show usage and keybindings |
+
+### Controller versions
+
+Press `?` in watch to see both versions. A release supports its own minor version and the previous minor version within the same major version. For example, TUI 4.6 supports controllers 4.5 and 4.6. A warning tells you which component to update. With a `dev` build, the check is advisory only.
+
+Watch checks `/health` at startup. Work list and show also check after a successful read or a schema error. With a stored session, the client can also read `controller_version` from `/api/v1/auth/me` if needed. If the controller omits its version, watch shows **Unknown** and makes no compatibility claim.
+
+`synth --server URL --version` reads the last known version for that server from the user cache. The cache keeps only the version label per server. Live warnings never use cached versions.
 
 ## Interactive keyboard shortcuts
 
 ### Workboard and detail view
+
+When you select a team, the board shows work for its active or finishing campaign. The header names the campaign. Press `w` to switch between **This campaign** and **All time**. The switch keeps the category and sort order and returns to the first page.
+
+With no active campaign, the board shows all time and explains why. If the board cannot confirm the campaign, it keeps the last page with a disconnected status. Without a previous page, it shows that the scope is unavailable. Press `w` to request all time. **All teams** and `synth work list` keep their existing filters.
 
 | Key | Action |
 |---|---|
@@ -71,9 +83,10 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 | `Esc` | Return to the previous view |
 | `a` | Jump to the latest attention item |
 | `t` | Filter board by team |
+| `w` | Switch the selected team between its current campaign and all time |
 | `c` | Cycle board category filter |
 | `s` | Cycle sort order: `updated` → `status` (attention first) → `priority` (1 first, unreported last) |
-| `/` | Search across pages by GitHub issue number within current team/category filters |
+| `/` | Search across pages by GitHub issue number within the current team, campaign and category filters |
 | `[` / `]` | Previous / next workboard page |
 | `n` | Open **Needs you** for the current team filter (`Enter` opens the referenced work item, agent list, or Supervisor panel) |
 | `S` (`Shift+s`) | Observe a team's Supervisor check-ins and last report (read-only; requires `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback) |

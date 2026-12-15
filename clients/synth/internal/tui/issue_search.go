@@ -141,6 +141,9 @@ func renderSearch(sc screen, p ink) string {
 	if scope == "" {
 		scope = "All teams"
 	}
+	if sc.BoardScope != "" {
+		scope += " · " + sc.BoardScope
+	}
 	if sc.Category != "" && sc.Category != "all" {
 		scope += " · " + sc.Category
 	}

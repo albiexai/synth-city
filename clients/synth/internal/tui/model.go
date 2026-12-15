@@ -34,8 +34,9 @@ type screen struct {
 	SortUnsupported                        bool
 	HasNext, HasPrev                       bool
 	CanRecall                              bool
-	TeamLabel                              string
+	TeamLabel, BoardScope                  string
 	Host                                   string
+	Versions                               factory.Versions
 	picker                                 *teamPicker
 	issue                                  *issueReader
 	campaigns                              *campaignPanel
@@ -75,6 +76,7 @@ const (
 
 type result struct {
 	resource resource
+	campaign int64
 	ticket   uint64
 	page     factory.Page
 	work     factory.Work
@@ -128,6 +130,7 @@ type model struct {
 	client               reader
 	interval             time.Duration
 	query                factory.Query
+	allTime              bool
 	follow, frozen, help bool
 	feedHidden           bool
 	picker               *teamPicker
@@ -145,6 +148,8 @@ type model struct {
 	openTerminal         func(context.Context, factory.AgentPane, bool) (agentterm.Stream, error)
 	teamName             string
 	host                 string
+	versions             factory.Versions
+	checkVersions        tea.Cmd
 	width, height        int
 
 	reads     [2]readState
@@ -167,8 +172,10 @@ type model struct {
 }
 
 // New opens a board, or a detail-only watch when follow is a positive item ID.
-func New(ctx context.Context, c *factory.Client, q factory.Query, follow int64, interval time.Duration, serverName string) tea.Model {
+func New(ctx context.Context, c *factory.Client, q factory.Query, follow int64, interval time.Duration, serverName, version string) tea.Model {
 	m := newModel(ctx, c, q, follow, interval)
+	m.versions = factory.Versions{TUI: version, Controller: "Unknown"}
+	m.checkVersions = func() tea.Msg { return c.CheckVersions(ctx, version) }
 	m.openTerminal = c.OpenAgentTerminal
 	m.host = plain(serverName)
 	if m.host == "" {
@@ -190,7 +197,9 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 	return m
 }
 
-func (m *model) Init() tea.Cmd { return tea.Batch(m.refresh(), m.readAccount()) }
+func (m *model) Init() tea.Cmd {
+	return tea.Batch(m.refresh(), m.checkVersions, m.readAccount())
+}
 
 // All model mutation (including invalidation) happens on the Tea loop. Commands
 // capture only immutable request parameters and send their results back to it.
@@ -204,11 +213,11 @@ func (m *model) start(k resource) tea.Cmd {
 	r.ticket++
 	ticket, client := r.ticket, m.client
 	if k == board {
-		q := m.query
+		q, allTime := m.query, m.allTime
 		return func() tea.Msg {
-			p, err := client.List(ctx, q)
-			p.Raw = nil // machine output is not part of the TUI snapshot
-			return result{resource: k, ticket: ticket, page: p, err: err}
+			msg := readBoard(ctx, client, q, allTime)
+			msg.resource, msg.ticket = k, ticket
+			return msg
 		}
 	}
 	id := m.inspect.id
@@ -307,6 +316,11 @@ func (m *model) apply(msg result, now time.Time) {
 			}
 		}
 		if msg.resource == board {
+			if msg.campaign != m.query.Campaign {
+				m.clearBoardHistory()
+				m.query.Campaign = msg.campaign
+				baseline = true
+			}
 			m.acceptPage(msg.page, now, !baseline)
 		} else {
 			if !baseline && observing && m.inspect.observing {
@@ -486,6 +500,11 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		return m.pickAgent()
 	case "/":
 		if m.inspect == nil {
+			if m.query.Team != 0 && !m.allTime && m.page.Counts == nil &&
+				(m.frozen || m.reads[board].cancel != nil || m.reads[board].err != nil) {
+				m.notice("Wait for campaign scope or press w for all time", now)
+				return nil
+			}
 			m.search = &issueSearch{}
 		}
 	case "v":
@@ -528,6 +547,10 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	case "t":
 		if m.inspect == nil {
 			return m.pickTeam(false)
+		}
+	case "w":
+		if m.inspect == nil && m.query.Team != 0 {
+			return m.switchScope(!m.allTime)
 		}
 	case "up", "k":
 		m.move(-1, now)
@@ -677,6 +700,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	now := time.Now()
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
+	case factory.Versions:
+		m.versions = msg
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		if m.issue != nil {
@@ -831,6 +856,7 @@ func (m *model) screen(now time.Time) screen {
 		s.inbox = m.inbox
 	}
 	s.Host = m.host
+	s.Versions = m.versions
 	s.FeedHidden = m.feedHidden
 	s.CanRecall = m.lastPanel != nil
 	s.picker = m.picker
@@ -850,6 +876,7 @@ func (m *model) screen(now time.Time) screen {
 			name = m.page.Items[0].Team
 		}
 		s.TeamLabel = teamLabel(factory.Team{ID: m.query.Team, Name: name})
+		s.BoardScope = m.boardScope()
 	}
 	if m.inspect != nil {
 		s.Selected, s.DetailScroll = m.inspect.id, m.inspect.scroll
@@ -872,6 +899,8 @@ func (m *model) screen(now time.Time) screen {
 	switch {
 	case errors.Is(r.err, factory.ErrSortUnsupported):
 		s.Status = "Sort unavailable"
+	case errors.Is(r.err, factory.ErrSchema) && m.versions.Warning() != "":
+		s.Status = "Disconnected · " + fresh
 	case r.err != nil:
 		s.Status = "Disconnected · " + fresh + " · " + r.err.Error()
 	case m.frozen:

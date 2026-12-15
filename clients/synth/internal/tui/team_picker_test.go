@@ -13,6 +13,7 @@ func TestTeamFilterScopesBoardAndResetsHistory(t *testing.T) {
 	api.teams = []factory.Team{{ID: 42, Name: "Alpha"}, {ID: 99, Name: "Beta"}}
 	m.width, m.height = 80, 24
 	m.query.Category = "active"
+	m.allTime = true
 	m.query.Cursor = "old-team-cursor"
 	m.pages = []bookmark{{}}
 	sendPage(m, epoch, row(7, "active"))
@@ -29,9 +30,13 @@ func TestTeamFilterScopesBoardAndResetsHistory(t *testing.T) {
 	if m.selected.work.ID != 0 || len(m.events.Entries()) != 0 || m.attention.work.ID != 0 || len(m.pages) != 0 {
 		t.Fatal("previous team's selection or history survived switch")
 	}
+	api.listPages = []factory.CampaignPage{{Total: 1, Items: []factory.Campaign{
+		{TeamID: 99, ID: 11, Selector: "label:mobile", Status: "active"},
+	}}}
 	api.page = page()
+	api.page.CampaignSelector = "label:mobile"
 	m.apply(request().(result), epoch)
-	if q := api.queries[len(api.queries)-1]; q.Team != 99 || q.Cursor != "" || q.Category != "active" {
+	if q := api.queries[len(api.queries)-1]; q.Team != 99 || q.Campaign != 11 || q.Cursor != "" || q.Category != "active" {
 		t.Fatalf("incorrect scoped request: %+v", q)
 	}
 	if v := m.View(); !strings.Contains(v, "Team: Beta (#99)") || !strings.Contains(v, "No work matches") {
@@ -40,8 +45,11 @@ func TestTeamFilterScopesBoardAndResetsHistory(t *testing.T) {
 	m.receiveTeams(m.key("t", epoch)().(teamResult))
 	m.key("home", epoch)
 	m.apply(m.key("enter", epoch)().(result), epoch)
-	if q := api.queries[len(api.queries)-1]; q.Team != 0 || q.Category != "active" {
+	if q := api.queries[len(api.queries)-1]; q.Team != 0 || q.Campaign != 0 || q.Category != "active" {
 		t.Fatalf("incorrect unfiltered request: %+v", q)
+	}
+	if len(api.listQueries) != 1 || m.key("w", epoch) != nil || m.screen(epoch).BoardScope != "" {
+		t.Fatal("All teams must not inherit campaign scope")
 	}
 }
 

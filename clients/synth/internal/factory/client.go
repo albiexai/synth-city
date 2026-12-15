@@ -54,7 +54,7 @@ func (c *Client) Hostname() string {
 }
 
 type Query struct {
-	Team                   int64
+	Team, Campaign         int64
 	Category, Cursor, Sort string
 }
 
@@ -84,11 +84,12 @@ func (c *Client) Teams(ctx context.Context) ([]Team, error) {
 }
 
 type Page struct {
-	Items      []Work
-	Counts     map[string]int
-	Total      int
-	NextCursor string
-	Raw        json.RawMessage
+	CampaignSelector string
+	Items            []Work
+	Counts           map[string]int
+	Total            int
+	NextCursor       string
+	Raw              json.RawMessage
 }
 
 type Detail struct {
@@ -304,6 +305,12 @@ func listParams(q Query) (url.Values, error) {
 	if q.Team > 0 {
 		params.Set("team_id", strconv.FormatInt(q.Team, 10))
 	}
+	if q.Campaign < 0 {
+		return nil, errors.New("campaign ID must be positive")
+	}
+	if q.Campaign > 0 {
+		params.Set("campaign_id", strconv.FormatInt(q.Campaign, 10))
+	}
 	if q.Category != "" {
 		if !ValidCategoryFilter(q.Category) {
 			return nil, errors.New("invalid work category")
@@ -336,11 +343,11 @@ func (c *Client) listPage(ctx context.Context, params url.Values) (Page, error) 
 	if err != nil {
 		return Page{}, err
 	}
-	return decodePage(raw, params.Get("sort"))
+	return decodePage(raw, params)
 }
 
 // SearchIssue finds every linked GitHub issue with this number in the selected
-// team and category. It searches from the beginning regardless of the board cursor.
+// team, campaign and category. It starts at the beginning regardless of the board cursor.
 func (c *Client) SearchIssue(ctx context.Context, q Query, number int64) ([]Work, error) {
 	if number <= 0 {
 		return nil, errors.New("issue number must be positive")
