@@ -30,6 +30,7 @@ class _Transport implements FactoryTransport {
   bool enabled = true, deviceFlow = true;
   FactoryResponse? authStatus;
   String? version;
+  Object? signedInVersion;
   Completer<FactoryResponse>? pendingMe;
   Completer<FactoryResponse>? pendingSignOut;
   Completer<FactoryResponse>? lateName;
@@ -71,6 +72,7 @@ class _Transport implements FactoryTransport {
             ok({
               'instance_id': instanceId,
               'factory_name': 'Workshop ${uri.port}',
+              if (signedInVersion != null) 'controller_version': signedInVersion,
             }),
       '/api/v1/status' => lateName?.future ?? const FactoryResponse(404, []),
       _overview => lateOverview?.future ?? ok(fixture('overview', 'normal')),
@@ -176,10 +178,53 @@ void main() {
       );
       await t.pumpAndSettle();
       expect(find.text('Live workshop'), findsWidgets);
-      expect(paths(), [_status, _me, '/health', _overview, campaignListPath]);
+      expect(paths(), [_status, _me, _overview, campaignListPath]);
       expect(wire.visits.map((u) => u.origin).toSet(), {_first});
     },
   );
+
+  for (final (value, label, warning) in [
+    ('4.5.0', '4.5.0', null),
+    ('4.4.0', '4.4.0', 'Controller too old'),
+    ('4.7.0', '4.7.0', 'Controller too new'),
+    ('dev', 'dev', null),
+    (null, 'Unknown', null),
+    (42, 'Unknown', null),
+  ]) {
+    testWidgets('restored identity supplies version $value to Overview and About', (t) async {
+      wire.signedInVersion = value;
+      wire.version = '3.0.0';
+      await start(t);
+      expect(find.text('Needs you'), findsOneWidget);
+      for (final title in ['Controller too old', 'Controller too new']) {
+        expect(find.text(title), warning == title ? findsOneWidget : findsNothing);
+      }
+      await chooseOverflow(t, 'About');
+      await t.pumpAndSettle();
+      expect(find.text('Controller version $label'), findsOneWidget);
+      expect(paths(), [_status, _me, _overview, campaignListPath]);
+    });
+  }
+
+  testWidgets('only a verified sign-in can supply a private version', (t) async {
+    wire.stored.remove(_first);
+    wire.signedInVersion = '4.7.0';
+    await start(t);
+    expect(paths(), [_status]);
+    expect(find.text('Controller too new'), findsNothing);
+    await approve(t);
+    expect(find.text('Controller too new'), findsOneWidget);
+    wire.refuse = _overview;
+    await refreshVisible(t);
+    expect(find.text('Sign in needed'), findsOneWidget);
+    expect(find.text('Controller too new', skipOffstage: false), findsNothing);
+    wire.refuse = null;
+    wire.signedInVersion = null;
+    await approve(t);
+    await chooseOverflow(t, 'About');
+    await t.pumpAndSettle();
+    expect(find.text('Controller version Unknown'), findsOneWidget);
+  });
 
   for (final (scenario, snapshot) in [
     ('fresh', null),
@@ -297,16 +342,23 @@ void main() {
   testWidgets('late 401 after changing ports cannot revoke another selection', (
     t,
   ) async {
+    wire.signedInVersion = '4.4.0';
     await start(t);
+    expect(find.text('Controller too old'), findsOneWidget);
     final late = Completer<FactoryResponse>();
     wire.lateOverview = late;
     await tapRefresh(t);
     wire.lateOverview = null;
+    wire.signedInVersion = '4.6.1';
     await _select(t, _second);
     late.complete(const FactoryResponse(401, []));
     await t.pumpAndSettle();
     expect(find.text('Workshop 9443'), findsWidgets);
     expect(wire.stored.containsKey(_second), isTrue);
+    expect(find.text('Controller too old'), findsNothing);
+    await chooseOverflow(t, 'About');
+    await t.pumpAndSettle();
+    expect(find.text('Controller version 4.6.1'), findsOneWidget);
   });
 
   for (final id in [_otherId, null]) {

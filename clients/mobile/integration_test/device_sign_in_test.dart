@@ -113,6 +113,14 @@ void main() {
         expect(find.text(origin.origin), findsOneWidget);
         expect(find.text('Sign in'), findsNothing);
         expect(await sessions.read(origin) != null, isTrue);
+        await t.tap(find.byTooltip('More options').hitTestable());
+        await t.pumpAndSettle();
+        await t.tap(find.text('About'));
+        await t.pumpAndSettle();
+        expect(find.textContaining('Controller version '), findsOneWidget);
+        expect(find.text('Controller version Unknown'), findsNothing);
+        await t.pageBack();
+        await t.pumpAndSettle();
       }
 
       Future<_Counts> signIn(Uri origin) async {
