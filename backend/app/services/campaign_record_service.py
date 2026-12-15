@@ -19,6 +19,8 @@ from sqlalchemy.exc import IntegrityError
 from app.models.database import (
     AgentTeamPreset,
     Campaign,
+    CampaignDesignFinding,
+    CampaignDesignReview,
     FactoryAuditEvent,
     FactoryContextKey,
     GithubWorkItem,
@@ -28,7 +30,7 @@ from app.services import factory_audit_service as audit
 from app.services.github_client import GithubClientResponseError
 
 OPEN_STATUSES = ("active", "finishing")
-_CLAUSE_BOUNDARY = re.compile(r"\s+(?=-(?:label|milestone)(?:[:\s]|$))")
+_CLAUSE_BOUNDARY = re.compile(r"(?<=\s)(?=-(?:label|milestone)(?:[:\s]|$))")
 
 
 class CampaignError(ValueError):
@@ -92,8 +94,8 @@ def parse_selector(selector: str) -> CampaignSelector:
     """Parse a base selector and at most one label exclusion."""
     if not isinstance(selector, str):
         raise CampaignError("campaign_selector_invalid")
-    base, *clauses = _CLAUSE_BOUNDARY.split(selector)
-    kind, _, value = base.partition(":")
+    base, *clauses = _CLAUSE_BOUNDARY.split(selector, maxsplit=2)
+    kind, _, value = (base.rstrip() if clauses else base).partition(":")
     if kind not in {"label", "milestone"} or not value.strip() or len(clauses) > 1:
         raise CampaignError("campaign_selector_invalid")
     if not clauses:
@@ -308,6 +310,14 @@ async def adjust_selector(
             raise CampaignError("campaign_not_active")
         raise CampaignError("campaign_selector_changed")
     if selector != expected_selector:
+        # A legacy uncertain finding could have created an issue before its publication destination was recorded.
+        await db.execute(update(CampaignDesignFinding).where(
+            CampaignDesignFinding.review_id.in_(select(CampaignDesignReview.id).where(
+                CampaignDesignReview.campaign_id == campaign_id,
+            )),
+            CampaignDesignFinding.publication == "uncertain",
+            CampaignDesignFinding.publication_selector.is_(None),
+        ).values(publication_selector=expected_selector))
         await audit.record_event(
             db, event_kind="campaign_selector_adjusted", source="campaign_record_service.adjust_selector",
             occurred_at=datetime.now(UTC), actor=actor, team_preset_id=campaign.preset_id,

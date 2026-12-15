@@ -71,6 +71,7 @@ class Feature:
 @dataclass(frozen=True)
 class ScopeObservation:
     campaign_id: int
+    selector: str
     scope_key: str
     owner: str
     repo: str
@@ -114,7 +115,7 @@ async def _scope_context(
 
 
 def _snapshot_scope(scope: TeamGithubScope, campaign: Campaign, scope_key: str) -> ScopeObservation:
-    return ScopeObservation(campaign.id, scope_key, scope.repo_owner, scope.repo_name,
+    return ScopeObservation(campaign.id, campaign.selector, scope_key, scope.repo_owner, scope.repo_name,
                             _integration_ref(scope), _settings(scope), frozenset(),
                             scope.github_auth_mode, scope.github_app_installation_id)
 
@@ -193,6 +194,13 @@ async def _features(
 
 
 async def _lock_scope(db: AsyncSession, scope_id: int, observed: ScopeObservation) -> TeamGithubScope:
+    # Reserve the campaign before the scope, matching the design delivery acceptance lock order.
+    campaign_id = await db.scalar(update(Campaign).where(
+        Campaign.id == observed.campaign_id, Campaign.selector == observed.selector,
+        Campaign.status.in_(campaigns.OPEN_STATUSES),
+    ).values(selector=Campaign.selector).returning(Campaign.id).execution_options(synchronize_session=False))
+    if campaign_id is None:
+        raise DesignReviewError("design_review_context_changed")
     locked = await db.scalar(update(TeamGithubScope).where(
         TeamGithubScope.id == scope_id, TeamGithubScope.enabled.is_(True),
     ).values(updated_at=TeamGithubScope.updated_at).returning(TeamGithubScope.id)
@@ -249,7 +257,7 @@ async def reconcile_scope(db: AsyncSession, scope_id: int, client: GithubClient)
                 feature_digest=feature.digest, reference=feature.reference, deliveries=feature.deliveries,
                 integration_ref=observed.integration_ref, preview=observed.preview,
             ))
-    await _publish_followups(db, scope_id, observed, campaign.selector, client)
+    await _publish_followups(db, scope_id, observed, client)
 
 
 async def _reviewer(
@@ -660,7 +668,7 @@ def _issue_matches(issue: dict, owner: str, repo: str, marker: str) -> bool:
 
 
 async def _publish_followups(
-    db: AsyncSession, scope_id: int, observed: ScopeObservation, selector: str, client: GithubClient,
+    db: AsyncSession, scope_id: int, observed: ScopeObservation, client: GithubClient,
 ) -> None:
     outstanding = (await db.execute(select(CampaignDesignFinding, CampaignDesignReview.source_issue_number)
         .join(CampaignDesignReview).where(
@@ -669,10 +677,14 @@ async def _publish_followups(
             CampaignDesignFinding.publication != "linked",
             (CampaignDesignFinding.accepted_at.is_(None) | (CampaignDesignFinding.publication == "uncertain")),
         ).order_by(CampaignDesignFinding.id))).all()
-    if not outstanding:
-        return
-    labels, milestone, issues = await _destination(client, observed.owner, observed.repo, selector)
+    destinations: dict[str, tuple[list[str], int | None, list[dict]]] = {}
     for finding, source in outstanding:
+        selector = observed.selector
+        if finding.publication == "uncertain" and finding.publication_selector is not None:
+            selector = finding.publication_selector
+        if selector not in destinations:
+            destinations[selector] = await _destination(client, observed.owner, observed.repo, selector)
+        labels, milestone, issues = destinations[selector]
         matches = [issue for issue in issues if _issue_matches(issue, observed.owner, observed.repo, finding.marker)]
         if len(matches) == 1:
             await _link_issue(db, finding, matches[0])
@@ -692,7 +704,7 @@ async def _publish_followups(
         claimed = await db.scalar(update(CampaignDesignFinding).where(
             CampaignDesignFinding.id == finding.id, CampaignDesignFinding.publication == "pending",
             CampaignDesignFinding.accepted_at.is_(None),
-        ).values(publication="uncertain").returning(CampaignDesignFinding.id)
+        ).values(publication="uncertain", publication_selector=selector).returning(CampaignDesignFinding.id)
           .execution_options(synchronize_session=False))
         await db.commit()
         if claimed is None:

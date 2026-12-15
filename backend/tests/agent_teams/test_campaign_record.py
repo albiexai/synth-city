@@ -214,6 +214,18 @@ async def test_a_malformed_selector_is_refused(tmp_path):
             assert (await db.scalars(select(Campaign))).all() == [], selector
 
 
+async def test_selector_boundaries_preserve_whitespace_and_colons_in_names():
+    selection = campaigns.CampaignSelector
+    for selector, expected in [
+        ("label:project:next ", selection("label", "project:next ")),
+        ("milestone:Design release", selection("milestone", "Design release")),
+        ("milestone:Design release \t  -label:client: mobile apps",
+         selection("milestone", "Design release", "client: mobile apps")),
+        ("label:project:next -label:old work", selection("label", "project:next", "old work")),
+    ]:
+        assert campaigns.parse_selector(selector) == expected
+
+
 @pytest.mark.invariant
 async def test_a_team_has_at_most_one_active_or_finishing_campaign(tmp_path):
     # Scenario: an active, then a finishing first campaign, each on a database of its own (was 2 parametrized cases).

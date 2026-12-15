@@ -1588,6 +1588,7 @@ class CampaignDesignFinding(Base):
     detail: Mapped[str] = mapped_column(Text)
     marker: Mapped[str] = mapped_column(String, unique=True)
     publication: Mapped[str] = mapped_column(String, default="pending")
+    publication_selector: Mapped[str | None] = mapped_column(String)
     followup_issue_number: Mapped[int | None] = mapped_column(Integer)
     followup_issue_url: Mapped[str | None] = mapped_column(String)
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime)
