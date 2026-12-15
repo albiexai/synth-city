@@ -1,5 +1,6 @@
 """Factory Supervisor registration and inherited coverage with isolated data."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -21,6 +22,11 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 FACTORY = "/api/v1/factory/supervisor"
 PRESETS = "/api/v1/agent-teams/presets"
 USERS = "/api/v1/users"
+
+
+@pytest.fixture(autouse=True)
+def match_production_session(user_store):
+    user_store.configure(autoflush=False)
 
 
 async def setup_factory(user_store):
@@ -103,9 +109,27 @@ async def test_registration_guard_removal(read_client, user_store, monkeypatch, 
     monkeypatch.setattr(factory_supervisor, "_check_registration_actor", skipped)
     monkeypatch.setattr(factory_supervisor, "sync_factory_supervisor", AsyncMock())
     response = await register(read_client, headers if browser else other_headers, actor)
-    skipped.assert_awaited_once()
+    if skipped.await_count != 1 or response.status_code != 200:
+        pytest.fail("The substituted eligibility guard did not admit the fixture registration.")
     expected = (409, "browser_actor_not_assignable") if browser else (403, "factory_supervisor_not_owned")
     assert refusal(response) == expected
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Registration needs the version predicate.")
+async def test_registration_version_guard_removal(read_client, user_store, monkeypatch):
+    _, _, _, actor, headers, _, _ = await setup_factory(user_store)
+    assert (await register(read_client, headers, actor)).is_success
+    update = factory_supervisor.update
+
+    def update_without_version(model):
+        return SimpleNamespace(where=lambda singleton, version: update(model).where(singleton))
+
+    monkeypatch.setattr(factory_supervisor, "update", update_without_version)
+    response = await register(read_client, headers, None)
+    if response.status_code != 200:
+        pytest.fail("The substituted version predicate did not admit the fixture update.")
+    assert refusal(response) == (409, "factory_supervisor_binding_changed")
 
 
 async def test_legacy_binding_source_backfill(user_store):

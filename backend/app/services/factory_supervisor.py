@@ -59,16 +59,16 @@ async def bind_factory_supervisor(db, *, actor_id: int | None, expected_binding_
         raise UserPolicyError(403, "admin_required")
     binding = await db.get(FactorySupervisorBinding, 1, populate_existing=True)
     before = _registration_view(binding)
-    if before["binding_version"] != expected_binding_version:
+    if binding is None and expected_binding_version != 0:
         raise UserPolicyError(409, "factory_supervisor_binding_changed")
     actor_ids = {value for value in (before["actor_id"], actor_id) if value is not None}
     if actor_ids:
         await db.execute(select(MailExternalActor.id).where(MailExternalActor.id.in_(actor_ids))
                          .order_by(MailExternalActor.id).with_for_update())
+    actor = None
     if actor_id is not None:
         actor = await db.get(MailExternalActor, actor_id, populate_existing=True)
         await _check_registration_actor(db, actor, principal)
-        actor.was_bound_as_supervisor = True
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     after = {"actor_id": actor_id, "binding_version": expected_binding_version + 1,
@@ -82,6 +82,8 @@ async def bind_factory_supervisor(db, *, actor_id: int | None, expected_binding_
         ).values(**after))
         if result.rowcount != 1:
             raise UserPolicyError(409, "factory_supervisor_binding_changed")
+    if actor is not None:
+        actor.was_bound_as_supervisor = True
 
     recording_actor = audit.derive_actor(actor_kind="operator", via=principal.via)
     await audit.record_event(
@@ -98,6 +100,8 @@ async def bind_factory_supervisor(db, *, actor_id: int | None, expected_binding_
 
 async def sync_factory_supervisor(db, *, recording_actor: dict) -> dict[str, int]:
     """Refresh inherited bindings within the caller's policy transaction."""
+    # Production sessions have autoflush disabled. Include pending policy mutations in these reads.
+    await db.flush()
     registration = (await db.execute(_registered_actor())).one_or_none()
     directed = set()
     desired_actor = None
