@@ -40,6 +40,8 @@ type campaignListPanel struct {
 	blocked  string // sign-in or permission refusal; no further reads
 	row      int
 	scroll   int
+	notice   string // a short remark for the last key
+	retro    *campaignRetro
 }
 
 type campaignListResult struct {
@@ -57,8 +59,13 @@ func (m *model) openCampaignList() tea.Cmd {
 }
 
 func (m *model) closeCampaignList() {
-	if p := m.campaignList; p != nil && p.cancel != nil {
-		p.cancel()
+	if p := m.campaignList; p != nil {
+		if p.cancel != nil {
+			p.cancel()
+		}
+		if p.retro != nil && p.retro.cancel != nil {
+			p.retro.cancel()
+		}
 	}
 	m.campaignList = nil
 }
@@ -118,8 +125,7 @@ func (m *model) receiveCampaignList(msg campaignListResult, now time.Time) {
 	}
 	p.cancel()
 	p.cancel, p.pending = nil, ""
-	var he *factory.HTTPError
-	switch {
+	switch blocked := campaignRefusal(msg.err); {
 	case msg.err == nil:
 		if msg.refresh {
 			p.items, p.ids, p.loaded, p.row, p.scroll = nil, map[int64]bool{}, 0, 0, 0
@@ -134,10 +140,8 @@ func (m *model) receiveCampaignList(msg campaignListResult, now time.Time) {
 		}
 		p.loaded += len(msg.pages)
 		p.next, p.total, p.readAt, p.failed, p.err = msg.next, msg.pages[len(msg.pages)-1].Total, now, "", nil
-	case errors.As(msg.err, &he) && he.Status == http.StatusUnauthorized:
-		p.items, p.ids, p.next, p.blocked = nil, map[int64]bool{}, nil, "Sign-in required · This controller requires sign-in to read campaigns."
-	case errors.As(msg.err, &he) && he.Status == http.StatusForbidden:
-		p.items, p.ids, p.next, p.blocked = nil, map[int64]bool{}, nil, "Not allowed · You don’t have permission to view this information."
+	case blocked != "":
+		p.items, p.ids, p.next, p.blocked = nil, map[int64]bool{}, nil, blocked
 	default:
 		p.failed, p.err = "next", msg.err
 		if msg.refresh {
@@ -146,9 +150,29 @@ func (m *model) receiveCampaignList(msg campaignListResult, now time.Time) {
 	}
 }
 
+// campaignRefusal words a 401 or 403, which stop all further reads; any other error is "".
+func campaignRefusal(err error) string {
+	var he *factory.HTTPError
+	switch {
+	case errors.As(err, &he) && he.Status == http.StatusUnauthorized:
+		return "Sign-in required · This controller requires sign-in to read campaigns."
+	case errors.As(err, &he) && he.Status == http.StatusForbidden:
+		return "Not allowed · You don’t have permission to view this information."
+	}
+	return ""
+}
+
 func (m *model) campaignListKey(key string) tea.Cmd {
 	p := m.campaignList
+	if p.retro != nil {
+		return m.campaignRetroKey(key)
+	}
+	p.notice = ""
 	switch key {
+	case "enter":
+		if p.row < len(p.items) {
+			return m.openCampaignRetro(p.items[p.row])
+		}
 	case "esc", "C":
 		m.closeCampaignList()
 	case "r":
@@ -172,6 +196,9 @@ func (m *model) campaignListKey(key string) tea.Cmd {
 }
 
 func renderCampaignList(s screen, p ink) string {
+	if s.campaignList.retro != nil {
+		return renderCampaignRetro(s, p)
+	}
 	w, h := s.Width, s.Height
 	l := s.campaignList
 	title := "Campaigns"
@@ -191,6 +218,9 @@ func renderCampaignList(s screen, p ink) string {
 		note(danger, "Controller unavailable · "+plain(l.err.Error()))
 	case l.failed == "first":
 		note(danger, "Stale · refresh failed")
+	}
+	if l.notice != "" {
+		note(quiet, l.notice)
 	}
 	if !l.readAt.IsZero() {
 		note(quiet, observedLabel(l.readAt, s.Now))
@@ -213,7 +243,7 @@ func renderCampaignList(s screen, p ink) string {
 		note(quiet, "] load more")
 	}
 	lines = append(lines, campaignListLines(s, p)...)
-	hints := []string{"Esc close", "↑/↓ select", "PgUp/PgDn scroll", "] more", "r reload"}
+	hints := []string{"Enter retrospective", "Esc close", "↑/↓ select", "PgUp/PgDn scroll", "] more", "r reload"}
 	for len(lines) < h-1 {
 		lines = append(lines, "")
 	}

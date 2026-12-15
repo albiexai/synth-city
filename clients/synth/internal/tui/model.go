@@ -51,6 +51,8 @@ type reader interface {
 	Teams(context.Context) ([]factory.Team, error)
 	TeamRoster(context.Context) ([]factory.TeamPreset, error)
 	CampaignList(context.Context, factory.CampaignQuery) (factory.CampaignPage, error)
+	CampaignHealth(context.Context, factory.Campaign) (factory.CampaignHealth, error)
+	CampaignPace(context.Context, factory.Campaign) (*factory.CampaignPace, error)
 	TeamMembers(context.Context, int64) ([]factory.TeamMember, error)
 	TeamSummary(context.Context, int64, func() time.Time) (factory.TeamSummary, error)
 	Campaigns(context.Context, int64) ([]factory.CampaignProgress, error)
@@ -706,6 +708,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveCampaigns(msg, now)
 	case teamResult:
 		m.receiveTeams(msg)
+	case campaignRetroResult:
+		m.receiveCampaignRetro(msg, now)
 	case campaignListResult:
 		m.receiveCampaignList(msg, now)
 	case teamsResult:
