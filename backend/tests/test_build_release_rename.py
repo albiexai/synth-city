@@ -58,7 +58,9 @@ def _version_fixture(tmp_path):
     for relative in ("VERSION", "scripts/bump-version.sh", "frontend/package.json",
                      "frontend/package-lock.json", "backend/pyproject.toml",
                      "backend/uv.lock", "backend/app/config.py", "CHANGELOG.md",
-                     "scripts/sync-docs-changelog.py", "docs/changelog.md"):
+                     "scripts/sync-docs-changelog.py", "docs/changelog.md",
+                     "clients/mobile/pubspec.yaml", "clients/mobile/pubspec.lock",
+                     "clients/mobile/lib/app_version.g.dart", "clients/synth/Makefile"):
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / relative, target)
@@ -70,11 +72,11 @@ def _version_fixture(tmp_path):
     return tmp_path
 
 
-def _bump(root, *, argument=True, env=None):
+def _bump(root, *, version=SYNTHETIC_VERSION, argument=True, env=None):
     if not argument:
-        (root / "VERSION").write_text(SYNTHETIC_VERSION + "\n")
+        (root / "VERSION").write_text(version + "\n")
     return subprocess.run(["bash", str(root / "scripts/bump-version.sh"),
-                           *([SYNTHETIC_VERSION] if argument else [])],
+                           *([version] if argument else [])],
                           cwd=root, env=env, capture_output=True, text=True, timeout=20)
 
 
@@ -91,6 +93,49 @@ def test_bump_updates_and_reports_the_renamed_uv_entry_not_other_packages(tmp_pa
     assert re.search(r"uv\.lock:\s+" + re.escape(SYNTHETIC_VERSION), result.stdout)
     assert [p for p in after["package"] if p["name"] != BACKEND_NAME] == [
         p for p in before["package"] if p["name"] != BACKEND_NAME]
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_bump_increments_android_once_and_preserves_the_pubspec_lock(tmp_path, staged):
+    root = _version_fixture(tmp_path)
+    version = "9.8.7"
+    app = root / "clients/mobile"
+    pubspec = app / "pubspec.yaml"
+    dart = app / "lib/app_version.g.dart"
+    lock = app / "pubspec.lock"
+    old_label = yaml.safe_load(pubspec.read_text())["version"]
+    if staged:
+        staged_label = f"{version}+{old_label.rsplit('+', 1)[1]}"
+        for path in (pubspec, dart):
+            path.write_text(path.read_text().replace(old_label, staged_label))
+    old_lock = lock.read_bytes()
+
+    result = _bump(root, version=version)
+    assert result.returncode == 0, result.stderr
+    label = f"{version}+{int(old_label.rsplit('+', 1)[1]) + 1}"
+    assert (root / "VERSION").read_text().strip() == version
+    assert yaml.safe_load(pubspec.read_text())["version"] == label
+    assert f"const appVersion = '{label}';" in dart.read_text().splitlines()
+    assert lock.read_bytes() == old_lock
+    assert re.search(r"Android:\s+" + re.escape(label), result.stdout)
+    assert f"{version} via the VERSION linker flag in make release" in result.stdout
+
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    repeat = _bump(root, version=version)
+    assert repeat.returncode == 0, repeat.stderr
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_bump_rejects_an_exhausted_android_build_number_before_writing(tmp_path):
+    root = _version_fixture(tmp_path)
+    pubspec = root / "clients/mobile/pubspec.yaml"
+    pubspec.write_text(re.sub(r"^version: .+$", "version: 9.8.6+2100000000",
+                              pubspec.read_text(), count=1, flags=re.MULTILINE))
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    result = _bump(root, version="9.8.7")
+    assert result.returncode != 0
+    assert "Android build number is out of range." in result.stderr
+    assert {path: path.read_bytes() for path in before} == before
 
 
 @pytest.mark.parametrize("defect", ["missing", "duplicate", "write_mismatch"])

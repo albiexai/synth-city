@@ -20,51 +20,56 @@ class ReleaseError(Exception):
     """Only fixed, public diagnostics may reach the release log."""
 
 
-def version_code(version):
-    if not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d?)\.(0|[1-9]\d?)", version, re.ASCII):
-        raise ReleaseError("Use a numeric release with minor and patch in 0..99.")
-    major, minor, patch = map(int, version.split("."))
-    code = major * 10000 + minor * 100 + patch
-    if not 0 < code <= 2_100_000_000:
-        raise ReleaseError("Android version code out of range.")
-    return code
-
-
 def check_sources():
     version = (ROOT / "VERSION").read_text().strip()
-    label = f"{version}+{version_code(version)}"
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
+        raise ReleaseError("Use a numeric Android release version.")
+
     pubspec = (APP / "pubspec.yaml").read_text().splitlines()
+    fields = [line for line in pubspec if line.startswith("version:")]
+    if len(fields) != 1:
+        raise ReleaseError("Expected one Android version field in pubspec.yaml.")
+    match = re.fullmatch(rf"version:[ \t]*{re.escape(version)}\+([1-9][0-9]{{0,9}})"
+                         r"[ \t]*(?:[ \t]#.*)?", fields[0])
+    if not match:
+        raise ReleaseError("Android pubspec version differs from VERSION or has an invalid build number.")
+    code = int(match[1])
+    if code > 2_100_000_000:
+        raise ReleaseError("Android version code out of range.")
+
     dart = (APP / "lib/app_version.g.dart").read_text().splitlines()
-    if f"version: {label}" not in pubspec or f"const appVersion = '{label}';" not in dart:
-        raise ReleaseError("Android version differs from VERSION. Update pubspec.yaml and regenerate the brand.")
-    return version
+    declarations = [line.rstrip() for line in dart if line.startswith("const appVersion ")]
+    if declarations != [f"const appVersion = '{version}+{code}';"]:
+        raise ReleaseError("Android generated version differs from pubspec.yaml. Regenerate the brand.")
+    return version, code
 
 
 def tools():
     return Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
 
 
-def check_package(apk, version):
+def check_package(apk, version, code):
     result = subprocess.run([tools() / "aapt", "dump", "badging", apk],
                             capture_output=True, check=True, text=True)
-    expected = (f"package: name='ai.albiex.synth_mobile' versionCode='{version_code(version)}' "
+    expected = (f"package: name='ai.albiex.synth_mobile' versionCode='{code}' "
                 f"versionName='{version}' ")
     if not result.stdout.startswith(expected) or "application-debuggable" in result.stdout.splitlines():
         raise ReleaseError("Wrong Android package, version or release mode.")
 
 
-def build(version):
+def build(version, code):
     print("Building an unsigned APK. Do not publish this file.", flush=True)
     APK.unlink(missing_ok=True)
     # Flutter must regenerate the release plugin list without integration_test.
     subprocess.run(["flutter", "build", "apk", "--release"], cwd=APP, check=True)
-    check_sources()
-    check_package(APK, version)
+    if check_sources() != (version, code):
+        raise ReleaseError("Android release version changed during the build.")
+    check_package(APK, version, code)
     subprocess.run([tools() / "zipalign", "-c", "-P", "16", "4", APK], check=True)
     result = subprocess.run([tools() / "apksigner", "verify", APK], capture_output=True)
     if result.returncode != 1 or b"Missing META-INF/MANIFEST.MF" not in result.stderr:
         raise ReleaseError("Expected an unsigned release APK.")
-    print(f"Checked unsigned APK {version}+{version_code(version)}.")
+    print(f"Checked unsigned APK {version}+{code}.")
 
 
 def sign(apk, output, inputs):
@@ -100,16 +105,16 @@ def fingerprint(apk):
     return matches[0].lower()
 
 
-def publish_files(version, inputs):
+def publish_files(version, code, inputs):
     expected = os.environ.get("ANDROID_SIGNING_CERT_SHA256", "")
     if not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
         raise ReleaseError("Set ANDROID_SIGNING_CERT_SHA256 to 64 hexadecimal digits.")
-    check_package(APK, version)
+    check_package(APK, version, code)
     target = ROOT / f"albiex-synth-city-v{version}.apk"
     with tempfile.TemporaryDirectory(dir=ROOT) as directory:
         signed = Path(directory) / "signed.apk"
         sign(APK, signed, inputs)
-        check_package(signed, version)
+        check_package(signed, version, code)
         cert = fingerprint(signed)
         if cert != expected.lower():
             raise ReleaseError("The Android signing certificate differs from the trusted fingerprint.")
@@ -122,11 +127,11 @@ def publish_files(version, inputs):
 def main():
     try:
         inputs = {k: os.environ.pop(k, "") for k in SIGNING}
-        version = check_sources()
+        version, code = check_sources()
         if sys.argv[1:] == ["build"]:
-            build(version)
+            build(version, code)
         elif sys.argv[1:] == ["sign"] and os.environ.get("DRY_RUN") == "false":
-            publish_files(version, inputs)
+            publish_files(version, code, inputs)
         else:
             raise ReleaseError("Use build for an unsigned dry run. Signing requires an explicit release.")
     except ReleaseError as exc:
