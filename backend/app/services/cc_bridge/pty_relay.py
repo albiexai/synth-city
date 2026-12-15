@@ -376,20 +376,26 @@ class PtyRelay:
 
         if self.process:
             try:
-                self.process.terminate()
-                self.process.wait(timeout=2)
-            except (subprocess.TimeoutExpired, ProcessLookupError):
                 try:
-                    self.process.kill()
-                except ProcessLookupError:
-                    pass
-            stderr_stream = getattr(self.process, "stderr", None)
-            if stderr_stream is not None:
-                self._stderr_fd = None  # before the close, so no reader uses a recycled fd
-                try:
-                    stderr_stream.close()
+                    self.process.terminate()
+                    self.process.wait(timeout=2)
+                except (subprocess.TimeoutExpired, ProcessLookupError):
+                    try:
+                        self.process.kill()
+                        self.process.wait(timeout=2)  # reap the child so it does not stay a zombie
+                    except (OSError, subprocess.TimeoutExpired):
+                        logger.warning("Could not kill or reap pty child for %s", self.target, exc_info=True)
                 except OSError:
-                    pass
+                    # e.g. PermissionError when the child belongs to another user; still release the stderr fd below.
+                    logger.warning("Could not signal pty child for %s", self.target, exc_info=True)
+            finally:
+                stderr_stream = getattr(self.process, "stderr", None)
+                if stderr_stream is not None:
+                    self._stderr_fd = None  # before the close, so no reader uses a recycled fd
+                    try:
+                        stderr_stream.close()
+                    except OSError:
+                        pass
 
 
 async def close_all_relays() -> None:
