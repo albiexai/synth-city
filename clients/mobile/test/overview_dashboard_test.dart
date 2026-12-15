@@ -45,10 +45,14 @@ class _Observation implements FactoryTransport {
   int status = 200;
   int reads = 0;
   FutureOr<FactoryResponse> Function(Uri)? campaignRead;
+  FutureOr<FactoryResponse> Function(Uri)? workRead;
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path == '/api/v1/factory/work-items') {
+      return workRead?.call(uri) ?? const FactoryResponse(503, []);
+    }
     if (uri.path == campaignListPath || uri.path.endsWith('/summary')) {
       if (campaignRead != null) return campaignRead!(uri);
       if (uri.path == campaignListPath) return liveCampaignPage(const []);
@@ -104,7 +108,10 @@ Future<void> _open(
       home: Scaffold(
         body: OverviewDashboard(
           controller: controller,
-          openWork: openWork ?? (_) => fail('Unexpected navigation'),
+          openWork: (category, {campaignId}) {
+            if (openWork == null) fail('Unexpected navigation');
+            openWork(category);
+          },
           openCampaign: openCampaign ?? (_) => fail('Unexpected campaign navigation'),
           openItem: openItem ?? (_) => fail('Unexpected item navigation'),
           changeController: () => fail('Unexpected controller change'),
@@ -410,6 +417,12 @@ void main() {
     await t.ensureVisible(title);
     final card = find.bySemanticsLabel(RegExp('^Campaign #2, '));
     expect(t.getSemantics(card).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+    await t.scrollUntilVisible(find.text('Campaign work counts unknown'), 160);
+    expect(_tile('total'), findsNothing);
+    await t.tap(find.text('Show all time'));
+    await t.pumpAndSettle();
+    expect(find.text('View all 24'), findsOneWidget);
+    expect(find.text('All time · Campaign scope unknown'), findsOneWidget);
   });
 
   testWidgets('ambiguous campaign identity and wrong-team summaries have no links', (t) async {
@@ -439,6 +452,8 @@ void main() {
       final card = find.bySemanticsLabel(RegExp('^$id, Milestone, '));
       expect(t.getSemantics(card).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
     }
+    await t.scrollUntilVisible(find.text('All time · Multiple active campaigns'), 160);
+    expect(find.text('View all 24'), findsOneWidget);
   });
 
   testWidgets('a malformed neighbour does not poison an exact campaign link', (t) async {
@@ -457,6 +472,40 @@ void main() {
     await t.ensureVisible(find.text('12 of 18 done'));
     await t.tap(find.text('12 of 18 done'));
     expect(opened, [22]);
+  });
+
+  testWidgets('Work switches scope without changing factory attention or rereading', (t) async {
+    final requests = <Uri>[];
+    final wire = _Observation(t.binding.clock.now())
+      ..campaignRead = (uri) {
+        return uri.path == campaignListPath
+            ? liveCampaignPage([liveCampaignRow(11, 1)])
+            : ok({'preset_id': 1, 'campaign': teamCampaign()});
+      }
+      ..workRead = (uri) {
+        requests.add(uri);
+        return ok(campaignWorkPage(11));
+      };
+    final controller = _controller(t, wire);
+    await controller.refresh();
+    await _open(t, controller);
+    expect(find.text('Work · 11'), findsOneWidget);
+    expect(find.text('View all 2'), findsOneWidget);
+    expect(t.widget<Text>(_number('finished')).data, '1');
+    expect(t.widget<Text>(_number('attention')).data, '3');
+    await t.ensureVisible(find.text('All time'));
+    await t.tap(find.text('All time'));
+    await t.pumpAndSettle();
+    expect(find.text('View all 24'), findsOneWidget);
+    expect(t.widget<Text>(_number('finished')).data, '6');
+    await t.tap(find.text('This campaign'));
+    await t.pumpAndSettle();
+    expect(find.text('View all 2'), findsOneWidget);
+    expect(t.widget<Text>(_number('finished')).data, '1');
+    expect(requests.single.queryParameters, {
+      'category': 'all', 'campaign_id': '11', 'limit': '1',
+    });
+    expect(wire.reads, 1);
   });
 
   testWidgets('urgency comes first and each whole tile opens its own filter', (
@@ -479,6 +528,7 @@ void main() {
     expect(t.getSize(_tile('total')).shortestSide, greaterThanOrEqualTo(48));
     await t.tap(viewAll);
     expect(filters, ['all']);
+    expect(find.text('All time · No active campaign'), findsOneWidget);
 
     final boxes = _tiles.map((entry) => t.getRect(_tile(entry.$1))).toList();
     for (var i = 1; i < boxes.length; i++) {

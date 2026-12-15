@@ -77,6 +77,7 @@ void main() {
       expect(tester.widget<Text>(value).data, '${counts[category] ?? 0}');
     }
     await tester.ensureVisible(find.byKey(const ValueKey('tile-total')));
+    expect(find.text('All time · No active campaign'), findsOneWidget);
     expect(find.text('View all ${counts['total']}'), findsOneWidget);
     expect(find.byKey(const ValueKey('nav-overview')), findsOneWidget);
   });

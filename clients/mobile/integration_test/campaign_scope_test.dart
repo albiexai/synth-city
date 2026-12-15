@@ -33,6 +33,7 @@ void main() {
     Future<void> tap(Finder finder) async {
       await waitFor(finder);
       await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
       await tester.tap(finder);
       await tester.pumpAndSettle();
     }
@@ -113,5 +114,24 @@ void main() {
     for (final id in attention) {
       expect(keyed('work-item-$id'), findsNothing);
     }
+
+    await tap(keyed('nav-overview'));
+    final total = keyed('tile-total');
+    final campaignTotal = (expected['campaignItems'] as List).length;
+    await tester.scrollUntilVisible(total, 150);
+    await waitFor(find.text('View all $campaignTotal'));
+    // The fixture has one active item outside the campaign.
+    final active = keyed('count-active');
+    expect(tester.widget<Text>(active).data, '0');
+    await tap(find.text('All time'));
+    await waitFor(find.text('View all ${expected['allTime']}'));
+    expect(tester.widget<Text>(active).data, '1');
+    await tap(find.text('This campaign'));
+    await waitFor(find.text('Work · $campaignName'));
+    await waitFor(find.text('View all $campaignTotal'));
+    await tap(total);
+    await waitFor(selected('This campaign'));
+    await waitFor(keyed('work-item-${expected['mergedItem']}'));
+    expect(outside, findsNothing);
   });
 }

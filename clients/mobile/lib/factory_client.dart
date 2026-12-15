@@ -194,8 +194,7 @@ final class Overview {
     'unknown',
   ];
 
-  static Overview _decode(_Envelope envelope) {
-    final raw = envelope.data['counts'];
+  static Map<String, int> _decodeCounts(Object? raw) {
     if (raw is! Map<String, dynamic>) throw const FactoryReadException();
     final counts = <String, int>{};
     for (final category in _categories) {
@@ -209,6 +208,11 @@ final class Overview {
       if (value is! int || value < 0) throw const FactoryReadException();
       counts[category] = value;
     }
+    return counts;
+  }
+
+  static Overview _decode(_Envelope envelope) {
+    final counts = _decodeCounts(envelope.data['counts']);
     final automation = OverviewAutomation._decode(envelope.data['automation']);
     return Overview._(
       envelope.generatedAt,
@@ -424,6 +428,30 @@ final class FactoryClient {
   }
 
   static const _workPath = '/api/v1/factory/work-items';
+
+  // The controller counts the entire filtered result before paging the rows.
+  Future<Map<String, int>> campaignWorkCounts(Uri origin, Campaign campaign) async {
+    final envelope = await _read(
+      origin,
+      _workPath,
+      query: {'category': 'all', 'campaign_id': '${campaign.id}', 'limit': '1'},
+    );
+    final data = envelope.data;
+    final filters = _expect<_Json>(data['filters']);
+    final scope = WorkCampaign._decode(data['campaign'], campaign.id);
+    if (scope == null ||
+        scope.selector != campaign.selector ||
+        filters['category'] != 'all' ||
+        _positiveId(filters['campaign_id']) != campaign.id ||
+        filters['team_id'] != null) {
+      throw const FactoryReadException();
+    }
+    final counts = Overview._decodeCounts(data['counts']);
+    if (_count(data['total']) != counts['total']) {
+      throw const FactoryReadException();
+    }
+    return Map.unmodifiable(counts);
+  }
 
   Future<WorkPage> workItems(
     Uri origin, {

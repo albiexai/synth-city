@@ -34,12 +34,18 @@ class _CampaignReads implements FactoryTransport {
   String? next;
   int? total;
   var summaryStatus = 200;
+  final workReads = <Uri>[];
+  FactoryResponse? workReply;
   int? scope = 10;
   final summaries = <int>[];
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path == '/api/v1/factory/work-items') {
+      workReads.add(uri);
+      return workReply ?? ok(campaignWorkPage(101));
+    }
     if (uri.path == campaignListPath) {
       if (uri.queryParameters.containsKey('cursor')) {
         return const FactoryResponse(503, []);
@@ -102,6 +108,59 @@ void main() {
     expect(opens, 3);
   });
 
+  test('multiple live campaigns keep all-time Work without guessing a team', () async {
+    final wire = _CampaignReads()..rows = [
+      liveCampaignRow(101, 7), liveCampaignRow(201, 8),
+    ];
+    final controller = _controller(wire);
+    await controller.refresh();
+    expect(controller.workScope, OverviewWorkScope.multiple);
+    expect(controller.workCounts, controller.observation!.counts);
+    expect(wire.workReads, isEmpty);
+  });
+
+  test('unconfirmed counts never borrow a previous campaign or factory totals', () async {
+    final wire = _CampaignReads();
+    final controller = _controller(wire);
+    await controller.refresh();
+    expect(controller.workCounts!['total'], 2);
+    for (final reply in [
+      ok(campaignWorkPage(102)),
+      ok(campaignWorkPage(101, selector: 'milestone:other')),
+      ok({...campaignWorkPage(101), 'filters': {'category': 'all'}}),
+      ok({...campaignWorkPage(101), 'campaign': null}),
+      ok({...campaignWorkPage(101), 'total': 3}),
+      ok({...campaignWorkPage(101), 'counts': null}),
+      const FactoryResponse(503, []),
+    ]) {
+      wire.workReply = reply;
+      await controller.refresh();
+      expect(controller.workCounts, isNull);
+      expect(controller.observation!.counts['total'], 0);
+    }
+    controller.selectAllTime(true);
+    expect(controller.workCounts!['total'], 0);
+    wire.workReply = const FactoryResponse(401, []);
+    await controller.refresh();
+    expect(controller.status, OverviewStatus.signInRequired);
+    expect(controller.workCounts, isNull);
+  });
+
+  test('a refused campaign count leaves progress and other campaigns usable', () async {
+    final wire = _CampaignReads()..workReply = const FactoryResponse(403, []);
+    final controller = _controller(wire);
+    await controller.refresh();
+    await controller.refresh();
+    expect(wire.workReads, hasLength(1));
+    expect(controller.workCounts, isNull);
+    expect(controller.headlines.single.progress, isNotNull);
+    wire.rows = [liveCampaignRow(102, 7, status: 'finishing')];
+    wire.workReply = ok(campaignWorkPage(102));
+    await controller.refresh();
+    expect(controller.workCampaign!.id, 102);
+    expect(controller.workCounts!['total'], 2);
+  });
+
   test('only one-to-one list identities receive a summary or link', () async {
     final wire = _CampaignReads()..rows = [
       liveCampaignRow(101, 7),
@@ -148,6 +207,8 @@ void main() {
       await controller.refresh();
       final row = controller.headlines.single;
       expect(controller.discovery, CampaignDiscovery.incomplete);
+      expect(controller.workCounts, isNull);
+      expect(wire.workReads, hasLength(1));
       expect(row.selector, 'milestone:101');
       expect(row.progress, isNull);
       expect(row.campaignId, isNull);
