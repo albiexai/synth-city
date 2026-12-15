@@ -31,6 +31,16 @@ func TestFactoriesGolden(t *testing.T) {
 	p.mode = "add"
 	p.previous = &north
 	assertGolden(t, "factories_move", p.View())
+	p.target = north
+	for _, mode := range []string{"remove", "old"} {
+		p.mode = mode
+		assertGolden(t, "factories_"+mode+"_signed_in", p.View())
+		p.width, p.height = 52, 6 // Only the reminder wraps at this width.
+		if p.fits() {
+			t.Fatal("allowed confirmation with an incomplete prompt")
+		}
+		p.width, p.height = 64, 24
+	}
 }
 
 func TestFactoryPickerConfirmsAndOffersRemoval(t *testing.T) {

@@ -210,7 +210,11 @@ func (p *FactoryPicker) prompt() []string {
 	if p.mode == "add" && p.previous != nil {
 		lines = append(lines, "Same instance as "+p.previous.Origin, "Add separately and clear any session at the new address.")
 	}
-	lines = append(lines, p.target.Origin, "y yes   n no")
+	lines = append(lines, p.target.Origin)
+	if (p.mode == "remove" || p.mode == "old") && p.target.SignedIn {
+		lines = append(lines, "To revoke the session, sign out first (O on the workboard).")
+	}
+	lines = append(lines, "y yes   n no")
 	var out []string
 	for _, line := range lines {
 		// All prompt text, including both canonical origins, is ASCII.
