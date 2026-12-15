@@ -13,6 +13,7 @@ from app.api.v1.deps import authorize_admin, require_admin, route_principal
 from app.database import get_db
 from app.models.database import FactoryUser
 from app.services import team_directors_service as users
+from app.services.supervisor_sessions import service as supervisor_sessions
 from app.services.github_client import GithubUserProfile
 from app.services.github_signin import SigninError, lookup_github_login
 from app.services.principal import Principal
@@ -190,6 +191,8 @@ async def update_user(user_id: PathId, payload: UserUpdate, principal: UserPrinc
 @router.delete("/users/{user_id}", status_code=204)
 async def remove_user(user_id: PathId, principal: UserPrincipal, db: Database):
     await _apply(users.remove_user(db, principal, user_id))
+    await db.commit()
+    await supervisor_sessions.stop_owned_sessions(db, user_id)
 
 
 @router.get("/agent-teams/presets/{preset_id}/directors", response_model=DirectorsRead)

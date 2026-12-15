@@ -1,4 +1,4 @@
-"""Owner launch and status for managed Supervisor sessions."""
+"""Owner lifecycle and status for managed Supervisor sessions."""
 
 from datetime import datetime
 
@@ -76,3 +76,25 @@ async def get_session(session_id: int, request: Request, db: AsyncSession = Depe
     if session is None:
         raise HTTPException(404, detail="supervisor_session_missing")
     return session
+
+
+@router.post("/{session_id}/stop", response_model=SupervisorSessionView)
+async def stop(session_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    principal = route_principal(request)
+    await db.commit()
+    try:
+        return await service.stop(db, principal, session_id)
+    except service.SupervisorSessionError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
+
+
+@router.post("/{session_id}/restart", response_model=SupervisorSessionView)
+async def restart(
+    session_id: int, payload: service.SupervisorRestart, request: Request, db: AsyncSession = Depends(get_db),
+):
+    principal = route_principal(request)
+    await db.commit()
+    try:
+        return await service.restart(db, principal, session_id, payload)
+    except service.SupervisorSessionError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc

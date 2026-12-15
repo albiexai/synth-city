@@ -202,6 +202,16 @@ class OperationsHealthService:
             raise
         return True
 
+    async def record_supervisor_session_finding(
+        self, db: AsyncSession, *, session_id: int, scope_id: int, code: str,
+    ) -> None:
+        detail = {
+            "supervisor_stop_unproven": "Supervisor identity could not be verified during user removal.",
+            "launch_incomplete_orphan_pane": "An incomplete Supervisor launch left a pane with unproven identity.",
+        }[code]
+        await self._open(db, kind=code, subject=f"supervisor_session:{session_id}",
+                         detail=detail, scope_id=scope_id)
+
     async def reconcile_recovery_merge_findings(
         self, db: AsyncSession, *, item_id: int | None = None, repository: tuple[str, str] | None = None,
     ) -> None:
