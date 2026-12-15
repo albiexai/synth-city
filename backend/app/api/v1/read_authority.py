@@ -17,7 +17,7 @@ from app.config import settings
 from app.database import get_db
 from app.models.database import AgentTeamPreset, MailAgentSession
 from app.services.principal import Principal, resolve_principal, validate_supplied_operator_key
-from app.services.supervisor_caller import SESSION_HEADER, supervisor_header_gate
+from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller, supervisor_header_gate
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.team_targets import team_for_route
 from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
@@ -55,6 +55,37 @@ _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
 
 _DIRECTOR_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
     "/agent-teams/presets/{preset_id}/supervisor": (("preset", "preset_id"),),
+}
+
+# S3c: what a managed Supervisor may read, only for the teams it acts for. A target names the resource whose team
+# must be one of them; a "filter" list is filtered to those teams in its handler, before pagination.
+_PRESET: tuple[tuple[TargetKind, str], ...] = (("preset", "preset_id"),)
+_SCOPE: tuple[tuple[TargetKind, str], ...] = (("scope", "scope_id"),)
+_WORK_ITEM: tuple[tuple[TargetKind, str], ...] = (("work_item", "item_id"),)
+_CAMPAIGN: tuple[tuple[TargetKind, str], ...] = (("campaign", "campaign_id"),)
+SUPERVISOR_READS: dict[tuple[str, str], tuple[tuple[TargetKind, str], ...] | Literal["filter"]] = {
+    ("GET", settings.api_v1_prefix + path): targets
+    for path, targets in (
+        ("/agent-teams/presets/{preset_id}", _PRESET),
+        ("/agent-teams/presets/{preset_id}/activity", _PRESET),
+        ("/agent-teams/presets/{preset_id}/directors", _PRESET),
+        ("/agent-teams/presets/{preset_id}/github-scopes", _PRESET),
+        ("/agent-teams/presets/{preset_id}/terminal-revisions", _PRESET),
+        ("/agent-teams/presets/{preset_id}/supervisor", _PRESET),
+        ("/agent-teams/github-scopes/{scope_id}/coordination", _SCOPE),
+        ("/agent-teams/github-scopes/{scope_id}/settings", _SCOPE),
+        ("/factory/repositories/{scope_id}", _SCOPE),
+        ("/agent-teams/github-work-items/{item_id}/progress", _WORK_ITEM),
+        ("/agent-teams/github-work-items/{item_id}/approval-requests", _WORK_ITEM),
+        ("/factory/work-items/{item_id}", _WORK_ITEM),
+        ("/agent-teams/campaigns/{campaign_id}/asks", _CAMPAIGN),
+        ("/agent-teams/campaigns/{campaign_id}/pace-summary", _CAMPAIGN),
+        ("/factory/campaigns/{campaign_id}/snapshot", _CAMPAIGN),
+        ("/factory/campaigns/{campaign_id}/health", _CAMPAIGN),
+        ("/factory/campaigns/{campaign_id}/bottlenecks", _CAMPAIGN),
+        ("/factory/work-items", "filter"),
+        ("/factory/campaigns", "filter"),
+    )
 }
 
 # Explicit inventory: adding a read requires deciding who can use it. The
@@ -272,6 +303,11 @@ def read_team_scope(request: Request | None) -> frozenset[int] | None:
     return getattr(request.state, "read_authority_team_ids", None)
 
 
+def is_supervisor_read(request: Request | None) -> bool:
+    """True only for a read the gate admitted from SUPERVISOR_READS for a managed Supervisor."""
+    return request is not None and getattr(request.state, "supervisor_read", False) is True
+
+
 def is_admin_read_session(request: Request | None) -> bool:
     if request is None or request.method not in _READ_METHODS:
         return False
@@ -282,13 +318,15 @@ def is_admin_read_session(request: Request | None) -> bool:
 async def require_user_or_legacy_operator(
     request: Request,
     x_synth_city_operator_token: str | None = Header(default=None),
-) -> Principal | Literal["emergency_key"] | None:
-    """Use the app-authenticated user for switched reads, or the old key check."""
+) -> Principal | ActorReadIdentity | Literal["emergency_key"] | None:
+    """Use the app-authenticated user for switched reads, a Supervisor read the gate admitted, or the old key check."""
     if not signin_enabled():
         await require_operator(x_synth_city_operator_token)
         return None
     identity = read_identity(request)
     if isinstance(identity, Principal) or identity == "emergency_key":
+        return identity
+    if isinstance(identity, ActorReadIdentity) and is_supervisor_read(request):
         return identity
     raise HTTPException(401, detail="signin_required")
 
@@ -359,6 +397,21 @@ async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity |
     return identity
 
 
+async def _supervisor_read(request: Request, targets: tuple[tuple[TargetKind, str], ...] | Literal["filter"]) -> None:
+    """Admit a listed read for a managed Supervisor, only on a team it acts for now."""
+    async with _read_db(request) as db:
+        # The header is present here, so this resolves the pane or refuses (S3b); it never returns None.
+        caller = await resolve_supervisor_caller(request, db)
+        if targets != "filter":
+            params = dict(request.query_params)
+            params.update(request.path_params)
+            if await team_for_route(db, targets, params) not in caller.teams:
+                raise HTTPException(403, detail="supervisor_team_not_acting")
+    request.state.read_authority_team_ids = caller.teams
+    request.state.read_authority_identity = ActorReadIdentity(caller.actor_id, caller.teams)
+    request.state.supervisor_read = True
+
+
 async def authorize_attachment_ticket(request: Request) -> ReadIdentity:
     """Use the mounted read identity or authenticate a standalone request."""
     identity = read_identity(request)
@@ -372,6 +425,10 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
     authority = READ_AUTHORITY.get(key)
     if authority is None:
         raise HTTPException(500, detail="Read authority is not configured")
+    if SESSION_HEADER in request.headers and key in SUPERVISOR_READS:
+        # The Supervisor's own grant replaces the user check; its teams never exceed its owner's.
+        await _supervisor_read(request, SUPERVISOR_READS[key])
+        return
     if authority in {"public", "ticket"}:
         # Ticket handlers verify their exact target and ticket purpose inline.
         return

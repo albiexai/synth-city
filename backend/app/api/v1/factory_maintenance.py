@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import operator_audit_actor, operator_write_context, require_operator, route_principal
-from app.api.v1.read_authority import require_user_or_legacy_operator
+from app.api.v1.read_authority import ActorReadIdentity, require_user_or_legacy_operator
 from app.database import get_db
 from app.models.api_model import format_utc_time
 from app.models.database import GithubAcceptedSourceImport, GithubMaintenanceEvent, GithubOwnerObservationPause, GithubWorkItem, TeamGithubScope, UserSession
@@ -135,7 +135,7 @@ async def terminal_revisions(preset_id: int, response: Response,
                              identity=Depends(require_user_or_legacy_operator), db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     report = await terminal_revision_report(db, preset_id)
-    if isinstance(identity, Principal) and identity.role == "member":
+    if isinstance(identity, ActorReadIdentity) or isinstance(identity, Principal) and identity.role == "member":
         for revision in report["revisions"]:
             revision.pop("context_sha256")
             revision["details_redacted"] = True

@@ -152,7 +152,10 @@ async def test_remote_and_signin_disabled(client, supervisor, signin_config, use
 async def test_gate_covers_every_mounted_api_route_and_docs(monkeypatch):
     from app.api.v1.read_authority import _AGENT_BRIDGE_TICKET_PATH, _EXTERNAL_ACTOR_READS, _MOUNTED_SHIM_TARGETS
 
+    from app.api.v1 import read_authority
+
     monkeypatch.setattr(caller, "SUPERVISOR_WRITES", frozenset())
+    monkeypatch.setattr(read_authority, "SUPERVISOR_READS", {})
     for route in iter_route_contexts(app.routes):
         path = getattr(route, "path_format", None)
         for method in getattr(route, "methods", None) or ():

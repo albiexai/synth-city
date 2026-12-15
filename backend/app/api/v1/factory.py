@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.database import get_db
 from app.api.v1.deps import factory_read_visibility, operator_audit_actor, operator_write_context, require_operator
-from app.api.v1.read_authority import require_user_or_legacy_operator
+from app.api.v1.read_authority import read_team_scope, require_user_or_legacy_operator
 from app.config import settings
 from app.models import factory_schemas as wire
 from app.models.database import Campaign
@@ -445,8 +445,9 @@ async def work_items(
     # Key by field name: model_dump() omits unset optional filters, so positional values alone would
     # give owner_slot_id=N and issue_number=N the same shared-read key.
     query = ("work-list", tuple(selected.model_dump().items()), limit, cursor)
+    team_ids = read_team_scope(request)
     return await _shared_projection(request, db, visibility, query, wire.WorkListResponse,
-                                    lambda snapshot: projections.work_list(snapshot, selected, limit, cursor))
+                                    lambda snapshot: projections.work_list(snapshot, selected, limit, cursor, team_ids))
 
 
 @router.get("/work-items/{item_id}", response_model=wire.WorkDetailResponse)
@@ -490,7 +491,10 @@ async def campaigns(
     async def load(snapshot):
         await projections.validate_filters(snapshot, selected)
         return await campaign_list_service.campaign_list(
-            snapshot, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor)
+            snapshot, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor,
+            team_ids=team_ids)
+
+    team_ids = read_team_scope(request)
 
     try:
         offset = int(cursor) if cursor else 0
