@@ -13,6 +13,8 @@ from pydantic_settings import BaseSettings
 
 from tests import home_guard, stray_children
 
+pytest_plugins = ("tests.tmux_guard",)
+
 
 # A memory database does not suppress independent HOME-resource conversion.
 # Establish isolation before config or child conftests can import application code.

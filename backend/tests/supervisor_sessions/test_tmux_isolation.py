@@ -1,11 +1,8 @@
 """Supervisor spawning and discovery stay on their own tmux server."""
 
 from datetime import datetime
-import os
-import shutil
 import subprocess
 from types import SimpleNamespace
-from uuid import uuid4
 
 import pytest
 from sqlalchemy.dialects import postgresql, sqlite
@@ -47,15 +44,11 @@ async def test_one_live_session_per_actor(db):
 
 
 @pytest.fixture
-def isolated_tmux(monkeypatch, tmp_path):
-    binary = shutil.which("tmux", path=os.defpath)
-    if binary is None:
-        pytest.skip("tmux is unavailable")
-    label = f"s4a-{uuid4().hex[:12]}"
-    legacy = (binary, "-f", "/dev/null", "-L", label + "-legacy")
-    supervisor = (binary, "-f", "/dev/null", "-L", label + "-supervisor")
-    env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
-    env["TMUX_TMPDIR"] = str(tmp_path.parent)
+def isolated_tmux(monkeypatch, private_tmux):
+    command, environment = private_tmux
+    legacy = command("legacy")
+    supervisor = command("supervisor")
+    env = environment()
 
     def run(argv, **kwargs):
         if tuple(argv[:len(supervisor)]) not in (legacy, supervisor):

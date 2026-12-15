@@ -103,10 +103,12 @@ def host_has_enough_memory(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_discovered_panes(monkeypatch):
+    """Use synthetic pane identities when a dispatch case explicitly supplies them."""
     monkeypatch.setattr(
         "app.services.agent_mail_service.discover_agent_sessions",
         lambda: [],
     )
+    monkeypatch.setattr(github_dispatch_service, "_resolve_pane_pid", lambda _target: None)
 
 
 async def _team(db):
@@ -6140,6 +6142,7 @@ async def test_recovery_monitor_nudges_only_current_owner_after_delivery_cooldow
     db,
     monkeypatch,
 ):
+    _isolate_agent_mail_nudges(monkeypatch)
     _preset, slots, scope, item, workspace, owner, _session = (
         await _recoverable_escalated_item(db)
     )
