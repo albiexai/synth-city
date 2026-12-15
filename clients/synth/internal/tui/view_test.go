@@ -125,11 +125,19 @@ func TestViewNeverPrintsUntrustedControlsOrOverflows(t *testing.T) {
 			summary: factory.TeamSummary{Supervisor: &factory.TeamSupervisor{Status: "absent", ActorID: 1, ActorName: bad, Note: bad}},
 		}},
 	}
+	one := 1
+	campaigns := &campaignListPanel{readAt: time.Unix(0, 0), total: 1, next: &campaignPos{}, items: []factory.Campaign{{
+		ID: 1, Selector: "label:" + bad, TeamName: bad, Status: "finished", StartedAt: time.Unix(0, 0),
+		Merged: factory.CampaignMeasure{Value: &one, Reason: bad}, InScope: factory.CampaignMeasure{Reasons: []string{bad}},
+	}}}
 	s := screen{Selected: w.ID, Items: []factory.Work{w}, Detail: &w, Status: bad, Note: bad, Category: bad, TeamLabel: bad, Events: []string{bad}, Counts: map[string]int{"attention": 1}}
 	for _, size := range [][2]int{{0, 8}, {40, 0}, {1, 1}, {2, 10}, {12, 5}, {32, 16}, {80, 24}, {100, 12}, {183, 55}} {
 		s.Width, s.Height = size[0], size[1]
-		for _, mode := range []string{"board", "inspection", "follow", "help", "picker", "teams"} {
-			s.picker, s.teams = nil, nil
+		for _, mode := range []string{"board", "inspection", "follow", "help", "picker", "teams", "campaigns"} {
+			s.picker, s.teams, s.campaignList = nil, nil, nil
+			if mode == "campaigns" {
+				s.campaignList = campaigns
+			}
 			if mode == "teams" {
 				s.teams = teams
 			}

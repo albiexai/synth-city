@@ -40,6 +40,7 @@ type screen struct {
 	issue                                  *issueReader
 	campaigns                              *campaignPanel
 	teams                                  *teamsPanel
+	campaignList                           *campaignListPanel
 	search                                 *issueSearch
 	agents                                 *agentPicker
 }
@@ -49,6 +50,7 @@ type reader interface {
 	Show(context.Context, int64) (factory.Detail, error)
 	Teams(context.Context) ([]factory.Team, error)
 	TeamRoster(context.Context) ([]factory.TeamPreset, error)
+	CampaignList(context.Context, factory.CampaignQuery) (factory.CampaignPage, error)
 	TeamMembers(context.Context, int64) ([]factory.TeamMember, error)
 	TeamSummary(context.Context, int64, func() time.Time) (factory.TeamSummary, error)
 	Campaigns(context.Context, int64) ([]factory.CampaignProgress, error)
@@ -127,6 +129,7 @@ type model struct {
 	issue                *issueReader
 	campaigns            *campaignPanel
 	teams                *teamsPanel
+	campaignList         *campaignListPanel
 	search               *issueSearch
 	agents               *agentPicker
 	inbox                *inboxPanel
@@ -395,6 +398,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	if key == "q" || key == "ctrl+c" {
 		m.closePicker()
 		m.closeTeams()
+		m.closeCampaignList()
 		m.closeIssue()
 		m.closeCampaigns()
 		m.closeSearch()
@@ -419,6 +423,9 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 			return issueLink(key, m.issue.work, m.issue)
 		}
 		return m.issueKey(key)
+	}
+	if m.campaignList != nil {
+		return m.campaignListKey(key)
 	}
 	if m.teams != nil {
 		return m.teamsKey(key)
@@ -493,6 +500,10 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 			return nil
 		}
 		return openURL(url, nil)
+	case "C":
+		if m.inspect == nil {
+			return m.openCampaignList()
+		}
 	case "T":
 		if m.inspect == nil {
 			return m.openTeams()
@@ -695,6 +706,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveCampaigns(msg, now)
 	case teamResult:
 		m.receiveTeams(msg)
+	case campaignListResult:
+		m.receiveCampaignList(msg, now)
 	case teamsResult:
 		cmd = m.receiveTeamsRoster(msg, now)
 	case teamDetailResult:
@@ -792,6 +805,7 @@ func (m *model) screen(now time.Time) screen {
 	s.issue = m.issue
 	s.campaigns = m.campaigns
 	s.teams = m.teams
+	s.campaignList = m.campaignList
 	if m.inspect == nil {
 		s.search = m.search
 	}
