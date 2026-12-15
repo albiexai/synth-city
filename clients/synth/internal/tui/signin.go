@@ -31,6 +31,24 @@ type signer interface {
 	SignInNeeded() bool
 }
 
+// tokenNoticer is the part of the client that knows whether the operator token is ignored.
+type tokenNoticer interface {
+	OperatorTokenIgnored(context.Context) bool
+}
+
+type tokenIgnored bool
+
+const tokenIgnoredText = "SYNTH_CITY_OPERATOR_TOKEN is ignored: this controller uses sign-in."
+
+// checkToken asks once at start. The notice itself is shown once per run.
+func (m *model) checkToken() tea.Cmd {
+	if m.tokenNotice == nil {
+		return nil
+	}
+	client, ctx := m.tokenNotice, m.ctx
+	return func() tea.Msg { return tokenIgnored(client.OperatorTokenIgnored(ctx)) }
+}
+
 const (
 	signInNeededText = "Sign in needed · press I to sign in"
 	signInFailed     = "Could not sign in. Please try again."

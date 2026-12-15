@@ -51,6 +51,25 @@ func (c *Client) credentialFor(ctx context.Context) (string, string, error) {
 	return operatorHeader, operatorToken(), nil
 }
 
+// OperatorTokenIgnored says that SYNTH_CITY_OPERATOR_TOKEN is set and this
+// client will not send it: a session is stored for this origin, or the
+// controller says sign-in is on. A state it cannot establish is false: the TUI
+// then says nothing it cannot back. It never returns the token.
+func (c *Client) OperatorTokenIgnored(ctx context.Context) bool {
+	if operatorToken() == "" {
+		return false
+	}
+	_, found, err := c.sessions.Load(c.origin)
+	if err != nil {
+		return false
+	}
+	if found {
+		return true
+	}
+	on, err := c.signinRequired(ctx)
+	return err == nil && on
+}
+
 // signinRequired reads the controller's sign-in state. "On" is kept for the life
 // of the client. "Off" is never kept, and neither is an unknown state.
 func (c *Client) signinRequired(ctx context.Context) (bool, error) {

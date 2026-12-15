@@ -349,3 +349,47 @@ func TestSignInScreensGolden(t *testing.T) {
 		t.Run(name, func(t *testing.T) { assertGolden(t, name, render(s)) })
 	}
 }
+
+// ignoring is a fake client that knows whether the operator token is ignored.
+type ignoring struct {
+	*script
+	ignored bool
+}
+
+func (i *ignoring) OperatorTokenIgnored(context.Context) bool { return i.ignored }
+
+func TestOperatorTokenNoticeShowsOncePerRun(t *testing.T) {
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "operator-secret")
+	m, _ := testModel(t, 0)
+	m.client = &ignoring{script: &script{}, ignored: true}
+	m.tokenNotice = m.client.(tokenNoticer)
+	m.width, m.height = 100, 24
+	msg := m.checkToken()()
+	if msg != tokenIgnored(true) {
+		t.Fatalf("got %v", msg)
+	}
+	m.Update(msg)
+	if m.note != tokenIgnoredText || !strings.Contains(viewAt(m, time.Now()), tokenIgnoredText) {
+		t.Fatalf("no notice: %q", m.note)
+	}
+	m.note = ""
+	m.Update(msg) // a later answer in the same run says nothing
+	if m.note != "" {
+		t.Error("the notice repeated")
+	}
+	if strings.Contains(viewAt(m, time.Now()), "operator-secret") {
+		t.Error("the token value is on screen")
+	}
+}
+
+func TestOperatorTokenNoticeNeedsAClientThatSaysIt(t *testing.T) {
+	m, _ := testModel(t, 0) // the fake script cannot say it
+	if m.checkToken() != nil {
+		t.Error("asked a client that cannot answer")
+	}
+	m.tokenNotice = &ignoring{script: &script{}}
+	m.Update(m.checkToken()())
+	if m.note != "" {
+		t.Errorf("notice without a report: %q", m.note)
+	}
+}

@@ -141,6 +141,8 @@ type model struct {
 	search               *issueSearch
 	agents               *agentPicker
 	signer               signer // nil when the client cannot sign in
+	tokenNotice          tokenNoticer
+	tokenSaid            bool // the "token is ignored" notice was shown in this run
 	signIn               *signInPanel
 	account              string
 	inbox                *inboxPanel
@@ -190,6 +192,7 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 	}
 	m := &model{ctx: ctx, client: c, query: q, interval: interval, index: make(map[int64]int)}
 	m.signer, _ = c.(signer)
+	m.tokenNotice, _ = c.(tokenNoticer)
 	if follow > 0 {
 		m.follow = true
 		m.inspect = &inspection{id: follow}
@@ -198,7 +201,7 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 }
 
 func (m *model) Init() tea.Cmd {
-	return tea.Batch(m.refresh(), m.checkVersions, m.readAccount())
+	return tea.Batch(m.refresh(), m.checkVersions, m.readAccount(), m.checkToken())
 }
 
 // All model mutation (including invalidation) happens on the Tea loop. Commands
@@ -737,6 +740,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.receiveSignInFinished(msg, now)
 	case signedOut:
 		cmd = m.receiveSignedOut(msg, now)
+	case tokenIgnored:
+		if bool(msg) && !m.tokenSaid {
+			m.tokenSaid = true
+			m.notice(tokenIgnoredText, now)
+		}
 	case account:
 		if msg.ok {
 			m.account = accountLabel(msg.identity)
