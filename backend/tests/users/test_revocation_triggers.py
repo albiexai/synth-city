@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,13 +12,15 @@ from sqlalchemy import select
 from app import database
 from app.api.v1.agent_bridge import router as agent_bridge
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailExternalActor, MailTeamMember, TeamDirector, UserSession,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailExternalActor, MailTeamMember,
+    TeamDirector, UserSession,
 )
 from app.services import access_revocation, team_directors_service, user_sessions
 from app.services.agent_team_supervisor_service import apply_binding
 from app.services.bridge_terminal_tokens import ActorTicketPrincipal, MailTicketPrincipal, TerminalTokenStore, TicketPrincipal
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.principal import Principal
+from app.utils import peer_process
 from tests.users.test_user_sessions import AUTH, USER_SESSION, client, signin_config, user_store  # noqa: F401
 from tests.users.test_users_api import seed_directed_team, seed_user
 
@@ -202,11 +205,11 @@ async def test_connection_closes_at_session_expiry(user_store, signin_config, mo
 
 
 async def attachment_principal(db, kind, monkeypatch):
-    if kind in ("user", "user-demoted"):
+    if kind in ("user", "user-demoted", "user-expired"):
         user = await seed_user(db, "attachment-user", "admin")
         principal, _ = await new_session(db, user.id)
         return principal, user if kind == "user-demoted" else await db.get(UserSession, principal.session_id)
-    if kind == "mail":
+    if kind.startswith("mail"):
         member = MailTeamMember(identity_key="attachment-mail", display_name="Fixture member",
                                 repo_id="fixture", repo_path="/fixture", repo_name="fixture")
         db.add(member)
@@ -225,38 +228,85 @@ async def attachment_principal(db, kind, monkeypatch):
     team = AgentTeamPreset(name="Attachment actor team", supervisor_actor_id=actor.id)
     db.add(team)
     await db.flush()
+    if kind == "actor-team-moved":
+        binding = AgentPaneBinding(pane_pid=12, pane_proc_start="34", preset_id=team.id, tmux_target="fixture:0.0")
+        db.add(binding)
+        await db.flush()
+        pane = peer_process.TmuxPane("$1", "fixture", "fixture:0.0", "%7", 12, False)
+        monkeypatch.setattr(peer_process, "list_tmux_panes", lambda: (pane,))
+        monkeypatch.setattr(peer_process, "live_tmux_pane_start", lambda _pane: "34")
+        return ActorTicketPrincipal(actor.id, team.id), binding
     monkeypatch.setattr(access_revocation, "team_for", AsyncMock(return_value=team.id))
     return ActorTicketPrincipal(actor.id, team.id), team if kind == "actor-rebound" else actor
 
 
 @pytest.mark.parametrize("kind,remove_guard", [
-    ("user", False), ("user-demoted", False), ("mail", False), ("mail-rebound", False), ("actor", False), ("actor-rebound", False),
+    ("user", False), ("user-demoted", False), ("user-expired", False),
+    ("mail", False), ("mail-rebound", False), ("mail-offline", False),
+    ("mail-live-id", False), ("mail-live-pid", False), ("mail-live-start", False),
+    ("actor", False), ("actor-rebound", False), ("actor-team-moved", False),
     *[pytest.param(kind, True, marks=(pytest.mark.removal_probe,
        pytest.mark.xfail(strict=True, raises=AssertionError, reason="Attachment use requires current ticket authority.")))
-      for kind in ("user", "mail", "actor")],
+      for kind in ("user", "mail", "actor", "user-expired", "mail-offline", "mail-live-id", "mail-live-pid",
+                   "mail-live-start", "actor-team-moved")],
 ])
 async def test_attachment_ticket_checks_current_authority(user_store, signin_config, monkeypatch, kind, remove_guard):
     target = "fixture:0.0"
     store = TerminalTokenStore()
     monkeypatch.setattr(agent_bridge, "_terminal_tokens", store)
     request = Request({"type": "http", "headers": []})
+    now = user_sessions._utc_now()
     async with user_store.begin() as db:
-        principal, policy = await attachment_principal(db, "mail" if kind == "mail-rebound" else kind, monkeypatch)
+        principal, policy = await attachment_principal(db, kind, monkeypatch)
         await agent_bridge._require_attachment_access(request, store.issue(target, "attachment", principal=principal), target, db)
         token = store.issue(target, "attachment", principal=principal)
         if kind == "mail":
             policy.closed_at = user_sessions._utc_now()
+        elif kind == "mail-offline":
+            policy.mailbox_status = "offline"
+            assert policy.closed_at is None
         elif kind == "mail-rebound":
             policy.bound_pane_proc_start = "99"
+        elif kind.startswith("mail-live"):
+            terminal_access = access_revocation.terminal_access
+            pane_id = "%8" if kind == "mail-live-id" else "%7"
+            pid = 13 if kind == "mail-live-pid" else 12
+            start = "99" if kind == "mail-live-start" else "34"
+            if remove_guard:
+                # Supply the previously verified observation at the live proof boundary.
+                pane_id, pid, start = "%7", 12, "34"
+            monkeypatch.setattr(terminal_access, "discovered_pane",
+                                lambda _target: terminal_access.DiscoveredPane(pane_id, pid))
+            monkeypatch.setattr(terminal_access, "pane_start", AsyncMock(return_value=start))
         elif kind == "actor-rebound":
             policy.supervisor_actor_id = None
+        elif kind == "actor-team-moved":
+            new_team = AgentTeamPreset(name="New fixture team")
+            db.add(new_team)
+            await db.flush()
+            policy.preset_id = new_team.id
+        elif kind == "user-expired":
+            policy.expires_at = now - timedelta(seconds=1)
         elif isinstance(policy, FactoryUser):
             policy.role = "member"
         else:
             policy.revoked_at = user_sessions._utc_now()
     if remove_guard:
-        monkeypatch.setattr(access_revocation, "still_allowed", AsyncMock(return_value=True))
+        if kind == "user-expired":
+            monkeypatch.setattr(access_revocation, "_utc_now", lambda: now - timedelta(seconds=2))
+        elif kind == "actor-team-moved":
+            monkeypatch.setattr(access_revocation, "team_for", AsyncMock(return_value=principal.team_id))
+        elif kind in ("user", "mail", "actor"):
+            monkeypatch.setattr(access_revocation, "still_allowed", AsyncMock(return_value=True))
     async with user_store() as db:
+        if remove_guard and kind == "mail-offline":
+            read_session = db.get
+
+            async def ignore_offline(*args, **kwargs):
+                row = await read_session(*args, **kwargs)
+                return SimpleNamespace(**(vars(row) | {"mailbox_status": "connected"}))
+
+            monkeypatch.setattr(db, "get", ignore_offline)
         status = 200
         try:
             await agent_bridge._require_attachment_access(request, token, target, db)

@@ -2,6 +2,7 @@
 
 import inspect
 from dataclasses import replace
+from datetime import timedelta
 from urllib.parse import quote
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -769,22 +770,29 @@ async def test_admin_watch_any_discovered_session(namespace, store, caller, mode
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 @pytest.mark.parametrize("change,remove_guard", [
-    ("session_ended", False), ("demoted", False),
+    ("session_ended", False), ("session_expired", False), ("demoted", False),
     pytest.param("session_ended", True, marks=(pytest.mark.removal_probe,
         pytest.mark.xfail(strict=True, raises=AssertionError, reason="Terminal use requires current ticket authority."))),
+    pytest.param("session_expired", True, marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="Terminal use must enforce absolute expiry."))),
 ])
 async def test_terminal_ticket_rechecks_admin_authority(namespace, change, remove_guard, watch, user_store, monkeypatch):
     relays = _record_relays(monkeypatch)
     user_id, session_id, headers = await issue_session(user_store, "terminal-caller", role="admin")
     issued = await _issue(namespace, purpose="interactive", headers=headers)
     assert issued.status_code == 200
+    now = user_sessions._utc_now()
     async with user_store.begin() as db:
         if change == "session_ended":
             await user_sessions.revoke_session(db, session_id, owner_id=user_id)
+        elif change == "session_expired":
+            (await db.get(UserSession, session_id)).expires_at = now - timedelta(seconds=1)
         else:
             (await db.get(FactoryUser, user_id)).role = "member"
     await access_revocation.drain()
-    if remove_guard:
+    if remove_guard and change == "session_expired":
+        monkeypatch.setattr(access_revocation, "_utc_now", lambda: now - timedelta(seconds=2))
+    elif remove_guard:
         async def allow_fixture(*_args):
             return True
         monkeypatch.setattr(access_revocation, "terminal_grant_allowed", allow_fixture)
@@ -796,6 +804,67 @@ async def test_terminal_ticket_rechecks_admin_authority(namespace, change, remov
         code = refused.code
     assert code == 4401
     assert relays == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,removed_check", [
+    ("pid", None), ("start", None),
+    pytest.param("pid", "pid", marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="The replacement PID must differ from the watched PID."))),
+    pytest.param("start", "forward-start", marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="The member recheck must carry the watched process start."))),
+    pytest.param("start", "compare-start", marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="The slot lookup must enforce the watched process start."))),
+])
+async def test_live_member_check_keeps_original_pane_identity(watch, user_store, monkeypatch, change, removed_check):
+    from app.services.agent_bridge import terminal_access
+
+    user_id, _ = await watch.director_session()
+    async with user_store() as db:
+        session_id = await db.scalar(select(UserSession.id).where(UserSession.user_id == user_id))
+    closed = AsyncMock()
+    connection = access_revocation.LiveConnection(
+        "live-member-pane-fixture", TicketPrincipal(user_id, session_id, False), "deck:0.0", 4242, PANE_START,
+        False, closed,
+    )
+    access_revocation.register(connection)
+    try:
+        await access_revocation.drain()
+        assert await access_revocation.connection_allowed(connection)
+        pid, start = (4243, PANE_START) if change == "pid" else (4242, "999")
+        watch.discovered[:] = [{"tmux_target": "deck:0.0", "pane_id": "%4", "pid": str(pid)}]
+        watch.inventory[:] = [peer_process.TmuxPane("$1", "deck", "deck:0.0", "%4", pid, False)]
+        watch.start = start
+        async with user_store.begin() as db:
+            db.add(AgentPaneBinding(pane_pid=pid, pane_proc_start=start, slot_id=watch.slot_id,
+                                    preset_id=watch.team_id, tmux_target="deck:0.0"))
+
+        if removed_check == "pid":
+            still_allowed = access_revocation.still_allowed
+
+            async def accept_observed_pid(db, principal, **kwargs):
+                return await still_allowed(db, principal, **(kwargs | {"pane_pid": pid}))
+
+            monkeypatch.setattr(access_revocation, "still_allowed", accept_observed_pid)
+        elif removed_check == "forward-start":
+            directs_pane = terminal_access._directs_bound_pane
+
+            async def omit_expected_start(db, pane, user_id, _expected_start):
+                return await directs_pane(db, pane, user_id)
+
+            monkeypatch.setattr(terminal_access, "_directs_bound_pane", omit_expected_start)
+        elif removed_check == "compare-start":
+            pane_slot_binding = terminal_access.pane_slot_binding
+
+            async def accept_observed_start(db, pane, _expected_start):
+                return await pane_slot_binding(db, pane)
+
+            monkeypatch.setattr(terminal_access, "pane_slot_binding", accept_observed_start)
+
+        assert await access_revocation.recheck(user_id) == 1
+        closed.assert_awaited_once_with("access_ended")
+    finally:
+        access_revocation.unregister(connection.connection_id)
 
 
 @pytest.mark.invariant
