@@ -224,20 +224,6 @@ def restored_escalation_reason(revision) -> str:
     """
     return revision.originating_escalation_reason or "plan_blocked"
 
-PENDING_REASONS = frozenset(
-    {
-        "dispatch_paused",
-        "queued_repo_cap",
-        "queued_low_memory",
-        "queued_slot_busy",
-        "queued_ambiguous_sessions",
-        "queued_no_workspace",
-        "queued_auth_mode_unresolved",
-        "no_eligible_owner",
-        "difficulty_above_tier",
-    }
-)
-
 NO_ELIGIBLE_OWNER_NOTE = (
     "No eligible owner: no enabled implementer slot matches this issue. "
     "The Leader and coordinator slots never own an item."

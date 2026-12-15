@@ -2578,9 +2578,6 @@ class GithubApprovalService:
             *self._attempt_actor_conditions(context),
         )
 
-    async def _escalated_initial_rejection_conditions(self, db, item, request, owner, leader, actor):
-        return await self._fenced_initial_decision_conditions(db, item, request, owner, leader, actor)
-
     async def decide(
         self,
         db: AsyncSession,
@@ -2673,8 +2670,7 @@ class GithubApprovalService:
             GithubApprovalRequest.leader_member_id == leader.id,
         )
         if escalated_rejection or reroute:
-            fence = self._fenced_initial_decision_conditions if reroute else self._escalated_initial_rejection_conditions
-            item_conditions += await fence(db, item, request, owner, leader, actor)
+            item_conditions += await self._fenced_initial_decision_conditions(db, item, request, owner, leader, actor)
             request_conditions += (
                 GithubApprovalRequest.scope_revision_id.is_(None),
                 GithubApprovalRequest.request_message_id == request.request_message_id,

@@ -9910,7 +9910,7 @@ async def test_claim_boundary_still_accepts_an_eligible_owner(db):
 
 @pytest.mark.asyncio
 async def test_no_eligible_owner_reason_and_note_reach_the_queue_projection(db):
-    from app.services.github_dispatch_service import PENDING_REASONS
+    from tests.agent_teams.test_dispatch_state_namespaces import PENDING_REASONS
     from app.services.github_work_item_projection import _work_item_response
     preset, slots, scope = await _team(db)
     item = await _pending_item(db, scope, 50)

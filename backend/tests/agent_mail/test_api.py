@@ -2533,7 +2533,7 @@ async def test_escalated_initial_rejection_preserves_stops_and_current_authority
         root = await db.get(MailMessage, saved.request_message_id)
         root.request_status = "superseded"
     else:
-        capture = github_approval_service._escalated_initial_rejection_conditions
+        capture = github_approval_service._fenced_initial_decision_conditions
 
         async def change_before_write(*args):
             conditions = await capture(*args)
@@ -2547,7 +2547,7 @@ async def test_escalated_initial_rejection_preserves_stops_and_current_authority
             await db.commit()
             return conditions
 
-        monkeypatch.setattr(github_approval_service, "_escalated_initial_rejection_conditions", change_before_write)
+        monkeypatch.setattr(github_approval_service, "_fenced_initial_decision_conditions", change_before_write)
     await db.commit()
 
     response = await client.post("/api/v1/agent-mail/decisions", headers=leader_headers, json=decision)
