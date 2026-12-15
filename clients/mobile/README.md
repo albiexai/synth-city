@@ -6,6 +6,49 @@ The app follows the phone’s light/dark setting. Its Blue-Hour colours match th
 
 Choose **Factories → Add factory**, check the full HTTPS address and tap **Connect**. Confirm that address again when you tap **Sign in**. Open `https://github.com/login/device` and enter only the code on your phone. Return to Synth City to finish. Polling pauses while GitHub is in front; if you close the app, start again. The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.
 
+## Install the Android release
+
+The Android package (APK) is a signed installation file. Use the same certificate for updates.
+
+1. Download the APK, its `.apk.sha256` checksum and its `.apk.cert.sha256` certificate fingerprint from the same GitHub release.
+2. Select the matching APK name in the commands below.
+3. Check the file with SHA-256.
+4. Verify the signature with [Android SDK Build Tools](https://developer.android.com/tools/apksigner).
+
+```sh
+apk=albiex-synth-city-v4.6.0.apk
+sha256sum --check "$apk.sha256"
+apksigner verify --print-certs "$apk"
+cat "$apk.cert.sha256"
+```
+
+5. Compare the signer certificate SHA-256 digest with the fingerprint file and the trusted release notes.
+6. Stop if either check fails or the fingerprints differ.
+7. Transfer the verified APK to your phone.
+8. Open it with the Android package installer.
+9. Allow installation from that source only for this installation if Android asks.
+10. Remove that permission after installation.
+
+Release builds refuse plain HTTP. Use the factory's HTTPS address. On a Tailscale network, use the full tailnet hostname with a valid certificate for that name.
+
+### Build an unsigned release for testing
+
+Use the repository release version in `VERSION`. Android uses `major * 10000 + minor * 100 + patch`. Minor and patch must each fit two digits. For example, `4.6.0` maps to `4.6.0+40600` in `pubspec.yaml`. Regenerate the brand after a version change.
+
+Run these commands from `clients/mobile` with Flutter 3.38.5, JDK 17 and Android Build Tools 36.0.0.
+
+```sh
+flutter pub get --enforce-lockfile
+python3 -m unittest discover -s tool -p test_release_apk.py
+python3 -I tool/release_apk.py build
+```
+
+The build checks both app version labels and the APK manifest against `VERSION`. A mismatch stops the build. The unsigned APK stays local. Do not distribute it.
+
+The Release workflow uses the accepted commit. A dry run skips signing and uploads no APK. The existing frontend review artifact remains available.
+
+Only the signing step uses the Director's CI secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_STORE_PASSWORD`, `ANDROID_KEY_PASSWORD`). The keystore input uses single-line Base64. Missing inputs stop publication. The publication job verifies the signature, checksum and certificate fingerprint again before it creates the release.
+
 ## Run on an Android emulator
 
 Install Flutter **3.38.5**, JDK 17, the Android SDK and an Android emulator. Install the repository's backend and frontend prerequisites before starting the [isolated instance](../../frontend/e2e/README.md#the-isolated-instance).
