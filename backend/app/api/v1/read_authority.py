@@ -150,6 +150,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/hooks",
         "/hooks/{event}",
         "/installation/checks",
+        "/installation/connect-phone",
         "/installation/fixes/{action_id}",
         "/installation/settings",
         "/mcp/approval-settings",

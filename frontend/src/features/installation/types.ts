@@ -55,3 +55,6 @@ export interface InstallationSettings {
   restart_needed: number
   rows: SettingRow[]
 }
+
+/** #2129: the text and the QR code that add this factory to the Android app. The server draws the SVG. */
+export type ConnectPhone = { available: false } | { available: true; payload: string; svg: string }

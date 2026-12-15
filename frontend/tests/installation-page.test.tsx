@@ -82,6 +82,7 @@ type Read = {
   checks?: InstallationChecks; settings?: InstallationSettings; status?: number; readStatus?: number;
   previewStatus?: number; runStatus?: number; needKey?: { detail: string; status: number };
   auth?: Record<string, Response | (() => Response)>;
+  phone?: unknown; phoneStatus?: number; // #2129: the Connect a phone read
 };
 const DESCRIPTION = "Refresh the installation checks and update their cached results.";
 function open(read: Read, path = "/installation") {
@@ -110,6 +111,7 @@ function open(read: Read, path = "/installation") {
     if (read.readStatus) return jsonResponse({ detail: read.readStatus === 401 ? "operator_token_required" : "installation_checks_unknown" }, read.readStatus);
     if (route === "installation/checks") return jsonResponse(read.checks ?? checks());
     if (route === "installation/settings") return jsonResponse(read.settings ?? SETTINGS);
+    if (route === "installation/connect-phone") return jsonResponse(read.phone ?? { available: false }, read.phoneStatus ?? 200);
     return jsonResponse({}, options ? 404 : 404);
   });
   function Gate() { useSessionGate(); return null; }
@@ -207,6 +209,42 @@ describe("Settings in force", () => { // invariant
     expect(screen.getByText("port")).toBeInTheDocument();
     expect(screen.queryByText("host")).not.toBeInTheDocument();
     expect(screen.getByText(/Showing 1 of 4 settings/)).toBeInTheDocument();
+  });
+
+  // #2129: the server decides who may see the code and when. The page shows what it is given, and nothing else.
+  describe("Connect a phone", () => {
+    const PAYLOAD = "synth-city://factory?url=https%3A%2F%2Ffactory.invalid&id=7d444840-9dc0-4f2e-8d6a-1b3f5c9e0a11&v=1";
+    const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 2" class="segno"><path stroke="#000" d="M0 .5h1"/></svg>';
+
+    it("shows the code as an image and copies the same text", async () => {
+      const { clipboard } = open({ phone: { available: true, payload: PAYLOAD, svg: SVG } }, "/installation?tab=settings");
+      const card = await screen.findByRole("region", { name: "Connect a phone" });
+      expect(within(card).getByRole("img")).toHaveAttribute("src", `data:image/svg+xml;utf8,${encodeURIComponent(SVG)}`);
+      expect(within(card).getByLabelText("Connection text")).toHaveValue(PAYLOAD);
+      fireEvent.click(within(card).getByRole("button", { name: "Copy text" }));
+      await waitFor(() => expect(clipboard).toHaveBeenCalledWith(PAYLOAD));
+      expect(card.querySelector('svg[class="segno"], path[stroke="#000"]')).toBeNull(); // the server markup is never put in the page
+    });
+
+    it.each([
+      ["says it is not available", { phone: { available: false } }],
+      ["is refused", { phone: { detail: "admin_required" }, phoneStatus: 403 }],
+      ["fails", { phone: { detail: "failed" }, phoneStatus: 500 }],
+    ] as [string, Read][])("shows nothing when the read %s", async (_name, read) => {
+      open(read, "/installation?tab=settings");
+      await screen.findByText("operator_token");
+      await settle();
+      expect(screen.queryByRole("region", { name: "Connect a phone" })).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Connection text")).not.toBeInTheDocument();
+    });
+
+    it("stays off the Checks tab", async () => {
+      const { requests } = open({ phone: { available: true, payload: PAYLOAD, svg: SVG } });
+      await screen.findByRole("heading", { name: "Installation" });
+      await settle();
+      expect(screen.queryByRole("region", { name: "Connect a phone" })).not.toBeInTheDocument();
+      expect(requests.some((request) => request.path === "installation/connect-phone")).toBe(false);
+    });
   });
 
   it("opens from the tab and keeps Checks as the default", async () => {
