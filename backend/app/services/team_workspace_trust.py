@@ -277,6 +277,9 @@ def _restore_entry(name: str, dir_fd: int, owner: int, gid: int) -> bool:
     before = _entry_status(name, dir_fd)
     if before.st_uid != owner or not (stat.S_ISREG(before.st_mode) or stat.S_ISDIR(before.st_mode)):
         return False
+    if stat.S_ISREG(before.st_mode) and before.st_nlink > 1:
+        # Another name may lie outside the worktree, for example in a package store. Leave it to the reset.
+        return False
     descriptor = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
     try:
         info = os.fstat(descriptor)
@@ -303,6 +306,11 @@ def _restore_entry(name: str, dir_fd: int, owner: int, gid: int) -> bool:
         os.close(descriptor)
 
 
+def _stop_walk(error: OSError) -> None:
+    # A folder that cannot be listed leaves part of the worktree unrepaired, so the whole restore is refused.
+    raise error
+
+
 def restore_dispatch_group_access(
     folder: str, repo: str, identity: tuple[int, int], *, user: NativeUser, work_root: Path,
 ) -> bool:
@@ -317,7 +325,7 @@ def restore_dispatch_group_access(
                     or gid not in {os.getegid(), *os.getgroups()}):
                 raise ValueError(_ERROR)
             owner, changed = _entry_owner(), False
-            for _, folders, files, dir_fd in os.fwalk(".", dir_fd=root, follow_symlinks=False):
+            for _, folders, files, dir_fd in os.fwalk(".", dir_fd=root, follow_symlinks=False, onerror=_stop_walk):
                 for name in (*folders, *files):
                     changed = _restore_entry(name, dir_fd, owner, gid) or changed
             return changed

@@ -51,6 +51,7 @@ def _build_helper(tmp_path, monkeypatch, capsys):
         assert len(emitted.out.splitlines()) == 1
         return status, json.loads(emitted.out)
 
+    run.main = main
     return run, workspace, home, proc
 
 
@@ -136,6 +137,19 @@ def test_dispatch_git_trust_parser_rejects_invalid_fields(operation):
             read_request(io.BytesIO(json.dumps(payload).encode()))
     with pytest.raises(ValueError):
         read_request(io.BytesIO(json.dumps({key: valid[key] for key in valid if key != "repo"}).encode()))
+    with pytest.raises(ValueError):
+        read_request(io.BytesIO(json.dumps({**valid, "operation": "unknown"}).encode()))
+
+
+@pytest.mark.invariant
+def test_main_runs_only_a_named_dispatch_operation(helper, monkeypatch):
+    run, workspace, _, _ = helper
+    repo, destination, _ = _private_dispatch_worktree(workspace.parent)
+    request = {**json.loads(_restore_payload(destination, repo)), "operation": "unknown"}
+    monkeypatch.setitem(run.main.__globals__, "read_request", lambda _stdin: request)
+
+    assert run(payload=b"{}") == (1, {"ok": False, "error": "agent_config_refused"})
+    assert stat.S_IMODE((destination / "node_modules").stat().st_mode) == 0o700
 
 
 @pytest.mark.invariant
@@ -248,6 +262,15 @@ def _private_dispatch_worktree(root: Path, name: str = "dispatch-1") -> tuple[Pa
     (nested / "cli").write_text("#!/bin/sh", encoding="utf-8")
     (nested / "cli").chmod(0o700)
     (destination / "secret-link").symlink_to(outside)
+    outside_folder = root / "outside-folder"
+    outside_folder.mkdir()
+    (outside_folder / "credentials").write_text("private", encoding="utf-8")
+    (outside_folder / "credentials").chmod(0o600)
+    (destination / "linked-dir").symlink_to(outside_folder, target_is_directory=True)
+    store = root / "package-store"
+    store.write_text("shared", encoding="utf-8")
+    store.chmod(0o600)
+    os.link(store, nested / "linked-from-store.js")
     os.mkfifo(destination / "pipe", 0o600)
     # The shared group differs from the files' group when the account has one, so the group change is exercised.
     shared = next((gid for gid in os.getgroups() if gid != os.getegid()), os.getegid())
@@ -282,12 +305,16 @@ def test_restore_group_access_opens_only_this_users_files_and_folders_to_the_sha
     # A symbolic link is never followed, and other entry types are left alone.
     assert stat.S_IMODE(outside.stat().st_mode) == 0o600
     assert stat.S_IMODE((destination / "pipe").lstat().st_mode) == 0o600
+    # The walk never descends through a link to a folder, and a file with another name may lie outside the worktree.
+    for untouched in (workspace.parent / "outside-folder" / "credentials", workspace.parent / "package-store"):
+        assert state(untouched) == (0o600, os.getegid())
     assert run(payload=_restore_payload(destination, repo)) == (0, {"ok": True, "changed": False})
 
 
 @pytest.mark.invariant
 @pytest.mark.parametrize("case", [
-    "changed-inode", "non-dispatch", "no-setgid", "group-not-held", "swapped-folder", "swapped-entry"])
+    "changed-inode", "non-dispatch", "no-setgid", "group-not-held", "swapped-folder", "swapped-entry",
+    "unlistable-folder"])
 def test_restore_group_access_refuses_anything_but_the_exact_shared_worktree(helper, monkeypatch, case):
     run, workspace, _, _ = helper
     repo, destination, _ = _private_dispatch_worktree(
@@ -324,9 +351,20 @@ def test_restore_group_access_refuses_anything_but_the_exact_shared_worktree(hel
 
         monkeypatch.setattr(trust, "_entry_status", swap_after_status)
 
+    unlistable = destination / "build-cache"
+    if case == "unlistable-folder":
+        unlistable.mkdir()
+        (unlistable / "artifact").write_text("built", encoding="utf-8")
+        unlistable.chmod(0o300)
+
     payload = _restore_payload(destination, repo, inode_offset=int(case == "changed-inode"))
-    assert run(payload=payload) == (1, {"ok": False, "error": "agent_config_refused"})
-    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    try:
+        assert run(payload=payload) == (1, {"ok": False, "error": "agent_config_refused"})
+    finally:
+        if unlistable.exists():
+            unlistable.chmod(0o700)
+    if case != "unlistable-folder":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
 @pytest.mark.invariant

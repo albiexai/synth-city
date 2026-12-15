@@ -1367,9 +1367,13 @@ class GithubWorkspaceService:
             return
 
         restore_error = None
-        if _dedicated_agent_helper_applies(workspace.path):
-            # #2394: agent tools can leave files only their owner may change. The agent user gives the shared group
-            # access back before the controller resets. A refusal is not fatal: the reset itself decides.
+        # #2394: agent tools can leave files only their owner may change. The agent user gives the shared group
+        # access back before the controller resets. Nothing here is fatal: the reset itself decides.
+        try:
+            applies = _dedicated_agent_helper_applies(workspace.path)
+        except (OSError, ValueError):
+            applies, restore_error = False, "agent_config_policy_unreadable"
+        if applies:
             try:
                 info = os.lstat(workspace.path)
                 await asyncio.to_thread(self._group_access_helper, workspace.path, scope.repo_path,

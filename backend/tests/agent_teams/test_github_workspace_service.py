@@ -2123,18 +2123,29 @@ async def test_reset_error_reports_transient_classification(db, tmp_path):
     assert exc_info.value.transient is True
 
 
-def _dedicated_reset(monkeypatch, tmp_path, *, agent_uid_offset=1):
-    """Configure a Dedicated split-user install and record the helper and git calls in order."""
+def _dedicated_reset(monkeypatch, tmp_path, install="dedicated"):
+    """Configure a Dedicated split-user install, or one condition short of it, and record the calls in order."""
     from types import SimpleNamespace
 
     from app.services import github_workspace_service as service
     from app.services.agent_config_settings import AgentConfigSettings
 
     monkeypatch.setattr(service.settings, "harness_agent_user", "fixture-agent")
-    monkeypatch.setattr(service.settings, "team_workspace_trust_helper_enabled", True)
-    monkeypatch.setattr(service.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.geteuid() + agent_uid_offset))
-    policy = AgentConfigSettings(agent_config_agent_user="fixture-agent", agent_config_work_root=str(tmp_path))
-    monkeypatch.setattr(type(service.settings), "agent_config", property(lambda _: policy))
+    monkeypatch.setattr(service.settings, "team_workspace_trust_helper_enabled", install != "helper-disabled")
+    agent_uid = os.geteuid() + int(install != "single-user")
+    monkeypatch.setattr(service.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=agent_uid))
+    policy = AgentConfigSettings(
+        agent_config_agent_user="other-agent" if install == "other-agent" else "fixture-agent",
+        agent_config_work_root=str(tmp_path / "elsewhere" if install == "outside-work-root" else tmp_path))
+    if install == "outside-work-root":
+        (tmp_path / "elsewhere").mkdir()
+
+    def read_policy(_settings):
+        if install == "policy-unreadable":
+            raise ValueError("Invalid agent-config policy")
+        return policy
+
+    monkeypatch.setattr(type(service.settings), "agent_config", property(read_policy))
     events, runner = [], FakeGitRunner()
 
     async def git(args):
@@ -2150,19 +2161,21 @@ def _dedicated_reset(monkeypatch, tmp_path, *, agent_uid_offset=1):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("install", ["dedicated", "single-user"])
+@pytest.mark.parametrize("install", [
+    "dedicated", "single-user", "helper-disabled", "other-agent", "outside-work-root", "policy-unreadable"])
 async def test_dedicated_reset_restores_group_access_as_the_agent_before_git(db, tmp_path, monkeypatch, install):
     """#2394: agent files only their owner may change are opened to the shared group before the controller resets."""
     scope, _, _ = await _context(db, tmp_path / "repo")
     destination = tmp_path / "dispatch-1"
     destination.mkdir()
     workspace = GithubWorkspace(scope_id=scope.id, path=str(destination))
-    events, _, git, helper = _dedicated_reset(monkeypatch, tmp_path, agent_uid_offset=int(install == "dedicated"))
+    events, _, git, helper = _dedicated_reset(monkeypatch, tmp_path, install)
 
     await GithubWorkspaceService(runner=git, group_access_helper=helper).reset_workspace(db, scope, workspace)
 
     git_steps = [("git", step) for step in ("fetch", "switch", "reset", "clean")]
-    if install == "single-user":
+    if install != "dedicated":
+        # The reset still runs as before, without the helper, when any Dedicated condition is missing or unreadable.
         assert events == git_steps
         return
     identity = destination.lstat()
@@ -2171,15 +2184,19 @@ async def test_dedicated_reset_restores_group_access_as_the_agent_before_git(db,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reset_fails", [False, True])
-async def test_refused_group_access_restore_is_reported_only_with_a_failed_reset(db, tmp_path, monkeypatch, reset_fails):
+@pytest.mark.parametrize("reset_fails,cause", [
+    (False, "agent_config_refused"), (True, "agent_config_refused"), (True, "agent_config_policy_unreadable")])
+async def test_refused_group_access_restore_is_reported_only_with_a_failed_reset(
+    db, tmp_path, monkeypatch, reset_fails, cause,
+):
     from app.services.agent_config_client import AgentConfigError
 
     scope, _, _ = await _context(db, tmp_path / "repo")
     destination = tmp_path / "dispatch-1"
     destination.mkdir()
     workspace = GithubWorkspace(scope_id=scope.id, path=str(destination), provision_error="old failure")
-    _, runner, git, _ = _dedicated_reset(monkeypatch, tmp_path)
+    install = "policy-unreadable" if cause == "agent_config_policy_unreadable" else "dedicated"
+    _, runner, git, _ = _dedicated_reset(monkeypatch, tmp_path, install)
 
     def refuse(*_args):
         raise AgentConfigError
@@ -2190,7 +2207,7 @@ async def test_refused_group_access_restore_is_reported_only_with_a_failed_reset
             await GithubWorkspaceService(runner=git, group_access_helper=refuse).reset_workspace(db, scope, workspace)
         assert workspace.enabled is False
         assert workspace.provision_error == (
-            "group access restore failed (agent_config_refused): "
+            f"group access restore failed ({cause}): "
             "unable to unlink 'node_modules/package/index.js': Permission denied")
         return
     await GithubWorkspaceService(runner=git, group_access_helper=refuse).reset_workspace(db, scope, workspace)

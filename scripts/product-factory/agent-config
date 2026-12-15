@@ -128,8 +128,8 @@ def main(argv: list[str], stdin: BinaryIO, *, installed: bool = False) -> int:
             changed = writer.prepare_workspace_trust(
                 provider, request["folder"], user=user, work_root=work_root, before_write=guard)
         else:
-            prepare = (writer.prepare_dispatch_git_trust if request["operation"] == "dispatch_git_trust"
-                       else writer.restore_dispatch_group_access)
+            prepare = {"dispatch_git_trust": writer.prepare_dispatch_git_trust,
+                       "restore_group_access": writer.restore_dispatch_group_access}[request["operation"]]
             changed = prepare(
                 request["folder"], request["repo"], (request["device"], request["inode"]),
                 user=user, work_root=work_root)
