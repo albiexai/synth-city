@@ -44,6 +44,23 @@ for (const { width, theme, directsTeam } of cases) {
     } }));
     await page.route("**/api/v1/agent-teams/presets", (route) => route.fulfill({ json: { presets: [team] } }));
     await page.route("**/api/v1/agent-teams/presets/12/github-scopes", (route) => route.fulfill({ json: { scopes: [scope] } }));
+    await page.route("**/api/v1/agent-teams/presets/12/supervisor", (route) => {
+      const request = route.request();
+      expect(request.method()).toBe("GET");
+      const headers = request.headers();
+      expect(headers["x-synth-city-user-session"]).toBe("synthetic-h5-admin-session");
+      expect(headers["x-synth-city-operator-token"]).toBeUndefined();
+      return route.fulfill({ json: {
+        status: "healthy",
+        actor_id: 42,
+        address: { actor_id: 42, address: "external_actor:42", display_name: "Fixture Supervisor" },
+        checked_at: observedAt,
+        next_check_at: "2026-12-10T18:32:00Z",
+        grace_seconds: 1800,
+        note: null,
+        attention: null,
+      } });
+    });
     await page.route("**/api/v1/agent-teams/configuration-observation", (route) => route.fulfill({ json: {
       observed_at: observedAt, complete: true, presets: [team], scopes: [scope],
     } }));
@@ -80,6 +97,7 @@ for (const { width, theme, directsTeam } of cases) {
     await page.getByRole("button", { name: "Continue to configuration" }).click();
     await expect(page.getByLabel("Team setup")).toHaveValue("existing");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByText("Fixture Supervisor (external_actor:42)", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Skip optional steps" }).click();
     if (directsTeam) {
       await page.getByLabel(/Save configuration only/).check();
