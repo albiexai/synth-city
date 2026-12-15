@@ -2,5 +2,5 @@ Factories  ───────────────────────
 
 Added. Remove the old address and its local session?
 https://north.example:443
-To revoke the session, sign out first (O on the workboard).
+The client will try to sign out before local removal.
 y yes   n no

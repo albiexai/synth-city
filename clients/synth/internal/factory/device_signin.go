@@ -232,9 +232,15 @@ func (c *Client) FinishSignIn(ctx context.Context, ch Challenge, s NewSession) (
 // caller already has a reason to drop the session, for example an Esc.
 func (c *Client) DiscardSession(ctx context.Context, s NewSession) {
 	// A cancelled caller (Esc) must not leave the session valid.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	_ = c.signOutSession(context.WithoutCancel(ctx), s.token)
+}
+
+// Use the selected session even if another client signs in during this request.
+func (c *Client) signOutSession(ctx context.Context, session string) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	c.send(ctx, call{method: http.MethodPost, path: "/api/v1/auth/sign-out", body: []byte("{}"), session: s.token})
+	_, _, err := c.send(ctx, call{method: http.MethodPost, path: "/api/v1/auth/sign-out", body: []byte("{}"), session: session})
+	return err
 }
 
 // Identity reads who the stored session belongs to. ok is false without a session.

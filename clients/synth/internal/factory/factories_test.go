@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -100,7 +101,7 @@ func TestFactoryListRefusesUnsafeAndCorruptFiles(t *testing.T) {
 		if _, err := KnownFactories(); err == nil || strings.Contains(err.Error(), "private") {
 			t.Error("read unsafe list or disclosed contents")
 		}
-		if row.Add(nil) == nil || row.Remove() == nil {
+		if _, err := row.Remove(t.Context()); err == nil || row.Add(nil) == nil {
 			t.Error("changed unsafe list")
 		}
 		if b, _ := os.ReadFile(path); string(b) != tc.body {
@@ -130,7 +131,20 @@ func TestFactoryListSerializesConcurrentWriters(t *testing.T) {
 
 func TestNewAddressNeverInheritsSession(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	old := KnownFactory{Origin: "https://north.example:443", Name: "North", ID: northID}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != "POST" || r.URL.RequestURI() != "/api/v1/auth/sign-out" ||
+			r.Header.Get(sessionHeader) != "first-fixture" || r.Header.Get(operatorHeader) != "" {
+			t.Error("unexpected sign-out request")
+		}
+		if rows, err := KnownFactories(); err != nil || len(rows) != 2 || !rows[0].SignedIn || !rows[1].SignedIn {
+			t.Error("removed locally before sign-out")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	old := KnownFactory{Origin: server.URL, Name: "North", ID: northID}
 	next := KnownFactory{Origin: "https://north.example:9443", Name: "north.example", ID: northID}
 	store := FileSessionStore(DefaultSessionPath())
 	if old.Add(nil) != nil || store.Save(old.Origin, "first-fixture") != nil || store.Save(next.Origin, "second-fixture") != nil {
@@ -152,14 +166,62 @@ func TestNewAddressNeverInheritsSession(t *testing.T) {
 	if err := store.Save(next.Origin, "new-fixture"); err != nil {
 		t.Fatal(err)
 	}
-	if err := old.Remove(); err != nil {
-		t.Fatal(err)
+	if failed, err := list[0].Remove(t.Context()); err != nil || failed || calls.Load() != 1 {
+		t.Fatal("expected one successful sign-out before removal")
+	}
+	if rows, err := KnownFactories(); err != nil || len(rows) != 1 || rows[0].Origin != next.Origin {
+		t.Error("expected only the new address")
 	}
 	if _, ok, err := store.Load(old.Origin); err != nil || ok {
 		t.Error("old session survived removal")
 	}
 	if _, ok, err := store.Load(next.Origin); err != nil || !ok {
 		t.Error("deleted unrelated session")
+	}
+}
+
+func TestRemovalPreservesConcurrentChanges(t *testing.T) {
+	for _, change := range []string{"before confirmation", "during request", "changed entry"} {
+		t.Run(change, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			store := FileSessionStore(DefaultSessionPath())
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if change == "changed entry" {
+					if err := editFactories(func(list *[]KnownFactory) error {
+						(*list)[0].ID = "536d0825-ffd2-400e-8aa1-a8efe1451cc5"
+						return nil
+					}); err != nil {
+						t.Error(err)
+					}
+				} else if err := store.Save("http://"+r.Host, "replacement"); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			row := KnownFactory{Origin: server.URL, ID: northID, Name: "North"}
+			if row.Add(nil) != nil || store.Save(row.Origin, "original") != nil {
+				t.Fatal("setup failed")
+			}
+			rows, err := KnownFactories()
+			if err != nil || len(rows) != 1 {
+				t.Fatal("missing factory")
+			}
+			if change == "before confirmation" && store.Save(row.Origin, "replacement") != nil {
+				t.Fatal("cannot replace session")
+			}
+			if failed, err := rows[0].Remove(t.Context()); failed || err != listChanged {
+				t.Fatal("did not detect a concurrent change")
+			}
+			rows, err = KnownFactories()
+			if err != nil || len(rows) != 1 || !rows[0].SignedIn {
+				t.Fatal("lost the changed entry or session")
+			}
+			if change == "before confirmation" && calls.Load() != 0 {
+				t.Error("sent a request for a stale selection")
+			}
+		})
 	}
 }
 

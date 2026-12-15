@@ -10,6 +10,7 @@ import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { useAuthState } from '@/features/auth/useSession'
 import { ChecksByArea, type FixActions } from './components/ChecksByArea'
+import { ConnectPhone } from './components/ConnectPhone'
 import { FixPreviewDialog } from './components/FixPreviewDialog'
 import { SettingsInForce } from './components/SettingsInForce'
 import { StateBanners } from './components/StateBanners'
@@ -202,6 +203,7 @@ export function InstallationPage() {
               : (
                 <>
                   {settings.error && <ReadFailure error={settings.error} note="The values shown may be out of date." />}
+                  <ConnectPhone />
                   <SettingsInForce settings={settings.data} />
                 </>
               )

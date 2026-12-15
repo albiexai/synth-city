@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
 )
@@ -66,6 +67,11 @@ func NewFactoryPicker(ctx context.Context, rows []factory.KnownFactory) *Factory
 
 func (p *FactoryPicker) Init() tea.Cmd { return nil }
 
+type factoryRemoved struct {
+	signOutFailed bool
+	err           error
+}
+
 type factoryChecked struct {
 	ctx    context.Context
 	entry  factory.KnownFactory
@@ -106,6 +112,11 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		p.width, p.height = m.Width, m.Height
+	case factoryRemoved:
+		p.reload(m.err)
+		if m.signOutFailed {
+			p.mode = "warning"
+		}
 	case factoryChecked:
 		if p.checking != m.ctx {
 			break
@@ -127,6 +138,14 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case tea.KeyMsg:
 		key := m.String()
+		if p.mode == "removing" {
+			// Finish the confirmed removal before accepting another command.
+			break
+		}
+		if p.mode == "warning" && (key == "esc" || key == "enter") {
+			p.mode = ""
+			break
+		}
 		if key == "ctrl+c" || key == "esc" {
 			if p.checking != nil {
 				p.cancel()
@@ -160,8 +179,12 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				p.reload(nil)
 			} else if key == "y" && p.fits() {
 				if p.mode != "add" {
-					p.reload(p.target.Remove())
-					break
+					p.mode = "removing"
+					ctx, target := p.ctx, p.target
+					return p, func() tea.Msg {
+						failed, err := target.Remove(ctx)
+						return factoryRemoved{failed, err}
+					}
 				}
 				err := p.target.Add(p.previous)
 				old := p.previous
@@ -212,7 +235,7 @@ func (p *FactoryPicker) prompt() []string {
 	}
 	lines = append(lines, p.target.Origin)
 	if (p.mode == "remove" || p.mode == "old") && p.target.SignedIn {
-		lines = append(lines, "To revoke the session, sign out first (O on the workboard).")
+		lines = append(lines, "The client will try to sign out before local removal.")
 	}
 	lines = append(lines, "y yes   n no")
 	var out []string
@@ -240,6 +263,14 @@ func (p *FactoryPicker) View() string {
 	paint := ink(!noColor)
 	lines := []string{section(paint, "Factories", p.width), ""}
 	switch p.mode {
+	case "removing":
+		lines = append(lines, "Removing factory…")
+	case "warning":
+		warning := ansi.Wrap("Sign-out failed.\nThe controller session stays valid until it expires.\nEnter to return", p.width, "")
+		if strings.Count(warning, "\n")+3 > p.height {
+			return warning
+		}
+		lines = append(lines, strings.Split(warning, "\n")...)
 	case "checking":
 		lines = append(lines, "Checking factory…", "Esc cancel")
 	case "input":

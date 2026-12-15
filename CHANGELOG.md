@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Connect a phone.** On the Settings in force tab of the Installation page, an admin sees a QR code and the same text. The Android app reads it to add this factory. The page shows it only when sign-in is on, the GitHub device flow is on and the public URL is HTTPS. The code holds the public URL and the factory id, and no secret.
 - The terminal client has an **Overview** screen (`H`). It shows the controller's counts, how current they are, and each active campaign's progress, like the Android Overview. A count opens the workboard with that category. A controller older than 4.5 shows `Overview needs 4.5 or later`.
 - Each release attaches the `synth` terminal client for Linux and macOS, on amd64 and arm64, with a `synth-SHA256SUMS` checksum file. The release workflow tests the client before it publishes. The release notes say how to check a download.
 

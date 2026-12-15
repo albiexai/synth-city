@@ -24,7 +24,7 @@ func TestFactoriesGolden(t *testing.T) {
 	p.index = 1
 	p.input = south.Origin
 	p.target = south
-	for _, mode := range []string{"", "input", "checking", "add", "remove", "old"} {
+	for _, mode := range []string{"", "input", "checking", "add", "remove", "old", "removing", "warning"} {
 		p.mode = mode
 		assertGolden(t, "factories_"+mode+"view", p.View())
 	}
@@ -35,7 +35,7 @@ func TestFactoriesGolden(t *testing.T) {
 	for _, mode := range []string{"remove", "old"} {
 		p.mode = mode
 		assertGolden(t, "factories_"+mode+"_signed_in", p.View())
-		p.width, p.height = 52, 6 // Only the reminder wraps at this width.
+		p.width, p.height = 52, 6 // Only the sign-out explanation wraps.
 		if p.fits() {
 			t.Fatal("allowed confirmation with an incomplete prompt")
 		}
@@ -57,7 +57,11 @@ func TestFactoryPickerConfirmsAndOffersRemoval(t *testing.T) {
 	}
 	a, b := server(), server()
 	p := NewFactoryPicker(t.Context(), nil)
-	key := func(k string) { p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}) }
+	key := func(k string) {
+		if _, cmd := p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}); cmd != nil {
+			p.Update(cmd())
+		}
+	}
 	enter := func() tea.Cmd { _, cmd := p.Update(tea.KeyMsg{Type: tea.KeyEnter}); return cmd }
 	add := func(raw string) {
 		key("a")
@@ -95,6 +99,55 @@ func TestFactoryPickerConfirmsAndOffersRemoval(t *testing.T) {
 	p.Update(enter()())
 	if p.Selected == nil || p.Name != b.URL {
 		t.Fatal("did not open remaining board")
+	}
+}
+
+func TestPickerWarnsAfterLocalRemovalWhenSignOutFails(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		offline bool
+	}{{"remove", false}, {"old", true}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			const session = "private-session-fixture"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, session, http.StatusServiceUnavailable)
+			}))
+			defer server.Close()
+			if tc.offline {
+				server.Close()
+			}
+			row := factory.KnownFactory{Origin: server.URL, ID: "536d0825-ffd2-400e-8aa1-a8efe1451cc5", Name: "Workshop"}
+			store := factory.FileSessionStore(factory.DefaultSessionPath())
+			if row.Add(nil) != nil || store.Save(row.Origin, session) != nil {
+				t.Fatal("setup failed")
+			}
+			p := NewFactoryPicker(t.Context(), nil)
+			p.reload(nil)
+			p.target, p.mode = p.rows[0], tc.mode
+			yes := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")}
+			output := p.View()
+			_, cmd := p.Update(yes)
+			output += p.View()
+			if _, duplicate := p.Update(yes); duplicate != nil || cmd == nil {
+				t.Fatal("expected one removal")
+			}
+			p.Update(cmd())
+			output += p.View()
+			if _, ok, err := store.Load(row.Origin); ok || err != nil || len(p.rows) != 0 {
+				t.Fatal("local removal failed")
+			}
+			p.Update(tea.WindowSizeMsg{Width: 20, Height: 6})
+			warning := p.View()
+			if strings.Contains(output+warning, session) || strings.Count(warning, "\n") >= 6 ||
+				!strings.Contains(strings.Join(strings.Fields(warning), " "), "The controller session stays valid until it expires.") {
+				t.Fatal("missing, clipped or unsafe warning")
+			}
+			p.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			if p.mode != "" {
+				t.Error("did not return to the list")
+			}
+		})
 	}
 }
 

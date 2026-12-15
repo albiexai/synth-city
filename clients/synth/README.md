@@ -86,13 +86,14 @@ If two addresses report the same instance, the client offers to add the new addr
 Confirmation clears any local session at the new address. The client never transfers a session.
 The next prompt lets you keep or remove the old address.
 
-To revoke the controller session, sign out before you remove a factory.
-If a removal prompt is open, press `n` to cancel.
-Open that factory's workboard. Press `O` to sign out.
-Press `F` to return to **Factories**.
-
 Press `r` to remove the selected factory. Press `y` to confirm.
-Removal deletes the local entry and session for that origin. It sends no sign-out request.
+Press `n` to cancel.
+If you have a saved session, the client tries to sign out on that controller first.
+The client then removes the local entry and session for that address.
+This also applies when you remove an old address.
+If sign-out fails or the controller is unreachable, local removal continues.
+The client warns you that the controller session stays valid until it expires.
+
 The client saves the list in `factories.json` beside `sessions.json`. Both files use permissions `0600`.
 
 ### Flags
