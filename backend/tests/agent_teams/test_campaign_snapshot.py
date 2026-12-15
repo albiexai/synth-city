@@ -38,6 +38,7 @@ from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import campaign_suite_metrics_service as suite_metrics
 from app.services import factory_audit_service as audit
+from app.services.factory_campaign_list_service import campaign_list
 from app.services.factory_metrics_service import build_metrics_window
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_rate_limit_history import _active_writers
@@ -1142,6 +1143,27 @@ async def test_the_cached_snapshot_is_read_without_building_one(db, world):
     assert snapshots.cached_snapshot(campaign.id) is None
     built = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     assert snapshots.cached_snapshot(campaign.id) == built
+
+
+async def test_campaign_list_uses_only_cached_counts_for_its_current_selector(db, world):
+    campaign = await _campaign(db, world)
+    github = _client()
+    github.labelled["a1"][0]["labels"].append({"name": "clients"})
+    filters = {"team_id": world.team, "scope_id": None, "status": "all", "limit": 10, "cursor": None}
+    await snapshots.build_snapshot(db, campaign, github, as_of=AS_OF)
+    (before,) = (await campaign_list(db, **filters)).campaigns
+    assert before.in_scope.value == 2 and before.source.kind == "live"
+
+    corrected = "label:v4.4 -label:clients"
+    await campaigns.adjust_selector(db, campaign.id, selector=corrected,
+                                    expected_selector=campaign.selector, actor=OPERATOR)
+    (pending,) = (await campaign_list(db, **filters)).campaigns
+    assert pending.selector == corrected and pending.source is None
+    assert pending.in_scope.value is None and all(repo.issues is None for repo in pending.repositories)
+
+    await snapshots.build_snapshot(db, campaign, github, as_of=AS_OF)
+    (after,) = (await campaign_list(db, **filters)).campaigns
+    assert after.selector == corrected and after.in_scope.value == 1
 
 
 @pytest.mark.invariant

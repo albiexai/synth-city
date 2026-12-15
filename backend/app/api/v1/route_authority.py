@@ -349,6 +349,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "team_director", (("preset", "preset_id"),), confirm="START",
     ),
     ("PATCH", "/agent-teams/{preset_id}/campaign/start"): Authority("team_director", (("preset", "preset_id"),)),
+    ("PATCH", "/agent-teams/campaigns/{campaign_id}/selector"): Authority(
+        "team_director", (("campaign", "campaign_id"),), confirm="CORRECT",
+    ),
     ("GET", "/agent-teams/campaigns/{campaign_id}/finish"): Authority(
         "team_director", (("campaign", "campaign_id"),),
     ),

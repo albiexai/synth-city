@@ -101,7 +101,8 @@ class AgentTeamCampaignService:
     async def campaign_backlog(self, db, campaign: Campaign, scope_id: int | None):
         """Reuse the active campaign observation when Work can read every selected scope."""
         scopes = await self._scopes(db, preset_id=campaign.preset_id, scope_id=scope_id)
-        if not scopes or any(scope.campaign_id != campaign.id for scope in scopes):
+        if not scopes or any((scope.campaign_id, scope.campaign_selector) != (campaign.id, campaign.selector)
+                             for scope in scopes):
             return None
         observations = self._fresh_observations(scopes, self.clock())
         if observations is None:
@@ -135,12 +136,12 @@ class AgentTeamCampaignService:
     async def _read_backlog(self, scope, client):
         owner, repo = scope.repo_owner, scope.repo_name
         parent = _parent(scope.parent_issue_url)
-        kind, selector = (campaigns.parse_selector(scope.campaign_selector) if scope.campaign_selector
-                          else ("milestone", scope.backlog_milestone))
-        if kind == "label":
-            issues = await client.list_label_issues(owner, repo, selector)
+        selector = campaigns.parse_selector(scope.campaign_selector) if scope.campaign_selector else None
+        if selector is not None and selector.kind == "label":
+            issues = await client.list_label_issues(owner, repo, selector.value)
         else:
-            issues = await self._milestone_backlog(scope, client, parent, selector)
+            milestone = selector.value if selector is not None else scope.backlog_milestone
+            issues = await self._milestone_backlog(scope, client, parent, milestone)
             if issues is None:
                 return None
         observed = {}
@@ -154,7 +155,7 @@ class AgentTeamCampaignService:
             if (type(number) is not int or number <= 0 or state not in ("open", "closed") or not isinstance(labels, list)
                     or not all(isinstance(label, dict) and isinstance(label.get("name"), str) for label in labels)):
                 return None
-            if number == parent_number:
+            if number == parent_number or (selector is not None and selector.excludes(labels)):
                 continue
             title = issue.get("title")
             state_reason = issue.get("state_reason")
@@ -251,8 +252,12 @@ class AgentTeamCampaignService:
         if not matches:
             scopes = []
         by_scope = {scope.id: scope for scope in scopes}
+        campaign_record = await self._campaign_record(db, preset_id) if matches else {}
+        identity = (campaign_record.get("campaign_id"), campaign_record.get("selector"))
         now = self.clock()
-        observations = self._fresh_observations(scopes, now)
+        observations = None
+        if all((scope.campaign_id, scope.campaign_selector) == identity for scope in scopes):
+            observations = self._fresh_observations(scopes, now)
         available = observations is not None
         oldest_observation = min(observations, key=lambda observation: observation.read_at) if available else None
         backlog: dict[progress.IssueKey, BacklogIssue] = {}
@@ -353,7 +358,7 @@ class AgentTeamCampaignService:
             dispatch_order=dispatch_order, dispositions=dispositions,
             not_started_count=sum(groups.values()) if available else None,
             not_started_groups=[CampaignAreaGroup(area=area, count=count) for area, count in sorted(groups.items())],
-            decisions_ahead=decisions, **(await self._campaign_record(db, preset_id) if matches else {}))
+            decisions_ahead=decisions, **campaign_record)
 
     @staticmethod
     async def _work_rows(db, preset_id, scope_id, provider):

@@ -176,15 +176,15 @@ async def start(db: AsyncSession, campaign_id: int, client, *, actor: dict,
     snapshot.early_open_issues = open_issues
     snapshot.design_reviews = design.snapshot_evidence() or None
     snapshot.design_review_notes = design.notes or None
-    started_at, lifetime = campaign.started_at, campaign.team_context_key
+    started_at, lifetime, selector = campaign.started_at, campaign.team_context_key, campaign.selector
     payload = snapshot.model_dump(mode="json")
     # End the observation transaction before taking a write lock. The compare-and-set
-    # refuses a changed campaign start or lifetime and lets concurrent confirmations replay.
+    # refuses a changed start, selector or lifetime and lets concurrent confirmations replay.
     await db.commit()
     async with db.begin():
         result = await db.execute(update(Campaign).where(
             Campaign.id == campaign_id, Campaign.status == "active", Campaign.started_at == started_at,
-            Campaign.team_context_key == lifetime, _current_lifetime(),
+            Campaign.selector == selector, Campaign.team_context_key == lifetime, _current_lifetime(),
         ).values(status="finishing").returning(Campaign.preset_id, Campaign.team_context_key))
         team = result.one_or_none()
         if team is None:

@@ -321,6 +321,67 @@ async def test_the_director_adjusts_the_start_with_one_audit_event(client, maker
     assert event_row.correlation_id == f"campaign:{campaign_id}"
 
 
+async def test_selector_correction_requires_director_confirmation_and_preserves_a_pinned_snapshot(
+    client, db, team, tmp_path,
+):
+    campaign = await campaigns.current(db, team)
+    original = "milestone:v4.4"
+    corrected = original + " -label:clients"
+    url = f"/api/v1/agent-teams/campaigns/{campaign.id}/selector"
+    request = {"selector": corrected, "expected_selector": original, "confirm": "CORRECT"}
+    github = FakeGithub(
+        milestones={"r": [{"number": 7, "title": "v4.4"}]},
+        milestone_issues={("r", 7): [
+            _issue("r", 1, labels=("clients",)), _issue("r", 2),
+            _issue("r", 3, state="closed", labels=("clients",)), _issue("r", 4, state="closed"),
+        ]},
+    )
+    pinned = await snapshots.ask_version(db, campaign, github)
+    await db.commit()
+    before = pinned.payload.copy()
+    await _session(db, tmp_path)
+    for headers, status, code in [
+        ({"X-Synth-City-Operator-Token": ""}, 401, "operator_token_required"),
+        ({"X-Synth-City-Session-Token": SESSION_TOKEN}, 403, "director_action_not_via_mail"),
+    ]:
+        refusal = await client.patch(url, json=request, headers=headers)
+        assert refusal.status_code == status and code in refusal.text
+    response = await client.patch(url, json=request | {"confirm": ""})
+    assert response.status_code == 400 and "director_confirmation_required" in response.text
+    response = await client.patch(url, json=request | {"selector": original + " -label:"})
+    assert response.status_code == 422 and response.json()["detail"] == "campaign_selector_invalid"
+
+    response = await client.patch(url, json=request)
+    assert response.status_code == 200 and response.json()["selector"] == corrected
+    refusal = await client.patch(url, json=request)
+    assert refusal.status_code == 409 and refusal.json()["detail"] == "campaign_selector_changed"
+    assert campaign.started_at == T0 and campaign.status == "active"
+    events = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind == "campaign_selector_adjusted",
+    ))).all()
+    (event_row,) = events
+    assert (event_row.actor_kind, event_row.action_outcome, event_row.correlation_id) == (
+        "operator", "applied", f"campaign:{campaign.id}",
+    )
+    assert original in event_row.sanitized_reason and corrected in event_row.sanitized_reason
+
+    latest = await snapshots.ask_version(db, campaign, github)
+    await db.refresh(pinned)
+    assert pinned.payload == before and pinned.payload["selector"] == original
+    assert latest.id != pinned.id and latest.payload["selector"] == corrected
+    measures = ("issues_in_scope", "closed_without_delivery")
+    for payload, count in [(pinned.payload, 2), (latest.payload, 1)]:
+        assert {sample["name"]: sample["value"] for sample in payload["metrics"] if sample["name"] in measures} == {
+            "issues_in_scope": count, "closed_without_delivery": count,
+        }
+
+    for status in ("finishing", "finished"):
+        campaign.status = status
+        await db.commit()
+        refusal = await client.patch(url, json=request | {"expected_selector": corrected, "selector": original})
+        assert refusal.status_code == 409 and refusal.json()["detail"] == "campaign_not_active"
+
+
 @pytest.mark.parametrize("token,status,code", [
     (None, 401, "operator_token_required"), ("wrong-key", 401, "operator_token_invalid"),
 ], ids=["missing", "invalid"])

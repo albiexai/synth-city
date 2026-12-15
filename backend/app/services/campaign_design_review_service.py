@@ -642,10 +642,10 @@ async def accept_delivery(
 async def _destination(
     client: GithubClient, owner: str, repo: str, selector: str,
 ) -> tuple[list[str], int | None, list[dict]]:
-    kind, value = campaigns.parse_selector(selector)
-    if kind == "label":
-        return [value], None, await client.list_label_issues(owner, repo, value)
-    milestones = [row for row in await client.list_milestones(owner, repo) if row["title"] == value]
+    selection = campaigns.parse_selector(selector)
+    if selection.kind == "label":
+        return [selection.value], None, await client.list_label_issues(owner, repo, selection.value)
+    milestones = [row for row in await client.list_milestones(owner, repo) if row["title"] == selection.value]
     if len(milestones) != 1:
         raise DesignReviewError("design_followup_milestone_unavailable")
     milestone = milestones[0]["number"]

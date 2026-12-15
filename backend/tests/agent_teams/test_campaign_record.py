@@ -202,7 +202,11 @@ async def test_a_campaign_is_bound_to_the_team_lifetime_with_its_selector(db, wo
 @pytest.mark.invariant
 async def test_a_malformed_selector_is_refused(tmp_path):
     # Scenario: each malformed selector on a database of its own (was 6 parametrized cases).
-    for n, selector in enumerate(["", "label:", "milestone:  ", "parent:1238", "Label:v4.4", "v4.4"]):
+    for n, selector in enumerate([
+        "", "label:", "milestone:  ", "parent:1238", "Label:v4.4", "v4.4",
+        "milestone: -label:clients", "milestone:v4.4 -label:", "milestone:v4.4 -label",
+        "milestone:v4.4 -milestone:old", "milestone:v4.4 -label:first -label:second",
+    ]):
         async with fresh_world(tmp_path, f"selector-{n}") as (db, world):
             with pytest.raises(campaigns.CampaignError) as refused:
                 await campaigns.start(db, world.team, selector, started_at=T0, actor=OPERATOR)
