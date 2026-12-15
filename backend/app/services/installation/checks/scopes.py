@@ -1,20 +1,27 @@
 """Scope checks: labels, auto merge requirements, Supervisor, first campaign and workspaces."""
 from __future__ import annotations
 
+import asyncio
+import grp
+import os
 import shlex
+import stat
+from typing import Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import GithubWorkItem, TeamGithubScope
+from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.models.schemas import DEFAULT_HEAD_VERIFIER_ROLES, ROLE_TRIM
 from app.services.github_dispatch_service import _ineligible_owner
 from app.services.installation.engine import CheckContext, Fix
 
-from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, read_database
+from . import DATABASE_UNAVAILABLE, DEDICATED, RECOMMENDED, MachineCheck, Reading, read_database
 from .git_github import Scope, github_read, per_scope
 
 FIRST_CAMPAIGN_DAILY_CAP = 10
+# #2434: entries examined per dispatch worktree before the group-write count stops.
+GROUP_WRITE_ENTRY_LIMIT = 100_000
 
 
 async def _labels(ctx: CheckContext, item: Scope) -> tuple[set[str] | None, Reading | None]:
@@ -141,6 +148,155 @@ async def _usable_workspace(ctx: CheckContext) -> list[Reading]:
     return await per_scope(ctx, judge)
 
 
+def _group_writable(info: os.stat_result, gid: int) -> bool:
+    if info.st_gid != gid or not info.st_mode & stat.S_IWGRP:
+        return False
+    return not stat.S_ISDIR(info.st_mode) or bool(info.st_mode & stat.S_IXGRP)
+
+
+_FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class _Listing(Protocol):
+    """A lazy folder listing, as ``os.scandir`` returns."""
+
+    def __next__(self) -> os.DirEntry[str]: ...
+
+    def close(self) -> None: ...
+
+
+def _open_checked_folder(name: str, parent: int, checked: os.stat_result) -> tuple[int, _Listing] | None:
+    """Open the folder that was checked and start a lazy listing of it, or ``None`` when it changed after the
+    check or cannot be read."""
+    try:
+        folder = os.open(name, _FOLDER_FLAGS, dir_fd=parent)
+    except OSError:
+        return None
+    try:
+        opened = os.fstat(folder)
+        # A link or another folder swapped in after the check is a different inode: its contents are not read.
+        if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
+            raise OSError("the folder changed after its check")
+        return folder, os.scandir(folder)
+    except OSError:
+        os.close(folder)
+        return None
+
+
+def _count_group_unwritable(root: str, gid: int, limit: int) -> tuple[int, int, int, bool]:
+    """(entries the group cannot write, entries checked, folders or entries not read, whether the limit stopped it).
+
+    Each folder is listed lazily through a descriptor bound to the entry that was checked, so the walk never follows
+    a symbolic link or leaves the worktree, and the limit also bounds how much of any listing is read. Every entry
+    named ``.git`` is skipped. A folder that cannot be opened or listed, or that changed after its check, is counted
+    as not read, so the caller never reports a complete pass.
+    """
+    stack: list[tuple[int, _Listing | None]] = [(os.open(root, _FOLDER_FLAGS), None)]
+    try:
+        top = stack[0][0]
+        info = os.fstat(top)
+        entries, checked, unread = int(not _group_writable(info, gid)), 1, 0
+        try:
+            stack[0] = (top, os.scandir(top))
+        except OSError:
+            unread += 1
+        while stack:
+            folder, listing = stack[-1]
+            try:
+                entry = next(listing, None) if listing is not None else None
+            except OSError:  # the listing failed part way
+                unread += 1
+                entry = None
+            if entry is None:
+                stack.pop()
+                _close_listing(folder, listing)
+                continue
+            if entry.name == ".git":
+                continue
+            if checked >= limit:
+                return entries, checked, unread, True
+            checked += 1
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                unread += 1
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            entries += not _group_writable(info, gid)
+            if stat.S_ISDIR(info.st_mode):
+                opened = _open_checked_folder(entry.name, folder, info)
+                if opened is None:
+                    unread += 1
+                else:
+                    stack.append(opened)
+        return entries, checked, unread, False
+    finally:
+        for folder, listing in stack:
+            _close_listing(folder, listing)
+
+
+def _close_listing(folder: int, listing: _Listing | None) -> None:
+    if listing is not None:
+        listing.close()
+    os.close(folder)
+
+
+def _judge_group_write(workspace_id: int, scope_id: int, path: str, gid: int) -> Reading:
+    subject = f"workspace:{workspace_id}"
+    evidence = {"path": path, "scope_id": str(scope_id)}
+    try:
+        entries, checked, unread, limited = _count_group_unwritable(path, gid, GROUP_WRITE_ENTRY_LIMIT)
+    except OSError:
+        return Reading("unknown", "The dispatch workspace could not be read", evidence, subject=subject)
+    evidence["checked"] = str(checked)
+    if unread:
+        evidence["unread"] = str(unread)
+    if limited:
+        evidence.update(limit_reached="true", limit=str(GROUP_WRITE_ENTRY_LIMIT))
+    if entries:
+        evidence["entries"] = str(entries)
+        summary = "A dispatch workspace has entries the shared group cannot write"
+        if limited:
+            summary += "; counting stopped at the entry limit"
+        return Reading("warn", summary, evidence, Fix(kind="info", text=(
+            "A workspace reset restores group access to files the agent user owns; "
+            "other entries need an administrator."
+        )), subject)
+    if limited:
+        return Reading("unknown", "Counting stopped at the entry limit before the whole workspace was checked",
+                       evidence, subject=subject)
+    if unread:
+        return Reading("unknown", "Part of the dispatch workspace could not be read", evidence, subject=subject)
+    return Reading("pass", "The shared group can write every workspace entry", evidence, subject=subject)
+
+
+async def _workspace_group_write(ctx: CheckContext) -> list[Reading]:
+    """#2434: report dispatch-pool worktrees with entries the Dedicated shared group cannot write. Read-only."""
+    async def rows(session: AsyncSession) -> list[tuple[int, int, str]]:
+        return list((await session.execute(
+            select(GithubWorkspace.id, GithubWorkspace.scope_id, GithubWorkspace.path)
+            .join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id)
+            .where(  # the dispatch pool only: no primary checkout or manual workspace
+                GithubWorkspace.kind == "worktree", GithubWorkspace.enabled.is_(True),
+                GithubWorkspace.dispatchable.is_(True), TeamGithubScope.enabled.is_(True),
+            )
+            .order_by(GithubWorkspace.id),
+        )).all())
+
+    workspaces = await read_database(ctx, rows)
+    if workspaces is None:
+        return [Reading("unknown", DATABASE_UNAVAILABLE)]
+    try:
+        gid = grp.getgrnam(ctx.layout.layout.shared_group or "").gr_gid
+    except KeyError:
+        return [Reading("unknown", "The shared group could not be read")]
+    return list(await asyncio.gather(*(
+        asyncio.to_thread(_judge_group_write, workspace_id, scope_id, path, gid)
+        for workspace_id, scope_id, path in workspaces
+    )))
+
+
 CHECKS = (
     MachineCheck("scope.ready_label", _ready_label),
     MachineCheck("scope.lane_labels", _lane_labels),
@@ -148,4 +304,5 @@ CHECKS = (
     MachineCheck("scope.supervisor_bound", _supervisor_bound, required_modes=RECOMMENDED),
     MachineCheck("scope.first_campaign_caution", _first_campaign_caution, required_modes=RECOMMENDED),
     MachineCheck("scope.usable_workspace", _usable_workspace),
+    MachineCheck("scope.workspace_group_write", _workspace_group_write, modes=DEDICATED, required_modes=RECOMMENDED),
 )
