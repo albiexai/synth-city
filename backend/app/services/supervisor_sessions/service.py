@@ -2,17 +2,21 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import re
 from typing import Any, Literal, Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, SessionTransaction
 
-from app.models.database import AgentTeamPreset, AgentTeamSlot, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
+from app import database
+from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
+from app.services import access_revocation
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.agent_bridge import spawn
@@ -25,10 +29,15 @@ from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.team_directors_service import serialize_policy_write
 from app.services.user_sessions import signin_enabled
+from app.utils.path_utils import resolve_scope_user
 from app.utils.peer_process import read_proc_stat
 
 from .store import active_for_actor
-from .tmux import SUPERVISOR_SESSION_PREFIX
+from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
+
+logger = logging.getLogger(__name__)
+_PENDING_REMOVALS = "supervisor_sessions.pending_removals"
+_removal_tasks: set[asyncio.Task[None]] = set()
 
 
 class SupervisorLaunch(BaseModel):
@@ -38,6 +47,10 @@ class SupervisorLaunch(BaseModel):
     model: str | None = Field(default=None, min_length=1, max_length=200)
     effort: str | None = Field(default=None, min_length=1, max_length=40)
     confirm_external_stopped: bool = False
+
+
+class SupervisorRestart(BaseModel):
+    mode: Literal["plain", "resume"]
 
 
 class SupervisorSessionError(ValueError):
@@ -94,11 +107,18 @@ async def _authorized_scope(db: AsyncSession, principal: Principal, request: Sup
 
 async def _reserve(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, recording_actor: dict,
+    *, replacement_actor_id: int | None, resume_id: str | None,
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
     team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
-    actor = await _owned_actor(db, principal.user_id, request.preset_id)
+    if replacement_actor_id is None:
+        actor = await _owned_actor(db, principal.user_id, request.preset_id)
+    else:
+        actor = await db.get(MailExternalActor, replacement_actor_id, populate_existing=True)
+        if (actor is None or actor.owner_user_id != principal.user_id or actor.revoked_at is not None
+                or team.supervisor_actor_id != actor.id or team.supervisor_binding_source != "team"):
+            raise SupervisorSessionError("supervisor_launch_context_changed")
     if team.supervisor_binding_source == "team" and team.supervisor_actor_id != actor.id:
         raise SupervisorSessionError("team_has_other_supervisor")
     if (team.supervisor_actor_id == actor.id and team.supervisor_checkin_via == "token"
@@ -122,8 +142,11 @@ async def _reserve(
         if "uix_supervisor_session_active_actor" in reason or "UNIQUE constraint failed: supervisor_sessions.actor_id" in reason:
             raise SupervisorSessionError("supervisor_session_active") from None
         raise
-    record.tmux_session = f"{SUPERVISOR_SESSION_PREFIX}{actor.id}-{record.id}"
-    if request.provider == "claude-code":
+    record.tmux_session = session_name(record)
+    if resume_id is not None:
+        record.launch_mode = "resume"
+        record.harness_session_id = resume_id
+    elif request.provider == "claude-code":
         record.harness_session_id = str(uuid4())
     binding_version = None
     if team.supervisor_actor_id != actor.id or team.supervisor_binding_source != "team":
@@ -165,7 +188,7 @@ async def _launch_options(db: AsyncSession, record: SupervisorSession, directory
         .limit(1)
     ) or {}
     return SpawnCommandOptions(
-        directory=directory, session_id=record.harness_session_id,
+        directory=directory, mode=record.launch_mode, session_id=record.harness_session_id,
         model=record.model or configured.get("model"),
         reasoning_effort=record.effort or configured.get("reasoning_effort"),
         platform=configured.get("platform") or "anthropic",
@@ -203,6 +226,9 @@ async def _record_failure(
     await db.rollback()
     await serialize_policy_write(db)
     record = await db.get(SupervisorSession, session_id, populate_existing=True)
+    if record.state != "starting" or record.ended_at is not None:
+        await db.commit()
+        return
     record.end_reason = code
     if definite:
         record.state = "failed"
@@ -230,12 +256,15 @@ async def _cleanup_spawn(spawner: Spawner, name: str) -> bool:
 
 async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
+    replacement_actor_id: int | None = None, resume_id: str | None = None, resume_checkout: str | None = None,
 ) -> SupervisorSession:
     require_signin()
     require_user(principal)
     actor = audit.derive_actor(actor_kind="operator")
     try:
-        record, scope, display_name, version = await _reserve(db, principal, request, actor)
+        record, scope, display_name, version = await _reserve(
+            db, principal, request, actor, replacement_actor_id=replacement_actor_id, resume_id=resume_id,
+        )
     except Exception:
         await db.rollback()
         raise
@@ -247,6 +276,8 @@ async def launch(
         checkout = await github_workspace_service.prepare_supervisor_checkout(
             scope, record.actor_id, actor_display_name=display_name,
         )
+        if resume_id is not None and str(checkout) != resume_checkout:
+            raise SupervisorSessionError("supervisor_resume_unverified")
         trust_prepared = None
         if uses_agent_config(record.provider):
             trust_prepared = await asyncio.to_thread(
@@ -254,6 +285,9 @@ async def launch(
             )
         # Recheck the launch authority after checkout and trust setup.
         await serialize_policy_write(db)
+        await db.refresh(record)
+        if record.state != "starting" or record.ended_at is not None:
+            raise SupervisorSessionError("supervisor_launch_context_changed")
         await _recheck_launch_context(db, principal, request, record.actor_id, scope_identity)
         options = await _launch_options(db, record, str(checkout))
         spawned = await asyncio.to_thread(
@@ -288,3 +322,253 @@ async def launch(
         if isinstance(exc, SupervisorSessionError) and definite:
             raise
         raise SupervisorSessionError(code) from None
+
+
+class HarnessRecords:
+    def claude_session_exists(self, checkout: str, session_id: str) -> bool:
+        projects = (resolve_scope_user(None).home / ".claude" / "projects").resolve()
+        key = re.sub(r"[^A-Za-z0-9-]", "-", str(Path(checkout).resolve()))
+        record = projects / key / f"{session_id}.jsonl"
+        return record.resolve() == record and record.is_file()
+
+
+def session_name(record: SupervisorSession) -> str:
+    return f"{SUPERVISOR_SESSION_PREFIX}{record.actor_id}-{record.id}"
+
+
+def pane_matches(
+    record: SupervisorSession, probe: PaneProbe, panes: dict[str, list[tuple[str, int]]], boot_id: str,
+) -> bool:
+    name = session_name(record)
+    pid = record.pane_pid
+    return (
+        record.tmux_session == name
+        and pid is not None and pid > 0
+        and panes.get(name) == [(record.pane_id, pid)]
+        and record.boot_id == boot_id
+        and bool(record.pane_proc_start)
+        and probe.process_matches(pid, record.pane_proc_start)
+    )
+
+
+def _proved_pane(record: SupervisorSession, probe: PaneProbe) -> bool:
+    try:
+        return pane_matches(record, probe, probe.panes(), probe.boot_id())
+    except OSError:
+        return False
+
+
+async def _owned_session(
+    db: AsyncSession, principal: Principal, session_id: int, *, allow_emergency: bool = False,
+) -> SupervisorSession:
+    emergency = allow_emergency and principal.credential == "emergency_key"
+    if not emergency:
+        require_user(principal)
+    await serialize_policy_write(db)
+    record = await db.get(SupervisorSession, session_id, populate_existing=True)
+    if record is None:
+        raise SupervisorSessionError("supervisor_session_missing", 404)
+    if not emergency and record.owner_user_id != principal.user_id:
+        raise SupervisorSessionError("supervisor_session_not_owner", 403)
+    return record
+
+
+async def audit_lifecycle(
+    db: AsyncSession, record: SupervisorSession, event: str, actor: dict, reason: str | None = None,
+) -> None:
+    await audit.record_event(
+        db, event_kind=f"supervisor_session.{event}", source="supervisor_sessions",
+        occurred_at=datetime.now(timezone.utc), actor=actor, team_preset_id=record.preset_id,
+        scope_id=record.scope_id, sanitized_reason=reason,
+        after_values={"supervisor_actor_id": record.actor_id, "supervisor_status": record.state},
+    )
+
+
+async def stop_record(
+    db: AsyncSession, record: SupervisorSession, actor: dict, *, probe: PaneProbe, spawner: Spawner,
+    reason: str = "owner_stop",
+) -> SupervisorSession:
+    """Stop a locked record. Persist revocation before signaling the verified pane."""
+    if record.state == "stopped":
+        return record
+    if record.state not in ("running", "stopping"):
+        raise SupervisorSessionError("supervisor_identity_unproven")
+    name = session_name(record)
+    if record.state == "stopping" and record.end_reason == "stop_waiting_for_pane":
+        try:
+            if name not in await asyncio.to_thread(probe.panes):
+                return await _finish_stop(db, record, actor, reason)
+        except OSError:
+            return record
+    if not await asyncio.to_thread(_proved_pane, record, probe):
+        raise SupervisorSessionError("supervisor_identity_unproven")
+
+    if record.state == "running":
+        record.state = "stopping"
+        record.end_reason = None
+        access_revocation.recheck_after_commit(db)
+        await audit_lifecycle(db, record, "stop_requested", actor, reason)
+        await db.commit()
+        await serialize_policy_write(db)
+        await db.refresh(record)
+        if record.state != "stopping":
+            return record
+        if not await asyncio.to_thread(_proved_pane, record, probe):
+            raise SupervisorSessionError("supervisor_identity_unproven")
+
+    try:
+        result = await asyncio.to_thread(spawner.kill_session, name, supervisor=True)
+        if result.get("killed") is True:
+            record.end_reason = "stop_waiting_for_pane"
+            if name not in await asyncio.to_thread(probe.panes):
+                return await _finish_stop(db, record, actor, reason)
+    except OSError:
+        pass
+    await db.commit()
+    return record
+
+
+async def _finish_stop(
+    db: AsyncSession, record: SupervisorSession, actor: dict, reason: str,
+) -> SupervisorSession:
+    record.state = "stopped"
+    record.ended_at = datetime.utcnow()
+    record.end_reason = "stopped"
+    access_revocation.recheck_after_commit(db)
+    await audit_lifecycle(db, record, "stop", actor, reason)
+    await db.commit()
+    return record
+
+
+async def stop(
+    db: AsyncSession, principal: Principal, session_id: int, *,
+    probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn,
+) -> SupervisorSession:
+    require_signin()
+    record = await _owned_session(db, principal, session_id, allow_emergency=True)
+    reason = "break_glass" if principal.credential == "emergency_key" else "owner_stop"
+    actor = audit.derive_actor(actor_kind="operator", via=principal.via)
+    return await stop_record(db, record, actor, probe=probe, spawner=spawner, reason=reason)
+
+
+def _verified_resume(record: SupervisorSession, records: HarnessRecords) -> str:
+    session_id = record.harness_session_id
+    try:
+        if session_id and str(UUID(session_id)) == session_id:
+            if record.provider == "codex-cli":
+                return session_id
+            if (record.provider == "claude-code" and record.checkout_path
+                    and records.claude_session_exists(record.checkout_path, session_id)):
+                return session_id
+    except (OSError, ValueError, LookupError):
+        pass
+    raise SupervisorSessionError("supervisor_resume_unverified")
+
+
+async def restart(
+    db: AsyncSession, principal: Principal, session_id: int, request: SupervisorRestart, *,
+    probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn, records: HarnessRecords = HarnessRecords(),
+) -> SupervisorSession:
+    require_signin()
+    record = await _owned_session(db, principal, session_id)
+    payload = SupervisorLaunch(
+        preset_id=record.preset_id, scope_id=record.scope_id, provider=record.provider,
+        model=record.model, effort=record.effort,
+    )
+    await _authorized_scope(db, principal, payload)
+    resume_id = await asyncio.to_thread(_verified_resume, record, records) if request.mode == "resume" else None
+    actor = audit.derive_actor(actor_kind="operator", via=principal.via)
+    actor_id, checkout = record.actor_id, record.checkout_path
+    stopped = await stop_record(db, record, actor, probe=probe, spawner=spawner, reason="owner_restart")
+    if stopped.state != "stopped":
+        raise SupervisorSessionError("supervisor_stop_pending")
+    # Release the lock also when restarting a previously stopped record.
+    await db.commit()
+    return await launch(db, principal, payload, spawner=spawner, replacement_actor_id=actor_id,
+                        resume_id=resume_id, resume_checkout=checkout)
+
+
+async def mark_lost(
+    db: AsyncSession, record: SupervisorSession, now: datetime, reason: str, actor: dict, *,
+    hold_reservation: bool = False,
+) -> None:
+    record.state = "lost"
+    record.ended_at = None if hold_reservation else now
+    record.end_reason = reason
+    record.verified_at = None
+    access_revocation.recheck_after_commit(db)
+    await audit_lifecycle(db, record, "lost", actor, reason)
+
+
+async def _stop_committed_removal(user_id: int) -> None:
+    try:
+        async with database.AsyncSessionLocal() as db:
+            user = await db.get(FactoryUser, user_id)
+            if user is not None and user.removed_at is not None:
+                await stop_owned_sessions(db, user_id)
+    except Exception as exc:
+        # Reconciliation can recover a committed removal after this task fails.
+        logger.warning("Supervisor cleanup after user removal failed (%s)", type(exc).__name__)
+
+
+def _after_removal_commit(session: Session) -> None:
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    pending = session.info[_PENDING_REMOVALS]
+    users = pending.pop(transaction, set())
+    if transaction is not None and transaction.parent is not None:
+        pending.setdefault(transaction.parent, set()).update(users)
+        return
+    for user_id in users:
+        task = asyncio.create_task(_stop_committed_removal(user_id))
+        _removal_tasks.add(task)
+        task.add_done_callback(_removal_tasks.discard)
+
+
+def _after_removal_transaction_end(session: Session, transaction: SessionTransaction) -> None:
+    session.info[_PENDING_REMOVALS].pop(transaction, None)
+
+
+def stop_owned_sessions_after_commit(db: AsyncSession, user_id: int) -> None:
+    """Let the caller own revocation's transaction, then use a fresh session to stop panes."""
+    session = db.sync_session
+    if _PENDING_REMOVALS not in session.info:
+        session.info[_PENDING_REMOVALS] = {}
+        event.listen(session, "after_commit", _after_removal_commit)
+        event.listen(session, "after_transaction_end", _after_removal_transaction_end)
+    transaction = session.get_nested_transaction() or session.get_transaction() or session.begin()
+    session.info[_PENDING_REMOVALS].setdefault(transaction, set()).add(user_id)
+
+
+async def stop_owned_sessions(
+    db: AsyncSession, user_id: int, *, probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn,
+) -> None:
+    """Run after user removal commits, with no remaining user authority."""
+    active = ("running", "stopping")
+    session_ids = (await db.scalars(select(SupervisorSession.id).where(
+        SupervisorSession.owner_user_id == user_id, SupervisorSession.state.in_(active),
+    ).order_by(SupervisorSession.id))).all()
+    await db.commit()
+    actor = audit.derive_actor(actor_kind="system")
+    for session_id in session_ids:
+        await serialize_policy_write(db)
+        session = await db.get(SupervisorSession, session_id, populate_existing=True)
+        if session is None or session.state not in active:
+            await db.commit()
+            continue
+        await stop_removed_record(db, session, actor, probe=probe, spawner=spawner)
+
+
+async def stop_removed_record(
+    db: AsyncSession, record: SupervisorSession, actor: dict, *, probe: PaneProbe, spawner: Spawner,
+) -> None:
+    from app.services.operations_health_service import operations_health_service
+
+    try:
+        await stop_record(db, record, actor, probe=probe, spawner=spawner, reason="user_removed")
+    except SupervisorSessionError as exc:
+        if exc.code != "supervisor_identity_unproven":
+            raise
+        await mark_lost(db, record, datetime.utcnow(), "supervisor_stop_unproven", actor)
+        await operations_health_service.record_supervisor_session_finding(
+            db, session_id=record.id, scope_id=record.scope_id, code="supervisor_stop_unproven",
+        )

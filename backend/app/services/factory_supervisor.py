@@ -1,8 +1,5 @@
 """Register a factory Supervisor and project its coverage onto teams."""
 
-import asyncio
-import logging
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, or_, select, update
@@ -13,8 +10,6 @@ from app.services import factory_audit_service as audit
 from app.services.principal import Principal
 from app.services.supervisor_ownership import is_active_admin
 from app.services.team_directors_service import UserPolicyError, serialize_policy_write
-
-logger = logging.getLogger(__name__)
 
 
 def _registration_view(binding: FactorySupervisorBinding | None) -> dict:
@@ -132,24 +127,3 @@ async def sync_factory_supervisor(db, *, recording_actor: dict) -> dict[str, int
                                             reason="factory_supervisor_sync")
         changes["bound" if target is not None else "unbound"] += 1
     return changes
-
-
-@asynccontextmanager
-async def reconcile_factory_supervisor(session_factory):
-    async def reconcile():
-        while True:
-            await asyncio.sleep(60)
-            try:
-                async with session_factory.begin() as db:
-                    await serialize_policy_write(db)
-                    await lock_registered_actor(db)
-                    await sync_factory_supervisor(db, recording_actor=audit.derive_actor(actor_kind="system"))
-            except Exception as exc:
-                logger.warning("Factory Supervisor reconciliation failed (%s)", type(exc).__name__)
-
-    task = asyncio.create_task(reconcile())
-    try:
-        yield
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)

@@ -44,6 +44,8 @@ _EXTERNAL_ACTOR = Authority("agent", reason=_EXTERNAL_ACTOR_REASON, inline=True)
 # match FastAPI's path_format, which omits converters such as :path.
 _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/supervisor-sessions"): Authority("any_user"),
+    ("POST", "/supervisor-sessions/{session_id}/stop"): Authority("any_user"),
+    ("POST", "/supervisor-sessions/{session_id}/restart"): Authority("any_user"),
 
     # user sessions
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
