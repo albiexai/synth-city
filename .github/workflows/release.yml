@@ -28,6 +28,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      unsigned_apk_id: ${{ steps.unsigned.outputs.artifact-id }}
     steps:
       - name: Validate inputs
         run: |
@@ -135,14 +137,15 @@ jobs:
           python3 -I tool/release_apk.py build
           git diff --exit-code -- pubspec.lock
 
-      - name: Sign and verify the release APK
+      - name: Stage the unsigned APK for the signing job
+        id: unsigned
         if: ${{ !inputs.dry_run }}
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: python3 -I clients/mobile/tool/release_apk.py sign
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-android-v${{ inputs.version }}
+          if-no-files-found: error
+          retention-days: 1
+          path: clients/mobile/build/app/outputs/flutter-apk/app-release.apk
 
       - name: Prepare preview description
         if: ${{ inputs.dry_run }}
@@ -185,8 +188,68 @@ jobs:
             albiex-synth-city-frontend-v${{ inputs.version }}.zip
             albiex-synth-city-frontend-v${{ inputs.version }}.tar.gz
 
+      - name: Dry run summary
+        if: ${{ inputs.dry_run }}
+        run: |
+          echo "## Release candidate (dry run, nothing published)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified the unsigned APK. No APK uploaded." >> "$GITHUB_STEP_SUMMARY"
+          cat release-description.md >> "$GITHUB_STEP_SUMMARY"
+
+  # Use a new runner. Never run Flutter, Gradle or dependency installers here.
+  sign:
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      signed_apk_id: ${{ steps.signed.outputs.artifact-id }}
+    steps:
+      - name: Checkout the accepted signing helper and version files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /VERSION
+            /clients/mobile/pubspec.yaml
+            /clients/mobile/lib/app_version.g.dart
+            /clients/mobile/tool/release_apk.py
+
+      - name: Require the accepted commit and unsigned artifact
+        env:
+          APK_ID: ${{ needs.build.outputs.unsigned_apk_id }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          [[ "$APK_ID" =~ ^[1-9][0-9]*$ ]]
+
+      - name: Set up Java for signing
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download the unsigned APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.unsigned_apk_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: clients/mobile/build/app/outputs/flutter-apk
+
+      - name: Sign and verify the release APK
+        env:
+          # Set this repository variable to the trusted certificate SHA-256 (64 hex digits).
+          ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: python3 -I clients/mobile/tool/release_apk.py sign
+
       - name: Stage only the signed Android release files
-        if: ${{ !inputs.dry_run }}
+        id: signed
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: android-v${{ inputs.version }}
@@ -196,15 +259,8 @@ jobs:
             albiex-synth-city-v${{ inputs.version }}.apk.sha256
             albiex-synth-city-v${{ inputs.version }}.apk.cert.sha256
 
-      - name: Dry run summary
-        if: ${{ inputs.dry_run }}
-        run: |
-          echo "## Release candidate (dry run, nothing published)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Verified the unsigned APK. No APK uploaded." >> "$GITHUB_STEP_SUMMARY"
-          cat release-description.md >> "$GITHUB_STEP_SUMMARY"
-
   release:
-    needs: build
+    needs: sign
     if: ${{ !inputs.dry_run }}
     permissions:
       contents: write
@@ -224,10 +280,17 @@ jobs:
           name: frontend-dist-${{ inputs.version }}
           path: frontend/dist
 
+      - name: Require the signed artifact
+        env:
+          APK_ID: ${{ needs.sign.outputs.signed_apk_id }}
+        run: '[[ "$APK_ID" =~ ^[1-9][0-9]*$ ]]'
+
       - name: Download signed Android release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: android-v${{ inputs.version }}
+          artifact-ids: ${{ needs.sign.outputs.signed_apk_id }}
+          merge-multiple: true
+          digest-mismatch: error
 
       - name: Create release archive
         run: *archive
@@ -241,6 +304,8 @@ jobs:
 
       - name: Refuse unsigned APKs or changed release files
         shell: bash
+        env:
+          ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
           apk="albiex-synth-city-v${RELEASE_VERSION}.apk"
@@ -250,6 +315,8 @@ jobs:
           sed -n 's/^Signer #[0-9]\+ certificate SHA-256 digest: //p' "$RUNNER_TEMP/certs" > "$RUNNER_TEMP/digest"
           test "$(wc -l < "$RUNNER_TEMP/digest")" -eq 1
           grep -Eq '^[0-9a-f]{64}$' "$RUNNER_TEMP/digest"
+          [[ "$ANDROID_SIGNING_CERT_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
+          test "$(cat "$RUNNER_TEMP/digest")" = "${ANDROID_SIGNING_CERT_SHA256,,}"
           cmp "$RUNNER_TEMP/digest" "$apk.cert.sha256"
           grep -Fxq -- "- Signing certificate SHA-256: $(cat "$apk.cert.sha256")" release-description.md
           grep -Fxq -- "- APK SHA-256: $(cut -d' ' -f1 "$apk.sha256")" release-description.md
