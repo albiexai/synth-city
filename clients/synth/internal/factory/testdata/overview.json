@@ -1,0 +1,34 @@
+{
+  "automation": {
+    "configured_scopes": 3,
+    "enabled_scopes": 2,
+    "intake_blocked_scopes": 0,
+    "intake_eligible_scopes": 2,
+    "intake_unknown_scopes": 0,
+    "never_polled_scopes": 1,
+    "paused_scopes": 1,
+    "runtime": {
+      "mode": "normal",
+      "observed_at": "2026-09-30T11:59:00Z",
+      "reason_code": null,
+      "scheduler_state": "running"
+    },
+    "stale_scopes": 0
+  },
+  "counts": {
+    "active": 27,
+    "attention": 26,
+    "finished": 26,
+    "queued": 14,
+    "review": 26,
+    "total": 132,
+    "unknown": 13
+  },
+  "filters": {
+    "provider": null,
+    "scope_id": null,
+    "team_id": null
+  },
+  "generated_at": "2026-09-30T12:00:00Z",
+  "schema_version": 1
+}
