@@ -18,15 +18,16 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  RELEASE_VERSION: ${{ inputs.version }}
+  RELEASE_COMMIT: ${{ inputs.commit }}
+  DRY_RUN: ${{ inputs.dry_run }}
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
-    env:
-      RELEASE_VERSION: ${{ inputs.version }}
-      RELEASE_COMMIT: ${{ inputs.commit }}
-      DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - name: Validate inputs
         run: |
@@ -40,7 +41,7 @@ jobs:
           fi
 
       - name: Checkout accepted commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.commit }}
           fetch-depth: 0
@@ -84,7 +85,7 @@ jobs:
           fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -96,16 +97,56 @@ jobs:
       - name: Build frontend
         run: cd frontend && npm run build
 
-      - name: Create release archive
-        run: |
+      - name: Stage frontend output for publication
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: frontend-dist-${{ inputs.version }}
+          path: frontend/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Create preview archive
+        if: ${{ inputs.dry_run }}
+        run: &archive |
           cd frontend/dist
           zip -r "../../albiex-synth-city-frontend-v${RELEASE_VERSION}.zip" .
           cd ../..
           tar -czvf "albiex-synth-city-frontend-v${RELEASE_VERSION}.tar.gz" -C frontend/dist .
           sha256sum "albiex-synth-city-frontend-v${RELEASE_VERSION}.zip" "albiex-synth-city-frontend-v${RELEASE_VERSION}.tar.gz" > SHA256SUMS.txt
 
-      - name: Prepare release description
+      - name: Set up Java for Android
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+          flutter-version: '3.38.5'
+
+      - name: Build and verify the unsigned APK
+        working-directory: clients/mobile
         run: |
+          flutter pub get --enforce-lockfile
+          python3 -m unittest discover -s tool -p test_release_apk.py
+          python3 -I tool/release_apk.py build
+          git diff --exit-code -- pubspec.lock
+
+      - name: Sign and verify the release APK
+        if: ${{ !inputs.dry_run }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: python3 -I clients/mobile/tool/release_apk.py sign
+
+      - name: Prepare preview description
+        if: ${{ inputs.dry_run }}
+        run: &description |
           CHANGELOG=$(awk -v h="## [${RELEASE_VERSION}]" 'index($0,h)==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md)
           if [ -z "$CHANGELOG" ]; then
             CHANGELOG="Release v${RELEASE_VERSION}"
@@ -121,22 +162,103 @@ jobs:
             echo '```'
             cat SHA256SUMS.txt
             echo '```'
+            if [ "$DRY_RUN" = false ]; then
+              apk="albiex-synth-city-v${RELEASE_VERSION}.apk"
+              echo ""
+              echo "### Android"
+              echo ""
+              echo "- APK SHA-256: $(cut -d' ' -f1 "$apk.sha256")"
+              echo "- Signing certificate SHA-256: $(cat "$apk.cert.sha256")"
+              echo "- [Verify and install the APK](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_COMMIT}/clients/mobile/README.md#install-the-android-release)"
+            fi
           } > release-description.md
 
-      - name: Upload description and archives for review
-        uses: actions/upload-artifact@v7
-        with:
+      - name: Upload preview for review
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: &candidate
           name: release-v${{ inputs.version }}-candidate
+          if-no-files-found: error
           path: |
             release-description.md
             SHA256SUMS.txt
             albiex-synth-city-frontend-v${{ inputs.version }}.zip
             albiex-synth-city-frontend-v${{ inputs.version }}.tar.gz
 
+      - name: Stage only the signed Android release files
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-v${{ inputs.version }}
+          if-no-files-found: error
+          path: |
+            albiex-synth-city-v${{ inputs.version }}.apk
+            albiex-synth-city-v${{ inputs.version }}.apk.sha256
+            albiex-synth-city-v${{ inputs.version }}.apk.cert.sha256
+
+      - name: Dry run summary
+        if: ${{ inputs.dry_run }}
+        run: |
+          echo "## Release candidate (dry run, nothing published)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified the unsigned APK. No APK uploaded." >> "$GITHUB_STEP_SUMMARY"
+          cat release-description.md >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout accepted commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+          sparse-checkout: /CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
+      - name: Download built frontend
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: frontend-dist-${{ inputs.version }}
+          path: frontend/dist
+
+      - name: Download signed Android release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: android-v${{ inputs.version }}
+
+      - name: Create release archive
+        run: *archive
+
+      - name: Prepare release description
+        run: *description
+
+      - name: Upload description and archives for review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: *candidate
+
+      - name: Refuse unsigned APKs or changed release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="albiex-synth-city-v${RELEASE_VERSION}.apk"
+          sha256sum --check SHA256SUMS.txt
+          sha256sum "$apk" | cmp - "$apk.sha256"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs"
+          sed -n 's/^Signer #[0-9]\+ certificate SHA-256 digest: //p' "$RUNNER_TEMP/certs" > "$RUNNER_TEMP/digest"
+          test "$(wc -l < "$RUNNER_TEMP/digest")" -eq 1
+          grep -Eq '^[0-9a-f]{64}$' "$RUNNER_TEMP/digest"
+          cmp "$RUNNER_TEMP/digest" "$apk.cert.sha256"
+          grep -Fxq -- "- Signing certificate SHA-256: $(cat "$apk.cert.sha256")" release-description.md
+          grep -Fxq -- "- APK SHA-256: $(cut -d' ' -f1 "$apk.sha256")" release-description.md
+
       - name: Create GitHub Release
         if: ${{ !inputs.dry_run }}
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
+          fail_on_unmatched_files: true
           tag_name: v${{ inputs.version }}
           target_commitish: ${{ inputs.commit }}
           name: Albiex Synth City v${{ inputs.version }}
@@ -147,16 +269,15 @@ jobs:
             albiex-synth-city-frontend-v${{ inputs.version }}.zip
             albiex-synth-city-frontend-v${{ inputs.version }}.tar.gz
             SHA256SUMS.txt
+            albiex-synth-city-v${{ inputs.version }}.apk
+            albiex-synth-city-v${{ inputs.version }}.apk.sha256
+            albiex-synth-city-v${{ inputs.version }}.apk.cert.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Summary
         run: |
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "## Release candidate (dry run, nothing published)" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "## Release Created" >> $GITHUB_STEP_SUMMARY
-          fi
+          echo "## Release Created" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Version:** v${RELEASE_VERSION}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
