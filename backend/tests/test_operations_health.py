@@ -875,8 +875,14 @@ async def test_no_notice_is_sent_without_a_bound_supervisor_but_the_finding_is_k
     await ops.service.record_admissions(seeded.scope_id, {9})
     await ops.service.record_admissions(seeded.scope_id, {9})
     await ops.service.record_admissions(seeded.scope_id, {9})
-    [finding] = await _findings(ops, status="open")
-    assert finding.notified_at is None and await _notices(ops) == []
+    findings = await _findings(ops, status="open")
+    assert len(findings) == 2
+    by_kind = {finding.kind: finding for finding in findings}
+    assert by_kind[ADMISSION_MISSING].notified_at is None
+    uncovered = by_kind[ops_module.SUPERVISOR_NOTICE_UNCOVERED]
+    assert uncovered.subject == f"team:{seeded.preset_id}:operations_finding"
+    assert f"Team {seeded.preset_id} has no Supervisor" in uncovered.detail
+    assert uncovered.notified_at is None and await _notices(ops) == []
 
 
 def _row(**overrides):
