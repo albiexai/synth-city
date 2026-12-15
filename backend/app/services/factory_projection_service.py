@@ -516,8 +516,8 @@ async def _workspace_wait_counts(db: AsyncSession, scope_ids: set[int]) -> dict[
     rows = await db.execute(
         select(
             workspace.scope_id,
-            func.count(case((workspace.enabled.is_(False), 1))),
-            func.count(case((workspace.enabled.is_(True) & workspace.leased_item_id.is_not(None), 1))),
+            func.count(case((workspace.enabled.is_(False) & workspace.leased_item_id.is_(None), 1))),
+            func.count(workspace.leased_item_id),
         )
         .where(
             workspace.scope_id.in_(scope_ids),

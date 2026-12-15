@@ -213,6 +213,7 @@ async def test_work_projects_safe_verification_and_merge_waits(
 @pytest.mark.parametrize(("pool", "pending_reason", "workspace_reason", "paused", "expected"), [
     (("disabled", "disabled"), "queued_no_workspace", "no_free_workspace", False, (2, 0)),
     (("leased", "leased"), "queued_no_workspace", "no_free_workspace", False, (0, 2)),
+    (("disabled_leased",), "queued_no_workspace", "no_free_workspace", False, (0, 1)),
     (("disabled", "leased", "leased"), "queued_no_workspace", None, False, (1, 2)),
     (("disabled", "leased", "free"), "queued_no_workspace", "no_free_workspace", False, None),
     (("disabled", "leased"), "queued_slot_busy", "no_free_workspace", False, None),
@@ -234,7 +235,7 @@ async def test_work_projects_scope_workspace_wait_in_list_and_detail(
         team.dispatch_paused = paused
         for index, state in enumerate(pool):
             lease = None
-            if state == "leased":
+            if state in {"leased", "disabled_leased"}:
                 holder = GithubWorkItem(
                     scope_id=scope_id, issue_number=1000 + index, issue_title="Workspace holder",
                     issue_url="https://example.test/holder", github_updated_at=datetime.utcnow(),
@@ -245,7 +246,7 @@ async def test_work_projects_scope_workspace_wait_in_list_and_detail(
                 lease = holder.id
             db.add(GithubWorkspace(
                 scope_id=scope_id, path=f"/private/{PRIVATE}-{index}",
-                enabled=state != "disabled", leased_item_id=lease,
+                enabled=state not in {"disabled", "disabled_leased"}, leased_item_id=lease,
                 lease_token=PRIVATE if lease else None,
             ))
         foreign_scope = next(value for value in factory_store.ids.scopes if value != scope_id)
