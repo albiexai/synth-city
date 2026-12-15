@@ -26,7 +26,6 @@ SUPERVISOR_WRITES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/presets/{preset_id}/work-items/{item_id}/recovery-merge"),
     )
 )
-SUPERVISOR_READS: frozenset[tuple[str, str]] = frozenset()
 
 _MAIL_ROUTES = frozenset(
     (method, settings.api_v1_prefix + "/external/agent-mail" + path)
@@ -61,7 +60,9 @@ def supervisor_route_key(request: Request) -> tuple[str, str]:
 
 async def supervisor_header_gate(connection: HTTPConnection) -> None:
     """Restrict the pane credential before any route-specific authority runs."""
-    from app.api.v1.read_authority import _AGENT_BRIDGE_TICKET_PATH, _EXTERNAL_ACTOR_READS, _MOUNTED_SHIM_TARGETS
+    from app.api.v1.read_authority import (
+        _AGENT_BRIDGE_TICKET_PATH, _EXTERNAL_ACTOR_READS, _MOUNTED_SHIM_TARGETS, SUPERVISOR_READS,
+    )
 
     if SESSION_HEADER not in connection.headers:
         return

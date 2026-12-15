@@ -596,9 +596,11 @@ def _board_rank(sort: str):
     return None
 
 
-async def work_list(db, filters, limit, cursor):
+async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None = None):
     await validate_filters(db, filters)
     query = work_query(filters)
+    if team_ids is not None:  # a Supervisor's read (S3c): only its teams, before counts and pagination
+        query = query.where(AgentTeamPreset.id.in_(sorted(team_ids)))
     campaign = None
     if filters.campaign_id is not None:
         team_id, selected, campaign = await _campaign_work_scope(db, filters)

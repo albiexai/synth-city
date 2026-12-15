@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, tuple_
 
 from app.models.database import (
     AgentTeamPreset,
@@ -211,7 +211,8 @@ def _campaign_row(campaign, team, stored, watched, marker) -> CampaignRow:
 
 
 async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status: str, limit: int,
-                        cursor: str | None) -> CampaignListResponse:
+                        cursor: str | None, team_ids: frozenset[int] | None = None) -> CampaignListResponse:
+    """team_ids limits every row, including the startable teams, to those teams (a Supervisor's read, S3c)."""
     if status not in STATUSES:
         raise FactoryReadError("invalid_filter", 422)
     try:
@@ -234,6 +235,8 @@ async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status
     teams = {team_id: CampaignTeam(id=team_id, name=name)
              for team_id, name in await db.execute(select(AgentTeamPreset.id, AgentTeamPreset.name))}
     open_keys = set(await db.scalars(select(Campaign.team_context_key).where(Campaign.status.in_(LIVE))))
+    if team_ids is not None:
+        teams = {team: value for team, value in teams.items() if team in team_ids}
     startable_teams = [team for team in sorted(teams.values(), key=lambda team: (team.name.casefold(), team.id))
                        if keys.get(team.id) not in open_keys]
     scopes_by_team: dict[int, list[str]] = {}
@@ -245,6 +248,9 @@ async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status
     query = select(Campaign).order_by(Campaign.started_at.desc(), Campaign.id.desc())
     if team_id is not None:  # the selected team lifetime only: a retired one with the same id is another team
         query = query.where(Campaign.preset_id == team_id, Campaign.team_context_key == (keys.get(team_id) or ""))
+    if team_ids is not None:  # the current lifetime of each allowed team, as for a campaign target
+        query = query.where(tuple_(Campaign.preset_id, Campaign.team_context_key).in_(
+            [(team, keys[team]) for team in sorted(team_ids) if team in keys]))
     campaigns = list((await db.scalars(query)).all())
     frozen = await _latest_frozen(db, [campaign.id for campaign in campaigns])
 
