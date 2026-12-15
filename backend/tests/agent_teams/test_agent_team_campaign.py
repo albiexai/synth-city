@@ -7,6 +7,8 @@ import pytest
 from sqlalchemy import select
 
 from app.models.database import AgentTeamSlot, GithubWorkItem
+from app.services import campaign_record_service as campaigns
+from app.services import factory_audit_service as audit
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.github_client import GithubClient
 from tests.agent_teams.test_agent_team_summary import Attention, seed, service
@@ -36,6 +38,9 @@ class Backlog:
     async def list_milestones(self, owner, repo):
         self.calls.append(("milestones", owner, repo))
         return [{"number": 7, "title": "Campaign"}]
+
+    async def list_label_issues(self, owner, repo, label):
+        return [entry for entry in self.issues if {"name": label} in entry["labels"]]
 
 
 def issue(number, title, *labels):
@@ -108,6 +113,46 @@ async def test_unreadable_backlog_keeps_deck_counts_and_unknown_not_started(db, 
     assert result.campaign.queued_count == 1
     assert result.campaign.not_started_count is None
     assert result.campaign.not_started_groups == []
+
+
+@pytest.mark.asyncio
+async def test_two_campaign_selectors_partition_one_milestone(db, monkeypatch):
+    core, core_scope, _, summary = await fixed_campaign(db, monkeypatch, ("merged", "merged"))
+    clients, clients_scope, (client_delivery,) = await seed(db, ("merged",))
+    client_delivery.issue_number = 2
+    client_delivery.issue_url = "https://github.com/example/repo/issues/2"
+    client_delivery.auto_merged_at = START + timedelta(minutes=2)
+    await db.commit()
+    actor = audit.derive_actor(actor_kind="operator")
+    core_campaign = await campaigns.start(db, core.id, "milestone:Campaign", started_at=START, actor=actor)
+    await campaigns.start(db, clients.id, "label:clients", started_at=START, actor=actor)
+    github = Backlog([
+        {**issue(1, "Core delivered"), "state": "closed"},
+        {**issue(2, "Client delivered", "clients"), "state": "closed"},
+        issue(3, "Core open"),
+        issue(4, "Client open", "clients"),
+        {**issue(5, "Core closed"), "state": "closed"},
+        {**issue(6, "Client closed", "clients"), "state": "closed"},
+    ])
+    await observe_backlog(db, core_scope, summary, github)
+    baseline = (await summary.summary(db, core.id)).campaign
+    assert (baseline.in_scope_count, baseline.done_count, baseline.not_started_count,
+            baseline.closed_without_delivery_count) == (4, 2, 2, 2)
+
+    await campaigns.adjust_selector(db, core_campaign.id, selector="milestone:Campaign -label:clients",
+                                    expected_selector="milestone:Campaign", actor=actor)
+    current = (await summary.summary(db, core.id)).campaign
+    assert current.in_scope_count is None
+    await observe_backlog(db, core_scope, summary, github)
+    await observe_backlog(db, clients_scope, summary, github)
+    core_counts = (await summary.summary(db, core.id)).campaign
+    clients_counts = (await summary.summary(db, clients.id)).campaign
+    assert core_counts.selector == "milestone:Campaign -label:clients"
+    assert clients_counts.selector == "label:clients"
+    for counts in (core_counts, clients_counts):
+        assert (counts.in_scope_count, counts.done_count, counts.not_started_count,
+                counts.closed_without_delivery_count) == (2, 1, 1, 1)
+    assert core_counts.in_scope_count + clients_counts.in_scope_count == baseline.in_scope_count
 
 
 @pytest.mark.asyncio

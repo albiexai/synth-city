@@ -631,8 +631,10 @@ describe('Overview filters', () => { // invariant
 // #1647 part 2: one compact row for each team. The rows say what the reads establish and never show unknown as zero.
 describe('team rows', () => { // invariant
   it('words each team by what is known: a readable backlog, an unreadable one, no campaign, a failed read, a stale read, and attention only above 0', async () => {
-    const known = { ...emptyCampaign, done_count: 6, under_way_count: 2, queued_count: 1, not_started_count: 3 }
-    const unreadable: TeamCampaignSummary = { ...known, backlog_state: 'backlog unavailable', not_started_count: null }
+    const known = { ...emptyCampaign, selector: 'milestone:v4.6 -label:clients',
+      done_count: 6, under_way_count: 2, queued_count: 1, not_started_count: 3 }
+    const unreadable: TeamCampaignSummary = { ...known, selector: 'label:clients',
+      backlog_state: 'backlog unavailable', not_started_count: null }
     const attention = [{ code: 'human_review' as const }, { code: 'team_idle' as const }]
     const summaries: Record<number, AgentTeamSummary | null> = {
       1: summary({ campaign: known, attention }),
@@ -658,8 +660,10 @@ describe('team rows', () => { // invariant
     const rows = within(screen.getByRole('heading', { name: 'Teams at a glance' }).closest('section')!).getAllByRole('listitem')
     expect(rows).toHaveLength(4)
     expect(rows[0]).toHaveTextContent('6 of 12 done · 2 under way')
+    expect(rows[0]).toHaveTextContent('milestone:v4.6 -label:clients')
     expect(rows[0]).toHaveTextContent('2 need attention')
     expect(rows[1]).toHaveTextContent('6 of 9 known items done · 2 under way')
+    expect(rows[1]).toHaveTextContent('label:clients')
     expect(rows[1]).toHaveTextContent('backlog unknown')
     expect(rows[1]).not.toHaveTextContent('need attention')
     // A summary that did not read every item says so, as the team card did.

@@ -1642,6 +1642,9 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     await _sqlite_migrate_user_session_clients(conn)
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
+    finding_columns = await _sqlite_columns(conn, "campaign_design_findings")
+    if finding_columns and "publication_destination" not in finding_columns:
+        await conn.execute(text("ALTER TABLE campaign_design_findings ADD COLUMN publication_destination JSON"))
     check_columns = await _sqlite_columns(conn, "github_check_run_history")
     if check_columns and "workflow_run_id" not in check_columns:
         await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
@@ -1721,6 +1724,8 @@ async def init_db() -> None:
                 await _backfill_supervisor_mail_actor_provenance(conn)
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
+                await conn.execute(text(
+                    "ALTER TABLE campaign_design_findings ADD COLUMN IF NOT EXISTS publication_destination JSON"))
                 await conn.execute(text(
                     "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
                 await conn.execute(text(

@@ -11,6 +11,7 @@ from app.database import get_db
 from app.main import app
 from app.models.database import (
     AgentTeamSlot,
+    CampaignDesignFinding,
     GithubWorkItem,
     MailAgentSession,
     MailTeamMember,
@@ -18,9 +19,12 @@ from app.models.database import (
 )
 from app.services import campaign_design_review_service as design
 from app.services import campaign_finish_service as finish
+from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
+from app.services.github_app_auth_service import GithubAppUnconfigured
+from app.services.github_client import GithubClient, GithubClientResponseError
 from tests.agent_teams.test_campaign_asks import _member
 from tests.agent_teams.test_campaign_asks import team as team  # noqa: PLC0414 (pytest fixture)
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue
@@ -42,10 +46,22 @@ class DesignGithub(FakeGithub):
         self.head = _HEAD
         self.created = []
         self.timeout_after_create = False
+        self.recent_reads = []
+        self.recent_unavailable = False
 
     async def get_ref(self, owner, repo, ref, *, token):
         assert (owner, repo, ref) == ("o", "a1", "release/design")
         return {"ref": f"refs/heads/{ref}", "object": {"type": "commit", "sha": self.head}}
+
+    async def list_issues_updated_since(self, owner, repo, since, *, token=None):
+        self.recent_reads.append((owner, repo, since))
+        if self.recent_unavailable:
+            raise GithubClientResponseError("repository issues unavailable")
+        issues = list(self.labelled.get(repo, []))
+        for (name, _milestone), members in self.milestone_issues.items():
+            if name == repo:
+                issues.extend(members)
+        return list({issue["number"]: issue for issue in issues}.values())
 
     async def create_issue(self, owner, repo, *, title, body, labels, milestone, token):
         assert (owner, repo) == ("o", "a1")
@@ -314,8 +330,9 @@ async def test_findings_publish_in_campaign_once_and_only_director_accepts(revie
     case.scope.github_app_installation_id = 17
     await case.db.commit()
 
-    async def no_write_token(*_args, **_kwargs):
-        raise AssertionError("An uncertain finding must not obtain a new issue write token")
+    async def no_write_token(*_args, purpose, **_kwargs):
+        assert purpose == "campaign_issue_recovery"
+        return "fixture-recovery-read"
 
     monkeypatch.setattr(design.github_app_auth_service, "mint_repository_token", no_write_token)
     await design.reconcile_scope(case.db, case.scope.id, case.fake)
@@ -332,6 +349,177 @@ async def test_findings_publish_in_campaign_once_and_only_director_accepts(revie
     linked, allowed = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
     assert linked["publication"] == "linked" and linked["followup_issue_url"] == created["html_url"]
     assert allowed["accepted_at"] and allowed["followup_issue_url"] is None
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_lost_followup_response_recovers_from_the_original_selector_after_a_correction(review_case, legacy):
+    case = review_case
+    for issue in case.fake.labelled["a1"]:
+        issue["labels"].append({"name": "corrected"})
+    review = await _opened(case)
+    verdict = _visual_verdict(verdict="missing", findings=[
+        {"element": "Empty state", "kind": "missing", "severity": "major", "detail": "No empty state appears."},
+    ])
+    response = await case.client.post(f"{_PATH}/{review['id']}/verdict", json=verdict, headers=case.verifier)
+    assert response.status_code == 200
+    case.fake.timeout_after_create = True
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    created, = case.fake.created
+    (finding,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    stored = await case.db.get(CampaignDesignFinding, finding["id"], populate_existing=True)
+    original = case.campaign.selector
+    assert (stored.publication, stored.publication_destination) == ("uncertain", {"label": "v4.4"})
+    if legacy:
+        stored.publication_destination = None
+        await case.db.commit()
+
+    await campaigns.adjust_selector(case.db, case.campaign_id, selector="label:corrected",
+                                    expected_selector=original, actor=audit.derive_actor(actor_kind="operator"))
+    await case.db.refresh(stored)
+    assert stored.publication_destination == (None if legacy else {"label": "v4.4"})
+    assert created not in await case.fake.list_label_issues("o", "a1", "corrected")
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+
+    (linked,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    assert (linked["publication"], linked["followup_issue_url"]) == ("linked", created["html_url"])
+    assert case.fake.created == [created]
+    assert len(case.fake.recent_reads) == int(legacy)
+
+
+@pytest.mark.parametrize("read_available", [True, False])
+async def test_app_only_followup_recovery_uses_an_installation_read_token_and_leaves_other_work_eligible(
+    review_case, monkeypatch, read_available,
+):
+    case = review_case
+    review = await _opened(case)
+    verdict = _visual_verdict(verdict="missing", findings=[
+        {"element": "Empty state", "kind": "missing", "severity": "major", "detail": "No empty state appears."},
+    ])
+    response = await case.client.post(f"{_PATH}/{review['id']}/verdict", json=verdict, headers=case.verifier)
+    assert response.status_code == 200
+    case.fake.timeout_after_create = True
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    original, = case.fake.created
+    (first,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    stored = await case.db.get(CampaignDesignFinding, first["id"], populate_existing=True)
+    stored.publication_destination = None  # The legacy finding has only its publication marker.
+    case.scope.github_auth_mode = "app"
+    case.scope.github_app_installation_id = 17
+    case.db.add(CampaignDesignFinding(review_id=review["id"], position=1, element="Menu label", kind="differs",
+                                     severity="minor", detail="The label says Browse.", marker="<!-- pending App fixture -->"))
+    await case.db.commit()
+    purposes, read_headers = [], []
+
+    async def mint(installation, owner, repo, *, purpose, cache_subject):
+        assert (installation, owner, repo, cache_subject) == (17, "o", "a1", "campaign_design_followup")
+        purposes.append(purpose)
+        if purpose == "campaign_issue_recovery":
+            if not read_available:
+                raise GithubAppUnconfigured()
+            return "fixture-installation-read"
+        assert purpose == "issue_difficulty"
+        return "fixture-pending-write"
+
+    def handle_read(request):
+        assert (request.method, request.url.path) == ("GET", "/repos/o/a1/issues")
+        read_headers.append(request.headers.get("authorization"))
+        return httpx.Response(200, json=[original])
+
+    monkeypatch.setattr(design.github_app_auth_service, "mint_repository_token", mint)
+    case.fake.timeout_after_create = False
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_read), base_url="https://api.github.com") as http:
+        app_only = GithubClient(http=http, token="")
+        monkeypatch.setattr(case.fake, "list_issues_updated_since", app_only.list_issues_updated_since)
+        await design.reconcile_scope(case.db, case.scope.id, case.fake)
+
+    recovered, pending = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    assert purposes == ["campaign_issue_recovery", "issue_difficulty"]
+    assert read_headers == (["Bearer fixture-installation-read"] if read_available else [])
+    assert recovered["followup_issue_url"] == (original["html_url"] if read_available else None)
+    assert recovered["publication"] == ("linked" if read_available else "uncertain")
+    first_issue, second_issue = case.fake.created
+    assert first_issue == original
+    assert (pending["publication"], pending["followup_issue_url"]) == ("linked", second_issue["html_url"])
+
+
+@pytest.mark.parametrize("historical_unavailable", [False, True])
+async def test_milestone_followups_recover_by_number_and_unavailable_history_does_not_stop_pending_work(
+    review_case, monkeypatch, historical_unavailable,
+):
+    case = review_case
+    original = "milestone:Design release"
+    case.campaign.selector = original
+    case.fake.milestones = {"a1": [{"title": "Design release", "number": 7}]}
+    case.fake.milestone_issues = {("a1", 7): [_issue("a1", n, "closed", milestone=7) for n in (1, 2)]}
+    await case.db.commit()
+    review = await _opened(case)
+    verdict = _visual_verdict(verdict="missing", findings=[
+        {"element": "Empty state", "kind": "missing", "severity": "major", "detail": "No empty state appears."},
+    ])
+    response = await case.client.post(f"{_PATH}/{review['id']}/verdict", json=verdict, headers=case.verifier)
+    assert response.status_code == 200
+    case.fake.timeout_after_create = True
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    created, = case.fake.created
+    (first,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    stored = await case.db.get(CampaignDesignFinding, first["id"], populate_existing=True)
+    assert (stored.publication, stored.publication_destination) == ("uncertain", {"milestone": 7})
+
+    case.fake.milestones["a1"][0]["title"] = "Renamed release"
+    corrected = "milestone:Renamed release"
+    if historical_unavailable:
+        corrected = "label:v4.4"
+        case.fake.recent_unavailable = True
+
+        async def unavailable(*_args):
+            raise GithubClientResponseError("historical milestone issues unavailable")
+
+        monkeypatch.setattr(case.fake, "list_milestone_issues", unavailable)
+    await campaigns.adjust_selector(case.db, case.campaign_id, selector=corrected,
+                                    expected_selector=original, actor=audit.derive_actor(actor_kind="operator"))
+    case.db.add(CampaignDesignFinding(review_id=review["id"], position=1, element="Menu label", kind="differs",
+                                     severity="minor", detail="The label says Browse.", marker="<!-- pending fixture -->"))
+    await case.db.commit()
+
+    case.fake.timeout_after_create = False
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    recovered, second = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    assert recovered["publication"] == ("uncertain" if historical_unavailable else "linked")
+    assert recovered["followup_issue_url"] == (None if historical_unavailable else created["html_url"])
+    first_issue, second_issue = case.fake.created
+    assert first_issue == created
+    assert (second["publication"], second["followup_issue_url"]) == ("linked", second_issue["html_url"])
+    assert len(case.fake.recent_reads) == int(historical_unavailable)
+
+
+async def test_a_selector_change_refuses_a_followup_claim_from_an_older_observation(review_case, monkeypatch):
+    case = review_case
+    for issue in case.fake.labelled["a1"]:
+        issue["labels"].append({"name": "corrected"})
+    review = await _opened(case)
+    verdict = _visual_verdict(verdict="missing", findings=[
+        {"element": "Empty state", "kind": "missing", "severity": "major", "detail": "No empty state appears."},
+    ])
+    response = await case.client.post(f"{_PATH}/{review['id']}/verdict", json=verdict, headers=case.verifier)
+    assert response.status_code == 200
+    original = case.campaign.selector
+    destination = design._destination
+
+    async def correct_after_destination_read(*args):
+        found = await destination(*args)
+        await campaigns.adjust_selector(case.db, case.campaign_id, selector="label:corrected",
+                                        expected_selector=original, actor=audit.derive_actor(actor_kind="operator"))
+        return found
+
+    with monkeypatch.context() as hook:
+        hook.setattr(design, "_destination", correct_after_destination_read)
+        with pytest.raises(design.DesignReviewError, match="design_review_context_changed"):
+            await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    (finding,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    assert finding["publication"] == "pending" and case.fake.created == []
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    created, = case.fake.created
+    assert created["labels"] == [{"name": "corrected"}]
 
 
 def _finish_path(case):

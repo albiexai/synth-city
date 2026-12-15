@@ -99,6 +99,40 @@ async def test_finish_requires_current_complete_open_issue_observation(client, d
     assert await db.scalar(select(CampaignSnapshot.id)) is None
 
 
+async def test_finish_preview_uses_the_correction_and_rejects_an_in_flight_selector_change(
+    client, db, campaign, github, tmp_path, monkeypatch,
+):
+    campaign_id = campaign.id
+    original = campaign.selector
+    corrected = original + " -label:clients"
+    github.labelled["a1"].append(_issue("a1", 3, labels=("v4.4", "clients")))
+    preview = await client.get(path(campaign))
+    assert [issue["issue_number"] for issue in preview.json()["open_issues"]] == [1, 3]
+
+    commit = db.commit
+    engine, maker = await _second_session(tmp_path)
+
+    async def correct_after_observation():
+        await commit()
+        async with maker() as other:
+            await records.adjust_selector(other, campaign_id, selector=corrected,
+                                          expected_selector=original, actor=OPERATOR)
+
+    # Finish ends its read transaction before its compare-and-set. Correct the selector in that window.
+    try:
+        with monkeypatch.context() as hook:
+            hook.setattr(db, "commit", correct_after_observation)
+            refusal = await start(client, campaign, expected=[["o/a1", 1], ["o/a1", 3]])
+    finally:
+        await engine.dispose()
+    assert refusal.status_code == 409 and refusal.json()["detail"] == "campaign_finish_preview_changed"
+    await db.refresh(campaign)
+    assert (campaign.status, campaign.selector) == ("active", corrected)
+    assert await db.scalar(select(CampaignSnapshot.id)) is None
+    updated = await client.get(path(campaign))
+    assert updated.json()["open_issues"] == [OPEN_ISSUE]
+
+
 @pytest.mark.invariant
 async def test_first_freeze_survives_restart_and_keeps_early_open_issues(client, campaign, github, tmp_path):
     result = await start(client, campaign)

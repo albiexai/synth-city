@@ -78,6 +78,7 @@ def test_confirm_matches_today():
     prefix = settings.api_v1_prefix
     assert {key: entry.confirm for key, entry in ROUTE_AUTHORITY.items() if entry.confirm is not None} == {
         ("POST", f"{prefix}/agent-teams/{{preset_id}}/campaign"): "START",
+        ("PATCH", f"{prefix}/agent-teams/campaigns/{{campaign_id}}/selector"): "CORRECT",
         ("POST", f"{prefix}/agent-teams/campaigns/{{campaign_id}}/finish"): "FINISH",
         ("POST", f"{prefix}/installation/fixes/{{action_id}}"): "FIX",
     }

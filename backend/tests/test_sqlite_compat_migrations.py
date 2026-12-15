@@ -29,6 +29,26 @@ pytestmark = pytest.mark.invariant
 
 
 @pytest.mark.asyncio
+async def test_design_followup_destination_upgrade_preserves_existing_uncertain_rows():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql(
+                "CREATE TABLE campaign_design_findings (id INTEGER PRIMARY KEY, publication VARCHAR NOT NULL)"
+            )
+            await conn.exec_driver_sql("INSERT INTO campaign_design_findings VALUES (1, 'uncertain')")
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+                result = await conn.exec_driver_sql(
+                    "SELECT publication, publication_destination FROM campaign_design_findings WHERE id = 1"
+                )
+                assert result.one() == ("uncertain", None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_hot_lookup_indexes_upgrade_and_are_idempotent():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     observed = datetime(2026, 11, 30, 12)

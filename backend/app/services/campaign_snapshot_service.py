@@ -133,7 +133,7 @@ _clock = time.monotonic
 _cache: dict[int | tuple[int, str], tuple[float, tuple, Snapshot]] = {}
 # #1565: the build running now for a cache key. A second live read of the same campaign waits for it instead of
 # starting its own; before, every concurrent request built in parallel and they slowed each other down.
-_building: dict[int | tuple[int, str], asyncio.Future] = {}
+_building: dict[tuple[int | tuple[int, str], str, str], asyncio.Future] = {}
 # Interactive reads share one worker. Waiting scopes retain only identity and worker arguments, once per scope.
 _live_build: tuple[tuple, asyncio.Task[Snapshot | None]] | None = None
 _live_waiting: OrderedDict[tuple, tuple[float, tuple]] = OrderedDict()
@@ -774,13 +774,14 @@ async def _reuse_snapshot(db, campaign, cache_key, key):
     return None
 
 
-async def _build_live_read(engine, campaign_id, team_context_key, client, repository):
+async def _build_live_read(engine, campaign_id, team_context_key, selector, client, repository):
     sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     async with sessions() as db:
         if engine.dialect.name == "sqlite":
             await db.execute(text("BEGIN"))
         campaign = await db.get(Campaign, campaign_id)
-        if campaign is None or campaign.team_context_key != team_context_key or campaign.status == "finished":
+        if (campaign is None or campaign.team_context_key != team_context_key or campaign.selector != selector
+                or campaign.status == "finished"):
             return None
         options = {} if repository is None else {"repository": repository}
         return await build_snapshot(db, campaign, client, **options)
@@ -845,14 +846,14 @@ async def read_live_snapshot(db, campaign: Campaign, client, *, repository: str 
             return snapshot
     bind = db.bind
     engine = bind.engine if isinstance(bind, AsyncConnection) else bind
-    key = (engine, cache_key, campaign.team_context_key)
+    key = (engine, cache_key, campaign.team_context_key, campaign.selector)
     failure = _live_failures.pop(key, None)
     if failure is not None and failure[0] > _clock():
         _, repository_missing = failure
         if repository_missing:
             raise RepositoryNotInCampaign(repository)
         raise RuntimeError("Campaign snapshot build failed")
-    args = (engine, campaign.id, campaign.team_context_key, client, repository)
+    args = (engine, campaign.id, campaign.team_context_key, campaign.selector, client, repository)
     if _live_build is None:
         task = _start_live_read(key, args)
     elif _live_build[0] == key:
@@ -906,7 +907,8 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
         if hit is not None:
             return hit
     single_flight = cached and live_read
-    pending = _building.get(cache_key) if single_flight else None
+    flight_key = (cache_key, campaign.team_context_key, campaign.selector)
+    pending = _building.get(flight_key) if single_flight else None
     if pending is not None:
         try:
             return await asyncio.shield(pending)
@@ -916,7 +918,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
             # V2 review (PR #1566): the building request was cancelled; this one builds instead of failing with it
     future = asyncio.get_running_loop().create_future() if single_flight else None
     if future is not None:
-        _building[cache_key] = future
+        _building[flight_key] = future
     try:
         # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
         args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
@@ -928,7 +930,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
         snapshot = await _build(*args, **options)
     except BaseException as error:
         if future is not None:
-            _building.pop(cache_key, None)
+            _building.pop(flight_key, None)
             if isinstance(error, asyncio.CancelledError):
                 future.cancel()  # waiters see a cancelled build and build again themselves
             elif not future.done():
@@ -940,7 +942,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     if cached:
         _cache[cache_key] = (_clock() + CACHE_SECONDS, key, snapshot)
     if future is not None:
-        _building.pop(cache_key, None)
+        _building.pop(flight_key, None)
         future.set_result(snapshot)
     return snapshot
 

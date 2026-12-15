@@ -13,6 +13,7 @@ import base64
 from contextlib import asynccontextmanager
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import re
 from time import monotonic
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
@@ -312,12 +313,14 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
-    async def _campaign_repository_id(self, client: httpx.AsyncClient, endpoint: str) -> str:
+    async def _campaign_repository_id(
+        self, client: httpx.AsyncClient, endpoint: str, *, token: str | None = None,
+    ) -> str:
         cached = self._campaign_repository_ids.get(endpoint)
         if cached is not None and cached[1] > monotonic():
             return cached[0]
         try:
-            response = await client.get(endpoint, headers=self._headers(), follow_redirects=False)
+            response = await client.get(endpoint, headers=self._headers(token), follow_redirects=False)
             github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label="campaign repository")
             repository = self._json_object(response, "repository")
@@ -336,6 +339,7 @@ class GithubClient:
 
     async def _campaign_list(
         self, endpoint: str, params: dict[str, str], *, repository_endpoint: str | None = None,
+        token: str | None = None,
     ) -> list[dict]:
         """Read complete campaign pages. Reject changed queries and unsafe links."""
         client = self._client()
@@ -347,7 +351,7 @@ class GithubClient:
         next_url, expected_path, request_params = endpoint, endpoint, params
         try:
             for _ in range(MAX_LIST_PAGES):
-                response = await client.get(next_url, params=request_params, headers=self._headers(),
+                response = await client.get(next_url, params=request_params, headers=self._headers(token),
                                             follow_redirects=False)
                 request_params = None
                 github_rate_limit_service.raise_for_status(response)
@@ -383,7 +387,7 @@ class GithubClient:
                     numeric = re.fullmatch(rf"/repositories/([1-9][0-9]*)/{re.escape(tail)}", parsed.path)
                     if numeric is None:
                         raise GithubCampaignPaginationError("path changed")
-                    repository_id = await self._campaign_repository_id(client, repository_endpoint)
+                    repository_id = await self._campaign_repository_id(client, repository_endpoint, token=token)
                     if numeric[1] != repository_id:
                         raise GithubCampaignPaginationError("repository mismatch")
 
@@ -440,6 +444,26 @@ class GithubClient:
                 raise GithubClientResponseError("GitHub campaign issue identity was invalid")
         if len({issue["number"] for issue in issues}) != len(issues):
             raise GithubClientResponseError("GitHub campaign pagination was inconsistent")
+        return issues
+
+    async def list_issues_updated_since(
+        self, owner: str, repo: str, since: datetime, *, token: str | None = None,
+    ) -> list[dict]:
+        """Read a bounded repository issue window without depending on label or milestone names."""
+        if "Authorization" not in self._headers(token):
+            raise GithubClientResponseError("GitHub repository issue authentication was unavailable")
+        cutoff = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
+        values = await self._campaign_list(f"/repos/{owner}/{repo}/issues", {
+            "since": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "state": "all", "per_page": "100",
+        }, token=token)
+        issues = [value for value in values if "pull_request" not in value]
+        for issue in issues:
+            number = issue.get("number")
+            if (type(number) is not int or number <= 0 or issue.get("state") not in {"open", "closed"}
+                    or issue.get("html_url") != f"https://github.com/{owner}/{repo}/issues/{number}"):
+                raise GithubClientResponseError("GitHub repository issue identity was invalid")
+        if len({issue["number"] for issue in issues}) != len(issues):
+            raise GithubClientResponseError("GitHub repository issue pagination was inconsistent")
         return issues
 
     async def get_issue(

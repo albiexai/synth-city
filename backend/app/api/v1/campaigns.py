@@ -51,6 +51,11 @@ class CampaignCreateRequest(BaseModel):
     started_at: datetime | None = None
 
 
+class CampaignSelectorUpdate(BaseModel):
+    selector: str
+    expected_selector: str
+
+
 @router.get("/{preset_id}/campaign/start")
 async def preview_campaign_start(preset_id: int, db: AsyncSession = Depends(get_db)):
     team = await db.get(AgentTeamPreset, preset_id) if 0 < preset_id < 2**63 else None
@@ -100,6 +105,19 @@ async def adjust_campaign_start(preset_id: int, request: CampaignStartUpdate,
                                                 expected_started_at=request.expected_started_at, actor=actor)
     return {"campaign_id": campaign.id, "preset_id": campaign.preset_id, "selector": campaign.selector,
             "status": campaign.status, "started_at": campaign.started_at}
+
+
+@router.patch("/campaigns/{campaign_id}/selector")
+async def adjust_campaign_selector(campaign_id: int, request: CampaignSelectorUpdate,
+                                   context: dict = Depends(operator_write_context),
+                                   db: AsyncSession = Depends(get_db)):
+    if not 0 < campaign_id < 2**63:
+        raise HTTPException(404, "campaign_not_found")
+    actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
+    with _campaign_errors():
+        campaign = await campaigns.adjust_selector(db, campaign_id, selector=request.selector,
+                                                   expected_selector=request.expected_selector, actor=actor)
+    return {"campaign_id": campaign.id, "selector": campaign.selector}
 
 
 class CampaignFinishRequest(BaseModel):

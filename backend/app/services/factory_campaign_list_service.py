@@ -150,15 +150,15 @@ async def _latest_frozen(db, ids: list[int]):
     return {row.campaign_id: row for row in rows}
 
 
-def _snapshot_inputs(campaign_id, stored):
+def _snapshot_inputs(campaign, stored):
     if stored is not None:
         payload = stored.payload
         source = CampaignCountSource(kind="frozen", as_of=_cutoff(payload, stored.created_at),
                                      frozen_at=_naive_utc(stored.created_at))
         # A recorded empty list is known; only an absent key is old (#1466).
         return source, payload.get("metrics") or [], payload.get("repositories") or [], "repositories" in payload
-    live = snapshots.cached_snapshot(campaign_id)
-    if live is not None:
+    live = snapshots.cached_snapshot(campaign.id)
+    if live is not None and live.selector == campaign.selector:
         source = CampaignCountSource(kind="live", as_of=_naive_utc(live.as_of))
         return source, live.metrics, live.repositories, True
     return None, (), (), False
@@ -177,7 +177,7 @@ def _repository_counts(items: Iterable[snapshots.SnapshotRepository | dict]) -> 
 
 
 def _campaign_row(campaign, team, stored, watched, marker) -> CampaignRow:
-    source, samples, items, counts_made = _snapshot_inputs(campaign.id, stored)
+    source, samples, items, counts_made = _snapshot_inputs(campaign, stored)
     metrics = _metric_index(samples)
     counted = _repository_counts(items)
     scope_total = metrics.get("issues_in_scope", {})
