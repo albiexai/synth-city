@@ -41,7 +41,7 @@ async def _user_session(db: AsyncSession, principal: TicketPrincipal):
 
 async def still_allowed(
     db: AsyncSession, principal: TerminalPrincipal, *, target: str, pane_pid: int | None,
-    pane_proc_start: str | None, interactive: bool,
+    pane_proc_start: str | None, interactive: bool, require_recorded_start: bool = False,
 ) -> bool:
     if isinstance(principal, TicketPrincipal):
         if principal.emergency_key:
@@ -51,7 +51,8 @@ async def still_allowed(
             return False
         if row.role == "admin":
             return True
-        if interactive:
+        # A live Director watch must retain the process identity captured at startup.
+        if interactive or (require_recorded_start and not pane_proc_start):
             return False
         pane = await asyncio.to_thread(terminal_access.discovered_pane, target)
         return pane is not None and pane.pid == pane_pid and await terminal_access._directs_bound_pane(
@@ -150,7 +151,8 @@ async def _set_deadline(conn: LiveConnection, principal: TicketPrincipal) -> Non
 async def connection_allowed(conn: LiveConnection) -> bool:
     async with database.AsyncSessionLocal() as db:
         return await still_allowed(db, conn.principal, target=conn.target, pane_pid=conn.pane_pid,
-                                   pane_proc_start=conn.pane_proc_start, interactive=conn.interactive)
+                                   pane_proc_start=conn.pane_proc_start, interactive=conn.interactive,
+                                   require_recorded_start=True)
 
 
 async def terminal_grant_allowed(grant: TerminalGrant, pane_pid: int | None) -> bool:

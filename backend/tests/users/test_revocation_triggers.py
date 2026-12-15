@@ -18,6 +18,7 @@ from app.models.database import (
 from app.services import access_revocation, team_directors_service, user_sessions
 from app.services.agent_team_supervisor_service import apply_binding
 from app.services.bridge_terminal_tokens import ActorTicketPrincipal, MailTicketPrincipal, TerminalTokenStore, TicketPrincipal
+from app.services.cc_bridge import pty_relay
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.principal import Principal
 from app.utils import peer_process
@@ -114,6 +115,56 @@ async def test_demotion_ends_typing_but_keeps_director_watch(user_store, signin_
     await access_revocation.drain()
     interactive.assert_awaited_once_with("access_ended")
     watch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("role,remove_guard", [
+    ("member", False), ("admin", False),
+    *[pytest.param(role, True, marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="A Director watch must have a recorded process start.")))
+      for role in ("member", "admin")],
+])
+async def test_live_director_watch_requires_startup_process_evidence(user_store, signin_config, monkeypatch, role, remove_guard):
+    (_, principal), operator = await prepare_watchers(user_store, monkeypatch, role=role)
+    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
+    monkeypatch.setattr(pty_relay, "pane_start", AsyncMock(return_value=None))
+    websocket = SimpleNamespace(close=AsyncMock())
+    relay = pty_relay.PtyRelay("fixture:0.0", attach_target="%7", principal=principal, pane_pid=12)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def inert_attach(*_args, **_kwargs):
+        started.set()
+        if role == "admin":
+            await finish.wait()
+
+    monkeypatch.setattr(relay, "_run", inert_attach)
+    if remove_guard:
+        still_allowed = access_revocation.still_allowed
+
+        async def ignore_missing_start(db, identity, **evidence):
+            evidence.pop("require_recorded_start", None)
+            return await still_allowed(db, identity, **evidence)
+
+        monkeypatch.setattr(access_revocation, "still_allowed", ignore_missing_start)
+
+    if role == "member":
+        await relay.run(websocket)
+        await access_revocation.drain()
+        websocket.close.assert_awaited_once_with(code=4401, reason="access_ended")
+        assert not started.is_set()
+        return
+
+    task = asyncio.create_task(relay.run(websocket))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await access_revocation.drain()
+        assert not relay._authority_ended.is_set()
+        async with user_store.begin() as db:
+            await team_directors_service.update_user(db, operator, principal.user_id, role="member", display_name=None)
+        await access_revocation.drain()
+        assert relay._authority_ended.is_set()
+    finally:
+        finish.set()
+        await task
 
 
 async def test_removing_user_ends_live_access(user_store, signin_config, register_connection, monkeypatch):
