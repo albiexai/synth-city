@@ -64,6 +64,8 @@ async def _actor(
     session_id: int | None, session_hash: str | None, external_id: int | None, external_hash: str | None,
     via: str | None,
 ) -> dict:
+    from app.services.supervisor_ownership import owned_actor_allows_team
+
     if source == "leader":
         principal = await db.get(MailAgentSession, session_id, populate_existing=True) if session_id is not None else None
         if principal is None or principal.capability_token_hash != session_hash:
@@ -73,7 +75,8 @@ async def _actor(
     if source == "supervisor":
         supervisor = await db.get(MailExternalActor, external_id, populate_existing=True) if external_id is not None else None
         if (supervisor is None or supervisor.id != preset.supervisor_actor_id
-                or supervisor.revoked_at is not None or supervisor.token_hash != external_hash):
+                or supervisor.revoked_at is not None or supervisor.token_hash != external_hash
+                or not await owned_actor_allows_team(db, supervisor.id, preset.id)):
             raise CoordinationError("supervisor_actor_not_bound", 403)
         return audit.derive_actor(actor_kind="external_actor", external_actor_id=supervisor.id)
     return audit.derive_actor(actor_kind="operator", via=via)

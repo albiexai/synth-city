@@ -255,14 +255,19 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
                              note: str | None = None, *, now: datetime | None = None,
                              managed: tuple[str, str] | None = None) -> dict:
     """Accept a promise only from the currently bound external actor."""
+    from app.services.supervisor_ownership import lock_owned_actor, owned_actor_allows_team
+
     current = utc_datetime(now or datetime.now(timezone.utc))
     promise = validate_promise(next_check_at, now=current)
     team = await _team(db, preset_id)
-    if team is None or team.supervisor_actor_id != actor.id:
+    if (team is None or team.supervisor_actor_id != actor.id
+            or not await owned_actor_allows_team(db, actor.id, preset_id)):
         raise PermissionError("supervisor_actor_not_bound")
     await observe_supervisor(db, preset_id, now=current)
+    await lock_owned_actor(db, actor.id)
     team = await _team(db, preset_id)
-    if team is None or team.supervisor_actor_id != actor.id:
+    if (team is None or team.supervisor_actor_id != actor.id
+            or not await owned_actor_allows_team(db, actor.id, preset_id)):
         raise PermissionError("supervisor_actor_not_bound")
     previous_status = team.supervisor_observed_status
     guards = list(_current_binding(team))
@@ -485,18 +490,24 @@ def is_supervisor_message(root) -> bool:
 
 async def require_supervisor_thread(db, actor, root) -> None:
     """A direct supervisor thread belongs only to its current bound actor."""
+    from app.services.supervisor_ownership import owned_actor_allows_team
+
     if not is_supervisor_message(root):
         raise PermissionError("supervisor_actor_not_bound")
     team = await db.scalar(select(AgentTeamPreset.id).where(
         AgentTeamPreset.id == root.audience_id, AgentTeamPreset.supervisor_actor_id == actor.id))
-    if team is None or root.payload.get("supervisor_actor_id") != actor.id:
+    if (team is None or root.payload.get("supervisor_actor_id") != actor.id
+            or not await owned_actor_allows_team(db, actor.id, team)):
         raise PermissionError("supervisor_actor_not_bound")
 
 
 async def supervisor_inbox(db, actor, *, limit: int = 50):
     """Return bounded direct messages for teams the actor currently supervises."""
-    teams = list((await db.scalars(select(AgentTeamPreset.id)
-        .where(AgentTeamPreset.supervisor_actor_id == actor.id))).all())
+    from app.services.supervisor_ownership import teams_acting
+
+    teams = await teams_acting(db, actor.id)
+    if teams is None:
+        teams = set(await db.scalars(select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor.id)))
     if not teams:
         raise PermissionError("supervisor_actor_not_bound")
     roots = (await db.scalars(select(MailMessage).where(

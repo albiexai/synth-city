@@ -315,6 +315,7 @@ async def _authenticate_read(
 
 async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity | None) -> ReadIdentity:
     from app.api.v1.external_agent_mail import external_actor
+    from app.services.supervisor_ownership import teams_acting
 
     is_mail = isinstance(identity, MailAgentSession)
     identity_team = identity.team_preset_id if is_mail else None
@@ -324,7 +325,8 @@ async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity |
         if authorization is not None:
             actor = await external_actor(authorization, db)
             actor_id = actor.id
-            actor_teams = frozenset(await db.scalars(
+            owned_teams = await teams_acting(db, actor_id)
+            actor_teams = frozenset(owned_teams if owned_teams is not None else await db.scalars(
                 select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
             ))
             if is_mail:

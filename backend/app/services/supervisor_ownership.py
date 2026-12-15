@@ -45,6 +45,33 @@ async def is_active_admin(db, user_id: int) -> bool:
     return admin is not None
 
 
+async def teams_acting(db, actor_id: int) -> set[int] | None:
+    """Return the acting scope for an owned actor, or the legacy policy sentinel."""
+    directed = select(TeamDirector.preset_id).join(FactoryUser, FactoryUser.id == TeamDirector.user_id).where(
+        TeamDirector.user_id == MailExternalActor.owner_user_id, FactoryUser.removed_at.is_(None),
+    ).correlate(MailExternalActor)
+    rows = (await db.execute(select(MailExternalActor.owner_user_id, AgentTeamPreset.id.label("team_id"))
+        .select_from(MailExternalActor).outerjoin(AgentTeamPreset, and_(
+            AgentTeamPreset.supervisor_actor_id == MailExternalActor.id, AgentTeamPreset.id.in_(directed),
+        )).where(MailExternalActor.id == actor_id))).all()
+    if not rows or rows[0].owner_user_id is None:
+        return None
+    return {row.team_id for row in rows if row.team_id is not None}
+
+
+async def owned_actor_allows_team(db, actor_id: int, preset_id: int) -> bool:
+    teams = await teams_acting(db, actor_id)
+    return teams is None or preset_id in teams
+
+
+async def lock_owned_actor(db, actor_id: int) -> None:
+    """Fence owned-actor writes against policy changes that lock the same actor."""
+    await db.execute(update(MailExternalActor).where(
+        MailExternalActor.id == actor_id, MailExternalActor.owner_user_id.is_not(None),
+    ).values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
+      .execution_options(synchronize_session=False))
+
+
 def unowned_supervisors():
     actor = MailExternalActor
     bound = exists().where(AgentTeamPreset.supervisor_actor_id == actor.id).correlate(actor)

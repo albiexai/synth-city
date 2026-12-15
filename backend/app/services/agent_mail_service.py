@@ -1119,6 +1119,7 @@ class AgentMailService:
         self, db: AsyncSession, *, team_preset_id: int | None = None, external_actor_id: int | None = None,
     ) -> List[MailMemberResponse]:
         from app.services.agent_status_service import agent_status_service
+        from app.services.supervisor_ownership import teams_acting
 
         now = datetime.utcnow()
         member_query = select(MailTeamMember)
@@ -1127,9 +1128,10 @@ class AgentMailService:
         if team_preset_id is not None:
             team_filters.append(MailTeamMember.team_preset_id == team_preset_id)
         if external_actor_id is not None:
+            owned_teams = await teams_acting(db, external_actor_id)
             bound_teams = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == external_actor_id)
-            roster_scope = MailTeamMember.team_preset_id.in_(bound_teams)
-            if not signin_enabled():
+            roster_scope = MailTeamMember.team_preset_id.in_(bound_teams if owned_teams is None else owned_teams)
+            if owned_teams is None and not signin_enabled():
                 never_bound = select(MailExternalActor.id).where(
                     MailExternalActor.id == external_actor_id,
                     MailExternalActor.was_bound_as_supervisor.is_(False),
@@ -1646,6 +1648,8 @@ class AgentMailService:
 
     async def lock_actor_send_scope(self, db: AsyncSession, actor_id: int) -> ActorSendScope | None:
         """Lock the send authority through receipt creation. None preserves legacy sends."""
+        from app.services.supervisor_ownership import teams_acting
+
         # An update takes a SQLite write lock and also serializes PostgreSQL sends
         # with changes to this actor's bindings until the receipts are committed.
         actor = (await db.execute(
@@ -1663,7 +1667,11 @@ class AgentMailService:
             select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
             .order_by(AgentTeamPreset.id).with_for_update()
         ))
-        tool_scope = ActorSendScope(bound_teams, supervisor_refusal) if actor.was_bound_as_supervisor or bound_teams else None
+        owned_teams = await teams_acting(db, actor_id)
+        if owned_teams is not None:
+            bound_teams &= owned_teams
+        tool_scope = (ActorSendScope(bound_teams, supervisor_refusal)
+                      if owned_teams is not None or actor.was_bound_as_supervisor or bound_teams else None)
         if not signin_enabled():
             return tool_scope
         if actor.browser_user_id is None:
