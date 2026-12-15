@@ -13,6 +13,7 @@ from app.database import get_db
 from app.main import app
 from app.models.database import AgentTeamPreset, MailExternalActor
 from tests.agent_teams.test_github_verification_service import _database as _team_database
+from tests.agent_teams.test_github_verification_service import db as db
 
 
 @pytest_asyncio.fixture
