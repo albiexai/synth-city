@@ -368,6 +368,41 @@ def test_restore_group_access_refuses_anything_but_the_exact_shared_worktree(hel
 
 
 @pytest.mark.invariant
+def test_restore_group_access_decides_hard_links_on_the_opened_file(helper, monkeypatch):
+    """A second name added after the status read must still leave the file alone."""
+    run, workspace, _, _ = helper
+    repo, destination, _ = _private_dispatch_worktree(workspace.parent)
+    target = destination / "node_modules" / "package" / "index.js"
+    before = target.stat()
+    fstat, chown, chmod = os.fstat, os.chown, os.chmod
+    touched = []
+
+    def linked_on_open(fd):
+        info = fstat(fd)
+        if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            return info
+        fields = list(info[:10])
+        fields[stat.ST_NLINK] = 2
+        return os.stat_result(fields)
+
+    def recording(call):
+        def change(path, *args, **kwargs):
+            if os.stat(path).st_ino == before.st_ino:
+                touched.append(call.__name__)
+            return call(path, *args, **kwargs)
+        return change
+
+    monkeypatch.setattr(trust.os, "fstat", linked_on_open)
+    monkeypatch.setattr(trust.os, "chown", recording(chown))
+    monkeypatch.setattr(trust.os, "chmod", recording(chmod))
+
+    assert run(payload=_restore_payload(destination, repo)) == (0, {"ok": True, "changed": True})
+    assert touched == []
+    assert (stat.S_IMODE(target.stat().st_mode), target.stat().st_gid) == (0o600, before.st_gid)
+    assert stat.S_IMODE((destination / "node_modules").stat().st_mode) == 0o2770
+
+
+@pytest.mark.invariant
 def test_restore_group_access_leaves_entries_owned_by_another_user(helper, monkeypatch):
     run, workspace, _, _ = helper
     repo, destination, _ = _private_dispatch_worktree(workspace.parent)

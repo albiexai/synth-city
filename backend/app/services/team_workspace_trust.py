@@ -286,6 +286,9 @@ def _restore_entry(name: str, dir_fd: int, owner: int, gid: int) -> bool:
         # The same inode keeps its owner. A link swapped in after the check opens another inode and stops here.
         if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
             raise ValueError(_ERROR)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            # A second name may have appeared after the status read. Decide on the opened file itself.
+            return False
         # The opened descriptor names this exact entry, so a swapped symbolic link cannot redirect the change.
         target = f"/proc/self/fd/{descriptor}"
         changed = info.st_gid != gid
