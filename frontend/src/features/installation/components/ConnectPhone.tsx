@@ -3,6 +3,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { usePermissions } from '@/features/auth/usePermissions'
 import { useObservation } from '@/features/factory/reads'
 import type { ConnectPhone as ConnectPhoneRead } from '../types'
 
@@ -12,7 +13,9 @@ import type { ConnectPhone as ConnectPhoneRead } from '../types'
  * The code holds the public address and the factory id, no secret.
  */
 export function ConnectPhone() {
-  const read = useObservation<ConnectPhoneRead>('installation/connect-phone', false)
+  // Only an admin session asks. The browser sends no Director key on this read, so any other caller would be refused (401).
+  const { mode, role } = usePermissions()
+  const read = useObservation<ConnectPhoneRead>(mode === 'session' && role === 'admin' ? 'installation/connect-phone' : null, false)
   const answer = read.data
   if (!answer?.available) return null
 

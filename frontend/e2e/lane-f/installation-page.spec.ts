@@ -248,3 +248,42 @@ test('@active a signed-in member sees that only admins can view the installation
   await expect(page.getByRole('tablist', { name: 'Installation sections' })).toHaveCount(0)
   expect(reads).toEqual([])
 })
+
+// #2129: the Connect a phone card. Only an admin session asks for the code, because the browser sends no Director key on
+// that read. Sign-in off (the instance here has a key) must ask for nothing, or the guard fails on a 401.
+const PHONE = {
+  available: true,
+  payload: 'synth-city://factory?url=https%3A%2F%2Fmy-machine.tail1234.ts.net&id=7d444840-9dc0-4f2e-8d6a-1b3f5c9e0a11&v=1',
+  svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8" class="segno"><path stroke="#000" d="M1 1.5h6m-6 1h1m4 0h1m-6 1h1m4 0h1m-6 1h6"/></svg>',
+}
+
+for (const theme of ['light', 'dark'] as Theme[]) {
+  test(`@active an admin session sees the Connect a phone card on the Settings in force tab at 390 px in the ${theme} theme`, async ({ page }) => {
+    await useTheme(page, theme)
+    await signIn(page, 'admin')
+    await serve(page)
+    await page.route('**/api/v1/installation/connect-phone', route => route.fulfill({ json: PHONE }))
+    await page.goto('/installation?tab=settings')
+    const card = page.getByRole('region', { name: 'Connect a phone' })
+    await expect(card).toBeVisible()
+    await expect(card.getByLabel('Connection text')).toHaveValue(PHONE.payload)
+    await expect.poll(() => card.getByRole('img').evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true)
+    await expect(card.getByLabel('Connection text').evaluate((text: HTMLTextAreaElement) => text.scrollHeight <= text.clientHeight)).resolves.toBe(true)
+    await expectNoSidewaysScroll(page)
+    const failures = await contrastFailures(card)
+    expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
+  })
+}
+
+test('@active the Settings in force tab asks for no code with sign-in off, also after a click from the Checks tab', async ({ page }) => {
+  const asked: string[] = []
+  page.on('request', request => { if (request.url().includes('/installation/connect-phone')) asked.push(request.url()) })
+  await serve(page)
+  await page.goto('/installation?tab=settings')
+  await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Connect a phone' })).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Checks' }).click()
+  await page.getByRole('tab', { name: 'Settings in force' }).click()
+  await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+  expect(asked).toEqual([])
+})

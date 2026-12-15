@@ -115,6 +115,19 @@ async def test_nothing_is_shown_when_a_condition_fails(change, client, signin_co
 
 
 @pytest.mark.asyncio
+async def test_a_page_read_without_the_key_is_answered_not_refused(client, signin_config):  # noqa: F811
+    # The browser sends the Director key only on some reads, and not on this one. With sign-in off and a key configured,
+    # the read must still get a plain answer (#2129, V2 review 1191, V1 review 1192).
+    signin_config.github_oauth_client_id = ""
+    assert signin_config.operator_token
+
+    response = await client.get(PATH)
+
+    assert response.status_code == 200
+    assert response.json() == {"available": False}
+
+
+@pytest.mark.asyncio
 async def test_only_admins_read_the_code(client, user_store, signin_config):  # noqa: F811
     _, _, member = await issue_session(user_store, "fixture-member")
     _, _, phone = await issue_session(user_store, "fixture-phone", client="mobile")
