@@ -1,0 +1,24 @@
+Overview · factory.test
+Stale · observed 5 min ago
+Refresh failed. Showing the last overview.
+Needs you
+› Needs attention      2
+  In review            1
+Work
+  Active               3
+  Queued               4
+  Waiting              0
+  Split                0
+  Finished             2
+  Unknown              0
+  All work            12
+Active campaigns
+Showing the last active campaign list.
+  label:mobile · Mobile · #7
+  5 of 20 done █████░░░░░░░░░░░░░░░
+  1 closed without delivery · Campaign progress is stale · refresh failed
+  label:tui · Terminal · #8
+  2 done
+  scope unknown · Campaign progress is stale · refresh failed
+  Campaign #3 · Team unknown
+Enter open  ↑/↓ select  PgUp/PgDn scroll  r refresh  Esc back

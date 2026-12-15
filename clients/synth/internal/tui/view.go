@@ -215,6 +215,9 @@ func render(s screen) string {
 	if s.picker != nil {
 		return renderPicker(s, p)
 	}
+	if s.overview != nil {
+		return renderOverview(s, p)
+	}
 	if s.campaigns != nil {
 		return renderCampaigns(s, p)
 	}
@@ -634,6 +637,7 @@ func helpRows(s screen, p ink) []string {
 	bind := func(keys, action string) { rows = append(rows, p.apply(accent, pad(keys, 12))+action) }
 	bind("i", "Read GitHub issue · c for comments")
 	bind("m", "Choose a live agent terminal to attach")
+	bind("H", "Open the Overview: counts and active campaigns (read-only)")
 	bind("p", "View active campaign progress")
 	bind("v", "Hide / show observed changes")
 	bind("o", "Open GitHub issue in browser")

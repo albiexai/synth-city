@@ -141,6 +141,7 @@ With no active campaign, the board shows all time and explains why. If the board
 | `[` / `]` | Previous / next workboard page |
 | `n` | Open **Needs you** for the current team filter (`Enter` opens the referenced work item, agent list, or Supervisor panel) |
 | `S` (`Shift+s`) | Observe a team's Supervisor check-ins and last report (read-only; requires `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback) |
+| `H` | Open the **Overview**: the controller's counts and each active campaign's progress (see below) |
 | `p` | View active campaign progress by team (`r` refreshes) |
 | `v` | Hide / show **Observed Changes** (hidden changes are still recorded) |
 | `i` | Read the selected item's GitHub issue (`c` toggles comments, `[`/`]` pages comments, `r` refreshes, `o` opens in browser, `y` copies URL, `Esc`/`i` closes) |
@@ -151,6 +152,25 @@ With no active campaign, the board shows all time and explains why. If the board
 | `Space` | Freeze / resume automatic polling |
 | `?` | Show / hide keyboard help |
 | `q` / `Ctrl-C` | Quit |
+
+### Overview (`H`)
+
+The Overview shows the same facts as the Android Overview. It only reads.
+
+- **Freshness:** `Current` means the controller's observation is under one minute old. Otherwise it shows `Stale` and the age. After a failed refresh, the screen keeps the last overview and says so.
+- **Counts:** the numbers come from the controller (`GET /api/v1/factory/overview`). The client never counts them again.
+- **Active campaigns:** each campaign shows its team, selector and progress, for example `5 of 20 done`. Progress comes from the team's summary. A campaign without a unique team summary shows no progress.
+- **Reads:** the Overview reads only `/api/v1/factory/overview`, the live campaign list and one team summary for each team in that list.
+
+| Key | Action |
+|---|---|
+| `↑`/`↓` or `j`/`k` | Select a count |
+| `Enter` | Open the workboard with that count's category (the total opens all work). The team filter stays. |
+| `PgUp`/`PgDn` | Scroll a long screen |
+| `r` | Refresh now |
+| `Esc` or `H` | Return to the workboard |
+
+A controller older than 4.5 has no Overview route. The screen then says `Overview needs 4.5 or later`, and the workboard keeps working.
 
 ### Live agent terminal picker (`m`)
 
