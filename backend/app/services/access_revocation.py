@@ -12,7 +12,9 @@ from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import database
-from app.models.database import AgentTeamPreset, FactoryUser, MailAgentSession, MailExternalActor, UserSession
+from app.models.database import (
+    AgentTeamPreset, FactoryUser, MailAgentSession, MailExternalActor, SupervisorSession, UserSession,
+)
 from app.services.agent_bridge import terminal_access
 from app.services.bridge_terminal_tokens import (
     ActorTicketPrincipal, MailTicketPrincipal, TerminalGrant, TerminalPrincipal, TicketPrincipal,
@@ -39,10 +41,33 @@ async def _user_session(db: AsyncSession, principal: TicketPrincipal):
     return row
 
 
+async def _supervisor_allowed(
+    db: AsyncSession, principal: TerminalPrincipal, session_id: int, *, target: str, pane_pid: int | None,
+    pane_proc_start: str | None, interactive: bool, require_recorded_start: bool,
+) -> bool:
+    from app.services.supervisor_sessions.terminal_authority import supervisor_terminal_role
+
+    session = await db.get(SupervisorSession, session_id, populate_existing=True)
+    if (session is None or session.state != "running" or not session.pane_id or session.pane_id != target
+            or session.pane_pid is None or session.pane_pid != pane_pid or not session.pane_proc_start):
+        return False
+    if (require_recorded_start or pane_proc_start is not None) and pane_proc_start != session.pane_proc_start:
+        return False
+    role = await supervisor_terminal_role(db, principal, session)
+    return role == "type" or (role == "watch" and not interactive)
+
+
 async def still_allowed(
     db: AsyncSession, principal: TerminalPrincipal, *, target: str, pane_pid: int | None,
     pane_proc_start: str | None, interactive: bool, require_recorded_start: bool = False,
+    supervisor_session_id: int | None = None,
 ) -> bool:
+    if supervisor_session_id is not None:
+        # A Supervisor pane follows the session row and its roles, never the bridge rules below.
+        return await _supervisor_allowed(
+            db, principal, supervisor_session_id, target=target, pane_pid=pane_pid,
+            pane_proc_start=pane_proc_start, interactive=interactive, require_recorded_start=require_recorded_start,
+        )
     if isinstance(principal, TicketPrincipal):
         if principal.emergency_key:
             return True
@@ -90,6 +115,7 @@ class LiveConnection:
     pane_proc_start: str | None
     interactive: bool
     close: Callable[[str], Awaitable[None]]
+    supervisor_session_id: int | None = None
 
 
 _connections: dict[str, LiveConnection] = {}
@@ -152,11 +178,18 @@ async def connection_allowed(conn: LiveConnection) -> bool:
     async with database.AsyncSessionLocal() as db:
         return await still_allowed(db, conn.principal, target=conn.target, pane_pid=conn.pane_pid,
                                    pane_proc_start=conn.pane_proc_start, interactive=conn.interactive,
-                                   require_recorded_start=True)
+                                   require_recorded_start=True, supervisor_session_id=conn.supervisor_session_id)
 
 
 async def terminal_grant_allowed(grant: TerminalGrant, pane_pid: int | None) -> bool:
     principal = grant.principal
+    if grant.supervisor_session_id is not None:
+        if principal is None:
+            return False
+        async with database.AsyncSessionLocal() as db:
+            return await still_allowed(db, principal, target=grant.target, pane_pid=pane_pid, pane_proc_start=None,
+                                       interactive=grant.purpose == "interactive",
+                                       supervisor_session_id=grant.supervisor_session_id)
     if principal is None:
         return True
     if not isinstance(principal, TicketPrincipal):
