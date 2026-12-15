@@ -308,3 +308,23 @@ def test_new_default_is_used_and_the_old_socket_is_only_a_deny_guard(monkeypatch
     old = "/home/deckproduct/.local/state/claude-deck-product/tmux.sock"
     _module, calls, code = _run(monkeypatch, ["-S", old, "list-sessions"])
     assert code == 0 and calls == [("/usr/bin/tmux", ["tmux", "-S", old, "list-sessions"], CALLER_ENV)]
+
+
+def test_supervisor_socket_uses_the_same_wrapper_policy(monkeypatch):
+    module, calls, code = _run(monkeypatch, ["--supervisor-server", "list-panes"])
+    assert code == 0
+    assert calls == [("/usr/bin/tmux", ["tmux", "-S", module.SUPERVISOR_SOCKET, "list-panes"], {"SANITIZED": "yes"})]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_wrapper_refuses_shutdown_of_the_supervisor_server(monkeypatch, explicit):
+    module, calls = _load(monkeypatch)
+    selector = ["-S", module.SUPERVISOR_SOCKET] if explicit else ["--supervisor-server"]
+    assert module.main([*selector, "kill-server"]) != 0
+    assert calls == []
+
+
+def test_supervisor_selector_refuses_socket_overrides(monkeypatch):
+    module, calls = _load(monkeypatch)
+    assert module.main(["--supervisor-server", "-L", "fixture", "list-panes"]) != 0
+    assert calls == []

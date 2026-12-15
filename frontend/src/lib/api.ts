@@ -179,6 +179,7 @@ const operatorErrorMessages: Record<string, string> = {
   user_session_invalid: 'Your session has ended. Sign in again.',
   user_session_not_found: 'That session could not be found.',
   user_session_revoke_forbidden: 'You can only end your own sessions.',
+  supervisor_pane_fenced: 'This target is unavailable through the legacy terminal.',
   supervisor_actor_not_bound: 'This Supervisor is not bound to the target team.',
   supervisor_actor_unowned: 'Assign this Supervisor to a user before binding it.',
   supervisor_owner_not_team_director: 'The Supervisor’s owner must be a Director of this team.',

@@ -231,6 +231,14 @@ describe('a 403 asks for the permissions to be read again and still reaches the 
     expect(signinEvents).toBe(0)
   })
 
+  it('explains a refused Supervisor terminal target without ending the user session', async () => {
+    signedIn('sess-1')
+    fakeFetch(() => ({ status: 403, detail: 'supervisor_pane_fenced' }))
+    const error = await refusal(apiClient('agent-bridge/token'))
+    expect((error as ApiHttpError).message).toBe('This target is unavailable through the legacy terminal.')
+    expect(getUserSession()).toBe('sess-1')
+  })
+
   it('apiFetch returns the 403 response, and the refresh is asked for', async () => {
     signedIn('sess-1')
     fakeFetch(() => ({ status: 403, detail: 'admin_required' }))

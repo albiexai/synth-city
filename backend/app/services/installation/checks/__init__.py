@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from app.services.supervisor_sessions.tmux import SUPERVISOR_SOCKET_OPTION
+
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -147,6 +149,13 @@ async def _configured_tmux(ctx: CheckContext) -> tuple[str, ...] | None:
 async def read_tmux(ctx: CheckContext, *argv: str) -> str | None:
     command = await _configured_tmux(ctx)
     return await read_command(*command, *argv) if command is not None else None
+
+
+async def read_supervisor_tmux(ctx: CheckContext, *argv: str) -> str | None:
+    command = await _configured_tmux(ctx)
+    if command is None:
+        return None
+    return await read_command(command[0], SUPERVISOR_SOCKET_OPTION, *argv)
 
 
 async def resolve_tmux_socket(ctx: CheckContext) -> tuple[str, ...] | None:

@@ -23,7 +23,7 @@ from app.models.database import (
     AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember, TeamDirector, UserSession,
 )
 from app.services import access_revocation, user_sessions
-from app.services.agent_bridge import discovery, spawn
+from app.services.agent_bridge import discovery, spawn, terminal_access
 from app.services.user_sessions import signin_enabled
 from app.services.agent_mail_service import agent_mail_service
 from app.services.cc_bridge.pty_relay import PtyRelay
@@ -38,6 +38,7 @@ from tests.users.test_user_sessions import USER_SESSION, issue_session, signin_c
 @pytest.fixture(autouse=True)
 def terminal_grants(monkeypatch, user_store):
     monkeypatch.setattr(settings, "operator_token", "test-operator-secret")
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "deck")
 
     async def isolated_db():
         async with user_store.begin() as db:

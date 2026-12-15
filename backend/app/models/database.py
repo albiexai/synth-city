@@ -187,6 +187,7 @@ class AgentTeamPreset(Base):
         Integer, ForeignKey("mail_external_actors.id", ondelete="SET NULL"), nullable=True
     )
     supervisor_binding_source: Mapped[str | None] = mapped_column(String, nullable=True)
+    supervisor_checkin_via: Mapped[str] = mapped_column(String, default="token", server_default="token", nullable=False)
     supervisor_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_next_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_note: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1143,6 +1144,43 @@ class InstallationAcknowledgement(Base):
         ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True,
     )
     acknowledged_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class SupervisorSession(Base):
+    """Controller record for a managed Supervisor's own tmux session."""
+
+    __tablename__ = "supervisor_sessions"
+    __table_args__ = (
+        Index(
+            "uix_supervisor_session_active_actor", "actor_id", unique=True,
+            sqlite_where=text("ended_at IS NULL"), postgresql_where=text("ended_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_id: Mapped[int] = mapped_column(ForeignKey("mail_external_actors.id"))
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id"), index=True)
+    preset_id: Mapped[int] = mapped_column(ForeignKey("agent_team_presets.id"))
+    scope_id: Mapped[int] = mapped_column(ForeignKey("team_github_scopes.id"))
+    provider: Mapped[str] = mapped_column(String)
+    model: Mapped[str | None] = mapped_column(String)
+    effort: Mapped[str | None] = mapped_column(String)
+    state: Mapped[str] = mapped_column(String, default="starting")
+    tmux_session: Mapped[str | None] = mapped_column(String)
+    pane_id: Mapped[str | None] = mapped_column(String)
+    pane_pid: Mapped[int | None] = mapped_column(Integer)
+    pane_proc_start: Mapped[str | None] = mapped_column(String)
+    boot_id: Mapped[str | None] = mapped_column(String)
+    checkout_path: Mapped[str | None] = mapped_column(String)
+    harness_session_id: Mapped[str | None] = mapped_column(String)
+    launch_mode: Mapped[str] = mapped_column(String, default="plain")
+    waiting_input_reason: Mapped[str | None] = mapped_column(String)
+    waiting_input_since: Mapped[datetime | None] = mapped_column(DateTime)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime)
+    end_reason: Mapped[str | None] = mapped_column(String)
 
 
 class ManagedSupervisorRun(Base):

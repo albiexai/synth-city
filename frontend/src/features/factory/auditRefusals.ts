@@ -13,6 +13,7 @@ export const UNKNOWN_REASON = "The reason is not known to this page.";
 // backend/app/services/github_approval_service.py and backend/app/api/v1/agent_teams.py). The page never shows the
 // code. The code stays in the event detail.
 export const REFUSAL_REASONS: Record<string, string> = {
+  supervisor_pane_fenced: "This target is unavailable through the legacy terminal.",
   amendment_added_path_limit: "This attempt has reached its limit for added file paths.",
   amendment_base_paths_omitted: "The amendment leaves out approved file paths without listing them as withdrawn.",
   amendment_baseline_unverifiable: "The previous approved file scope could not be verified.",

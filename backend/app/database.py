@@ -1138,6 +1138,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("supervisor_observed_status", "VARCHAR"),
         ("supervisor_binding_version", "INTEGER DEFAULT 0 NOT NULL"),
         ("supervisor_binding_source", "VARCHAR"),
+        ("supervisor_checkin_via", "VARCHAR DEFAULT 'token' NOT NULL"),
         ("supervisor_last_run_id", "VARCHAR"),
     ):
         if preset_columns and column not in preset_columns:
@@ -1728,6 +1729,10 @@ async def init_db() -> None:
                 ))
                 await conn.execute(text(
                     "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS supervisor_binding_source VARCHAR"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS "
+                    "supervisor_checkin_via VARCHAR DEFAULT 'token' NOT NULL"
                 ))
                 await _backfill_supervisor_binding_source(conn)
                 await conn.execute(text(

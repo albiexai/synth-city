@@ -786,3 +786,32 @@ def test_bridge_new_session_returns_the_opencode_continue_block_code(tmp_path):
         )
     assert raised.value.status_code == 400
     assert raised.value.detail["block_code"] == "opencode_continue_unsupported"
+
+
+@pytest.mark.parametrize("name", ["synth-supervisor-1-2", "caps-NAME", "semi;colon", "a" * 65, ""])
+def test_ordinary_spawn_rejects_reserved_or_invalid_session_names(monkeypatch, tmp_path, name):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An invalid name reached tmux")
+
+    monkeypatch.setattr(spawn.subprocess, "run", unexpected)
+    with pytest.raises(ValueError):
+        spawn.spawn_session("codex-cli", SpawnCommandOptions(directory=str(tmp_path), mode="plain"),
+                            session_name=name)
+
+
+def test_supervisor_spawn_only_accepts_a_session_id_in_extra_env(tmp_path, monkeypatch):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    options = SpawnCommandOptions(directory=str(tmp_path), mode="plain")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid Supervisor launch environment reached tmux")
+
+    monkeypatch.setattr(spawn.subprocess, "run", unexpected)
+    with pytest.raises(ValueError, match="only a session ID"):
+        spawn.spawn_session("codex-cli", options, session_name="synth-supervisor-1-2", supervisor=True,
+                            extra_env={"UNRECOGNIZED": "fixture"})
