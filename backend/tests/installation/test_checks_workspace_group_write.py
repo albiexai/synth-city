@@ -49,7 +49,7 @@ def context(database, tmp_path, shared_group=GROUP):
     return engine.CheckContext(LayoutResult(layout, "derived", None, []), settings, NOW, database, False)
 
 
-async def workspaces(database, *paths) -> list[int]:
+async def workspaces(database, *paths, **fields) -> list[int]:
     async with database() as session:
         preset = AgentTeamPreset(name="Team", created_by="test")
         session.add(preset)
@@ -58,7 +58,7 @@ async def workspaces(database, *paths) -> list[int]:
                                 enabled=True)
         session.add(scope)
         await session.flush()
-        rows = [GithubWorkspace(scope_id=scope.id, path=str(path)) for path in paths]
+        rows = [GithubWorkspace(scope_id=scope.id, path=str(path), **fields) for path in paths]
         session.add_all(rows)
         await session.commit()
         return [row.id for row in rows]
@@ -127,6 +127,47 @@ async def test_an_entry_outside_the_shared_group_is_counted(database, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_only_dispatch_pool_worktrees_are_checked(database, tmp_path):
+    [dispatch_id] = await workspaces(database, worktree(tmp_path / "dispatch"))
+    await workspaces(database, worktree(tmp_path / "primary", "secret.txt"), kind="primary")
+    await workspaces(database, worktree(tmp_path / "manual", "secret.txt"), dispatchable=False)
+
+    rows = await readings(database, tmp_path)
+
+    assert {subject: row.state for subject, row in rows.items()} == {f"workspace:{dispatch_id}": "pass"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["link", "link-to-the-moved-folder", "folder"])
+async def test_a_folder_swapped_after_its_check_is_not_read(database, tmp_path, monkeypatch, replacement):
+    root = worktree(tmp_path / "workspace")
+    (root / "sub").mkdir()
+    (root / "sub").chmod(CLEAN_FOLDER)
+    outside = worktree(tmp_path / "outside", "private.txt", folder_mode=0o700)
+    checked = (root / "sub").stat()
+    [workspace_id] = await workspaces(database, root)
+    real = scopes._group_writable
+
+    def swap_after_check(info, gid):
+        if (info.st_dev, info.st_ino) == (checked.st_dev, checked.st_ino):
+            (root / "sub").rename(tmp_path / "moved")
+            if replacement == "link":
+                (root / "sub").symlink_to(outside, target_is_directory=True)
+            elif replacement == "link-to-the-moved-folder":  # the same inode, now outside the worktree
+                (root / "sub").symlink_to(tmp_path / "moved", target_is_directory=True)
+            else:
+                worktree(root / "sub", "private.txt", folder_mode=0o700)
+        return real(info, gid)
+
+    monkeypatch.setattr(scopes, "_group_writable", swap_after_check)
+
+    row = (await readings(database, tmp_path))[f"workspace:{workspace_id}"]
+
+    assert (row.state, row.summary) == ("unknown", "Part of the dispatch workspace could not be read")
+    assert (row.evidence["unread"], "entries" in row.evidence) == ("1", False)
+
+
+@pytest.mark.asyncio
 async def test_git_entries_are_excluded_at_every_depth(database, tmp_path):
     root = worktree(tmp_path / "workspace")
     (root / ".git").mkdir()
@@ -166,11 +207,23 @@ async def test_the_walk_stops_at_the_entry_limit_and_says_so(database, tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can list a folder without read permission")
-async def test_an_unreadable_folder_is_not_a_pass(database, tmp_path):
+@pytest.mark.parametrize("unreadable", [
+    pytest.param("subfolder", marks=pytest.mark.skipif(os.geteuid() == 0, reason="root can list any folder")),
+    "root-listing",
+])
+async def test_an_unreadable_folder_is_not_a_pass(database, tmp_path, monkeypatch, unreadable):
     root = worktree(tmp_path / "workspace")
     (root / "locked").mkdir()
-    (root / "locked").chmod(0o2070)  # the group may write it, but this user cannot list it
+    (root / "locked").chmod(0o2070 if unreadable == "subfolder" else CLEAN_FOLDER)  # group-writable either way
+    if unreadable == "root-listing":
+        real = os.listdir
+
+        def refuse_descriptor_listing(path="."):
+            if isinstance(path, int):  # only the walk lists through a descriptor
+                raise PermissionError("listing refused")
+            return real(path)
+
+        monkeypatch.setattr(os, "listdir", refuse_descriptor_listing)
     [workspace_id] = await workspaces(database, root)
     try:
         row = (await readings(database, tmp_path))[f"workspace:{workspace_id}"]

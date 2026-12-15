@@ -6,6 +6,7 @@ import grp
 import os
 import shlex
 import stat
+from collections.abc import Iterator
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -153,39 +154,71 @@ def _group_writable(info: os.stat_result, gid: int) -> bool:
     return not stat.S_ISDIR(info.st_mode) or bool(info.st_mode & stat.S_IXGRP)
 
 
+_FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_checked_folder(name: str, parent: int, checked: os.stat_result) -> tuple[int, list[str]] | None:
+    """Open and list the folder that was checked, or ``None`` when it changed after the check or cannot be read."""
+    try:
+        folder = os.open(name, _FOLDER_FLAGS, dir_fd=parent)
+    except OSError:
+        return None
+    try:
+        opened = os.fstat(folder)
+        # A link or another folder swapped in after the check is a different inode: its contents are not read.
+        if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
+            raise OSError("the folder changed after its check")
+        return folder, os.listdir(folder)
+    except OSError:
+        os.close(folder)
+        return None
+
+
 def _count_group_unwritable(root: str, gid: int, limit: int) -> tuple[int, int, int, bool]:
     """(entries the group cannot write, entries checked, folders or entries not read, whether the limit stopped it).
 
-    Symbolic links are not followed and every entry named ``.git`` is skipped. A folder that cannot be listed
-    is counted as not read, so the caller never reports a complete pass for it.
+    Each folder is listed through a descriptor bound to the entry that was checked, so the walk never follows a
+    symbolic link or leaves the worktree. Every entry named ``.git`` is skipped. A folder that cannot be opened or
+    listed, or that changed after its check, is counted as not read, so the caller never reports a complete pass.
     """
-    info = os.lstat(root)
-    if not stat.S_ISDIR(info.st_mode):
-        raise NotADirectoryError(root)
-    entries, checked, unread = int(not _group_writable(info, gid)), 1, 0
-    folders = [root]
-    while folders:
+    stack: list[tuple[int, Iterator[str]]] = [(os.open(root, _FOLDER_FLAGS), iter(()))]
+    try:
+        top = stack[0][0]
+        info = os.fstat(top)
+        entries, checked, unread = int(not _group_writable(info, gid)), 1, 0
         try:
-            with os.scandir(folders.pop()) as listing:
-                for entry in listing:
-                    if entry.name == ".git":
-                        continue
-                    if checked >= limit:
-                        return entries, checked, unread, True
-                    checked += 1
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        unread += 1
-                        continue
-                    if stat.S_ISLNK(info.st_mode):
-                        continue
-                    entries += not _group_writable(info, gid)
-                    if stat.S_ISDIR(info.st_mode):
-                        folders.append(entry.path)
+            stack[0] = (top, iter(os.listdir(top)))
         except OSError:
             unread += 1
-    return entries, checked, unread, False
+        while stack:
+            folder, names = stack[-1]
+            name = next(names, None)
+            if name is None:
+                os.close(stack.pop()[0])
+                continue
+            if name == ".git":
+                continue
+            if checked >= limit:
+                return entries, checked, unread, True
+            checked += 1
+            try:
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            except OSError:
+                unread += 1
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            entries += not _group_writable(info, gid)
+            if stat.S_ISDIR(info.st_mode):
+                opened = _open_checked_folder(name, folder, info)
+                if opened is None:
+                    unread += 1
+                else:
+                    stack.append((opened[0], iter(opened[1])))
+        return entries, checked, unread, False
+    finally:
+        for folder, _names in stack:
+            os.close(folder)
 
 
 def _judge_group_write(workspace_id: int, scope_id: int, path: str, gid: int) -> Reading:
@@ -218,12 +251,15 @@ def _judge_group_write(workspace_id: int, scope_id: int, path: str, gid: int) ->
 
 
 async def _workspace_group_write(ctx: CheckContext) -> list[Reading]:
-    """#2434: report dispatch worktrees with entries the Dedicated shared group cannot write. Read-only."""
+    """#2434: report dispatch-pool worktrees with entries the Dedicated shared group cannot write. Read-only."""
     async def rows(session: AsyncSession) -> list[tuple[int, int, str]]:
         return list((await session.execute(
             select(GithubWorkspace.id, GithubWorkspace.scope_id, GithubWorkspace.path)
             .join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id)
-            .where(GithubWorkspace.enabled.is_(True), TeamGithubScope.enabled.is_(True))
+            .where(  # the dispatch pool only: no primary checkout or manual workspace
+                GithubWorkspace.kind == "worktree", GithubWorkspace.enabled.is_(True),
+                GithubWorkspace.dispatchable.is_(True), TeamGithubScope.enabled.is_(True),
+            )
             .order_by(GithubWorkspace.id),
         )).all())
 
