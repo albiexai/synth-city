@@ -186,6 +186,7 @@ class AgentTeamPreset(Base):
     supervisor_actor_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("mail_external_actors.id", ondelete="SET NULL"), nullable=True
     )
+    supervisor_binding_source: Mapped[str | None] = mapped_column(String, nullable=True)
     supervisor_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_next_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_note: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1015,6 +1016,19 @@ class MailExternalActor(Base):
     owner_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("factory_users.id", ondelete="SET NULL"), index=True,
     )
+
+
+class FactorySupervisorBinding(Base):
+    """The factory-wide Supervisor registration."""
+
+    __tablename__ = "factory_supervisor_binding"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_factory_supervisor_singleton"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    actor_id: Mapped[int | None] = mapped_column(ForeignKey("mail_external_actors.id", ondelete="SET NULL"))
+    binding_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    bound_at: Mapped[datetime | None] = mapped_column(DateTime)
+    bound_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
 
 
 class FactoryInstance(Base):

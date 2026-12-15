@@ -12,6 +12,7 @@ from app.models.schemas import MailMessageCreate
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
 from app.services.campaign_pace_catalog import ANCHORS, Submission, figure_failures, quotable_figures
+from app.services.supervisor_ownership import lock_owned_actor, teams_acting
 
 logger = logging.getLogger(__name__)
 MAIL_KIND = "campaign_pace_summary"
@@ -240,6 +241,12 @@ async def submit(db, request_id, request: Submission, *, session=None, actor_id=
                    and session.team_preset_id == preset.id)
     else:
         allowed = row.author_role == "supervisor" and actor_id is not None and actor_id == row.author_actor_id
+        if allowed:
+            await lock_owned_actor(db, actor_id)
+            owned_teams = await teams_acting(db, actor_id)
+            if owned_teams is not None:
+                preset = await _team(db, campaign)
+                allowed = preset is not None and preset.id in owned_teams
     if not allowed:
         raise PaceError("campaign_summary_wrong_author", 403)
     if request.snapshot_version != row.snapshot_version:

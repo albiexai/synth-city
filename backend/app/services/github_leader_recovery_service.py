@@ -36,6 +36,7 @@ from app.services.github_terminal_revision_service import (
 from app.services.github_workspace_service import (
     GithubWorkspaceConfigError, GithubWorkspaceCredentialRevokeError, github_workspace_service,
 )
+from app.services.supervisor_ownership import owned_actor_allows_team
 
 KEY = "leader-recovery"
 
@@ -114,7 +115,7 @@ async def _authorize(db, item, session, *, need_supervisor=True):
     supervisor = None
     if preset.supervisor_actor_id is not None:
         supervisor = await db.get(MailExternalActor, preset.supervisor_actor_id)
-    if need_supervisor and supervisor is None:
+    if need_supervisor and (supervisor is None or not await owned_actor_allows_team(db, supervisor.id, preset.id)):
         raise LeaderRecoveryError("supervisor_not_bound")
     await _refuse_observation_pause(db, item.id)
     if hold_code():  # HOLD may have arrived during the reads above
@@ -150,6 +151,8 @@ async def _assert_authority(db, ctx, *, terminal=False):
         raise LeaderRecoveryError("recovery_context_unavailable")
     if preset.supervisor_actor_id != ctx.supervisor_id or await db.scalar(
             select(MailExternalActor.id).where(MailExternalActor.id == ctx.supervisor_id)) is None:
+        raise LeaderRecoveryError("supervisor_not_bound")
+    if not await owned_actor_allows_team(db, ctx.supervisor_id, scope.preset_id):
         raise LeaderRecoveryError("supervisor_not_bound")
     if await db.scalar(select(MailAgentSession.id).where(
             MailAgentSession.id == ctx.session_id, MailAgentSession.member_id == ctx.member_id,

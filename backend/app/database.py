@@ -932,6 +932,16 @@ async def _backfill_supervisor_mail_actor_provenance(conn) -> None:
     ))
 
 
+async def _backfill_supervisor_binding_source(conn) -> None:
+    unclassified = "supervisor_actor_id IS NOT NULL AND supervisor_binding_source IS NULL"
+    has_legacy_bindings = await conn.scalar(text(f"SELECT 1 FROM agent_team_presets WHERE {unclassified} LIMIT 1"))
+    if has_legacy_bindings and await record_compat_migration(conn, "v46_team_supervisor_binding_source", if_absent=True):
+        await conn.execute(text(
+            "UPDATE agent_team_presets SET supervisor_binding_source = 'team' "
+            f"WHERE {unclassified}"
+        ))
+
+
 async def _run_sqlite_compat_migrations(conn) -> None:
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
@@ -1127,6 +1137,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("supervisor_note", "VARCHAR"), ("supervisor_grace_seconds", "INTEGER"),
         ("supervisor_observed_status", "VARCHAR"),
         ("supervisor_binding_version", "INTEGER DEFAULT 0 NOT NULL"),
+        ("supervisor_binding_source", "VARCHAR"),
         ("supervisor_last_run_id", "VARCHAR"),
     ):
         if preset_columns and column not in preset_columns:
@@ -1134,6 +1145,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     if preset_columns and external_actor_columns:
         await _backfill_supervisor_mail_actor_provenance(conn)
     if preset_columns:
+        await _backfill_supervisor_binding_source(conn)
         await conn.execute(text(
             "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
             "name VARCHAR PRIMARY KEY, applied_at DATETIME NOT NULL)"
@@ -1714,6 +1726,10 @@ async def init_db() -> None:
                     "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER "
                     "REFERENCES factory_users (id) ON DELETE SET NULL"
                 ))
+                await conn.execute(text(
+                    "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS supervisor_binding_source VARCHAR"
+                ))
+                await _backfill_supervisor_binding_source(conn)
                 await conn.execute(text(
                     "ALTER TABLE factory_audit_events ADD COLUMN IF NOT EXISTS actor_user_id INTEGER "
                     "REFERENCES factory_users (id) ON DELETE SET NULL"
