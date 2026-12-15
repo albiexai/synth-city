@@ -97,6 +97,15 @@ async def record_uncovered_notice(db: AsyncSession, preset_id: int, notice_kind:
     return (await db.scalar(statement)) is not None
 
 
+async def resolve_uncovered_notices(db: AsyncSession, preset_id: int, *, now: datetime | None = None) -> None:
+    """Keep the team's missed notices as history in the caller's check-in or deletion transaction."""
+    await db.execute(update(OperationsFinding).where(
+        OperationsFinding.kind == SUPERVISOR_NOTICE_UNCOVERED,
+        OperationsFinding.status == "open",
+        OperationsFinding.subject.startswith(f"team:{preset_id}:"),
+    ).values(status="resolved", resolved_at=now or datetime.utcnow()).execution_options(synchronize_session=False))
+
+
 def _visible_finding():
     from app.services.installation.runner import installation_runner
 

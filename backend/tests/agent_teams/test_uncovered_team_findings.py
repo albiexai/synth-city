@@ -1,10 +1,12 @@
 """Silent Supervisor notice gaps appear in Operations Health."""
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import settings
@@ -14,6 +16,8 @@ from app.models.database import (
 from app.services import campaign_ask_service as asks
 from app.services import campaign_pace_service as pace
 from app.services import github_leader_recovery_service as recovery
+from app.services.agent_team_service import agent_team_service
+from app.services.agent_team_supervisor_service import bind_supervisor, supervisor_checkin
 from app.services.factory_audit_service import context_key_for
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_effort_limit_service import EffortLimitError, effort_limit_service
@@ -189,6 +193,111 @@ async def test_uncovered_finding_is_deduplicated_with_signin_off(db, tmp_path, m
     await _assert_notice_outcome(db, team.scope.preset_id, "auto_merge_not_fired", None)
     monkeypatch.setattr(operations_health_service, "_session", async_sessionmaker(db.bind, expire_on_commit=False))
     assert REASON in (await operations_health_service.health())["reasons"]
+
+
+async def test_missed_notice_resolves_on_current_checkin_and_recurs_on_a_later_gap(db, tmp_path, monkeypatch):
+    team = await _make_timed_attempt(db, monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "github_oauth_client_id", "")
+    assert not signin_enabled()
+    monkeypatch.setattr(operations_health_service, "_session", async_sessionmaker(db.bind, expire_on_commit=False))
+    preset_id = team.scope.preset_id
+    actor = MailExternalActor(actor_key="s2b-restored", display_name="Supervisor", kind="supervisor", token_hash="fixture")
+    db.add(actor)
+    await db.commit()
+    assert (await operations_health_service.health())["health"] == "ok"
+
+    await _verification(db, team, monkeypatch)
+    await db.commit()
+    assert (await operations_health_service.health())["reasons"] == [REASON]
+    original_id = await db.scalar(select(OperationsFinding.id))
+
+    await bind_supervisor(db, preset_id, actor_id=actor.id, grace_seconds=None, set_grace=False, now=NOW)
+    assert (await operations_health_service.health())["reasons"] == [REASON]
+    with pytest.raises(PermissionError, match="supervisor_actor_not_bound"):
+        await supervisor_checkin(db, SimpleNamespace(id=actor.id + 1), preset_id,
+                                 NOW + timedelta(minutes=10), now=NOW)
+    assert (await operations_health_service.health())["reasons"] == [REASON]
+
+    async def check_in(now):
+        await supervisor_checkin(db, actor, preset_id, now + timedelta(minutes=10), now=now)
+
+    await check_in(NOW)
+    assert (await operations_health_service.health())["health"] == "ok"
+    await check_in(NOW + timedelta(minutes=1))
+    original = await db.get(OperationsFinding, original_id, populate_existing=True)
+    assert (original.status, original.resolved_at) == ("resolved", NOW)
+
+    await bind_supervisor(db, preset_id, actor_id=None, grace_seconds=None, set_grace=False,
+                          now=NOW + timedelta(minutes=2))
+    assert (await operations_health_service.health())["health"] == "ok"
+    await _verification(db, team, monkeypatch)
+    await db.commit()
+    assert (await operations_health_service.health())["reasons"] == [REASON]
+    episodes = (await db.scalars(select(OperationsFinding).order_by(OperationsFinding.id))).all()
+    assert [(row.subject, row.status) for row in episodes] == [(original.subject, "resolved"), (original.subject, "open")]
+
+    restored_at = NOW + timedelta(minutes=3)
+    await bind_supervisor(db, preset_id, actor_id=actor.id, grace_seconds=None, set_grace=False, now=restored_at)
+    await check_in(restored_at)
+    assert (await operations_health_service.health())["health"] == "ok"
+
+
+async def test_deleted_team_resolves_only_its_uncovered_notices(db, monkeypatch):
+    monkeypatch.setattr(operations_health_service, "_session", async_sessionmaker(db.bind, expire_on_commit=False))
+    db.add_all([AgentTeamPreset(id=7, name="Leaving"), AgentTeamPreset(id=70, name="Uncovered")])
+    await db.flush()
+    await record_uncovered_notice(db, 7, "auto_merge_not_fired")
+    await record_uncovered_notice(db, 7, "leader_recovery")
+    await record_uncovered_notice(db, 70, "leader_recovery")
+    db.add(OperationsFinding(kind="item_skipped", subject="team:7:unrelated", detail="Verification skipped."))
+    await db.commit()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "commit", AsyncMock(side_effect=RuntimeError("Synthetic deletion commit failure")))
+        with pytest.raises(RuntimeError, match="Synthetic deletion commit failure"):
+            await agent_team_service.delete_preset(db, 7)
+    assert await db.get(AgentTeamPreset, 7) is not None
+    assert (await operations_health_service.health())["open_findings"] == 4
+
+    await agent_team_service.delete_preset(db, 7)
+    assert await db.get(AgentTeamPreset, 7) is None
+    rows = (await db.scalars(select(OperationsFinding).order_by(OperationsFinding.subject))).all()
+    assert [(row.subject, row.status) for row in rows] == [
+        ("team:70:leader_recovery", "open"),
+        ("team:7:auto_merge_not_fired", "resolved"),
+        ("team:7:leader_recovery", "resolved"),
+        ("team:7:unrelated", "open"),
+    ]
+    assert (await operations_health_service.health())["open_findings"] == 2
+    await agent_team_service.delete_preset(db, 70)
+    assert (await operations_health_service.health())["reasons"] == ["item_skipped"]
+
+
+async def test_recovery_notice_insert_locks_the_authorized_team_on_postgresql(db, tmp_path, monkeypatch):
+    team = await _make_timed_attempt(db, monkeypatch, tmp_path)
+    actor = MailExternalActor(actor_key="s2b-lock", display_name="Supervisor", kind="supervisor", token_hash="fixture")
+    db.add(actor)
+    await db.flush()
+    preset = await db.get(AgentTeamPreset, team.scope.preset_id)
+    preset.supervisor_actor_id = actor.id
+    await db.commit()
+
+    execute = db.execute
+    statements = []
+
+    async def trace(statement, *args, **kwargs):
+        statements.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+        return await execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute", trace)
+    assert await recovery._insert_notice(
+        db, preset_id=preset.id, leader_member_id=team.leader.id, supervisor_actor_id=actor.id,
+        key="leader-recovery:lock-fixture", subject="Leader recovery", body="Synthetic notice.", payload={},
+    )
+    (insert,) = statements
+    assert insert.startswith("INSERT INTO mail_messages ")
+    assert re.search(r"EXISTS \(SELECT agent_team_presets\.id FROM agent_team_presets WHERE .*?"
+                     r"agent_team_presets\.supervisor_actor_id .*? FOR UPDATE\)", insert)
 
 
 @pytest.mark.parametrize("stale_target", ["bound", "deleted"])
