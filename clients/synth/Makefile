@@ -11,9 +11,12 @@ build:
 test:
 	go test ./...
 
-# Build both artifacts locally; this target does not publish or tag a repository.
+# Build every release artifact locally; this target does not publish or tag a repository.
+# All targets are pure Go (CGO_ENABLED=0), so one Linux host builds them all.
 release:
 	@mkdir -p "$(OUT)"
 	GOOS=linux GOARCH=amd64 $(BUILD) -o "$(OUT)/synth-linux-amd64" ./cmd/synth
 	GOOS=linux GOARCH=arm64 $(BUILD) -o "$(OUT)/synth-linux-arm64" ./cmd/synth
-	cd "$(OUT)" && sha256sum synth-linux-amd64 synth-linux-arm64 > SHA256SUMS
+	GOOS=darwin GOARCH=amd64 $(BUILD) -o "$(OUT)/synth-darwin-amd64" ./cmd/synth
+	GOOS=darwin GOARCH=arm64 $(BUILD) -o "$(OUT)/synth-darwin-arm64" ./cmd/synth
+	cd "$(OUT)" && sha256sum synth-linux-amd64 synth-linux-arm64 synth-darwin-amd64 synth-darwin-arm64 > SHA256SUMS
