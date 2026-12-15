@@ -28,6 +28,10 @@ func (c *Client) Supervisor(ctx context.Context, teamID int64) (SupervisorObserv
 	raw, err := c.getJSON(ctx, fmt.Sprintf("/api/v1/agent-teams/presets/%d/supervisor", teamID), nil, true)
 	if err != nil {
 		var he *HTTPError
+		// The user's own refusals keep their meaning: the screen words them.
+		if errors.Is(err, ErrSignInNeeded) || errors.As(err, &he) && he.Code == "not_team_director" {
+			return o, err
+		}
 		if errors.Is(err, errNoCredential) || errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden) {
 			return o, ErrSupervisorAuth
 		}

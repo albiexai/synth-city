@@ -257,7 +257,7 @@ func (c *Client) send(ctx context.Context, k call) (json.RawMessage, int, error)
 			status.RetryAfter = resp.Header.Get("Retry-After")
 		}
 		if resp.StatusCode == http.StatusUnauthorized && k.session == "" && k.path != statusPath {
-			return nil, resp.StatusCode, c.unauthorized(ctx, status, stored, k.authenticated)
+			return nil, resp.StatusCode, c.unauthorized(ctx, status, stored, value, k.authenticated)
 		}
 		return nil, resp.StatusCode, status
 	}

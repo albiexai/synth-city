@@ -43,6 +43,9 @@ type screen struct {
 	campaignList                           *campaignListPanel
 	search                                 *issueSearch
 	agents                                 *agentPicker
+	signIn                                 *signInPanel
+	Account                                string // who is signed in, for the header
+	SignInNeeded                           bool
 }
 
 type reader interface {
@@ -134,6 +137,9 @@ type model struct {
 	campaignList         *campaignListPanel
 	search               *issueSearch
 	agents               *agentPicker
+	signer               signer // nil when the client cannot sign in
+	signIn               *signInPanel
+	account              string
 	inbox                *inboxPanel
 	supervisor           *supervisorPanel
 	openTerminal         func(context.Context, factory.AgentPane, bool) (agentterm.Stream, error)
@@ -176,6 +182,7 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 		q.Category = "all"
 	}
 	m := &model{ctx: ctx, client: c, query: q, interval: interval, index: make(map[int64]int)}
+	m.signer, _ = c.(signer)
 	if follow > 0 {
 		m.follow = true
 		m.inspect = &inspection{id: follow}
@@ -183,7 +190,7 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 	return m
 }
 
-func (m *model) Init() tea.Cmd { return m.refresh() }
+func (m *model) Init() tea.Cmd { return tea.Batch(m.refresh(), m.readAccount()) }
 
 // All model mutation (including invalidation) happens on the Tea loop. Commands
 // capture only immutable request parameters and send their results back to it.
@@ -407,11 +414,15 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		m.closeAgents()
 		m.closeInbox()
 		m.closeSupervisor()
+		m.closeSignIn()
 		for i := range m.reads {
 			m.reads[i].stop()
 		}
 		m.stopWake()
 		return tea.Quit
+	}
+	if m.signIn != nil {
+		return m.signInKey(key, now)
 	}
 	if m.supervisor != nil {
 		return m.supervisorKey(key)
@@ -455,6 +466,10 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		return nil
 	}
 	switch key {
+	case "I":
+		return m.openSignIn(now)
+	case "O":
+		return m.signOut(now)
 	case "S":
 		if m.inspect == nil {
 			if m.query.Team == 0 {
@@ -687,6 +702,20 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveIssue(msg)
 	case commentResult:
 		m.receiveComments(msg)
+	case signInStarted:
+		cmd = m.receiveSignInStarted(msg, now)
+	case signInTick:
+		cmd = m.receiveSignInTick(msg, now)
+	case signInPolled:
+		cmd = m.receiveSignInPolled(msg, now)
+	case signInFinished:
+		cmd = m.receiveSignInFinished(msg, now)
+	case signedOut:
+		cmd = m.receiveSignedOut(msg, now)
+	case account:
+		if msg.ok {
+			m.account = accountLabel(msg.identity)
+		}
 	case supervisorResult:
 		m.receiveSupervisor(msg, now)
 	case inboxResult:
@@ -810,6 +839,8 @@ func (m *model) screen(now time.Time) screen {
 	s.campaigns = m.campaigns
 	s.teams = m.teams
 	s.campaignList = m.campaignList
+	s.signIn, s.Account = m.signIn, m.account
+	s.SignInNeeded = m.signer != nil && m.signIn == nil && m.signer.SignInNeeded()
 	if m.inspect == nil {
 		s.search = m.search
 	}

@@ -340,6 +340,54 @@ func TestReadsCarryTheStoredSessionAndDropItOn401(t *testing.T) {
 	}
 }
 
+func TestSlowUnauthorizedReadKeepsANewerSession(t *testing.T) {
+	c, _, store := newDevice(t)
+	store.Save(c.origin, "old-session")
+	c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		store.Save(c.origin, "newer-session") // sign-in finishes while this read is in flight
+		return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}, Request: r}, nil
+	})
+	_, err := c.Teams(t.Context())
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Status != 401 || errors.Is(err, ErrSignInNeeded) {
+		t.Fatalf("got %v", err)
+	}
+	if got, found, _ := store.Load(c.origin); !found || got != "newer-session" {
+		t.Error("a 401 for the old session deleted the new one")
+	}
+	if c.SignInNeeded() {
+		t.Error("sign-in flagged although a newer session exists")
+	}
+}
+
+func TestIdentityFailureSignsOutTheNewSessionExceptOn401(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, tc := range map[string]struct {
+		me   reply
+		ctx  context.Context
+		want int
+	}{
+		"server error": {reply{code: 500}, t.Context(), 1},
+		"bad body":     {reply{code: 200, body: `[]`}, t.Context(), 1},
+		"cancelled":    {reply{code: 200, body: meJSON(factoryA)}, cancelled, 1},
+		"unauthorized": {reply{code: 401}, t.Context(), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, d, _ := newDevice(t)
+			d.me[newSession] = tc.me
+			ch, _ := c.BeginSignIn(t.Context())
+			if _, err := c.FinishSignIn(tc.ctx, ch, NewSession{newSession}); err == nil {
+				t.Fatal("finished")
+			}
+			out := d.calls("/api/v1/auth/sign-out")
+			if len(out) != tc.want || (tc.want == 1 && out[0].session != newSession) {
+				t.Errorf("sign-out requests: %+v", out)
+			}
+		})
+	}
+}
+
 func TestUnauthorizedReadWithoutSessionFlagsOnlyWhenSignInIsOn(t *testing.T) {
 	for _, on := range []bool{true, false} {
 		c, d, _ := newDevice(t)

@@ -108,6 +108,9 @@ func compose(s screen, p ink) frame {
 	title := p.apply(accent, clip(brand, w))
 	if room := titleWidth - len(brand) - 3; s.Host != "" && room > 0 {
 		title += p.apply(quiet, " · "+clip(s.Host, room))
+		if left := room - ansi.StringWidth(clip(s.Host, room)) - 3; s.Account != "" && left > 0 {
+			title += p.apply(quiet, " · "+clip(s.Account, left))
+		}
 	}
 	if stacked {
 		f.header = append(f.header, title)
@@ -119,6 +122,9 @@ func compose(s screen, p ink) frame {
 		f.header = append(f.header, pad(title, w-ansi.StringWidth(status))+p.apply(statusInk, status))
 	} else {
 		f.header = append(f.header, title)
+	}
+	if s.SignInNeeded && !s.Help && h-len(f.header) >= 4 {
+		f.header = append(f.header, p.apply(alert, clip(signInNeededText, w)))
 	}
 	if s.TeamLabel != "" && !s.Help && h >= 4 {
 		f.header = append(f.header, p.apply(heading, clip("Team: "+plain(s.TeamLabel), w)))
@@ -181,6 +187,9 @@ func render(s screen) string {
 	}
 	_, noColor := os.LookupEnv("NO_COLOR")
 	p := ink(!noColor)
+	if s.signIn != nil {
+		return renderSignIn(s, p)
+	}
 	if s.supervisor != nil {
 		return renderSupervisor(s, p)
 	}
@@ -619,6 +628,8 @@ func helpRows(s screen, p ink) []string {
 	if !s.Follow {
 		bind("n", "Open Needs you for the current team filter")
 		bind("S", "Observe the team's Supervisor (read-only)")
+		bind("I", "Sign in with GitHub")
+		bind("O", "Sign out")
 		bind("s", "Sort board: updated → status → priority")
 		bind("/", "Search workboard by GitHub issue number")
 		bind("↑/↓  j/k", "Select work · scroll in detail")

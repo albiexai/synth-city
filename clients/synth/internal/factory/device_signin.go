@@ -203,6 +203,10 @@ func retryAfter(v string) time.Duration {
 func (c *Client) FinishSignIn(ctx context.Context, ch Challenge, s NewSession) (Identity, error) {
 	id, instance, err := c.readIdentity(ctx, s.token)
 	if err != nil {
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != http.StatusUnauthorized {
+			c.discard(ctx, s) // the session may still be valid; nobody will use it
+		}
 		return Identity{}, err
 	}
 	if instance != ch.instance {
@@ -220,6 +224,9 @@ func (c *Client) FinishSignIn(ctx context.Context, ch Challenge, s NewSession) (
 // discard signs a session out on the controller. It is best effort: the caller
 // already has an error to report.
 func (c *Client) discard(ctx context.Context, s NewSession) {
+	// A cancelled caller (Esc) must not leave the session valid.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
 	c.send(ctx, call{method: http.MethodPost, path: "/api/v1/auth/sign-out", body: []byte("{}"), session: s.token})
 }
 
@@ -292,12 +299,20 @@ func (c *Client) setSignInNeeded(v bool) {
 }
 
 // unauthorized handles a 401. A stored session that was sent is dropped for
-// this origin only. A read without a session asks the controller whether
-// sign-in is on, so a 401 from a controller with sign-in off stays what it was.
-// An authenticated call already learned that before it sent anything.
-func (c *Client) unauthorized(ctx context.Context, status *HTTPError, stored, authenticated bool) error {
+// this origin only, and only if it is still the stored one: a slow read must
+// not delete a newer session saved while it ran. A read without a session asks
+// the controller whether sign-in is on, so a 401 from a controller with sign-in
+// off stays what it was. An authenticated call already learned that before it
+// sent anything.
+func (c *Client) unauthorized(ctx context.Context, status *HTTPError, stored bool, sent string, authenticated bool) error {
 	if stored {
-		c.sessions.Delete(c.origin)
+		current, found, _ := c.sessions.Load(c.origin)
+		if found && current != sent {
+			return status // a newer session was saved meanwhile; this 401 is about the old one
+		}
+		if found {
+			c.sessions.Delete(c.origin)
+		}
 		c.setSignInNeeded(true)
 		return fmt.Errorf("%w: %w", ErrSignInNeeded, status)
 	}
