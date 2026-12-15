@@ -3,14 +3,15 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
-from subprocess import TimeoutExpired
+from inspect import getsource, getsourcefile
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import read_authority
@@ -20,6 +21,7 @@ from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactorySupervisorBinding, FactoryUser,
     MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope,
 )
+from app.services.agent_bridge import spawn
 from app.services.principal import Principal
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
@@ -58,7 +60,7 @@ async def env(tmp_path, monkeypatch, signin_config):
             AgentTeamPreset(id=1, name="Directed team"),
             AgentTeamPreset(id=2, name="Other team"),
             TeamGithubScope(id=1, preset_id=1, repo_owner="example", repo_name="test", repo_path=str(tmp_path)),
-            TeamGithubScope(id=2, preset_id=2, repo_owner="example", repo_name="test", repo_path=str(tmp_path)),
+            TeamGithubScope(id=2, preset_id=2, repo_owner="example", repo_name="other", repo_path=str(tmp_path)),
             TeamDirector(preset_id=1, user_id=1),
         ])
         await db.commit()
@@ -96,13 +98,13 @@ async def _owned_binding(env, *, owner=1, source="team", checked=None, via="toke
 
 @pytest.mark.asyncio
 async def test_reservation_is_committed_before_any_spawn(env):
-    async def verify_reservation(scope, actor_id):
+    async def verify_reservation(scope, actor_id, *, actor_display_name):
         async with env.sessions() as db:
             team = await db.get(AgentTeamPreset, 1)
             actor = await db.get(MailExternalActor, actor_id)
             row = await db.scalar(select(SupervisorSession))
             assert team.supervisor_actor_id == actor_id
-            assert actor.owner_user_id == 1
+            assert actor.owner_user_id == 1 and actor_display_name == actor.display_name
             assert row.actor_id == actor_id and row.state == "starting"
             assert env.spawner.calls == []
         return env.path
@@ -140,7 +142,7 @@ async def test_two_launches_reserve_once(env):
     reserved = asyncio.Event()
     proceed = asyncio.Event()
 
-    async def pause_checkout(*args):
+    async def pause_checkout(*args, **kwargs):
         if not reserved.is_set():
             reserved.set()
             await proceed.wait()
@@ -238,24 +240,153 @@ async def test_failed_spawn_restores_the_replaced_factory_binding(env):
     assert env.spawner.kills == []
 
 
-@pytest.mark.asyncio
-async def test_launch_rechecks_actor_after_checkout(env):
-    async def revoke_during_checkout(scope, actor_id):
+_AUTHORITY_CHANGES = (
+    "director", "user", "scope_team", "repo_path", "repo_owner", "repo_name", "base_ref",
+    "team_binding", "actor_owner", "actor_revoked",
+)
+
+
+async def _assert_changed_context_refused(env, fact):
+    async def change_during_checkout(scope, actor_id, *, actor_display_name):
         async with env.sessions() as db:
-            actor = await db.get(MailExternalActor, actor_id)
-            actor.revoked_at = datetime.utcnow()
+            if fact == "director":
+                await db.delete(await db.get(TeamDirector, (1, 1)))
+            elif fact == "user":
+                user = await db.get(FactoryUser, 1)
+                user.removed_at = datetime.utcnow()
+            elif fact == "scope_team":
+                current = await db.get(TeamGithubScope, scope.id)
+                current.preset_id = 2
+            elif fact in {"repo_path", "repo_owner", "repo_name", "base_ref"}:
+                current = await db.get(TeamGithubScope, scope.id)
+                setattr(current, fact, "changed")
+            elif fact == "team_binding":
+                other = await service.external_agent_mail_service.stage_owned_actor(db, owner_user_id=3)
+                team = await db.get(AgentTeamPreset, 1)
+                team.supervisor_actor_id = other.id
+                team.supervisor_binding_version += 1
+            else:
+                actor = await db.get(MailExternalActor, actor_id)
+                if fact == "actor_owner":
+                    actor.owner_user_id = 3
+                else:
+                    assert fact == "actor_revoked"
+                    actor.revoked_at = datetime.utcnow()
             await db.commit()
         return env.path
 
-    env.checkout.side_effect = revoke_during_checkout
-    with pytest.raises(service.SupervisorSessionError, match="^supervisor_launch_context_changed$"):
+    env.checkout.side_effect = change_during_checkout
+    try:
         await _launch(env)
-    assert env.spawner.calls == []
+    except service.SupervisorSessionError as exc:
+        assert exc.code == "supervisor_launch_context_changed" and not env.spawner.calls
+    else:
+        raise AssertionError("Changed launch context reached spawn")
+    if fact == "team_binding":
+        async with env.sessions() as db:
+            team = await db.get(AgentTeamPreset, 1)
+            owner = await db.get(MailExternalActor, team.supervisor_actor_id)
+            assert owner.owner_user_id == 3
+
+
+@pytest.mark.parametrize("fact", _AUTHORITY_CHANGES)
+@pytest.mark.asyncio
+async def test_launch_rechecks_authority_after_checkout(env, fact):
+    await _assert_changed_context_refused(env, fact)
+
+
+@pytest.mark.removal_probe
+@pytest.mark.parametrize("fact", _AUTHORITY_CHANGES)
+@pytest.mark.asyncio
+async def test_launch_detects_removed_authority_recheck(env, monkeypatch, fact):
+    if fact in {"director", "user", "scope_team"}:
+        check = "await _authorized_scope(db, principal, request)"
+        omitted = "await db.get(TeamGithubScope, request.scope_id, populate_existing=True)"
+    elif fact in {"repo_path", "repo_owner", "repo_name", "base_ref"}:
+        check, omitted = "_scope_identity(current_scope) != scope_identity", "False"
+    elif fact == "team_binding":
+        check, omitted = "team is None or team.supervisor_actor_id != actor_id", "False"
+    elif fact == "actor_owner":
+        check, omitted = "actor.owner_user_id != principal.user_id", "False"
+    else:
+        check, omitted = "actor.revoked_at is not None", "False"
+    original = service._recheck_launch_context
+    source = getsource(original)
+    assert source.count(check) == 1
+    # Compile a variant of the local test target only. The checkout on disk is untouched.
+    variant = {}
+    exec(compile(source.replace(check, omitted), getsourcefile(original), "exec"), vars(service), variant)
+    monkeypatch.setattr(service, "_recheck_launch_context", variant[original.__name__])
+    with pytest.raises(AssertionError, match="Changed launch context reached spawn"):
+        await _assert_changed_context_refused(env, fact)
+
+
+async def _assert_policy_locks(env, monkeypatch):
+    engine = env.sessions.kw["bind"].sync_engine
+    phases = {"reservation": [], "post-checkout": []}
+    phase = "reservation"
+
+    def record_sql(conn, cursor, statement, params, context, executemany):
+        normalized = " ".join(statement.upper().split())
+        if normalized.startswith(("SELECT ", "UPDATE ")):
+            phases[phase].append(normalized)
+
+    def commit(conn):
+        phases[phase].append("COMMIT")
+
+    async def checkout(scope, actor_id, *, actor_display_name):
+        nonlocal phase
+        phase = "post-checkout"
+        return env.path
+
+    original_spawn = env.spawner.spawn_session
+
+    def spawn_after_checks(*args, **kwargs):
+        phases[phase].append("SPAWN")
+        return original_spawn(*args, **kwargs)
+
+    env.checkout.side_effect = checkout
+    monkeypatch.setattr(env.spawner, "spawn_session", spawn_after_checks)
+    event.listen(engine, "before_cursor_execute", record_sql)
+    event.listen(engine, "commit", commit)
+    try:
+        await _launch(env)
+    finally:
+        event.remove(engine, "commit", commit)
+        event.remove(engine, "before_cursor_execute", record_sql)
+    for name, calls in phases.items():
+        assert calls[0].startswith("UPDATE FACTORY_USERS SET ID=FACTORY_USERS.ID"), f"{name} must lock before reads"
+        assert any(call.startswith("SELECT ") for call in calls)
+    after = phases["post-checkout"]
+    assert after.index("SPAWN") < after.index("COMMIT"), "post-checkout lock must hold through spawn"
+
+
+@pytest.mark.asyncio
+async def test_both_policy_locks_precede_the_authority_reads(env, monkeypatch):
+    await _assert_policy_locks(env, monkeypatch)
+
+
+@pytest.mark.removal_probe
+@pytest.mark.parametrize("omit, phase", [(1, "reservation"), (2, "post-checkout")])
+@pytest.mark.asyncio
+async def test_launch_detects_removed_policy_lock(env, monkeypatch, omit, phase):
+    original = service.serialize_policy_write
+    calls = 0
+
+    async def omit_one(db):
+        nonlocal calls
+        calls += 1
+        if calls != omit:
+            await original(db)
+
+    monkeypatch.setattr(service, "serialize_policy_write", omit_one)
+    with pytest.raises(AssertionError, match=f"{phase} must lock before reads"):
+        await _assert_policy_locks(env, monkeypatch)
 
 
 @pytest.mark.asyncio
 async def test_failed_launch_cannot_overwrite_a_newer_binding_version(env):
-    async def renew_binding(scope, actor_id):
+    async def renew_binding(scope, actor_id, *, actor_display_name):
         async with env.sessions() as db:
             team = await db.get(AgentTeamPreset, 1)
             assert team.supervisor_actor_id == actor_id
@@ -284,19 +415,64 @@ async def test_failed_identity_verification_kills_only_on_supervisor_server(env)
     assert env.spawner.kills == [(row.tmux_session, True)]
 
 
-@pytest.mark.asyncio
-async def test_spawn_timeout_retains_reservation(env):
-    timeout = RuntimeError("The launch result was lost")
-    timeout.__cause__ = TimeoutExpired("tmux", 10)
-    env.spawner.failure = timeout
-    with pytest.raises(service.SupervisorSessionError, match="^supervisor_launch_unconfirmed$"):
-        await _launch(env)
+async def _assert_real_spawn_failure_contract(env, monkeypatch, *, timeout):
+    calls = []
+
+    def boundary(argv, **kwargs):
+        assert argv[:3] == ["tmux", "--supervisor-server", "new-session"]
+        calls.append(argv)
+        if timeout:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 1, "", "Synthetic definite failure")
+
+    monkeypatch.setattr(spawn, "subprocess", SimpleNamespace(
+        run=boundary, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    monkeypatch.setattr(spawn, "get_provider", lambda _: SimpleNamespace(
+        id="codex-cli", display_name="Test process",
+        build_spawn_command=lambda _: ["synthetic-harness"], build_spawn_env=lambda _: {},
+    ))
+    async with env.sessions() as db:
+        with pytest.raises(service.SupervisorSessionError) as caught:
+            await service.launch(db, env.principal, env.payload, spawner=spawn)
+    code = "supervisor_launch_unconfirmed" if timeout else "supervisor_launch_failed"
+    assert caught.value.code == code, "The real spawner must preserve timeout uncertainty"
     async with env.sessions() as db:
         row = await db.scalar(select(SupervisorSession))
-        assert row.state == "starting" and row.ended_at is None
-    with pytest.raises(service.SupervisorSessionError, match="^supervisor_session_active$"):
-        await _launch(env)
-    assert len(env.spawner.calls) == 1 and not env.spawner.kills
+        team = await db.get(AgentTeamPreset, 1)
+        if timeout:
+            assert row.state == "starting" and row.ended_at is None
+            assert team.supervisor_actor_id == row.actor_id
+        else:
+            assert row.state == "failed" and row.ended_at is not None
+            assert team.supervisor_actor_id is None
+    if timeout:
+        async with env.sessions() as db:
+            with pytest.raises(service.SupervisorSessionError, match="^supervisor_session_active$"):
+                await service.launch(db, env.principal, env.payload, spawner=spawn)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+@pytest.mark.asyncio
+async def test_actual_spawn_distinguishes_timeout_from_definite_failure(env, monkeypatch, timeout):
+    await _assert_real_spawn_failure_contract(env, monkeypatch, timeout=timeout)
+
+
+@pytest.mark.removal_probe
+@pytest.mark.asyncio
+async def test_launch_detects_removed_spawner_timeout_signal(env, monkeypatch):
+    original = spawn.spawn_session
+
+    def omit_signal(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        except spawn.SpawnSessionError as exc:
+            raise spawn.SpawnSessionError(str(exc), exc.workspace_trust_changed) from exc
+
+    monkeypatch.setattr(spawn, "spawn_session", omit_signal)
+    with pytest.raises(AssertionError, match="The real spawner must preserve timeout uncertainty"):
+        await _assert_real_spawn_failure_contract(env, monkeypatch, timeout=True)
 
 
 @pytest.mark.asyncio

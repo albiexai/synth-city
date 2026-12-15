@@ -4,7 +4,6 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
-from subprocess import TimeoutExpired
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
@@ -95,7 +94,7 @@ async def _authorized_scope(db: AsyncSession, principal: Principal, request: Sup
 
 async def _reserve(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, recording_actor: dict,
-) -> tuple[SupervisorSession, TeamGithubScope, int | None]:
+) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
     team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
@@ -134,7 +133,27 @@ async def _reserve(
         )
         binding_version = applied["binding_version"]
     await db.commit()
-    return record, scope, binding_version
+    return record, scope, actor.display_name, binding_version
+
+
+def _scope_identity(scope: TeamGithubScope) -> tuple[str, str, str, str]:
+    return scope.repo_path, scope.repo_owner, scope.repo_name, scope.base_ref
+
+
+async def _recheck_launch_context(
+    db: AsyncSession, principal: Principal, request: SupervisorLaunch,
+    actor_id: int, scope_identity: tuple[str, str, str, str],
+) -> None:
+    try:
+        current_scope = await _authorized_scope(db, principal, request)
+    except SupervisorSessionError as exc:
+        raise SupervisorSessionError("supervisor_launch_context_changed") from exc
+    team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
+    actor = await db.get(MailExternalActor, actor_id, populate_existing=True)
+    if (_scope_identity(current_scope) != scope_identity
+            or team is None or team.supervisor_actor_id != actor_id
+            or actor is None or actor.owner_user_id != principal.user_id or actor.revoked_at is not None):
+        raise SupervisorSessionError("supervisor_launch_context_changed")
 
 
 async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
@@ -216,7 +235,7 @@ async def launch(
     require_user(principal)
     actor = audit.derive_actor(actor_kind="operator")
     try:
-        record, scope, version = await _reserve(db, principal, request, actor)
+        record, scope, display_name, version = await _reserve(db, principal, request, actor)
     except Exception:
         await db.rollback()
         raise
@@ -224,8 +243,10 @@ async def launch(
     session_id, name = record.id, record.tmux_session
     spawned = None
     try:
-        scope_identity = (scope.repo_path, scope.repo_owner, scope.repo_name, scope.base_ref)
-        checkout = await github_workspace_service.prepare_supervisor_checkout(scope, record.actor_id)
+        scope_identity = _scope_identity(scope)
+        checkout = await github_workspace_service.prepare_supervisor_checkout(
+            scope, record.actor_id, actor_display_name=display_name,
+        )
         trust_prepared = None
         if uses_agent_config(record.provider):
             trust_prepared = await asyncio.to_thread(
@@ -233,14 +254,7 @@ async def launch(
             )
         # Recheck the launch authority after checkout and trust setup.
         await serialize_policy_write(db)
-        current_scope = await _authorized_scope(db, principal, request)
-        team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
-        owner_actor = await db.get(MailExternalActor, record.actor_id, populate_existing=True)
-        if ((current_scope.repo_path, current_scope.repo_owner, current_scope.repo_name, current_scope.base_ref)
-                != scope_identity
-                or team.supervisor_actor_id != record.actor_id or owner_actor is None
-                or owner_actor.owner_user_id != principal.user_id or owner_actor.revoked_at is not None):
-            raise SupervisorSessionError("supervisor_launch_context_changed")
+        await _recheck_launch_context(db, principal, request, record.actor_id, scope_identity)
         options = await _launch_options(db, record, str(checkout))
         spawned = await asyncio.to_thread(
             spawner.spawn_session, record.provider, options, session_name=name, supervisor=True,
@@ -262,7 +276,7 @@ async def launch(
         if spawned is not None:
             definite = spawned.get("session_name") == name and await _cleanup_spawn(spawner, name)
         else:
-            definite = not isinstance(exc.__cause__, TimeoutExpired)
+            definite = not (isinstance(exc, spawn.SpawnSessionError) and exc.outcome_uncertain)
         code = "supervisor_launch_failed"
         if isinstance(exc, SupervisorSessionError):
             code = exc.code

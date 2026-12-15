@@ -5,13 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.services.github_workspace_service import GithubWorkspaceError, GithubWorkspaceService
+from app.models.database import GithubWorkspace
+from app.services.github_workspace_service import (
+    GithubWorkspaceConfigError, GithubWorkspaceError, GithubWorkspaceService,
+)
 
 
 def git(path, *args):
     return subprocess.check_output(
-        ["git", "-C", str(path), "-c", "user.name=Supervisor Test", "-c", "user.email=test@example.invalid",
-         "-c", "core.hooksPath=/dev/null", *args],
+        ["git", "-C", str(path), "-c", "core.hooksPath=/dev/null", *args],
         stderr=subprocess.PIPE, text=True,
     ).strip()
 
@@ -19,9 +21,14 @@ def git(path, *args):
 @pytest.fixture
 def scope(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    for role in ("AUTHOR", "COMMITTER"):
+        for field in ("NAME", "EMAIL"):
+            monkeypatch.delenv(f"GIT_{role}_{field}", raising=False)
     checkout = tmp_path / "source"
     checkout.mkdir()
     git(checkout, "init", "-b", "release")
+    git(checkout, "config", "--local", "user.name", "Clone Author")
+    git(checkout, "config", "--local", "user.email", "clone@example.invalid")
     git(checkout, "commit", "--allow-empty", "-m", "Seed")
     git(checkout, "remote", "add", "origin", "https://github.com/acme/widget.git")
     return SimpleNamespace(repo_path=str(checkout), repo_owner="acme", repo_name="widget", base_ref="release")
@@ -30,7 +37,7 @@ def scope(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_checkout_is_reusable_without_a_dispatch_helper(scope, tmp_path):
     service = GithubWorkspaceService()
-    path = await service.prepare_supervisor_checkout(scope, 7)
+    path = await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace")
     assert path == tmp_path / "supervisors" / "7"
     assert git(path, "branch", "--show-current") == "supervisor/7"
     assert git(path, "rev-parse", "HEAD") == git(scope.repo_path, "rev-parse", "release")
@@ -38,7 +45,7 @@ async def test_checkout_is_reusable_without_a_dispatch_helper(scope, tmp_path):
         git(path, "config", "--get-regexp", r"^credential(\..*)?\.helper$")
     assert raised.value.returncode == 1
     (path / "local-note").write_text("Keep local changes")
-    assert await service.prepare_supervisor_checkout(scope, 7) == path
+    assert await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace") == path
     assert (path / "local-note").read_text() == "Keep local changes"
 
 
@@ -52,7 +59,7 @@ async def test_checkout_refuses_mismatches(scope, tmp_path, mismatch):
         git(path, "init", "-b", "supervisor/7")
         git(path, "remote", "add", "origin", "https://github.com/acme/widget.git")
     else:
-        path = await service.prepare_supervisor_checkout(scope, 7)
+        path = await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace")
         if mismatch == "fetch_remote":
             git(path, "remote", "set-url", "origin", "https://github.com/acme/other.git")
         if mismatch == "push_remote":
@@ -63,7 +70,7 @@ async def test_checkout_refuses_mismatches(scope, tmp_path, mismatch):
             git(path, "config", "extensions.worktreeConfig", "true")
             git(path, "config", "--worktree", "credential.https://github.com.helper", "!git_credential_helper.py")
     with pytest.raises(GithubWorkspaceError) as raised:
-        await service.prepare_supervisor_checkout(scope, 7)
+        await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace")
     assert raised.value.block_code == "supervisor_checkout_mismatch"
 
 
@@ -73,6 +80,58 @@ async def test_checkout_refuses_a_symbolic_workspace_root(scope, tmp_path):
     elsewhere.mkdir()
     (tmp_path / "supervisors").symlink_to(elsewhere, target_is_directory=True)
     with pytest.raises(GithubWorkspaceError) as raised:
-        await GithubWorkspaceService().prepare_supervisor_checkout(scope, 7)
+        await GithubWorkspaceService().prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace")
     assert raised.value.block_code == "supervisor_checkout_mismatch"
     assert list(elsewhere.iterdir()) == []
+
+
+async def _commit_as_supervisor(service, scope):
+    path = await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace")
+    git(path, "commit", "--allow-empty", "-m", "Supervisor fixture")
+    name = "Synth City Supervisor Ada Lovelace"
+    email = "ada-lovelace+actor7@synth-city.local"
+    assert git(path, "log", "-1", "--format=%an|%ae|%cn|%ce") == f"{name}|{email}|{name}|{email}", (
+        "The worktree commit must use the managed author and committer identity"
+    )
+    return path
+
+
+@pytest.mark.asyncio
+async def test_checkout_commit_and_managed_config_removal(scope):
+    service = GithubWorkspaceService()
+    path = await _commit_as_supervisor(service, scope)
+    assert git(scope.repo_path, "config", "--local", "user.name") == "Clone Author"
+    assert git(scope.repo_path, "config", "--local", "user.email") == "clone@example.invalid"
+    await service.remove_managed_worktree_config(GithubWorkspace(path=str(path), kind="worktree"))
+    assert git(path, "config", "user.name") == "Clone Author"
+    assert git(path, "config", "user.email") == "clone@example.invalid"
+
+
+@pytest.mark.asyncio
+async def test_failed_identity_update_restores_both_worktree_values(scope):
+    service = GithubWorkspaceService()
+    path = await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace")
+    run_git = service._runner
+
+    async def fail_email_write(args):
+        if args[4:6] == ["--replace-all", "user.email"]:
+            return 1, "fixture write failure"
+        return await run_git(args)
+
+    service._runner = fail_email_write
+    with pytest.raises(GithubWorkspaceConfigError, match="fixture write failure"):
+        await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Changed Author")
+    assert git(path, "config", "--worktree", "user.name") == "Synth City Supervisor Ada Lovelace"
+    assert git(path, "config", "--worktree", "user.email") == "ada-lovelace+actor7@synth-city.local"
+
+
+@pytest.mark.removal_probe
+@pytest.mark.asyncio
+async def test_commit_detects_missing_supervisor_identity(scope, monkeypatch):
+    async def omit_identity(*args):
+        return None
+
+    service = GithubWorkspaceService()
+    monkeypatch.setattr(service, "_configure_supervisor_identity", omit_identity)
+    with pytest.raises(AssertionError, match="worktree commit must use the managed author"):
+        await _commit_as_supervisor(service, scope)
