@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.models.database import (
     AgentTeamLaunch,
     AgentTeamSlot,
@@ -1229,7 +1230,7 @@ async def test_a_stored_v3_snapshot_without_the_section_reads_back_unchanged(db,
     db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v3",
                             payload=old, created_by="operator"))
     await db.commit()
-    frozen = await snapshots.freeze(db, campaign, FakeGithub(), actor=OPERATOR)
+    frozen = await freeze_snapshot(db, campaign, FakeGithub(), actor=OPERATOR)
     assert (frozen.time_went, frozen.bottlenecks, frozen.calculation_version) == (None, None, "campaign-snapshot-v3")
     assert (await snapshots.latest(db, campaign.id)).payload == old
 
@@ -1239,7 +1240,7 @@ async def test_a_new_freeze_stores_the_current_version_with_both_sections(db, wo
     await _build(db, world, [10, 11, 12])
     campaign = await campaigns.current(db, world.team)
     labelled = [_issue("a1", number, state="closed") for number in (10, 11, 12)]
-    frozen = await snapshots.freeze(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR, as_of=AS_OF)
+    frozen = await freeze_snapshot(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR, as_of=AS_OF)
     stored = await snapshots.latest(db, campaign.id)
     assert (stored.calculation_version, frozen.calculation_version) == (snapshots.CALCULATION_VERSION,) * 2
     assert stored.payload["time_went"]["total_seconds"] == 265 * MIN

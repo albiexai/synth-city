@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 
+from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.api.v1 import campaigns as campaigns_api
 from app.api.v1 import factory as factory_api
 from app.config import settings
@@ -201,7 +202,7 @@ async def test_recompute_uses_version_ones_cutoff_after_finish(db, world, client
     monkeypatch.setattr(campaigns_api, "github_client", github)
     await _deliver(db, world.items[("a1", 1)], CUTOFF - timedelta(hours=1))
     actor = {"actor_kind": "operator"}
-    first = await snapshots.freeze(db, campaign, github, actor=actor, as_of=CUTOFF)
+    first = await freeze_snapshot(db, campaign, github, actor=actor, as_of=CUTOFF)
     assert first.item_time.items == 1
     original = first.model_dump(mode="json")
 

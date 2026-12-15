@@ -805,45 +805,45 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
 
 # Each row: (the correction's inputs, the expected wait facts); verbatim from the former parametrize list.
 DECISION_ROWS = [
-    ({}, WaitFacts("continuation", "approved", "small")),  # two paths added to the approved set
-    ({"kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small")),
-    ({"allowed": ("a.py", "b.py", "c.py", "d.py")}, WaitFacts("continuation", "approved", "other")),  # three added
-    ({"base": ()}, WaitFacts("continuation", "approved", "unknown")),  # the path baseline isn't recorded
-    ({"revision": False}, WaitFacts("continuation", "approved", "unknown")),
-    ({"verdicts": ()}, WaitFacts("continuation", "approved", "other")),  # no review before it: not a correction
-    ({"verdicts": (("changes_required", 20), ("accepted", 30))}, WaitFacts("continuation", "approved", "other")),
-    ({"kind": "initial_plan"}, WaitFacts("initial_plan", "approved", "other")),
+    ({}, WaitFacts("continuation", "small")),  # two paths added to the approved set
+    ({"kind": "scope_amendment"}, WaitFacts("scope_amendment", "small")),
+    ({"allowed": ("a.py", "b.py", "c.py", "d.py")}, WaitFacts("continuation", "other")),  # three added
+    ({"base": ()}, WaitFacts("continuation", "unknown")),  # the path baseline isn't recorded
+    ({"revision": False}, WaitFacts("continuation", "unknown")),
+    ({"verdicts": ()}, WaitFacts("continuation", "other")),  # no review before it: not a correction
+    ({"verdicts": (("changes_required", 20), ("accepted", 30))}, WaitFacts("continuation", "other")),
+    ({"kind": "initial_plan"}, WaitFacts("initial_plan", "other")),
     # V1 review 523: only a path set approved as of the observation counts
-    ({"status": "pending", "decided": None}, WaitFacts("continuation", "approved", "unknown")),
-    ({"status": "rejected"}, WaitFacts("continuation", "approved", "other")),  # no approved path set
-    ({"path_set_approved": None}, WaitFacts("continuation", "approved", "unknown")),
+    ({"status": "pending", "decided": None}, WaitFacts("continuation", "unknown")),
+    ({"status": "rejected"}, WaitFacts("continuation", "other")),  # no approved path set
+    ({"path_set_approved": None}, WaitFacts("continuation", "unknown")),
     # the ordinary continuation's baseline is the attempt's preceding approved revision
     ({"base": (), "earlier": ((1, ("a.py",)),), "allowed": ("a.py", "b.py")},
-     WaitFacts("continuation", "approved", "small")),
+     WaitFacts("continuation", "small")),
     ({"base": (), "earlier": ((1, ("a.py",)),), "allowed": ("a.py", "b.py", "c.py", "d.py")},
-     WaitFacts("continuation", "approved", "other")),
-    ({"base": (), "earlier": ((0, ("x.py",)), (1, ("a.py",)))}, WaitFacts("continuation", "approved", "small")),
-    ({"base": (), "earlier": ((1, ()),)}, WaitFacts("continuation", "approved", "unknown")),  # no recorded paths
-    ({"base": (), "earlier": ((1, ("a.py",), "nonce-b"),)}, WaitFacts("continuation", "approved", "unknown")),
-    ({"base": (), "earlier": ((1, ("a.py",), "nonce-a", False),)}, WaitFacts("continuation", "approved", "unknown")),
-    ({"path_set_approved": 130}, WaitFacts("continuation", "approved", "unknown")),  # after the observation at 120
+     WaitFacts("continuation", "other")),
+    ({"base": (), "earlier": ((0, ("x.py",)), (1, ("a.py",)))}, WaitFacts("continuation", "small")),
+    ({"base": (), "earlier": ((1, ()),)}, WaitFacts("continuation", "unknown")),  # no recorded paths
+    ({"base": (), "earlier": ((1, ("a.py",), "nonce-b"),)}, WaitFacts("continuation", "unknown")),
+    ({"base": (), "earlier": ((1, ("a.py",), "nonce-a", False),)}, WaitFacts("continuation", "unknown")),
+    ({"path_set_approved": 130}, WaitFacts("continuation", "unknown")),  # after the observation at 120
     # V1 review 527: the first ordinary continuation's baseline is the attempt's approved initial plan
     ({"base": (), "allowed": ("a.py", "b.py"), "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "valid")},
-     WaitFacts("continuation", "approved", "small")),
+     WaitFacts("continuation", "small")),
     ({"base": (), "allowed": ("a.py", "b.py", "c.py", "d.py"),
-      "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "valid")}, WaitFacts("continuation", "approved", "other")),
+      "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "valid")}, WaitFacts("continuation", "other")),
     # V1 review 530: a message the approval service's matcher rejects is not the plan's verified path authority
     ({"base": (), "allowed": ("a.py", "b.py"), "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "incomplete")},
-     WaitFacts("continuation", "approved", "unknown")),
+     WaitFacts("continuation", "unknown")),
     ({"base": (), "allowed": ("a.py", "b.py"), "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "other_key")},
-     WaitFacts("continuation", "approved", "unknown")),  # another request's delivery
+     WaitFacts("continuation", "unknown")),  # another request's delivery
     ({"base": (), "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, None)},
-     WaitFacts("continuation", "approved", "unknown")),  # no message
-    ({"base": (), "initial_plan": ("approved", None, "valid")}, WaitFacts("continuation", "approved", "unknown")),
+     WaitFacts("continuation", "unknown")),  # no message
+    ({"base": (), "initial_plan": ("approved", None, "valid")}, WaitFacts("continuation", "unknown")),
     ({"base": (), "initial_plan": ("rejected", {"allowed_paths": ["a.py"]}, "valid")},
-     WaitFacts("continuation", "approved", "unknown")),
+     WaitFacts("continuation", "unknown")),
     # the wait-start event's recorded kind is kept: the amendment writer stores a continuation request
-    ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small")),
+    ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "small")),
 ]
 
 # A row shares a collected case only with rows of the same expected class from the same source.
@@ -892,18 +892,18 @@ async def _case_a_decision_wait_carries_its_request_kind_outcome_and_correction_
 
 
 def test_a_wait_without_a_recorded_request_is_of_unknown_kind():
-    assert _wait_facts(None, None, "approved", [], {}, _at(120)) == WaitFacts(None, "approved", "unknown")
+    assert _wait_facts(None, None, [], {}, _at(120)) == WaitFacts(None, "unknown")
 
 
 # Each row: (the request's final status, the read's as_of, the expected wait facts); verbatim from the former
 # parametrize list.
 HISTORICAL_ROWS = [
-    ("approved", 45, WaitFacts("continuation", None, "unknown")),  # neither the decision nor the outcome is known yet
-    ("approved", 60, WaitFacts("continuation", "approved", "small")),
-    ("rejected", 45, WaitFacts("continuation", None, "unknown")),  # V1 review 527: a later rejection isn't known yet
-    ("rejected", 60, WaitFacts("continuation", "approved", "other")),
-    ("superseded", 45, WaitFacts("continuation", None, "unknown")),  # nor a later withdrawal
-    ("superseded", 60, WaitFacts("continuation", "approved", "other")),
+    ("approved", 45, WaitFacts("continuation", "unknown")),  # the decision is not known yet
+    ("approved", 60, WaitFacts("continuation", "small")),
+    ("rejected", 45, WaitFacts("continuation", "unknown")),  # V1 review 527: a later rejection isn't known yet
+    ("rejected", 60, WaitFacts("continuation", "other")),
+    ("superseded", 45, WaitFacts("continuation", "unknown")),  # nor a later withdrawal
+    ("superseded", 60, WaitFacts("continuation", "other")),
 ]
 
 HISTORICAL_GROUPS = {
@@ -944,7 +944,7 @@ async def test_an_unended_decision_wait_has_no_outcome(db):
                 after={"awaited_role": "leader"})
     (attempt,) = (await _collect(db, team)).attempts
     (wait,) = [i for i in attempt.intervals if i.stage == "decision"]
-    assert wait.wait == WaitFacts("initial_plan", None, "other")
+    assert wait.wait == WaitFacts("initial_plan", "other")
 
 
 # #1497: when the effort limit or ceiling was reached, and the attempt's recorded factory-caused spans

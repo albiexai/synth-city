@@ -30,11 +30,9 @@ class AttemptWindow:
 
 @dataclass(frozen=True)
 class WaitFacts:
-    """#1496: a decision wait's request kind and outcome as recorded, and its correction class: ``small`` (a
-    correction batch adding 2 or fewer paths), ``other``, or ``unknown`` when its kind or path baseline isn't
-    recorded."""
+    """#1496: a decision wait's request kind as recorded, and its correction class: ``small`` (a correction batch
+    adding 2 or fewer paths), ``other``, or ``unknown`` when its kind or path baseline isn't recorded."""
     request_kind: str | None
-    outcome: str | None
     correction: str
 
 

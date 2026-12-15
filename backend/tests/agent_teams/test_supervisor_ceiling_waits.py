@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import OperationalError
 
+from tests.agent_teams.open_waits import unended_decision_waits
 from app.api.v1 import agent_teams
 from app.models.database import AgentTeamLaunch, FactoryAuditEvent, GithubWorkItem, MailMessage, TeamGithubScope
 from app.models.schemas import TeamGithubScopeUpdate
@@ -110,7 +111,7 @@ async def test_the_notice_is_no_mail_wait_and_the_leaders_effort_wait_stays_its_
     mail = await _events(fx, (waits.MAIL_STARTED, waits.EFFORT_STARTED))
     assert mail == []  # #1240: the notice has no request_status, so it is counted once, here
     async with fx.maker() as session:
-        (wait,) = [w for w in await waits.unended_decision_waits(session, now=T0) if w.wait_kind == "ceiling"]
+        (wait,) = [w for w in await unended_decision_waits(session, now=T0) if w.wait_kind == "ceiling"]
     (notice,) = await _ceiling_notices(fx)
     assert (wait.request_id, wait.awaited_actor_id, wait.state) == (notice.id, 6, "open")
 
@@ -121,7 +122,7 @@ async def test_an_unanswered_wait_stays_open_with_its_age(fx):
     (notice,) = await _ceiling_notices(fx)
     later = notice.created_at + timedelta(minutes=40)
     async with fx.maker() as session:
-        (wait,) = [w for w in await waits.unended_decision_waits(session, now=later) if w.wait_kind == "ceiling"]
+        (wait,) = [w for w in await unended_decision_waits(session, now=later) if w.wait_kind == "ceiling"]
     assert (wait.state, wait.age_seconds, wait.request_kind, wait.owner_member_id) == (
         "open", 40 * 60, "effort_ceiling", fx.leader)
 
@@ -132,7 +133,7 @@ async def test_a_deleted_item_makes_its_wait_unknown(fx):
     async with fx.maker() as session:
         await session.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": fx.item_id})
         await session.commit()
-        (wait,) = [w for w in await waits.unended_decision_waits(session, now=T0) if w.wait_kind == "ceiling"]
+        (wait,) = [w for w in await unended_decision_waits(session, now=T0) if w.wait_kind == "ceiling"]
     assert (wait.state, wait.age_seconds, wait.reason) == ("unknown", None, "work item deleted")
 
 

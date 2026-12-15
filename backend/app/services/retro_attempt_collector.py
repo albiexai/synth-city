@@ -172,13 +172,7 @@ def _ends(events) -> dict[str, datetime]:
     return ends
 
 
-def _outcomes(events, as_of: datetime) -> dict[str, str]:
-    """Each wait's recorded outcome, by its end event's operation, as known at ``as_of`` (V1 review 523)."""
-    return {event.operation_id: (event.after_values or {}).get("wait_outcome") for event in events
-            if event.event_kind.endswith("_wait_ended") and event.operation_id and _when(event) <= as_of}
-
-
-def _wait_facts(request, recorded_kind: str | None, outcome: str | None, reviews: list, revisions: dict,
+def _wait_facts(request, recorded_kind: str | None, reviews: list, revisions: dict,
                 as_of: datetime, initial_plans: list | None = None) -> WaitFacts:
     """#1496: a correction batch is a continuation or scope amendment whose item's latest exact-head or revision
     verdict before it required changes. It is small when its path set, approved at ``as_of``, adds 2 or fewer paths
@@ -187,23 +181,23 @@ def _wait_facts(request, recorded_kind: str | None, outcome: str | None, reviews
     established at ``as_of`` is ``unknown``; one rejected or withdrawn has no approved path set (V1 review 523)."""
     kind = recorded_kind or (request.request_kind if request is not None else None)
     if request is None or not kind:
-        return WaitFacts(None, outcome, "unknown")
+        return WaitFacts(None, "unknown")
     created = _naive(request.created_at)
     before = sorted((_naive(r.created_at), r.id, r.verdict) for r in reviews if _naive(r.created_at) < created)
     if kind not in CORRECTION_KINDS or not before or before[-1][2] != "changes_required":
-        return WaitFacts(kind, outcome, "other")
+        return WaitFacts(kind, "other")
     if request.decided_at is None or _naive(request.decided_at) > as_of:  # whatever it became later (V1 review 527)
-        return WaitFacts(kind, outcome, "unknown")
+        return WaitFacts(kind, "unknown")
     if request.status != "approved":
-        return WaitFacts(kind, outcome, "other")
+        return WaitFacts(kind, "other")
     revision = revisions.get(request.scope_revision_id)
     if revision is None or revision.approved_at is None or _naive(revision.approved_at) > as_of:
-        return WaitFacts(kind, outcome, "unknown")
+        return WaitFacts(kind, "unknown")
     base = _approved_baseline(revision, revisions.values(), as_of, initial_plans or [])
     if base is None:
-        return WaitFacts(kind, outcome, "unknown")
+        return WaitFacts(kind, "unknown")
     added = set(revision.allowed_paths or ()) - base
-    return WaitFacts(kind, outcome, "small" if len(added) <= SMALL_CORRECTION_PATHS else "other")
+    return WaitFacts(kind, "small" if len(added) <= SMALL_CORRECTION_PATHS else "other")
 
 
 def _approved_baseline(revision, revisions, as_of: datetime, initial_plans: list) -> set[str] | None:
@@ -539,7 +533,7 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
 
     # Waiting on someone, by who had to answer
     by_request = {r.id: r for r in requests}
-    ends, outcomes = _ends(events), _outcomes(events, period[1])
+    ends = _ends(events)
     initial_plans = await _initial_plans(db, requests)
     all_reviews = [*reviews, *verdicts]  # both kinds of exact-head verdict, whatever attempt they belong to
     for start in (e for e in events if e.event_kind in {f"{f}_wait_started" for f in ITEM_WAITS}):
@@ -563,8 +557,7 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
         else:
             facts = None
             if family == "decision":
-                op = (start.operation_id or "").replace("decision_wait_started", "decision_wait_ended", 1)
-                facts = _wait_facts(by_request.get(start.request_id), values.get("request_kind"), outcomes.get(op),
+                facts = _wait_facts(by_request.get(start.request_id), values.get("request_kind"),
                                     all_reviews, revisions_by_id, period[1], initial_plans)
             _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end, facts)
     await _factory_spans(db, item, attempts, events, as_of, ends=ends, repository=repository, rollbacks=rollbacks)

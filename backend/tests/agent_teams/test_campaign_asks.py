@@ -16,6 +16,7 @@ import pytest_asyncio
 from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
@@ -94,7 +95,6 @@ async def team(db, world):  # noqa: F811
 
 
 async def _ask(db, team, role="leader", member=None, client=None, **kwargs):
-    kwargs.setdefault("actor", OPERATOR)
     return await asks.create_ask(db, team.campaign, role=role, member_id=member.id if member else None,
                                  client=client or _client(), **kwargs)
 
@@ -179,7 +179,7 @@ async def test_a_live_verifier_ask_needs_the_warning_acknowledged(db, team):
 
 @pytest.mark.invariant
 async def test_a_frozen_campaign_needs_no_verifier_warning_and_pins_its_final_version(db, team):
-    frozen = await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
+    frozen = await freeze_snapshot(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
     assert frozen is not None
     view = await _ask(db, team, "verifier", team.v1)
     final = await snapshots.latest(db, team.campaign.id)
@@ -268,8 +268,7 @@ async def test_two_concurrent_callers_for_one_agent_get_one_request_and_one_conf
         async with maker() as session:
             campaign = await campaigns.current(session, team.world.team)
             try:
-                return await asks.create_ask(session, campaign, role="leader", member_id=None, client=_client(),
-                                             actor=OPERATOR)
+                return await asks.create_ask(session, campaign, role="leader", member_id=None, client=_client())
             except asks.AskError as error:
                 return error
 
@@ -290,8 +289,7 @@ async def test_a_reply_racing_a_second_ask_cannot_open_two(db, team):
         async with maker() as session:
             campaign = await campaigns.current(session, team.world.team)
             try:
-                return await asks.create_ask(session, campaign, role="leader", member_id=None, client=_client(),
-                                             actor=OPERATOR)
+                return await asks.create_ask(session, campaign, role="leader", member_id=None, client=_client())
             except asks.AskError as error:
                 return error
 
@@ -334,10 +332,10 @@ async def test_ask_rows_do_not_change_latest_freeze_or_recompute(db, team):
     with pytest.raises(campaigns.CampaignError) as error:
         await snapshots.recompute(db, team.campaign, _client(), actor=OPERATOR)
     assert error.value.code == "campaign_snapshot_not_frozen"
-    await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
+    await freeze_snapshot(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
     final = await snapshots.latest(db, team.campaign.id)
     assert (final.version, final.purpose) == (1, "final")
-    again = await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM)  # idempotent
+    again = await freeze_snapshot(db, team.campaign, _client(), actor=SYSTEM)  # idempotent
     assert again is not None and (await db.scalar(select(func.count()).select_from(CampaignSnapshot).where(
         CampaignSnapshot.purpose == "final"))) == 1
     await snapshots.recompute(db, team.campaign, _client(), actor=OPERATOR, as_of=T0 + timedelta(days=11))
@@ -352,7 +350,7 @@ async def test_concurrent_freezes_with_ask_rows_present_store_one_final_version(
     async def freeze():
         async with maker() as session:
             campaign = await campaigns.current(session, team.world.team)
-            return await snapshots.freeze(session, campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
+            return await freeze_snapshot(session, campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
 
     await asyncio.gather(freeze(), freeze())
     assert (await db.scalar(select(func.count()).select_from(CampaignSnapshot).where(
@@ -382,7 +380,7 @@ async def test_an_ask_is_current_until_the_records_change_then_stale_by_version_
 
 @pytest.mark.invariant
 async def test_a_new_frozen_version_is_stale_and_metrics_unchanged_is_detail_only(db, team):
-    await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
+    await freeze_snapshot(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
     await _ask(db, team)
     await snapshots.recompute(db, team.campaign, _client(), actor=OPERATOR, as_of=CUTOFF, observed_at=CUTOFF)
     same = (await _list(db, team))[0]
@@ -568,7 +566,7 @@ async def test_a_snapshot_counts_the_changes_required_verdicts_of_its_attempts(d
 
 @pytest.mark.invariant
 async def test_metrics_unchanged_compares_the_repository_counts_too(db, team):
-    await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
+    await freeze_snapshot(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
     await _ask(db, team)
     moved = FakeGithub(labelled={"a1": [_issue("a1", 2, state="closed")],
                                  "a2": [_issue("a2", 3, state="closed"), _issue("a2", 1)]})
@@ -729,7 +727,7 @@ async def test_a_freeze_with_no_new_record_leaves_the_measurements_unchanged_but
     view = await _ask(db, team)
     asked = await db.get(CampaignSnapshot, view.referenced_version_id)
     later = datetime.fromisoformat(asked.payload["as_of"]) + timedelta(seconds=1)
-    await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=later)
+    await freeze_snapshot(db, team.campaign, _client(), actor=SYSTEM, as_of=later)
     listed = (await _list(db, team))[0]
     assert (listed.stale, listed.version_changed, listed.metrics_unchanged) == (True, True, True)
 
@@ -816,7 +814,7 @@ async def test_two_versions_one_second_apart_stay_unchanged_whenever_the_check_r
     db.add(GithubRateLimitHistoryCoverage(id=1, started_at=CUTOFF + timedelta(days=5)))
     db.add(GithubCheckRunHistoryCoverage(id=1, started_at=first + timedelta(seconds=offset)))
     await db.commit()
-    await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=first)
+    await freeze_snapshot(db, team.campaign, _client(), actor=SYSTEM, as_of=first)
     await _ask(db, team)
     await snapshots.recompute(db, team.campaign, _client(), actor=OPERATOR, as_of=second, observed_at=second)
     listed = (await _list(db, team))[0]
@@ -842,7 +840,7 @@ async def test_build_snapshot_gives_the_builder_a_membership_only_when_it_was_gi
 
 @pytest.mark.invariant
 async def test_a_recompute_whose_observation_is_later_than_the_cutoff_leaves_the_membership_unknown(db, team):
-    await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=CUTOFF)
+    await freeze_snapshot(db, team.campaign, _client(), actor=SYSTEM, as_of=CUTOFF)
     await snapshots.recompute(db, team.campaign, _client(), actor=OPERATOR, as_of=CUTOFF,
                               observed_at=CUTOFF + timedelta(days=3))
     final = await snapshots.latest(db, team.campaign.id)

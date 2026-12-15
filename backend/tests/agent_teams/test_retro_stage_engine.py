@@ -193,7 +193,7 @@ def test_the_exact_total_keeps_recorded_microseconds():
 
 # Wait classes (#1496): a decision wait's correction class is credited exactly
 def test_overlapping_waits_share_their_stage_credit_exactly_by_class():
-    small, other = WaitFacts("continuation", "approved", "small"), WaitFacts("initial_plan", "approved", "other")
+    small, other = WaitFacts("continuation", "small"), WaitFacts("initial_plan", "other")
     result = breakdown(_window(20), [
         StageInterval("waiting", "decision", "leader", _at(0), _at(10), wait=small),
         StageInterval("waiting", "decision", "leader", _at(5), _at(15), wait=other),

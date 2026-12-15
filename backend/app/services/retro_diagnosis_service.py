@@ -73,7 +73,6 @@ class _Rule:
     lever: Lever
     lever_name: str
     stages: frozenset[str]
-    pending: str | None = None  # the issue that implements it
 
 
 @dataclass(frozen=True)
@@ -149,8 +148,6 @@ def _evaluate(rule: _Rule, stage: BottleneckStage, window: Window, campaign: _Ca
         return RuleOutcome(rule=rule.rule, condition=rule.condition, state=state, lever=rule.lever,
                            lever_name=rule.lever_name, evidence=list(evidence), reason=reason)
 
-    if rule.pending is not None:
-        return outcome("not_evaluable", reason=f"rule_pending:{rule.pending}")
     if window != "whole_campaign":
         return outcome("not_evaluable", reason="evidence_whole_campaign_only")  # the CI and item time are the campaign's
     if rule.rule == "required_check_dominates":

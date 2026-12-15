@@ -8,6 +8,7 @@ import httpx
 import pytest
 from sqlalchemy import select, text
 
+from tests.agent_teams.open_waits import unended_decision_waits
 from app.api.v1 import agent_mail
 from app.config import settings
 from app.database import get_db
@@ -236,8 +237,8 @@ async def test_a_never_answered_request_stays_open_with_its_age(db):
     _item, members, request = await _initial(db)
     now = request.created_at + timedelta(hours=2)
     (start,) = await _events(db)
-    (wait,) = await waits.unended_decision_waits(db, now=now, team_context_key=start.team_context_key)
-    assert await waits.unended_decision_waits(db, now=now, team_context_key="team:other") == []
+    (wait,) = await unended_decision_waits(db, now=now, team_context_key=start.team_context_key)
+    assert await unended_decision_waits(db, now=now, team_context_key="team:other") == []
     assert (wait.request_id, wait.state, wait.age_seconds) == (request.id, "open", 7200.0)
     assert (wait.owner_member_id, wait.awaited_member_id) == (members[1].id, members[0].id)
 
@@ -246,7 +247,7 @@ async def test_a_deleted_work_item_makes_its_wait_unknown_not_open(db):
     item, _members, request = await _initial(db)
     await db.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": item.id})
     await db.commit()
-    (wait,) = await waits.unended_decision_waits(db, now=datetime.utcnow())
+    (wait,) = await unended_decision_waits(db, now=datetime.utcnow())
     assert (wait.state, wait.age_seconds, wait.reason) == ("unknown", None, "work item deleted")
 
 
@@ -255,7 +256,7 @@ async def test_an_ended_wait_is_not_listed(db, monkeypatch):
     item, members, request = await _initial(db, delivered=True)
     await github_approval_service.decide(db, item, authenticated_leader_member_id=members[0].id,
                                          decision="approved", reason="ok", request_id=request.id)
-    assert await waits.unended_decision_waits(db, now=datetime.utcnow()) == []
+    assert await unended_decision_waits(db, now=datetime.utcnow()) == []
 
 
 @pytest.mark.invariant
@@ -290,7 +291,7 @@ async def test_a_request_reusing_a_deleted_items_id_does_not_end_the_old_wait(db
     await db.commit()
     assert await github_approval_service.expire_continuation_if_needed(db, amendment, revision) == "expired_pending"
     assert await _events(db, waits.ENDED) == []
-    (wait,) = await waits.unended_decision_waits(db, now=datetime.utcnow())
+    (wait,) = await unended_decision_waits(db, now=datetime.utcnow())
     assert (wait.request_id, wait.state, wait.reason) == (request.id, "unknown", "work item deleted")
 
 
@@ -358,5 +359,5 @@ async def test_a_request_id_reused_by_a_later_item_is_another_wait(db):
     assert reused.id == request.id  # SQLite reuses the freed id
     starts = await _events(db, waits.STARTED)
     assert len(starts) == 2 and starts[0].item_context_key != starts[1].item_context_key
-    (wait,) = [w for w in await waits.unended_decision_waits(db, now=datetime.utcnow()) if w.state == "open"]
+    (wait,) = [w for w in await unended_decision_waits(db, now=datetime.utcnow()) if w.state == "open"]
     assert wait.request_id == reused.id

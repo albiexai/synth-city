@@ -40,10 +40,9 @@ async def create_campaign_ask(campaign_id: int, request: CampaignAskCreate,
                               context: dict = Depends(operator_write_context), db: AsyncSession = Depends(get_db)):
     """Freeze the numbers into a version and send the role's question, with the Director's optional one, by Mail."""
     campaign = await _campaign(db, campaign_id)
-    actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
     try:
         return await asks.create_ask(
-            db, campaign, role=request.role, member_id=request.member_id, client=github_client, actor=actor,
+            db, campaign, role=request.role, member_id=request.member_id, client=github_client,
             director_question=request.director_question,
             acknowledge_verifier_warning=request.acknowledge_verifier_warning)
     except asks.AskError as error:
