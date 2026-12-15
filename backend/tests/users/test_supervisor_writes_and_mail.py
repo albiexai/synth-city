@@ -8,18 +8,18 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from fastapi import Response, routing
-from sqlalchemy import select
+from sqlalchemy import literal, select
 
-from app.api.v1 import agent_teams, deps
+from app.api.v1 import agent_teams, deps, factory_maintenance, mobile_session_authority
 from app.api.v1.route_authority import ROUTE_AUTHORITY
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, Campaign, CampaignPaceRequest, CampaignSnapshot, FactoryAuditEvent,
-    FactoryUser, GithubWorkItem, MailMessage, SupervisorSession, TeamDirector, TeamGithubScope,
+    FactoryUser, GithubWorkItem, MailExternalActor, MailMessage, SupervisorSession, TeamDirector, TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
 from app.services import github_accepted_delivery_service as delivery
 from app.services import github_issue_difficulty_service as difficulty
-from app.services import supervisor_caller as caller
+from app.services import supervisor_caller as caller, supervisor_ownership
 from app.services.agent_mail_service import agent_mail_service
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.principal import current_principal
@@ -28,19 +28,23 @@ from tests.agent_teams.test_campaign_pace_summary import _payload, _submission
 from tests.agent_teams.test_end_stopped_work_item import _body
 from tests.agent_teams.test_scope_amendments import green_runs
 from tests.factory.test_factory_context_keys import add_team
+from tests.users.test_mobile_sessions import mobile_config as mobile_config
 from tests.users.test_supervisor_caller import API, HEADERS, MAIL, client, signin_config, supervisor, user_store
+from tests.users.test_user_sessions import issue_session
 from tests.users.test_users_api import refusal
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 TEAMS = API + "/agent-teams"
 HEAD = "a" * 40
 CLOCK = datetime.now(timezone.utc).replace(tzinfo=None)
+PAUSE = {"paused": True, "reason": "Fixture pause."}
+MAIL_SESSION_HEADER = "X-Synth-City-Session-Token"
 WRITES = (
     ("POST", "/presets/{preset_id}/work-items/{item_id}/end-stopped", _body(51, "deferred")),
     ("PUT", "/github-scopes/{scope_id}/work-items/{work_item_id}/disposition",
      {"kind": "waiting", "dependency_issue_number": 2, "reason": "Await a fixture dependency."}),
     ("POST", "/github-work-items/{work_item_id}/retry", None),
-    ("PUT", "/presets/{preset_id}/dispatch-pause", {"paused": True, "reason": "Fixture pause."}),
+    ("PUT", "/presets/{preset_id}/dispatch-pause", PAUSE),
     ("POST", "/campaigns/{campaign_id}/snapshot/recompute", None),
     ("POST", "/presets/{preset_id}/work-items/{item_id}/recovery-merge",
      {"expected_head_sha": HEAD, "reason": "Recover the fixture's accepted head."}),
@@ -125,10 +129,7 @@ async def test_dispatch_pause_is_audited_as_the_delegated_user(client, user_stor
         assert event.actor_user_id == 31 and event.context_snapshot["external_actor_id"] == 41
 
 
-@pytest.mark.parametrize("merge_policy", ["human", "auto"])
-async def test_recovery_merge_refuses_human_policy_or_session_stopped_during_checks(
-    client, teams, user_store, monkeypatch, merge_policy,
-):
+async def recovery_merge_after_authority_change(client, user_store, monkeypatch, merge_policy, change):
     async with user_store.begin() as db:
         item = await db.get(GithubWorkItem, 51)
         item.dispatch_status = "escalated"
@@ -140,16 +141,25 @@ async def test_recovery_merge_refuses_human_policy_or_session_stopped_during_che
         item.delivery_policy = {"required_checks": [{"name": "required", "app_slug": "github-actions"}]}
         (await db.get(TeamGithubScope, 21)).merge_policy = merge_policy
 
-    async def stop_during_checks(*args):
+    changes = {
+        "stopped": (SupervisorSession, 101, {"state": "stopped", "ended_at": CLOCK}),
+        "demoted": (FactoryUser, 31, {"role": "member"}),
+        "unbound": (AgentTeamPreset, 11, {"supervisor_actor_id": None}),
+    }
+
+    async def observe_checks(*_args):
+        model, key, values = changes[change]
         async with user_store.begin() as db:
-            session = await db.get(SupervisorSession, 101)
-            session.state = "stopped"
-            session.ended_at = CLOCK
+            row = await db.get(model, key)
+            for name, value in values.items():
+                setattr(row, name, value)
         return green_runs(HEAD, ["required"])
 
-    checks = AsyncMock(side_effect=stop_during_checks)
-    github = SimpleNamespace(get_combined_status_for_ref=AsyncMock(return_value={"state": "success", "statuses": []}),
-                             merge_pull=AsyncMock(side_effect=AssertionError("Fixture merge must never be reached")))
+    checks = AsyncMock(side_effect=observe_checks)
+    github = SimpleNamespace(
+        get_combined_status_for_ref=AsyncMock(return_value={"state": "success", "statuses": []}),
+        merge_pull=AsyncMock(return_value={"merged": False}),
+    )
     monkeypatch.setattr(agent_teams, "github_client", github)
     monkeypatch.setattr(delivery.verification, "_approval_gate_reason", AsyncMock(return_value=None))
     monkeypatch.setattr(delivery.verification, "_auto_merge_budget_exhausted", AsyncMock(return_value=False))
@@ -159,13 +169,48 @@ async def test_recovery_merge_refuses_human_policy_or_session_stopped_during_che
     monkeypatch.setattr(delivery, "observe_tracked_checks", checks)
     response = await client.post(TEAMS + "/presets/11/work-items/51/recovery-merge", headers=HEADERS,
                                  json=WRITES[-1][2])
-    if merge_policy == "human":
-        assert refusal(response) == (409, "recovery_merge_human_policy_supervisor")
+    return response, checks, github.merge_pull
+
+
+@pytest.mark.parametrize(("policy", "change", "expected"), [
+    ("human", None, (409, "recovery_merge_human_policy_supervisor")),
+    ("auto", "stopped", (403, "supervisor_pane_not_bound")),
+    ("auto", "demoted", (403, "admin_required")),
+    ("auto", "unbound", (403, "supervisor_team_not_acting")),
+])
+async def test_recovery_merge_rechecks_authority_before_mutation(
+    client, teams, user_store, monkeypatch, policy, change, expected,
+):
+    response, checks, merge = await recovery_merge_after_authority_change(
+        client, user_store, monkeypatch, policy, change,
+    )
+    assert refusal(response) == expected
+    if change is None:
         checks.assert_not_awaited()
     else:
-        assert refusal(response) == (403, "supervisor_pane_not_bound")
         checks.assert_awaited_once()
-    github.merge_pull.assert_not_awaited()
+    merge.assert_not_awaited()
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Recheck the acting team and owner role before merging.")
+@pytest.mark.parametrize("change", ["demoted", "unbound"])
+async def test_final_recovery_authority_guard_removal(client, teams, user_store, monkeypatch, change):
+    async def ignore_team_change(request, db, *, fresh):
+        actual = await caller.resolve_supervisor_caller(request, db, fresh=fresh)
+        return replace(actual, teams=frozenset({11}))
+
+    if change == "demoted":
+        monkeypatch.setattr(supervisor_ownership, "is_active_admin", AsyncMock(return_value=True))
+    else:
+        monkeypatch.setattr(factory_maintenance, "resolve_supervisor_caller", ignore_team_change)
+
+    response, checks, merge = await recovery_merge_after_authority_change(
+        client, user_store, monkeypatch, "auto", change,
+    )
+    if checks.await_count != 1 or merge.await_count != 1:
+        pytest.fail("The isolated merge boundary did not run.")
+    assert response.status_code == 403
 
 
 async def test_mail_sends_and_thread_actions_follow_current_acting_scope(client, teams, user_store):
@@ -288,3 +333,90 @@ async def test_supervisor_inbox_and_shim_reads_are_scoped(client, teams, user_st
     for target in teams:
         response = await client.get(TEAMS + f"/presets/{target['preset_id']}/github-work-items", headers=HEADERS)
         assert response.status_code == (200 if target is teams[0] else 403), response.text
+
+
+async def dispatch_pause(client, headers):
+    return await client.put(TEAMS + "/presets/11/dispatch-pause", headers=headers, json=PAUSE)
+
+
+async def revoke_fixture_actor(user_store):
+    async with user_store.begin() as db:
+        (await db.get(MailExternalActor, 41)).revoked_at = CLOCK
+
+
+async def test_revoked_actor_cannot_use_a_supervisor_write(client, user_store):
+    await revoke_fixture_actor(user_store)
+    assert refusal(await dispatch_pause(client, HEADERS)) == (403, "supervisor_pane_not_bound")
+    async with user_store() as db:
+        assert not (await db.get(AgentTeamPreset, 11)).dispatch_paused
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="A revoked actor must be refused on the write path.")
+async def test_actor_revocation_guard_removal(client, user_store, monkeypatch):
+    await revoke_fixture_actor(user_store)
+    columns = {name: getattr(MailExternalActor, name) for name in ("id", "owner_user_id")}
+    monkeypatch.setattr(caller, "MailExternalActor", SimpleNamespace(
+        __clause_element__=lambda: MailExternalActor.__table__, revoked_at=literal(None), **columns,
+    ))
+
+    async def inert_endpoint(**_kwargs):
+        return Response(status_code=204)
+
+    monkeypatch.setattr(routing, "run_endpoint_function", inert_endpoint)
+    response = await dispatch_pause(client, HEADERS)
+    if response.status_code != 204:
+        pytest.fail("The inert write handler did not run.")
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("write", [WRITES[1], WRITES[2]], ids=["disposition", "retry"])
+async def test_mixed_mail_session_refused_before_mail_authority(client, teams, supervisor, write):
+    method, path, body = write
+    response = await client.request(method, TEAMS + path.format_map(teams[0]), json=body,
+                                    headers={**HEADERS, MAIL_SESSION_HEADER: "fixture"})
+    assert refusal(response) == (400, "supervisor_mixed_credentials")
+    assert supervisor.calls == 0
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Mail session selection must respect the pane header.")
+@pytest.mark.parametrize("write", [WRITES[1], WRITES[2]], ids=["disposition", "retry"])
+async def test_mixed_mail_session_guard_removal(client, teams, monkeypatch, write):
+    monkeypatch.setattr(deps, "SESSION_HEADER", "X-Inert-Fixture-Header")
+    method, path, body = write
+    response = await client.request(method, TEAMS + path.format_map(teams[0]), json=body,
+                                    headers={**HEADERS, MAIL_SESSION_HEADER: "fixture"})
+    if refusal(response) != (401, "session_token_invalid"):
+        pytest.fail("The isolated Mail session path did not run.")
+    assert response.status_code == 400
+
+
+async def issue_mobile_headers(user_store):
+    _, _, headers = await issue_session(user_store, "fixture-mobile-admin", role="admin", client="mobile")
+    return headers
+
+
+@pytest.mark.usefixtures("mobile_config")
+async def test_mobile_only_and_mixed_supervisor_credentials(client, user_store, supervisor):
+    mobile_headers = await issue_mobile_headers(user_store)
+    assert refusal(await dispatch_pause(client, mobile_headers)) == (403, "read_only_session")
+    assert refusal(await dispatch_pause(client, {**HEADERS, **mobile_headers})) == (400, "supervisor_mixed_credentials")
+    assert refusal(await dispatch_pause(client, {**HEADERS, **mobile_headers, "Origin": "http://127.0.0.1:8000"})) == (
+        403, "supervisor_request_not_direct",
+    )
+    assert supervisor.calls == 0
+    async with user_store() as db:
+        assert not (await db.get(AgentTeamPreset, 11)).dispatch_paused
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Mixed credentials must reach the Supervisor guard.")
+@pytest.mark.usefixtures("mobile_config")
+async def test_mobile_mixed_credential_guard_removal(client, user_store, monkeypatch):
+    mobile_headers = await issue_mobile_headers(user_store)
+    monkeypatch.setattr(mobile_session_authority, "SESSION_HEADER", "X-Inert-Fixture-Header")
+    response = await dispatch_pause(client, {**HEADERS, **mobile_headers})
+    if refusal(response) != (403, "read_only_session"):
+        pytest.fail("The isolated mobile write restriction did not run.")
+    assert response.status_code == 400
