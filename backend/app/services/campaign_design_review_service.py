@@ -7,7 +7,7 @@ import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from secrets import token_hex
 
 import httpx
@@ -667,29 +667,70 @@ def _issue_matches(issue: dict, owner: str, repo: str, marker: str) -> bool:
             and isinstance(body, str) and body.partition("\n")[0] == marker)
 
 
+async def _recover_followup(
+    db: AsyncSession, client: GithubClient, observed: ScopeObservation, finding: CampaignDesignFinding,
+    opened_at: datetime, historical: dict[tuple[int | None, str | None], list[dict]],
+    recent: dict[datetime, list[dict]],
+) -> None:
+    """Reconcile a lost acknowledgment using only reads and the exact publication marker."""
+    owner, repo = observed.owner, observed.repo
+    destination = finding.publication_destination or {}
+    milestone, label = destination.get("milestone"), destination.get("label")
+    key = (milestone, label)
+    if key not in historical:
+        try:
+            if milestone is not None:
+                historical[key] = await client.list_milestone_issues(owner, repo, milestone)
+            elif label is not None:
+                historical[key] = await client.list_label_issues(owner, repo, label)
+            else:
+                historical[key] = []
+        except _REMOTE_ERRORS:
+            historical[key] = []
+    matches = [issue for issue in historical[key] if _issue_matches(issue, owner, repo, finding.marker)]
+    if not matches:
+        # A legacy row has no destination, and GitHub can rename or move a destination after publication.
+        # Include the opening second because the API's cutoff uses whole seconds and is exclusive.
+        since = opened_at - timedelta(seconds=1)
+        if since not in recent:
+            try:
+                recent[since] = await client.list_issues_updated_since(owner, repo, since)
+            except _REMOTE_ERRORS as error:
+                logger.warning("design_followup_recovery_unavailable finding_id=%s error_type=%s",
+                               finding.id, type(error).__name__)
+                recent[since] = []
+        matches = [issue for issue in recent[since] if _issue_matches(issue, owner, repo, finding.marker)]
+    if len(matches) == 1:
+        await _link_issue(db, finding, matches[0])
+
+
 async def _publish_followups(
     db: AsyncSession, scope_id: int, observed: ScopeObservation, client: GithubClient,
 ) -> None:
-    outstanding = (await db.execute(select(CampaignDesignFinding, CampaignDesignReview.source_issue_number)
+    outstanding = (await db.execute(select(
+        CampaignDesignFinding, CampaignDesignReview.source_issue_number, CampaignDesignReview.opened_at,
+    )
         .join(CampaignDesignReview).where(
             CampaignDesignReview.campaign_id == observed.campaign_id,
             CampaignDesignReview.scope_context_key == observed.scope_key,
             CampaignDesignFinding.publication != "linked",
             (CampaignDesignFinding.accepted_at.is_(None) | (CampaignDesignFinding.publication == "uncertain")),
         ).order_by(CampaignDesignFinding.id))).all()
-    destinations: dict[str, tuple[list[str], int | None, list[dict]]] = {}
-    for finding, source in outstanding:
-        selector = observed.selector
-        if finding.publication == "uncertain" and finding.publication_selector is not None:
-            selector = finding.publication_selector
-        if selector not in destinations:
-            destinations[selector] = await _destination(client, observed.owner, observed.repo, selector)
-        labels, milestone, issues = destinations[selector]
+    historical: dict[tuple[int | None, str | None], list[dict]] = {}
+    recent: dict[datetime, list[dict]] = {}
+    destination = None
+    for finding, source, opened_at in outstanding:
+        if finding.publication == "uncertain":
+            await _recover_followup(db, client, observed, finding, opened_at, historical, recent)
+            continue
+        if destination is None:
+            destination = await _destination(client, observed.owner, observed.repo, observed.selector)
+        labels, milestone, issues = destination
         matches = [issue for issue in issues if _issue_matches(issue, observed.owner, observed.repo, finding.marker)]
         if len(matches) == 1:
             await _link_issue(db, finding, matches[0])
             continue
-        if matches or finding.publication != "pending":
+        if matches:
             continue
         token = None
         if observed.auth_mode == "app":
@@ -701,10 +742,11 @@ async def _publish_followups(
                 purpose="issue_difficulty", cache_subject="campaign_design_followup",
             )
         await _lock_scope(db, scope_id, observed)
+        publication_destination = {"milestone": milestone} if milestone is not None else {"label": labels[0]}
         claimed = await db.scalar(update(CampaignDesignFinding).where(
             CampaignDesignFinding.id == finding.id, CampaignDesignFinding.publication == "pending",
             CampaignDesignFinding.accepted_at.is_(None),
-        ).values(publication="uncertain", publication_selector=selector).returning(CampaignDesignFinding.id)
+        ).values(publication="uncertain", publication_destination=publication_destination).returning(CampaignDesignFinding.id)
           .execution_options(synchronize_session=False))
         await db.commit()
         if claimed is None:

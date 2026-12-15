@@ -29,7 +29,7 @@ pytestmark = pytest.mark.invariant
 
 
 @pytest.mark.asyncio
-async def test_design_followup_selector_upgrade_preserves_existing_uncertain_rows():
+async def test_design_followup_destination_upgrade_preserves_existing_uncertain_rows():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
@@ -41,7 +41,7 @@ async def test_design_followup_selector_upgrade_preserves_existing_uncertain_row
             for _ in range(2):
                 await _run_sqlite_compat_migrations(conn)
                 result = await conn.exec_driver_sql(
-                    "SELECT publication, publication_selector FROM campaign_design_findings WHERE id = 1"
+                    "SELECT publication, publication_destination FROM campaign_design_findings WHERE id = 1"
                 )
                 assert result.one() == ("uncertain", None)
     finally:

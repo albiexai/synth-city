@@ -19,8 +19,6 @@ from sqlalchemy.exc import IntegrityError
 from app.models.database import (
     AgentTeamPreset,
     Campaign,
-    CampaignDesignFinding,
-    CampaignDesignReview,
     FactoryAuditEvent,
     FactoryContextKey,
     GithubWorkItem,
@@ -310,14 +308,6 @@ async def adjust_selector(
             raise CampaignError("campaign_not_active")
         raise CampaignError("campaign_selector_changed")
     if selector != expected_selector:
-        # A legacy uncertain finding could have created an issue before its publication destination was recorded.
-        await db.execute(update(CampaignDesignFinding).where(
-            CampaignDesignFinding.review_id.in_(select(CampaignDesignReview.id).where(
-                CampaignDesignReview.campaign_id == campaign_id,
-            )),
-            CampaignDesignFinding.publication == "uncertain",
-            CampaignDesignFinding.publication_selector.is_(None),
-        ).values(publication_selector=expected_selector))
         await audit.record_event(
             db, event_kind="campaign_selector_adjusted", source="campaign_record_service.adjust_selector",
             occurred_at=datetime.now(UTC), actor=actor, team_preset_id=campaign.preset_id,

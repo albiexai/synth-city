@@ -23,6 +23,7 @@ from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
+from app.services.github_client import GithubClientResponseError
 from tests.agent_teams.test_campaign_asks import _member
 from tests.agent_teams.test_campaign_asks import team as team  # noqa: PLC0414 (pytest fixture)
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue
@@ -44,10 +45,22 @@ class DesignGithub(FakeGithub):
         self.head = _HEAD
         self.created = []
         self.timeout_after_create = False
+        self.recent_reads = []
+        self.recent_unavailable = False
 
     async def get_ref(self, owner, repo, ref, *, token):
         assert (owner, repo, ref) == ("o", "a1", "release/design")
         return {"ref": f"refs/heads/{ref}", "object": {"type": "commit", "sha": self.head}}
+
+    async def list_issues_updated_since(self, owner, repo, since):
+        self.recent_reads.append((owner, repo, since))
+        if self.recent_unavailable:
+            raise GithubClientResponseError("repository issues unavailable")
+        issues = list(self.labelled.get(repo, []))
+        for (name, _milestone), members in self.milestone_issues.items():
+            if name == repo:
+                issues.extend(members)
+        return list({issue["number"]: issue for issue in issues}.values())
 
     async def create_issue(self, owner, repo, *, title, body, labels, milestone, token):
         assert (owner, repo) == ("o", "a1")
@@ -353,21 +366,72 @@ async def test_lost_followup_response_recovers_from_the_original_selector_after_
     (finding,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
     stored = await case.db.get(CampaignDesignFinding, finding["id"], populate_existing=True)
     original = case.campaign.selector
-    assert (stored.publication, stored.publication_selector) == ("uncertain", original)
+    assert (stored.publication, stored.publication_destination) == ("uncertain", {"label": "v4.4"})
     if legacy:
-        stored.publication_selector = None
+        stored.publication_destination = None
         await case.db.commit()
 
     await campaigns.adjust_selector(case.db, case.campaign_id, selector="label:corrected",
                                     expected_selector=original, actor=audit.derive_actor(actor_kind="operator"))
     await case.db.refresh(stored)
-    assert stored.publication_selector == original
+    assert stored.publication_destination == (None if legacy else {"label": "v4.4"})
     assert created not in await case.fake.list_label_issues("o", "a1", "corrected")
     await design.reconcile_scope(case.db, case.scope.id, case.fake)
 
     (linked,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
     assert (linked["publication"], linked["followup_issue_url"]) == ("linked", created["html_url"])
     assert case.fake.created == [created]
+    assert len(case.fake.recent_reads) == int(legacy)
+
+
+@pytest.mark.parametrize("historical_unavailable", [False, True])
+async def test_milestone_followups_recover_by_number_and_unavailable_history_does_not_stop_pending_work(
+    review_case, monkeypatch, historical_unavailable,
+):
+    case = review_case
+    original = "milestone:Design release"
+    case.campaign.selector = original
+    case.fake.milestones = {"a1": [{"title": "Design release", "number": 7}]}
+    case.fake.milestone_issues = {("a1", 7): [_issue("a1", n, "closed", milestone=7) for n in (1, 2)]}
+    await case.db.commit()
+    review = await _opened(case)
+    verdict = _visual_verdict(verdict="missing", findings=[
+        {"element": "Empty state", "kind": "missing", "severity": "major", "detail": "No empty state appears."},
+    ])
+    response = await case.client.post(f"{_PATH}/{review['id']}/verdict", json=verdict, headers=case.verifier)
+    assert response.status_code == 200
+    case.fake.timeout_after_create = True
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    created, = case.fake.created
+    (first,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    stored = await case.db.get(CampaignDesignFinding, first["id"], populate_existing=True)
+    assert (stored.publication, stored.publication_destination) == ("uncertain", {"milestone": 7})
+
+    case.fake.milestones["a1"][0]["title"] = "Renamed release"
+    corrected = "milestone:Renamed release"
+    if historical_unavailable:
+        corrected = "label:v4.4"
+        case.fake.recent_unavailable = True
+
+        async def unavailable(*_args):
+            raise GithubClientResponseError("historical milestone issues unavailable")
+
+        monkeypatch.setattr(case.fake, "list_milestone_issues", unavailable)
+    await campaigns.adjust_selector(case.db, case.campaign_id, selector=corrected,
+                                    expected_selector=original, actor=audit.derive_actor(actor_kind="operator"))
+    case.db.add(CampaignDesignFinding(review_id=review["id"], position=1, element="Menu label", kind="differs",
+                                     severity="minor", detail="The label says Browse.", marker="<!-- pending fixture -->"))
+    await case.db.commit()
+
+    case.fake.timeout_after_create = False
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    recovered, second = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    assert recovered["publication"] == ("uncertain" if historical_unavailable else "linked")
+    assert recovered["followup_issue_url"] == (None if historical_unavailable else created["html_url"])
+    first_issue, second_issue = case.fake.created
+    assert first_issue == created
+    assert (second["publication"], second["followup_issue_url"]) == ("linked", second_issue["html_url"])
+    assert len(case.fake.recent_reads) == int(historical_unavailable)
 
 
 async def test_a_selector_change_refuses_a_followup_claim_from_an_older_observation(review_case, monkeypatch):

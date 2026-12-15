@@ -13,6 +13,7 @@ import base64
 from contextlib import asynccontextmanager
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import re
 from time import monotonic
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
@@ -440,6 +441,22 @@ class GithubClient:
                 raise GithubClientResponseError("GitHub campaign issue identity was invalid")
         if len({issue["number"] for issue in issues}) != len(issues):
             raise GithubClientResponseError("GitHub campaign pagination was inconsistent")
+        return issues
+
+    async def list_issues_updated_since(self, owner: str, repo: str, since: datetime) -> list[dict]:
+        """Read a bounded repository issue window without depending on label or milestone names."""
+        cutoff = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
+        values = await self._campaign_list(f"/repos/{owner}/{repo}/issues", {
+            "since": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "state": "all", "per_page": "100",
+        })
+        issues = [value for value in values if "pull_request" not in value]
+        for issue in issues:
+            number = issue.get("number")
+            if (type(number) is not int or number <= 0 or issue.get("state") not in {"open", "closed"}
+                    or issue.get("html_url") != f"https://github.com/{owner}/{repo}/issues/{number}"):
+                raise GithubClientResponseError("GitHub repository issue identity was invalid")
+        if len({issue["number"] for issue in issues}) != len(issues):
+            raise GithubClientResponseError("GitHub repository issue pagination was inconsistent")
         return issues
 
     async def get_issue(
