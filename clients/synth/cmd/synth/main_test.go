@@ -20,8 +20,9 @@ import (
 // emptyPage is a work list with one field this client does not know.
 const emptyPage = `{"schema_version":1,"generated_at":"2026-01-02T03:04:05Z","items":[],"total":0,"has_more":false,"next_cursor":null,"counts":{"total":0,"queued":0,"active":0,"review":0,"attention":0,"finished":0,"unknown":0},"future_field":{"answer":42}}`
 
-// isolatedConfig is the configuration directory every test in this package uses.
-// No test may read or write the real user's session file.
+// isolatedConfig is the temporary directory every test in this package uses for
+// configuration and cache. No test may read or write the real user's session
+// file or version cache.
 var isolatedConfig string
 
 func TestMain(m *testing.M) {
@@ -31,6 +32,7 @@ func TestMain(m *testing.M) {
 	}
 	isolatedConfig = dir
 	os.Setenv("XDG_CONFIG_HOME", dir)
+	os.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
@@ -41,6 +43,9 @@ func TestCommandTestsUseAnIsolatedSessionDirectory(t *testing.T) {
 	path := factory.DefaultSessionPath()
 	if !strings.HasPrefix(path, isolatedConfig+string(filepath.Separator)) {
 		t.Fatalf("the session file %q is outside the test directory %q", path, isolatedConfig)
+	}
+	if cache, err := os.UserCacheDir(); err != nil || !strings.HasPrefix(cache, isolatedConfig+string(filepath.Separator)) {
+		t.Fatalf("the version cache %q is outside the test directory %q (%v)", cache, isolatedConfig, err)
 	}
 	var session string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
