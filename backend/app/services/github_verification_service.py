@@ -1934,6 +1934,13 @@ class GithubVerificationService:
     def _state_snapshot(item: GithubWorkItem) -> tuple:
         return (item.id, item.dispatch_nonce, item.active_scope_revision, item.dispatch_status, item.attempt_phase)
 
+    @staticmethod
+    async def _refresh_expired_observation_item(db: AsyncSession, item: GithubWorkItem) -> None:
+        # Refresh only expired fields so unrelated pending updates survive.
+        expired = sorted(inspect(item).expired_attributes)
+        if expired:
+            await db.refresh(item, attribute_names=expired)
+
     def _log_inconsistent_once(
         self, item: GithubWorkItem | None, reason: str | None = None, *, snapshot: tuple | None = None,
     ) -> None:
@@ -1963,9 +1970,13 @@ class GithubVerificationService:
         for the observed head. A valid PR identity and current attempt, scope,
         and revision are required before writing a promotion.
         """
+        await self._refresh_expired_observation_item(db, item)
+        pr_number = item.pr_number
+        if pr_number is None:
+            return
         snapshot = self._state_snapshot(item)  # a rollback expires the item
         try:
-            pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
+            pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(pr_number))
             verdict = self._classify_pull(pull)
             if verdict == "merged" and pull.get("merged") is True:
                 await self._verify_settled_pull(scope, item, client, pull)
@@ -2032,15 +2043,20 @@ class GithubVerificationService:
         would otherwise skip it. A merged or closed PR keeps its current handling.
         Everything here is contained to this item; a failed GitHub read changes nothing.
         """
+        await self._refresh_expired_observation_item(db, item)
         snapshot = self._state_snapshot(item)  # a rollback expires the item
         try:
             revision = await self._superseded_revision(db, item)
             if revision is None:
                 return
+            await self._refresh_expired_observation_item(db, item)
+            pr_number = item.pr_number
+            if pr_number is None:
+                return
             if item.dispatch_status in ("ready_for_review", "awaiting_human_review"):
                 await self._process_review_item(db, scope, item, client, superseded_ok=True)
                 return
-            pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
+            pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(pr_number))
             if self._classify_pull(pull) == "open":
                 await self._promote_settled_revision(db, scope, item, client, revision, pull)
         except TerminalRevisionContextChanged:
