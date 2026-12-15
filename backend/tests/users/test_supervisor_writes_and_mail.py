@@ -235,10 +235,9 @@ async def test_mail_sends_and_thread_actions_follow_current_acting_scope(client,
     for subject, message_id in (("acting", root), ("outside", outside)):
         for path in (f"/threads/{message_id}", f"/requests/{message_id}/status", f"/requests/{message_id}/wait"):
             response = await client.get(MAIL + path, headers=HEADERS)
-            refusal = 404 if path.startswith("/threads/") else 403
-            assert response.status_code == (200 if subject == "acting" else refusal), response.text
+            assert response.status_code == (200 if subject == "acting" else 404), response.text
         response = await client.post(MAIL + f"/threads/{message_id}/replies", json=body, headers=HEADERS)
-        assert response.status_code == (200 if subject == "acting" else 403), response.text
+        assert response.status_code == (200 if subject == "acting" else 404), response.text
         response = await client.post(MAIL + f"/requests/{message_id}/ack", headers=HEADERS)
         assert response.status_code == (200 if subject == "acting" else 400), response.text
         response = await client.post(MAIL + f"/requests/{message_id}/actor-ack", headers=HEADERS)

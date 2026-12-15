@@ -37,6 +37,8 @@ from app.services.external_agent_mail_service import (
     ExternalAgentMailAuthError,
     ExternalAgentMailCredentialError,
     ExternalAgentMailRateLimitError,
+    ExternalThreadMissing,
+    ExternalThreadUnavailable,
     external_agent_mail_service,
 )
 from app.services.factory_audit_service import AuditWriteError
@@ -422,6 +424,8 @@ async def reply_external_agent_mail_thread(
 ):
     try:
         return await external_agent_mail_service.reply_in_thread(db, actor, message_id, request)
+    except (ExternalThreadMissing, ExternalThreadUnavailable) as exc:
+        raise HTTPException(status_code=404, detail="thread_not_found") from exc
     except PermissionError as exc:
         raise _send_refusal(exc) from exc
     except ExternalAgentMailRateLimitError as exc:
@@ -466,6 +470,8 @@ async def get_external_agent_mail_request_status(
 ):
     try:
         return redact_lease_thread(await external_agent_mail_service.request_status(db, actor, message_id))
+    except (ExternalThreadMissing, ExternalThreadUnavailable) as exc:
+        raise HTTPException(status_code=404, detail="thread_not_found") from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -486,6 +492,8 @@ async def wait_external_agent_mail_request_status(
             message_id,
             timeout_seconds,
         ))
+    except (ExternalThreadMissing, ExternalThreadUnavailable) as exc:
+        raise HTTPException(status_code=404, detail="thread_not_found") from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:

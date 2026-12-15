@@ -131,7 +131,7 @@ async def test_6b_actor_reply_requires_owned_or_addressed_thread(client, db):
     before = await _receipts(db, root.id)
     response = await client.post(f"/api/v1/external/agent-mail/threads/{root.id}/replies",
                                  json={"body_markdown": "Reply"}, headers=auth)
-    assert response.status_code == 403
+    assert response.status_code == 404
     assert await _receipts(db, root.id) == before
     count = await db.execute(text("SELECT COUNT(*) FROM mail_messages WHERE thread_root_id = :r"), {"r": root.id})
     assert count.scalar_one() == 1
@@ -243,7 +243,7 @@ async def test_6m_actor_reply_into_an_anonymous_root(client, db):
         json={"body_markdown": "operator follow-up"},
         headers=auth,
     )
-    assert resp.status_code == 403
+    assert resp.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -275,7 +275,7 @@ async def test_6i_a_second_actor_is_refused_both_writes(client, db):
         json={"body_markdown": "intruding from another actor"},
         headers=tab_b,
     )
-    assert reply.status_code == 403
+    assert reply.status_code == 404
 
     ack = await client.post(
         f"/api/v1/external/agent-mail/requests/{root_id}/actor-ack", headers=tab_b
@@ -446,7 +446,7 @@ async def test_6h_only_a_pruned_token_is_401(client, db):
     )
     assert forbidden.status_code == 404
 
-    # A cross-actor write still returns 403.
+    # A reply to another actor's thread also looks missing.
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests",
         headers=auth,
@@ -462,7 +462,7 @@ async def test_6h_only_a_pruned_token_is_401(client, db):
         json={"body_markdown": "not mine"},
         headers=other,
     )
-    assert intruder.status_code == 403
+    assert intruder.status_code == 404
 
     # Only a pruned actor row is 401 -- the one case that may re-provision.
     await db.execute(
@@ -543,7 +543,7 @@ async def test_6h_recovery_reuses_the_tab_key_and_keeps_its_own_threads(client, 
     refused = await client.post(
         f"/api/v1/external/agent-mail/threads/{root_id}/replies",
         json={"body_markdown": "reply"}, headers=fresh)
-    assert refused.status_code == 403
+    assert refused.status_code == 404
 
 
 @pytest.mark.asyncio
