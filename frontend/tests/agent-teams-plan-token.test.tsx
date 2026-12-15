@@ -16,6 +16,7 @@ import type { DirectorCredential } from "../src/lib/authHeaders";
 import {
   fetchAgentTeamPresets,
   fetchTeamGithubScopes,
+  fetchTeamSupervisor,
   fetchGithubWorkItems,
   launchAgentTeam,
   planAgentTeamLaunch,
@@ -33,6 +34,7 @@ import type {
   AgentTeamLaunchResult,
   AgentTeamPreset,
   GithubWorkItem,
+  TeamGithubScope,
 } from "../src/types/agentTeams";
 
 vi.mock("../src/features/agent-teams/api", async (importOriginal) => {
@@ -42,6 +44,7 @@ vi.mock("../src/features/agent-teams/api", async (importOriginal) => {
     ...actual,
     fetchAgentTeamPresets: vi.fn(),
     fetchTeamGithubScopes: vi.fn().mockResolvedValue({ scopes: [] }),
+    fetchTeamSupervisor: vi.fn(),
     fetchGithubWorkItems: vi.fn().mockResolvedValue({ items: [] }),
     fetchGithubRecoveryGateActive: vi.fn().mockResolvedValue({ active: false }),
     fetchAgentTeamActivity: vi.fn().mockImplementation(async (presetId: number) => ({ preset_id: presetId, slots: [], valid_until: new Date(Date.now() + 15000).toISOString() })),
@@ -144,6 +147,53 @@ beforeEach(() => {
   vi.mocked(fetchGithubWorkItems).mockReset().mockResolvedValue({ items: [] });
   vi.mocked(planAgentTeamLaunch).mockResolvedValue(plan);
   vi.mocked(launchAgentTeam).mockResolvedValue(result);
+});
+
+describe("Team member charter templates", () => {
+  it("uses the chosen repository scope and the team Supervisor, preserving existing text", async () => {
+    const scope = (id: number, repo: string, label: string) => ({
+      id, preset_id: preset.id, repo_owner: "example", repo_name: repo, base_ref: "origin/release/v4.6",
+      dispatch_label: "ready-for-work", review_hold_label: label,
+    }) as TeamGithubScope;
+    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({
+      presets: [{ ...preset, slots: [{ ...preset.slots[0], role: "Verifier", charter: "Existing charter." }] }],
+    });
+    vi.mocked(fetchTeamGithubScopes).mockResolvedValue({
+      scopes: [scope(21, "first", "first-hold"), scope(22, "second", "second-hold")],
+    });
+    vi.mocked(fetchTeamSupervisor).mockResolvedValue({
+      actor_id: 7, address: { actor_id: 7, display_name: "Bound Supervisor", address: "external_actor:7" },
+      status: "healthy", checked_at: null, next_check_at: null, grace_seconds: 1800, note: null, attention: null,
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/teams/1?tab=roster"]}>
+        <Routes><Route path="/teams/:teamId" element={<AgentTeamsPage />} /></Routes>
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for Leader" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Edit Slot" }));
+    const selector = await dialog.findByLabelText("Repository scope for template");
+    expect(selector).toHaveValue("");
+    expect(dialog.queryByText("first-hold")).not.toBeInTheDocument();
+    fireEvent.change(selector, { target: { value: "21" } });
+    expect(dialog.getByText("first-hold")).toBeInTheDocument();
+    fireEvent.change(selector, { target: { value: "22" } });
+    expect(dialog.queryByText("first-hold")).not.toBeInTheDocument();
+    expect(dialog.getByText("second-hold")).toBeInTheDocument();
+
+    expect(await dialog.findByText("Bound Supervisor (external_actor:7)")).toBeInTheDocument();
+    const charter = dialog.getByLabelText("Charter") as HTMLTextAreaElement;
+    expect(charter.value).toBe("Existing charter.");
+    fireEvent.click(dialog.getByRole("button", { name: "Start from a template" }));
+    expect(charter.value).toBe("Existing charter.");
+    fireEvent.click(dialog.getByRole("button", { name: "Append" }));
+    expect(charter.value.startsWith("Existing charter.\n\n")).toBe(true);
+    expect(charter.value).toContain("second-hold");
+    expect(charter.value).toContain("Bound Supervisor (external_actor:7)");
+    expect(charter.value).not.toContain("first-hold");
+  });
 });
 
 describe("Autonomy refresh and recurring polling", () => { // invariant

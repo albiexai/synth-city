@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   apiClient: vi.fn(),
   fetchAgentTeamPresets: vi.fn(),
   fetchTeamGithubScopes: vi.fn(),
+  fetchTeamSupervisor: vi.fn(),
   fetchConfigurationObservation: vi.fn(),
   createAgentTeamPreset: vi.fn(),
   createTeamGithubScope: vi.fn(),
@@ -52,6 +53,7 @@ vi.mock("@/features/agent-teams/api", () => ({
   createTeamGithubScope: mocks.createTeamGithubScope,
   fetchAgentTeamPresets: mocks.fetchAgentTeamPresets,
   fetchTeamGithubScopes: mocks.fetchTeamGithubScopes,
+  fetchTeamSupervisor: mocks.fetchTeamSupervisor,
   fetchConfigurationObservation: mocks.fetchConfigurationObservation,
   launchAgentTeam: mocks.launchAgentTeam,
   planAgentTeamLaunch: mocks.planAgentTeamLaunch,
@@ -75,6 +77,7 @@ describe("guided repository setup", () => {
     mocks.getOperatorToken.mockReturnValue("synthetic-operator");
     mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
     mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
+    mocks.fetchTeamSupervisor.mockReset().mockResolvedValue({ actor_id: null });
     // Compatibility shim: the page reads one bounded observation. Tests keep
     // configuring the underlying preset and scope data sources.
     mocks.fetchConfigurationObservation.mockImplementation(async () => {
@@ -2476,6 +2479,44 @@ describe("guided repository setup", () => {
       expect(screen.getByText("Existing team routing stays unchanged.")).toBeInTheDocument();
       expect(screen.queryByLabelText("Charter")).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Start from a template" })).not.toBeInTheDocument();
+    });
+
+    it("reads charter inputs from the selected team and matching saved scope", async () => {
+      mockChecks();
+      const firstTeam = teamFixture(false);
+      const secondTeam = { ...firstTeam, id: 13, name: "Other team" };
+      const ready = "albiex-synth-city-ready";
+      const firstScope = { ...scopeFixture(61, 12, false, "synthetic-product", ready), review_hold_label: "first-hold" };
+      const otherScope = { ...scopeFixture(62, 13, false, "other-repo", ready), review_hold_label: "unrelated-hold" };
+      mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [firstTeam, secondTeam] });
+      mocks.fetchTeamGithubScopes.mockImplementation(async (id: number) => ({ scopes: id === 12 ? [firstScope] : [otherScope] }));
+      let returnFirstBinding: (value: unknown) => void = () => {};
+      mocks.fetchTeamSupervisor.mockImplementation((id: number) => id === 12
+        ? new Promise((resolve) => { returnFirstBinding = resolve; })
+        : Promise.resolve({ actor_id: 3, address: { actor_id: 3, display_name: "Other Supervisor", address: "external_actor:3" } }));
+
+      render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+      fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
+      fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
+      fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
+      fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+      fireEvent.change(screen.getByLabelText("Team setup"), { target: { value: "existing" } });
+      fireEvent.change(screen.getByLabelText("Team"), { target: { value: "12" } });
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect(await screen.findByText("first-hold")).toBeInTheDocument();
+      await waitFor(() => expect(mocks.fetchTeamSupervisor).toHaveBeenCalledWith(12, expect.any(AbortSignal)));
+
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      fireEvent.change(screen.getByLabelText("Team"), { target: { value: "13" } });
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect(await screen.findByText("Other Supervisor (external_actor:3)")).toBeInTheDocument();
+      await act(async () => returnFirstBinding({
+        actor_id: 2, address: { actor_id: 2, display_name: "First Supervisor", address: "external_actor:2" },
+      }));
+      expect(screen.queryByText("First Supervisor (external_actor:2)")).not.toBeInTheDocument();
+      expect(screen.queryByText("first-hold")).not.toBeInTheDocument();
+      expect(screen.queryByText("unrelated-hold")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Charter")).not.toBeInTheDocument();
     });
 
     // invariant

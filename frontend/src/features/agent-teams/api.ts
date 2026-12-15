@@ -68,6 +68,10 @@ export function createAgentTeamFromBridge(input: AgentTeamCreateFromBridgeReques
   })
 }
 
+export function fetchTeamSupervisor(presetId: number, signal: AbortSignal): Promise<SupervisorObservation> {
+  return apiClient<SupervisorObservation>(`agent-teams/presets/${presetId}/supervisor`, { signal, cache: 'no-store' })
+}
+
 export function updateTeamSupervisor(
   presetId: number,
   input: SupervisorBindingUpdate,
@@ -217,8 +221,8 @@ export function fetchConfigurationObservation(credential: DirectorCredential): P
   })
 }
 
-export function fetchTeamGithubScopes(presetId: number): Promise<TeamGithubScopeListResponse> {
-  return apiClient<TeamGithubScopeListResponse>(`agent-teams/presets/${presetId}/github-scopes`)
+export function fetchTeamGithubScopes(presetId: number, signal?: AbortSignal): Promise<TeamGithubScopeListResponse> {
+  return apiClient<TeamGithubScopeListResponse>(`agent-teams/presets/${presetId}/github-scopes`, signal ? { signal, cache: 'no-store' } : undefined)
 }
 
 export function createTeamGithubScope(

@@ -31,7 +31,7 @@ describe("CharterField", () => {
   it("fills an empty field from the template with the given values", () => { // invariant
     render(<Harness role="leader" />);
     start();
-    expect(box().value).toBe(resolveCharterTemplate("leader", FULL).text);
+    expect(box().value).toBe(resolveCharterTemplate("leader", FULL));
     expect(box().value).toContain("release/v4.4");
   });
 
@@ -58,7 +58,7 @@ describe("CharterField", () => {
     start();
     fireEvent.click(screen.getByRole("button", { name: "Append" }));
     expect(box().value.startsWith(own)).toBe(true);
-    expect(box().value.endsWith(resolveCharterTemplate("builder", FULL).text)).toBe(true);
+    expect(box().value.endsWith(resolveCharterTemplate("builder", FULL))).toBe(true);
     expect(screen.queryByText("Append the template below your text?")).not.toBeInTheDocument();
   });
 

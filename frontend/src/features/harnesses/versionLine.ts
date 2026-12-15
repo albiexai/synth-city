@@ -27,24 +27,6 @@ export function scopedVersionBadge(status: ScopedVersionFields | null | undefine
 }
 
 /**
- * The header's entry for a harness comes from /status, which carries the CONTROLLER's version. For claude-code the
- * registry (GET /providers) is the one source of the version, so its version fields replace the /status ones in every
- * case: the chosen user's version, the controller's own when the scope is the controller, and no version at all while
- * the registry is stale (see withoutClaudeVersion). A version is never kept from /status for claude-code, so loading
- * can not fall back to the controller's version as if it were the selected user's. Other harnesses are unchanged.
- */
-export function withRegistryVersion<T extends ScopedVersionFields & { id?: string }>(entry: T, registry: ScopedVersionFields | null | undefined): T {
-  if (entry.id !== "claude-code" || !registry) return entry;
-  return {
-    ...entry,
-    version: registry.version ?? null,
-    version_user: registry.version_user,
-    version_source: registry.version_source,
-    version_unknown_reason: registry.version_unknown_reason,
-  };
-}
-
-/**
  * A registry fetched for another scope must not show that scope's Claude Code version. The version of every other
  * harness is the controller's whatever the scope, so only claude-code is cleared.
  */

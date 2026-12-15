@@ -2,17 +2,22 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
-  CHARTER_PLACEHOLDERS,
-  CHARTER_ROLES,
-  CHARTER_TEMPLATES,
   appendTemplate,
   charterTemplateValues,
   findUnresolved,
-  planSizeLimit,
   resolveCharterTemplate,
-  supervisorAddress,
   type CharterTemplateValues,
 } from "../src/features/factory/charterTemplates";
+
+const CHARTER_ROLES = ["leader", "builder", "reviewer"] as const;
+const CHARTER_PLACEHOLDERS = [
+  "release_branch", "ready_label", "hold_label", "lane_label", "plan_size_limit", "supervisor_address",
+] as const;
+const CHARTER_TEMPLATES = {
+  leader: resolveCharterTemplate("leader", {}),
+  builder: resolveCharterTemplate("builder", {}),
+  reviewer: resolveCharterTemplate("reviewer", {}),
+};
 
 const RULES = [
   "Plan size limit",
@@ -138,75 +143,78 @@ describe("charter templates: placeholders", () => { // invariant
 
   it("resolve completely when every value is given", () => {
     for (const role of CHARTER_ROLES) {
-      const { text, unresolved } = resolveCharterTemplate(role, ALL_VALUES);
-      expect(unresolved).toEqual([]);
+      const text = resolveCharterTemplate(role, ALL_VALUES);
+      expect(findUnresolved(text)).toEqual([]);
       expect(text).not.toContain("{{");
     }
-    expect(resolveCharterTemplate("builder", ALL_VALUES).text).toContain("v44-ui");
+    expect(resolveCharterTemplate("builder", ALL_VALUES)).toContain("v44-ui");
   });
 
   it.each(CHARTER_PLACEHOLDERS)("keep {{%s}} as literal text and list it when its value is missing", (name) => {
     const values: CharterTemplateValues = { ...ALL_VALUES };
     delete values[name];
     for (const role of CHARTER_ROLES) {
-      const { text, unresolved } = resolveCharterTemplate(role, values);
+      const text = resolveCharterTemplate(role, values);
       const used = findUnresolved(CHARTER_TEMPLATES[role]).includes(name);
-      expect(unresolved.includes(name)).toBe(used);
+      expect(findUnresolved(text).includes(name)).toBe(used);
       expect(text.includes(`{{${name}}}`)).toBe(used);
     }
   });
 
   it("never fill a blank value", () => {
-    const { text, unresolved } = resolveCharterTemplate("leader", { ...ALL_VALUES, supervisor_address: "  " });
-    expect(unresolved).toContain("supervisor_address");
+    const text = resolveCharterTemplate("leader", { ...ALL_VALUES, supervisor_address: "  " });
+    expect(findUnresolved(text)).toContain("supervisor_address");
     expect(text).toContain("{{supervisor_address}}");
   });
 
   it("list each unresolved name once, in the order of first use", () => {
-    const { unresolved } = resolveCharterTemplate("leader", {});
+    const unresolved = findUnresolved(resolveCharterTemplate("leader", {}));
     expect(new Set(unresolved).size).toBe(unresolved.length);
-    expect(unresolved).toEqual(findUnresolved(CHARTER_TEMPLATES.leader));
+    expect(unresolved).toEqual(["release_branch", "ready_label", "supervisor_address", "plan_size_limit", "hold_label"]);
   });
 });
 
+function planLimit(maxItemEffortMinutes?: number | null, maxPlanEstimateMinutes?: number | null) {
+  return Number(charterTemplateValues({ maxItemEffortMinutes, maxPlanEstimateMinutes }).plan_size_limit);
+}
+
 describe("charter template values", () => { // invariant
   it("plan_size_limit is the documented 60, clamped to a lower scope maximum", () => {
-    expect(planSizeLimit(undefined)).toBe(60);
-    expect(planSizeLimit(null)).toBe(60);
-    expect(planSizeLimit(120)).toBe(60);
-    expect(planSizeLimit(60)).toBe(60);
-    expect(planSizeLimit(45)).toBe(45);
-    expect(planSizeLimit(15)).toBe(15);
+    expect(planLimit(undefined)).toBe(60);
+    expect(planLimit(null)).toBe(60);
+    expect(planLimit(120)).toBe(60);
+    expect(planLimit(60)).toBe(60);
+    expect(planLimit(45)).toBe(45);
+    expect(planLimit(15)).toBe(15);
   });
 
   it("plan_size_limit is the scope's own plan limit when the scope states one", () => {
-    expect(planSizeLimit(120, 45)).toBe(45);
-    expect(planSizeLimit(undefined, 90)).toBe(90);
-    expect(planSizeLimit(30, 45)).toBe(30);
+    expect(planLimit(120, 45)).toBe(45);
+    expect(planLimit(undefined, 90)).toBe(90);
+    expect(planLimit(30, 45)).toBe(30);
     expect(charterTemplateValues({ maxPlanEstimateMinutes: 45 }).plan_size_limit).toBe("45");
   });
 
   it("plan_size_limit ignores a plan limit that is not a positive whole number", () => {
-    for (const bad of [0, -5, 12.5, Number.NaN, null, undefined]) expect(planSizeLimit(45, bad)).toBe(45);
+    for (const bad of [0, -5, 12.5, Number.NaN, null, undefined]) expect(planLimit(45, bad)).toBe(45);
   });
 
   it("the template text shows the scope's plan limit", () => {
-    const text = resolveCharterTemplate("builder", charterTemplateValues({ maxPlanEstimateMinutes: 45 })).text;
+    const text = resolveCharterTemplate("builder", charterTemplateValues({ maxPlanEstimateMinutes: 45 }));
     expect(text).toContain("at most 45 active minutes");
-    expect(resolveCharterTemplate("builder", charterTemplateValues({})).text).toContain("at most 60 active minutes");
+    expect(resolveCharterTemplate("builder", charterTemplateValues({}))).toContain("at most 60 active minutes");
   });
 
   it("plan_size_limit ignores a maximum that is not a positive whole number", () => {
-    for (const bad of [0, -5, 12.5, Number.NaN, Number.POSITIVE_INFINITY]) expect(planSizeLimit(bad)).toBe(60);
+    for (const bad of [0, -5, 12.5, Number.NaN, Number.POSITIVE_INFINITY]) expect(planLimit(bad)).toBe(60);
   });
 
-  it("supervisor_address is the bound supervisor's name and key, else unresolved", () => {
-    expect(supervisorAddress({ display_name: "Rename implementation Supervisor", actor_key: "sup-key" }))
-      .toBe("Rename implementation Supervisor (sup-key)");
-    expect(supervisorAddress(null)).toBeUndefined();
-    expect(supervisorAddress(undefined)).toBeUndefined();
-    expect(supervisorAddress({ display_name: "", actor_key: "sup-key" })).toBeUndefined();
-    expect(supervisorAddress({ display_name: "Name", actor_key: "  " })).toBeUndefined();
+  it("uses the bound Supervisor's public Mail address and leaves unknown addresses unresolved", () => {
+    const supervisor = { actor_id: 7, display_name: "Bound Supervisor", address: "external_actor:7" };
+    expect(charterTemplateValues({ supervisor }).supervisor_address).toBe("Bound Supervisor (external_actor:7)");
+    expect(charterTemplateValues({ supervisor: null }).supervisor_address).toBeUndefined();
+    expect(charterTemplateValues({ supervisor: { ...supervisor, display_name: "" } }).supervisor_address).toBeUndefined();
+    expect(charterTemplateValues({ supervisor: { ...supervisor, address: " " } }).supervisor_address).toBeUndefined();
   });
 
   it("release_branch drops a leading origin/ and never accepts the symbolic origin/HEAD", () => {
@@ -224,7 +232,7 @@ describe("charter template values", () => { // invariant
       reviewHoldLabel: "synth-city-v44-review-hold",
       areaLabels: ["v44-ui", "area:docs"],
       maxItemEffortMinutes: 45,
-      supervisor: { display_name: "Name", actor_key: "key" },
+      supervisor: { actor_id: 2, display_name: "Name", address: "external_actor:2" },
     });
     expect(values).toEqual({
       release_branch: "release/v4.4",
@@ -232,7 +240,7 @@ describe("charter template values", () => { // invariant
       hold_label: "synth-city-v44-review-hold",
       lane_label: "v44-ui, area:docs",
       plan_size_limit: "45",
-      supervisor_address: "Name (key)",
+      supervisor_address: "Name (external_actor:2)",
     });
     const sparse = charterTemplateValues({ reviewHoldLabel: null, dispatchLabel: " ", areaLabels: [] });
     expect(sparse.hold_label).toBeUndefined();

@@ -1,3 +1,4 @@
+import type { SupervisorAddress } from '@/types/agentTeams'
 import builder from './charter-templates/builder.md?raw'
 import leader from './charter-templates/leader.md?raw'
 import reviewer from './charter-templates/reviewer.md?raw'
@@ -5,24 +6,21 @@ import reviewer from './charter-templates/reviewer.md?raw'
 // #1113: charter templates for the Leader, builder and reviewer. The resolver fills only the values it is given.
 // The caller decides which values are verified. A value that is missing or blank stays as the literal {{name}}.
 
-export const CHARTER_ROLES = ['leader', 'builder', 'reviewer'] as const
-export type CharterRole = (typeof CHARTER_ROLES)[number]
+const CHARTER_TEMPLATES = { leader, builder, reviewer }
+export type CharterRole = keyof typeof CHARTER_TEMPLATES
 
-export const CHARTER_PLACEHOLDERS = [
-  'release_branch',
-  'ready_label',
-  'hold_label',
-  'lane_label',
-  'plan_size_limit',
-  'supervisor_address',
-] as const
-export type CharterPlaceholder = (typeof CHARTER_PLACEHOLDERS)[number]
+type CharterPlaceholder =
+  | 'release_branch'
+  | 'ready_label'
+  | 'hold_label'
+  | 'lane_label'
+  | 'plan_size_limit'
+  | 'supervisor_address'
+
 export type CharterTemplateValues = Partial<Record<CharterPlaceholder, string>>
 
-export const CHARTER_TEMPLATES: Record<CharterRole, string> = { leader, builder, reviewer }
-
 /** The documented plan-size limit in active minutes. A scope that states its own limit overrides it. */
-export const DEFAULT_PLAN_SIZE_LIMIT = 60
+const DEFAULT_PLAN_SIZE_LIMIT = 60
 
 const PLACEHOLDER_PATTERN = /\{\{([a-z_]+)\}\}/g
 
@@ -38,12 +36,11 @@ export function findUnresolved(text: string): string[] {
 export function resolveCharterTemplate(
   role: CharterRole,
   values: CharterTemplateValues,
-): { text: string; unresolved: string[] } {
-  const text = CHARTER_TEMPLATES[role].replace(PLACEHOLDER_PATTERN, (whole, name: string) => {
+): string {
+  return CHARTER_TEMPLATES[role].replace(PLACEHOLDER_PATTERN, (whole, name: string) => {
     const value = (values as Record<string, string | undefined>)[name]
     return value && value.trim() ? value.trim() : whole
   })
-  return { text, unresolved: findUnresolved(text) }
 }
 
 /** Adds the template below the existing text. The existing text stays byte for byte as the prefix. */
@@ -61,7 +58,7 @@ function positiveInteger(value?: number | null): value is number {
  * The scope's own plan limit (max_plan_estimate_minutes) when it states one, never above its item ceiling.
  * Without it, the documented default, clamped to the scope's max_item_effort_minutes when that is lower.
  */
-export function planSizeLimit(maxItemEffortMinutes?: number | null, maxPlanEstimateMinutes?: number | null): number {
+function planSizeLimit(maxItemEffortMinutes?: number | null, maxPlanEstimateMinutes?: number | null): number {
   const cap = maxItemEffortMinutes
   if (positiveInteger(maxPlanEstimateMinutes)) {
     return positiveInteger(cap) && cap < maxPlanEstimateMinutes ? cap : maxPlanEstimateMinutes
@@ -70,26 +67,21 @@ export function planSizeLimit(maxItemEffortMinutes?: number | null, maxPlanEstim
   return DEFAULT_PLAN_SIZE_LIMIT
 }
 
-export interface BoundSupervisor {
-  display_name?: string | null
-  actor_key?: string | null
+/** Format the bound Supervisor using the public Mail address returned by the team binding. */
+function supervisorAddress(actor?: SupervisorAddress | null): string | undefined {
+  const name = clean(actor?.display_name)
+  const address = clean(actor?.address)
+  return name && address ? `${name} (${address})` : undefined
 }
 
-/** "Name (key)" for the bound supervisor. No supervisor, or a blank name or key, gives no value. */
-export function supervisorAddress(actor?: BoundSupervisor | null): string | undefined {
-  const name = actor?.display_name?.trim()
-  const key = actor?.actor_key?.trim()
-  return name && key ? `${name} (${key})` : undefined
-}
-
-export interface CharterScopeInput {
+interface CharterScopeInput {
   baseRef?: string | null
   dispatchLabel?: string | null
   reviewHoldLabel?: string | null
   areaLabels?: string[] | null
   maxItemEffortMinutes?: number | null
   maxPlanEstimateMinutes?: number | null
-  supervisor?: BoundSupervisor | null
+  supervisor?: SupervisorAddress | null
 }
 
 function clean(value?: string | null): string | undefined {
