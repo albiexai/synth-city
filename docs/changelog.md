@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Each release attaches the `synth` terminal client for Linux and macOS, on amd64 and arm64, with a `synth-SHA256SUMS` checksum file. The release workflow tests the client before it publishes. The release notes say how to check a download.
+
 ## [4.5.0] - 2026-12-13
 
 Albiex Synth City 4.5.0 lets more than one person use a factory. People sign in with GitHub, each has a role, and each team has its own Directors. It also adds installation health, so a factory can check its own setup and show how to fix what is wrong.

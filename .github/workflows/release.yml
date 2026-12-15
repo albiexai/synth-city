@@ -117,6 +117,37 @@ jobs:
           tar -czvf "albiex-synth-city-frontend-v${RELEASE_VERSION}.tar.gz" -C frontend/dist .
           sha256sum "albiex-synth-city-frontend-v${RELEASE_VERSION}.zip" "albiex-synth-city-frontend-v${RELEASE_VERSION}.tar.gz" > SHA256SUMS.txt
 
+      - name: Set up Go for the terminal client
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: clients/synth/go.mod
+          cache: false
+
+      - name: Test the terminal client
+        working-directory: clients/synth
+        run: go test ./...
+
+      - name: Build and verify the terminal client binaries
+        run: |
+          set -euo pipefail
+          make -C clients/synth release VERSION="$RELEASE_VERSION" OUT="$PWD/tui-dist"
+          cd tui-dist
+          for f in SHA256SUMS synth-linux-amd64 synth-linux-arm64 synth-darwin-amd64 synth-darwin-arm64; do
+            test -f "$f"
+          done
+          test "$(ls | wc -l)" -eq 5
+          sha256sum --check SHA256SUMS
+          mv SHA256SUMS synth-SHA256SUMS
+          first=$(XDG_CACHE_HOME="$RUNNER_TEMP/synth-cache" ./synth-linux-amd64 --version | sed -n 1p)
+          test "$first" = "synth ${RELEASE_VERSION}"
+
+      - name: Stage terminal client binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tui-v${{ inputs.version }}
+          if-no-files-found: error
+          path: tui-dist/
+
       - name: Set up Java for Android
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
@@ -174,6 +205,18 @@ jobs:
               echo "- Signing certificate SHA-256: $(cat "$apk.cert.sha256")"
               echo "- [Verify and install the APK](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_COMMIT}/clients/mobile/README.md#install-the-android-release)"
             fi
+            if [ -f tui-dist/synth-SHA256SUMS ]; then
+              echo ""
+              echo "### Terminal client"
+              echo ""
+              echo "- Binaries: synth-linux-amd64, synth-linux-arm64, synth-darwin-amd64, synth-darwin-arm64"
+              echo "- SHA-256 of the binaries (synth-SHA256SUMS):"
+              echo ""
+              echo '```'
+              cat tui-dist/synth-SHA256SUMS
+              echo '```'
+              echo "- [Download, verify and run the terminal client](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_COMMIT}/clients/synth/README.md#install-a-release-build)"
+            fi
           } > release-description.md
 
       - name: Upload preview for review
@@ -187,12 +230,14 @@ jobs:
             SHA256SUMS.txt
             albiex-synth-city-frontend-v${{ inputs.version }}.zip
             albiex-synth-city-frontend-v${{ inputs.version }}.tar.gz
+            tui-dist/synth-*
 
       - name: Dry run summary
         if: ${{ inputs.dry_run }}
         run: |
           echo "## Release candidate (dry run, nothing published)" >> "$GITHUB_STEP_SUMMARY"
           echo "Verified the unsigned APK. No APK uploaded." >> "$GITHUB_STEP_SUMMARY"
+          echo "Built and verified the terminal client binaries and their checksums." >> "$GITHUB_STEP_SUMMARY"
           cat release-description.md >> "$GITHUB_STEP_SUMMARY"
 
   # Use a new runner. Never run Flutter, Gradle or dependency installers here.
@@ -292,6 +337,12 @@ jobs:
           merge-multiple: true
           digest-mismatch: error
 
+      - name: Download terminal client binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: tui-v${{ inputs.version }}
+          path: tui-dist
+
       - name: Create release archive
         run: *archive
 
@@ -321,6 +372,13 @@ jobs:
           grep -Fxq -- "- Signing certificate SHA-256: $(cat "$apk.cert.sha256")" release-description.md
           grep -Fxq -- "- APK SHA-256: $(cut -d' ' -f1 "$apk.sha256")" release-description.md
 
+      - name: Refuse changed terminal client binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tui-dist
+          sha256sum --check synth-SHA256SUMS
+
       - name: Create GitHub Release
         if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
@@ -339,6 +397,11 @@ jobs:
             albiex-synth-city-v${{ inputs.version }}.apk
             albiex-synth-city-v${{ inputs.version }}.apk.sha256
             albiex-synth-city-v${{ inputs.version }}.apk.cert.sha256
+            tui-dist/synth-linux-amd64
+            tui-dist/synth-linux-arm64
+            tui-dist/synth-darwin-amd64
+            tui-dist/synth-darwin-arm64
+            tui-dist/synth-SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
