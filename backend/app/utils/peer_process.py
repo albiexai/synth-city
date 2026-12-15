@@ -295,6 +295,7 @@ def resolve_peer_pane_detailed(
     local_port: Optional[int] = None,
     *,
     max_parent_walk: int = _MAX_PARENT_WALK,
+    supervisor_server: bool = False,
 ) -> PeerPaneResolution:
     """Resolve a TCP peer and retain why resolution stopped."""
     inode = find_socket_inode(host, port, local_port=local_port)
@@ -304,7 +305,8 @@ def resolve_peer_pane_detailed(
     if peer_pid is None:
         return PeerPaneResolution(None, (), "peer_pid_not_found", max_parent_walk)
 
-    panes = list_tmux_pane_pids()
+    panes = ({pane.pid: pane.target for pane in list_tmux_panes(supervisor_server=True) if not pane.dead}
+             if supervisor_server else list_tmux_pane_pids())
     if not panes:
         return PeerPaneResolution(None, (peer_pid,), "no_tmux_panes", max_parent_walk)
 
