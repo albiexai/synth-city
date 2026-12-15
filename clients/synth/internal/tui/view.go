@@ -120,13 +120,17 @@ func compose(s screen, p ink) frame {
 	} else {
 		f.header = append(f.header, title)
 	}
-	if s.TeamLabel != "" && !s.Help && h >= 4 {
+	if warning := s.Versions.Warning(); warning != "" {
+		lines := wrapText(p, "", warning, w, danger)
+		f.header = append(f.header, lines[:min(len(lines), max(0, h-len(f.header)-2))]...)
+	}
+	if s.TeamLabel != "" && !s.Help && h-len(f.header) >= 3 {
 		f.header = append(f.header, p.apply(heading, clip("Team: "+plain(s.TeamLabel), w)))
-		if s.BoardScope != "" && h >= 5 {
+		if s.BoardScope != "" && h-len(f.header) >= 3 {
 			f.header = append(f.header, p.apply(accent, clip(plain(s.BoardScope), w)))
 		}
 	}
-	if !s.Help && !s.Follow && s.Counts != nil && h >= 7 {
+	if !s.Help && !s.Follow && s.Counts != nil && h >= 7 && h-len(f.header) >= 3 {
 		parts := []string{p.apply(heading, strconv.Itoa(s.Total)+" total")}
 		for _, key := range factory.BoardCategories() {
 			if n, ok := s.Counts[key]; ok {
@@ -613,7 +617,11 @@ func keyStrip(s screen, p ink) string {
 }
 
 func helpRows(s screen, p ink) []string {
-	rows := []string{section(p, "Keyboard", s.Width)}
+	var rows []string
+	if v := s.Versions; v.TUI != "" {
+		rows = wrapText(p, "", fmt.Sprintf("TUI %s · Controller %s · Controller support: %s", v.TUI, v.Controller, v.Supported()), s.Width, heading)
+	}
+	rows = append(rows, section(p, "Keyboard", s.Width))
 	bind := func(keys, action string) { rows = append(rows, p.apply(accent, pad(keys, 12))+action) }
 	bind("i", "Read GitHub issue · c for comments")
 	bind("m", "Choose a live agent terminal to attach")
