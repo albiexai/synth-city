@@ -236,8 +236,9 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
 
     current = utc_datetime(now or datetime.now(timezone.utc))
     try:
+        # Manual bindings and factory sync share this lock even when sign-in is off.
+        await serialize_policy_write(db)
         if actor_id is None:
-            await serialize_policy_write(db)
             await lock_registered_actor(db)
         await apply_binding(db, preset_id, actor_id=actor_id, grace_seconds=grace_seconds,
             set_grace=set_grace, recording_actor=recording_actor, expected_binding_version=expected_binding_version,

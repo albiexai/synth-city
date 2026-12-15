@@ -208,6 +208,50 @@ async def test_sync_team_lifecycle(read_client, user_store):
     assert await team_binding(user_store, separate) == (own_actor, "team", 4)
 
 
+@pytest.mark.parametrize("remove_lock", [False, _removed_guard("legacy-binding-policy-lock", True)])
+async def test_legacy_team_binding_serializes_with_factory_sync(
+    read_client, user_store, signin_config, monkeypatch, remove_lock,
+):
+    admin, _, _, factory_actor, headers, _, _ = await setup_factory(user_store)
+    async with user_store() as db:
+        explicit_actor = await make_actor(db, "legacy-team-specific-actor")
+    async with user_store.begin() as db:
+        team_id = await seed_directed_team(db, "Legacy team binding", admin)
+    assert (await register(read_client, headers, factory_actor)).is_success
+    assert await team_binding(user_store, team_id) == (factory_actor, "factory", 1)
+
+    signin_config.github_oauth_client_id = ""
+    steps = []
+    policy_lock = team_directors_service.serialize_policy_write
+    apply_binding = agent_team_supervisor_service.apply_binding
+
+    async def observe_policy_lock(db):
+        if remove_lock:
+            steps.append("omitted")
+        else:
+            await policy_lock(db)
+            steps.append("policy")
+
+    async def observe_binding(*args, **kwargs):
+        steps.append("apply")
+        return await apply_binding(*args, **kwargs)
+
+    monkeypatch.setattr(team_directors_service, "serialize_policy_write", observe_policy_lock)
+    monkeypatch.setattr(agent_team_supervisor_service, "apply_binding", observe_binding)
+    response = await read_client.put(f"{PRESETS}/{team_id}/supervisor", headers=OPERATOR,
+                                     json={"actor_id": explicit_actor})
+    if remove_lock and "omitted" not in steps:
+        pytest.fail("The fixture did not reach the legacy binding lock under test.")
+    assert response.status_code == 200
+    assert steps == ["policy", "apply"]
+    async with user_store.begin() as db:
+        await policy_lock(db)
+        assert await factory_supervisor.sync_factory_supervisor(
+            db, recording_actor=derive_actor(actor_kind="system"),
+        ) == {"bound": 0, "unbound": 0}
+    assert await team_binding(user_store, team_id) == (explicit_actor, "team", 2)
+
+
 @pytest.mark.parametrize("remove", (False, True), ids=("demote", "remove"))
 async def test_factory_coverage_ends_on_admin_role_loss(read_client, user_store, remove):
     admin, other, _, actor, headers, other_headers, _ = await setup_factory(user_store)
