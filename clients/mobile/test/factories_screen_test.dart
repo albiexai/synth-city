@@ -24,6 +24,8 @@ class _Wire implements FactoryTransport {
   final signed = <String>{_a};
   final opened = <Uri>[];
   late String disk;
+  bool failRead = false;
+  bool failWrite = false;
   int busy = 0;
   FutureOr<FactoryResponse?> Function(Uri)? intercept;
 
@@ -84,6 +86,9 @@ Future<void> _open(
       },
   ]);
   channel.setMockMethodCallHandler(storage, (call) async {
+    if (call.method == 'read' ? wire.failRead : wire.failWrite) {
+      throw PlatformException(code: 'storage_unavailable');
+    }
     if (call.method == 'read') return wire.disk;
     wire.disk = call.arguments as String;
     return null;
@@ -159,6 +164,40 @@ void main() {
       expect(wire.opened, [Uri.parse(_b)]);
     },
   );
+
+  testWidgets('Retry checks storage after a failed write even when offline', (
+    t,
+  ) async {
+    final wire = _Wire()..failWrite = true;
+    await _open(t, wire, origins: [_a]);
+    final banner = find.text('Local storage unavailable');
+    expect(banner, findsOneWidget);
+    final committed = wire.disk;
+
+    // No successful row refresh can mask a no-op Retry with a later write.
+    wire.intercept = (_) => throw const SocketException('offline');
+    wire.failRead = true;
+    await t.tap(find.text('Retry'));
+    await t.pumpAndSettle();
+    expect(banner, findsOneWidget);
+    expect(find.text(_a), findsOneWidget);
+
+    wire.failRead = false;
+    wire.failWrite = false;
+    await t.tap(find.text('Retry'));
+    await t.pumpAndSettle();
+    expect(banner, findsNothing);
+    expect(find.text('Retry'), findsNothing);
+    expect(find.text('Not reachable from this network'), findsOneWidget);
+    expect(wire.disk, committed);
+
+    wire.intercept = null;
+    await t.tap(find.byTooltip('Refresh factories'));
+    await t.pumpAndSettle();
+    expect(find.text('Signed in'), findsOneWidget);
+    expect(wire.disk, isNot(committed));
+    expect(banner, findsNothing);
+  });
 
   testWidgets(
     'request serialization includes delayed reads, refresh joins in flight, 401 clears just one row',
@@ -254,17 +293,23 @@ void main() {
       await t.tap(find.text('Cancel'));
       await t.pumpAndSettle();
       expect(wire.signed, {_a, _b});
-      expect(wire.log, [
-        '$_a/health',
-        '$_a$_overview',
-        '$_b/health',
-        '$_b$_overview',
-      ]);
+      // Either row can resume first. Each must refresh exactly once in order.
+      expect(wire.log, hasLength(4));
+      for (final origin in [_a, _b]) {
+        expect(find.text(origin), findsOneWidget);
+        expect(wire.log.where((url) => Uri.parse(url).origin == origin), [
+          '$origin/health',
+          '$origin$_overview',
+        ]);
+      }
+      wire.log.clear();
       await t.tap(find.byTooltip('Remove $_a'));
       await t.pumpAndSettle();
       await t.tap(find.text('Remove'));
       await t.pumpAndSettle();
-      expect(wire.log.last, '$_a/api/v1/auth/sign-out');
+      expect(wire.log.where((url) => url.endsWith(AuthPost.signOut.path)), [
+        '$_a${AuthPost.signOut.path}',
+      ]);
       expect(wire.signed, {_b});
       expect(find.text(_a), findsNothing);
       expect(find.text(_b), findsOneWidget);
