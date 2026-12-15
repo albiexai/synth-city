@@ -79,6 +79,7 @@ func (m *model) openOverview(now time.Time) tea.Cmd {
 		m.notice("Overview is not available", now)
 		return nil
 	}
+	m.overviewBack = nil
 	m.overview = &overviewPanel{follow: true}
 	return m.readOverview()
 }
@@ -194,12 +195,28 @@ func (m *model) overviewKey(key string, now time.Time) tea.Cmd {
 		if category == "total" {
 			category = "all"
 		}
+		// The counts cover the whole factory, so the board must too: no team and no campaign scope.
+		hadTeam := m.query.Team != 0
 		m.closeOverview()
-		m.query.Category = category
-		m.pages = nil
-		return m.changePage("", sample{})
+		m.overviewBack = p
+		m.query.Team, m.teamName, m.query.Category = 0, "", category
+		cmd := m.switchScope(false)
+		if hadTeam {
+			m.notice("Showing all teams", now) // after the switch, which clears the note
+		}
+		return cmd
 	}
 	return nil
+}
+
+// returnToOverview brings back the Overview that a count opened the board from, on the same row.
+// It is a copy, so a late answer to a read that closing cancelled cannot reach it.
+func (m *model) returnToOverview() tea.Cmd {
+	back := *m.overviewBack
+	m.overviewBack = nil
+	back.ctx, back.cancel, back.follow = nil, nil, true
+	m.overview = &back
+	return m.readOverview()
 }
 
 func overviewFresh(o *overviewPanel, now time.Time) bool {

@@ -139,6 +139,7 @@ type model struct {
 	issue                *issueReader
 	campaigns            *campaignPanel
 	overview             *overviewPanel
+	overviewBack         *overviewPanel // the Overview that a count opened this board from; Esc returns to it
 	overviewer           overviewReader // nil when the client cannot read the Overview
 	teams                *teamsPanel
 	campaignList         *campaignListPanel
@@ -613,6 +614,9 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	case "esc":
 		if m.inspect != nil {
 			return m.back()
+		}
+		if m.overviewBack != nil {
+			return m.returnToOverview()
 		}
 	case "s", "c", "[", "]":
 		if m.inspect != nil {

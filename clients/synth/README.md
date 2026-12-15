@@ -166,10 +166,10 @@ The Overview shows the same facts as the Android Overview. It only reads.
 | Key | Action |
 |---|---|
 | `↑`/`↓` or `j`/`k` | Select a count |
-| `Enter` | Open the workboard with that count's category (the total opens all work). The team filter stays. |
+| `Enter` | Open the workboard with that count's category (the total opens all work). The counts cover the whole factory, so the board shows all teams and clears the campaign scope. |
 | `PgUp`/`PgDn` | Scroll a long screen |
 | `r` | Refresh now |
-| `Esc` or `H` | Return to the workboard |
+| `Esc` or `H` | Return to the workboard. On the board that a count opened, `Esc` returns to the Overview. |
 
 A controller older than 4.5 has no Overview route. The screen then says `Overview needs 4.5 or later`, and the workboard keeps working.
 
