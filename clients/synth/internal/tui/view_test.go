@@ -134,11 +134,17 @@ func TestViewNeverPrintsUntrustedControlsOrOverflows(t *testing.T) {
 	retro := &campaignListPanel{items: campaigns.items, retro: &campaignRetro{campaign: campaigns.items[0], readAt: time.Unix(0, 0), err: errors.New(bad),
 		health: factory.CampaignHealth{Source: "frozen", AsOf: time.Unix(0, 0), Timed: &one, Items: &one, ItemTimeReason: bad, CostCoverage: "partial"},
 		pace:   &factory.CampaignPace{AuthorLabel: bad, Findings: []factory.PaceFinding{{Title: bad, Reading: bad, Figures: []factory.PaceFigure{{Label: bad, Value: bad, Unit: bad, Coverage: bad}}}}}}}
-	s := screen{Selected: w.ID, Items: []factory.Work{w}, Detail: &w, Status: bad, Note: bad, Category: bad, TeamLabel: bad, Events: []string{bad}, Counts: map[string]int{"attention": 1}}
+	s := screen{Account: accountLabel(factory.Identity{Name: bad, Role: bad}), SignInNeeded: true, Host: plain(bad), Selected: w.ID, Items: []factory.Work{w}, Detail: &w, Status: bad, Note: bad, Category: bad, TeamLabel: bad, Events: []string{bad}, Counts: map[string]int{"attention": 1}}
 	for _, size := range [][2]int{{0, 8}, {40, 0}, {1, 1}, {2, 10}, {12, 5}, {32, 16}, {80, 24}, {100, 12}, {183, 55}} {
 		s.Width, s.Height = size[0], size[1]
-		for _, mode := range []string{"board", "inspection", "follow", "help", "picker", "teams", "campaigns", "retrospective"} {
-			s.picker, s.teams, s.campaignList = nil, nil, nil
+		for _, mode := range []string{"board", "inspection", "follow", "help", "picker", "teams", "campaigns", "retrospective", "signin_code", "signin_failed"} {
+			s.picker, s.teams, s.campaignList, s.signIn = nil, nil, nil, nil
+			if mode == "signin_code" {
+				s.signIn = &signInPanel{phase: "code", challenge: factory.Challenge{Code: bad}, expiresAt: time.Unix(1<<30, 0)}
+			}
+			if mode == "signin_failed" {
+				s.signIn = &signInPanel{phase: "failed", reason: bad}
+			}
 			if mode == "campaigns" {
 				s.campaignList = campaigns
 			}

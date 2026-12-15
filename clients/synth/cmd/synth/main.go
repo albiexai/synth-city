@@ -28,6 +28,12 @@ const help = `synth — observe a Synth City controller
   synth watch work ID [--interval 5s]
   synth work list [--team ID] [--category STATE | --attention] [--cursor TOKEN] [--json]
   synth work show ID [--json]
+  synth sign in
+  synth sign out
+
+Sign in uses GitHub's device flow: open the address it prints and enter the code. The session is kept in
+$XDG_CONFIG_HOME/synth/sessions.json (default ~/.config/synth/sessions.json), for this controller only.
+With sign-in on, the operator token is never sent. On the workboard, press I to sign in and O to sign out.
 
 Without a command, open the live workboard. A terminal is required for watch.
 Work list returns one page; pass its next cursor with the same filters to continue.
@@ -104,6 +110,8 @@ func parse(args []string) (options, error) {
 		o.command = "watch"
 	case len(words) == 2 && words[0] == "work" && words[1] == "list":
 		o.command = "list"
+	case len(words) == 2 && words[0] == "sign" && (words[1] == "in" || words[1] == "out"):
+		o.command = "sign " + words[1]
 	case len(words) == 3 && ((words[0] == "watch" && words[1] == "work") || (words[0] == "work" && words[1] == "show")):
 		o.command = "show"
 		if words[0] == "watch" {
@@ -133,7 +141,7 @@ func parse(args []string) (options, error) {
 				invalid = errors.New("--server-name requires watch")
 			}
 		case "json":
-			if interactive {
+			if interactive || strings.HasPrefix(o.command, "sign ") {
 				invalid = errors.New("--json requires work list or work show")
 			}
 		case "cursor":
@@ -189,6 +197,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	q := factory.Query{Team: o.team, Category: o.category, Cursor: o.cursor}
 	switch o.command {
+	case "sign in":
+		return signIn(ctx, c, out)
+	case "sign out":
+		if err := c.SignOut(ctx); err != nil {
+			_, err = fmt.Fprintln(out, "Signed out here · the controller did not confirm")
+			return err
+		}
+		_, err = fmt.Fprintln(out, "Signed out")
+		return err
 	case "watch", "follow":
 		f, ok := out.(*os.File)
 		if !ok || !term.IsTerminal(int(f.Fd())) || !term.IsTerminal(int(os.Stdin.Fd())) {
@@ -246,6 +263,56 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			}
 		}
 		return nil
+	}
+}
+
+// Tests replace these to run at once.
+var (
+	now  = time.Now
+	wait = func(ctx context.Context, d time.Duration) error {
+		select {
+		case <-time.After(d):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+)
+
+// signIn runs the device flow in plain text. It prints the code and the fixed
+// GitHub address, never the session.
+func signIn(ctx context.Context, c *factory.Client, out io.Writer) error {
+	ch, err := c.BeginSignIn(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "Open %s\nEnter the code %s\nWaiting for approval…\n", factory.DevicePage, ch.Code); err != nil {
+		return err
+	}
+	deadline, interval, delay := now().Add(ch.ExpiresIn), ch.Interval, ch.Interval
+	for {
+		if err := wait(ctx, delay); err != nil {
+			return err
+		}
+		if !now().Before(deadline) {
+			return errors.New("the code expired; sign in again for a new code")
+		}
+		poll, err := c.PollSignIn(ctx, ch, interval)
+		if err != nil {
+			return err
+		}
+		switch poll.Kind {
+		case factory.PollStopped:
+			return errors.New(strings.ToLower(poll.Reason[:1]) + poll.Reason[1:])
+		case factory.PollApproved:
+			id, err := c.FinishSignIn(ctx, ch, poll.Session)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(out, "Signed in as %s (%s)\n", id.Name, id.Role)
+			return err
+		}
+		interval, delay = poll.Interval, poll.Wait
 	}
 }
 

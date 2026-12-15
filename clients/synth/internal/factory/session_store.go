@@ -23,6 +23,9 @@ type SessionStore interface {
 	Load(origin string) (session string, found bool, err error)
 	Save(origin, session string) error
 	Delete(origin string) error
+	// DeleteIf deletes the origin's session only if it still equals session, in
+	// one step. It says whether it deleted. A newer session is never lost.
+	DeleteIf(origin, session string) (bool, error)
 }
 
 // originOf names the destination a session belongs to: scheme, host and port,
@@ -115,6 +118,15 @@ func (s *fileStore) Save(origin, session string) error {
 
 func (s *fileStore) Delete(origin string) error {
 	return s.update(func(sessions map[string]string) { delete(sessions, origin) })
+}
+
+func (s *fileStore) DeleteIf(origin, session string) (deleted bool, err error) {
+	err = s.update(func(sessions map[string]string) {
+		if deleted = sessions[origin] == session; deleted {
+			delete(sessions, origin)
+		}
+	})
+	return deleted && err == nil, err
 }
 
 // update replaces the file in one step. A refused file is never overwritten.

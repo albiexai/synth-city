@@ -134,3 +134,24 @@ func TestDefaultSessionPath(t *testing.T) {
 		t.Errorf("got %s", got)
 	}
 }
+
+func TestDeleteIfDeletesOnlyTheSessionItWasGiven(t *testing.T) {
+	store, _ := newStore(t)
+	const origin = "https://a.example:443"
+	store.Save(origin, "newer")
+	if deleted, err := store.DeleteIf(origin, "older"); deleted || err != nil {
+		t.Fatalf("deleted a different session: %v %v", deleted, err)
+	}
+	if got, found, _ := store.Load(origin); got != "newer" || !found {
+		t.Fatal("the newer session was lost")
+	}
+	if deleted, err := store.DeleteIf(origin, "newer"); !deleted || err != nil {
+		t.Fatalf("did not delete the matching session: %v %v", deleted, err)
+	}
+	if _, found, _ := store.Load(origin); found {
+		t.Error("session kept")
+	}
+	if deleted, err := store.DeleteIf(origin, "newer"); deleted || err != nil {
+		t.Errorf("an absent session: %v %v", deleted, err)
+	}
+}

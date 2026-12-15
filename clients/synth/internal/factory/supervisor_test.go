@@ -81,3 +81,35 @@ func TestSupervisorCredentialBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSupervisorKeepsTheUsersRefusals(t *testing.T) {
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "fixture")
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		want   func(error) bool
+	}{
+		"not the director": {403, `{"detail":"not_team_director"}`, func(err error) bool {
+			var he *HTTPError
+			return errors.As(err, &he) && he.Code == "not_team_director" && !errors.Is(err, ErrSupervisorAuth)
+		}},
+		"other 403": {403, `{"detail":"forbidden"}`, func(err error) bool { return errors.Is(err, ErrSupervisorAuth) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := serveSignInOff(t, func(w http.ResponseWriter, r *http.Request) { http.Error(w, tc.body, tc.status) })
+			if _, err := c.Supervisor(t.Context(), 1); !tc.want(err) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+	t.Run("session rejected", func(t *testing.T) {
+		c, _, store := newDevice(t)
+		store.Save(c.origin, "stored-session")
+		c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}, Request: r}, nil
+		})
+		if _, err := c.Supervisor(t.Context(), 1); !errors.Is(err, ErrSignInNeeded) || errors.Is(err, ErrSupervisorAuth) {
+			t.Fatalf("got %v", err)
+		}
+	})
+}

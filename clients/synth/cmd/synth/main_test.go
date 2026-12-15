@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestListKeepsUnknownWireFieldsInJSON(t *testing.T) {
@@ -87,5 +91,116 @@ func TestRejectsAmbiguousOrUnsafeArguments(t *testing.T) {
 				t.Fatal("invalid arguments accepted")
 			}
 		})
+	}
+}
+
+const (
+	instance = "11111111-1111-4111-8111-111111111111"
+	secret   = "cli-session-secret"
+)
+
+// signInServer is a controller that approves the second poll.
+func signInServer(t *testing.T, factoryID string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var seen []string
+	polls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v1/auth/status":
+			fmt.Fprintf(w, `{"signin_enabled":true,"device_flow_enabled":true,"instance_id":%q}`, instance)
+		case "/api/v1/auth/github/device/start":
+			fmt.Fprint(w, `{"user_code":"WDJB-MJHT","verification_uri":"https://evil.example","handle":"h","interval":5,"expires_in":900}`)
+		case "/api/v1/auth/github/device/poll":
+			if polls++; polls == 1 {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			fmt.Fprintf(w, `{"session_token":%q,"user":{}}`, secret)
+		case "/api/v1/auth/me":
+			fmt.Fprintf(w, `{"display_name":"Ada","role":"member","instance_id":%q}`, factoryID)
+		case "/api/v1/auth/sign-out":
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, &seen
+}
+
+func fastClock(t *testing.T) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	oldWait, oldNow := wait, now
+	wait = func(context.Context, time.Duration) error { return nil }
+	t.Cleanup(func() { wait, now = oldWait, oldNow })
+}
+
+func TestSignInAndOutWithoutEverPrintingTheSession(t *testing.T) {
+	fastClock(t)
+	server, seen := signInServer(t, instance)
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"--server", server.URL, "sign", "in"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Open https://github.com/login/device", "Enter the code WDJB-MJHT", "Signed in as Ada (member)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), secret) || strings.Contains(out.String(), "evil.example") {
+		t.Errorf("printed a session or the controller's address:\n%s", out.String())
+	}
+	stored, _ := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "synth", "sessions.json"))
+	if !strings.Contains(string(stored), secret) {
+		t.Error("the session was not saved")
+	}
+	out.Reset()
+	if err := run(context.Background(), []string{"--server", server.URL, "sign", "out"}, &out); err != nil || out.String() != "Signed out\n" {
+		t.Fatalf("sign out: %q %v", out.String(), err)
+	}
+	if stored, _ = os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "synth", "sessions.json")); strings.Contains(string(stored), secret) {
+		t.Error("the session was kept after sign out")
+	}
+	if got := strings.Join(*seen, ","); !strings.Contains(got, "POST /api/v1/auth/sign-out") {
+		t.Errorf("requests: %s", got)
+	}
+}
+
+func TestSignInRefusesAnotherFactory(t *testing.T) {
+	fastClock(t)
+	server, _ := signInServer(t, "22222222-2222-4222-8222-222222222222")
+	var out bytes.Buffer
+	err := run(context.Background(), []string{"--server", server.URL, "sign", "in"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "not the factory the code described") {
+		t.Fatalf("got %v", err)
+	}
+	if stored, _ := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "synth", "sessions.json")); strings.Contains(string(stored), secret) {
+		t.Error("saved a session from another factory")
+	}
+	if strings.Contains(out.String(), secret) || strings.Contains(err.Error(), secret) {
+		t.Error("printed a session")
+	}
+}
+
+func TestSignInEndsAtExpiryAndOutWithoutSessionIsQuiet(t *testing.T) {
+	fastClock(t)
+	server, _ := signInServer(t, instance)
+	clock := time.Unix(0, 0)
+	now = func() time.Time { clock = clock.Add(10 * time.Minute); return clock } // two reads pass the 15 minute lifetime
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"--server", server.URL, "sign", "in"}, &out); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("got %v", err)
+	}
+	out.Reset()
+	if err := run(context.Background(), []string{"--server", server.URL, "sign", "out"}, &out); err != nil || out.String() != "Signed out\n" {
+		t.Errorf("sign out without a session: %q %v", out.String(), err)
+	}
+}
+
+func TestSignCommandsTakeNoFlagsMeantForOtherCommands(t *testing.T) {
+	for _, args := range [][]string{{"sign"}, {"sign", "up"}, {"sign", "in", "--team", "1"}, {"sign", "out", "--json"}} {
+		if err := run(context.Background(), args, io.Discard); err == nil {
+			t.Errorf("accepted %v", args)
+		}
 	}
 }

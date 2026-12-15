@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -337,6 +338,113 @@ func TestReadsCarryTheStoredSessionAndDropItOn401(t *testing.T) {
 	}
 	if !c.SignInNeeded() {
 		t.Error("sign-in not flagged")
+	}
+}
+
+func TestSlowUnauthorizedReadKeepsANewerSession(t *testing.T) {
+	c, _, store := newDevice(t)
+	store.Save(c.origin, "old-session")
+	c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		store.Save(c.origin, "newer-session") // sign-in finishes while this read is in flight
+		return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}, Request: r}, nil
+	})
+	_, err := c.Teams(t.Context())
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Status != 401 || errors.Is(err, ErrSignInNeeded) {
+		t.Fatalf("got %v", err)
+	}
+	if got, found, _ := store.Load(c.origin); !found || got != "newer-session" {
+		t.Error("a 401 for the old session deleted the new one")
+	}
+	if c.SignInNeeded() {
+		t.Error("sign-in flagged although a newer session exists")
+	}
+}
+
+func TestIdentityFailureSignsOutTheNewSessionExceptOn401(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, tc := range map[string]struct {
+		me   reply
+		ctx  context.Context
+		want int
+	}{
+		"server error": {reply{code: 500}, t.Context(), 1},
+		"bad body":     {reply{code: 200, body: `[]`}, t.Context(), 1},
+		"cancelled":    {reply{code: 200, body: meJSON(factoryA)}, cancelled, 1},
+		"unauthorized": {reply{code: 401}, t.Context(), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, d, _ := newDevice(t)
+			d.me[newSession] = tc.me
+			ch, _ := c.BeginSignIn(t.Context())
+			if _, err := c.FinishSignIn(tc.ctx, ch, NewSession{newSession}); err == nil {
+				t.Fatal("finished")
+			}
+			out := d.calls("/api/v1/auth/sign-out")
+			if len(out) != tc.want || (tc.want == 1 && out[0].session != newSession) {
+				t.Errorf("sign-out requests: %+v", out)
+			}
+		})
+	}
+}
+
+// staleLoads answers every Load with an old session, as a read that started
+// before a newer session was saved would see it.
+type staleLoads struct {
+	SessionStore
+	old string
+}
+
+func (s staleLoads) Load(string) (string, bool, error) { return s.old, true, nil }
+
+func TestRejectedSessionIsDeletedAtomicallyOrNotAtAll(t *testing.T) {
+	c, _, store := newDevice(t)
+	store.Save(c.origin, "newer-session")
+	c.sessions = staleLoads{store, "old-session"}
+	c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}, Request: r}, nil
+	})
+	if _, err := c.Teams(t.Context()); err == nil {
+		t.Fatal("no error")
+	}
+	if got, found, _ := store.Load(c.origin); !found || got != "newer-session" {
+		t.Error("a 401 for the old session deleted the newer one")
+	}
+}
+
+type closeHook struct {
+	io.Reader
+	then func()
+}
+
+func (c closeHook) Close() error { c.then(); return nil }
+
+func TestEscWhileTheIdentityIsReadKeepsNoSession(t *testing.T) {
+	c, d, store := newDevice(t)
+	ch, _ := c.BeginSignIn(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body == nil {
+			r.Body = http.NoBody
+		}
+		rec := httptest.NewRecorder()
+		d.handler(rec, r)
+		resp := rec.Result()
+		if r.URL.Path == "/api/v1/auth/me" {
+			resp.Body = closeHook{resp.Body, cancel} // Esc arrives once the answer is read
+		}
+		return resp, nil
+	})
+	if _, err := c.FinishSignIn(ctx, ch, NewSession{newSession}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	if _, found, _ := store.Load(c.origin); found {
+		t.Error("a cancelled sign-in kept its session")
+	}
+	if out := d.calls("/api/v1/auth/sign-out"); len(out) != 1 || out[0].session != newSession {
+		t.Errorf("the session was not signed out: %+v", out)
 	}
 }
 

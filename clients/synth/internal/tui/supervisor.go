@@ -145,6 +145,8 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 		}
 	}
 	switch {
+	case refusal(a.err) != "":
+		add(danger, refusal(a.err))
 	case errors.Is(a.err, factory.ErrSupervisorAuth):
 		add(danger, "Authentication required · set a valid SYNTH_CITY_OPERATOR_TOKEN")
 	case errors.Is(a.err, factory.ErrUnavailable):
