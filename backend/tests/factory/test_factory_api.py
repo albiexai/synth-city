@@ -166,6 +166,8 @@ async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_c
      "The pull request is a draft. The owner must mark it ready."),
     ("verifying", f"Required GitHub checks blocked: {PRIVATE}: missing", "unknown", "required_check_missing",
      "One or more configured required checks are missing on the candidate commit."),
+    ("verifying", f"GitHub checks inconclusive: {PRIVATE} (cancelled). Required CI remains blocked.", "unknown",
+     "required_checks_inconclusive", "A required check was inconclusive and still needs a successful result."),
     ("verifying", f"GitHub checks are unavailable; will poll again: {PRIVATE}", "unknown", "required_ci_unreadable",
      "Required GitHub check evidence could not be read."),
     ("verifying", "Required CI observation was deferred. The controller will check again.", "unknown",
@@ -178,6 +180,8 @@ async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_c
      "Waiting for the controller to evaluate automatic merge."),
     ("ready_for_review", f"Transient merge failure: {PRIVATE}", "unknown", "auto_merge_retry_pending",
      "The last automatic merge attempt failed temporarily. The controller will try again."),
+    ("ready_for_review", f"Auto-merge retry budget exhausted after transient merge failure: {PRIVATE}", "human",
+     "auto_merge_retries_exhausted", "Automatic merge exhausted its retries. A human must review the merge failure."),
     ("verifying", PRIVATE, "unknown", "checks_running", "Checks are being verified."),
 ])
 async def test_work_projects_safe_verification_and_merge_waits(

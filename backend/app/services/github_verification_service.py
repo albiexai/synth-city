@@ -2979,9 +2979,9 @@ class GithubVerificationService:
                 _same_value(GithubWorkItem.status_note, previous_note),
             ).values(status_note=_CI_OBSERVATION_DEFERRED).execution_options(synchronize_session=False))
             await db.commit()
-        except OperationalError:
+        except OperationalError as error:
             # A contended observation can also prevent this note from being written.
-            await db.rollback()
+            await recover_session(db, error)
 
     async def _verify_item(
         self,

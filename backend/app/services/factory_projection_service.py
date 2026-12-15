@@ -66,6 +66,7 @@ REASON_SUMMARIES = {
     "independent_acceptance_required": "A current independent reviewer must accept the candidate commit.",
     "required_check_missing": "One or more configured required checks are missing on the candidate commit.",
     "required_check_unsuccessful": "One or more configured required checks still need a successful result.",
+    "required_checks_inconclusive": "A required check was inconclusive and still needs a successful result.",
     "required_ci_unreadable": "Required GitHub check evidence could not be read.",
     "ci_observation_deferred": "The required check observation could not be completed. The controller will check again.",
     "merge_base_changed": "The pull request base changed during the approved-path comparison.",
@@ -74,6 +75,7 @@ REASON_SUMMARIES = {
     "merge_checks_pending": "GitHub checks or commit statuses are still pending for this merge.",
     "merge_checks_stalled": "GitHub checks exceeded the configured automatic merge wait.",
     "auto_merge_retry_pending": "The last automatic merge attempt failed temporarily. The controller will try again.",
+    "auto_merge_retries_exhausted": "Automatic merge exhausted its retries. A human must review the merge failure.",
     "auto_merge_cap_reached": "The repository has reached its daily automatic merge limit.",
     "auto_merge_pending": "Waiting for the controller to evaluate automatic merge.",
     "owner_ack_required": "Waiting for the assigned owner to acknowledge the plan.",
@@ -102,6 +104,7 @@ _VERIFICATION_WAIT_PREFIXES = (
     (("Review hold labels could not be read", "Review hold label is invalid"), "unknown", "review_hold_unavailable"),
     (("Waiting for reviewer acceptance", "Reviewer requires changes at head", "Head changed since acceptance",
       "The acceptance at head"), "human", "independent_acceptance_required"),
+    (("GitHub checks inconclusive:",), "unknown", "required_checks_inconclusive"),
     (("GitHub checks are unavailable",), "unknown", "required_ci_unreadable"),
     (("Required CI observation was deferred.",), "unknown", "ci_observation_deferred"),
     (("initial_paths_inconclusive: the PR base changed",), "unknown", "merge_base_changed"),
@@ -110,6 +113,7 @@ _VERIFICATION_WAIT_PREFIXES = (
     (("Auto-merge waiting for checks",), "unknown", "merge_checks_pending"),
     (("Auto-merge blocked: GitHub checks stalled",), "human", "merge_checks_stalled"),
     (("Transient merge failure",), "unknown", "auto_merge_retry_pending"),
+    (("Auto-merge retry budget exhausted",), "human", "auto_merge_retries_exhausted"),
     (("Auto-merge budget exhausted",), "human", "auto_merge_cap_reached"),
 )
 # #1181: the dispatcher's own list, so the projection never falls behind it.
