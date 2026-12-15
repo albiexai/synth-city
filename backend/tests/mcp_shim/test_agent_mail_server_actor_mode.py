@@ -1,5 +1,8 @@
 """Exercise managed Supervisor transport with an in-memory HTTP endpoint."""
 
+import argparse
+from inspect import getsource, getsourcefile
+
 import httpx
 import pytest
 
@@ -54,6 +57,34 @@ def test_actor_checkin_uses_the_same_credential_free_transport(actor_transport):
     assert actor_transport[0][2]["headers"] == {"X-Synth-City-Supervisor-Session": "17"}
 
 
+def test_actor_mail_direct_transport_ignores_environment(actor_transport):
+    shim._synth_city_request("GET", "agent-teams", "/example")
+    assert actor_transport[0][2].get("trust_env") is False
+
+
+@pytest.mark.asyncio
+async def test_actor_mail_bounded_transport_ignores_environment(actor_transport, monkeypatch):
+    client_options = []
+
+    class FakeAsyncClient:
+        def __init__(self, **options):
+            client_options.append(options)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def request(self, method, url, **kwargs):
+            return httpx.Response(200, json={}, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(shim.httpx, "AsyncClient", FakeAsyncClient)
+    response = await shim._bounded_http_request("GET", "http://controller.invalid/api/v1/example", 1, 1, {})
+    assert response.status_code == 200
+    assert client_options[0].get("trust_env") is False
+
+
 def test_supervisor_api_refuses_a_non_api_path_before_transport(monkeypatch):
     from mcp_shim import supervisor_api
 
@@ -77,7 +108,7 @@ def test_supervisor_api_sends_only_pane_identity(monkeypatch):
     calls = []
 
     def request(method, url, **kwargs):
-        calls.append((method, url, kwargs["headers"]))
+        calls.append((method, url, kwargs["headers"], kwargs.get("trust_env"), kwargs.get("follow_redirects")))
         return httpx.Response(200, json={"ok": True}, request=httpx.Request(method, url))
 
     monkeypatch.setenv("SYNTH_CITY_URL", "http://127.0.0.1:8000")
@@ -86,7 +117,59 @@ def test_supervisor_api_sends_only_pane_identity(monkeypatch):
     monkeypatch.setattr(supervisor_api.httpx, "request", request)
     assert supervisor_api.main(["GET", "/api/v1/factory/work-items"]) == 0
     assert calls == [("GET", "http://127.0.0.1:8000/api/v1/factory/work-items",
-                      {"X-Synth-City-Supervisor-Session": "17"})]
+                      {"X-Synth-City-Supervisor-Session": "17"}, False, False)]
+
+
+def test_supervisor_api_checks_path_segments_purely():
+    from mcp_shim import supervisor_api
+
+    assert supervisor_api._api_path("/api/v1/example") == "/api/v1/example"
+    with pytest.raises(argparse.ArgumentTypeError, match="path must stay inside"):
+        supervisor_api._api_path("/api/v1/./example")
+
+
+def _replace_transport_guard(monkeypatch, module, name, condition, replacement):
+    original = getattr(module, name)
+    source = getsource(original)
+    if source.count(condition) != 1:
+        raise RuntimeError(f"could not isolate the protected condition in {name}")
+    variant = dict(vars(module))
+    exec(compile(source.replace(condition, replacement, 1), getsourcefile(original), "exec"), variant)
+    monkeypatch.setattr(module, name, variant[name])
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Direct actor Mail must ignore environment settings.")
+def test_direct_mail_invariant_detects_removed_environment_isolation(actor_transport, monkeypatch):
+    _replace_transport_guard(monkeypatch, shim, "_synth_city_request", 'kwargs["trust_env"] = False', "pass")
+    test_actor_mail_direct_transport_ignores_environment(actor_transport)
+
+
+@pytest.mark.asyncio
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Bounded actor Mail must ignore environment settings.")
+async def test_bounded_mail_invariant_detects_removed_environment_isolation(actor_transport, monkeypatch):
+    _replace_transport_guard(monkeypatch, shim, "_bounded_http_request", '{"trust_env": False}', "{}")
+    await test_actor_mail_bounded_transport_ignores_environment(actor_transport, monkeypatch)
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The Supervisor API must ignore environment settings.")
+def test_api_invariant_detects_removed_environment_isolation(monkeypatch):
+    from mcp_shim import supervisor_api
+
+    _replace_transport_guard(monkeypatch, supervisor_api, "main", "trust_env=False, ", "")
+    test_supervisor_api_sends_only_pane_identity(monkeypatch)
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=pytest.fail.Exception, reason="The API path validator must reject dot segments.")
+def test_api_invariant_detects_removed_segment_check(monkeypatch):
+    from mcp_shim import supervisor_api
+
+    _replace_transport_guard(monkeypatch, supervisor_api, "_api_path",
+                             'or any(segment in {".", ".."} for segment in path.split("/"))', "")
+    test_supervisor_api_checks_path_segments_purely()
 
 
 @pytest.mark.removal_probe

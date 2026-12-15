@@ -1,7 +1,8 @@
 """Install service: status, confirmed endpoints, Claude Code and Codex mutation paths."""
 import json
+from inspect import getsource, getsourcefile
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -11,6 +12,86 @@ from app.database import get_db
 from app.main import app
 from app.models.schemas import AgentMailInstallStatus
 from app.services import agent_mail_install_service as install
+
+
+def _supervisor_install_fakes(monkeypatch, *, present):
+    executor = Mock()
+    executor.execute.return_value = SimpleNamespace(exit_code=0)
+    claude = AsyncMock()
+    monkeypatch.setattr(install.mcp_service, "get_server", AsyncMock(return_value=object() if present else None))
+    monkeypatch.setattr(install.mcp_service, "add_server", claude)
+    monkeypatch.setattr(install, "codex_mcp_installed", lambda: present)
+    monkeypatch.setattr(install, "_codex_executor", lambda: executor)
+    monkeypatch.setattr(install, "_backup_before_mutation", AsyncMock())
+    monkeypatch.setattr(install, "_require_upgrade_complete", Mock())
+    return executor, claude
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_supervisor_mail_preserves_existing_stdio_entry(monkeypatch, provider):
+    executor, claude = _supervisor_install_fakes(monkeypatch, present=True)
+    await install.ensure_supervisor_mail(provider)
+    executor.execute.assert_not_called()
+    claude.assert_not_awaited()
+    install._backup_before_mutation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_mail_installs_a_missing_codex_stdio_entry(monkeypatch):
+    executor, claude = _supervisor_install_fakes(monkeypatch, present=False)
+    await install.ensure_supervisor_mail("codex-cli")
+    [(operation, arguments)] = [call.args for call in executor.execute.call_args_list]
+    assert operation == "mcp" and arguments[0] == "add"
+    assert install.MCP_SERVER_NAME in arguments and arguments[-1] == install.shim_path()
+    assert "SYNTH_CITY_PROVIDER=codex-cli" in arguments
+    assert all(not arg.startswith("SYNTH_CITY_SUPERVISOR_SESSION_ID=") for arg in arguments)
+    claude.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_mail_refuses_other_providers(monkeypatch):
+    executor, claude = _supervisor_install_fakes(monkeypatch, present=False)
+    with pytest.raises(ValueError, match="Unsupported Supervisor provider"):
+        await install.ensure_supervisor_mail("fixture-provider")
+    executor.execute.assert_not_called()
+    claude.assert_not_awaited()
+
+
+def _replace_supervisor_install_guard(monkeypatch, condition, replacement):
+    original = install.ensure_supervisor_mail
+    source = getsource(original)
+    if source.count(condition) != 1:
+        raise RuntimeError("could not isolate the provider install guard")
+    variant = dict(vars(install))
+    exec(compile(source.replace(condition, replacement, 1), getsourcefile(original), "exec"), variant)
+    monkeypatch.setattr(install, "ensure_supervisor_mail", variant["ensure_supervisor_mail"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="An existing managed Mail entry must not be reinstalled.")
+@pytest.mark.parametrize(("provider", "condition"), [
+    ("claude-code", 'if await mcp_service.get_server(MCP_SERVER_NAME, "user") is None:'),
+    ("codex-cli", "if not await asyncio.to_thread(codex_mcp_installed):"),
+])
+async def test_install_invariant_detects_removed_existing_provider_guard(monkeypatch, provider, condition):
+    _supervisor_install_fakes(monkeypatch, present=True)
+    _replace_supervisor_install_guard(monkeypatch, condition, "if True:")
+    # The variant captures the in-memory provider doubles from this test.
+    await install.ensure_supervisor_mail(provider)
+    if provider == "claude-code":
+        install.mcp_service.add_server.assert_not_awaited()
+    else:
+        install._codex_executor().execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=pytest.fail.Exception, reason="Only the managed providers support Supervisor Mail.")
+async def test_install_invariant_detects_removed_provider_refusal(monkeypatch):
+    _replace_supervisor_install_guard(monkeypatch, 'raise ValueError("Unsupported Supervisor provider")', "pass")
+    await test_supervisor_mail_refuses_other_providers(monkeypatch)
 
 
 @pytest_asyncio.fixture

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from inspect import getsource, getsourcefile
+from textwrap import dedent
 from unittest.mock import Mock
 
 import pytest
@@ -21,23 +22,62 @@ pytestmark = pytest.mark.asyncio
 QUESTION = "❯ 1. Confirm the next step\n☐ Continue\nEnter to select · ↑/↓ to navigate · Esc to cancel"
 
 
-async def test_running_supervisor_projects_question_and_clears_on_idle_screen(env):
+@pytest.mark.parametrize("unknown_screen", [None, "Running a tool"], ids=["unavailable", "unrecognised"])
+async def test_running_supervisor_wait_depends_on_latest_observation(env, unknown_screen):
     row = await _launch(env, payload=env.payload.model_copy(update={"provider": "claude-code"}))
     probe = FakePaneProbe(row)
-    probe.capture = Mock(side_effect=[QUESTION, "Running a tool", QUESTION, "❯ "])
+    probe.capture = Mock(side_effect=[QUESTION, QUESTION, unknown_screen, QUESTION, "❯ "])
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     async with env.sessions() as db:
-        for offset in (0, 5, 10):
+        for offset, elapsed_start in ((0, 0), (5, 0), (10, None), (15, 15), (20, None)):
             await reconcile.reconcile_all(db, probe=probe, now=now + timedelta(seconds=offset), spawner=env.spawner)
             current = await db.get(SupervisorSession, row.id)
-            assert SupervisorSessionDetail.from_session(current).model_dump()["waiting_input"] == {
-                "reason": "question", "since": now,
-            }
-        await reconcile.reconcile_all(db, probe=probe, now=now + timedelta(seconds=15), spawner=env.spawner)
-        assert SupervisorSessionDetail.from_session(current).model_dump()["waiting_input"] is None
-        assert current.waiting_input_reason is None and current.waiting_input_since is None
-    assert [call.args for call in probe.capture.call_args_list] == [(row.pane_id,)] * 4
+            expected = (None if elapsed_start is None else
+                        {"reason": "question", "since": now + timedelta(seconds=elapsed_start)})
+            assert SupervisorSessionDetail.from_session(current).model_dump()["waiting_input"] == expected
+            if expected is None:
+                assert current.waiting_input_reason is None and current.waiting_input_since is None
+    assert [call.args for call in probe.capture.call_args_list] == [(row.pane_id,)] * 5
     assert env.spawner.kills == []
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="An unknown capture must discard stale wait evidence.")
+async def test_wait_invariant_detects_removed_unknown_capture_reset(env, monkeypatch):
+    original = reconcile._reconcile_record
+    source = getsource(original)
+    condition = 'if waiting is None or waiting == "clear":'
+    if source.count(condition) != 1:
+        raise RuntimeError("could not isolate the unknown capture reset")
+    variant = dict(vars(reconcile))
+    exec(compile(source.replace(condition, 'if waiting == "clear":', 1), getsourcefile(original), "exec"), variant)
+    monkeypatch.setattr(reconcile, "_reconcile_record", variant["_reconcile_record"])
+    await test_running_supervisor_wait_depends_on_latest_observation(env, None)
+
+
+@pytest.mark.parametrize("state", ["stopped", "lost"])
+async def test_detail_hides_a_wait_when_supervisor_is_no_longer_running(env, state):
+    row = await _launch(env)
+    row.state = state
+    row.waiting_input_reason = "question"
+    row.waiting_input_since = datetime.now(timezone.utc)
+    assert SupervisorSessionDetail.from_session(row).waiting_input is None
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Only a running session can be waiting for input.")
+async def test_detail_invariant_detects_removed_running_guard(env, monkeypatch):
+    from app.api.v1 import supervisor_sessions
+
+    original = SupervisorSessionDetail.from_session.__func__
+    source = dedent(getsource(original))
+    condition = 'session.state == "running" and '
+    if source.count(condition) != 1:
+        raise RuntimeError("could not isolate the running-only guard")
+    variant = dict(vars(supervisor_sessions))
+    exec(compile(source.replace(condition, "", 1), getsourcefile(original), "exec"), variant)
+    monkeypatch.setattr(SupervisorSessionDetail, "from_session", variant["from_session"])
+    await test_detail_hides_a_wait_when_supervisor_is_no_longer_running(env, "stopped")
 
 
 async def test_capture_is_ignored_when_pane_changes_during_observation(env):

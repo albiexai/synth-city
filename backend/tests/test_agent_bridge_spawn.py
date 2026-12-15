@@ -1,6 +1,8 @@
 """Tests for provider-aware tmux spawning."""
 import json
 import shlex
+import tomllib
+from inspect import getsource, getsourcefile
 from types import SimpleNamespace
 
 import pytest
@@ -800,6 +802,99 @@ def test_ordinary_spawn_rejects_reserved_or_invalid_session_names(monkeypatch, t
     with pytest.raises(ValueError):
         spawn.spawn_session("codex-cli", SpawnCommandOptions(directory=str(tmp_path), mode="plain"),
                             session_name=name)
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_codex_supervisor_forwards_session_name_to_the_mail_entry(tmp_path, monkeypatch, installed):
+    from app.services.agent_bridge import spawn
+    from app.services.agent_mail_install_service import MCP_SERVER_NAME
+    from app.services.providers.base import SpawnCommandOptions
+
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=0, stdout="123|%4|0.0\n", stderr="")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    spawn.spawn_session("codex-cli", SpawnCommandOptions(directory=str(tmp_path)),
+                        session_name="synth-supervisor-1-2", supervisor=True,
+                        extra_env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "2"})
+    [tmux_argv] = calls
+    codex_argv = shlex.split(tmux_argv[-1])
+    override = tomllib.loads(codex_argv[codex_argv.index("--config") + 1])["mcp_servers"][MCP_SERVER_NAME]
+    # Both previous configurations use the same registered Mail server. The
+    # per-launch value applies equally to a new entry and a preexisting one.
+    original = {"command": "python", "args": ["agent_mail_server.py"]}
+    if installed:
+        original["env_vars"] = ["OTHER_FIXTURE"]
+    pane_env = dict(arg.split("=", 1) for arg in tmux_argv if arg.startswith("SYNTH_CITY_SUPERVISOR_SESSION_ID="))
+    effective = {**original, **override}
+    passed_to_mcp = {name: pane_env[name] for name in effective["env_vars"] if name in pane_env}
+    assert passed_to_mcp == {"SYNTH_CITY_SUPERVISOR_SESSION_ID": "2"}
+    assert override == {"env_vars": ["SYNTH_CITY_SUPERVISOR_SESSION_ID"]}
+    assert original.get("env_vars") == (["OTHER_FIXTURE"] if installed else None)
+
+
+def test_ordinary_codex_launch_does_not_override_mail_inheritance(tmp_path, monkeypatch):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    spawn.spawn_session("codex-cli", SpawnCommandOptions(directory=str(tmp_path)), session_name="ordinary-fixture",
+                        extra_env={"SYNTH_TEST_MAIL_MARKER": "fixture"})
+    [tmux_argv] = calls
+    assert "env_vars" not in tmux_argv[-1]
+
+
+def test_managed_launch_without_an_environment_does_not_override_mail(tmp_path, monkeypatch):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=0, stdout="123|%4|0.0\n", stderr="")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    spawn.spawn_session("codex-cli", SpawnCommandOptions(directory=str(tmp_path)),
+                        session_name="synth-supervisor-1-2", supervisor=True)
+    [tmux_argv] = calls
+    assert "env_vars" not in tmux_argv[-1]
+
+
+def _replace_codex_forwarding_condition(monkeypatch, replacement):
+    from app.services.agent_bridge import spawn
+
+    original = spawn.spawn_session
+    source = getsource(original)
+    condition = 'if supervisor and provider.id == "codex-cli" and extra_env:'
+    if source.count(condition) != 1:
+        raise RuntimeError("could not isolate the managed Codex launch condition")
+    variant = dict(vars(spawn))
+    exec(compile(source.replace(condition, replacement, 1), getsourcefile(original), "exec"), variant)
+    monkeypatch.setattr(spawn, "spawn_session", variant["spawn_session"])
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Only the managed Codex launch may override Mail inheritance.")
+def test_codex_mail_invariant_detects_removed_managed_launch_guard(tmp_path, monkeypatch):
+    _replace_codex_forwarding_condition(monkeypatch, 'if provider.id == "codex-cli" and extra_env:')
+    test_ordinary_codex_launch_does_not_override_mail_inheritance(tmp_path, monkeypatch)
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Mail inheritance requires a supplied pane session ID.")
+def test_codex_mail_invariant_detects_removed_environment_presence_guard(tmp_path, monkeypatch):
+    _replace_codex_forwarding_condition(monkeypatch, 'if supervisor and provider.id == "codex-cli":')
+    test_managed_launch_without_an_environment_does_not_override_mail(tmp_path, monkeypatch)
 
 
 def test_supervisor_spawn_only_accepts_a_session_id_in_extra_env(tmp_path, monkeypatch):

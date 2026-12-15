@@ -108,10 +108,12 @@ async def _reconcile_record(
         return "lost"
     record.verified_at = now
     waiting = await asyncio.to_thread(_capture_input_wait, record, probe)
-    if waiting == "clear":
+    # An unavailable or unrecognised capture is still unknown. It cannot
+    # substantiate a current wait, just as a recognised clear screen cannot.
+    if waiting is None or waiting == "clear":
         record.waiting_input_reason = None
         record.waiting_input_since = None
-    elif waiting is not None and (waiting != record.waiting_input_reason or record.waiting_input_since is None):
+    elif waiting != record.waiting_input_reason or record.waiting_input_since is None:
         record.waiting_input_reason = waiting
         record.waiting_input_since = now
     if record.provider == "codex-cli" and record.harness_session_id is None:
