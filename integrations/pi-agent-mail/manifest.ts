@@ -131,7 +131,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_check_inbox",
-    "description": "Read your Agent Mail inbox, including messages, context requests, handoffs, and\n    answers. Returned messages are marked read. Check before major work and after\n    finishing a task.",
+    "description": "Read your Agent Mail inbox, including messages, context requests, handoffs, and\n    answers. Member inbox reads mark messages as read. Managed Supervisors read the\n    external actor inbox, which has no unread-only filter.",
     "inputSchema": {
       "properties": {
         "unread_only": {

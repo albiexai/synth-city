@@ -45,6 +45,9 @@ class FakePaneProbe:
     def process_matches(self, pid, start_time):
         return self.starts.get(pid) == start_time
 
+    def capture(self, pane_id):
+        return None
+
 
 def _fake_runtime(env, row, monkeypatch, *, killed=True):
     probe = FakePaneProbe(row)
@@ -199,7 +202,8 @@ async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkey
     assert argv[:3] == ["tmux", "--supervisor-server", "new-session"]
     command = shlex.split(argv[-1])
     expected = ["claude", "--resume", session_id] if provider == "claude-code" else [
-        "codex", "--cd", str(env.path), "resume", session_id,
+        "codex", "--config", 'mcp_servers.albiex-synth-city-mail.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]',
+        "--cd", str(env.path), "resume", session_id,
     ]
     assert command == expected
 

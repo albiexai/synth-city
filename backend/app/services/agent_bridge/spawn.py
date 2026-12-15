@@ -157,6 +157,12 @@ def spawn_session(
             **{**options.__dict__, "session_id": opencode_process_identity.new_session_id()}
         )
     command = provider.build_spawn_command(options)
+    if supervisor and provider.id == "codex-cli" and extra_env:
+        from app.services.agent_mail_install_service import MCP_SERVER_NAME
+
+        # Codex clears the stdio child's environment. Forward the name from this
+        # managed launch without persisting the pane's session identifier.
+        command[1:1] = ["--config", f'mcp_servers.{MCP_SERVER_NAME}.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]']
     provider_env = provider.build_spawn_env(options)
     if provider_env:
         extra_env = {**(extra_env or {}), **provider_env}
