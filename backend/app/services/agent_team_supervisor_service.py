@@ -257,7 +257,7 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
                              managed: tuple[str, str] | None = None,
                              via: str = "token") -> dict:
     """Accept a promise only from the currently bound external actor."""
-    from app.services.operations_health_service import resolve_uncovered_notices
+    from app.services.operations_health_service import operations_health_service, resolve_uncovered_notices
     from app.services.supervisor_ownership import lock_owned_actor, owned_actor_allows_team
 
     current = utc_datetime(now or datetime.now(timezone.utc))
@@ -286,6 +286,8 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
         await db.rollback()
         raise PermissionError("supervisor_actor_not_bound")
     await resolve_uncovered_notices(db, preset_id, now=current.replace(tzinfo=None))
+    if via == "token":
+        await operations_health_service.stage_supervisor_overlap(db, actor_id=actor.id, now=current.replace(tzinfo=None))
     if managed is not None:
         from app.models.database import SupervisorRunEvent
         db.add(SupervisorRunEvent(run_id=managed[0], event="report_authorized"))

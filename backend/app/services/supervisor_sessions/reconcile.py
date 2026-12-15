@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import FactoryUser, SupervisorSession
 from app.services import factory_audit_service as audit
-from app.services.agent_activity_service import _new_codex_rollout
+from app.services.agent_activity_service import _new_codex_rollout, recognize_native_input_wait
 from app.services.agent_bridge import spawn
 from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
 from app.services.operations_health_service import operations_health_service
@@ -38,6 +38,18 @@ def _capture_codex_id(record: SupervisorSession, probe: PaneProbe, now: datetime
             return rollout.session_id
     except (OSError, ValueError):
         return None
+    return None
+
+
+def _capture_input_wait(record: SupervisorSession, probe: PaneProbe) -> str | None:
+    if record.pane_id is None:
+        return None
+    try:
+        screen = probe.capture(record.pane_id)
+        if screen is not None and service.pane_matches(record, probe, probe.panes(), probe.boot_id()):
+            return recognize_native_input_wait(record.provider, screen)
+    except OSError:
+        pass
     return None
 
 
@@ -95,6 +107,13 @@ async def _reconcile_record(
         await service.mark_lost(db, record, now, "pane_lost", actor)
         return "lost"
     record.verified_at = now
+    waiting = await asyncio.to_thread(_capture_input_wait, record, probe)
+    if waiting == "clear":
+        record.waiting_input_reason = None
+        record.waiting_input_since = None
+    elif waiting is not None and (waiting != record.waiting_input_reason or record.waiting_input_since is None):
+        record.waiting_input_reason = waiting
+        record.waiting_input_since = now
     if record.provider == "codex-cli" and record.harness_session_id is None:
         record.harness_session_id = await asyncio.to_thread(_capture_codex_id, record, probe, now)
     return "verified"

@@ -42,6 +42,22 @@ class SupervisorSessionView(BaseModel):
     end_reason: str | None
 
 
+class SupervisorInputWait(BaseModel):
+    reason: str
+    since: datetime
+
+
+class SupervisorSessionDetail(SupervisorSessionView):
+    waiting_input: SupervisorInputWait | None = None
+
+    @classmethod
+    def from_session(cls, session: SupervisorSession) -> "SupervisorSessionDetail":
+        detail = cls.model_validate(session)
+        if session.state == "running" and session.waiting_input_reason and session.waiting_input_since:
+            detail.waiting_input = SupervisorInputWait(reason=session.waiting_input_reason, since=session.waiting_input_since)
+        return detail
+
+
 @router.post("", response_model=SupervisorSessionView, status_code=201)
 async def launch(payload: service.SupervisorLaunch, request: Request, db: AsyncSession = Depends(get_db)):
     principal = route_principal(request)
@@ -70,12 +86,12 @@ async def list_sessions(request: Request, db: AsyncSession = Depends(get_db)):
     return (await db.scalars(query)).all()
 
 
-@router.get("/{session_id}", response_model=SupervisorSessionView)
+@router.get("/{session_id}", response_model=SupervisorSessionDetail)
 async def get_session(session_id: int, request: Request, db: AsyncSession = Depends(get_db)):
     session = await db.scalar(_visible_sessions(request).where(SupervisorSession.id == session_id))
     if session is None:
         raise HTTPException(404, detail="supervisor_session_missing")
-    return session
+    return SupervisorSessionDetail.from_session(session)
 
 
 @router.post("/{session_id}/stop", response_model=SupervisorSessionView)

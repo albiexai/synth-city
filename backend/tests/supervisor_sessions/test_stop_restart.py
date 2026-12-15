@@ -45,6 +45,9 @@ class FakePaneProbe:
     def process_matches(self, pid, start_time):
         return self.starts.get(pid) == start_time
 
+    def capture(self, pane_id):
+        return None
+
 
 def _fake_runtime(env, row, monkeypatch, *, killed=True):
     probe = FakePaneProbe(row)

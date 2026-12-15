@@ -49,6 +49,10 @@ class PaneProbe:
             panes.setdefault(name, []).append((identity[0], int(identity[1])))
         return panes
 
+    def capture(self, pane_id: str) -> str | None:
+        result = self._run("capture-pane", "-p", "-t", pane_id)
+        return result.stdout if result.returncode == 0 else None
+
     def boot_id(self) -> str:
         value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         if not value:

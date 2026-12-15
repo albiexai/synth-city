@@ -30,6 +30,7 @@ from app.models.database import (
     MailMessage,
     MailTeamMember,
     OperationsFinding,
+    SupervisorSession,
     TeamGithubScope,
 )
 from app.services.agent_status_service import agent_status_service
@@ -51,9 +52,10 @@ INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
 RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
 SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
+TWO_SUPERVISORS = "two_supervisors"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
          ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, SUPERVISOR_NOTICE_UNCOVERED,
-         TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
+         TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -190,17 +192,43 @@ class OperationsHealthService:
             await db.commit()
             return False
         try:
-            finding = OperationsFinding(
-                kind=kind, subject=subject, detail=detail, scope_id=scope_id, work_item_id=work_item_id,
-                first_seen_at=now, last_seen_at=now)
-            db.add(finding)
-            await db.flush()
-            await self._add_operator_notice(db, finding, scope_id, now)
+            await self._stage_finding(db, kind=kind, subject=subject, detail=detail, now=now,
+                                      scope_id=scope_id, work_item_id=work_item_id)
             await db.commit()  # the finding and its notice persist together or not at all
         except BaseException:
             await db.rollback()
             raise
         return True
+
+    async def _stage_finding(
+        self, db: AsyncSession, *, kind: str, subject: str, detail: str, now: datetime,
+        scope_id: int | None, work_item_id: int | None = None,
+    ) -> None:
+        finding = OperationsFinding(
+            kind=kind, subject=subject, detail=detail, scope_id=scope_id, work_item_id=work_item_id,
+            first_seen_at=now, last_seen_at=now,
+        )
+        db.add(finding)
+        await db.flush()
+        await self._add_operator_notice(db, finding, scope_id, now)
+
+    async def stage_supervisor_overlap(self, db: AsyncSession, *, actor_id: int, now: datetime) -> None:
+        """Record once per running session in the actor-locked check-in transaction."""
+        session = (await db.execute(select(SupervisorSession.id, SupervisorSession.scope_id).where(
+            SupervisorSession.actor_id == actor_id, SupervisorSession.state == "running",
+            SupervisorSession.ended_at.is_(None),
+        ))).one_or_none()
+        if session is None:
+            return
+        subject = f"supervisor_session:{session.id}"
+        recorded = await db.scalar(select(OperationsFinding.id).where(
+            OperationsFinding.kind == TWO_SUPERVISORS, OperationsFinding.subject == subject,
+        ).limit(1))
+        if recorded is None:
+            await self._stage_finding(
+                db, kind=TWO_SUPERVISORS, subject=subject, scope_id=session.scope_id, now=now,
+                detail="A token check-in was received while the same Supervisor had a running managed session.",
+            )
 
     async def record_supervisor_session_finding(
         self, db: AsyncSession, *, session_id: int, scope_id: int, code: str,
