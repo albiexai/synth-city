@@ -8,6 +8,7 @@ import {
   fetchAgentTeamPresets,
   fetchConfigurationObservation,
   fetchTeamGithubScopes,
+  fetchTeamSupervisor,
   launchAgentTeam,
   planAgentTeamLaunch,
   updateAgentTeamLeader,
@@ -21,9 +22,9 @@ import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
 import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { OperatorTokenDialog } from "@/features/agent-teams/AutonomyPanel";
 import { useOptionalProjectContext } from "@/contexts/ProjectContext";
-import type { AgentTeamPreset, AgentTeamPresetInput, AgentTeamLaunchPlan, AgentTeamSlotInput, RepositoryTestSuite, TeamGithubMergePolicy, TeamGithubScope } from "@/types/agentTeams";
+import type { AgentTeamPreset, AgentTeamPresetInput, AgentTeamLaunchPlan, AgentTeamSlotInput, RepositoryTestSuite, SupervisorAddress, TeamGithubMergePolicy, TeamGithubScope } from "@/types/agentTeams";
 import { invalidTestSuites, normalizeTestSuites, sameTestSuites, TestSuiteEditor } from "../agent-teams/TestSuiteEditor";
-import { CharterField } from "./CharterField";
+import { CharterField, CharterTemplateSources } from "./CharterField";
 import { charterTemplateValues, findUnresolved, type CharterRole } from "./charterTemplates";
 import { InstallationReadinessPanel, type InstallationAdvisories, type WarningAcknowledgement } from "./InstallationReadinessPanel";
 import { AUTO_MERGE_OWNER_REQUIREMENT, AUTO_MERGE_VERIFIER_REQUIREMENT, autoMergeSetupBlocker, VERIFIER_ROLE } from "./autoMergeReadiness";
@@ -306,14 +307,45 @@ export function RepositorySetupPage() {
       return names.length ? [{ member: slot.display_name, names }] : [];
     })
     : [];
-  // A value is filled in only when the current access check verified it.
+  const charterTeamId = step === 5 ? team?.id : draft.teamMode === "existing"
+    ? draft.teamId || undefined
+    : team && teamMatchesDraft(team, draft, slotRouting) ? team.id : undefined;
+  const charterScope = step === 5 && scope?.preset_id === charterTeamId
+    ? scope
+    : scopes.find((item) => item.preset_id === charterTeamId && scopeMatchesDraft(item, draft));
+  const readCharterSupervisor = step >= 2 && permissions.mode !== "signed_out";
+  const credentialKind = directorCredential?.kind;
+  const credentialToken = directorCredential?.token;
+  const supervisorSource = useMemo(() => readCharterSupervisor && charterTeamId && credentialKind && credentialToken
+    ? { teamId: charterTeamId, credential: { kind: credentialKind, token: credentialToken } }
+    : null, [readCharterSupervisor, charterTeamId, credentialKind, credentialToken]);
+  const [charterSupervisor, setCharterSupervisor] = useState<{
+    source: NonNullable<typeof supervisorSource>;
+    address: SupervisorAddress | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!supervisorSource || !sameCredential(storedCredential(), supervisorSource.credential)) return;
+    const { teamId, credential } = supervisorSource;
+    const controller = new AbortController();
+    void fetchTeamSupervisor(teamId, credential, controller.signal).then(({ address }) => {
+      if (!controller.signal.aborted && sameCredential(storedCredential(), credential)) {
+        setCharterSupervisor({ source: supervisorSource, address: address ?? null });
+      }
+    }, () => { /* Keep the placeholder when the protected read is unavailable. */ });
+    return () => controller.abort();
+  }, [supervisorSource]);
+
+  // Draft branch and label values require a current access check. Saved inputs come from their records.
   const charterValues = (workerName?: string) => charterTemplateValues({
     baseRef: currentPreflight?.checks.base_branch?.status === "ready" ? draft.baseRef : undefined,
     dispatchLabel: currentPreflight?.checks.dispatch_label?.status === "ready" ? draft.dispatch : undefined,
     areaLabels: workerName ? parseAreaLabels(slotRouting[workerName]?.areaLabels ?? "") : undefined,
     // A saved scope states its own plan limit. A scope that is not saved yet keeps the documented default.
-    maxItemEffortMinutes: scope?.max_item_effort_minutes,
-    maxPlanEstimateMinutes: scope?.max_plan_estimate_minutes,
+    reviewHoldLabel: charterScope?.review_hold_label,
+    supervisor: charterSupervisor?.source === supervisorSource ? charterSupervisor.address : undefined,
+    maxItemEffortMinutes: charterScope?.max_item_effort_minutes,
+    maxPlanEstimateMinutes: charterScope?.max_plan_estimate_minutes,
   });
   // The key is a worker name, LEADER_KEY or VERIFIER_KEY.
   const charterField = (key: string, role: CharterRole) => <CharterField
@@ -1130,7 +1162,7 @@ export function RepositorySetupPage() {
     {step === 1 && <div className={panelClass}><label className={labelClass}>Team setup<select className={inputClass} value={draft.teamMode} onChange={(e) => update({ teamMode: e.target.value as Draft["teamMode"] })}><option value="new">Create an inactive team</option><option value="existing">Use an existing team</option></select></label>
       {draft.teamMode === "existing" ? <label className={labelClass}>Team<select className={inputClass} value={draft.teamId} onChange={(e) => update({ teamId: Number(e.target.value) || "" })}><option value="">Select a team</option>{presets.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.autonomy_enabled ? "active" : "paused"})</option>)}</select></label> : <><label className={labelClass}>Team name<input className={inputClass} value={draft.teamName} onChange={(e) => update({ teamName: e.target.value })} /></label><label className={labelClass}>Explicit Leader slot<input className={inputClass} value={draft.leaderName} onChange={(e) => update({ leaderName: e.target.value })} /></label><label className={labelClass}>Worker slots, one name per line<textarea className={inputClass} value={draft.workerNames} onChange={(e) => update({ workerNames: e.target.value })} /></label><label className={labelClass}>Worker and Leader provider<select className={inputClass} value={draft.provider} onChange={(e) => update({ provider: e.target.value })}>{["claude-code", "codex-cli", "copilot-cli", "opencode-cli", "pi-cli", "muse-cli", "antigravity-cli"].map((item) => <option key={item}>{item}</option>)}</select></label></>}
       <p className="text-sm">New teams remain inactive. Existing roster, Leader, policy, and activation stay unchanged.</p><Button disabled={draft.teamMode === "existing" && !draft.teamId} onClick={() => setStep(2)}>Continue</Button></div>}
-    {step === 2 && <div className={panelClass}><p>Repository dispatch and design labels apply to the scope. Worker routes are separate for each slot. The Leader has no worker route.</p>{draft.teamMode === "new" ? <><fieldset className="space-y-2 rounded border p-3"><legend className="font-medium">{draft.leaderName.trim() || "Leader"}</legend>{charterField(LEADER_KEY, "leader")}</fieldset>{draft.workerNames.split("\n").map((rawName) => rawName.trim()).filter(Boolean).map((name) => <fieldset key={name} className="space-y-2 rounded border p-3"><legend className="font-medium">{name}</legend><label className={labelClass}>Area labels, comma separated<input className={inputClass} value={slotRouting[name]?.areaLabels ?? ""} onChange={(e) => { setConfirmSave(false); setSlotRouting((current) => ({ ...current, [name]: { ...current[name], areaLabels: e.target.value, expertise: current[name]?.expertise ?? "" } })); }} /></label><label className={labelClass}>Expertise<input className={inputClass} value={slotRouting[name]?.expertise ?? ""} onChange={(e) => { setConfirmSave(false); setSlotRouting((current) => ({ ...current, [name]: { ...current[name], areaLabels: current[name]?.areaLabels ?? "", expertise: e.target.value } })); }} /></label>{charterField(name, "builder")}</fieldset>)}</> : <p>Existing team routing stays unchanged.</p>}<p>Potential enabled overlaps: {matchingOverlap.map((item) => `team ${item.preset_id}/scope ${item.id}`).join(", ") || "none found in loaded data"}.</p><div className="flex flex-wrap gap-2"><Button onClick={() => setStep(3)}>Continue</Button><Button variant="outline" onClick={() => setStep(4)}>Skip optional steps</Button></div></div>}
+    {step === 2 && <div className={panelClass}><p>Repository dispatch and design labels apply to the scope. Worker routes are separate for each slot. The Leader has no worker route.</p><CharterTemplateSources values={charterValues()} />{draft.teamMode === "new" ? <><fieldset className="space-y-2 rounded border p-3"><legend className="font-medium">{draft.leaderName.trim() || "Leader"}</legend>{charterField(LEADER_KEY, "leader")}</fieldset>{draft.workerNames.split("\n").map((rawName) => rawName.trim()).filter(Boolean).map((name) => <fieldset key={name} className="space-y-2 rounded border p-3"><legend className="font-medium">{name}</legend><label className={labelClass}>Area labels, comma separated<input className={inputClass} value={slotRouting[name]?.areaLabels ?? ""} onChange={(e) => { setConfirmSave(false); setSlotRouting((current) => ({ ...current, [name]: { ...current[name], areaLabels: e.target.value, expertise: current[name]?.expertise ?? "" } })); }} /></label><label className={labelClass}>Expertise<input className={inputClass} value={slotRouting[name]?.expertise ?? ""} onChange={(e) => { setConfirmSave(false); setSlotRouting((current) => ({ ...current, [name]: { ...current[name], areaLabels: current[name]?.areaLabels ?? "", expertise: e.target.value } })); }} /></label>{charterField(name, "builder")}</fieldset>)}</> : <p>Existing team routing stays unchanged.</p>}<p>Potential enabled overlaps: {matchingOverlap.map((item) => `team ${item.preset_id}/scope ${item.id}`).join(", ") || "none found in loaded data"}.</p><div className="flex flex-wrap gap-2"><Button onClick={() => setStep(3)}>Continue</Button><Button variant="outline" onClick={() => setStep(4)}>Skip optional steps</Button></div></div>}
     {step === 3 && <div className={panelClass}>
       <h3 className="font-semibold">Policy</h3>
       <label className={labelClass}>Merge policy
@@ -1180,6 +1212,8 @@ export function RepositorySetupPage() {
           )}
         </>) : (<p className="text-sm">No preflight result is saved for this stage. Run the access and label check to record one.</p>)}
       </section><p>Confirmed values bound to team #{team.id} and scope #{scope.id}: provider {team.slots.find((slot) => slot.id === team.leader_slot_id)?.provider ?? "unknown"}; Leader {team.slots.find((slot) => slot.id === team.leader_slot_id)?.display_name ?? "unassigned"}; slots {team.slots.length}. A cached fallback is not current evidence. Make a separately reviewed edit to change these saved values.</p>
+      <CharterTemplateSources values={charterValues()} />
+      <Link to={`/teams/${team.id}?tab=roster`} className="inline-block text-sm underline">Edit member charters in Teams</Link>
       <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate worker launch</h4>{team.slots.filter((slot) => slot.id === team.leader_slot_id && slot.enabled).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={includeLeader} onChange={(event) => { if (launchUncertain) return; setIncludeLeader(event.target.checked); setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />Include Leader {slot.display_name} in this reviewed launch plan</label>)}{team.slots.filter((slot) => slot.enabled && slot.id !== team.leader_slot_id).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={launchSlots.includes(slot.id)} onChange={(event) => { if (launchUncertain) return; setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />{slot.display_name} ({slot.provider})</label>)}<Button disabled={busy || launchUncertain || launchSlots.length === 0} {...(launchAccess.aria)} onClick={() => void reviewLaunch()}>Review current launch plan</Button>{launchUncertain && <><p role="status">Launch outcome needs operator reconciliation. This flow will not repeat the launch request.</p><Button disabled={busy || !uncertainLaunch} {...(launchAccess.aria)} onClick={() => void reconcileLaunch()}>Reconcile current sessions</Button>{launchReconciliationReady && <Button disabled={busy} onClick={() => { setLaunchUncertain(false); setUncertainLaunch(null); setLaunchReconciliationReady(false); setLaunchPlan(null); setError("Current sessions were reconciled. Review a new launch plan before any further launch action."); }}>Confirm reconciled sessions</Button>}</>}{launchPlan && <div className="rounded border p-3"><p>Plan {launchPlan.can_launch ? "ready" : "blocked"}: spawn {launchPlan.spawn_count}, reuse {launchPlan.reuse_count}, blocked {launchPlan.blocked_count}.</p>{launchPlan.items.map((item) => <p key={item.slot_id}>{item.slot_name}: {item.action}{item.reasons.length ? ` (${item.reasons.join(", ")})` : ""}</p>)}<Button disabled={busy || launchUncertain || !launchPlan.can_launch} {...(launchAccess.aria)} onClick={() => void launchSelected()}>Launch reviewed slots</Button></div>}</section>
       <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate activation</h4><p>Run a current ready access and label check before activation. Overlap detection is advisory. It is not an atomic cross-scope ownership guarantee.</p><Button disabled={busy} {...(adminAccess.aria)} onClick={() => void checkPrerequisites()}>Refresh access and label check</Button><Button disabled={busy || currentPreflight?.status !== "ready"} {...adminAccess.aria} onClick={() => void reviewActivation()}>Review current activation and overlap</Button>{activationSnapshot && <div className="space-y-2 rounded border p-3"><p>Scopes affected or overlapping: {activationScopes.map((item) => `team ${item.preset_id}/scope ${item.id} (${item.repo_owner}/${item.repo_name}, ${item.dispatch_label})`).join(", ") || "none"}.</p>
       {activationReadiness.length > 0 && <div className="rounded border p-2" role="status"><p className="font-medium">Shared readiness blockers</p>{activationReadiness.map((item) => <p key={item} className="text-sm">{item}</p>)}</div>}

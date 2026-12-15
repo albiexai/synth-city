@@ -21,12 +21,21 @@ interface CharterFieldProps {
   onChange: (value: string) => void;
 }
 
+export function CharterTemplateSources({ values }: { values: CharterTemplateValues }) {
+  return (
+    <dl className="space-y-1 text-sm">
+      <div className="flex flex-wrap gap-x-2"><dt>Review hold label</dt><dd>{values.hold_label ?? "Unavailable"}</dd></div>
+      <div className="flex flex-wrap gap-x-2"><dt>Team Supervisor</dt><dd>{values.supervisor_address ?? "Unavailable"}</dd></div>
+    </dl>
+  );
+}
+
 /** A field never replaces text: an empty field is filled, and a field with text asks before it appends. */
 export function CharterField({ role, values, value, onChange }: CharterFieldProps) {
   const id = useId();
   const [asking, setAsking] = useState(false);
   const unresolved = findUnresolved(value);
-  const template = () => resolveCharterTemplate(role, values).text;
+  const template = () => resolveCharterTemplate(role, values);
 
   return (
     <div className="space-y-2">
