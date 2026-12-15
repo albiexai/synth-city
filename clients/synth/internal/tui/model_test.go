@@ -33,6 +33,9 @@ type script struct {
 	listPages     []factory.CampaignPage
 	listQueries   []factory.CampaignQuery
 	listErr       error
+	health        factory.CampaignHealth
+	pace          *factory.CampaignPace
+	healthErr     error
 	rosterErr     error
 	members       []factory.TeamMember
 	memberReads   []int64
@@ -59,6 +62,14 @@ func (s *script) CampaignList(ctx context.Context, q factory.CampaignQuery) (fac
 	page := s.listPages[0]
 	s.listPages = s.listPages[1:]
 	return page, s.listErr
+}
+func (s *script) CampaignHealth(ctx context.Context, c factory.Campaign) (factory.CampaignHealth, error) {
+	s.lastCtx = ctx
+	return s.health, s.healthErr
+}
+func (s *script) CampaignPace(ctx context.Context, c factory.Campaign) (*factory.CampaignPace, error) {
+	s.lastCtx = ctx
+	return s.pace, s.healthErr
 }
 func (s *script) TeamRoster(ctx context.Context) ([]factory.TeamPreset, error) {
 	s.lastCtx = ctx

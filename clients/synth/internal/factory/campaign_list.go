@@ -111,7 +111,10 @@ func (c *Client) CampaignList(ctx context.Context, q CampaignQuery) (CampaignPag
 			page.Items = append(page.Items, decodeCampaignRow(asObject(v)))
 		}
 	})
-	return page, err
+	if err != nil {
+		return CampaignPage{}, err
+	}
+	return page, nil
 }
 
 func decodeCampaignRow(row map[string]any) Campaign {
