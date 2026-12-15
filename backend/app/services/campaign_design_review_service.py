@@ -694,7 +694,15 @@ async def _recover_followup(
         since = opened_at - timedelta(seconds=1)
         if since not in recent:
             try:
-                recent[since] = await client.list_issues_updated_since(owner, repo, since)
+                token = None
+                if observed.auth_mode == "app":
+                    if observed.installation_id is None:
+                        raise GithubClientResponseError("GitHub App repository installation was unavailable")
+                    token = await github_app_auth_service.mint_repository_token(
+                        observed.installation_id, owner, repo, purpose="campaign_issue_recovery",
+                        cache_subject="campaign_design_followup",
+                    )
+                recent[since] = await client.list_issues_updated_since(owner, repo, since, token=token)
             except _REMOTE_ERRORS as error:
                 logger.warning("design_followup_recovery_unavailable finding_id=%s error_type=%s",
                                finding.id, type(error).__name__)

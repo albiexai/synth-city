@@ -23,7 +23,8 @@ from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
-from app.services.github_client import GithubClientResponseError
+from app.services.github_app_auth_service import GithubAppUnconfigured
+from app.services.github_client import GithubClient, GithubClientResponseError
 from tests.agent_teams.test_campaign_asks import _member
 from tests.agent_teams.test_campaign_asks import team as team  # noqa: PLC0414 (pytest fixture)
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue
@@ -52,7 +53,7 @@ class DesignGithub(FakeGithub):
         assert (owner, repo, ref) == ("o", "a1", "release/design")
         return {"ref": f"refs/heads/{ref}", "object": {"type": "commit", "sha": self.head}}
 
-    async def list_issues_updated_since(self, owner, repo, since):
+    async def list_issues_updated_since(self, owner, repo, since, *, token=None):
         self.recent_reads.append((owner, repo, since))
         if self.recent_unavailable:
             raise GithubClientResponseError("repository issues unavailable")
@@ -329,8 +330,9 @@ async def test_findings_publish_in_campaign_once_and_only_director_accepts(revie
     case.scope.github_app_installation_id = 17
     await case.db.commit()
 
-    async def no_write_token(*_args, **_kwargs):
-        raise AssertionError("An uncertain finding must not obtain a new issue write token")
+    async def no_write_token(*_args, purpose, **_kwargs):
+        assert purpose == "campaign_issue_recovery"
+        return "fixture-recovery-read"
 
     monkeypatch.setattr(design.github_app_auth_service, "mint_repository_token", no_write_token)
     await design.reconcile_scope(case.db, case.scope.id, case.fake)
@@ -382,6 +384,62 @@ async def test_lost_followup_response_recovers_from_the_original_selector_after_
     assert (linked["publication"], linked["followup_issue_url"]) == ("linked", created["html_url"])
     assert case.fake.created == [created]
     assert len(case.fake.recent_reads) == int(legacy)
+
+
+@pytest.mark.parametrize("read_available", [True, False])
+async def test_app_only_followup_recovery_uses_an_installation_read_token_and_leaves_other_work_eligible(
+    review_case, monkeypatch, read_available,
+):
+    case = review_case
+    review = await _opened(case)
+    verdict = _visual_verdict(verdict="missing", findings=[
+        {"element": "Empty state", "kind": "missing", "severity": "major", "detail": "No empty state appears."},
+    ])
+    response = await case.client.post(f"{_PATH}/{review['id']}/verdict", json=verdict, headers=case.verifier)
+    assert response.status_code == 200
+    case.fake.timeout_after_create = True
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    original, = case.fake.created
+    (first,) = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    stored = await case.db.get(CampaignDesignFinding, first["id"], populate_existing=True)
+    stored.publication_destination = None  # The legacy finding has only its publication marker.
+    case.scope.github_auth_mode = "app"
+    case.scope.github_app_installation_id = 17
+    case.db.add(CampaignDesignFinding(review_id=review["id"], position=1, element="Menu label", kind="differs",
+                                     severity="minor", detail="The label says Browse.", marker="<!-- pending App fixture -->"))
+    await case.db.commit()
+    purposes, read_headers = [], []
+
+    async def mint(installation, owner, repo, *, purpose, cache_subject):
+        assert (installation, owner, repo, cache_subject) == (17, "o", "a1", "campaign_design_followup")
+        purposes.append(purpose)
+        if purpose == "campaign_issue_recovery":
+            if not read_available:
+                raise GithubAppUnconfigured()
+            return "fixture-installation-read"
+        assert purpose == "issue_difficulty"
+        return "fixture-pending-write"
+
+    def handle_read(request):
+        assert (request.method, request.url.path) == ("GET", "/repos/o/a1/issues")
+        read_headers.append(request.headers.get("authorization"))
+        return httpx.Response(200, json=[original])
+
+    monkeypatch.setattr(design.github_app_auth_service, "mint_repository_token", mint)
+    case.fake.timeout_after_create = False
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_read), base_url="https://api.github.com") as http:
+        app_only = GithubClient(http=http, token="")
+        monkeypatch.setattr(case.fake, "list_issues_updated_since", app_only.list_issues_updated_since)
+        await design.reconcile_scope(case.db, case.scope.id, case.fake)
+
+    recovered, pending = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
+    assert purposes == ["campaign_issue_recovery", "issue_difficulty"]
+    assert read_headers == (["Bearer fixture-installation-read"] if read_available else [])
+    assert recovered["followup_issue_url"] == (original["html_url"] if read_available else None)
+    assert recovered["publication"] == ("linked" if read_available else "uncertain")
+    first_issue, second_issue = case.fake.created
+    assert first_issue == original
+    assert (pending["publication"], pending["followup_issue_url"]) == ("linked", second_issue["html_url"])
 
 
 @pytest.mark.parametrize("historical_unavailable", [False, True])

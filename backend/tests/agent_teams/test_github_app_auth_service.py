@@ -343,6 +343,13 @@ async def test_push_and_pr_tokens_have_distinct_permissions_and_cache_keys(tmp_p
         assert json.loads(requests[3].content)["permissions"] == {
             "contents": "write"
         }
+        issues_read = await service.mint_repository_token(
+            7, "owner", "repo", purpose="campaign_issue_recovery", cache_subject="campaign_design_followup"
+        )
+        assert issues_read not in {push, pull_request, replacement_push}
+        assert json.loads(requests[4].content) == {
+            "repositories": ["repo"], "permissions": {"issues": "read"},
+        }
 
 
 @pytest.mark.invariant
