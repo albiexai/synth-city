@@ -52,8 +52,10 @@ def _validate_directory(directory: str) -> str:
 
 def _session_name_for(directory: str) -> str:
     basename = Path(directory).name or "project"
-    safe_basename = re.sub(r"[^a-zA-Z0-9_-]", "-", basename)[:20]
-    return f"{safe_basename}-{uuid.uuid4().hex[:4]}"
+    safe_basename = re.sub(r"[^a-zA-Z0-9_-]", "-", basename)
+    if safe_basename.startswith(SUPERVISOR_SESSION_PREFIX):
+        safe_basename = "agent-" + safe_basename.removeprefix(SUPERVISOR_SESSION_PREFIX)
+    return f"{safe_basename[:20]}-{uuid.uuid4().hex[:4]}"
 
 
 def _env_flags(env: dict[str, str]) -> list[str]:

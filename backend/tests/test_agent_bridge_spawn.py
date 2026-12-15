@@ -869,3 +869,55 @@ def test_managed_kill_refuses_a_name_outside_its_namespace(monkeypatch):
     monkeypatch.setattr(spawn.subprocess, "run", unexpected)
     with pytest.raises(ValueError, match="managed Supervisor name is required"):
         spawn.kill_session("ordinary-fixture", supervisor=True)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("signin_on", [False, True], ids=["sign-in-off", "sign-in-on"])
+def test_legacy_spawn_uses_an_unreserved_name_for_a_prefixed_workspace(monkeypatch, tmp_path, namespace, signin_on):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.v1.agent_bridge import router as agent_bridge
+    from app.api.v1.cc_bridge import router as cc_bridge
+    from app.api.v1.deps import route_mail_session
+    from app.config import settings
+    from app.services.agent_bridge import spawn
+    from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX
+    from app.services.user_sessions import signin_enabled
+
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin_on else "")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
+    monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
+    monkeypatch.setattr(settings, "synth_city_public_url", "https://fixture.invalid")
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    assert signin_enabled() is signin_on
+    directory = tmp_path / "synth-supervisor-fixture"
+    directory.mkdir()
+    provider = SimpleNamespace(
+        id="claude-code", display_name="Fixture",
+        build_spawn_command=lambda _: ["synthetic-harness"], build_spawn_env=lambda _: {},
+    )
+    monkeypatch.setattr(agent_bridge, "get_provider", lambda _: provider)
+    monkeypatch.setattr(spawn, "get_provider", lambda _: provider)
+    monkeypatch.setattr(spawn, "_spawned_sessions", {})
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout="123|%7|0.0", stderr="")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    app = FastAPI()
+    router = agent_bridge.router if namespace == "agent-bridge" else cc_bridge.router
+    app.include_router(router, prefix=f"/{namespace}")
+    app.dependency_overrides[route_mail_session] = lambda: None
+    with TestClient(app) as client:
+        response = client.post(f"/{namespace}/sessions", json={"directory": str(directory), "mode": "plain"})
+
+    assert response.status_code == 200
+    name = response.json()["session_name"]
+    assert not name.startswith(SUPERVISOR_SESSION_PREFIX)
+    assert response.json()["tmux_target"] == f"{name}:0.0"
+    [argv] = calls
+    assert argv[:7] == ["tmux", "new-session", "-d", "-s", name, "-c", str(directory)]
