@@ -6,7 +6,6 @@ import subprocess
 import sys
 import threading
 import time
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -16,20 +15,20 @@ from app.utils import peer_process
 
 
 @pytest.mark.invariant
-def test_actual_pi_shim_kernel_ancestry_and_reload_on_disposable_socket(tmp_path, monkeypatch):
+def test_actual_pi_shim_kernel_ancestry_and_reload_on_disposable_socket(tmp_path, monkeypatch, private_tmux):
     pi = shutil.which("pi")
-    tmux = shutil.which("tmux")
     root = Path(__file__).resolve().parents[2]
     extension = root / "integrations/pi-agent-mail/extension.ts"
-    if not pi or not tmux or not (extension.parent / "node_modules").exists():
+    if not pi or not (extension.parent / "node_modules").exists():
         pytest.skip("Installed Pi, tmux and local integration dependencies are required")
-    socket = f"deck-pi-fixture-{uuid.uuid4().hex}"
+    tmux, private_env = private_tmux
+    argv = tmux("pi")
     registrations = []
     closures = []
     resolutions = []
 
     def fixture_tmux(*args):
-        result = subprocess.run([tmux, "-L", socket, *args], capture_output=True, text=True, timeout=5)
+        result = subprocess.run([*argv, *args], env=private_env(), capture_output=True, text=True, timeout=5)
         return result.stdout if result.returncode == 0 else None
     monkeypatch.setattr(peer_process, "_run_tmux", fixture_tmux)
 
@@ -67,7 +66,7 @@ def test_actual_pi_shim_kernel_ancestry_and_reload_on_disposable_socket(tmp_path
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    environment = {
+    environment = private_env({
         "PATH": os.environ["PATH"], "HOME": str(tmp_path), "SHELL": "/bin/sh",
         "PI_CODING_AGENT_DIR": str(tmp_path / "pi-agent"),
         "XDG_RUNTIME_DIR": str(tmp_path),
@@ -75,7 +74,7 @@ def test_actual_pi_shim_kernel_ancestry_and_reload_on_disposable_socket(tmp_path
         "SYNTH_CITY_MAIL_PYTHON": sys.executable,
         "SYNTH_CITY_MAIL_SHIM": str(root / "backend/mcp_shim/agent_mail_server.py"),
         "SYNTH_CITY_URL": f"http://127.0.0.1:{server.server_port}",
-    }
+    })
     command = shlex.join([pi, "--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--provider", "openrouter", "--model", "moonshotai/kimi-k3", "--extension", str(extension)])
     def wait_for(predicate):
         deadline = time.monotonic() + 20
@@ -86,10 +85,10 @@ def test_actual_pi_shim_kernel_ancestry_and_reload_on_disposable_socket(tmp_path
         raise AssertionError("Disposable Pi fixture did not reach its expected lifecycle state")
 
     try:
-        subprocess.run([tmux, "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "fixture", "-c", str(tmp_path), command], env=environment, check=True, capture_output=True)
+        subprocess.run([*argv, "new-session", "-d", "-s", "fixture", "-c", str(tmp_path), command], env=environment, check=True, capture_output=True)
         wait_for(lambda: len(registrations) >= 1 and any(resolution.pane is not None for resolution in resolutions))
-        subprocess.run([tmux, "-L", socket, "send-keys", "-t", "fixture:0.0", "-l", '{"type":"new_session"}'], check=True, capture_output=True)
-        subprocess.run([tmux, "-L", socket, "send-keys", "-t", "fixture:0.0", "Enter"], check=True, capture_output=True)
+        subprocess.run([*argv, "send-keys", "-t", "fixture:0.0", "-l", '{"type":"new_session"}'], env=environment, check=True, capture_output=True)
+        subprocess.run([*argv, "send-keys", "-t", "fixture:0.0", "Enter"], env=environment, check=True, capture_output=True)
         wait_for(lambda: len(closures) >= 1 and len({entry["session_key"] for entry in registrations}) >= 2)
         assert all(closures)
         assert all(entry["provider"] == "pi-cli" for entry in registrations)
@@ -97,7 +96,7 @@ def test_actual_pi_shim_kernel_ancestry_and_reload_on_disposable_socket(tmp_path
         assert max(len(resolution.walked_pids) for resolution in resolutions) <= 32
         assert len({(resolution.pane.pane_pid, resolution.pane.pane_proc_start) for resolution in resolutions}) == 1
     finally:
-        subprocess.run([tmux, "-L", socket, "kill-server"], capture_output=True)
+        subprocess.run([*argv, "kill-server"], env=environment, capture_output=True)
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
