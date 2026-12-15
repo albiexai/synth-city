@@ -41,7 +41,7 @@ import { autonomousLeaderSlotId } from './leaderSlot'
 import { fetchCCSessions } from '@/features/cc-bridge/api'
 import type { AgentSession } from '@/features/cc-bridge/types'
 import { TeamMemberPicker } from './TeamMemberPicker'
-import { useAdminReadAccess } from '@/features/auth/usePermissions'
+import { useAdminReadAccess, useDirectorCredential } from '@/features/auth/usePermissions'
 import { ReadOnlyNotice } from './ReadOnlyNotice'
 import { runTeamActionWithCredential, useTeamAction } from './teamActionPermissions'
 import { TeamHeader } from './TeamHeader'
@@ -441,7 +441,14 @@ function SlotDialog({
   const [saving, setSaving] = useState(false)
   const [templateScopes, setTemplateScopes] = useState<TeamGithubScope[]>([])
   const [templateScopeId, setTemplateScopeId] = useState('')
-  const [supervisor, setSupervisor] = useState<SupervisorAddress | null>(null)
+  const directorCredential = useDirectorCredential()
+  const credentialKind = directorCredential?.kind
+  const credentialToken = directorCredential?.token
+  const supervisorCredential = useMemo<DirectorCredential | null>(() =>
+    credentialKind && credentialToken ? { kind: credentialKind, token: credentialToken } : null,
+    [credentialKind, credentialToken],
+  )
+  const [supervisor, setSupervisor] = useState<{ credential: DirectorCredential; address: SupervisorAddress | null } | null>(null)
   const templateScope = templateScopes.length === 1
     ? templateScopes[0]
     : templateScopes.find((scope) => String(scope.id) === templateScopeId)
@@ -455,7 +462,7 @@ function SlotDialog({
     maxItemEffortMinutes: templateScope?.max_item_effort_minutes,
     maxPlanEstimateMinutes: templateScope?.max_plan_estimate_minutes,
     areaLabels: templateRole === 'builder' ? parseLabelList(areaLabelsText) : undefined,
-    supervisor,
+    supervisor: supervisor?.credential === supervisorCredential ? supervisor.address : undefined,
   })
   const selectedProvider = form.provider as AgentProviderId
   const descriptor = launchOptionsByProvider[selectedProvider]
@@ -471,11 +478,25 @@ function SlotDialog({
     void fetchTeamGithubScopes(state.presetId, controller.signal).then(({ scopes }) => {
       if (!controller.signal.aborted) setTemplateScopes(scopes.filter((scope) => scope.preset_id === state.presetId))
     }, () => { /* Keep scope-dependent placeholders when the read is unavailable. */ })
-    void fetchTeamSupervisor(state.presetId, controller.signal).then(({ address }) => {
-      if (!controller.signal.aborted) setSupervisor(address ?? null)
-    }, () => { /* Keep the Supervisor placeholder when the read is unavailable. */ })
     return () => controller.abort()
   }, [state.presetId])
+
+  useEffect(() => {
+    if (!supervisorCredential) return
+    const { kind, token } = supervisorCredential
+    const isCurrentCredential = () => {
+      const current = storedCredential()
+      return current?.kind === kind && current.token === token
+    }
+    if (!isCurrentCredential()) return
+    const controller = new AbortController()
+    void fetchTeamSupervisor(state.presetId, supervisorCredential, controller.signal).then(({ address }) => {
+      if (!controller.signal.aborted && isCurrentCredential()) {
+        setSupervisor({ credential: supervisorCredential, address: address ?? null })
+      }
+    }, () => { /* Keep the Supervisor placeholder when the protected read is unavailable. */ })
+    return () => controller.abort()
+  }, [state.presetId, supervisorCredential])
 
   const update = (patch: Partial<AgentTeamSlotInput>) => {
     setForm((current) => ({ ...current, ...patch }))

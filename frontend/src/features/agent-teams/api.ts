@@ -68,8 +68,12 @@ export function createAgentTeamFromBridge(input: AgentTeamCreateFromBridgeReques
   })
 }
 
-export function fetchTeamSupervisor(presetId: number, signal: AbortSignal): Promise<SupervisorObservation> {
-  return apiClient<SupervisorObservation>(`agent-teams/presets/${presetId}/supervisor`, { signal, cache: 'no-store' })
+export function fetchTeamSupervisor(presetId: number, credential: DirectorCredential, signal: AbortSignal): Promise<SupervisorObservation> {
+  return apiClient<SupervisorObservation>(`agent-teams/presets/${presetId}/supervisor`, {
+    headers: operatorHeaders(credential),
+    signal,
+    cache: 'no-store',
+  })
 }
 
 export function updateTeamSupervisor(

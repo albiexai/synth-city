@@ -64,6 +64,7 @@ vi.mock("@/features/agent-teams/api", () => ({
 
 import { RepositorySetupPage } from "../src/features/factory/RepositorySetupPage";
 import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
+import { refreshCredentials } from "../src/features/auth/useSession";
 
 describe("guided repository setup", () => {
   function resetSetupScenario() {
@@ -2481,8 +2482,9 @@ describe("guided repository setup", () => {
       expect(screen.queryByRole("button", { name: "Start from a template" })).not.toBeInTheDocument();
     });
 
-    it("reads charter inputs from the selected team and matching saved scope", async () => {
+    it("waits for a credential and reads charter inputs only from the selected team and scope", async () => {
       mockChecks();
+      mocks.getOperatorToken.mockReturnValue(null);
       const firstTeam = teamFixture(false);
       const secondTeam = { ...firstTeam, id: 13, name: "Other team" };
       const ready = "albiex-synth-city-ready";
@@ -2504,12 +2506,17 @@ describe("guided repository setup", () => {
       fireEvent.change(screen.getByLabelText("Team"), { target: { value: "12" } });
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
       expect(await screen.findByText("first-hold")).toBeInTheDocument();
-      await waitFor(() => expect(mocks.fetchTeamSupervisor).toHaveBeenCalledWith(12, expect.any(AbortSignal)));
+      expect(mocks.fetchTeamSupervisor).not.toHaveBeenCalled();
+      mocks.getOperatorToken.mockReturnValue("synthetic-late-operator");
+      act(() => refreshCredentials());
+      const key = { kind: "key", token: "synthetic-late-operator" };
+      await waitFor(() => expect(mocks.fetchTeamSupervisor).toHaveBeenCalledWith(12, key, expect.any(AbortSignal)));
 
       fireEvent.click(screen.getByRole("button", { name: "Back" }));
       fireEvent.change(screen.getByLabelText("Team"), { target: { value: "13" } });
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
       expect(await screen.findByText("Other Supervisor (external_actor:3)")).toBeInTheDocument();
+      expect(mocks.fetchTeamSupervisor).toHaveBeenLastCalledWith(13, key, expect.any(AbortSignal));
       await act(async () => returnFirstBinding({
         actor_id: 2, address: { actor_id: 2, display_name: "First Supervisor", address: "external_actor:2" },
       }));

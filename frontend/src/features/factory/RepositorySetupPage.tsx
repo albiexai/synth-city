@@ -249,7 +249,6 @@ export function RepositorySetupPage() {
   const [scopes, setScopes] = useState<TeamGithubScope[]>([]);
   const [team, setTeam] = useState<AgentTeamPreset | null>(null);
   const [scope, setScope] = useState<TeamGithubScope | null>(null);
-  const [charterSupervisor, setCharterSupervisor] = useState<{ teamId: number; address: SupervisorAddress | null } | null>(null);
   const [recovery, setRecovery] = useState<Recovery>(null);
   const [launchPlan, setLaunchPlan] = useState<AgentTeamLaunchPlan | null>(null);
   const [launchUncertain, setLaunchUncertain] = useState(false);
@@ -315,18 +314,27 @@ export function RepositorySetupPage() {
     ? scope
     : scopes.find((item) => item.preset_id === charterTeamId && scopeMatchesDraft(item, draft));
   const readCharterSupervisor = step >= 2 && permissions.mode !== "signed_out";
+  const credentialKind = directorCredential?.kind;
+  const credentialToken = directorCredential?.token;
+  const supervisorSource = useMemo(() => readCharterSupervisor && charterTeamId && credentialKind && credentialToken
+    ? { teamId: charterTeamId, credential: { kind: credentialKind, token: credentialToken } }
+    : null, [readCharterSupervisor, charterTeamId, credentialKind, credentialToken]);
+  const [charterSupervisor, setCharterSupervisor] = useState<{
+    source: NonNullable<typeof supervisorSource>;
+    address: SupervisorAddress | null;
+  } | null>(null);
+
   useEffect(() => {
-    if (!charterTeamId || !readCharterSupervisor) return;
+    if (!supervisorSource || !sameCredential(storedCredential(), supervisorSource.credential)) return;
+    const { teamId, credential } = supervisorSource;
     const controller = new AbortController();
-    const updateAddress = (address: SupervisorAddress | null) => {
-      if (!controller.signal.aborted) setCharterSupervisor({ teamId: charterTeamId, address });
-    };
-    void fetchTeamSupervisor(charterTeamId, controller.signal).then(
-      (observation) => updateAddress(observation.address ?? null),
-      () => updateAddress(null),
-    );
+    void fetchTeamSupervisor(teamId, credential, controller.signal).then(({ address }) => {
+      if (!controller.signal.aborted && sameCredential(storedCredential(), credential)) {
+        setCharterSupervisor({ source: supervisorSource, address: address ?? null });
+      }
+    }, () => { /* Keep the placeholder when the protected read is unavailable. */ });
     return () => controller.abort();
-  }, [charterTeamId, readCharterSupervisor]);
+  }, [supervisorSource]);
 
   // Draft branch and label values require a current access check. Saved inputs come from their records.
   const charterValues = (workerName?: string) => charterTemplateValues({
@@ -335,7 +343,7 @@ export function RepositorySetupPage() {
     areaLabels: workerName ? parseAreaLabels(slotRouting[workerName]?.areaLabels ?? "") : undefined,
     // A saved scope states its own plan limit. A scope that is not saved yet keeps the documented default.
     reviewHoldLabel: charterScope?.review_hold_label,
-    supervisor: readCharterSupervisor && charterSupervisor?.teamId === charterTeamId ? charterSupervisor?.address : undefined,
+    supervisor: charterSupervisor?.source === supervisorSource ? charterSupervisor.address : undefined,
     maxItemEffortMinutes: charterScope?.max_item_effort_minutes,
     maxPlanEstimateMinutes: charterScope?.max_plan_estimate_minutes,
   });
@@ -517,7 +525,6 @@ export function RepositorySetupPage() {
   }, [projects, presets]);
 
   const update = (patch: Partial<Draft>) => {
-    if (patch.teamMode !== undefined || patch.teamId !== undefined) setCharterSupervisor(null);
     currentKey.current = normalized({ ...draft, ...patch });
     setDraft((current) => {
       const next = { ...current, ...patch };
