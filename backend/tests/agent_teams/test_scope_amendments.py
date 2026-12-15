@@ -395,15 +395,24 @@ async def test_pr_registration_cannot_publish_the_note_after_the_item_head_moves
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_pr_registration_shows_inconclusive_note_for_unverifiable_plan(db, healthy_attempt, monkeypatch):
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("request_status", "superseded", "the linked Mail request status does not match the approval."),
+    ("delivery_key", "different-delivery", "the linked Mail delivery key does not match the approval."),
+    ("approval_round", 9, "the linked Mail request names a different approval round."),
+    ("summary", "Changed after approval", "the linked Mail request fingerprint does not match the approval."),
+])
+async def test_pr_registration_shows_why_linked_plan_cannot_be_verified(
+    db, healthy_attempt, monkeypatch, field, value, reason,
+):
     a = healthy_attempt
     client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
     root = await db.get(MailMessage, a.approval.request_message_id)
-    root.payload = {**root.payload, "summary": "Changed after approval"}
+    if field in root.payload:
+        root.payload = {**root.payload, field: value}
+    else:
+        setattr(root, field, value)
     await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
-    assert _work_item_response(a.item, a.scope).status_note == (
-        "initial_paths_inconclusive: the approved first plan could not be verified."
-    )
+    assert _work_item_response(a.item, a.scope).status_note == f"initial_paths_inconclusive: {reason}"
     client.get_merge_base.assert_not_awaited()
 
 
@@ -623,6 +632,10 @@ async def _assert_initial_path_gate_holds_when_the_comparison_cannot_be_proved(d
     await github_verification_service.process_scope(db, a.scope, client=client)
     assert a.item.dispatch_status == "ready_for_review" and client.merge_calls == 0
     assert a.item.status_note.startswith("initial_paths_inconclusive:")
+    if missing in {"plan", "changed_plan"}:
+        assert a.item.status_note == (
+            "initial_paths_inconclusive: the linked Mail request fingerprint does not match the approval."
+        )
     if missing == "plan":
         assert client.pull_calls == 1
 
@@ -660,7 +673,9 @@ async def _assert_initial_path_gate_refuses_plan_with_unverifiable_authority(db,
     await github_verification_service.process_scope(db, a.scope, client=client)
 
     assert client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
-    assert a.item.status_note == "initial_paths_inconclusive: the approved first plan could not be verified."
+    assert a.item.status_note == (
+        "initial_paths_inconclusive: the first plan approval does not match the current owner or acknowledgment."
+    )
     assert client.pull_calls == 1
     client.get_merge_base.assert_not_awaited()
 

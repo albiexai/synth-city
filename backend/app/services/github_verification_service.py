@@ -86,7 +86,6 @@ _HUMAN_MERGE_NOTE_PREFIXES = (
 _CAP_FALLBACK_PREFIX = "Auto-merge budget exhausted"
 _STALL_FALLBACK_PREFIX = "Auto-merge blocked: GitHub checks stalled"
 _MERGE_TRANSIENT_STATUS_CODES = {405, 409, 422}
-_INITIAL_PLAN_UNVERIFIABLE = "initial_paths_inconclusive: the approved first plan could not be verified."
 _CI_OBSERVATION_DEFERRED = "Required CI observation was deferred. The controller will check again."
 # Escalations a late PR legitimately resolves: the agent said it was stuck, or Albiex Synth City
 # inferred it from a timer. Anything not listed stays rejected by default.
@@ -102,6 +101,12 @@ _PR_OPENED_RECOVERABLE_ESCALATIONS = frozenset(
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _InitialPlanUnverifiable(GithubApprovalError):
+    def __init__(self, reason: str):
+        super().__init__("initial_plan_unverifiable")
+        self.note = f"initial_paths_inconclusive: {reason}"
 
 
 class ContinuationCompletionError(ValueError):
@@ -240,19 +245,27 @@ class GithubVerificationService:
         request, owner_member_id = row
         if (request.status != "approved" or request.approval_round != item.ack_approval_round
                 or request.owner_member_id != owner_member_id
-                or request.leader_member_id != item.ack_approver_member_id or item.ack_received_at is None
-                or request.request_message_id is None):
-            raise GithubApprovalError("initial_plan_unverifiable")
+                or request.leader_member_id != item.ack_approver_member_id or item.ack_received_at is None):
+            raise _InitialPlanUnverifiable("the first plan approval does not match the current owner or acknowledgment.")
+        if request.request_message_id is None:
+            raise _InitialPlanUnverifiable("the first plan approval has no linked Mail request.")
         root = await db.get(MailMessage, request.request_message_id, populate_existing=True)
-        if root is None or not github_approval_service.matches_linked_request_message(
-                request, root, delivery_key=f"github-approval:{request.id}:request"):
-            raise GithubApprovalError("initial_plan_unverifiable")
-        groups = github_approval_service.linked_initial_plan_path_groups(root)
-        if groups is None:
-            return None
-        paths, companions = groups
-        normalize = github_approval_service._canonical_paths
-        return normalize(paths), normalize(companions) if companions else []
+        if root is None:
+            raise _InitialPlanUnverifiable("the linked Mail request could not be found.")
+        mismatch = github_approval_service.linked_request_message_mismatch(
+            request, root, delivery_key=f"github-approval:{request.id}:request",
+        )
+        if mismatch is not None:
+            raise _InitialPlanUnverifiable(mismatch)
+        try:
+            groups = github_approval_service.linked_initial_plan_path_groups(root)
+            if groups is None:
+                return None
+            paths, companions = groups
+            normalize = github_approval_service._canonical_paths
+            return normalize(paths), normalize(companions) if companions else []
+        except GithubApprovalError as exc:
+            raise _InitialPlanUnverifiable("the linked Mail request has invalid approved paths.") from exc
 
     async def _initial_merge_paths(self, db: AsyncSession, item: GithubWorkItem) -> list[str] | None:
         groups = await self._initial_plan_path_groups(db, item)
@@ -314,8 +327,8 @@ class GithubVerificationService:
         comparison = None
         try:
             groups = await self._initial_plan_path_groups(db, item)
-        except GithubApprovalError:
-            note = _INITIAL_PLAN_UNVERIFIABLE
+        except _InitialPlanUnverifiable as exc:
+            note = exc.note
         else:
             if groups is None:
                 return True
@@ -3489,8 +3502,8 @@ class GithubVerificationService:
             initial_fence = select(and_(item_current, scope_current))
             try:
                 initial_paths = await self._initial_merge_paths(db, item)
-            except GithubApprovalError:
-                await self._record_fenced_note(db, item, initial_context, _INITIAL_PLAN_UNVERIFIABLE)
+            except _InitialPlanUnverifiable as exc:
+                await self._record_fenced_note(db, item, initial_context, exc.note)
                 return
             if initial_paths is not None:
                 initial_base = (pull.get("base") or {}).get("sha")
@@ -3551,8 +3564,8 @@ class GithubVerificationService:
         if initial_fence is not None:
             try:
                 current_paths = await self._initial_merge_paths(db, item)
-            except GithubApprovalError:
-                await self._record_fenced_note(db, item, initial_context, _INITIAL_PLAN_UNVERIFIABLE)
+            except _InitialPlanUnverifiable as exc:
+                await self._record_fenced_note(db, item, initial_context, exc.note)
                 await self._refuse_attempt(db, attempt_id, "initial_plan_unverifiable")
                 return
             if current_paths != initial_paths:

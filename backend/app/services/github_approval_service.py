@@ -1397,38 +1397,50 @@ class GithubApprovalService:
         *,
         delivery_key: str,
     ) -> bool:
+        return cls.linked_request_message_mismatch(request, message, delivery_key=delivery_key) is None
+
+    @classmethod
+    def linked_request_message_mismatch(
+        cls,
+        request: GithubApprovalRequest,
+        message: MailMessage,
+        *,
+        delivery_key: str,
+    ) -> str | None:
+        """Return a fixed diagnostic that can be shown without exposing Mail fields."""
         # The normal lifecycle moves an answered root to "acknowledged" once the owner acknowledges the answer.
         valid_request_statuses = (
             {"pending"}
             if request.status == "pending"
             else {"pending", "answered", "acknowledged"}
         )
-        if (
-            message.kind != "context_request"
-            or message.thread_root_id is not None
-            or message.request_status not in valid_request_statuses
-            or message.sender_member_id != request.owner_member_id
-            or message.recipient_member_id != request.leader_member_id
-            or message.delivery_key not in {None, delivery_key}
-        ):
-            return False
+        if message.kind != "context_request" or message.thread_root_id is not None:
+            return "the linked Mail message is not a context request root."
+        if message.request_status not in valid_request_statuses:
+            return "the linked Mail request status does not match the approval."
+        if message.sender_member_id != request.owner_member_id or message.recipient_member_id != request.leader_member_id:
+            return "the linked Mail participants do not match the approval."
+        if message.delivery_key not in {None, delivery_key}:
+            return "the linked Mail delivery key does not match the approval."
         payload = message.payload if isinstance(message.payload, dict) else {}
-        if (
-            payload.get("work_item_id") != request.work_item_id
-            or payload.get("dispatch_nonce") != request.dispatch_nonce
-            or payload.get("approval_round") != request.approval_round
-        ):
-            return False
+        if payload.get("work_item_id") != request.work_item_id:
+            return "the linked Mail request names a different work item."
+        if payload.get("dispatch_nonce") != request.dispatch_nonce:
+            return "the linked Mail request does not match the dispatch identity."
+        if payload.get("approval_round") != request.approval_round:
+            return "the linked Mail request names a different approval round."
         summary = payload.get("summary")
         if not isinstance(summary, str):
             summary = message.body_markdown
         plan_metadata = payload.get("plan_metadata")
         if not isinstance(plan_metadata, dict):
             plan_metadata = {}
-        return request.request_fingerprint == cls.initial_request_fingerprint(
+        if request.request_fingerprint != cls.initial_request_fingerprint(
             summary=summary,
             plan_metadata=plan_metadata,
-        )
+        ):
+            return "the linked Mail request fingerprint does not match the approval."
+        return None
 
     @classmethod
     def continuation_request_payload(
