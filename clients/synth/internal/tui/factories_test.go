@@ -1,0 +1,111 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"synth.local/client/internal/factory"
+)
+
+func TestFactoriesGolden(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	north := factory.KnownFactory{Origin: "https://north.example:443", Name: "Workshop", SignedIn: true}
+	south := factory.KnownFactory{Origin: "http://127.0.0.1:8080", Name: "127.0.0.1"}
+	p := NewFactoryPicker(t.Context(), nil)
+	p.width = 64
+	assertGolden(t, "factories_empty", p.View())
+	p.rows = []factory.KnownFactory{north, south}
+	p.index = 1
+	p.input = south.Origin
+	p.target = south
+	for _, mode := range []string{"", "input", "checking", "add", "remove", "old"} {
+		p.mode = mode
+		assertGolden(t, "factories_"+mode+"view", p.View())
+	}
+	p.mode = "add"
+	p.previous = &north
+	assertGolden(t, "factories_move", p.View())
+	p.target = north
+	for _, mode := range []string{"remove", "old"} {
+		p.mode = mode
+		assertGolden(t, "factories_"+mode+"_signed_in", p.View())
+		p.width, p.height = 52, 6 // Only the reminder wraps at this width.
+		if p.fits() {
+			t.Fatal("allowed confirmation with an incomplete prompt")
+		}
+		p.width, p.height = 64, 24
+	}
+}
+
+func TestFactoryPickerConfirmsAndOffersRemoval(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	server := func() *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" || r.URL.Path != "/api/v1/auth/status" {
+				t.Error("unexpected request")
+			}
+			fmt.Fprint(w, `{"instance_id":"536d0825-ffd2-400e-8aa1-a8efe1451cc5","signin_enabled":false}`)
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	a, b := server(), server()
+	p := NewFactoryPicker(t.Context(), nil)
+	key := func(k string) { p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}) }
+	enter := func() tea.Cmd { _, cmd := p.Update(tea.KeyMsg{Type: tea.KeyEnter}); return cmd }
+	add := func(raw string) {
+		key("a")
+		key(raw)
+		p.Update(enter()())
+		if !strings.Contains(p.View(), raw) {
+			t.Fatal("missing full origin")
+		}
+	}
+	add(a.URL)
+	key("n")
+	if rows, _ := factory.KnownFactories(); len(rows) != 0 {
+		t.Fatal("saved after cancel")
+	}
+	add(a.URL)
+	key("y")
+	add(b.URL)
+	p.Update(tea.WindowSizeMsg{Width: 20, Height: 6})
+	key("y")
+	if rows, _ := factory.KnownFactories(); len(rows) != 1 {
+		t.Fatal("confirmed a clipped origin")
+	}
+	p.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key("y")
+	if !strings.Contains(p.View(), a.URL) || len(p.rows) != 2 {
+		t.Fatal("did not offer old address removal")
+	}
+	key("n")
+	key("k")
+	key("r")
+	key("y")
+	if len(p.rows) != 1 || p.rows[0].Origin != b.URL {
+		t.Fatal("removed wrong origin")
+	}
+	p.Update(enter()())
+	if p.Selected == nil || p.Name != b.URL {
+		t.Fatal("did not open remaining board")
+	}
+}
+
+func TestCancelledFactoryCheckCannotConfirmLater(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	p := NewFactoryPicker(context.Background(), nil)
+	p.check(false)
+	old := p.checking
+	p.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	p.Update(factoryChecked{ctx: old, entry: factory.KnownFactory{Origin: "https://old.example:443"}})
+	if old.Err() == nil || p.mode != "" || strings.Contains(p.View(), "old.example") {
+		t.Fatal("stale confirmation")
+	}
+}

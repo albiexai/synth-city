@@ -88,6 +88,15 @@ func TestListKeepsUnknownWireFieldsInJSON(t *testing.T) {
 	}
 }
 
+func TestWatchDistinguishesAnExplicitDefaultOrigin(t *testing.T) {
+	for _, args := range [][]string{nil, {"watch"}, {"--server", "http://127.0.0.1:8000", "watch"}, {"watch", "--server=https://example.invalid"}} {
+		o, err := parse(args)
+		if err != nil || o.explicitServer != (len(args) > 1) {
+			t.Fatalf("incorrect server selection for %v", args)
+		}
+	}
+}
+
 func TestWatchNeverRendersIntoAPipe(t *testing.T) {
 	var out bytes.Buffer
 	err := run(context.Background(), nil, &out)

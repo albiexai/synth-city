@@ -64,6 +64,37 @@ synth work show ID [--json]
 
 Flags may appear before or after the subcommand (for example `synth --server http://127.0.0.1:8000 work list --json`).
 
+### Remember and switch factories
+
+With saved factories, `synth` and `synth watch` start in **Factories**.
+With an empty list, they open the default workboard.
+Use `--server URL` to open a workboard directly.
+Other commands keep their existing server selection.
+
+1. Press `F` on the workboard to open **Factories**.
+2. Press `a` to add a factory.
+3. Enter an HTTPS address with an optional port. HTTP is available only on loopback.
+4. Press Enter to check the address. The client reads only public `GET /api/v1/auth/status` at this step.
+5. Check the full origin (scheme, host and port).
+6. Press `y` to save it. Press Esc to cancel.
+
+Use the arrow keys to select a factory. Press Enter to open its workboard.
+**Signed in** means the client has a local session for that origin.
+The list uses the host name until the client verifies a factory name after sign-in.
+
+If two addresses report the same instance, the client offers to add the new address separately.
+Confirmation clears any local session at the new address. The client never transfers a session.
+The next prompt lets you keep or remove the old address.
+
+To revoke the controller session, sign out before you remove a factory.
+If a removal prompt is open, press `n` to cancel.
+Open that factory's workboard. Press `O` to sign out.
+Press `F` to return to **Factories**.
+
+Press `r` to remove the selected factory. Press `y` to confirm.
+Removal deletes the local entry and session for that origin. It sends no sign-out request.
+The client saves the list in `factories.json` beside `sessions.json`. Both files use permissions `0600`.
+
 ### Flags
 
 | Flag | Commands | Default | Description |

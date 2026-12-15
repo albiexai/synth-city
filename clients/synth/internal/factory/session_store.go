@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // ErrSessionFile marks a session file the client refuses to read or replace.
@@ -136,6 +137,28 @@ func (s *fileStore) update(change func(map[string]string)) error {
 	if s.path == "" {
 		return errors.New("no home directory for the session file; set XDG_CONFIG_HOME")
 	}
+	return withConfigLock(s.path, func() error { return s.replace(change) })
+}
+
+// Lock the directory because atomic replacement changes the file's inode.
+// Both stores use this lock, including separate processes.
+func withConfigLock(path string, update func() error) error {
+	dir := filepath.Dir(path)
+	if path == "" || os.MkdirAll(dir, 0o700) != nil {
+		return errors.New("cannot create the synth configuration directory")
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return errors.New("cannot open the synth configuration directory")
+	}
+	defer f.Close()
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX) != nil {
+		return errors.New("cannot lock the synth configuration directory")
+	}
+	return update()
+}
+
+func (s *fileStore) replace(change func(map[string]string)) error {
 	sessions, err := s.read()
 	if err != nil {
 		return err
@@ -145,21 +168,21 @@ func (s *fileStore) update(change func(map[string]string)) error {
 	if err != nil {
 		return errors.New("cannot encode the session file")
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return errors.New("cannot create the session directory")
-	}
-	tmp, err := os.CreateTemp(dir, ".sessions-*")
+	return writePrivate(s.path, body)
+}
+
+func writePrivate(path string, body []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
 	if err != nil {
-		return errors.New("cannot write the session file")
+		return errors.New("cannot write the private configuration file")
 	}
 	defer os.Remove(tmp.Name())
 	if _, err := tmp.Write(body); err != nil {
 		tmp.Close()
-		return errors.New("cannot write the session file")
+		return errors.New("cannot write the private configuration file")
 	}
-	if err := tmp.Close(); err != nil || os.Rename(tmp.Name(), s.path) != nil {
-		return errors.New("cannot write the session file")
+	if err := tmp.Close(); err != nil || os.Rename(tmp.Name(), path) != nil {
+		return errors.New("cannot write the private configuration file")
 	}
 	return nil
 }
