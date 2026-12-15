@@ -8,6 +8,7 @@ import 'package:synth_mobile/main.dart';
 import 'factory_fixture.dart';
 import 'golden_fonts.dart';
 import 'overflow_actions.dart';
+import 'overview_campaign_fixture.dart';
 import 'recent_history_fixture.dart';
 import 'retrospective_fixture.dart';
 
@@ -43,6 +44,9 @@ final class _Seed implements FactoryTransport {
         return FactoryResponse(403, '{"detail":{"code":"admin_required"}}'.codeUnits);
       }
       if (screen == 'sign_in') return const FactoryResponse(401, []);
+    }
+    if (uri.path.endsWith('/work-items') && uri.queryParameters['limit'] == '1') {
+      return ok(campaignWorkPage(7, selector: 'milestone:Sample release'));
     }
     if (screen == 'stale' && uri.path.endsWith('/work-items')) {
       if (hasWork) return const FactoryResponse(503, []);
@@ -355,6 +359,20 @@ void main() {
             expect(find.text('2 closed without delivery'), findsOneWidget);
             // Prove the campaign remains reachable, then capture the entry view.
             Scrollable.of(t.element(headline)).position.jumpTo(0);
+            await t.pumpAndSettle();
+          }
+          if (screen == 'overview') {
+            final work = find.text('Work · Sample release');
+            await t.scrollUntilVisible(work, 200);
+            final position = Scrollable.of(t.element(work)).position;
+            await t.ensureVisible(work);
+            await t.pumpAndSettle();
+            expect(find.text('View all 2'), findsOneWidget);
+            await expectLater(
+              find.byKey(frame),
+              matchesGoldenFile('goldens/overview_work_${mode.name}$scaleSuffix.png'),
+            );
+            position.jumpTo(0);
             await t.pumpAndSettle();
           }
           await expectLater(

@@ -8,6 +8,7 @@ import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
+import 'overview_campaign_fixture.dart';
 import 'recent_history_fixture.dart';
 
 const _overview = '/api/v1/factory/overview';
@@ -111,6 +112,52 @@ Future<void> _back(WidgetTester t) async {
 
 void main() {
   setUp(mockRecentControllerHistory);
+  testWidgets('Work tiles open the scope displayed on Overview', (t) async {
+    final wire = _Wire();
+    wire.intercept = (uri) {
+      if (uri.path == _campaigns) {
+        return liveCampaignPage([liveCampaignRow(11, 1)]);
+      }
+      if (uri.path == '$_teams/1/summary') {
+        return ok({'preset_id': 1, 'campaign': teamCampaign()});
+      }
+      if (uri.path == _work && uri.queryParameters['campaign_id'] == '11') {
+        if (uri.queryParameters['category'] == 'finished') {
+          return ok({
+            ...campaignWorkPage(11),
+            'filters': {'category': 'finished', 'campaign_id': 11},
+            'items': [fixture('work-items', 'first_page')['items'][1]],
+            'total': 1,
+            'has_more': false,
+            'next_cursor': null,
+          });
+        }
+        return ok(campaignWorkPage(11));
+      }
+      return null;
+    };
+    await _open(t, wire);
+    Future<void> tap(Finder target) async {
+      await t.ensureVisible(target);
+      await t.tap(target);
+      await t.pumpAndSettle();
+    }
+
+    Uri lastWork() => wire.visits.lastWhere((uri) => uri.path == _work);
+    for (final (tile, category) in [('total', 'all'), ('finished', 'finished')]) {
+      await tap(_key('tile-$tile'));
+      expect(lastWork().queryParameters, {
+        'category': category, 'campaign_id': '11',
+      });
+      expect(find.text('This campaign'), findsOneWidget);
+      await _back(t);
+    }
+    await tap(find.text('All time'));
+    await tap(_key('tile-total'));
+    expect(lastWork().queryParameters, {'category': 'all'});
+    expect(find.text('All time'), findsOneWidget);
+  });
+
   testWidgets('a reminder opens its exact item, Back restores Overview, and 401 purges both', (t) async {
     final wire = _Wire();
     var deny = false;

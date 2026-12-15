@@ -8,6 +8,8 @@ enum OverviewStatus { loading, current, stale, unavailable, signInRequired, forb
 
 enum CampaignDiscovery { current, incomplete, unavailable, stale }
 
+enum OverviewWorkScope { loading, noCampaign, multiple, campaign, unknown }
+
 typedef TeamHeadline = ({
   String team,
   int? teamId,
@@ -52,11 +54,42 @@ class OverviewController extends ChangeNotifier {
   bool _interrupted = false;
   bool get interrupted => _interrupted;
 
+  OverviewWorkScope _workScope = OverviewWorkScope.loading;
+  OverviewWorkScope get workScope => _workScope;
+  Campaign? _workCampaign;
+  Campaign? get workCampaign => _workCampaign;
+  Map<String, int>? _campaignCounts;
+  int? _refusedCampaignId;
+  bool _allTimeSelected = false;
+  bool get allTime => _allTimeSelected ||
+      _workScope == OverviewWorkScope.noCampaign ||
+      _workScope == OverviewWorkScope.multiple;
+  Map<String, int>? get workCounts =>
+      allTime ? _observation?.counts : _campaignCounts;
+
+  void selectAllTime(bool value) {
+    if (_allTimeSelected == value) return;
+    _allTimeSelected = value;
+    notifyListeners();
+  }
+
+  void _setWorkScope(OverviewWorkScope scope, {
+    Campaign? campaign,
+    Map<String, int>? counts,
+  }) {
+    _workScope = scope;
+    _workCampaign = campaign;
+    _campaignCounts = counts;
+  }
+
   void _clearHeadlines() {
     _headlines = const [];
     _campaignRefusal = null;
     _discovery = CampaignDiscovery.current;
     _interrupted = false;
+    _setWorkScope(OverviewWorkScope.loading);
+    _refusedCampaignId = null;
+    _allTimeSelected = false;
   }
 
   // A read from a popped route still belongs to this session. A response
@@ -170,6 +203,7 @@ class OverviewController extends ChangeNotifier {
       } on FactoryReadException {
         if (generation != _generation) return;
         if (cursor == null) {
+          _setWorkScope(OverviewWorkScope.unknown);
           _discovery = _headlines.isEmpty
               ? CampaignDiscovery.unavailable
               : CampaignDiscovery.stale;
@@ -234,10 +268,36 @@ class OverviewController extends ChangeNotifier {
       ));
     }
     if (generation != _generation) return;
+    // Overview has no team filter. Match Work's All teams default only
+    // when the complete live list identifies one campaign.
+    final incomplete = incompletePages || unidentifiedRows;
+    if (incomplete || received != expected || received != rows.length) {
+      _setWorkScope(OverviewWorkScope.unknown);
+    } else if (rows.isEmpty) {
+      _setWorkScope(OverviewWorkScope.noCampaign);
+    } else if (rows.length > 1) {
+      _setWorkScope(OverviewWorkScope.multiple);
+    } else {
+      final campaign = rows.single;
+      Map<String, int>? counts;
+      if (_refusedCampaignId != campaign.id && retryIn() <= Duration.zero) {
+        if (!canContinue()) return;
+        try {
+          counts = await _client.campaignWorkCounts(_origin, campaign);
+        } on SignInRequired {
+          rethrow;
+        } on ReadForbidden {
+          if (generation != _generation) return;
+          _refusedCampaignId = campaign.id;
+        } on FactoryReadException {
+          // Keep the factory observation and the independent team progress.
+        }
+      }
+      if (generation != _generation) return;
+      _setWorkScope(OverviewWorkScope.campaign, campaign: campaign, counts: counts);
+    }
     _headlines = next;
-    _discovery = incompletePages || unidentifiedRows
-        ? CampaignDiscovery.incomplete
-        : CampaignDiscovery.current;
+    _discovery = incomplete ? CampaignDiscovery.incomplete : CampaignDiscovery.current;
   }
 
   Future<void> refresh({bool Function()? visible}) async {
@@ -269,6 +329,7 @@ class OverviewController extends ChangeNotifier {
           if (generation != _generation) return;
           _clearHeadlines();
           _campaignRefusal = error;
+          _setWorkScope(OverviewWorkScope.unknown);
         }
       }
     } on SignInRequired {

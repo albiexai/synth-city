@@ -4,6 +4,26 @@ import 'factory_fixture.dart';
 
 const campaignListPath = '/api/v1/factory/campaigns';
 
+Map<String, dynamic> campaignWorkPage(int id, {String? selector}) {
+  final data = fixture('work-items', 'first_page');
+  return {
+    ...data,
+    'filters': {'category': 'all', 'campaign_id': id},
+    'campaign': {
+      'id': id,
+      'selector': selector ?? 'milestone:$id',
+      'in_scope': 63,
+      'done': 34,
+    },
+    'total': 2,
+    'counts': {
+      'total': 2, 'active': 0, 'queued': 0, 'attention': 0,
+      'review': 0, 'finished': 1, 'unknown': 1,
+    },
+    'items': [data['items'][0]],
+  };
+}
+
 FactoryResponse liveCampaignPage(
   List<Map<String, Object?>> rows, {
   String? next,

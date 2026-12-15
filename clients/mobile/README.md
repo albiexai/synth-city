@@ -41,7 +41,11 @@ Overview leads with the controller’s **observation age**, not the time of the 
 
 A `403` shows **Not allowed** and the controller’s reason code when available. It does not mean the factory is offline. Other permitted views remain available.
 
-**Needs you** puts attention and review counts first. **Why it needs you** previews up to three reasons from the current observation: factory reminders on Overview, and actions or blockers on the selected team. Tap a reason to inspect the reported work item or team context. Repository intake totals and reminders without an item ID are context, not links. Incomplete or stale evidence is **unknown**, never an all-clear. No other teams are scanned. Category tiles and **View all N** still open their factory-wide, all-time lists regardless of earlier Work filters.
+**Needs you** puts attention and review counts first. **Why it needs you** previews up to three reasons from the current observation: factory reminders on Overview, and actions or blockers on the selected team. Tap a reason to inspect the reported work item or team context. Repository intake totals and reminders without an item ID are context, not links. Incomplete or stale evidence is **unknown**, never an all-clear. No other teams are scanned. The **Needs you** tiles always open factory-wide, all-time lists.
+
+On Overview, **Work** names the campaign when exactly one campaign is active or finishing. The counts and **View all N** cover work items in that campaign. Tap **All time** to see factory-wide counts. Each Work tile opens its category in the displayed scope.
+
+With no live campaign or several live campaigns, Overview explains why it shows all-time counts. If the app cannot verify the campaign or its counts, it shows **Campaign work counts unknown**. You can still select all-time counts.
 
 For active campaigns, Overview and team detail show **N of M done** from the team summary. Issues **closed without delivery** are reported separately and do not count toward M. An unknown scope is never zero; neither an unknown nor a zero denominator produces a progress bar. Tap an unambiguous Overview campaign card to open that specific campaign’s tracked Work. If the team summary cannot be matched to one campaign, the dashboard does not offer a link based on a guess.
 
