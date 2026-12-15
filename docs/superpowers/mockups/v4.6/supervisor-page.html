@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Supervisor page (v4.6 S6 mockup)</title>
+<style>
+/* Tokens copied from frontend/src/index.css (Transit Enamel light, Blue-Hour dark). */
+:root{--background:43 27% 95%;--foreground:213 41% 11%;--card:0 0% 100%;--muted:44 24% 92%;--muted-foreground:214 12% 34%;--accent:41 22% 88%;--primary:14 78% 39%;--primary-foreground:0 0% 100%;--destructive:0 72% 42%;--destructive-foreground:0 0% 100%;--success:174 84% 24%;--success-foreground:0 0% 100%;--warning:36 92% 45%;--warning-foreground:213 41% 11%;--info:214 35% 37%;--border:40 19% 83%;--ring:14 78% 39%;--term-bg:#0c1521;--term-fg:#f7f5f0;--term-cursor:#f06d46;--term-dim:#9fb1c7;--term-ok:#45d1bf;--term-warn:#f2b33d;--shadow:213 41% 11%}
+.dark{--background:214 47% 9%;--foreground:43 27% 95%;--card:213 44% 12%;--muted:213 36% 15%;--muted-foreground:211 28% 69%;--accent:213 35% 18%;--primary:14 86% 62%;--primary-foreground:214 47% 9%;--destructive:0 80% 68%;--destructive-foreground:214 47% 9%;--success:172 66% 50%;--success-foreground:214 47% 9%;--warning:40 90% 58%;--warning-foreground:214 47% 9%;--info:211 48% 65%;--border:212 33% 21%;--ring:14 86% 62%;--term-bg:#070e18;--shadow:214 60% 3%}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font-family:ui-sans-serif,system-ui,sans-serif,'Apple Color Emoji','Segoe UI Emoji';font-size:14px;line-height:1.45;background:hsl(var(--background));color:hsl(var(--foreground));-webkit-font-smoothing:antialiased}
+::selection{background:hsl(var(--primary) / .22)}
+a{color:hsl(var(--primary));text-underline-offset:3px}
+:focus-visible{outline:2px solid hsl(var(--ring));outline-offset:2px}
+.mono{font-family:'JetBrains Mono','Fira Code','Cascadia Code',ui-monospace,monospace}
+.muted{color:hsl(var(--muted-foreground))}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+
+/* Mockup chrome (not part of the product) */
+.mk{position:sticky;top:0;z-index:50;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:8px 16px;background:#1d2633;color:#e8ecf2;font-size:13px}
+.mk b{font-weight:600}
+.mk select,.mk button{font:inherit;color:inherit;background:#2c3747;border:1px solid #445166;border-radius:6px;padding:4px 8px}
+.mk .note{color:#a9b4c3}
+body.nochrome .mk{display:none}
+
+/* App shell */
+.app{min-height:100vh;display:flex;flex-direction:column}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:64px;padding:8px 24px;border-bottom:1px solid hsl(var(--border));background:hsl(var(--background))}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:-.01em;font-size:16px;white-space:nowrap}
+.logo .mark{width:28px;height:28px;border-radius:7px;background:hsl(var(--primary));color:hsl(var(--primary-foreground));display:grid;place-items:center;font-size:13px;font-weight:800}
+.tag{font-size:12px;color:hsl(var(--muted-foreground))}
+.who{display:flex;align-items:center;gap:8px;min-width:0}
+.avatar{width:28px;height:28px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:hsl(213 41% 11%);flex:none}
+.body{display:flex;flex:1;min-height:0}
+.side{flex:0 0 240px;border-right:1px solid hsl(var(--border));padding:8px;display:flex;flex-direction:column;gap:4px;background:hsl(var(--background))}
+.goto{display:flex;align-items:center;gap:8px;min-height:36px;padding:0 8px;border:1px solid hsl(var(--border));border-radius:6px;color:hsl(var(--muted-foreground));margin-bottom:6px}
+.goto kbd{margin-left:auto;border:1px solid hsl(var(--border));border-radius:4px;padding:0 4px;font:12px ui-sans-serif,system-ui,sans-serif}
+.nav a{display:flex;align-items:center;gap:10px;min-height:40px;padding:0 10px;border-radius:6px;color:hsl(var(--muted-foreground));text-decoration:none}
+.nav a:hover{background:hsl(var(--accent));color:hsl(var(--foreground))}
+.nav a.on{background:hsl(var(--accent));color:hsl(var(--foreground));font-weight:600}
+.nav a.on svg{color:hsl(var(--primary))}
+main{flex:1;min-width:0;padding:24px 32px 48px}
+.page{max-width:1120px;display:flex;flex-direction:column;gap:20px}
+h1{margin:0;font-size:24px;line-height:1.2;font-weight:600;letter-spacing:-.015em}
+h2{margin:0;font-size:16px;line-height:1.3;font-weight:600}
+.lede{margin:6px 0 0;color:hsl(var(--muted-foreground));max-width:68ch}
+
+/* Primitives (shadcn equivalents) */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:0 14px;border-radius:6px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap;background:none;color:inherit}
+.btn-p{background:hsl(var(--primary));color:hsl(var(--primary-foreground))}
+.btn-p:hover{background:hsl(var(--primary) / .9)}
+.btn-o{background:hsl(var(--card));border-color:hsl(var(--border));color:hsl(var(--foreground))}
+.btn-o:hover{background:hsl(var(--accent))}
+.btn-d{background:hsl(var(--destructive));color:hsl(var(--destructive-foreground))}
+.btn-g{color:hsl(var(--foreground))}
+.btn-g:hover{background:hsl(var(--accent))}
+.btn-s{min-height:30px;padding:0 10px;font-size:13px}
+.btn[disabled]{opacity:.5;cursor:not-allowed}
+.card{background:hsl(var(--card));border:1px solid hsl(var(--border));border-radius:8px}
+.badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:600;border:1px solid currentColor;white-space:nowrap;line-height:1.5}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.t-ok{color:hsl(var(--success))}.t-warn{color:hsl(36 92% 32%)}.dark .t-warn{color:hsl(var(--warning))}.t-info{color:hsl(var(--info))}.t-bad{color:hsl(var(--destructive))}.t-mute{color:hsl(var(--muted-foreground))}
+.alert{display:flex;gap:10px;align-items:flex-start;border:1px solid;border-radius:8px;padding:12px 14px}
+.alert p{margin:2px 0 0}
+.a-bad{border-color:hsl(var(--destructive) / .6);background:hsl(var(--destructive) / .07)}
+.a-bad strong{color:hsl(var(--destructive))}
+.a-warn{border-color:hsl(var(--warning));background:hsl(var(--warning) / .14)}
+.a-info{border-color:hsl(var(--info) / .5);background:hsl(var(--info) / .08)}
+.dark .a-bad{background:hsl(var(--destructive) / .12)}
+.field{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:500}
+.field select,.field input{height:36px;padding:0 10px;border:1px solid hsl(var(--border));border-radius:6px;background:hsl(var(--card));color:hsl(var(--foreground));font:14px ui-sans-serif,system-ui,sans-serif}
+.hint{font-size:12px;font-weight:400;color:hsl(var(--muted-foreground))}
+
+/* Status card */
+.status{padding:18px 20px;display:flex;flex-direction:column;gap:14px}
+.status-top{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px}
+.status-name{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.facts{margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,max-content));gap:10px 32px}
+.facts div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.facts dt{font-size:12px;color:hsl(var(--muted-foreground))}
+.facts dd{margin:0;font-weight:500}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid hsl(var(--border));border-radius:6px;padding:1px 8px;font-size:13px;background:hsl(var(--muted) / .6)}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+
+/* Terminal panel (mirrors TerminalView's bar) */
+.term{border:1px solid hsl(var(--border));border-radius:8px;overflow:hidden;background:hsl(var(--card))}
+.term-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-bottom:1px solid hsl(var(--border));background:hsl(var(--background))}
+.seg{display:inline-flex;border:1px solid hsl(var(--border));border-radius:6px;padding:2px;gap:2px;background:hsl(var(--card))}
+.seg button{border:0;background:none;color:hsl(var(--foreground) / .8);font:500 13px/1 ui-sans-serif,system-ui,sans-serif;padding:6px 10px;border-radius:4px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.seg button.on-w{background:hsl(var(--success));color:hsl(var(--success-foreground))}
+.seg button.on-t{background:hsl(var(--primary));color:hsl(var(--primary-foreground))}
+.seg button[disabled]{opacity:.45;cursor:not-allowed}
+.writer{display:flex;align-items:center;gap:6px;font-size:13px}
+.conn{display:inline-flex;align-items:center;gap:6px;font-size:12px}
+.screen{position:relative;background:var(--term-bg);color:var(--term-fg);height:380px;overflow:auto;padding:12px 14px;font:13px/1.55 'JetBrains Mono','Fira Code','Cascadia Code',ui-monospace,monospace;white-space:pre}
+.screen.short{height:300px}
+.screen .d{color:var(--term-dim)}.screen .ok{color:var(--term-ok)}.screen .w{color:var(--term-warn)}.screen .p{color:var(--term-cursor)}
+.cursor{display:inline-block;width:8px;height:1.1em;vertical-align:text-bottom;background:var(--term-cursor)}
+.screen.typing{box-shadow:inset 0 0 0 2px hsl(var(--primary))}
+.overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(7,14,24,.78);white-space:normal;font-family:ui-sans-serif,system-ui,sans-serif}
+.overlay .box{max-width:380px;text-align:center;display:flex;flex-direction:column;gap:10px;align-items:center;color:#f7f5f0}
+.overlay .box p{margin:0;color:#c9d3df}
+.spin{width:22px;height:22px;border:2px solid #3d5a80;border-top-color:var(--term-cursor);border-radius:50%;animation:sp 1s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}}
+.term-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-top:1px solid hsl(var(--border));font-size:13px}
+
+/* Lists */
+.list-h{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;padding:14px 16px 10px}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:12px 16px;border-top:1px solid hsl(var(--border))}
+.row .grow{flex:1 1 220px;min-width:0}
+.row .name{font-weight:600}
+.row .sub{font-size:13px;color:hsl(var(--muted-foreground))}
+.thumbs{display:flex;flex-wrap:wrap;gap:10px;padding:0 16px 16px}
+.thumb{width:150px;border:1px solid hsl(var(--border));border-radius:6px;overflow:hidden;background:hsl(var(--card));font-size:12px}
+.thumb .img{height:84px;background:linear-gradient(hsl(var(--muted)),hsl(var(--accent)));display:grid;place-items:center;color:hsl(var(--muted-foreground))}
+.thumb .meta{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px}
+.thumb .meta .mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.errs{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.code{font-size:12px;color:hsl(var(--muted-foreground))}
+
+/* Dialog */
+.scrim{position:fixed;inset:0;background:hsl(var(--shadow) / .45);display:flex;align-items:center;justify-content:center;padding:16px;z-index:40}
+.dlg{background:hsl(var(--card));border:1px solid hsl(var(--border));border-radius:10px;padding:22px;width:100%;max-width:480px;display:flex;flex-direction:column;gap:14px;box-shadow:0 18px 44px hsl(var(--shadow) / .28)}
+.dlg h2{font-size:17px}
+.dlg p{margin:0}
+.dlg .foot{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+.checks{display:flex;flex-direction:column;gap:8px;border:1px solid hsl(var(--border));border-radius:6px;padding:10px 12px}
+.checks label{display:flex;align-items:center;gap:8px;font-weight:400;font-size:14px}
+.checks input{accent-color:hsl(var(--primary));width:16px;height:16px}
+
+.empty{padding:32px 24px;display:flex;flex-direction:column;align-items:flex-start;gap:12px}
+.empty p{margin:0;max-width:62ch}
+
+/* Narrow: the app collapses the sidebar to an icon rail below 768 px */
+@media (max-width:767px){
+  .hdr{padding:8px 12px}.tag{display:none}.who .uname{display:none}
+  .side{flex-basis:56px;padding:8px 6px}.goto span,.goto kbd,.nav a span{display:none}.goto{justify-content:center;padding:0}.nav a{justify-content:center;padding:0}
+  main{padding:16px 12px 32px}
+  .status{padding:14px}
+  .facts{grid-template-columns:1fr 1fr;gap:10px 16px}
+  .screen{height:320px;font-size:12px}
+  .term-bar{padding:8px}
+  .actions .btn{flex:1 1 auto}
+}
+</style>
+</head>
+<body>
+<div class="mk" role="region" aria-label="Mockup controls">
+  <b>Mockup · v4.6 S6 Supervisor page</b>
+  <label>State <select id="state"></select></label>
+  <button id="theme" type="button">Dark mode</button>
+  <span class="note">Static mockup. Names, times and terminal text are invented examples.</span>
+</div>
+<div class="app">
+  <header class="hdr">
+    <div class="brand"><div class="logo"><span class="mark" aria-hidden="true">A</span>Albiex Synth City</div><span class="tag">Self-directing AI product teams</span></div>
+    <div class="who" id="who"></div>
+  </header>
+  <div class="body">
+    <aside class="side">
+      <div class="goto"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg><span>Go to…</span><kbd>Ctrl K</kbd></div>
+      <nav class="nav" aria-label="Main navigation" id="nav"></nav>
+    </aside>
+    <main><div class="page" id="page"></div></main>
+  </div>
+</div>
+<div id="dialog"></div>
+<script>
+const I={
+ dash:'<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+ work:'<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4M12 16h4M8 11h.01M8 16h.01"/>',
+ repo:'<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+ teams:'<path d="M18 21a8 8 0 0 0-16 0"/><circle cx="10" cy="8" r="5"/><path d="M22 20c0-3.4-2-6.5-4-8a5 5 0 0 0-.4-8.8"/>',
+ live:'<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/><path d="m10 7 5 3-5 3z"/>',
+ sup:'<path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/>',
+ harn:'<path d="M12.2 2h-.4a2 2 0 0 0-2 2v.2a2 2 0 0 1-1 1.7l-.4.3a2 2 0 0 1-2 0l-.2-.1a2 2 0 0 0-2.7.7l-.2.4a2 2 0 0 0 .7 2.7l.2.1a2 2 0 0 1 1 1.7v.5a2 2 0 0 1-1 1.8l-.2.1a2 2 0 0 0-.7 2.7l.2.4a2 2 0 0 0 2.7.7l.2-.1a2 2 0 0 1 2 0l.4.3a2 2 0 0 1 1 1.7v.2a2 2 0 0 0 2 2h.4a2 2 0 0 0 2-2v-.2a2 2 0 0 1 1-1.7l.4-.3a2 2 0 0 1 2 0l.2.1a2 2 0 0 0 2.7-.7l.2-.4a2 2 0 0 0-.7-2.7l-.2-.1a2 2 0 0 1-1-1.8v-.5a2 2 0 0 1 1-1.7l.2-.1a2 2 0 0 0 .7-2.7l-.2-.4a2 2 0 0 0-2.7-.7l-.2.1a2 2 0 0 1-2 0l-.4-.3a2 2 0 0 1-1-1.7V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/>',
+ mail:'<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/>',
+ ins:'<path d="M15 12h-5M15 8h-5M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/>',
+ shield:'<path d="M20 13c0 5-3.5 7.5-7.7 9a1 1 0 0 1-.6 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1.2 1.2 0 0 1 1.6 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+ users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>',
+ eye:'<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+ key:'<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/>',
+ img:'<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+ play:'<path d="m6 3 14 9-14 9z"/>',
+ stop:'<rect x="5" y="5" width="14" height="14" rx="1"/>',
+ rot:'<path d="M3 12a9 9 0 1 0 9-9 9.8 9.8 0 0 0-6.7 2.7L3 8"/><path d="M3 3v5h5"/>',
+ alert:'<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
+ info:'<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
+ msg:'<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M12 8v4M12 16h.01"/>',
+ lock:'<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
+};
+const ic=(n,cls='')=>`<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${I[n]}</svg>`;
+
+const USERS={jd:{name:'jdirector',ini:'JD',bg:'hsl(30 70% 78%)',role:'admin'},mp:{name:'mpatel',ini:'MP',bg:'hsl(200 40% 75%)',role:'member'},kc:{name:'kchen',ini:'KC',bg:'hsl(150 35% 72%)',role:'member'}};
+
+const STATES=[
+ ['none','No Supervisor yet'],['launch','Launch dialog'],['launching','Launching (double click sends one request)'],['already-running','Launch refused: already running (409)'],['starting','Starting'],['watching','Running, watching'],['typing','Running, you are typing'],
+ ['other-tab','Someone else types: another tab'],['other-paste','Someone else types: a paste'],['break-glass','Someone else types: emergency key'],
+ ['writer-lost','You lost typing'],['waiting','Waiting for input'],['stopped','Stopped'],['lost','Lost'],['failed','Launch failed'],
+ ['external','External Supervisor checked in recently'],['signin-needed','Sign in needed (4401)'],['director-watch','A Director who may watch'],
+ ['not-allowed','Not allowed to watch'],['admin-view','Admin: every Supervisor'],['unowned','Admin: Supervisors with no owner'],['signin-off','Sign-in off'],['errors','Every error code and its text']
+];
+
+const LINES=[
+ '<span class="d">Claude Code · Opus 5.5 · Supervisor for synth-city, synth-city-clients</span>',
+ '',
+ '<span class="ok">●</span> Check-in 08:17 <span class="d">(next in 20 min)</span>',
+ '  synth-city          2 active · 1 in review · 0 need you',
+ '  synth-city-clients  1 active · 0 in review · 0 need you',
+ '',
+ '<span class="ok">●</span> Mail: 3 new',
+ '  L1   #2370 S2b: PR open, checks running',
+ '  CL1  #2383 S7a-1 dispatched to CB1',
+ '  CL1  #2388 plan approved for CB2',
+ '',
+ '<span class="ok">●</span> Verified the merge of #2371: tree matches, checks green.',
+ '  Closed #2357 and #2361.',
+ ''
+];
+const PROMPT='<span class="p">›</span> ';
+const WAIT=['<span class="w">●</span> #2325 S4a needs a decision before B2 can continue.','  Retry work item 794 for B2 with the revised plan? <span class="w">(y/n)</span>',''];
+
+function terminal(o){
+ const mode=o.mode||'watch', canType=o.canType!==false;
+ const seg=canType?`<div class="seg" role="group" aria-label="Terminal mode"><button type="button" class="${mode==='watch'?'on-w':''}" aria-pressed="${mode==='watch'}">${ic('eye')}Watch</button><button type="button" class="${mode==='type'?'on-t':''}" aria-pressed="${mode==='type'}" ${o.typeDisabled?'disabled':''}>${ic('key')}Type</button></div>`
+  :`<span class="badge t-mute">${ic('eye')}Watch only</span>`;
+ const lines=(o.lines||LINES).concat(o.wait?WAIT:[]);
+ const body=lines.join('\n')+'\n'+PROMPT+(mode==='type'?'<span class="cursor"></span>':'');
+ const conn=o.conn===false?`<span class="conn t-mute"><span class="dot"></span>Disconnected</span>`:`<span class="conn t-ok"><span class="dot"></span>Connected</span>`;
+ return `<section class="term" aria-label="Supervisor terminal">
+  <div class="term-bar"><div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px">${seg}${conn}${o.writer?`<span class="writer">${o.writer}</span>`:''}</div>
+   <div class="actions">${mode==='type'?'<button class="btn btn-o btn-s">Stop typing</button>':''}${o.owner!==false&&o.paste!==false?`<button class="btn btn-o btn-s" ${mode==='type'?'':'disabled title="Type first: a paste needs the typing reservation"'}>${ic('img')}Paste screenshot</button>`:''}</div></div>
+  ${o.notice||''}
+  <div class="screen ${mode==='type'?'typing':''}" tabindex="0" aria-label="Terminal output">${body}${o.overlay?`<div class="overlay"><div class="box">${o.overlay}</div></div>`:''}</div>
+  ${o.foot?`<div class="term-foot">${o.foot}</div>`:''}
+ </section>`;
+}
+
+function statusCard(o){
+ const facts=o.facts||FACTS();
+ return `<section class="card status" aria-label="Supervisor status">
+  <div class="status-top"><div style="display:flex;flex-direction:column;gap:6px"><div class="status-name"><h2 style="font-size:18px">${o.name||'Main Supervisor'}</h2>${o.badge||''}</div>${o.sub?`<div class="muted" style="font-size:13px">${o.sub}</div>`:''}</div>
+  <div class="actions">${o.actions||''}</div></div>
+  <dl class="facts">${facts.map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>
+ </section>`;
+}
+const chips=(t)=>`<span class="chips">${t.map(x=>`<span class="chip">${x}</span>`).join('')}</span>`;
+const FACTS=(state='Running',started='Today 07:42')=>[['Harness','Claude Code'],['Model','Opus 5.5'],['Started',started],['Owner','You'],['Serves',chips(['synth-city','synth-city-clients'])]];
+const B={
+ run:'<span class="badge t-ok"><span class="dot"></span>Running</span>',
+ start:'<span class="badge t-info"><span class="dot"></span>Starting</span>',
+ wait:'<span class="badge t-warn"><span class="dot"></span>Waiting for input</span>',
+ stop:'<span class="badge t-mute"><span class="dot"></span>Stopped</span>',
+ lost:'<span class="badge t-bad"><span class="dot"></span>Lost</span>',
+ fail:'<span class="badge t-bad"><span class="dot"></span>Launch failed</span>'
+};
+const OWNER_ACT=`<button class="btn btn-o">${ic('rot')}Restart</button><button class="btn btn-o">${ic('stop')}Stop</button>`;
+
+function header(t,lede){return `<header><h1>${t}</h1><p class="lede">${lede}</p></header>`}
+const LEDE='Your Supervisor works on the teams you direct. Watch it, type to it when it needs you, and stop or restart it here.';
+
+function others(){
+ return `<section class="card" aria-label="Supervisors you can watch"><div class="list-h"><h2>Supervisors you can watch</h2><span class="muted" style="font-size:13px">You direct every team they serve.</span></div>
+  <div class="row"><span class="avatar" style="background:${USERS.mp.bg}" aria-hidden="true">MP</span><div class="grow"><div class="name">Clients Supervisor</div><div class="sub">mpatel · Codex CLI · serves synth-city-clients</div></div>${B.run}<button class="btn btn-o btn-s">${ic('eye')}Watch</button></div></section>`;
+}
+function shots(){
+ return `<section class="card" aria-label="Screenshots"><div class="list-h"><h2>Screenshots</h2><span class="muted" style="font-size:13px">Images you attached to this Supervisor. Paste one while you type.</span></div>
+ <div class="thumbs">${['board-0815.png','pr-2370.png'].map((n,k)=>`<div class="thumb"><div class="img">${ic('img')}</div><div class="meta"><span class="mono" style="font-size:11px">${n}</span><button class="btn btn-g btn-s" aria-label="Delete ${n}" style="min-height:24px;padding:0 6px">Delete</button></div></div>`).join('')}
+  <label class="thumb" style="display:grid;place-items:center;min-height:120px;border-style:dashed;cursor:pointer;color:hsl(var(--muted-foreground));text-align:center;padding:8px">${ic('img')}<span>Add an image</span></label></div></section>`;
+}
+
+
+const ERRS=[
+ ['supervisor_session_active','Your Supervisor is already running','It was launched from another tab or device. It is shown here. Nothing was changed.'],
+ ['external_supervisor_recent','Another Supervisor checked in recently','Stop the other one, then confirm that you stopped it.'],
+ ['team_has_other_supervisor','A team you chose has another Supervisor','Untick the teams that have their own Supervisor, then launch again. Nothing was changed.'],
+ ['supervisor_identity_unproven','The factory could not confirm this Supervisor','Its terminal no longer matches the one that was launched. Stop it and launch again.'],
+ ['supervisor_resume_unverified','The last conversation cannot be resumed','The factory could not confirm which conversation it was. Start fresh instead.'],
+ ['supervisor_writer_busy','Someone else is typing','Wait until they stop, then try again. Nothing was sent.'],
+ ['supervisor_terminal_not_allowed','You can watch this Supervisor but not type',''],
+ ['supervisor_sessions_require_signin','Supervisor sessions need sign-in','This factory runs without sign-in. An admin can turn it on from the Installation page.'],
+ ['supervisor_pane_fenced','The Supervisor\'s terminal is closed to input','The factory is checking it again after a restart. Watch it, and try again in a minute.']
+];
+const errAlert=([c,t,d],code)=>`<div class="alert a-bad" role="alert">${ic('alert','t-bad')}<div><strong>${t}</strong>${d?`<p>${d}</p>`:''}${code?`<p class="code mono">${c}</p>`:''}</div></div>`;
+const R={
+ none:()=>header('Supervisor',LEDE)+`<section class="card empty"><h2>You have no Supervisor yet</h2><p>A Supervisor checks your teams, answers their Mail and asks you when a decision is yours. It runs on this factory with the harness and model you choose, and serves the teams you direct.</p><button class="btn btn-p">${ic('play')}Launch Supervisor</button></section>`+others(),
+ launch:()=>R.none(),
+ launching:()=>header('Supervisor',LEDE)+`<section class="card empty"><h2>You have no Supervisor yet</h2><p>A Supervisor checks your teams, answers their Mail and asks you when a decision is yours. It runs on this factory with the harness and model you choose, and serves the teams you direct.</p><button class="btn btn-p" disabled aria-busy="true"><span class="spin" style="width:14px;height:14px;border-width:2px" aria-hidden="true"></span>Launching…</button><p class="hint">The button stays disabled until the factory answers, so a second click sends nothing.</p></section>`,
+ 'already-running':()=>header('Supervisor',LEDE)+errAlert(ERRS[0])+statusCard({badge:B.run,actions:OWNER_ACT})+terminal({writer:`<span class="t-mute">No one is typing.</span>`}),
+ errors:()=>header('Error messages','Each refusal code from the server has one fixed message. The page never shows the server\'s own text. Codes are shown here for review only; the product does not show them.')+`<div class="errs">${ERRS.map(e=>errAlert(e,true)).join('')}</div>`,
+
+ starting:()=>header('Supervisor',LEDE)+statusCard({badge:B.start,actions:`<button class="btn btn-o">${ic('stop')}Stop</button>`,facts:FACTS('Starting','Just now')})+terminal({lines:[],conn:false,paste:false,overlay:'<div class="spin" aria-hidden="true"></div><strong>Starting the Supervisor…</strong><p>The terminal opens when it has checked in.</p>'}),
+ watching:()=>header('Supervisor',LEDE)+statusCard({badge:B.run,actions:OWNER_ACT})+terminal({writer:`<span class="t-mute">No one is typing.</span>`})+shots(),
+ typing:()=>header('Supervisor',LEDE)+statusCard({badge:B.run,actions:OWNER_ACT})+terminal({mode:'type',writer:`<span class="t-info">${ic('key')}</span>You are typing in this tab.`})+shots(),
+ 'other-tab':()=>header('Supervisor',LEDE)+statusCard({badge:B.run,actions:OWNER_ACT})+terminal({typeDisabled:true,writer:`<span class="t-warn">${ic('key')}</span>You are typing in another tab.`,foot:'<span class="muted">Stop typing there, or close that tab, to type here.</span>'}),
+ 'other-paste':()=>header('Supervisor',LEDE)+statusCard({badge:B.run,actions:OWNER_ACT})+terminal({typeDisabled:true,writer:`<span class="t-warn">${ic('img')}</span>A screenshot is being pasted.`,foot:'<span class="muted">Typing is free again when the paste finishes.</span>'}),
+ 'break-glass':()=>header('Supervisor',LEDE)+statusCard({badge:B.run,actions:OWNER_ACT})+terminal({typeDisabled:true,writer:`<span class="t-bad">${ic('lock')}</span>Someone is typing with the emergency key.`,notice:`<div class="alert a-warn" role="status" style="border-radius:0;border-width:0 0 1px">${ic('alert')}<div><strong>The emergency key took over typing</strong><p>Your typing ended at 08:31. This takeover was recorded in the audit log. You can still watch.</p></div></div>`}),
+ 'writer-lost':()=>header('Supervisor',LEDE)+statusCard({badge:B.run,actions:OWNER_ACT})+terminal({writer:`<span class="t-mute">No one is typing.</span>`,notice:`<div class="alert a-info" role="status" style="border-radius:0;border-width:0 0 1px">${ic('info')}<div><strong>Someone else took over typing</strong><p>You are watching now. Press Type to take it back when it is free.</p></div></div>`}),
+ waiting:()=>header('Supervisor',LEDE)+statusCard({badge:B.wait,actions:OWNER_ACT})+terminal({wait:true,writer:`<span class="t-mute">No one is typing.</span>`,notice:`<div class="alert a-warn" role="status" style="border-radius:0;border-width:0 0 1px">${ic('msg')}<div><strong>Waiting for input</strong><p>Your Supervisor asked you a question. Press Type to answer it.</p></div></div>`}),
+ stopped:()=>header('Supervisor',LEDE)+statusCard({badge:B.stop,sub:'Stopped by you at 06:58.',actions:`<button class="btn btn-p">${ic('rot')}Resume</button><button class="btn btn-o">Start fresh</button>`,facts:[['Harness','Claude Code'],['Model','Opus 5.5'],['Stopped','Today 06:58'],['Owner','You'],['Serves',chips(['synth-city','synth-city-clients'])]]})+`<section class="card empty"><p class="muted">The terminal is available while the Supervisor runs. <strong style="color:hsl(var(--foreground))">Resume</strong> continues its last conversation; <strong style="color:hsl(var(--foreground))">Start fresh</strong> begins a new one.</p></section>`,
+ lost:()=>header('Supervisor',LEDE)+statusCard({badge:B.lost,actions:`<button class="btn btn-p">${ic('play')}Launch again</button>`,facts:[['Harness','Claude Code'],['Model','Opus 5.5'],['Started','Today 07:42'],['Owner','You'],['Serves',chips(['synth-city','synth-city-clients'])]]})+`<div class="alert a-bad" role="alert">${ic('alert','t-bad')}<div><strong>The pane was lost; launch again</strong><p>The Supervisor's terminal no longer exists, so nothing can watch or type to it. Its teams have no Supervisor until you launch again.</p></div></div>`,
+ failed:()=>header('Supervisor',LEDE)+statusCard({badge:B.fail,actions:`<button class="btn btn-p">${ic('play')}Try again</button>`,facts:[['Harness','Claude Code'],['Model','Opus 5.5'],['Tried','Today 07:40'],['Owner','You'],['Serves',chips(['synth-city','synth-city-clients'])]]})+`<div class="alert a-bad" role="alert">${ic('alert','t-bad')}<div><strong>The Supervisor did not start</strong><p>The harness stopped before the Supervisor checked in. Nothing is running. Check the harness on the Harnesses page, then try again.</p></div></div>`,
+ external:()=>R.none(),
+ 'signin-needed':()=>header('Supervisor',LEDE)+statusCard({badge:B.run,actions:OWNER_ACT})+terminal({conn:false,writer:`<span class="t-mute">You are not typing.</span>`,overlay:`${ic('lock')}<strong>Sign in needed</strong><p>Your sign-in ended, so the terminal closed and typing stopped. Sign in again to reconnect.</p><button class="btn btn-p">Sign in</button>`}),
+ 'director-watch':()=>header('Supervisor','Supervisors you can watch. Only the owner can type.')+statusCard({name:'Clients Supervisor',badge:B.run,sub:'Owned by mpatel',actions:'',facts:[['Harness','Codex CLI'],['Model','GPT-6.2'],['Started','Today 06:10'],['Owner','mpatel'],['Serves',chips(['synth-city-clients'])]]})+terminal({canType:false,owner:false,lines:['<span class="d">Codex CLI · GPT-6.2 · Supervisor for synth-city-clients</span>'].concat(LINES.slice(1,3),['  synth-city-clients  1 active · 0 in review · 0 need you']),writer:`<span class="t-mute">mpatel is not typing.</span>`,foot:'<span class="muted">You can watch this Supervisor but not type.</span>'}),
+ 'not-allowed':()=>header('Supervisor','Supervisors you can watch. Only the owner can type.')+statusCard({name:'Release Supervisor',badge:B.run,sub:'Owned by mpatel',actions:'',facts:[['Harness','Claude Code'],['Model','Sonnet 5.5'],['Owner','mpatel'],['Serves',chips(['synth-city','release-tools'])]]})+`<div class="alert a-info" role="status">${ic('lock','t-info')}<div><strong>Not allowed</strong><p>You can watch a Supervisor only if you direct every team it serves. You do not direct release-tools.</p></div></div>`,
+ 'admin-view':()=>header('Supervisor','As an admin you can watch every Supervisor on this factory. Only each owner can type.')+statusCard({badge:B.run,actions:OWNER_ACT})+
+  `<section class="card" aria-label="Every Supervisor"><div class="list-h"><h2>Every Supervisor</h2><span class="muted" style="font-size:13px">Watch only. Admins cannot type into another user's Supervisor.</span></div>
+  ${[['mp','Clients Supervisor','Codex CLI · serves synth-city-clients',B.run],['kc','Release Supervisor','Claude Code · serves synth-city, release-tools',B.wait],['mp','Docs Supervisor','Claude Code · serves docs-site',B.stop]].map(([u,n,s,b])=>`<div class="row"><span class="avatar" style="background:${USERS[u].bg}" aria-hidden="true">${USERS[u].ini}</span><div class="grow"><div class="name">${n}</div><div class="sub">${USERS[u].name} · ${s}</div></div>${b}<button class="btn btn-o btn-s" ${b===B.stop?'disabled':''}>${ic('eye')}Watch</button></div>`).join('')}</section>`+
+  `<div style="display:flex;flex-direction:column;gap:8px"><p class="muted" style="margin:0;font-size:13px;font-weight:600">Watching Release Supervisor (kchen)</p>${terminal({canType:false,owner:false,wait:true,writer:'<span class="t-mute">kchen is not typing.</span>',lines:['<span class="d">Claude Code · Sonnet 5.5 · Supervisor for synth-city, release-tools</span>'].concat(LINES.slice(1,6))})}</div>`,
+ unowned:()=>header('Supervisor','As an admin you can watch every Supervisor and give an owner to the ones that have none.')+
+  `<section class="card" aria-label="Supervisors with no owner"><div class="list-h"><h2>Supervisors with no owner</h2><span class="muted" style="font-size:13px">These kept working through Mail after the upgrade. An owner can launch and type to them.</span></div>
+  ${[['Night watch','External · last check-in 08:05 · bound to synth-city'],['Release helper','External · last check-in 3 days ago · no team']].map(([n,s],k)=>`<div class="row"><div class="grow"><div class="name">${n}</div><div class="sub">${s}</div></div><label class="field" style="flex-direction:row;align-items:center;gap:8px"><span class="sr">Owner for ${n}</span><select aria-label="Owner for ${n}"><option>Choose an owner</option><option>jdirector</option><option>mpatel</option><option>kchen</option></select></label><button class="btn btn-o btn-s">Assign</button></div>`).join('')}
+  </section>
+  <div class="alert a-bad" role="alert" style="max-width:720px">${ic('alert','t-bad')}<div><strong>mpatel cannot own Night watch</strong><p>Night watch is bound to synth-city, and mpatel is not a Director of it. Choose a Director of that team. Nothing was changed.</p></div></div>`,
+ 'signin-off':()=>header('Supervisor','')+`<section class="card empty"><h2>Supervisor sessions need sign-in</h2><p>This factory runs without sign-in, so a Supervisor cannot belong to a user. An admin can turn sign-in on from the Installation page. External Supervisors keep working through Agent Mail.</p><a href="#">Open Installation</a></section>`
+};
+
+const DIALOG={
+ launch:()=>`<div class="scrim"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dl1"><h2 id="dl1">Launch your Supervisor</h2>
+  <label class="field">Harness<select><option>Claude Code</option><option>Codex CLI</option></select><span class="hint">The factory's configured harnesses.</span></label>
+  <label class="field">Model<select><option>Opus 5.5</option><option>Sonnet 5.5</option></select></label>
+  <label class="field">Checkout<select><option>New checkout of synth-city</option></select></label>
+  <div class="field">Teams it serves<div class="checks"><label><input type="checkbox" checked>synth-city</label><label><input type="checkbox" checked>synth-city-clients</label><label style="color:hsl(var(--muted-foreground))"><input type="checkbox" disabled>docs-site <span class="hint">· has its own Supervisor</span></label></div><span class="hint">Only teams you direct.</span></div>
+  <div class="foot"><button class="btn btn-o">Cancel</button><button class="btn btn-p">${ic('play')}Launch</button></div></div></div>`,
+ external:()=>`<div class="scrim"><div class="dlg" role="alertdialog" aria-modal="true" aria-labelledby="dl2" aria-describedby="dl2d"><h2 id="dl2">Another Supervisor checked in recently</h2>
+  <p id="dl2d">Main Supervisor checked in from outside this factory 4 minutes ago. Two Supervisors acting for the same teams would conflict.</p>
+  <div class="alert a-warn">${ic('alert')}<div><p style="margin:0">Stop the other one first. Then confirm here, and the launch continues.</p></div></div>
+  <div class="foot"><button class="btn btn-o">Cancel</button><button class="btn btn-p">I stopped it</button></div></div></div>`
+};
+
+const MEMBER_VIEW=['director-watch','not-allowed'];
+function navHtml(state){
+ const signin=state!=='signin-off', member=MEMBER_VIEW.includes(state);
+ const items=[['dash','Overview'],['work','Work'],['repo','Repositories'],['teams','Teams'],['live','Live sessions'],...(signin?[['sup','Supervisor']]:[]),['harn','Harnesses'],['mail','Agent Mail'],['ins','Insights'],...(member?[]:[['shield','Installation'],['users','Users']])];
+ return items.map(([i,l])=>`<a href="#" class="${l==='Supervisor'?'on':''}" ${l==='Supervisor'?'aria-current="page"':''} title="${l}">${ic(i)}<span>${l}</span></a>`).join('');
+}
+function whoHtml(state){
+ if(state==='signin-off')return `<span class="badge t-mute">Sign-in off</span>`;
+ const u=MEMBER_VIEW.includes(state)?USERS.kc:USERS.jd;
+ return `<span class="avatar" style="background:${u.bg}" aria-hidden="true">${u.ini}</span><span class="uname">${u.name} <span class="muted">· ${u.role}</span></span><button class="btn btn-o btn-s">Sign out</button>`;
+}
+
+const sel=document.getElementById('state');
+sel.innerHTML=STATES.map(([k,l])=>`<option value="${k}">${l}</option>`).join('');
+const qs=new URLSearchParams(location.search);
+function render(){
+ const s=sel.value;
+ document.getElementById('page').innerHTML=R[s]();
+ document.getElementById('nav').innerHTML=navHtml(s);
+ document.getElementById('who').innerHTML=whoHtml(s);
+ document.getElementById('dialog').innerHTML=DIALOG[s]?DIALOG[s]():'';
+ const u=new URL(location);u.searchParams.set('state',s);history.replaceState(null,'',u);
+}
+sel.value=STATES.some(([k])=>k===qs.get('state'))?qs.get('state'):'typing';
+sel.onchange=render;
+const tbtn=document.getElementById('theme');
+function setTheme(d){document.documentElement.classList.toggle('dark',d);tbtn.textContent=d?'Light mode':'Dark mode';const u=new URL(location);d?u.searchParams.set('theme','dark'):u.searchParams.delete('theme');history.replaceState(null,'',u)}
+tbtn.onclick=()=>setTheme(!document.documentElement.classList.contains('dark'));
+if(qs.get('chrome')==='0')document.body.classList.add('nochrome');
+setTheme(qs.get('theme')==='dark');
+render();
+</script>
+</body>
+</html>
