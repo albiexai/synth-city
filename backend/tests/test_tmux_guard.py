@@ -47,6 +47,9 @@ def _assert_guard_refuses(tmp_path, source):
     "subprocess.run(['sh', '-c', 'tmux -V || true'], check=True)",
     "subprocess.run(['/bin/sh', '-c', 'tmux -V'], env={'PATH': str(sentinel)}, check=False)",
     "subprocess.run(['/bin/sh', '-ec', shlex.quote(str(sentinel / 'tmux'))], check=False)",
+    "subprocess.run(['/bin/sh', '-eo', 'errexit', '-c', shlex.quote(str(sentinel / 'tmux'))], check=False)",
+    "subprocess.run(['/bin/bash', '-eco', 'pipefail', shlex.quote(str(sentinel / 'tmux'))], check=False)",
+    "subprocess.run(['/bin/sh', '-c', '--', shlex.quote(str(sentinel / 'tmux'))], check=False)",
     "subprocess.run([str(sentinel / 'bash'), '-lc', 'tmux -V'], check=False)",
 ])
 def test_tmux_guard_fails_the_test_before_reaching_the_host_sentinel(tmp_path, command):
@@ -81,6 +84,24 @@ def test_tmux_guard_covers_session_fixture_lifecycle(tmp_path, stage, command):
 
         def test_body():
             pass
+        """)
+
+
+def test_tmux_guard_checks_saved_test_trap_at_session_finish(tmp_path):
+    _assert_guard_refuses(tmp_path, """\
+        import os
+        import sys
+
+        child_environment = {}
+
+        @pytest.fixture(scope='session', autouse=True)
+        def finish_child():
+            yield
+            child = "import subprocess; assert subprocess.run(['tmux', '-V']).returncode == 97"
+            subprocess.run([sys.executable, '-c', child], env=child_environment, check=True)
+
+        def test_remember_guarded_environment():
+            child_environment.update(os.environ)
         """)
 
 

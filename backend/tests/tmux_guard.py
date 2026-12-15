@@ -35,23 +35,25 @@ def _env_value(env, name, default=None):
 
 def _shell_script(arguments):
     options = iter(arguments)
+    command_mode = False
     login = False
     for arg in options:
-        if len(arg) < 2 or arg[0] not in "-+" or arg == "--":
-            break
+        if arg in {"-", "--"}:
+            return (next(options, None) if command_mode else None), login
+        if len(arg) < 2 or arg[0] not in "-+":
+            return (arg if command_mode else None), login
         if arg.startswith("--"):
             if arg == "--login":
                 login = True
             if arg in {"--init-file", "--rcfile"}:
                 next(options, None)
             continue
-        if arg in {"-o", "+o", "-O", "+O"}:
-            next(options, None)
-            continue
-        if arg.startswith("-"):
+        for flag in arg[1:]:
+            if flag in {"o", "O"}:
+                next(options, None)
+        if arg[0] == "-":
             login = login or "l" in arg[1:]
-            if "c" in arg[1:]:
-                return next(options, None), login
+            command_mode = command_mode or "c" in arg[1:]
     return None, login
 
 
@@ -167,15 +169,20 @@ def pytest_configure(config):
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_sessionfinish(session):
     result = yield
-    if session.config.stash[_suite_guard].log.exists():
+    guard = session.config.stash[_suite_guard]
+    if guard.log.exists() or any(guard.bin_dir.parent.glob("case-*/blocked")):
         print(f"\n{_MESSAGE}")
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
     return result
 
 
 @pytest.fixture(autouse=True)
-def isolate_host_tmux(tmp_path_factory, monkeypatch):
-    guard = TmuxGuard(tmp_path_factory.mktemp("host-tmux-guard"))
+def isolate_host_tmux(request, monkeypatch):
+    suite = request.config.stash[_suite_guard]
+    # A fixture can hold a child's PATH until session teardown. Its trap and
+    # log have to outlive the individual test and pytest's temporary directories.
+    directory = tempfile.mkdtemp(prefix="case-", dir=suite.bin_dir.parent)
+    guard = TmuxGuard(Path(directory))
     with _activate(guard, monkeypatch):
         yield guard
     if guard.log.exists():
