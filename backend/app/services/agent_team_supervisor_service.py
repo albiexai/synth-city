@@ -214,10 +214,8 @@ async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_secon
     new_grace = values.get("supervisor_grace_seconds", old_grace)
     await audit.record_event(db, event_kind="policy_change", source="agent_team_supervisor.registration",
         occurred_at=current, actor=recording_actor or audit.derive_actor(actor_kind="operator"), team_preset_id=preset_id,
-        before_values={"supervisor_actor_id": old_actor, "supervisor_grace_seconds": old_grace,
-                       "supervisor_binding_source": team.supervisor_binding_source},
-        after_values={"supervisor_actor_id": actor_id, "supervisor_grace_seconds": new_grace,
-                      "supervisor_binding_source": new_source},
+        before_values={"supervisor_actor_id": old_actor, "supervisor_grace_seconds": old_grace},
+        after_values={"supervisor_actor_id": actor_id, "supervisor_grace_seconds": new_grace},
         sanitized_reason=reason if reason is not None else (
             "supervisor_registered" if actor_id is not None else "supervisor_removed"
         ))
@@ -233,11 +231,19 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
                           expected_team_context_key: str | None = None,
                           recording_actor: dict | None = None) -> dict:
     """Commit an operator-selected binding, then observe its current status."""
+    from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+    from app.services.team_directors_service import serialize_policy_write
+
     current = utc_datetime(now or datetime.now(timezone.utc))
     try:
+        if actor_id is None:
+            await serialize_policy_write(db)
+            await lock_registered_actor(db)
         await apply_binding(db, preset_id, actor_id=actor_id, grace_seconds=grace_seconds,
             set_grace=set_grace, recording_actor=recording_actor, expected_binding_version=expected_binding_version,
             expected_team_context_key=expected_team_context_key, now=current)
+        if actor_id is None:
+            await sync_factory_supervisor(db, recording_actor=recording_actor or audit.derive_actor(actor_kind="operator"))
         await db.commit()
     except Exception:
         await db.rollback()

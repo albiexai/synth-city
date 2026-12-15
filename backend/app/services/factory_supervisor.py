@@ -1,5 +1,8 @@
 """Register a factory Supervisor and project its coverage onto teams."""
 
+import asyncio
+import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, or_, select, update
@@ -10,6 +13,8 @@ from app.services import factory_audit_service as audit
 from app.services.principal import Principal
 from app.services.supervisor_ownership import is_active_admin
 from app.services.team_directors_service import UserPolicyError, serialize_policy_write
+
+logger = logging.getLogger(__name__)
 
 
 def _registration_view(binding: FactorySupervisorBinding | None) -> dict:
@@ -23,6 +28,17 @@ def _registration_view(binding: FactorySupervisorBinding | None) -> dict:
 
 async def read_factory_supervisor(db) -> dict:
     return _registration_view(await db.get(FactorySupervisorBinding, 1, populate_existing=True))
+
+
+def _registered_actor():
+    return select(MailExternalActor.id, MailExternalActor.owner_user_id).join(
+        FactorySupervisorBinding, FactorySupervisorBinding.actor_id == MailExternalActor.id,
+    ).where(FactorySupervisorBinding.id == 1)
+
+
+async def lock_registered_actor(db) -> None:
+    """Keep actor-before-team lock order when a policy write may add coverage."""
+    await db.execute(_registered_actor().with_for_update(of=MailExternalActor))
 
 
 async def _check_registration_actor(db, actor, principal: Principal) -> None:
@@ -72,8 +88,8 @@ async def bind_factory_supervisor(db, *, actor_id: int | None, expected_binding_
         db, event_kind="policy_change", source="factory_supervisor.registration", occurred_at=now,
         actor=recording_actor, sanitized_reason="factory_supervisor_registered" if actor_id is not None
         else "factory_supervisor_removed",
-        before_values={key: before[key] for key in ("actor_id", "binding_version", "bound_by_user_id")},
-        after_values={key: after[key] for key in ("actor_id", "binding_version", "bound_by_user_id")},
+        before_values={"supervisor_actor_id": before["actor_id"]},
+        after_values={"supervisor_actor_id": actor_id},
     )
     await sync_factory_supervisor(db, recording_actor=recording_actor)
     await db.commit()
@@ -82,10 +98,7 @@ async def bind_factory_supervisor(db, *, actor_id: int | None, expected_binding_
 
 async def sync_factory_supervisor(db, *, recording_actor: dict) -> dict[str, int]:
     """Refresh inherited bindings within the caller's policy transaction."""
-    actor = await db.execute(select(MailExternalActor.id, MailExternalActor.owner_user_id).join(
-        FactorySupervisorBinding, FactorySupervisorBinding.actor_id == MailExternalActor.id,
-    ).where(FactorySupervisorBinding.id == 1))
-    registration = actor.one_or_none()
+    registration = (await db.execute(_registered_actor())).one_or_none()
     directed = set()
     desired_actor = None
     if registration and registration.owner_user_id is not None and await is_active_admin(db, registration.owner_user_id):
@@ -110,3 +123,24 @@ async def sync_factory_supervisor(db, *, recording_actor: dict) -> dict[str, int
                                             reason="factory_supervisor_sync")
         changes["bound" if target is not None else "unbound"] += 1
     return changes
+
+
+@asynccontextmanager
+async def reconcile_factory_supervisor(session_factory):
+    async def reconcile():
+        while True:
+            await asyncio.sleep(60)
+            try:
+                async with session_factory.begin() as db:
+                    await serialize_policy_write(db)
+                    await lock_registered_actor(db)
+                    await sync_factory_supervisor(db, recording_actor=audit.derive_actor(actor_kind="system"))
+            except Exception as exc:
+                logger.warning("Factory Supervisor reconciliation failed (%s)", type(exc).__name__)
+
+    task = asyncio.create_task(reconcile())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -6,7 +6,9 @@ import pytest
 from sqlalchemy import select
 
 from app.database import _backfill_supervisor_binding_source
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, MailExternalActor
+from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, MailExternalActor, TeamDirector
+from app.services import factory_supervisor
+from app.services.factory_audit_service import derive_actor
 from tests.agent_teams.test_agent_team_supervisor import make_actor
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
@@ -93,8 +95,6 @@ async def test_browser_actor_is_not_assignable(read_client, user_store):
 @pytest.mark.removal_probe
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="Registration requires the actor eligibility check.")
 async def test_registration_guard_removal(read_client, user_store, monkeypatch, browser):
-    from app.services import factory_supervisor
-
     admin, _, _, actor, headers, other_headers, _ = await setup_factory(user_store)
     if browser:
         async with user_store.begin() as db:
@@ -122,3 +122,82 @@ async def test_legacy_binding_source_backfill(user_store):
         await _backfill_supervisor_binding_source(await db.connection())
     assert await team_binding(user_store, legacy) == (actor, "team", 0)
     assert await team_binding(user_store, inherited) == (actor, "factory", 0)
+
+
+async def test_sync_team_lifecycle(read_client, user_store):
+    admin, other, _, actor, headers, _, _ = await setup_factory(user_store)
+    async with user_store() as db:
+        own_actor = await make_actor(db, "team-supervisor")
+    async with user_store.begin() as db:
+        covered = await seed_directed_team(db, "Initially covered", admin)
+        separate = await seed_directed_team(db, "Own Supervisor", admin)
+        uncovered = await seed_directed_team(db, "Initially uncovered", other)
+        (await db.get(MailExternalActor, own_actor)).owner_user_id = admin
+    separate_url = f"{PRESETS}/{separate}/supervisor"
+    assert (await read_client.put(separate_url, headers=headers, json={"actor_id": own_actor})).is_success
+    assert (await register(read_client, headers, actor)).is_success
+    assert await team_binding(user_store, covered) == (actor, "factory", 1)
+    assert await team_binding(user_store, separate) == (own_actor, "team", 1)
+    assert await team_binding(user_store, uncovered) == (None, None, 0)
+
+    directors_url = f"{PRESETS}/{uncovered}/directors"
+    added = await read_client.post(directors_url, headers=headers, json={"user_id": admin})
+    assert added.status_code == 201
+    assert await team_binding(user_store, uncovered) == (actor, "factory", 1)
+    removed = await read_client.delete(f"{directors_url}/{admin}", headers=headers)
+    assert removed.status_code == 204
+    assert await team_binding(user_store, uncovered) == (None, None, 2)
+
+    created = await read_client.post(PRESETS, headers=headers, json={"name": "New directed team", "slots": []})
+    assert created.status_code == 200
+    assert await team_binding(user_store, created.json()["id"]) == (actor, "factory", 1)
+
+    assert (await read_client.put(separate_url, headers=headers, json={"actor_id": None})).is_success
+    assert await team_binding(user_store, separate) == (actor, "factory", 3)
+    assert (await read_client.put(separate_url, headers=headers, json={"actor_id": own_actor})).is_success
+    assert await team_binding(user_store, separate) == (own_actor, "team", 4)
+    async with user_store.begin() as db:
+        assert await factory_supervisor.sync_factory_supervisor(
+            db, recording_actor=derive_actor(actor_kind="system"),
+        ) == {"bound": 0, "unbound": 0}
+    assert await team_binding(user_store, separate) == (own_actor, "team", 4)
+
+
+@pytest.mark.parametrize("remove", (False, True), ids=("demote", "remove"))
+async def test_factory_coverage_ends_on_admin_role_loss(read_client, user_store, remove):
+    admin, other, _, actor, headers, other_headers, _ = await setup_factory(user_store)
+    async with user_store.begin() as db:
+        team_ids = [await seed_directed_team(db, name, admin) for name in ("First", "Second")]
+        for team_id in team_ids:
+            db.add(TeamDirector(preset_id=team_id, user_id=other))
+    assert (await register(read_client, headers, actor)).is_success
+    if remove:
+        response = await read_client.delete(f"{USERS}/{admin}", headers=other_headers)
+        assert response.status_code == 204
+    else:
+        response = await read_client.patch(f"{USERS}/{admin}", headers=other_headers, json={"role": "member"})
+        assert response.status_code == 200
+    for team_id in team_ids:
+        assert await team_binding(user_store, team_id) == (None, None, 2)
+
+
+@pytest.mark.parametrize("guard_removed", [False, pytest.param(
+    True, marks=(pytest.mark.removal_probe,
+                 pytest.mark.xfail(strict=True, raises=AssertionError, reason="Sync requires an active admin owner.")),
+)])
+async def test_sync_rechecks_factory_admin_role(read_client, user_store, monkeypatch, guard_removed):
+    admin, _, _, actor, headers, _, _ = await setup_factory(user_store)
+    async with user_store.begin() as db:
+        team_id = await seed_directed_team(db, "Reconciled team", admin)
+    assert (await register(read_client, headers, actor)).is_success
+    if guard_removed:
+        monkeypatch.setattr(factory_supervisor, "is_active_admin", AsyncMock(return_value=True))
+    async with user_store.begin() as db:
+        (await db.get(FactoryUser, admin)).role = "member"
+        await factory_supervisor.sync_factory_supervisor(db, recording_actor=derive_actor(actor_kind="system"))
+    assert await team_binding(user_store, team_id) == (None, None, 2)
+    async with user_store() as db:
+        event = await db.scalar(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.sanitized_reason == "factory_supervisor_sync",
+        ).order_by(FactoryAuditEvent.id.desc()).limit(1))
+        assert event.actor_kind == "system"

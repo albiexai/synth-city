@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor, TeamDirector
+from app.models.database import AgentTeamPreset, FactorySupervisorBinding, FactoryUser, MailExternalActor, TeamDirector
 from app.services import access_revocation
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
@@ -141,10 +141,14 @@ async def _record_change(db: AsyncSession, principal: "Principal", action: str, 
 
 async def assign_preset_creator(db: AsyncSession, preset: AgentTeamPreset, principal: "Principal") -> None:
     """Attach the creator and initial Director inside the preset transaction."""
+    from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+
     await serialize_policy_write(db)
     creator = await _active_user(db, principal.user_id)
     preset.created_by_user_id = creator.id
     db.add(TeamDirector(preset_id=preset.id, user_id=creator.id, added_by_user_id=creator.id))
+    await lock_registered_actor(db)
+    await sync_factory_supervisor(db, recording_actor=derive_actor(actor_kind="operator", via=principal.via))
 
 
 async def list_users(db: AsyncSession):
@@ -242,6 +246,8 @@ async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
 
 async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
                       role: str | None, display_name: str | None) -> FactoryUser:
+    from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+
     await serialize_policy_write(db)
     user = await _active_user(db, user_id)
     changes = {}
@@ -263,20 +269,27 @@ async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
         raise UserPolicyError(409, "bootstrap_user_fixed" if user.is_bootstrap else "last_admin")
     await _record_change(db, principal, "Updated", user_id)
     if "role" in changes:
+        await lock_registered_actor(db)
+        await sync_factory_supervisor(db, recording_actor=derive_actor(actor_kind="operator", via=principal.via))
         access_revocation.recheck_after_commit(db, user_id=user_id)
     return changed
 
 
 async def _lock_teams_for_role_removal(db: AsyncSession, user_id: int, affected_directorships) -> None:
-    actors = (await db.execute(select(MailExternalActor.id).where(MailExternalActor.owner_user_id == user_id)
-                               .order_by(MailExternalActor.id).with_for_update())).scalars().all()
+    owned_actors = select(MailExternalActor.id).where(MailExternalActor.owner_user_id == user_id)
+    registered_actor = select(FactorySupervisorBinding.actor_id).where(FactorySupervisorBinding.id == 1)
+    await db.execute(select(MailExternalActor.id).where(or_(
+        MailExternalActor.owner_user_id == user_id, MailExternalActor.id.in_(registered_actor),
+    )).order_by(MailExternalActor.id).with_for_update())
     await db.execute(select(AgentTeamPreset.id).where(
-        or_(affected_directorships, AgentTeamPreset.supervisor_actor_id.in_(actors)),
+        or_(affected_directorships, AgentTeamPreset.supervisor_actor_id.in_(owned_actors)),
     ).order_by(AgentTeamPreset.id).with_for_update())
 
 
 async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) -> None:
-    # Take the user-policy lock, then owned actors by ID, then team rows by ID.
+    from app.services.factory_supervisor import sync_factory_supervisor
+
+    # Take the user-policy lock, then actors by ID, then team rows by ID.
     await serialize_policy_write(db)
     user = await _active_user(db, user_id)
     directorships = select(TeamDirector.preset_id).where(TeamDirector.user_id == user_id)
@@ -307,8 +320,9 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
     team_ids = (await db.scalars(
         delete(TeamDirector).where(TeamDirector.user_id == user_id).returning(TeamDirector.preset_id)
     )).all()
-    await unbind_teams_no_longer_directed(db, user_id, reason="user_removed",
-                                        recording_actor=derive_actor(actor_kind="operator", via=principal.via))
+    recording_actor = derive_actor(actor_kind="operator", via=principal.via)
+    await unbind_teams_no_longer_directed(db, user_id, reason="user_removed", recording_actor=recording_actor)
+    await sync_factory_supervisor(db, recording_actor=recording_actor)
     for team_id in sorted(team_ids) or [None]:
         await _record_change(db, principal, "Removed", user_id, team_id)
     access_revocation.recheck_after_commit(db, user_id=user_id)
@@ -338,7 +352,10 @@ async def list_directors(db: AsyncSession, preset_id: int) -> dict:
 
 
 async def add_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> dict:
+    from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+
     await serialize_policy_write(db)
+    await lock_registered_actor(db)
     await _team(db, preset_id, for_update=True)
     user = await _active_user(db, user_id)
     assignment = await db.get(TeamDirector, (preset_id, user_id))
@@ -347,11 +364,14 @@ async def add_director(db: AsyncSession, principal: "Principal", preset_id: int,
         db.add(assignment)
         await db.flush()
         await _record_change(db, principal, "Added a Director assignment for", user_id, preset_id)
+        await sync_factory_supervisor(db, recording_actor=derive_actor(actor_kind="operator", via=principal.via))
     return _director_view(assignment, user.display_name)
 
 
 async def remove_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> None:
-    # Take the user-policy lock, then owned actors by ID, then team rows by ID.
+    from app.services.factory_supervisor import sync_factory_supervisor
+
+    # Take the user-policy lock, then actors by ID, then team rows by ID.
     await serialize_policy_write(db)
     await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id == preset_id)
     await _team(db, preset_id)
@@ -370,7 +390,8 @@ async def remove_director(db: AsyncSession, principal: "Principal", preset_id: i
         if await db.get(TeamDirector, (preset_id, user_id), populate_existing=True) is None:
             raise UserPolicyError(404, "Director assignment not found")
         raise UserPolicyError(409, "last_team_director")
-    await unbind_teams_no_longer_directed(db, user_id, reason="director_removed",
-                                        recording_actor=derive_actor(actor_kind="operator", via=principal.via))
+    recording_actor = derive_actor(actor_kind="operator", via=principal.via)
+    await unbind_teams_no_longer_directed(db, user_id, reason="director_removed", recording_actor=recording_actor)
+    await sync_factory_supervisor(db, recording_actor=recording_actor)
     await _record_change(db, principal, "Removed a Director assignment for", user_id, preset_id)
     access_revocation.recheck_after_commit(db, user_id=user_id)
