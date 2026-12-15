@@ -5,11 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select, text
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateIndex
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import settings
+from app.database import _repair_open_findings_index
 from app.models.database import (
     AgentTeamPreset, Campaign, CampaignSnapshot, MailExternalActor, MailMessage, OperationsFinding,
 )
@@ -23,7 +25,9 @@ from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_effort_limit_service import EffortLimitError, effort_limit_service
 from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import _notify_milestone_exit
-from app.services.operations_health_service import operations_health_service, record_uncovered_notice
+from app.services.operations_health_service import (
+    operations_health_service, record_uncovered_notice, resolve_uncovered_notices,
+)
 from app.services.provider_refusal_notice_service import send_provider_refusal_notices
 from app.services.user_sessions import signin_enabled
 from app.services.wake_followup_service import wake_followup_service
@@ -313,3 +317,46 @@ async def test_finding_requires_the_same_team_to_still_be_uncovered(db, stale_ta
 
     assert not await record_uncovered_notice(db, preset_id, "leader_recovery")
     assert await db.scalar(select(OperationsFinding.id)) is None
+
+
+async def test_uncovered_notice_recurs_with_one_statement_on_every_dialect(db, monkeypatch):
+    """#2408: SQLite and PostgreSQL run the same statement, so both keep resolved episodes as history."""
+    team = AgentTeamPreset(name="Uncovered")
+    db.add(team)
+    await db.flush()
+
+    def no_dialect_branch(*args, **kwargs):
+        pytest.fail("the notice path read the database dialect")
+
+    monkeypatch.setattr(db, "get_bind", no_dialect_branch)
+    scalar, statements = db.scalar, []
+
+    async def trace(statement, *args, **kwargs):
+        statements.append(statement)
+        return await scalar(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "scalar", trace)
+    assert await record_uncovered_notice(db, team.id, "auto_merge")
+    assert await record_uncovered_notice(db, team.id, "auto_merge")
+    await resolve_uncovered_notices(db, team.id, now=NOW)
+    assert await record_uncovered_notice(db, team.id, "auto_merge")
+    monkeypatch.undo()
+
+    episodes = (await db.scalars(select(OperationsFinding).order_by(OperationsFinding.id))).all()
+    assert [(row.status, row.occurrences) for row in episodes] == [("resolved", 2), ("open", 1)]
+    assert len({id(statement) for statement in statements}) == 1
+    postgres_sql = " ".join(str(statements[0].compile(dialect=postgresql.dialect())).split())
+    assert "ON CONFLICT (kind, subject) WHERE status = 'open' DO UPDATE" in postgres_sql
+    (index,) = [index for index in OperationsFinding.__table__.indexes if index.name == "uix_operations_findings_open"]
+    assert str(CreateIndex(index).compile(dialect=postgresql.dialect())).endswith("WHERE status = 'open'")
+
+    # The startup repair is for older PostgreSQL databases only: it never touches SQLite.
+    executed = []
+    listener = lambda *args: executed.append(args[2])  # noqa: E731
+    index_sql = text("SELECT sql FROM sqlite_master WHERE name = 'uix_operations_findings_open'")
+    async with db.bind.begin() as conn:
+        before = await conn.scalar(index_sql)
+        event.listen(conn.sync_connection, "before_cursor_execute", listener)
+        await _repair_open_findings_index(conn)
+        event.remove(conn.sync_connection, "before_cursor_execute", listener)
+        assert (executed, await conn.scalar(index_sql)) == ([], before)
