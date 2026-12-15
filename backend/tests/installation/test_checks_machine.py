@@ -347,3 +347,26 @@ async def test_check_commands_do_not_inherit_secret_variables(monkeypatch):
 
     monkeypatch.setattr(checks.subprocess, "run", run)
     assert await checks.read_command("sudo", "-n", "-l") == "fixture"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected", [("present", "pass"), ("absent", "pass"), (None, "unknown")])
+async def test_tmux_permissions_checks_the_signin_supervisor_socket(machine, monkeypatch, status, expected):
+    wrapper = str(machine.layout.layout.install_root / "bin/tmux")
+    monkeypatch.setattr(checks.shutil, "which", lambda binary: wrapper)
+    monkeypatch.setattr(permissions, "missing_signin_settings", lambda config: ())
+    calls = []
+
+    async def read(*argv):
+        calls.append(argv)
+        if argv[-1] == "--probe-socket-state":
+            return status
+        return "$1\n"
+
+    monkeypatch.setattr(checks, "read_command", read)
+    row = await check(machine, "permissions.tmux_socket_reachable")
+    assert row.state == expected
+    assert calls[:2] == [(wrapper, "list-sessions", "-F", "#{session_id}"),
+                         (wrapper, "--supervisor-server", "--probe-socket-state")]
+    assert calls[2:] == ([(wrapper, "--supervisor-server", "list-sessions", "-F", "#{session_id}")]
+                         if status == "present" else [])

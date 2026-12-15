@@ -19,6 +19,7 @@ from app.services.providers.omp_cli import (
 )
 from app.services.providers.pi_cli import pi_launch_model
 from app.services.providers.platform_env import build_platform_env
+from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command
 from app.services.team_workspace_trust import prepare_workspace_trust
 
 logger = logging.getLogger(__name__)
@@ -51,8 +52,10 @@ def _validate_directory(directory: str) -> str:
 
 def _session_name_for(directory: str) -> str:
     basename = Path(directory).name or "project"
-    safe_basename = re.sub(r"[^a-zA-Z0-9_-]", "-", basename)[:20]
-    return f"{safe_basename}-{uuid.uuid4().hex[:4]}"
+    safe_basename = re.sub(r"[^a-zA-Z0-9_-]", "-", basename)
+    if safe_basename.startswith(SUPERVISOR_SESSION_PREFIX):
+        safe_basename = "agent-" + safe_basename.removeprefix(SUPERVISOR_SESSION_PREFIX)
+    return f"{safe_basename[:20]}-{uuid.uuid4().hex[:4]}"
 
 
 def _env_flags(env: dict[str, str]) -> list[str]:
@@ -111,6 +114,8 @@ def spawn_session(
     *,
     extra_env: dict[str, str] | None = None,
     workspace_trust_prepared: bool | None = None,
+    session_name: str | None = None,
+    supervisor: bool = False,
 ) -> dict:
     """Spawn in tmux. A supplied helper result records whether trust changed."""
     provider = get_provider(provider_id)
@@ -122,7 +127,19 @@ def spawn_session(
     if workspace_trust_prepared is not None and Path(options.directory) != Path(directory):
         raise AgentConfigError
     options = SpawnCommandOptions(**{**options.__dict__, "directory": directory})
-    name = _session_name_for(directory)
+    if session_name is not None and not re.fullmatch(r"[a-z0-9-]{1,64}", session_name):
+        raise ValueError("Invalid tmux session name")
+    name = session_name if session_name is not None else _session_name_for(directory)
+    if name.startswith(SUPERVISOR_SESSION_PREFIX) != supervisor:
+        raise ValueError("The Supervisor session prefix is reserved for managed spawns")
+    if supervisor and (
+        session_name is None or provider.id not in {"claude-code", "codex-cli"} or options.mode != "plain"
+    ):
+        raise ValueError("A managed Supervisor requires an explicit name and a supported plain launch")
+    if supervisor and extra_env:
+        session_id = extra_env.get("SYNTH_CITY_SUPERVISOR_SESSION_ID", "")
+        if len(extra_env) != 1 or not re.fullmatch(r"[1-9][0-9]*", session_id):
+            raise ValueError("Managed Supervisor spawns accept only a session ID in extra_env")
     if provider.id == "claude-code" and options.mode == "worktree" and not options.worktree_name:
         options = SpawnCommandOptions(**{**options.__dict__, "worktree_name": name})
     if provider.id == "opencode-cli" and options.session_id is None and options.mode == "plain":
@@ -189,7 +206,10 @@ def spawn_session(
             raise AgentConfigError
         trust_changed = prepare_workspace_trust(provider.id, directory)
 
-    tmux_command = verified_omp_tmux_command() if provider.id == OMP_PROVIDER else ["tmux"]
+    if supervisor:
+        tmux_command = supervisor_tmux_command()
+    else:
+        tmux_command = verified_omp_tmux_command() if provider.id == OMP_PROVIDER else ["tmux"]
     try:
         result = subprocess.run(
             [
@@ -221,16 +241,17 @@ def spawn_session(
 
     pane_pid = int(identity[1]) if identity else None
     target = f"{name}:{identity[3]}" if identity else f"{name}:0.0"
-    _spawned_sessions[name] = {
-        "provider": provider.id,
-        "mode": options.mode,
-        "directory": directory,
-        "worktree_name": options.worktree_name or (name if options.mode == "worktree" else None),
-        "tmux_target": target,
-        "pane_id": identity[2] if identity else None,
-        "pane_pid": pane_pid,
-        "launch_metadata": _launch_metadata(provider.id, options),
-    }
+    if not supervisor:
+        _spawned_sessions[name] = {
+            "provider": provider.id,
+            "mode": options.mode,
+            "directory": directory,
+            "worktree_name": options.worktree_name or (name if options.mode == "worktree" else None),
+            "tmux_target": target,
+            "pane_id": identity[2] if identity else None,
+            "pane_pid": pane_pid,
+            "launch_metadata": _launch_metadata(provider.id, options),
+        }
 
     logger.info("Spawned %s session %s in %s (mode=%s)", provider.id, name, directory, options.mode)
     return {
@@ -238,6 +259,7 @@ def spawn_session(
         "provider_display_name": provider.display_name,
         "tmux_target": target,
         "session_name": name,
+        "pane_id": identity[2] if identity else None,
         "pane_pid": pane_pid,
         "workspace_trust_changed": trust_changed,
         **({"tools_on_launch_path": tools_status} if team_spawn else {}),
@@ -246,12 +268,16 @@ def spawn_session(
     }
 
 
-def kill_session(session_name: str, cleanup_worktree: bool = False) -> dict:
+def kill_session(session_name: str, cleanup_worktree: bool = False, *, supervisor: bool = False) -> dict:
     """Kill a tmux session and optionally clean up a Claude Code worktree."""
-    metadata = _spawned_sessions.get(session_name)
+    if supervisor and not session_name.startswith(SUPERVISOR_SESSION_PREFIX):
+        raise ValueError("A managed Supervisor name is required")
+    tmux_command = supervisor_tmux_command() if supervisor else ("tmux",)
+    metadata = _spawned_sessions.get(session_name) if not supervisor else None
+    target = f"={session_name}" if supervisor else session_name
     try:
         result = subprocess.run(
-            ["tmux", "kill-session", "-t", session_name],
+            [*tmux_command, "kill-session", "-t", target],
             capture_output=True,
             text=True,
             timeout=10,
@@ -277,7 +303,8 @@ def kill_session(session_name: str, cleanup_worktree: bool = False) -> dict:
             except Exception:
                 logger.warning("Failed to remove worktree %s in %s", worktree_name, directory)
 
-    _spawned_sessions.pop(session_name, None)
+    if not supervisor:
+        _spawned_sessions.pop(session_name, None)
     logger.info("Killed session %s", session_name)
     return {"killed": True}
 

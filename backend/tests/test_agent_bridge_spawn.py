@@ -786,3 +786,138 @@ def test_bridge_new_session_returns_the_opencode_continue_block_code(tmp_path):
         )
     assert raised.value.status_code == 400
     assert raised.value.detail["block_code"] == "opencode_continue_unsupported"
+
+
+@pytest.mark.parametrize("name", ["synth-supervisor-1-2", "caps-NAME", "semi;colon", "a" * 65, ""])
+def test_ordinary_spawn_rejects_reserved_or_invalid_session_names(monkeypatch, tmp_path, name):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An invalid name reached tmux")
+
+    monkeypatch.setattr(spawn.subprocess, "run", unexpected)
+    with pytest.raises(ValueError):
+        spawn.spawn_session("codex-cli", SpawnCommandOptions(directory=str(tmp_path), mode="plain"),
+                            session_name=name)
+
+
+def test_supervisor_spawn_only_accepts_a_session_id_in_extra_env(tmp_path, monkeypatch):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    options = SpawnCommandOptions(directory=str(tmp_path), mode="plain")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid Supervisor launch environment reached tmux")
+
+    monkeypatch.setattr(spawn.subprocess, "run", unexpected)
+    with pytest.raises(ValueError, match="only a session ID"):
+        spawn.spawn_session("codex-cli", options, session_name="synth-supervisor-1-2", supervisor=True,
+                            extra_env={"UNRECOGNIZED": "fixture"})
+
+
+@pytest.mark.parametrize(
+    ("name", "provider_id", "mode"),
+    [
+        pytest.param(None, "codex-cli", "plain", id="explicit-name-required"),
+        pytest.param("synth-supervisor-7-8", "fixture-provider", "plain", id="provider-restricted"),
+        pytest.param("synth-supervisor-7-8", "codex-cli", "worktree", id="plain-mode-required"),
+    ],
+)
+def test_managed_spawn_rejects_each_invalid_shape_before_tmux(monkeypatch, tmp_path, name, provider_id, mode):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    provider = SimpleNamespace(
+        id=provider_id, display_name="Fixture",
+        build_spawn_command=lambda _: ["synthetic-harness"], build_spawn_env=lambda _: {},
+    )
+    monkeypatch.setattr(spawn, "get_provider", lambda _: provider)
+    # Exercise the explicit-name check independently of the prefix check.
+    monkeypatch.setattr(spawn, "_session_name_for", lambda _: "synth-supervisor-7-8")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An invalid managed launch reached tmux")
+
+    monkeypatch.setattr(spawn.subprocess, "run", unexpected)
+    options = SpawnCommandOptions(directory=str(tmp_path), mode=mode)
+    with pytest.raises(ValueError, match="requires an explicit name and a supported plain launch"):
+        spawn.spawn_session(provider_id, options, session_name=name, supervisor=True)
+
+
+def test_managed_kill_uses_an_exact_name(monkeypatch):
+    from app.services.agent_bridge import spawn
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    assert spawn.kill_session("synth-supervisor-7-8", supervisor=True) == {"killed": True}
+    assert calls == [["tmux", "--supervisor-server", "kill-session", "-t", "=synth-supervisor-7-8"]]
+
+
+def test_managed_kill_refuses_a_name_outside_its_namespace(monkeypatch):
+    from app.services.agent_bridge import spawn
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A non-Supervisor name reached tmux")
+
+    monkeypatch.setattr(spawn.subprocess, "run", unexpected)
+    with pytest.raises(ValueError, match="managed Supervisor name is required"):
+        spawn.kill_session("ordinary-fixture", supervisor=True)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("signin_on", [False, True], ids=["sign-in-off", "sign-in-on"])
+def test_legacy_spawn_uses_an_unreserved_name_for_a_prefixed_workspace(monkeypatch, tmp_path, namespace, signin_on):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.v1.agent_bridge import router as agent_bridge
+    from app.api.v1.cc_bridge import router as cc_bridge
+    from app.api.v1.deps import route_mail_session
+    from app.config import settings
+    from app.services.agent_bridge import spawn
+    from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX
+    from app.services.user_sessions import signin_enabled
+
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin_on else "")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
+    monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
+    monkeypatch.setattr(settings, "synth_city_public_url", "https://fixture.invalid")
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    assert signin_enabled() is signin_on
+    directory = tmp_path / "synth-supervisor-fixture"
+    directory.mkdir()
+    provider = SimpleNamespace(
+        id="claude-code", display_name="Fixture",
+        build_spawn_command=lambda _: ["synthetic-harness"], build_spawn_env=lambda _: {},
+    )
+    monkeypatch.setattr(agent_bridge, "get_provider", lambda _: provider)
+    monkeypatch.setattr(spawn, "get_provider", lambda _: provider)
+    monkeypatch.setattr(spawn, "_spawned_sessions", {})
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout="123|%7|0.0", stderr="")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    app = FastAPI()
+    router = agent_bridge.router if namespace == "agent-bridge" else cc_bridge.router
+    app.include_router(router, prefix=f"/{namespace}")
+    app.dependency_overrides[route_mail_session] = lambda: None
+    with TestClient(app) as client:
+        response = client.post(f"/{namespace}/sessions", json={"directory": str(directory), "mode": "plain"})
+
+    assert response.status_code == 200
+    name = response.json()["session_name"]
+    assert not name.startswith(SUPERVISOR_SESSION_PREFIX)
+    assert response.json()["tmux_target"] == f"{name}:0.0"
+    [argv] = calls
+    assert argv[:7] == ["tmux", "new-session", "-d", "-s", name, "-c", str(directory)]

@@ -20,7 +20,7 @@ from app.main import app
 from app.models.base import configure_sqlite_connection
 from app.models.database import FactoryUser, UserSession
 from app.services import user_sessions
-from app.services.agent_bridge import discovery
+from app.services.agent_bridge import discovery, terminal_access
 from tests.users.test_user_sessions import AUTH, USER_SESSION, issue_session
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal
@@ -134,6 +134,8 @@ async def test_mobile_terminal_ticket_is_readonly(user_store, mobile_config, mon
     monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [
         {"tmux_target": "fixture:0.0", "pane_id": "%7", "pid": "1234"},
     ])
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session",
+                        lambda target: "fixture" if target == "fixture:0.0" else None)
     router = import_module(f"app.api.v1.{bridge}.router")
     issue = Mock(return_value="synthetic-ticket")
     monkeypatch.setattr(router._terminal_tokens, "issue", issue)

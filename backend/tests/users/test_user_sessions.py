@@ -339,7 +339,8 @@ async def test_cannot_issue_session_for_removed_user(user_store):
 async def test_removed_user_session_refused_everywhere(client, user_store, previewed_user, monkeypatch):
     from app import database
     from app.main import app
-    from app.services.agent_bridge import discovery
+    from app.services.agent_bridge import discovery, terminal_access
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "fixture")
 
     # #2191: with sign-in on, an interactive ticket needs an authenticated caller and a discovered session (pane id and
     # pid from one record); this one is synthetic, no tmux runs. The ticket route authenticates on the app session.

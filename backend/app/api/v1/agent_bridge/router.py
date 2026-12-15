@@ -28,7 +28,9 @@ from app.services import access_revocation
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
 from app.services.agent_bridge.terminal_access import (
+    allow_legacy_terminal,
     authorize_terminal_ticket,
+    refuse_supervisor_pane,
     discovered_pane,
     require_preview_pane_id,
     user_ticket_principal,
@@ -340,6 +342,7 @@ async def get_terminal_token(
     if signin_enabled():
         if purpose == "attachment":
             identity = await authorize_attachment_ticket(request)
+            await refuse_supervisor_pane(target)
             if isinstance(identity, MailAgentSession):
                 principal = MailTicketPrincipal(identity.member_id, identity.id, identity.pane_id,
                                                identity.bound_pane_pid, identity.bound_pane_proc_start)
@@ -389,6 +392,7 @@ async def _require_attachment_access(
         db, grant.principal, target=target, pane_pid=None, pane_proc_start=None, interactive=True,
     ):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+    await refuse_supervisor_pane(target)
 
 
 @router.websocket("/sessions/{target:path}/terminal")
@@ -411,6 +415,8 @@ async def session_terminal(
     attach_target = None
     pane_pid = None
     if signin_enabled():
+        if not await allow_legacy_terminal(websocket, target):
+            return
         # With sign-in on, attach uses the current discovered pane after checking a member's team authority.
         pane = discovered_pane(target)
         if pane is None:
@@ -608,7 +614,7 @@ def spawn_session_endpoint(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@router.delete("/sessions/{target}")
+@router.delete("/sessions/{target}", dependencies=[Depends(refuse_supervisor_pane)])
 def kill_session_endpoint(
     target: str,
     cleanup_worktree: bool = False,

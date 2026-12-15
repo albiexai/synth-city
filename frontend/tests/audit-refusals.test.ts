@@ -52,6 +52,9 @@ describe("plain reasons for refused requests", () => { // invariant
     expect(apiErrorMessage({ detail: "user_session_invalid" })).toBe("Your session has ended. Sign in again.");
     expect(apiErrorMessage({ detail: "user_session_not_found" })).toBe("That session could not be found.");
     expect(apiErrorMessage({ detail: "user_session_revoke_forbidden" })).toBe("You can only end your own sessions.");
+    expect(apiErrorMessage({ detail: "supervisor_pane_fenced" }))
+      .toBe("This target is unavailable through the legacy terminal.");
+    expect(plainReason("supervisor_pane_fenced")).toBe("This target is unavailable through the legacy terminal.");
   });
 
   it("has one short sentence for each code that the controller can record", () => {

@@ -2,8 +2,10 @@
 import copy
 import atexit
 import os
+import subprocess
 import tempfile
 from collections import OrderedDict
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -91,6 +93,29 @@ def isolated_settings(monkeypatch):
     defaults = Settings()
     for name in Settings.model_fields:
         monkeypatch.setattr(settings, name, copy.deepcopy(getattr(defaults, name)))
+
+
+@pytest.fixture(autouse=True)
+def isolate_bridge_tmux(monkeypatch, isolated_settings):
+    """Require explicit subprocess doubles for bridge tmux calls."""
+    from app.services.agent_bridge import discovery, spawn, terminal_access
+
+    def guarded_run(argv, *args, **kwargs):
+        if argv[0] == "git":
+            return subprocess.run(argv, *args, **kwargs)
+        if len(argv) > 1 and argv[0] == "tmux" and argv[1] in {"list-panes", "show-environment", "capture-pane"}:
+            # Older discovery tests allow an absent server. Simulate that without calling tmux.
+            raise FileNotFoundError("No tmux discovery fixture")
+        pytest.fail("Unstubbed bridge tmux subprocess", pytrace=False)
+
+    # Keep launch and discovery doubles shared within the bridges without patching subprocess globally.
+    bridge_subprocess = SimpleNamespace(
+        run=guarded_run,
+        SubprocessError=subprocess.SubprocessError,
+        TimeoutExpired=subprocess.TimeoutExpired,
+    )
+    for module in (discovery, spawn, terminal_access):
+        monkeypatch.setattr(module, "subprocess", bridge_subprocess)
 
 
 @pytest.fixture(autouse=True)

@@ -11,7 +11,9 @@ from app.api.v1.deps import authorize_admin
 from app.database import get_db
 from app.services import access_revocation
 from app.services.agent_bridge.terminal_access import (
+    allow_legacy_terminal,
     authorize_terminal_ticket,
+    refuse_supervisor_pane,
     discovered_pane,
     require_preview_pane_id,
 )
@@ -124,6 +126,8 @@ async def session_terminal(
     attach_target = None
     pane_pid = None
     if signin_enabled():
+        if not await allow_legacy_terminal(websocket, target):
+            return
         # With sign-in on, attach uses the current discovered pane after checking a member's team authority.
         pane = discovered_pane(target)
         if pane is None:
@@ -157,7 +161,7 @@ def spawn_session_endpoint(request: SpawnRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.delete("/sessions/{target}")
+@router.delete("/sessions/{target}", dependencies=[Depends(refuse_supervisor_pane)])
 def kill_session_endpoint(
     target: str,
     cleanup_worktree: bool = False,

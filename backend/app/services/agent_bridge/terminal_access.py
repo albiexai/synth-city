@@ -6,9 +6,10 @@ Nothing here writes to the database.
 """
 
 import asyncio
+import subprocess
 from dataclasses import dataclass
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, WebSocket
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,9 +17,38 @@ from app.models.database import AgentPaneBinding, AgentTeamSlot, TeamDirector
 from app.services.agent_bridge import discovery
 from app.services.bridge_terminal_tokens import TicketPrincipal
 from app.services.principal import Principal
+from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX
 from app.services.user_bootstrap import bootstrap_user_id
 from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
+
+
+def _resolve_legacy_session(target: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", target, "#{session_name}"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    name = result.stdout.removesuffix("\n")
+    return name if result.returncode == 0 and name and "\n" not in name else None
+
+
+async def refuse_supervisor_pane(target: str) -> None:
+    if signin_enabled():
+        name = await asyncio.to_thread(_resolve_legacy_session, target)
+        if name is None or name.startswith(SUPERVISOR_SESSION_PREFIX):
+            raise HTTPException(403, detail="supervisor_pane_fenced")
+
+
+async def allow_legacy_terminal(websocket: WebSocket, target: str) -> bool:
+    try:
+        await refuse_supervisor_pane(target)
+    except HTTPException as error:
+        await websocket.close(code=4403, reason=error.detail)
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -107,6 +137,7 @@ async def authorize_terminal_ticket(request: Request, db: AsyncSession, target: 
     from app.api.v1.read_authority import _authenticate_read
 
     identity = await _authenticate_read(request, allow_mail=False)
+    await refuse_supervisor_pane(target)
     pane = discovered_pane(target)
     if pane is None:
         raise HTTPException(status_code=404, detail="session_not_found")
@@ -126,6 +157,11 @@ async def require_preview_pane_id(target: str, request: Request) -> str:
 
     if signin_enabled():
         identity = read_identity(request)
+        if identity != "emergency_key" and (
+            not isinstance(identity, Principal) or identity.role not in {"admin", "member"}
+        ):
+            raise HTTPException(status_code=401, detail="signin_required")
+        await refuse_supervisor_pane(target)
         if isinstance(identity, Principal) and identity.role == "member":
             pane = await asyncio.to_thread(discovered_pane, target)
             if pane is None:
@@ -135,8 +171,6 @@ async def require_preview_pane_id(target: str, request: Request) -> str:
             if not allowed:
                 raise HTTPException(status_code=403, detail={"code": "admin_required"})
             return pane.pane_id
-        if identity != "emergency_key" and not (isinstance(identity, Principal) and identity.role == "admin"):
-            raise HTTPException(status_code=401, detail="signin_required")
 
     pane_id = await asyncio.to_thread(discovery.discovered_pane_id, target)
     if pane_id is None:

@@ -10,10 +10,12 @@ teardown once killed every agent session that way.
 """
 import os
 import pwd
+import stat
 import sys
 
 TMUX = "/usr/bin/tmux"
 LIVE_SOCKET = "/home/deckproduct/.local/state/albiex-synth-city-product/tmux.sock"
+SUPERVISOR_SOCKET = os.path.join(os.path.dirname(LIVE_SOCKET), "tmux-supervisor.sock")
 # Deny-only safety boundary for the factory that still runs during cutover.
 # This is never selected as a default or a compatibility launch target.
 _LEGACY_LIVE_SOCKET = "/home/deckproduct/.local/state/claude-deck-product/tmux.sock"
@@ -122,12 +124,36 @@ def targets_live(socket, *, deny_legacy=False):
     if socket is None:
         return True
     kind, value = socket
-    targets = (LIVE_SOCKET, _LEGACY_LIVE_SOCKET) if deny_legacy else (LIVE_SOCKET,)
+    targets = (LIVE_SOCKET, SUPERVISOR_SOCKET)
+    if deny_legacy:
+        targets += (_LEGACY_LIVE_SOCKET,)
     return kind == "-S" and any(os.path.realpath(value) == os.path.realpath(target) for target in targets)
 
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["--supervisor-server"]:
+        args = args[1:]
+        if (
+            caller_socket(args) is not None
+            or os.path.islink(SUPERVISOR_SOCKET)
+            or os.path.realpath(SUPERVISOR_SOCKET) == os.path.realpath(LIVE_SOCKET)
+        ):
+            print("agent-tmux: refusing an overridden Supervisor socket", file=sys.stderr)
+            return 1
+        if args == ["--probe-socket-state"]:
+            try:
+                info = os.stat(SUPERVISOR_SOCKET, follow_symlinks=False)
+            except FileNotFoundError:
+                print("absent")
+                return 0
+            except OSError:
+                return 1
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+                return 1
+            print("present")
+            return 0
+        args = ["-S", SUPERVISOR_SOCKET, *args]
     if args == ["-V", "--probe-stdin-tty"]:
         if not os.isatty(0):
             return 1

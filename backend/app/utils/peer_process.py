@@ -19,6 +19,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import Optional
 
+from app.services.supervisor_sessions.tmux import supervisor_tmux_command
+
 logger = logging.getLogger(__name__)
 
 _PROC_NET_TABLES = (
@@ -208,11 +210,12 @@ class PeerPaneResolution:
     max_parent_walk: int
 
 
-def _run_tmux(*args: str) -> Optional[str]:
+def _run_tmux(*args: str, supervisor_server: bool = False) -> Optional[str]:
     """Run a read-only tmux command, or return None if tmux is unavailable."""
+    tmux = supervisor_tmux_command() if supervisor_server else ("tmux",)
     try:
         completed = subprocess.run(
-            ["tmux", *args],
+            [*tmux, *args],
             capture_output=True,
             text=True,
             timeout=5,
@@ -257,12 +260,13 @@ class TmuxPane:
     dead: bool
 
 
-def list_tmux_panes() -> tuple[TmuxPane, ...]:
-    """Read the complete pane inventory or return no usable evidence."""
-    output = _run_tmux(
+def list_tmux_panes(*, supervisor_server: bool = False) -> tuple[TmuxPane, ...]:
+    """Read one server's pane identities. Pane IDs are only unique within that server."""
+    args = (
         "list-panes", "-a", "-F",
         "#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
     )
+    output = _run_tmux(*args, supervisor_server=True) if supervisor_server else _run_tmux(*args)
     panes = []
     for line in (output or "").splitlines():
         fields = line.split("\t")

@@ -220,6 +220,9 @@ def test_read_and_existing_authority_tables_do_not_overlap():
 
 @pytest_asyncio.fixture
 async def read_client(user_store, signin_config, monkeypatch):
+    from app.services.agent_bridge import terminal_access
+
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "deck")
     monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
