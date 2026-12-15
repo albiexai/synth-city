@@ -15,7 +15,17 @@ from app.models.database import FactoryUser, MailExternalActor, SupervisorSessio
 from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 
 SESSION_HEADER = "X-Synth-City-Supervisor-Session"
-SUPERVISOR_WRITES: frozenset[tuple[str, str]] = frozenset()
+SUPERVISOR_WRITES: frozenset[tuple[str, str]] = frozenset(
+    (method, settings.api_v1_prefix + "/agent-teams" + path)
+    for method, path in (
+        ("POST", "/presets/{preset_id}/work-items/{item_id}/end-stopped"),
+        ("PUT", "/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"),
+        ("POST", "/github-work-items/{work_item_id}/retry"),
+        ("PUT", "/presets/{preset_id}/dispatch-pause"),
+        ("POST", "/campaigns/{campaign_id}/snapshot/recompute"),
+        ("POST", "/presets/{preset_id}/work-items/{item_id}/recovery-merge"),
+    )
+)
 SUPERVISOR_READS: frozenset[tuple[str, str]] = frozenset()
 
 _MAIL_ROUTES = frozenset(
@@ -24,7 +34,6 @@ _MAIL_ROUTES = frozenset(
         ("POST", "/supervisor-checkin"),
         ("POST", "/messages"),
         ("POST", "/campaign-summaries/{request_id}"),
-        ("POST", "/broadcasts"),
         ("POST", "/context-requests"),
         ("POST", "/handoffs"),
         ("POST", "/threads/{message_id}/replies"),

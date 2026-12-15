@@ -3548,13 +3548,14 @@ async def recovery_merge_route(
     db: AsyncSession = Depends(get_db), write_context: dict = Depends(operator_write_context),
 ):
     from app.api.v1.factory_maintenance import context
-    from app.services.github_accepted_delivery_service import RECOVERY_MERGE_DIRECTOR
+    from app.services.github_accepted_delivery_service import RECOVERY_MERGE_DIRECTOR, RECOVERY_MERGE_SUPERVISOR
     from app.services.github_check_observation import GithubCheckObservationError
     from app.services.github_recovery_merge_service import recovery_merge
 
     response.headers["Cache-Control"] = "no-store"
     principal = route_principal(http_request)
     item, scope = await context(db, preset_id, item_id)
+    policy = RECOVERY_MERGE_SUPERVISOR if principal.credential == "supervisor_pane" else RECOVERY_MERGE_DIRECTOR
 
     async def authority_check(session: AsyncSession) -> None:
         await _check_recovery_director(session, http_request, principal, preset_id)
@@ -3562,7 +3563,7 @@ async def recovery_merge_route(
     try:
         return await recovery_merge(
             db, item, scope, github_client, head=request.expected_head_sha, reason=request.reason,
-            actor=_write_actor(write_context), policy=RECOVERY_MERGE_DIRECTOR, authority_check=authority_check,
+            actor=_write_actor(write_context), policy=policy, authority_check=authority_check,
         )
     except GithubApprovalError as error:
         await db.rollback()

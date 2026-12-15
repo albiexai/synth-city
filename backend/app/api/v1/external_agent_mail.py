@@ -356,10 +356,13 @@ async def submit_supervisor_campaign_pace(
 
 @router.post("/broadcasts", response_model=ExternalAgentMailSendResponse)
 async def send_external_agent_mail_broadcast(
+    http_request: Request,
     request: ExternalAgentMailMessageRequest,
     actor: MailExternalActor = Depends(external_actor),
     db: AsyncSession = Depends(get_db),
 ):
+    if SESSION_HEADER in http_request.headers:
+        raise HTTPException(403, detail="supervisor_route_not_allowed")
     if request.audience_type == "operator_global":
         raise HTTPException(status_code=403, detail="operator_global_forbidden")
     if request.audience_type not in {"team_preset", "repository", "work_item"}:
