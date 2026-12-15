@@ -16,7 +16,9 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from sqlalchemy import String, and_, cast, func, literal, or_, select, text, update
+from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,8 +52,10 @@ ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
 RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
+SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
-         ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
+         ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, SUPERVISOR_NOTICE_UNCOVERED,
+         TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -70,6 +74,27 @@ _SUMMARY_ENDPOINTS = {
     "work_item": "work-item summary",
 }
 _SUMMARY_FAILURE_PHASES = {"native", "dispatch", "pauses", "human_actions", "progress"}
+
+
+async def record_uncovered_notice(db: AsyncSession, preset_id: int, notice_kind: str) -> bool:
+    """Stage a missed notice in the caller's transaction, without sending Mail."""
+    now = datetime.utcnow()
+    subject = f"team:{preset_id}:{notice_kind}"
+    detail = f"Team {preset_id} has no Supervisor for the {notice_kind} notice."
+    uncovered = exists(select(AgentTeamPreset.id).where(
+        AgentTeamPreset.id == preset_id, AgentTeamPreset.supervisor_actor_id.is_(None),
+    ))
+    insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    statement = insert(OperationsFinding).from_select(
+        ["kind", "subject", "detail", "status", "first_seen_at", "last_seen_at"],
+        select(literal(SUPERVISOR_NOTICE_UNCOVERED), literal(subject), literal(detail),
+               literal("open"), literal(now), literal(now)).where(uncovered),
+    ).on_conflict_do_update(
+        index_elements=[OperationsFinding.kind, OperationsFinding.subject],
+        index_where=text("status = 'open'"),
+        set_={"last_seen_at": now, "occurrences": OperationsFinding.occurrences + 1},
+    ).returning(OperationsFinding.id)
+    return (await db.scalar(statement)) is not None
 
 
 def _visible_finding():
@@ -213,7 +238,10 @@ class OperationsHealthService:
         if preset_id is None:
             return
         preset = await db.get(AgentTeamPreset, preset_id)
-        if preset is None or preset.supervisor_actor_id is None:
+        if preset is None:
+            return
+        if preset.supervisor_actor_id is None:
+            await record_uncovered_notice(db, preset.id, "operations_finding")
             return
         db.add(MailMessage(
             kind="message",

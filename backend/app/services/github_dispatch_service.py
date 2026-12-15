@@ -4349,6 +4349,7 @@ class GithubDispatchService:
                                   request: GithubApprovalRequest) -> None:
         from app.services.github_coordination_service import hold_code
         from app.services.native_owner_contact import contact_context, refresh_contact_context
+        from app.services.operations_health_service import record_uncovered_notice
 
         if hold_code():
             return
@@ -4476,6 +4477,8 @@ class GithubDispatchService:
                          "approval_request_id": request.id, "leader_slot_id": leader.id,
                          "supervisor_actor_id": preset.supervisor_actor_id},
                 delivery_key=f"leader-ack-supervisor:{request.id}"))
+        else:
+            await record_uncovered_notice(db, preset.id, "leader_ack_wait")
         await db.commit()
         await agent_mail_service.auto_nudge_members(db, [request.leader_member_id])
 
