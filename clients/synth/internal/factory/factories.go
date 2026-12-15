@@ -2,6 +2,7 @@ package factory
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,6 +22,8 @@ type KnownFactory struct {
 	Name     string `json:"display_name"`
 	ID       string `json:"instance_id"`
 	SignedIn bool   `json:"-"`
+	// Detect a new sign-in between display and confirmation.
+	sessionHash [sha256.Size]byte
 }
 
 var (
@@ -171,7 +174,9 @@ func KnownFactories() ([]KnownFactory, error) {
 	}
 	for i, v := range list {
 		list[i].SignedIn = sessions[v.Origin] != ""
-		if !list[i].SignedIn {
+		if list[i].SignedIn {
+			list[i].sessionHash = sha256.Sum256([]byte(sessions[v.Origin]))
+		} else {
 			u, _ := url.Parse(v.Origin)
 			list[i].Name = u.Hostname()
 		}
@@ -234,19 +239,51 @@ func (f KnownFactory) Add(previous *KnownFactory) error {
 	})
 }
 
-func (f KnownFactory) Remove() error {
-	return editFactories(func(list *[]KnownFactory) error {
-		for i, v := range *list {
-			if v.Origin == f.Origin && v.ID == f.ID {
-				if err := deleteLocal(f.Origin); err != nil {
-					return err
-				}
-				*list = slices.Delete(*list, i, i+1)
-				return nil
+// Remove attempts sign-out before local removal. A remote failure is a warning.
+// Never hold the configuration lock while waiting for the controller.
+func (f KnownFactory) Remove(ctx context.Context) (signOutFailed bool, err error) {
+	list, err := readFactories(factoryPath())
+	if err != nil {
+		return false, err
+	}
+	i := slices.IndexFunc(list, func(v KnownFactory) bool { return v.Origin == f.Origin && v.ID == f.ID })
+	if i < 0 {
+		return false, listChanged
+	}
+	selected := list[i]
+	store := FileSessionStore(DefaultSessionPath())
+	session, found, err := store.Load(f.Origin)
+	if err != nil {
+		return false, err
+	}
+	if found != f.SignedIn || (found && (selected.Name != f.Name || sha256.Sum256([]byte(session)) != f.sessionHash)) {
+		return false, listChanged
+	}
+	if found {
+		c, err := New(f.Origin)
+		signOutFailed = err != nil || c.signOutSession(ctx, session) != nil
+	}
+	err = editFactories(func(rows *[]KnownFactory) error {
+		i := slices.Index(*rows, selected)
+		if i < 0 {
+			return listChanged
+		}
+		current, _, err := store.Load(f.Origin)
+		if err != nil {
+			return err
+		}
+		if current != session {
+			return listChanged
+		}
+		if found {
+			if err := deleteLocal(f.Origin); err != nil {
+				return err
 			}
 		}
-		return listChanged
+		*rows = slices.Delete(*rows, i, i+1)
+		return nil
 	})
+	return signOutFailed, err
 }
 
 func (c *Client) rememberName(name string) {
