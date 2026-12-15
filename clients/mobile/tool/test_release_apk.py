@@ -66,13 +66,27 @@ class ReleaseTests(unittest.TestCase):
         for marker in markers:
             self.assertNotIn(marker, log.getvalue() + str(error.exception) + str(argv))
 
+    def test_missing_or_malformed_pin_stops_before_signing(self):
+        with patch.object(release, "sign") as sign:
+            for value in (None, "", "ab" * 31, "ab" * 33, "zz" * 32, "ab" * 32 + "\n"):
+                with self.subTest(value=value), patch.dict(os.environ):
+                    if value is None:
+                        os.environ.pop("ANDROID_SIGNING_CERT_SHA256", None)
+                    else:
+                        os.environ["ANDROID_SIGNING_CERT_SHA256"] = value
+                    with self.assertRaisesRegex(release.ReleaseError, "64 hexadecimal"):
+                        release.publish_files("4.6.0", {})
+            sign.assert_not_called()
+
+    @patch.dict(os.environ, {"ANDROID_SIGNING_CERT_SHA256": "AB" * 32})
     def test_signed_digest_and_fingerprint_require_verified_output(self):
         cert = "ab" * 32
         with patch.object(release, "check_package"), patch.object(release, "sign") as sign, \
                 patch("subprocess.run") as verify:
             sign.side_effect = lambda src, dst, inputs: dst.write_bytes(b"test-package")
             message = f"Signer #1 certificate SHA-256 digest: {cert}\n"
-            for status, output in [(1, message), (0, ""), (0, message * 2)]:
+            wrong_signer = message.replace(cert, "cd" * 32)
+            for status, output in [(1, message), (0, ""), (0, message * 2), (0, wrong_signer)]:
                 verify.return_value = subprocess.CompletedProcess([], status, output)
                 with self.assertRaises(release.ReleaseError):
                     release.publish_files("4.6.0", {})
