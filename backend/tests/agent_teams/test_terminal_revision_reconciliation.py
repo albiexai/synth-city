@@ -309,6 +309,44 @@ async def test_merge_revision_audit_failure_rolls_back_delivery_and_terminal_sta
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_maintenance_conflict_records_a_fresh_recovery_escalation(db):
+    from fastapi import Response
+    from app.api.v1.factory_maintenance import IntegrationOutcome, integration_outcome
+
+    scope, item, revision, _workspace = await seed(db, item_status="dispatched")
+    request = IntegrationOutcome(
+        operation_id="first-conflict",
+        expected_dispatch_nonce=item.dispatch_nonce,
+        expected_scope_revision=revision.revision,
+        expected_owner_slot=item.owner_slot_id,
+        outcome="needs_coordination",
+    )
+    args = (scope.preset_id, item.id)
+    result = await integration_outcome(*args, request, Response(), db=db)
+    assert result["status"] == "recorded"
+    await db.refresh(item)
+    first_escalation = item.recovery_escalated_at
+    assert first_escalation is not None
+    assert item.escalation_reason == "integration_update_conflict"
+
+    replay = await integration_outcome(*args, request, Response(), db=db)
+    assert replay["status"] == "already_recorded"
+    assert item.recovery_escalated_at == first_escalation
+    item.dispatch_status = "dispatched"
+    item.escalation_reason = None
+    await db.commit()
+    result = await integration_outcome(
+        *args, request.model_copy(update={"operation_id": "second-conflict"}), Response(), db=db
+    )
+    assert result["status"] == "recorded"
+    await db.refresh(item)
+    assert item.recovery_escalated_at > first_escalation
+    assert item.retry_count == 2
+    assert item.active_scope_revision == revision.revision
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_maintenance_routes_require_operator_for_reads_and_writes():
     for header in (None, 'wrong', 'synthetic-operator'):
         with pytest.MonkeyPatch.context() as monkeypatch:

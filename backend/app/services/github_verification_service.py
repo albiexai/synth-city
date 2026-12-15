@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import re
 import subprocess
@@ -697,6 +698,7 @@ class GithubVerificationService:
             .where(*item_conditions)
             .values(
                 dispatch_status="escalated",
+                recovery_escalated_at=now,
                 escalation_reason=restored_escalation_reason(revision),
                 status_note=(
                     "Diagnostic restoration verified. Propose the smallest bounded "
@@ -3285,6 +3287,7 @@ class GithubVerificationService:
                     item.dispatch_nonce, item.owner_slot_id, item.pr_number,
                     item.active_scope_revision,
                 )
+                now = datetime.utcnow()
                 claimed = await db.execute(
                     update(GithubWorkItem)
                     .where(
@@ -3307,8 +3310,9 @@ class GithubVerificationService:
                     .values(
                         dispatch_status="escalated" if scoped_completion else "verifying",
                         escalation_reason="plan_blocked" if scoped_completion else None,
+                        recovery_escalated_at=now if scoped_completion else None,
                         status_note=note,
-                        updated_at=datetime.utcnow(),
+                        updated_at=now,
                     )
                     .execution_options(synchronize_session=False)
                 )
@@ -4586,22 +4590,14 @@ class GithubVerificationService:
                 self._set_failure_note(item, note)
                 await db.commit()
             if not owner_notice_sent:
-                await github_dispatch_service.notify_owner(
+                await self._notify_continuation_verification_failure(
                     db,
                     item,
+                    revision,
+                    head_sha,
                     subject=subject,
                     body_markdown=body_markdown,
-                    payload={
-                        **payload,
-                        "retry_count": item.retry_count,
-                        "head_sha": head_sha,
-                        "scope_revision": revision.revision,
-                        "revision_failed_head_count": revision.failed_head_count,
-                    },
-                    delivery_key=(
-                        f"github-continuation:{revision.id}:verification-failure:"
-                        f"{head_sha or 'no-head'}"
-                    ),
+                    payload=payload,
                 )
             return
         revision.failed_head_count += 1
@@ -4643,23 +4639,47 @@ class GithubVerificationService:
             item.updated_at = now
         await db.commit()
         if not owner_notice_sent:
-            await github_dispatch_service.notify_owner(
+            await self._notify_continuation_verification_failure(
                 db,
                 item,
+                revision,
+                head_sha,
                 subject=subject,
                 body_markdown=body_markdown,
-                payload={
-                    **payload,
-                    "retry_count": item.retry_count,
-                    "head_sha": head_sha,
-                    "scope_revision": revision.revision,
-                    "revision_failed_head_count": revision.failed_head_count,
-                },
-                delivery_key=(
-                    f"github-continuation:{revision.id}:verification-failure:"
-                    f"{head_sha or 'no-head'}"
-                ),
+                payload=payload,
             )
+
+    async def _notify_continuation_verification_failure(
+        self,
+        db: AsyncSession,
+        item: GithubWorkItem,
+        revision: GithubAttemptScopeRevision,
+        head_sha: str | None,
+        *,
+        subject: str,
+        body_markdown: str,
+        payload: dict,
+    ) -> None:
+        evidence = {
+            **payload,
+            "retry_count": item.retry_count,
+            "head_sha": head_sha,
+            "scope_revision": revision.revision,
+            "revision_failed_head_count": revision.failed_head_count,
+        }
+        # A rerun on the same head can fail a different check without charging a new head.
+        content = json.dumps([subject, body_markdown, evidence], sort_keys=True, separators=(",", ":"))
+        digest = sha256(content.encode("utf-8")).hexdigest()
+        await github_dispatch_service.notify_owner(
+            db,
+            item,
+            subject=subject,
+            body_markdown=body_markdown,
+            payload=evidence,
+            delivery_key=(
+                f"github-continuation:{revision.id}:verification-failure:{head_sha or 'no-head'}:{digest}"
+            ),
+        )
 
     async def _record_failed_verification_attempt(
         self,

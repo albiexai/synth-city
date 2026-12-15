@@ -470,6 +470,7 @@ class GithubWorkItem(Base):
     dispatch_head_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     dispatch_base_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     escalation_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    recovery_escalated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status_note: Mapped[str | None] = mapped_column(String, nullable=True)
     initial_paths_readiness: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     checks_unavailable_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

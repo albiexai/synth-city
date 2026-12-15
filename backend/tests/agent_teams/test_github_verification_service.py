@@ -2955,6 +2955,26 @@ async def test_continuation_failures_use_revision_budget_and_count_each_head_onc
     ).scalars().all()
     assert len(failure_messages) == 1
 
+    client.check_runs = [
+        {"name": "another job", "status": "completed", "conclusion": "failure"}
+    ]
+    item.dispatch_status = "verifying"
+    revision.status = "submitted"
+    revision.submitted_head_sha = "sha"
+    await db.commit()
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    await db.refresh(revision)
+    assert item.retry_count == 8
+    assert revision.failed_head_count == 1
+    failure_messages = (
+        await db.scalars(select(MailMessage).where(
+            MailMessage.subject == "GitHub checks failed",
+        ).order_by(MailMessage.id))
+    ).all()
+    assert len(failure_messages) == 2
+    assert "another job" in failure_messages[1].body_markdown
+
     client.pull["head"]["sha"] = "sha-2"
     item.dispatch_status = "verifying"
     revision.status = "submitted"

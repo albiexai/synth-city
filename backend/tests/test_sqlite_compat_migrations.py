@@ -217,6 +217,40 @@ async def test_handoff_deadline_migration_preserves_existing_pending_handoff():
 
 
 @pytest.mark.asyncio
+async def test_recovery_escalation_timestamp_migration_keeps_legacy_items():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.commit()
+            async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+                preset = AgentTeamPreset(name="Existing team")
+                session.add(preset)
+                await session.flush()
+                scope = TeamGithubScope(
+                    preset_id=preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/r",
+                )
+                session.add(scope)
+                await session.flush()
+                session.add(GithubWorkItem(
+                    scope_id=scope.id, issue_number=7, issue_title="Existing escalation",
+                    issue_url="url", github_updated_at=datetime.utcnow(),
+                    dispatch_status="escalated", escalation_reason="plan_blocked",
+                ))
+                await session.commit()
+            await conn.execute(text("ALTER TABLE github_work_items DROP COLUMN recovery_escalated_at"))
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text(
+                "SELECT dispatch_status, escalation_reason, recovery_escalated_at "
+                "FROM github_work_items WHERE issue_number=7"
+            ))).one() == ("escalated", "plan_blocked", None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_dispatch_attempt_migration_preserves_legacy_ref_and_binding():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     legacy_nonce = "0123456789abcdef"
