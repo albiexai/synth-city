@@ -4332,8 +4332,13 @@ class GithubVerificationService:
         ``agent_team_supervisor_service`` recognizes. The caller commits it together with the item's note and the
         Leader's notice, so a failure anywhere leaves none of them and the next poll retries the whole set.
         """
+        from app.services.operations_health_service import record_uncovered_notice
+
         preset = await db.get(AgentTeamPreset, scope.preset_id)
-        if preset is None or preset.supervisor_actor_id is None:
+        if preset is None:
+            return
+        if preset.supervisor_actor_id is None:
+            await record_uncovered_notice(db, preset.id, "auto_merge_not_fired")
             return
         key = (
             f"auto-merge-not-fired:{item.id}:{item.pr_number}:{not_fired['head_sha']}:"

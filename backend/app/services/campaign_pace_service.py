@@ -12,6 +12,7 @@ from app.models.schemas import MailMessageCreate
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
 from app.services.campaign_pace_catalog import ANCHORS, Submission, figure_failures, quotable_figures
+from app.services.operations_health_service import record_uncovered_notice
 from app.services.supervisor_ownership import lock_owned_actor, teams_acting
 
 logger = logging.getLogger(__name__)
@@ -61,7 +62,7 @@ async def _team(db, campaign):
     return preset
 
 
-async def _author(db, campaign):
+async def _author(db, campaign, *, record_gap=False):
     preset = await _team(db, campaign)
     if preset is None:
         return None
@@ -71,6 +72,8 @@ async def _author(db, campaign):
     leader = await _leader(db, preset)
     if leader:
         return "leader", leader.display_name, leader.id, leader.team_slot_id, None
+    if record_gap:
+        await record_uncovered_notice(db, preset.id, "campaign_pace_request")
     return None
 
 
@@ -157,7 +160,9 @@ async def poll_once(sessions, *, now=None):
                     if row is not None and row.status == "due":
                         campaign = await db.get(Campaign, campaign_id)
                         version = await db.scalar(_frozen(campaign_id, row.snapshot_id))
-                        author = await _author(db, campaign) if campaign and version and campaign.status == "finished" else None
+                        author = None
+                        if campaign and version and campaign.status == "finished":
+                            author = await _author(db, campaign, record_gap=True)
                         if author:
                             member = await _deliver(db, row, campaign, version, author, now)
                         else:

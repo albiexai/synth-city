@@ -33,7 +33,7 @@ from app.services.github_work_item_disposition_service import deferral_facts
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
-from app.services.operations_health_service import operations_health_service
+from app.services.operations_health_service import operations_health_service, record_uncovered_notice
 from app.services.session_recovery import recover_session
 
 _ACTIVE_STATUSES = ("dispatched", "verifying", "awaiting_human_review")
@@ -437,6 +437,8 @@ async def _notify_milestone_exit(db, scope, item, title):
             db.add(MailMessage(kind="message", audience_type="team_preset", audience_id=str(preset.id),
                 subject=subject, body_markdown=body, delivery_key=delivery,
                 payload={"notice": "issue_milestone_changed", "supervisor_actor_id": preset.supervisor_actor_id}))
+    elif preset is not None:
+        await record_uncovered_notice(db, preset.id, "issue_milestone_changed")
     await db.commit()
 
 

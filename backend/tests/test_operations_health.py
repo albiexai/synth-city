@@ -875,8 +875,14 @@ async def test_no_notice_is_sent_without_a_bound_supervisor_but_the_finding_is_k
     await ops.service.record_admissions(seeded.scope_id, {9})
     await ops.service.record_admissions(seeded.scope_id, {9})
     await ops.service.record_admissions(seeded.scope_id, {9})
-    [finding] = await _findings(ops, status="open")
-    assert finding.notified_at is None and await _notices(ops) == []
+    findings = await _findings(ops, status="open")
+    assert len(findings) == 2
+    by_kind = {finding.kind: finding for finding in findings}
+    assert by_kind[ADMISSION_MISSING].notified_at is None
+    uncovered = by_kind[ops_module.SUPERVISOR_NOTICE_UNCOVERED]
+    assert uncovered.subject == f"team:{seeded.preset_id}:operations_finding"
+    assert f"Team {seeded.preset_id} has no Supervisor" in uncovered.detail
+    assert uncovered.notified_at is None and await _notices(ops) == []
 
 
 def _row(**overrides):
@@ -1011,7 +1017,7 @@ async def test_a_skipped_item_whose_pr_merges_settles_and_both_findings_clear_on
         revision.status = "completed"  # WI190's shape: completed, but not a positive settlement (no completed time)
         revision.completed_at = None
         await db.commit()
-        scope_id, item_id = scope.id, item.id
+        scope_id, item_id, preset_id = scope.id, item.id, scope.preset_id
     client = _PullClient()
     client.pull.update(state="open", merged=False, merged_at=None)
 
@@ -1032,5 +1038,7 @@ async def test_a_skipped_item_whose_pr_merges_settles_and_both_findings_clear_on
     await poll()  # the next poll settles the merge, and both findings resolve with no operator action
     async with ops.maker() as db:
         assert await db.scalar(select(GithubWorkItem.dispatch_status).where(GithubWorkItem.id == item_id)) == "merged"
-    assert await _findings(ops, status="open") == []
+    [uncovered] = await _findings(ops, status="open")
+    assert uncovered.kind == ops_module.SUPERVISOR_NOTICE_UNCOVERED
+    assert uncovered.subject == f"team:{preset_id}:operations_finding"
     assert {f.kind for f in await _findings(ops, status="resolved")} == {ITEM_SKIPPED, VERIFYING_AFTER_MERGE}

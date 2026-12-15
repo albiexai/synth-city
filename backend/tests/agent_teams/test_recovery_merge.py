@@ -85,9 +85,14 @@ async def test_recovery_merge_records_parent_evidence(db, stopped_merge, parent_
     assert event.after_values["merge_commit_sha"] == MERGE_SHA
     assert event.after_values["parent_check"] == parent_check
     findings = (await db.scalars(select(OperationsFinding))).all()
-    assert [finding.kind for finding in findings] == ([] if parent_check == "ok" else [FINDING])
-    if findings:
-        assert findings[0].work_item_id == a.item.id and MERGE_SHA in findings[0].detail
+    if parent_check == "ok":
+        assert findings == []
+    else:
+        assert len(findings) == 2
+        by_kind = {finding.kind: finding for finding in findings}
+        assert set(by_kind) == {FINDING, "supervisor_notice_uncovered"}
+        assert by_kind[FINDING].work_item_id == a.item.id and MERGE_SHA in by_kind[FINDING].detail
+        assert by_kind["supervisor_notice_uncovered"].subject == f"team:{a.scope.preset_id}:operations_finding"
 
 
 async def test_recovery_merge_finding_failure_preserves_settlement(db, stopped_merge, monkeypatch):
@@ -115,8 +120,10 @@ async def test_recovery_merge_finding_failure_preserves_settlement(db, stopped_m
         await operations_health_service.record_poll_success(a.scope.repo_owner, a.scope.repo_name)
     async with sessions() as view:
         findings = (await view.scalars(select(OperationsFinding))).all()
-        assert [(finding.kind, finding.work_item_id) for finding in findings] == [(FINDING, a.item.id)]
-        assert findings[0].occurrences == 1
+        assert sorted((finding.kind, finding.work_item_id) for finding in findings) == [
+            (FINDING, a.item.id), ("supervisor_notice_uncovered", None),
+        ]
+        assert all(finding.occurrences == 1 for finding in findings)
 
 
 async def recovery_at_request_deadline(stopped_merge, monkeypatch, *, remove_settlement_protection=False):

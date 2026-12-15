@@ -597,15 +597,16 @@ class GithubEffortLimitService:
         The caller holds the writer that validated the refusal. The notice and its wait commit together (#1300).
 
         Built like the auto-merge notice (#939): a system row to the team with no member receipts, which only the
-        bound Supervisor's inbox shows through its exact payload shape. No team Supervisor means no row.
+        bound Supervisor's inbox shows through its exact payload shape. A missing Supervisor is a finding.
         """
         from app.models.database import AgentTeamPreset
+        from app.services.operations_health_service import record_uncovered_notice
 
         preset_id, ceiling = scope.preset_id, scope.max_item_effort_minutes
         limit, used = item.effort_limit_minutes, item.effort_extension_minutes
         supervisor = await db.scalar(select(AgentTeamPreset.supervisor_actor_id).where(AgentTeamPreset.id == preset_id))
         if supervisor is None:
-            return False
+            return await record_uncovered_notice(db, preset_id, "effort_ceiling_reached")
         key = f"github-effort-ceiling:{item.id}:{item.dispatch_nonce}:operator"
         if await db.scalar(select(MailMessage.id).where(MailMessage.delivery_key == key)) is not None:
             return False

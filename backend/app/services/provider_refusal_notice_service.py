@@ -5,8 +5,7 @@ rows: nobody is woken and nothing is sent to a pane. A delivery key per episode 
 from adding another. The Supervisor reads only strictly shaped system notices, so its notice has a fixed subject and
 an exact payload; see `_is_provider_refusal_notice` in `agent_team_supervisor_service`.
 
-This module is called from `_record_input_waits`, in the same transaction as the claim of the episode. It imports
-only models, because `agent_activity_service` imports it.
+This module is called from `_record_input_waits`, in the same transaction as the claim of the episode.
 """
 from __future__ import annotations
 
@@ -78,6 +77,11 @@ async def send_provider_refusal_notices(db: AsyncSession, *, preset_id: int, slo
             delivery_key=KEY.format(binding=binding_id, episode=episode, who="supervisor")))
         if message is not None:
             kept.append(message.id)
+    else:
+        # Operations Health imports the activity services.
+        from app.services.operations_health_service import record_uncovered_notice
+
+        await record_uncovered_notice(db, preset_id, NOTICE)
     if leader is not None:
         message = await _write(db, MailMessage(
             kind="message", sender_type="system", audience_type="member", audience_id=str(leader.id),
