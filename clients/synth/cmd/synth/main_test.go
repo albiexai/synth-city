@@ -13,10 +13,51 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"synth.local/client/internal/factory"
 )
 
+// emptyPage is a work list with one field this client does not know.
+const emptyPage = `{"schema_version":1,"generated_at":"2026-01-02T03:04:05Z","items":[],"total":0,"has_more":false,"next_cursor":null,"counts":{"total":0,"queued":0,"active":0,"review":0,"attention":0,"finished":0,"unknown":0},"future_field":{"answer":42}}`
+
+// isolatedConfig is the configuration directory every test in this package uses.
+// No test may read or write the real user's session file.
+var isolatedConfig string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "synth-config-")
+	if err != nil {
+		panic(err)
+	}
+	isolatedConfig = dir
+	os.Setenv("XDG_CONFIG_HOME", dir)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func TestCommandTestsUseAnIsolatedSessionDirectory(t *testing.T) {
+	// No t.Setenv here: this checks what TestMain set for every test.
+	path := factory.DefaultSessionPath()
+	if !strings.HasPrefix(path, isolatedConfig+string(filepath.Separator)) {
+		t.Fatalf("the session file %q is outside the test directory %q", path, isolatedConfig)
+	}
+	var session string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		session = r.Header.Get("X-Synth-City-User-Session")
+		fmt.Fprint(w, emptyPage)
+	}))
+	defer server.Close()
+	if err := run(context.Background(), []string{"--server", server.URL, "work", "list", "--json"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) || session != "" {
+		t.Errorf("a plain command used a session file: stat %v, header %q", err, session)
+	}
+}
+
 func TestListKeepsUnknownWireFieldsInJSON(t *testing.T) {
-	const body = `{"schema_version":1,"generated_at":"2026-01-02T03:04:05Z","items":[],"total":0,"has_more":false,"next_cursor":null,"counts":{"total":0,"queued":0,"active":0,"review":0,"attention":0,"finished":0,"unknown":0},"future_field":{"answer":42}}`
+	body := emptyPage
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			fmt.Fprint(w, `{"status":"running"}`)
