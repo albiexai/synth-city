@@ -15,16 +15,18 @@ Each GitHub release attaches static binaries, so you do not need Go. The assets 
 Download the binary for your system and `synth-SHA256SUMS` from the release page, then check the binary before you run it:
 
 ```bash
-# Linux
-sha256sum --ignore-missing -c synth-SHA256SUMS
-# macOS
-shasum -a 256 -c synth-SHA256SUMS 2>&1 | grep synth-darwin-arm64    # use your binary's name
+# Linux (use your binary's name)
+grep synth-linux-amd64 synth-SHA256SUMS | sha256sum -c -
+# macOS (use your binary's name)
+grep synth-darwin-arm64 synth-SHA256SUMS | shasum -a 256 -c -
 
 chmod +x synth-linux-amd64    # use your binary's name
 ./synth-linux-amd64 --version
 ```
 
-`--version` prints `synth` and the release version on its first line, for example `synth 4.6.0`. On macOS, `shasum` reports a missing file as an error for the binaries you did not download: read only the line for your own binary, which must say `OK`.
+The `grep` keeps only the line for your own binary, so the check does not ask for the files you did not download. The check command ends with a failure status, and prints `FAILED`, if the binary does not match. Run the binary only when it prints `OK`.
+
+`--version` prints `synth` and the release version on its first line, for example `synth 4.6.0`.
 
 ## Build and test
 
