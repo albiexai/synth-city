@@ -25,6 +25,13 @@ final class _Wire implements FactoryTransport {
     if (uri.path == '/api/v1/status' || uri.path == '/health') {
       return const FactoryResponse(404, []);
     }
+    if (uri.path == '/api/v1/auth/status') {
+      return ok({
+        'instance_id': '6033ba6a-cc31-4153-bfff-7dd22a7802ee',
+        'signin_enabled': false,
+        'device_flow_enabled': false,
+      });
+    }
     visits.add(uri);
     final replacement = intercept?.call(uri);
     if (replacement != null) return replacement;
@@ -349,7 +356,9 @@ void main() {
     await t.pump(const Duration(minutes: 2));
     expect(wire.visits.length, 4);
     await t.enterText(find.byType(TextField), 'http://127.0.0.1:18766');
-    await t.tap(find.text('Connect'));
+    await t.tap(find.text('Check address'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Add'));
     await t.pumpAndSettle();
     expect(wire.visits.last.port, 18766);
     expect(wire.visits.last.path, _campaigns);

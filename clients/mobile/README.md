@@ -4,7 +4,38 @@ Android-first Flutter app for read-only factory work, teams, campaign progress a
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
-Choose **Factories → Add factory**, check the full HTTPS address and tap **Connect**. Confirm that address again when you tap **Sign in**. Open `https://github.com/login/device` and enter only the code on your phone. Return to Synth City to finish. Polling pauses while GitHub is in front; if you close the app, start again. The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.
+## Add a factory
+
+1. Choose **Factories → Add factory**.
+2. Tap **Scan QR code** to scan the code on the factory’s **Installation** page.
+   You can also type the HTTPS address and tap **Check address**.
+   Include the port if necessary. Omit credentials, paths, query strings and fragments.
+3. Check the full address on **Add this factory?**
+   The app shows international host names in ASCII (Punycode).
+4. Tap **Add** only if you recognize the address.
+
+The Google scanner may download on first use. You can type the address during the download.
+The app requests no camera permission. It accepts factory codes only through its scanner.
+
+Before confirmation, the app reads only the public sign-in status from the new address.
+It refuses an identity mismatch, a missing status endpoint or a factory with sign-in off.
+Only the debug loopback controller can use anonymous access.
+If phone sign-in is disabled, the app saves the address and shows **Sign-in from a phone is not enabled**.
+
+If a known factory reports a new address, the app saves a separate signed-out entry.
+You can keep the old address or confirm its removal. Sessions never move between addresses.
+If the list is full, the app identifies the entry that it will remove before you confirm.
+If that entry is the same factory, remove another entry first.
+
+## Sign in
+
+1. Check the address again before you tap **Sign in**.
+2. Open `https://github.com/login/device`.
+3. Enter only the code on your phone.
+4. Return to Synth City to finish.
+
+Polling pauses while GitHub is in front. If you close the app, start again.
+The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.
 
 ## Install the Android release
 
