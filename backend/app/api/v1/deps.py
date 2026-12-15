@@ -575,8 +575,12 @@ async def require_mail_session_or_operator(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     x_synth_city_operator_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
 ) -> Optional[MailAgentSession]:
     """Authenticate either one agent session or the configured operator."""
+    if request is not None and getattr(request.state, "supervisor_read", False) is True:
+        # The read gate admitted this Supervisor read for the target's team (S3c).
+        return None
     if x_synth_city_session_token:
         return await mail_session(x_synth_city_session_token, db)
     await require_operator(x_synth_city_operator_token)
