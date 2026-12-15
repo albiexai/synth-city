@@ -109,6 +109,19 @@ class ExternalAgentMailService:
     async def actor_id_for_key(self, db: AsyncSession, key: str) -> int | None:
         return await db.scalar(select(MailExternalActor.id).where(MailExternalActor.actor_key == key.strip()))
 
+    async def stage_owned_actor(self, db: AsyncSession, *, owner_user_id: int) -> MailExternalActor:
+        """Stage a managed actor in the caller's transaction without issuing a credential."""
+        actor = MailExternalActor(
+            actor_key=f"managed-supervisor-{secrets.token_hex(16)}",
+            display_name="Managed Supervisor",
+            kind="supervisor",
+            owner_user_id=owner_user_id,
+            token_hash=self._hash_token(secrets.token_urlsafe(32)),
+        )
+        db.add(actor)
+        await db.flush()
+        return actor
+
     async def create_actor(
         self, db: AsyncSession, request: MailExternalActorCreate,
     ) -> MailExternalActorCreateResponse:

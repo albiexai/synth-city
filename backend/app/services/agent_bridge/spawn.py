@@ -34,9 +34,12 @@ _DISPLAY_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/#+-]{0,255}")
 class SpawnSessionError(ValueError):
     """Keep completed trust changes visible when tmux cannot start the session."""
 
-    def __init__(self, message: str, workspace_trust_changed: bool = False):
+    def __init__(
+        self, message: str, workspace_trust_changed: bool = False, *, outcome_uncertain: bool = False,
+    ):
         super().__init__(message)
         self.workspace_trust_changed = workspace_trust_changed
+        self.outcome_uncertain = outcome_uncertain
 
 
 def _validate_directory(directory: str) -> str:
@@ -236,8 +239,8 @@ def spawn_session(
         identity = re.fullmatch(r"([1-9][0-9]*)\|(%[0-9]+)\|([0-9]+\.[0-9]+)", result.stdout.strip())
     except FileNotFoundError:
         raise SpawnSessionError("tmux is not installed or not in PATH", trust_changed)
-    except subprocess.TimeoutExpired:
-        raise SpawnSessionError("tmux new-session timed out", trust_changed)
+    except subprocess.TimeoutExpired as exc:
+        raise SpawnSessionError("tmux new-session timed out", trust_changed, outcome_uncertain=True) from exc
 
     pane_pid = int(identity[1]) if identity else None
     target = f"{name}:{identity[3]}" if identity else f"{name}:0.0"

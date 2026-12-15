@@ -43,6 +43,8 @@ _EXTERNAL_ACTOR = Authority("agent", reason=_EXTERNAL_ACTOR_REASON, inline=True)
 # The entries are relative to the configured v1 mount. Keys exported below
 # match FastAPI's path_format, which omits converters such as :path.
 _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
+    ("POST", "/supervisor-sessions"): Authority("any_user"),
+
     # user sessions
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
     ("GET", "/auth/me"): Authority("any_user"),
