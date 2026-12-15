@@ -12,7 +12,7 @@ import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
 import 'overflow_actions.dart';
-import 'factory_fixture.dart' show quietAttention;
+import 'factory_fixture.dart' show ok, quietAttention;
 import 'recent_history_fixture.dart';
 import 'overview_campaign_fixture.dart';
 
@@ -26,6 +26,13 @@ class _Transport implements FactoryTransport {
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
     if (uri.path == '/health') return health;
+    if (uri.path == '/api/v1/auth/status') {
+      return ok({
+        'instance_id': '6033ba6a-cc31-4153-bfff-7dd22a7${uri.port}',
+        'signin_enabled': false,
+        'device_flow_enabled': false,
+      });
+    }
     if (uri.path == campaignListPath || uri.path.endsWith('/summary')) {
       if (campaignRead != null) return campaignRead!(uri);
       if (uri.path == campaignListPath) return liveCampaignPage(const []);
@@ -88,7 +95,9 @@ Future<void> switchTo(WidgetTester t, String origin) async {
   await t.tap(find.byTooltip('Add factory'));
   await t.pumpAndSettle();
   await t.enterText(find.byType(TextField), origin);
-  await t.tap(find.text('Connect'));
+  await t.tap(find.text('Check address'));
+  await t.pumpAndSettle();
+  await t.tap(find.text('Add'));
   await t.pumpAndSettle();
 }
 
@@ -395,7 +404,9 @@ void main() {
       await t.pumpAndSettle();
       expect(find.byType(TextField), findsOneWidget);
       await t.enterText(find.byType(TextField), 'http://127.0.0.1:18767');
-      await t.tap(find.text('Connect'));
+      await t.tap(find.text('Check address'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Add'));
       await t.pumpAndSettle();
       _expectAttention(3);
       expect(find.text('Sign-in required'), findsNothing);

@@ -16,6 +16,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         bindRecentControllers(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         bindSessions(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        bindFactoryPairing(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "synth_mobile/privacy")
             .setMethodCallHandler { call, result ->
                 if (call.method != "protectTerminal") {

@@ -14,6 +14,7 @@ class RecentController {
     this.name, {
     this.instanceId,
     this.signedIn = false,
+    this.phoneDisabled = false,
     this.addedAt,
     this.lastSeenAt,
   });
@@ -24,6 +25,7 @@ class RecentController {
 
   /// Last observed status, never a substitute for reading the origin's session.
   final bool signedIn;
+  final bool phoneDisabled;
   final DateTime? addedAt;
   final DateTime? lastSeenAt;
 
@@ -32,6 +34,7 @@ class RecentController {
     'name': ?name,
     'instance_id': ?instanceId,
     'sign_in_state': signedIn ? 'signed_in' : 'signed_out',
+    if (phoneDisabled) 'phone_disabled': true,
     'added_at': ?addedAt?.toIso8601String(),
     'last_seen_at': ?lastSeenAt?.toIso8601String(),
   };
@@ -110,6 +113,7 @@ class RecentControllers extends ChangeNotifier {
           _label(row['name']),
           instanceId: FactoryClient.parseInstanceId(row['instance_id']),
           signedIn: row['sign_in_state'] == 'signed_in',
+          phoneDisabled: row['phone_disabled'] == true,
           addedAt: _utc(row['added_at']),
           lastSeenAt: _utc(row['last_seen_at']),
         ),
@@ -120,6 +124,31 @@ class RecentControllers extends ChangeNotifier {
   }
 
   Future<void> load() => _enqueue(_load);
+
+  RecentController? get oldestIfFull =>
+      _entries.length == _limit ? _entries.last : null;
+
+  /// A public identity is a hint. It cannot grant access or replace a saved address.
+  Future<void> add(Uri origin, FactoryAuthStatus status) =>
+      _change(origin, (key, index) async {
+        if (index >= 0) return;
+        final oldest = oldestIfFull;
+        if (oldest?.instanceId == status.instanceId) return;
+        await _sessions.delete(key);
+        if (oldest != null) await _removeSession(oldest.origin);
+        final now = _client.now().toUtc();
+        await _write([
+          RecentController(
+            key,
+            null,
+            instanceId: status.instanceId,
+            phoneDisabled: status.enabled && !status.deviceFlow,
+            addedAt: now,
+            lastSeenAt: now,
+          ),
+          ..._entries.take(_limit - 1),
+        ]);
+      });
 
   Future<void> remember(Uri origin, String? name, {String? instanceId}) {
     final id = FactoryClient.parseInstanceId(instanceId);
@@ -192,6 +221,7 @@ class RecentControllers extends ChangeNotifier {
           entry.origin,
           entry.name,
           instanceId: entry.instanceId,
+          phoneDisabled: entry.phoneDisabled && !signedIn,
           addedAt: entry.addedAt,
           lastSeenAt: lastSeen,
           signedIn: signedIn,
