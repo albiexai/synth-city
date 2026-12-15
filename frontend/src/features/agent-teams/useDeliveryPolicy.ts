@@ -133,7 +133,7 @@ export function useDeliveryPolicy({ scope, open, refresh, tokenReason, revisions
       if (rejected) setObsolete((current) => Math.max(current, base)) // a fact about the repository, not about this opening
       if (mine !== session.current) return
       if (rejected) {
-        setError('The policy changed on the server, so nothing was saved. Discard your changes to see the current list.')
+        setError('The policy changed on the server, so nothing was saved. The current policy is being reloaded; review it before saving again.')
         void refresh().catch(() => undefined)
       } else {
         setError(failure instanceof Error ? failure.message : 'Failed to save the delivery policy')
