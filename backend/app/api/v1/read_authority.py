@@ -63,6 +63,9 @@ _PRESET: tuple[tuple[TargetKind, str], ...] = (("preset", "preset_id"),)
 _SCOPE: tuple[tuple[TargetKind, str], ...] = (("scope", "scope_id"),)
 _WORK_ITEM: tuple[tuple[TargetKind, str], ...] = (("work_item", "item_id"),)
 _CAMPAIGN: tuple[tuple[TargetKind, str], ...] = (("campaign", "campaign_id"),)
+_SUPERVISOR_LIST_FILTERS: tuple[tuple[str, TargetKind], ...] = (
+    ("team_id", "preset"), ("scope_id", "scope"), ("campaign_id", "campaign"), ("owner_slot_id", "slot"),
+)
 SUPERVISOR_READS: dict[tuple[str, str], tuple[tuple[TargetKind, str], ...] | Literal["filter"]] = {
     ("GET", settings.api_v1_prefix + path): targets
     for path, targets in (
@@ -402,11 +405,20 @@ async def _supervisor_read(request: Request, targets: tuple[tuple[TargetKind, st
     async with _read_db(request) as db:
         # The header is present here, so this resolves the pane or refuses (S3b); it never returns None.
         caller = await resolve_supervisor_caller(request, db)
+        params = dict(request.query_params)
+        params.update(request.path_params)
         if targets != "filter":
-            params = dict(request.query_params)
-            params.update(request.path_params)
             if await team_for_route(db, targets, params) not in caller.teams:
                 raise HTTPException(403, detail="supervisor_team_not_acting")
+        else:
+            # Each resource filter must name one of its teams before the list resolves it, so another team's
+            # campaign, scope or slot is never read and a missing one answers the same as a forbidden one.
+            # A repeated parameter checks its last value, which is also the one the list uses.
+            for parameter, kind in _SUPERVISOR_LIST_FILTERS:
+                if parameter in request.query_params and (
+                    await team_for_route(db, ((kind, parameter),), params) not in caller.teams
+                ):
+                    raise HTTPException(403, detail="supervisor_team_not_acting")
     request.state.read_authority_team_ids = caller.teams
     request.state.read_authority_identity = ActorReadIdentity(caller.actor_id, caller.teams)
     request.state.supervisor_read = True

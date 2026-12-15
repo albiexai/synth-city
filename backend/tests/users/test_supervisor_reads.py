@@ -12,6 +12,7 @@ from app.api.v1.read_authority import (
     READ_AUTHORITY, SUPERVISOR_READS, ActorReadIdentity, require_user_or_legacy_operator,
 )
 from app.models.database import Campaign, SupervisorSession
+from app.services import factory_projection_service as projections
 from app.services import supervisor_caller as caller
 from tests.users.test_supervisor_caller import API, HEADERS
 from tests.users.test_supervisor_caller import client as client
@@ -68,12 +69,67 @@ async def test_lists_hold_only_acting_teams_even_after_an_admin_warmed_the_cache
     campaigns = (await client.get(lists[1], headers=HEADERS)).json()
     assert [row["id"] for row in campaigns["campaigns"]] == [61] and campaigns["total"] == 1
     assert {team["id"] for team in campaigns["startable_teams"]} <= {11}
-    assert (await client.get(lists[2], headers=HEADERS)).json()["items"] == []
+    assert refusal(await client.get(lists[2], headers=HEADERS)) == (403, "supervisor_team_not_acting")
     admin_items = (await client.get(lists[0], headers=admin)).json()
     assert sorted(row["item"]["id"] for row in admin_items["items"]) == [51, 52, 53]
     admin_campaigns = (await client.get(lists[1], headers=admin)).json()
     assert sorted(row["id"] for row in admin_campaigns["campaigns"]) == [61, 62, 63]
     assert 12 in {team["id"] for team in admin_campaigns["startable_teams"]}
+
+
+LISTS = (API + "/factory/work-items", API + "/factory/campaigns")
+FILTERS = {"team_id": "preset_id", "scope_id": "scope_id", "campaign_id": "campaign_id", "owner_slot_id": None}
+
+
+async def _slot_ids(user_store):
+    from sqlalchemy import select
+
+    from app.models.database import AgentTeamSlot
+
+    async with user_store() as db:
+        return dict((await db.execute(select(AgentTeamSlot.preset_id, AgentTeamSlot.id))).all())
+
+
+@pytest.mark.parametrize("path", LISTS)
+@pytest.mark.parametrize("parameter", sorted(FILTERS))
+async def test_list_filters_must_name_an_acting_team_before_the_list_resolves_them(
+    client, teams, user_store, monkeypatch, path, parameter,
+):
+    from app.services.agent_team_campaign_service import agent_team_campaign_service
+
+    async def empty_live_backlog(*_args, **_kwargs):
+        return {}  # a live, empty backlog: no GitHub membership read
+
+    monkeypatch.setattr(agent_team_campaign_service, "campaign_backlog", empty_live_backlog)
+    slots = await _slot_ids(user_store)
+
+    def value(team):
+        return slots[team["preset_id"]] if FILTERS[parameter] is None else team[FILTERS[parameter]]
+
+    acting = await client.get(path, params={parameter: value(teams[0])}, headers=HEADERS)
+    assert acting.status_code == 200, acting.text
+
+    def never(*_args, **_kwargs):
+        pytest.fail("an out-of-scope filter reached the list")
+
+    monkeypatch.setattr(projections, "validate_filters", never)
+    monkeypatch.setattr(projections, "_campaign_work_scope", never)
+    refused = [{parameter: value(teams[1])}, {parameter: value(teams[2])}, {parameter: 2**62},
+               {parameter: "not-a-number"}, [(parameter, value(teams[0])), (parameter, value(teams[1]))]]
+    for params in refused:
+        assert refusal(await client.get(path, params=params, headers=HEADERS)) == (403, "supervisor_team_not_acting")
+
+
+async def test_an_acting_teams_campaign_filter_returns_its_campaign(client, teams, monkeypatch):
+    from app.services.agent_team_campaign_service import agent_team_campaign_service
+
+    async def empty_live_backlog(*_args, **_kwargs):
+        return {}  # a live, empty backlog: no GitHub membership read
+
+    monkeypatch.setattr(agent_team_campaign_service, "campaign_backlog", empty_live_backlog)
+    response = await client.get(API + "/factory/work-items", params={"campaign_id": 61}, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    assert response.json()["campaign"]["id"] == 61
 
 
 async def test_warm_admin_cache_not_served_to_supervisor(client, teams, user_store):
