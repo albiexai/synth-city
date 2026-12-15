@@ -51,6 +51,7 @@ def _build_helper(tmp_path, monkeypatch, capsys):
         assert len(emitted.out.splitlines()) == 1
         return status, json.loads(emitted.out)
 
+    run.main = main
     return run, workspace, home, proc
 
 
@@ -123,16 +124,32 @@ def test_rejects_requests_outside_the_typed_allowlist(capsys, tmp_path_factory, 
 
 
 @pytest.mark.invariant
-def test_dispatch_git_trust_parser_rejects_invalid_fields():
-    cases = [("device", False), ("inode", 0), ("extra", "unexpected")]
+@pytest.mark.parametrize("operation", ["dispatch_git_trust", "restore_group_access"])
+def test_dispatch_git_trust_parser_rejects_invalid_fields(operation):
+    read_request = runpy.run_path(str(SCRIPT))["read_request"]
+    valid = {"operation": operation, "folder": "/fixture/dispatch-1", "repo": "/fixture/repo", "device": 0, "inode": 2}
+    assert read_request(io.BytesIO(json.dumps(valid).encode())) == valid
+    cases = [("device", False), ("inode", 0), ("repo", None), ("extra", "unexpected")]
     for field, value in cases:
-        read_request = runpy.run_path(str(SCRIPT))["read_request"]
-        payload = {"operation": "dispatch_git_trust", "folder": "/fixture/dispatch-1", "repo": "/fixture/repo",
-                   "device": 0, "inode": 2}
-        payload[field] = value
+        payload = {**valid, field: value}
 
         with pytest.raises(ValueError):
             read_request(io.BytesIO(json.dumps(payload).encode()))
+    with pytest.raises(ValueError):
+        read_request(io.BytesIO(json.dumps({key: valid[key] for key in valid if key != "repo"}).encode()))
+    with pytest.raises(ValueError):
+        read_request(io.BytesIO(json.dumps({**valid, "operation": "unknown"}).encode()))
+
+
+@pytest.mark.invariant
+def test_main_runs_only_a_named_dispatch_operation(helper, monkeypatch):
+    run, workspace, _, _ = helper
+    repo, destination, _ = _private_dispatch_worktree(workspace.parent)
+    request = {**json.loads(_restore_payload(destination, repo)), "operation": "unknown"}
+    monkeypatch.setitem(run.main.__globals__, "read_request", lambda _stdin: request)
+
+    assert run(payload=b"{}") == (1, {"ok": False, "error": "agent_config_refused"})
+    assert stat.S_IMODE((destination / "node_modules").stat().st_mode) == 0o700
 
 
 @pytest.mark.invariant
@@ -223,6 +240,177 @@ def test_dispatch_git_trust_accepts_only_the_owned_exact_worktree(helper, monkey
                                      text=True).splitlines()
     assert values == [str(destination)]
     assert "existing value" in config.read_text(encoding="utf-8")
+
+
+def _private_dispatch_worktree(root: Path, name: str = "dispatch-1") -> tuple[Path, Path, Path]:
+    """A real dispatch worktree holding entries only their owner can use, as npm or Go tools leave them."""
+    repo = root / "repo"
+    destination = root / name
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "fixture"], check=True)
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(destination)], check=True)
+    outside = root / "outside-secret"
+    outside.write_text("private", encoding="utf-8")
+    outside.chmod(0o600)
+    nested = destination / "node_modules" / "package"
+    nested.mkdir(parents=True)
+    for folder in (destination / "node_modules", nested):
+        folder.chmod(0o700)
+    (nested / "index.js").write_text("module.exports = 1", encoding="utf-8")
+    (nested / "index.js").chmod(0o600)
+    (nested / "cli").write_text("#!/bin/sh", encoding="utf-8")
+    (nested / "cli").chmod(0o700)
+    (destination / "secret-link").symlink_to(outside)
+    outside_folder = root / "outside-folder"
+    outside_folder.mkdir()
+    (outside_folder / "credentials").write_text("private", encoding="utf-8")
+    (outside_folder / "credentials").chmod(0o600)
+    (destination / "linked-dir").symlink_to(outside_folder, target_is_directory=True)
+    store = root / "package-store"
+    store.write_text("shared", encoding="utf-8")
+    store.chmod(0o600)
+    os.link(store, nested / "linked-from-store.js")
+    os.mkfifo(destination / "pipe", 0o600)
+    # The shared group differs from the files' group when the account has one, so the group change is exercised.
+    shared = next((gid for gid in os.getgroups() if gid != os.getegid()), os.getegid())
+    os.chown(destination, -1, shared)
+    destination.chmod(0o2770)
+    return repo, destination, outside
+
+
+def _restore_payload(destination: Path, repo: Path, *, inode_offset: int = 0) -> bytes:
+    identity = destination.lstat()
+    return json.dumps({"operation": "restore_group_access", "folder": str(destination), "repo": str(repo),
+                       "device": identity.st_dev, "inode": identity.st_ino + inode_offset}).encode()
+
+
+@pytest.mark.invariant
+def test_restore_group_access_opens_only_this_users_files_and_folders_to_the_shared_group(helper):
+    run, workspace, _, _ = helper
+    repo, destination, outside = _private_dispatch_worktree(workspace.parent)
+    shared = destination.stat().st_gid
+    nested = destination / "node_modules" / "package"
+
+    assert run(payload=_restore_payload(destination, repo)) == (0, {"ok": True, "changed": True})
+
+    def state(path):
+        info = os.lstat(path)
+        return stat.S_IMODE(info.st_mode), info.st_gid
+
+    assert state(destination / "node_modules") == (0o2770, shared)
+    assert state(nested) == (0o2770, shared)
+    assert state(nested / "index.js") == (0o660, shared)
+    assert state(nested / "cli") == (0o770, shared)
+    # A symbolic link is never followed, and other entry types are left alone.
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o600
+    assert stat.S_IMODE((destination / "pipe").lstat().st_mode) == 0o600
+    # The walk never descends through a link to a folder, and a file with another name may lie outside the worktree.
+    for untouched in (workspace.parent / "outside-folder" / "credentials", workspace.parent / "package-store"):
+        assert state(untouched) == (0o600, os.getegid())
+    assert run(payload=_restore_payload(destination, repo)) == (0, {"ok": True, "changed": False})
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("case", [
+    "changed-inode", "non-dispatch", "no-setgid", "group-not-held", "swapped-folder", "swapped-entry",
+    "unlistable-folder"])
+def test_restore_group_access_refuses_anything_but_the_exact_shared_worktree(helper, monkeypatch, case):
+    run, workspace, _, _ = helper
+    repo, destination, _ = _private_dispatch_worktree(
+        workspace.parent, "some-worktree" if case == "non-dispatch" else "dispatch-1")
+    target = destination / "node_modules" / "package" / "index.js"
+    if case == "no-setgid":
+        destination.chmod(0o770)
+    if case == "group-not-held":
+        monkeypatch.setattr(trust.os, "getgroups", lambda: [])
+        monkeypatch.setattr(trust.os, "getegid", lambda: destination.stat().st_gid + 1)
+    if case == "swapped-folder":
+        verified = trust._verified_dispatch_workspace
+
+        def swap_after_verification(*args, **kwargs):
+            result = verified(*args, **kwargs)
+            destination.rename(destination.with_name("dispatch-moved"))
+            destination.mkdir()
+            destination.chmod(0o2770)
+            return result
+
+        monkeypatch.setattr(trust, "_verified_dispatch_workspace", swap_after_verification)
+        target = destination.with_name("dispatch-moved") / "node_modules" / "package" / "index.js"
+    if case == "swapped-entry":
+        replacement = workspace.parent / "replacement"
+        replacement.write_text("other", encoding="utf-8")
+        replacement.chmod(0o600)
+        status = trust._entry_status
+
+        def swap_after_status(name, dir_fd):
+            info = status(name, dir_fd)
+            if name == "index.js":
+                os.replace(replacement, target)
+            return info
+
+        monkeypatch.setattr(trust, "_entry_status", swap_after_status)
+
+    unlistable = destination / "build-cache"
+    if case == "unlistable-folder":
+        unlistable.mkdir()
+        (unlistable / "artifact").write_text("built", encoding="utf-8")
+        unlistable.chmod(0o300)
+
+    payload = _restore_payload(destination, repo, inode_offset=int(case == "changed-inode"))
+    try:
+        assert run(payload=payload) == (1, {"ok": False, "error": "agent_config_refused"})
+    finally:
+        if unlistable.exists():
+            unlistable.chmod(0o700)
+    if case != "unlistable-folder":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+@pytest.mark.invariant
+def test_restore_group_access_decides_hard_links_on_the_opened_file(helper, monkeypatch):
+    """A second name added after the status read must still leave the file alone."""
+    run, workspace, _, _ = helper
+    repo, destination, _ = _private_dispatch_worktree(workspace.parent)
+    target = destination / "node_modules" / "package" / "index.js"
+    before = target.stat()
+    fstat, chown, chmod = os.fstat, os.chown, os.chmod
+    touched = []
+
+    def linked_on_open(fd):
+        info = fstat(fd)
+        if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            return info
+        fields = list(info[:10])
+        fields[stat.ST_NLINK] = 2
+        return os.stat_result(fields)
+
+    def recording(call):
+        def change(path, *args, **kwargs):
+            if os.stat(path).st_ino == before.st_ino:
+                touched.append(call.__name__)
+            return call(path, *args, **kwargs)
+        return change
+
+    monkeypatch.setattr(trust.os, "fstat", linked_on_open)
+    monkeypatch.setattr(trust.os, "chown", recording(chown))
+    monkeypatch.setattr(trust.os, "chmod", recording(chmod))
+
+    assert run(payload=_restore_payload(destination, repo)) == (0, {"ok": True, "changed": True})
+    assert touched == []
+    assert (stat.S_IMODE(target.stat().st_mode), target.stat().st_gid) == (0o600, before.st_gid)
+    assert stat.S_IMODE((destination / "node_modules").stat().st_mode) == 0o2770
+
+
+@pytest.mark.invariant
+def test_restore_group_access_leaves_entries_owned_by_another_user(helper, monkeypatch):
+    run, workspace, _, _ = helper
+    repo, destination, _ = _private_dispatch_worktree(workspace.parent)
+    monkeypatch.setattr(trust, "_entry_owner", lambda: os.geteuid() + 1)
+
+    assert run(payload=_restore_payload(destination, repo)) == (0, {"ok": True, "changed": False})
+    assert stat.S_IMODE((destination / "node_modules" / "package" / "index.js").stat().st_mode) == 0o600
+    assert stat.S_IMODE((destination / "node_modules").stat().st_mode) == 0o700
 
 
 @pytest.mark.invariant
