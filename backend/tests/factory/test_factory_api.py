@@ -8,7 +8,9 @@ import pytest
 from sqlalchemy import select, update
 
 from app.database import Base
-from app.models.database import AgentTeamPreset, AgentTeamSlot, Campaign, FactoryContextKey, GithubWorkItem, TeamGithubScope
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, Campaign, FactoryContextKey, GithubWorkItem, GithubWorkspace, TeamGithubScope,
+)
 from app.models import factory_schemas as wire
 from app.services import factory_projection_service as projection
 from app.services import shared_read_cache as cache_module
@@ -204,6 +206,69 @@ async def test_work_projects_safe_verification_and_merge_waits(
     listing = await get_ok(factory_client, "work-items", scope_id=scope_id, issue_number=issue_number)
     row = next(row for row in listing["items"] if row["item"]["id"] == item_id)
     assert row["waiting"] == expected
+    assert PRIVATE not in json.dumps(detail) and PRIVATE not in json.dumps(listing)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("pool", "pending_reason", "workspace_reason", "paused", "expected"), [
+    (("disabled", "disabled"), "queued_no_workspace", "no_free_workspace", False, (2, 0)),
+    (("leased", "leased"), "queued_no_workspace", "no_free_workspace", False, (0, 2)),
+    (("disabled", "leased", "leased"), "queued_no_workspace", None, False, (1, 2)),
+    (("disabled", "leased", "free"), "queued_no_workspace", "no_free_workspace", False, None),
+    (("disabled", "leased"), "queued_slot_busy", "no_free_workspace", False, None),
+    (("disabled", "leased"), "queued_no_workspace", "workspace_missing", False, None),
+    (("disabled", "leased"), "queued_no_workspace", "no_free_workspace", True, None),
+    ((), "queued_no_workspace", "no_free_workspace", False, None),
+])
+async def test_work_projects_scope_workspace_wait_in_list_and_detail(
+    factory_client, factory_store, pool, pending_reason, workspace_reason, paused, expected,
+):
+    item_id = factory_store.ids.by_status["pending"]
+    async with factory_store.maker() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        item.pending_reason = pending_reason
+        item.workspace_wait_reason = workspace_reason
+        scope_id, issue_number = item.scope_id, item.issue_number
+        scope = await db.get(TeamGithubScope, scope_id)
+        team = await db.get(AgentTeamPreset, scope.preset_id)
+        team.dispatch_paused = paused
+        for index, state in enumerate(pool):
+            lease = None
+            if state == "leased":
+                holder = GithubWorkItem(
+                    scope_id=scope_id, issue_number=1000 + index, issue_title="Workspace holder",
+                    issue_url="https://example.test/holder", github_updated_at=datetime.utcnow(),
+                    dispatch_status="dispatched",
+                )
+                db.add(holder)
+                await db.flush()
+                lease = holder.id
+            db.add(GithubWorkspace(
+                scope_id=scope_id, path=f"/private/{PRIVATE}-{index}",
+                enabled=state != "disabled", leased_item_id=lease,
+                lease_token=PRIVATE if lease else None,
+            ))
+        foreign_scope = next(value for value in factory_store.ids.scopes if value != scope_id)
+        db.add_all([
+            GithubWorkspace(scope_id=foreign_scope, path=f"/private/{PRIVATE}-other"),
+            GithubWorkspace(scope_id=scope_id, path=f"/private/{PRIVATE}-primary", kind="primary"),
+            GithubWorkspace(scope_id=scope_id, path=f"/private/{PRIVATE}-manual", dispatchable=False),
+        ])
+        await db.commit()
+
+    if expected is None:
+        waiting = {"actor": "unknown", "reason_code": "work_queued", "summary": "Waiting for dispatch."}
+    else:
+        disabled, leased = expected
+        waiting = {
+            "actor": "unknown",
+            "reason_code": "queued_no_workspace",
+            "summary": f"No dispatch workspace is available. The pool has {disabled} disabled and {leased} leased.",
+        }
+    detail = await get_ok(factory_client, f"work-items/{item_id}")
+    listing = await get_ok(factory_client, "work-items", scope_id=scope_id, issue_number=issue_number)
+    assert detail["work_item"]["waiting"] == waiting
+    assert [row["waiting"] for row in listing["items"]] == [waiting]
     assert PRIVATE not in json.dumps(detail) and PRIVATE not in json.dumps(listing)
 
 

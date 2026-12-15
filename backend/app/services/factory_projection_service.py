@@ -34,6 +34,7 @@ from app.services.github_plan_refusal_service import current_plan_refusal_id
 from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
 from app.services.github_work_item_disposition_service import disposition_condition
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
+from app.services.github_workspace_readiness import work_item_workspace_wait_reason
 from app.services.providers import get_providers
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
@@ -424,7 +425,8 @@ def _verification_wait(item, legacy, *, auto_merge):
     return "human", "human_review"
 
 
-def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, auto_merge=False):
+def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, auto_merge=False,
+            workspace_wait_counts: tuple[int, int] | None = None):
     status = item.dispatch_status
     if display_state is not None:
         if display_state.kind == "split" and display_state.ready_to_end:
@@ -447,6 +449,13 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
     elif legacy.pending_approval_status == "pending":
         actor, code = "leader", "approval_pending"
     elif status == "pending":
+        if workspace_wait_counts is not None and legacy.workspace_wait_reason == "no_free_workspace":
+            disabled, leased = workspace_wait_counts
+            return wire.WaitingActor(
+                actor="unknown",
+                reason_code="queued_no_workspace",
+                summary=f"No dispatch workspace is available. The pool has {disabled} disabled and {leased} leased.",
+            )
         actor, code = "unknown", "work_queued"
     elif status in ("verifying", "ready_for_review"):
         actor, code = _verification_wait(item, legacy, auto_merge=auto_merge)
@@ -497,6 +506,30 @@ async def _owner_queue_positions(db, slot_ids):
             for position, row in enumerate(sorted(queue, key=dispatch_order_key), 1)}
 
 
+async def _workspace_wait_counts(db: AsyncSession, scope_ids: set[int]) -> dict[int, tuple[int, int]]:
+    if not scope_ids:
+        return {}
+    workspace = GithubWorkspace
+    available = func.count(case((
+        workspace.enabled.is_(True) & workspace.leased_item_id.is_(None), 1,
+    )))
+    rows = await db.execute(
+        select(
+            workspace.scope_id,
+            func.count(case((workspace.enabled.is_(False), 1))),
+            func.count(case((workspace.enabled.is_(True) & workspace.leased_item_id.is_not(None), 1))),
+        )
+        .where(
+            workspace.scope_id.in_(scope_ids),
+            workspace.kind != "primary",
+            workspace.dispatchable.is_(True),
+        )
+        .group_by(workspace.scope_id)
+        .having(available == 0)
+    )
+    return {scope_id: (disabled, leased) for scope_id, disabled, leased in rows}
+
+
 async def work_projections(db, rows, now, owner_positions=None):
     from app.services.agent_status_service import agent_status_service
     if not rows:
@@ -537,6 +570,18 @@ async def work_projections(db, rows, now, owner_positions=None):
     providers = {p.id: p.display_name for p in get_providers()}
     result = []
     hold, recovery_attempt = stopped_attempt_policy(hold_code())
+    workspace_wait_scopes = {
+        scope.id: (scope, team) for item, scope, team in rows
+        if hold is None and authority[item.id].display_state is None
+        and work_item_workspace_wait_reason(item) == "no_free_workspace"
+    }
+    workspace_waits = {}
+    if workspace_wait_scopes:
+        runtime = observe_runtime()
+        workspace_waits = await _workspace_wait_counts(db, {
+            scope_id for scope_id, (scope, team) in workspace_wait_scopes.items()
+            if intake(scope, team, runtime).state == "eligible"
+        })
     routing_time = naive_utc(utc_now())
     for item, scope, team in rows:
         auth = authority[item.id]
@@ -600,7 +645,8 @@ async def work_projections(db, rows, now, owner_positions=None):
             approver=wire.ApproverReference(slot_id=leader_slot.id, member_id=leader_member.id if leader_member else None,
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
             waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state,
-                            auto_merge=scope.merge_policy == "auto"),
+                            auto_merge=scope.merge_policy == "auto",
+                            workspace_wait_counts=workspace_waits.get(scope.id)),
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
                                   max_approval_rounds=scope.max_approval_rounds, continuation_enabled=scope.continuation_enabled),
