@@ -495,6 +495,61 @@ class GithubWorkspaceService:
                 f"origin push URL does not match https://github.com/{expected_path}.git"
             )
 
+    async def prepare_supervisor_checkout(self, scope: TeamGithubScope, actor_id: int) -> pathlib.Path:
+        """Create or safely reuse the actor's checkout with the factory Git identity."""
+        if type(actor_id) is not int or actor_id < 1:
+            raise ValueError("A positive Supervisor actor ID is required")
+        repo = pathlib.Path(scope.repo_path).resolve()
+        root = repo.parent / "supervisors"
+        checkout = root / str(actor_id)
+        branch = f"supervisor/{actor_id}"
+        mismatch = GithubWorkspaceError(
+            "Supervisor checkout does not match the repository scope", "supervisor_checkout_mismatch",
+        )
+
+        async def matches_origin(path: pathlib.Path) -> bool:
+            expected = f"{scope.repo_owner}/{scope.repo_name}".casefold()
+            for flags in ([], ["--push"]):
+                code, output = await self._runner(["-C", str(path), "remote", "get-url", *flags, "--all", "origin"])
+                match = re.fullmatch(
+                    r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                    r"([a-z0-9_.-]+/[a-z0-9_.-]+)", output.strip(), re.IGNORECASE,
+                )
+                if code or match is None or match[1].casefold().removesuffix(".git") != expected:
+                    return False
+            return True
+
+        if root.is_symlink() or checkout.is_symlink():
+            raise mismatch
+        source = await self._probe_identity(str(repo))
+        if source is None or source[2] != str(repo) or not await matches_origin(repo):
+            raise mismatch
+        if not checkout.exists():
+            root.mkdir(exist_ok=True)
+            branch_exists, _ = await self._runner(
+                ["-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]
+            )
+            options = [str(checkout), branch] if branch_exists == 0 else [
+                "-b", branch, str(checkout), scope.base_ref,
+            ]
+            code, _ = await self._runner([
+                "-C", str(repo), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                "worktree", "add", *options,
+            ])
+            if code:
+                raise GithubWorkspaceError("Supervisor checkout could not be created", "supervisor_checkout_failed")
+        identity = await self._probe_identity(str(checkout))
+        if (identity is None or identity[0] == identity[1] or identity[1] != source[1]
+                or identity[2] != str(checkout) or not await matches_origin(checkout)):
+            raise mismatch
+        branch_code, actual = await self._runner(["-C", str(checkout), "symbolic-ref", "--short", "HEAD"])
+        helper_code, helpers = await self._runner(
+            ["-C", str(checkout), "config", "--get-regexp", r"^credential(\..*)?\.helper$"]
+        )
+        if branch_code or actual.strip() != branch or helper_code not in (0, 1) or "git_credential_helper.py" in helpers:
+            raise mismatch
+        return checkout
+
     async def resolve_attempt_base_ref(
         self,
         scope: TeamGithubScope,

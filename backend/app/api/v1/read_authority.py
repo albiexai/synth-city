@@ -96,6 +96,8 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/providers",
         "/providers/{provider_id}/operations",
         "/status",
+        "/supervisor-sessions",
+        "/supervisor-sessions/{session_id}",
         "/users",
     ),
     "admin": (
