@@ -1,4 +1,5 @@
 """Install Agent Mail integration into supported local agent CLIs."""
+import asyncio
 import json
 import os
 import logging
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 hook_service = HookService()
 mcp_service = MCPService()
+_supervisor_install_lock = asyncio.Lock()
 
 MCP_SERVER_NAME = "albiex-synth-city-mail"
 POST_TOOL_USE_MATCHER = "Edit|Write|MultiEdit|NotebookEdit"
@@ -1254,6 +1256,45 @@ def _require_upgrade_complete(provider: str) -> None:
         raise ValueError("Provider upgrade must be resolved before changing this setup")
 
 
+async def _add_claude_mail_mcp(base_url: str | None) -> None:
+    await mcp_service.add_server(
+        MCPServerCreate(
+            name=MCP_SERVER_NAME, type="stdio", scope="user", command=sys.executable,
+            args=[shim_path()], env={"SYNTH_CITY_URL": _url(base_url), "SYNTH_CITY_PROVIDER": "claude-code"},
+        )
+    )
+
+
+def _add_codex_mail_mcp(executor, base_url: str | None) -> None:
+    args = [
+        "add", "--env", f"SYNTH_CITY_URL={_url(base_url)}", "--env", "SYNTH_CITY_PROVIDER=codex-cli",
+        MCP_SERVER_NAME, "--", sys.executable, shim_path(),
+    ]
+    result = executor.execute("mcp", args, timeout=30)
+    if result.exit_code != 0:
+        raise ValueError(f"codex mcp add failed: {(result.stderr or '')[:300]}")
+
+
+async def ensure_supervisor_mail(provider: str) -> None:
+    """Install the provider's shared stdio shim. The pane selects actor mode at runtime."""
+    async with _supervisor_install_lock:
+        if provider == "claude-code":
+            if await mcp_service.get_server(MCP_SERVER_NAME, "user") is None:
+                _require_upgrade_complete(provider)
+                await _backup_before_mutation(None, "user")
+                await _add_claude_mail_mcp(None)
+        elif provider == "codex-cli":
+            if not await asyncio.to_thread(codex_mcp_installed):
+                _require_upgrade_complete(provider)
+                executor = _codex_executor()
+                if executor is None:
+                    raise ValueError("Codex CLI is not available on this machine")
+                await _backup_before_mutation(None, "codex")
+                await asyncio.to_thread(_add_codex_mail_mcp, executor, None)
+        else:
+            raise ValueError("Unsupported Supervisor provider")
+
+
 async def apply_claude_code_install(db: AsyncSession | None, base_url: str | None = None) -> AgentMailInstallStatus:
     _require_upgrade_complete("claude-code")
     await _backup_before_mutation(db, "user")
@@ -1279,19 +1320,7 @@ async def apply_claude_code_install(db: AsyncSession | None, base_url: str | Non
         await mcp_service.remove_server(MCP_SERVER_NAME, "user", config_origin="global")
         installed = False
     if not installed:
-        await mcp_service.add_server(
-            MCPServerCreate(
-                name=MCP_SERVER_NAME,
-                type="stdio",
-                scope="user",
-                command=sys.executable,
-                args=[shim_path()],
-                env={
-                    "SYNTH_CITY_URL": _url(base_url),
-                    "SYNTH_CITY_PROVIDER": "claude-code",
-                },
-            )
-        )
+        await _add_claude_mail_mcp(base_url)
     return await get_install_status()
 
 
@@ -1319,20 +1348,7 @@ async def apply_codex_install(db: AsyncSession | None, base_url: str | None = No
             raise ValueError(f"codex mcp remove failed: {(result.stderr or '')[:300]}")
         installed = False
     if not installed:
-        args = [
-            "add",
-            "--env",
-            f"SYNTH_CITY_URL={_url(base_url)}",
-            "--env",
-            "SYNTH_CITY_PROVIDER=codex-cli",
-            MCP_SERVER_NAME,
-            "--",
-            sys.executable,
-            shim_path(),
-        ]
-        result = executor.execute("mcp", args, timeout=30)
-        if result.exit_code != 0:
-            raise ValueError(f"codex mcp add failed: {(result.stderr or '')[:300]}")
+        _add_codex_mail_mcp(executor, base_url)
     doc = _load_codex_hooks_doc()
     _prune_codex_mail_hooks(doc)
     hooks = doc.setdefault("hooks", {})

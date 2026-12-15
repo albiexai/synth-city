@@ -66,13 +66,15 @@ async def env(tmp_path, monkeypatch, signin_config):
         await db.commit()
     spawner = FakeSpawner()
     checkout = AsyncMock(return_value=tmp_path)
+    install_mail = AsyncMock()
     monkeypatch.setattr(service, "uses_agent_config", lambda provider: False)
+    monkeypatch.setattr(service, "ensure_supervisor_mail", install_mail)
     monkeypatch.setattr(service.github_workspace_service, "prepare_supervisor_checkout", checkout)
     monkeypatch.setattr(service, "read_proc_stat", lambda pid: (1, "2222") if pid == 123 else None)
     yield SimpleNamespace(
         sessions=sessions, principal=Principal(1, "member", "session", "api"),
         payload=service.SupervisorLaunch(preset_id=1, scope_id=1, provider="codex-cli"),
-        spawner=spawner, checkout=checkout, path=tmp_path,
+        spawner=spawner, checkout=checkout, path=tmp_path, install_mail=install_mail,
     )
     await engine.dispose()
 
@@ -94,6 +96,19 @@ async def _owned_binding(env, *, owner=1, source="team", checked=None, via="toke
         team.supervisor_checkin_via = via
         await db.commit()
         return actor.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_launch_prepares_mail_before_starting_the_supervisor(env, provider):
+    def install_before_spawning(_):
+        assert not env.spawner.calls
+
+    env.install_mail.side_effect = install_before_spawning
+    await _launch(env, payload=env.payload.model_copy(update={"provider": provider}))
+    env.install_mail.assert_awaited_once_with(provider)
+    [(_, _, spawn_options)] = env.spawner.calls
+    assert set(spawn_options["extra_env"]) == {"SYNTH_CITY_SUPERVISOR_SESSION_ID"}
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, SessionTransaction
 from app import database
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
 from app.services import access_revocation
+from app.services.agent_mail_install_service import ensure_supervisor_mail
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.agent_bridge import spawn
@@ -283,7 +284,8 @@ async def launch(
             trust_prepared = await asyncio.to_thread(
                 prepare_workspace_trust_via_helper, record.provider, str(checkout),
             )
-        # Recheck the launch authority after checkout and trust setup.
+        await ensure_supervisor_mail(record.provider)
+        # Recheck launch authority after the provider and checkout are prepared.
         await serialize_policy_write(db)
         await db.refresh(record)
         if record.state != "starting" or record.ended_at is not None:
