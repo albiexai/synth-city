@@ -35,7 +35,7 @@ type CampaignSource struct {
 // Campaign is one campaign of the list. TeamName is empty for a retired team.
 // Status is "active", "finishing", "finished", or "unknown" for a future status.
 type Campaign struct {
-	ID                 int64
+	ID, TeamID         int64
 	TeamName, Selector string
 	Status             string
 	StartedAt          time.Time
@@ -96,6 +96,10 @@ func (c *Client) CampaignList(ctx context.Context, q CampaignQuery) (CampaignPag
 		total := count(data["total"])
 		counts := asObject(data["counts"])
 		live, finished := count(counts["live"]), count(counts["finished"])
+		// An empty team page must not hide a reported live campaign.
+		if q.Team != 0 && !q.Finished && total != live {
+			reject()
+		}
 		hasMore, ok := data["has_more"].(bool)
 		cursor, hasCursor := optionalString(data["next_cursor"])
 		if !ok || total < len(rows) || hasMore != hasCursor || (hasMore && (cursor == "" || len(rows) == 0)) {
@@ -122,7 +126,7 @@ func decodeCampaignRow(row map[string]any) Campaign {
 	if row["team"] != nil {
 		team := asObject(row["team"])
 		if team["id"] != nil {
-			positiveID(team["id"])
+			c.TeamID = positiveID(team["id"])
 		}
 		c.TeamName = Plain(requiredString(team["name"]))
 	}

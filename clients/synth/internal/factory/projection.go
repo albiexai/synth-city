@@ -3,7 +3,9 @@ package factory
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
+	"strconv"
 
 	"synth.local/client/internal/githubissue"
 )
@@ -95,10 +97,18 @@ func (e envelope) validate() error {
 	return nil
 }
 
-func decodePage(raw json.RawMessage, sort string) (Page, error) {
+func decodePage(raw json.RawMessage, params url.Values) (Page, error) {
 	var r struct {
 		envelope
-		Filters    struct{ Sort string }
+		Filters struct {
+			Sort     string
+			Team     int64 `json:"team_id"`
+			Campaign int64 `json:"campaign_id"`
+		}
+		Campaign struct {
+			ID       int64
+			Selector string
+		}
 		Total      *int
 		Counts     map[string]*int
 		HasMore    *bool   `json:"has_more"`
@@ -111,13 +121,22 @@ func decodePage(raw json.RawMessage, sort string) (Page, error) {
 	if err := r.validate(); err != nil {
 		return Page{}, err
 	}
-	if sort != "" && r.Filters.Sort != sort {
+	if sort := params.Get("sort"); sort != "" && r.Filters.Sort != sort {
 		return Page{}, ErrSortUnsupported
 	}
 	if r.Total == nil || *r.Total < len(r.Items) || r.Items == nil || r.HasMore == nil || *r.HasMore != (r.NextCursor != nil && *r.NextCursor != "") {
 		return Page{}, fmt.Errorf("%w: invalid list envelope", ErrSchema)
 	}
 	page := Page{Raw: raw, Total: *r.Total, Items: make([]Work, len(r.Items)), Counts: make(map[string]int, len(r.Counts))}
+	if id := params.Get("campaign_id"); id != "" {
+		// Older controllers can silently ignore a filter.
+		team := params.Get("team_id")
+		page.CampaignSelector = Plain(r.Campaign.Selector)
+		if id != strconv.FormatInt(r.Campaign.ID, 10) || r.Filters.Campaign != r.Campaign.ID ||
+			(team != "" && team != strconv.FormatInt(r.Filters.Team, 10)) || page.CampaignSelector == "" {
+			return Page{}, fmt.Errorf("%w: unconfirmed campaign filter", ErrSchema)
+		}
+	}
 	for key, n := range r.Counts {
 		if n == nil || *n < 0 {
 			return Page{}, fmt.Errorf("%w: invalid count", ErrSchema)
@@ -141,6 +160,9 @@ func decodePage(raw json.RawMessage, sort string) (Page, error) {
 		w, err := entry.work()
 		if err != nil {
 			return Page{}, err
+		}
+		if page.CampaignSelector != "" && r.Filters.Team != 0 && w.TeamID != r.Filters.Team {
+			return Page{}, fmt.Errorf("%w: work outside selected team", ErrSchema)
 		}
 		if _, ok := seen[w.ID]; ok {
 			return Page{}, fmt.Errorf("%w: duplicate work ID", ErrSchema)

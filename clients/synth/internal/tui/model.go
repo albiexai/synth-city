@@ -34,7 +34,7 @@ type screen struct {
 	SortUnsupported                        bool
 	HasNext, HasPrev                       bool
 	CanRecall                              bool
-	TeamLabel                              string
+	TeamLabel, BoardScope                  string
 	Host                                   string
 	picker                                 *teamPicker
 	issue                                  *issueReader
@@ -72,6 +72,7 @@ const (
 
 type result struct {
 	resource resource
+	campaign int64
 	ticket   uint64
 	page     factory.Page
 	work     factory.Work
@@ -125,6 +126,7 @@ type model struct {
 	client               reader
 	interval             time.Duration
 	query                factory.Query
+	allTime              bool
 	follow, frozen, help bool
 	feedHidden           bool
 	picker               *teamPicker
@@ -197,11 +199,11 @@ func (m *model) start(k resource) tea.Cmd {
 	r.ticket++
 	ticket, client := r.ticket, m.client
 	if k == board {
-		q := m.query
+		q, allTime := m.query, m.allTime
 		return func() tea.Msg {
-			p, err := client.List(ctx, q)
-			p.Raw = nil // machine output is not part of the TUI snapshot
-			return result{resource: k, ticket: ticket, page: p, err: err}
+			msg := readBoard(ctx, client, q, allTime)
+			msg.resource, msg.ticket = k, ticket
+			return msg
 		}
 	}
 	id := m.inspect.id
@@ -300,6 +302,11 @@ func (m *model) apply(msg result, now time.Time) {
 			}
 		}
 		if msg.resource == board {
+			if msg.campaign != m.query.Campaign {
+				m.clearBoardHistory()
+				m.query.Campaign = msg.campaign
+				baseline = true
+			}
 			m.acceptPage(msg.page, now, !baseline)
 		} else {
 			if !baseline && observing && m.inspect.observing {
@@ -471,6 +478,11 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		return m.pickAgent()
 	case "/":
 		if m.inspect == nil {
+			if m.query.Team != 0 && !m.allTime && m.page.Counts == nil &&
+				(m.frozen || m.reads[board].cancel != nil || m.reads[board].err != nil) {
+				m.notice("Wait for campaign scope or press w for all time", now)
+				return nil
+			}
 			m.search = &issueSearch{}
 		}
 	case "v":
@@ -513,6 +525,10 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	case "t":
 		if m.inspect == nil {
 			return m.pickTeam(false)
+		}
+	case "w":
+		if m.inspect == nil && m.query.Team != 0 {
+			return m.switchScope(!m.allTime)
 		}
 	case "up", "k":
 		m.move(-1, now)
@@ -819,6 +835,7 @@ func (m *model) screen(now time.Time) screen {
 			name = m.page.Items[0].Team
 		}
 		s.TeamLabel = teamLabel(factory.Team{ID: m.query.Team, Name: name})
+		s.BoardScope = m.boardScope()
 	}
 	if m.inspect != nil {
 		s.Selected, s.DetailScroll = m.inspect.id, m.inspect.scroll

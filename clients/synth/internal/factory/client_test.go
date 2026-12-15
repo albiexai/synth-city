@@ -79,6 +79,52 @@ func TestReadWork(t *testing.T) {
 	}
 }
 
+func TestCampaignWorkRequiresConfirmedScope(t *testing.T) {
+	list := fixture(t, "active")
+	for _, tc := range []struct {
+		name                   string
+		team, filter, campaign int
+	}{
+		{"confirmed", 2, 19, 19},
+		{"filter ignored", 2, 0, 0},
+		{"wrong campaign", 2, 19, 33},
+		{"wrong team", 3, 19, 19},
+		{"wrong filter", 2, 33, 19},
+		{"wrong row team", 2, 19, 19},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data wire
+			if err := json.Unmarshal(list, &data); err != nil {
+				t.Fatal(err)
+			}
+			data["filters"] = wire{"team_id": tc.team, "campaign_id": tc.filter, "category": "active", "sort": "status"}
+			if tc.campaign != 0 {
+				data["campaign"] = wire{"id": tc.campaign, "selector": "milestone:April"}
+			}
+			if tc.name == "wrong row team" {
+				row := data["items"].([]any)[0].(map[string]any)
+				row["team"] = wire{"id": 3, "name": "Other team"}
+			}
+			c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if r.URL.Path != workPath || r.Method != http.MethodGet || q.Get("campaign_id") != "19" ||
+					q.Get("team_id") != "2" || q.Get("category") != "active" || q.Get("sort") != "status" || q.Get("cursor") != "more" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+				json.NewEncoder(w).Encode(data)
+			})
+			got, err := c.List(t.Context(), Query{Team: 2, Campaign: 19, Category: "active", Sort: "status", Cursor: "more"})
+			if tc.name == "confirmed" {
+				if err != nil || got.CampaignSelector != "milestone:April" || got.Total != 24 || got.Counts["active"] != 24 {
+					t.Fatalf("campaign totals: %d %v %v", got.Total, got.Counts, err)
+				}
+			} else if !errors.Is(err, ErrSchema) || got.Counts != nil {
+				t.Fatalf("accepted unconfirmed counts: %v %v", got.Counts, err)
+			}
+		})
+	}
+}
+
 func issueRow(id, number int64, repo string) string {
 	return fmt.Sprintf(`{
 		"item":{"id":%d,"issue_number":%d,"issue_title":"Issue","dispatch_status":"running"},
@@ -265,7 +311,7 @@ func TestRejectMalformedObservations(t *testing.T) {
 	list := fixture(t, "active")
 	for name, body := range map[string][]byte{"schema": bytes.Replace(list, []byte(`"schema_version": 1`), []byte(`"schema_version": 2`), 1), "shape": []byte(`{"schema_version":1,"items":null}`), "missing title": bytes.Replace(list, []byte(`"issue_title"`), []byte(`"wrong_title"`), 1), "trailing": append(bytes.Clone(list), 'x')} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := decodePage(body, ""); !errors.Is(err, ErrSchema) {
+			if _, err := decodePage(body, nil); !errors.Is(err, ErrSchema) {
 				t.Errorf("got %v", err)
 			}
 		})
