@@ -140,6 +140,27 @@ async def test_without_the_observer_the_item_stays_dispatched(db, monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["stopped", "plain"])
+async def test_poll_observes_superseded_revision_when_pr_number_is_expired(db, monkeypatch, shape):
+    case = await superseded_case(db, shape=shape, policy="human")
+    select_superseded_revision = service._superseded_revision
+
+    async def expire_pr_number_after_selection(session, item):
+        revision = await select_superseded_revision(session, item)
+        if revision is not None:
+            session.expire(item, ["pr_number"])
+        return revision
+
+    monkeypatch.setattr(service, "_superseded_revision", expire_pr_number_after_selection)
+    await case.tick()
+
+    assert case.item.dispatch_status == "ready_for_review"
+    assert case.item.last_verified_sha == HEAD
+    assert (case.revision.status, case.revision.completed_at) == ("superseded", ENDED_AT)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_the_human_policy_promotes_to_ready_for_review_and_never_merges(db, monkeypatch):
     notify = AsyncMock()
     monkeypatch.setattr(service, "_notify_code_pr_ready_for_review", notify)
