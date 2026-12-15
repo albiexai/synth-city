@@ -191,8 +191,7 @@ async def update_user(user_id: PathId, payload: UserUpdate, principal: UserPrinc
 @router.delete("/users/{user_id}", status_code=204)
 async def remove_user(user_id: PathId, principal: UserPrincipal, db: Database):
     await _apply(users.remove_user(db, principal, user_id))
-    await db.commit()
-    await supervisor_sessions.stop_owned_sessions(db, user_id)
+    supervisor_sessions.stop_owned_sessions_after_commit(db, user_id)
 
 
 @router.get("/agent-teams/presets/{preset_id}/directors", response_model=DirectorsRead)

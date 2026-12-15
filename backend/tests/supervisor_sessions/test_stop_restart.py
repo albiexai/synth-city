@@ -1,15 +1,17 @@
 """Supervisor lifecycle decisions with synthetic process and harness boundaries."""
 
+import asyncio
 from datetime import datetime
 import re
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import select
 
+from app import database
 from app.database import get_db
 from app.main import app
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector
@@ -203,16 +205,24 @@ async def test_removal_commits_before_stopping_owned_supervisor(env, monkeypatch
     if not verified:
         probe.boot = "other-boot"
     original_stop = service.stop_owned_sessions
+    cleanup_finished = asyncio.Event()
+    cleanup_errors = []
 
     async def stop_after_commit(db, user_id):
-        async with env.sessions() as observer:
-            assert (await observer.get(FactoryUser, user_id)).removed_at is not None
-        await original_stop(db, user_id, probe=probe, spawner=env.spawner)
+        try:
+            async with env.sessions() as observer:
+                assert (await observer.get(FactoryUser, user_id)).removed_at is not None
+            await original_stop(db, user_id, probe=probe, spawner=env.spawner)
+        except Exception as exc:
+            cleanup_errors.append(exc)
+        finally:
+            cleanup_finished.set()
 
     async def fixture_db():
-        async with env.sessions() as db:
+        async with env.sessions.begin() as db:
             yield db
 
+    monkeypatch.setattr(database, "AsyncSessionLocal", env.sessions)
     monkeypatch.setattr(service, "stop_owned_sessions", stop_after_commit)
     monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
     async with env.sessions() as db:
@@ -222,6 +232,8 @@ async def test_removal_commits_before_stopping_owned_supervisor(env, monkeypatch
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.delete("/api/v1/users/1", headers={"X-Synth-City-User-Session": admin})
         assert response.status_code == 204
+    await asyncio.wait_for(cleanup_finished.wait(), timeout=5)
+    assert not cleanup_errors
     async with env.sessions() as db:
         removed = await db.get(SupervisorSession, row.id)
         assert removed.state == ("stopped" if verified else "lost")
@@ -240,7 +252,6 @@ async def test_guard_dependency_stops_before_fake_process_boundary(env, monkeypa
     async with env.sessions() as db:
         if guard == "owner":
             from dataclasses import replace
-            from unittest.mock import AsyncMock
 
             principal = replace(env.principal, user_id=3)
             monkeypatch.setattr(service, "_owned_session", AsyncMock(return_value=await db.get(SupervisorSession, row.id)))
@@ -288,3 +299,16 @@ async def test_stopped_transition_depends_on_both_completion_guards(env, monkeyp
     async with env.sessions() as db:
         stopped = await service.stop(db, env.principal, row.id, probe=probe, spawner=env.spawner)
         assert stopped.state == "stopped", "Removing the guard must trip its stopping-state assertion"
+
+
+async def test_removal_cleanup_does_not_run_on_rollback_or_nested_commit(env, monkeypatch):
+    cleanup = AsyncMock()
+    monkeypatch.setattr(service, "_stop_committed_removal", cleanup)
+    async with env.sessions() as db:
+        async with db.begin_nested():
+            service.stop_owned_sessions_after_commit(db, env.principal.user_id)
+        await asyncio.sleep(0)
+        cleanup.assert_not_awaited()
+        await db.rollback()
+    await asyncio.sleep(0)
+    cleanup.assert_not_awaited()

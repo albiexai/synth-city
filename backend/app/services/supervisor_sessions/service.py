@@ -2,17 +2,20 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import re
 from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, SessionTransaction
 
-from app.models.database import AgentTeamPreset, AgentTeamSlot, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
+from app import database
+from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
 from app.services import access_revocation
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
@@ -31,6 +34,10 @@ from app.utils.peer_process import read_proc_stat
 
 from .store import active_for_actor
 from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
+
+logger = logging.getLogger(__name__)
+_PENDING_REMOVALS = "supervisor_sessions.pending_removals"
+_removal_tasks: set[asyncio.Task[None]] = set()
 
 
 class SupervisorLaunch(BaseModel):
@@ -491,6 +498,45 @@ async def mark_lost(
     record.verified_at = None
     access_revocation.recheck_after_commit(db)
     await audit_lifecycle(db, record, "lost", actor, reason)
+
+
+async def _stop_committed_removal(user_id: int) -> None:
+    try:
+        async with database.AsyncSessionLocal() as db:
+            user = await db.get(FactoryUser, user_id)
+            if user is not None and user.removed_at is not None:
+                await stop_owned_sessions(db, user_id)
+    except Exception as exc:
+        # Reconciliation can recover a committed removal after this task fails.
+        logger.warning("Supervisor cleanup after user removal failed (%s)", type(exc).__name__)
+
+
+def _after_removal_commit(session: Session) -> None:
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    pending = session.info[_PENDING_REMOVALS]
+    users = pending.pop(transaction, set())
+    if transaction is not None and transaction.parent is not None:
+        pending.setdefault(transaction.parent, set()).update(users)
+        return
+    for user_id in users:
+        task = asyncio.create_task(_stop_committed_removal(user_id))
+        _removal_tasks.add(task)
+        task.add_done_callback(_removal_tasks.discard)
+
+
+def _after_removal_transaction_end(session: Session, transaction: SessionTransaction) -> None:
+    session.info[_PENDING_REMOVALS].pop(transaction, None)
+
+
+def stop_owned_sessions_after_commit(db: AsyncSession, user_id: int) -> None:
+    """Let the caller own revocation's transaction, then use a fresh session to stop panes."""
+    session = db.sync_session
+    if _PENDING_REMOVALS not in session.info:
+        session.info[_PENDING_REMOVALS] = {}
+        event.listen(session, "after_commit", _after_removal_commit)
+        event.listen(session, "after_transaction_end", _after_removal_transaction_end)
+    transaction = session.get_nested_transaction() or session.get_transaction() or session.begin()
+    session.info[_PENDING_REMOVALS].setdefault(transaction, set()).add(user_id)
 
 
 async def stop_owned_sessions(
