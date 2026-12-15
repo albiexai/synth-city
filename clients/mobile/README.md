@@ -45,9 +45,25 @@ python3 -I tool/release_apk.py build
 
 The build checks both app version labels and the APK manifest against `VERSION`. A mismatch stops the build. The unsigned APK stays local. Do not distribute it.
 
-The Release workflow uses the accepted commit. A dry run skips signing and uploads no APK. The existing frontend review artifact remains available.
+### Sign and publish the Android release
 
-Only the signing step uses the Director's CI secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_STORE_PASSWORD`, `ANDROID_KEY_PASSWORD`). The keystore input uses single-line Base64. Missing inputs stop publication. The publication job verifies the signature, checksum and certificate fingerprint again before it creates the release.
+The Release workflow uses the accepted commit. A dry run skips signing and uploads no APK. The frontend review artifact remains available.
+
+Before publication, the Director sets the repository variable `ANDROID_SIGNING_CERT_SHA256` to the SHA-256 fingerprint of the trusted Android signing certificate.
+Use exactly 64 hexadecimal digits without separators or spaces. Uppercase and lowercase letters are valid.
+Obtain the fingerprint independently of the APK under review. Do not copy the APK file checksum into this variable.
+
+Only the signing step uses the Director's four signing secrets.
+
+- `ANDROID_KEYSTORE_BASE64` contains the keystore in single-line Base64.
+- `ANDROID_KEY_ALIAS` identifies the signing key.
+- `ANDROID_STORE_PASSWORD` unlocks the keystore.
+- `ANDROID_KEY_PASSWORD` unlocks the signing key.
+
+Missing signing inputs stop publication.
+The signing and publication jobs each compare the APK signer's certificate fingerprint with `ANDROID_SIGNING_CERT_SHA256`.
+If the variable is missing, malformed or different from the signer fingerprint, the workflow stops publication.
+The publication job also verifies the APK signature and checksum before it creates the release.
 
 ## Run on an Android emulator
 
