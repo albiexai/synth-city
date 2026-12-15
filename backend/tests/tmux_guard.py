@@ -5,6 +5,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,6 +31,28 @@ def _launcher(token: str) -> bool:
 def _env_value(env, name, default=None):
     value = next((value for key, value in env.items() if os.fsdecode(key) == name), default)
     return None if value is None else os.fsdecode(value)
+
+
+def _shell_script(arguments):
+    options = iter(arguments)
+    login = False
+    for arg in options:
+        if len(arg) < 2 or arg[0] not in "-+" or arg == "--":
+            break
+        if arg.startswith("--"):
+            if arg == "--login":
+                login = True
+            if arg in {"--init-file", "--rcfile"}:
+                next(options, None)
+            continue
+        if arg in {"-o", "+o", "-O", "+O"}:
+            next(options, None)
+            continue
+        if arg.startswith("-"):
+            login = login or "l" in arg[1:]
+            if "c" in arg[1:]:
+                return next(options, None), login
+    return None, login
 
 
 class TmuxGuard:
@@ -60,7 +83,7 @@ class TmuxGuard:
             output.write("tmux\n")
         raise RuntimeError(_MESSAGE)
 
-    def shell(self, command, env):
+    def shell(self, command, env, *, login=False):
         # The PATH trap handles normal shell lookup, even if the script ignores
         # its exit code. Refuse explicit executable paths before starting it.
         script = os.fsdecode(command)
@@ -69,7 +92,8 @@ class TmuxGuard:
         lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         path = _env_value(env, "PATH", os.defpath)
-        trap_first = path.split(os.pathsep, 1)[0] == str(self.bin_dir)
+        # A login shell can replace the inherited PATH before running the command.
+        trap_first = not login and path.split(os.pathsep, 1)[0] == str(self.bin_dir)
         for word in lexer:
             if _launcher(word) and ("/" in word or not trap_first):
                 self.refuse()
@@ -80,11 +104,10 @@ class TmuxGuard:
         environment = os.environ if env is None else env
 
         name = Path(command).name
-        if name in _SHELLS and "-c" in words:
-            position = words.index("-c") + 1
-            if position < len(words):
-                self.shell(words[position], environment)
-            return
+        if name in _SHELLS:
+            script, login = _shell_script(words[1:])
+            if script is not None:
+                self.shell(script, environment, login=login)
         if name in _WRAPPERS and any(_launcher(word) for word in words[1:]):
             self.refuse()
         if not _launcher(command):
@@ -117,18 +140,46 @@ def _audit(event, args):
 sys.addaudithook(_audit)
 
 
-@pytest.fixture(autouse=True)
-def isolate_host_tmux(tmp_path, monkeypatch):
+@contextmanager
+def _activate(guard, monkeypatch):
     global _active
-    guard = TmuxGuard(tmp_path / "host-tmux-guard")
+    previous = _active
     guard.install(monkeypatch)
     _active = guard
     try:
         yield guard
     finally:
-        _active = None
-        if guard.log.exists():
-            pytest.fail(_MESSAGE, pytrace=False)
+        _active = previous
+
+
+_suite_guard = pytest.StashKey[TmuxGuard]()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    stack = ExitStack()
+    config.add_cleanup(stack.close)
+    directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="sc-tmux-guard-"))
+    monkeypatch = stack.enter_context(pytest.MonkeyPatch.context())
+    config.stash[_suite_guard] = stack.enter_context(_activate(TmuxGuard(Path(directory)), monkeypatch))
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_sessionfinish(session):
+    result = yield
+    if session.config.stash[_suite_guard].log.exists():
+        print(f"\n{_MESSAGE}")
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    return result
+
+
+@pytest.fixture(autouse=True)
+def isolate_host_tmux(tmp_path_factory, monkeypatch):
+    guard = TmuxGuard(tmp_path_factory.mktemp("host-tmux-guard"))
+    with _activate(guard, monkeypatch):
+        yield guard
+    if guard.log.exists():
+        pytest.fail(_MESSAGE, pytrace=False)
 
 
 @pytest.fixture

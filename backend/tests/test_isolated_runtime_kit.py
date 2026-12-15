@@ -2431,16 +2431,21 @@ def test_stub_script_kit_controls_are_caught(tmp_path, monkeypatch, capsys, cont
     assert hashlib.sha256(real.read_bytes()).hexdigest() == before  # only the mutated copy changed
 
 
+@pytest.fixture
+def mocked_shell_env(isolate_host_tmux):
+    return {"PATH": f"{isolate_host_tmux.bin_dir}{os.pathsep}/usr/bin:/bin"}
+
+
 # V1 review 5901413154: the final digest check of capture must keep the verifier's status.
-# The kit's own capture_evidence and status publish block run verbatim against a temporary
-# root, with the real kit helper (stub-script-verify, publish, discard) and only the runtime
-# boundaries mocked; nothing starts and no namespace is entered.
-def _capture_harness(root: Path, case: str) -> subprocess.CompletedProcess:
+# Run capture and publication against a temporary root with the real kit helper.
+# The namespace double handles the pane lookup as well as the other runtime calls.
+def _capture_harness(root: Path, case: str, env: dict[str, str]) -> subprocess.CompletedProcess:
     script = KIT.read_text()
     reporters = "\n".join(line for line in script.splitlines()
                           if line.startswith(("refuse() {", "fail() {", "incomplete() {", "note() {")))
     kitpy_source = script[script.index("KITPY='\n"):script.index("\n'\nkitpy()") + 2]
     capture = script[script.index("capture_evidence() {"):script.index("\n}\n", script.index("capture_evidence() {")) + 3]
+    capture = capture.replace('in_ns "$ROOT/bin/tmux" list-panes', 'in_ns fixture-pane-list list-panes', 1)
     block_start = script.index("  local id att\n")
     block = script[block_start:script.index("\n}\n", block_start)]
     transition = {
@@ -2462,8 +2467,7 @@ def _capture_harness(root: Path, case: str) -> subprocess.CompletedProcess:
         "status_publish() {", block, "}",
         "status_publish",
     ])
-    return subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
-                          env={"PATH": "/usr/bin:/bin"})
+    return subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, env=env)
 
 
 def _capture_root(tmp_path, monkeypatch, case):
@@ -2482,9 +2486,9 @@ def _capture_root(tmp_path, monkeypatch, case):
 
 @pytest.mark.invariant
 @pytest.mark.parametrize("case", ["absent_to_invalid", "valid_to_tampered"])
-def test_stub_script_change_during_capture_publishes_nothing(tmp_path, monkeypatch, case):
+def test_stub_script_change_during_capture_publishes_nothing(tmp_path, monkeypatch, case, mocked_shell_env):
     root = _capture_root(tmp_path, monkeypatch, case)
-    result = _capture_harness(root, case)
+    result = _capture_harness(root, case, mocked_shell_env)
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert "the published evidence is unchanged" in result.stderr
     assert os.readlink(root / "evidence") == "evidence.d/" + "0" * 16
@@ -2493,13 +2497,13 @@ def test_stub_script_change_during_capture_publishes_nothing(tmp_path, monkeypat
 
 
 @pytest.mark.invariant
-def test_stub_script_capture_publishes_truthful_evidence(tmp_path_factory, monkeypatch):
+def test_stub_script_capture_publishes_truthful_evidence(tmp_path_factory, monkeypatch, mocked_shell_env):
     case_cases = ["absent", "valid"]
     for case in case_cases:
         tmp_path = tmp_path_factory.mktemp("case")
         with monkeypatch.context() as patch:
             root = _capture_root(tmp_path, patch, case)
-            result = _capture_harness(root, case)
+            result = _capture_harness(root, case, mocked_shell_env)
             assert result.returncode == 0, (result.stdout, result.stderr)
             published = root / "evidence"
             assert os.readlink(published) != "evidence.d/" + "0" * 16
@@ -2535,7 +2539,7 @@ def test_stub_script_final_check_keeps_the_verifier_status():
 
 
 @pytest.mark.invariant
-def test_stub_script_capture_status_control_is_caught(tmp_path, monkeypatch):
+def test_stub_script_capture_status_control_is_caught(tmp_path, monkeypatch, mocked_shell_env):
     # In-memory control: restoring the comparison that discards the verifier status is caught.
     import hashlib
     real = KIT
@@ -2548,7 +2552,7 @@ def test_stub_script_capture_status_control_is_caught(tmp_path, monkeypatch):
     work = tmp_path / "work"
     work.mkdir()
     with pytest.raises(AssertionError):
-        test_stub_script_change_during_capture_publishes_nothing(work, monkeypatch, "absent_to_invalid")
+        test_stub_script_change_during_capture_publishes_nothing(work, monkeypatch, "absent_to_invalid", mocked_shell_env)
     with pytest.raises(AssertionError):
         test_stub_script_final_check_keeps_the_verifier_status()
     assert hashlib.sha256(real.read_bytes()).hexdigest() == before
@@ -2760,7 +2764,7 @@ def test_model_crash_clear_removes_only_its_own_marker(tmp_path_factory):
             assert target.read_text() == "keep" and (state == "missing" or os.path.lexists(marker))
 
 
-def _relaunch_step(tmp_path, *, marker=True, gone=0, saved=(SAVED_SES, SAVED_SES), launch=0, registration=0, clear=0):
+def _relaunch_step(tmp_path, env, *, marker=True, gone=0, saved=(SAVED_SES, SAVED_SES), launch=0, registration=0, clear=0):
     """The kit's relaunch function with its runtime boundaries mocked; every call is logged in order."""
     root = tmp_path / "kit"
     (root / "state").mkdir(parents=True, exist_ok=True)
@@ -2787,21 +2791,21 @@ record_cli_pane() {{ call record_cli_pane; }}
 await_registration() {{ call await_registration; return {registration}; }}
 """
     program = "\n".join([reporters, mocks, function, "relaunch", "echo continued"])
-    result = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=10, env={"PATH": "/usr/bin:/bin"})
+    result = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=10, env=env)
     calls = log.read_text().split("\n")[:-1] if log.exists() else []
     return result, calls
 
 
 @pytest.mark.invariant
-def test_relaunch_consumes_the_marker_only_after_every_proof(tmp_path):
-    result, calls = _relaunch_step(tmp_path)
+def test_relaunch_consumes_the_marker_only_after_every_proof(tmp_path, mocked_shell_env):
+    result, calls = _relaunch_step(tmp_path, mocked_shell_env)
     assert result.returncode == 0 and "continued" in result.stdout, result.stderr
     assert calls == ["kitpy instance", "kitpy gone", "verify tmux", "verify backend", "load_env", "slot_session",
                      "relaunch_slot", "record_cli_pane", "await_registration", "slot_session", "kitpy crash-clear"]
 
 
 @pytest.mark.invariant
-def test_relaunch_stops_before_consuming_the_marker(tmp_path_factory):
+def test_relaunch_stops_before_consuming_the_marker(tmp_path_factory, mocked_shell_env):
     cases = [
         ("no_marker", 2, None),
         ("cli_running", 2, "kitpy gone"),
@@ -2816,7 +2820,7 @@ def test_relaunch_stops_before_consuming_the_marker(tmp_path_factory):
         kwargs = {"no_marker": {"marker": False}, "cli_running": {"gone": 1}, "no_saved": {"saved": ("",)},
                   "launch_failed": {"launch": 1}, "registration_failed": {"registration": 1},
                   "other_session": {"saved": (SAVED_SES, "ses_" + "Z" * 26)}, "clear_failed": {"clear": 1}}[case]
-        result, calls = _relaunch_step(tmp_path, **kwargs)
+        result, calls = _relaunch_step(tmp_path, mocked_shell_env, **kwargs)
         assert result.returncode == code and "continued" not in result.stdout, result.stderr
         assert (calls[-1] if calls else None) == last
         assert case == "clear_failed" or "kitpy crash-clear" not in calls

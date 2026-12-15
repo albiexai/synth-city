@@ -12,8 +12,8 @@ import pytest
 from pydantic_settings import BaseSettings
 
 from tests import home_guard, stray_children
-from tests.tmux_guard import isolate_host_tmux as isolate_host_tmux
-from tests.tmux_guard import private_tmux as private_tmux
+
+pytest_plugins = ("tests.tmux_guard",)
 
 
 # A memory database does not suppress independent HOME-resource conversion.
