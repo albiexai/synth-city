@@ -2,6 +2,7 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"synth.local/client/internal/termtext"
@@ -29,8 +31,13 @@ var (
 
 type Client struct {
 	base       url.URL
+	origin     string // the only destination a session is sent to
 	http       *http.Client
 	credential credentialSource
+	sessions   SessionStore
+
+	mu       sync.Mutex
+	signinOn bool // the controller said sign-in is on; kept for the life of the client
 }
 
 // Hostname identifies the configured endpoint, without a port or DNS lookup.
@@ -106,11 +113,14 @@ func New(server string) (*Client, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
 		return nil, errors.New("server must be an HTTP(S) origin without credentials, path, query, or fragment")
 	}
-	return &Client{
-		base:       *u,
-		http:       &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		credential: environmentCredential,
-	}, nil
+	c := &Client{
+		base:     *u,
+		origin:   originOf(u),
+		http:     &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		sessions: FileSessionStore(DefaultSessionPath()),
+	}
+	c.credential = c.credentialFor
+	return c, nil
 }
 
 // HTTPError exposes only the public Factory error vocabulary. Neither arbitrary
@@ -139,58 +149,86 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) (json.
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, params url.Values, authenticated bool) (json.RawMessage, error) {
+	raw, _, err := c.send(ctx, http.MethodGet, path, params, nil, authenticated)
+	return raw, err
+}
+
+// postJSON sends body as JSON. It accepts any 2xx status and returns it; an
+// error response also returns its status.
+func (c *Client) postJSON(ctx context.Context, path string, body any, authenticated bool) (json.RawMessage, int, error) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, 0, errors.New("invalid Factory request")
+	}
+	return c.send(ctx, http.MethodPost, path, nil, payload, authenticated)
+}
+
+func (c *Client) send(ctx context.Context, method, path string, params url.Values, body []byte, authenticated bool) (json.RawMessage, int, error) {
 	u := c.base
 	u.Path = path
 	u.RawQuery = params.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
 	if err != nil {
-		return nil, errors.New("invalid Factory request")
+		return nil, 0, errors.New("invalid Factory request")
 	}
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if authenticated {
-		header, value := c.credential()
+		header, value, err := c.credential(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
 		if value == "" {
-			return nil, errNoCredential
+			return nil, 0, errNoCredential
 		}
 		host := c.base.Hostname()
 		if c.base.Scheme != "https" && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
-			return nil, errors.New("operator credentials require HTTPS or a loopback controller")
+			if header == sessionHeader {
+				return nil, 0, errors.New("user sessions require HTTPS or a loopback controller")
+			}
+			return nil, 0, errors.New("operator credentials require HTTPS or a loopback controller")
 		}
 		req.Header.Set(header, value)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("%w: request timed out", ErrUnavailable)
+			return nil, 0, fmt.Errorf("%w: request timed out", ErrUnavailable)
 		}
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && (method == http.MethodGet || resp.StatusCode/100 != 2) {
 		status := &HTTPError{Status: resp.StatusCode}
 		var envelope struct{ Detail struct{ Code string } }
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
-		if err == nil && len(body) <= 8192 && json.Unmarshal(body, &envelope) == nil {
+		detail, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+		if err == nil && len(detail) <= 8192 && json.Unmarshal(detail, &envelope) == nil {
 			if _, ok := messages[envelope.Detail.Code]; ok {
 				status.Code = envelope.Detail.Code
 			}
 		}
-		return nil, status
+		return nil, resp.StatusCode, status
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
-		return nil, fmt.Errorf("%w: response interrupted", ErrUnavailable)
+		return nil, 0, fmt.Errorf("%w: response interrupted", ErrUnavailable)
 	}
 	if len(raw) > maxResponse {
-		return nil, errors.New("Factory response exceeds size limit")
+		return nil, 0, errors.New("Factory response exceeds size limit")
 	}
-	return raw, nil
+	return raw, resp.StatusCode, nil
 }
 
 func listParams(q Query) (url.Values, error) {

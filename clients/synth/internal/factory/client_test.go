@@ -363,3 +363,37 @@ func TestTeamsReadsOnlyRosterIdentities(t *testing.T) {
 		t.Fatalf("unexpected roster: %+v, %v", teams, err)
 	}
 }
+
+func TestPostJSONSendsBodyAndReturnsStatus(t *testing.T) {
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "operator-secret")
+	for _, status := range []int{200, 201, 204} {
+		c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if r.Method != http.MethodPost || r.URL.Path != "/api/v1/probe" || string(body) != `{"k":"v"}` || r.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("unexpected request %s %s %q", r.Method, r.URL.Path, body)
+			}
+			if r.Header.Get(operatorHeader) != "" || r.Header.Get(sessionHeader) != "" {
+				t.Error("unauthenticated POST carried a credential")
+			}
+			w.WriteHeader(status)
+			if status != 204 {
+				io.WriteString(w, `{"ok":true}`)
+			}
+		})
+		raw, got, err := c.postJSON(t.Context(), "/api/v1/probe", map[string]string{"k": "v"}, false)
+		if err != nil || got != status || (status != 204) != (string(raw) == `{"ok":true}`) {
+			t.Errorf("%d: got %q %d %v", status, raw, got, err)
+		}
+	}
+}
+
+func TestPostJSONErrorsKeepStatusAndHideBody(t *testing.T) {
+	for _, status := range []int{302, 401, 409, 500} {
+		c := serve(t, func(w http.ResponseWriter, r *http.Request) { http.Error(w, "private detail", status) })
+		raw, got, err := c.postJSON(t.Context(), "/api/v1/probe", struct{}{}, false)
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != status || got != status || raw != nil || strings.Contains(err.Error(), "private") {
+			t.Errorf("%d: got %q %d %v", status, raw, got, err)
+		}
+	}
+}

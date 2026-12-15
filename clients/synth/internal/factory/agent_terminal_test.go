@@ -54,7 +54,7 @@ func TestAuthorizedTerminalStream(t *testing.T) {
 				websocket.Message.Send(ws, output)
 				websocket.Message.Send(ws, `{"type":"error","message":"untrusted relay details"}`)
 			}}
-			c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			c := serveSignInOff(t, func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
 				switch r.URL.Path {
 				case "/api/v1/agent-bridge/token":
@@ -112,7 +112,7 @@ func TestTerminalRefusesUnsafeSetupBeforeRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.http.Transport = transportFunc(func(*http.Request) (*http.Response, error) {
+	c.http.Transport = signInOffTransport(func(*http.Request) (*http.Response, error) {
 		t.Error("unexpected credential or target request")
 		return nil, errors.New("unexpected request")
 	})
