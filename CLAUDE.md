@@ -37,29 +37,25 @@ backend/                  # FastAPI + async SQLAlchemy + aiosqlite
 │   ├── main.py          # FastAPI app, CORS, lifespan
 │   ├── config.py        # pydantic-settings (defaults in code, no .env required)
 │   ├── database.py      # Async SQLAlchemy engine + session
-│   ├── api/v1/          # 17 route modules (router.py aggregates all)
+│   ├── api/v1/          # Route modules (router.py aggregates all)
 │   ├── models/          # database.py (ORM), schemas.py (Pydantic)
-│   ├── services/        # 18 service files (business logic)
-│   └── utils/           # path_utils, file_utils
+│   ├── services/        # Business logic (factory, GitHub dispatch/verification, Agent Mail, teams, …)
+│   └── utils/           # Path, file, repo and process helpers
 
 frontend/                 # React 19 + Vite + TypeScript + shadcn/ui
 ├── src/
-│   ├── App.tsx          # Routes (17 pages)
-│   ├── features/        # Feature modules (16 dirs, each with page + components + API + types)
-│   ├── components/      # layout/, shared/, ui/ (19 shadcn components)
-│   ├── hooks/           # useApi, useProjects, useSessionsApi, useUsageApi
-│   ├── contexts/        # ProjectContext, ThemeContext
-│   ├── types/           # Shared TypeScript types (15 files)
+│   ├── App.tsx          # Routes
+│   ├── features/        # Feature modules (each with page + components + API + types)
+│   ├── components/      # layout/, shared/, ui/ (shadcn components)
+│   ├── hooks/           # Shared data hooks (useApi, …)
+│   ├── contexts/        # App-wide contexts (project, theme, provider, sidebar, dashboard)
+│   ├── types/           # Shared TypeScript types
 │   └── lib/             # api.ts, constants.ts, utils.ts
 ```
 
-### Features
-
-Config, MCP Servers, Commands, Plugins, Hooks, Permissions, Agents, Skills, Memory, Projects, Backup, Output Styles, Status Line, Sessions, CC Bridge, Usage, Dashboard
-
 ### API Routes
 
-All under `/api/v1/`: health, config, projects, cli, mcp, commands, plugins, hooks, permissions, agents, backup, output-styles, statusline, sessions, cc-bridge, usage, memory
+All under `/api/v1/`; `backend/app/api/v1/router.py` is the authoritative list.
 
 ## Key Decisions
 
@@ -84,6 +80,7 @@ All under `/api/v1/`: health, config, projects, cli, mcp, commands, plugins, hoo
 ## CI/CD
 
 GitHub Actions workflows in `.github/workflows/`:
+- `backend-tests.yml`, `e2e.yml`, `product-ci.yml`, `factory-checks.yml` — the PR and push checks
 - `codeql.yml` — CodeQL security analysis
 - `release.yml` — Manual release (builds frontend, creates GitHub release)
 - The Claude Code workflow (`claude.yml`, which ran on `@claude` mentions) was removed on 2026-11-13, until the Claude GitHub App is installed on the `albiexai` organisation. Restore it from git history (`git log -- .github/workflows/claude.yml`) when the app is installed.
