@@ -117,8 +117,7 @@ async def test_owned_scope_for_send_checkin_and_request_actions(read_client, use
              f"/requests/{target.sent}/status", f"/requests/{target.sent}/wait?timeout_seconds=0")
     for path in paths:
         response = await read_client.get(EXTERNAL + path, headers=ACTOR_HEADERS)
-        refusal = 404 if path.startswith("/threads/") else 403
-        assert response.status_code == (200 if allowed else refusal), path
+        assert response.status_code == (200 if allowed else 404), path
     send = await read_client.post(f"{EXTERNAL}/messages", headers=ACTOR_HEADERS, json={
         "recipient_member_id": target.member, "body_markdown": "Fixture message",
     })

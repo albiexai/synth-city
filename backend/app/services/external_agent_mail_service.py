@@ -62,6 +62,14 @@ class ExternalAgentMailCredentialError(ValueError):
         self.status_code = status_code
 
 
+class ExternalThreadUnavailable(PermissionError):
+    """The actor cannot access the requested thread."""
+
+
+class ExternalThreadMissing(ValueError):
+    """The requested thread does not exist."""
+
+
 class ExternalAgentMailRateLimitError(ValueError):
     """Raised when an external actor exceeds the local message rate limit."""
 
@@ -453,6 +461,19 @@ class ExternalAgentMailService:
             payload=payload,
         )
 
+    async def _lookup_thread(
+        self, db: AsyncSession, actor: MailExternalActor, message_id: int,
+    ) -> MailThreadResponse:
+        # Distinguish lookup failures from errors during a send or a wait.
+        try:
+            return await self.thread(db, actor, message_id)
+        except PermissionError as exc:
+            raise ExternalThreadUnavailable(str(exc)) from exc
+        except ValueError as exc:
+            if str(exc) != f"Message {message_id} not found":
+                raise
+            raise ExternalThreadMissing(str(exc)) from exc
+
     async def reply_in_thread(
         self,
         db: AsyncSession,
@@ -461,13 +482,15 @@ class ExternalAgentMailService:
         request: ExternalAgentMailMessageRequest,
     ) -> ExternalAgentMailSendResponse:
         try:
-            await self.thread(db, actor, root_id)
+            await self._lookup_thread(db, actor, root_id)
         except (PermissionError, ValueError, OverflowError) as exc:
             if isinstance(exc, PermissionError) and not signin_enabled():
                 raise
             send_scope = await agent_mail_service.lock_actor_send_scope(db, actor.id)
             await db.rollback()
             if send_scope is not None:
+                if isinstance(exc, (ExternalThreadUnavailable, ExternalThreadMissing)):
+                    raise ExternalThreadUnavailable(send_scope.refusal_code) from None
                 raise ActorSendScopeError(send_scope.refusal_code) from None
             raise
         return await self.send_message(
@@ -523,7 +546,7 @@ class ExternalAgentMailService:
         actor: MailExternalActor,
         message_id: int,
     ) -> ExternalAgentMailRequestStatus:
-        thread = await self.thread(db, actor, message_id)
+        thread = await self._lookup_thread(db, actor, message_id)
         root = thread.root
         if root.kind not in {"context_request", "handoff"}:
             raise ValueError("Message is not a request")
