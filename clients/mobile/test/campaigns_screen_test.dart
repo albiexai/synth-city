@@ -207,6 +207,43 @@ void main() {
     expect(wire.visits.skip(2).map((u) => u.path), [healthPath, pacePath, healthPath, pacePath, healthPath, pacePath]);
   });
 
+  testWidgets('only explicit reasons confirm missing campaign records', (t) async {
+    final wire = _finishedWire()..replies.addAll([
+      _ok({
+        ...finalHealth(_asOf, recorded: false),
+        'item_time_reason': 'future_reason',
+      }),
+      _ok(storedPace(_asOf, recorded: false)),
+    ]);
+    await _screen(t, wire);
+    await _openRetro(t);
+    expect(find.text('Unavailable'), findsOneWidget);
+    expect(find.text('Pace summary'), findsOneWidget);
+    expect(find.text('Not recorded'), findsOneWidget);
+
+    for (final (source, reason, expected) in [
+      ('unavailable', null, 'Unavailable'),
+      ('unavailable', 'no_snapshot', 'Not recorded'),
+      ('frozen', 'future_reason', 'Item timing: unavailable'),
+      ('frozen', null, 'Item timing: unavailable'),
+      ('frozen', 'item_time_invalid', 'Item timing: unavailable'),
+      ('frozen', 'snapshot_without_item_time', 'Item timing: not recorded'),
+      ('frozen', 'no_snapshot', 'Item timing: not recorded'),
+    ]) {
+      wire.replies.addAll([
+        _ok({
+          ...finalHealth(_asOf, recorded: source == 'frozen'),
+          'item_time': null,
+          'item_time_reason': reason,
+        }),
+        _ok(storedPace(_asOf)),
+      ]);
+      await refreshVisible(t);
+      expect(find.text(expected), findsOneWidget, reason: '$source / $reason');
+      expect(find.text('Snapshot v1 · a newer snapshot exists'), findsOneWidget);
+    }
+  });
+
   testWidgets('Back while health is pending never starts the pace read', (t) async {
     final pending = Completer<FactoryResponse>();
     final wire = _finishedWire()..replies.add(pending.future);
