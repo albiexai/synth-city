@@ -207,23 +207,85 @@ async def test_the_walk_stops_at_the_entry_limit_and_says_so(database, tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["root", "subfolder"])
+async def test_the_limit_also_stops_reading_a_large_folder(database, tmp_path, monkeypatch, placement):
+    monkeypatch.setattr(scopes, "GROUP_WRITE_ENTRY_LIMIT", 3)
+    root = worktree(tmp_path / "workspace")
+    big = root if placement == "root" else root / "big"
+    if placement == "subfolder":
+        big.mkdir()
+        big.chmod(CLEAN_FOLDER)
+    for number in range(200):
+        (big / f"file{number}").write_text("ok", encoding="utf-8")
+        (big / f"file{number}").chmod(CLEAN_FILE)
+    [workspace_id] = await workspaces(database, root)
+    pulled = []
+    real_scandir, real_listdir = os.scandir, os.listdir
+
+    class CountingListing:
+        def __init__(self, listing):
+            self.listing = listing
+
+        def __next__(self):
+            entry = next(self.listing)
+            pulled.append(entry.name)
+            return entry
+
+        def close(self):
+            self.listing.close()
+
+    def refuse_descriptor_listdir(path="."):
+        if isinstance(path, int):  # a full listing through a descriptor would defeat the limit
+            raise AssertionError("listdir on a folder descriptor")
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "scandir",
+                        lambda path=".": CountingListing(real_scandir(path)) if isinstance(path, int) else real_scandir(path))
+    monkeypatch.setattr(os, "listdir", refuse_descriptor_listdir)
+
+    row = (await readings(database, tmp_path))[f"workspace:{workspace_id}"]
+
+    assert (row.state, row.evidence["limit_reached"]) == ("unknown", "true")
+    assert len(pulled) <= 3 + 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("unreadable", [
     pytest.param("subfolder", marks=pytest.mark.skipif(os.geteuid() == 0, reason="root can list any folder")),
     "root-listing",
+    "listing-fails-part-way",
 ])
 async def test_an_unreadable_folder_is_not_a_pass(database, tmp_path, monkeypatch, unreadable):
     root = worktree(tmp_path / "workspace")
     (root / "locked").mkdir()
     (root / "locked").chmod(0o2070 if unreadable == "subfolder" else CLEAN_FOLDER)  # group-writable either way
     if unreadable == "root-listing":
-        real = os.listdir
+        real = os.scandir
 
         def refuse_descriptor_listing(path="."):
             if isinstance(path, int):  # only the walk lists through a descriptor
                 raise PermissionError("listing refused")
             return real(path)
 
-        monkeypatch.setattr(os, "listdir", refuse_descriptor_listing)
+        monkeypatch.setattr(os, "scandir", refuse_descriptor_listing)
+    if unreadable == "listing-fails-part-way":
+        real = os.scandir
+
+        class FailingAfterOneEntry:
+            def __init__(self, listing):
+                self.listing, self.taken = listing, 0
+
+            def __next__(self):
+                if self.taken:
+                    raise OSError("the folder listing failed")
+                self.taken += 1
+                return next(self.listing)
+
+            def close(self):
+                self.listing.close()
+
+        monkeypatch.setattr(os, "scandir",
+                            lambda path=".": FailingAfterOneEntry(real(path)) if isinstance(path, int) else real(path))
     [workspace_id] = await workspaces(database, root)
     try:
         row = (await readings(database, tmp_path))[f"workspace:{workspace_id}"]

@@ -6,7 +6,7 @@ import grp
 import os
 import shlex
 import stat
-from collections.abc import Iterator
+from typing import Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -157,8 +157,17 @@ def _group_writable(info: os.stat_result, gid: int) -> bool:
 _FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
-def _open_checked_folder(name: str, parent: int, checked: os.stat_result) -> tuple[int, list[str]] | None:
-    """Open and list the folder that was checked, or ``None`` when it changed after the check or cannot be read."""
+class _Listing(Protocol):
+    """A lazy folder listing, as ``os.scandir`` returns."""
+
+    def __next__(self) -> os.DirEntry[str]: ...
+
+    def close(self) -> None: ...
+
+
+def _open_checked_folder(name: str, parent: int, checked: os.stat_result) -> tuple[int, _Listing] | None:
+    """Open the folder that was checked and start a lazy listing of it, or ``None`` when it changed after the
+    check or cannot be read."""
     try:
         folder = os.open(name, _FOLDER_FLAGS, dir_fd=parent)
     except OSError:
@@ -168,7 +177,7 @@ def _open_checked_folder(name: str, parent: int, checked: os.stat_result) -> tup
         # A link or another folder swapped in after the check is a different inode: its contents are not read.
         if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
             raise OSError("the folder changed after its check")
-        return folder, os.listdir(folder)
+        return folder, os.scandir(folder)
     except OSError:
         os.close(folder)
         return None
@@ -177,32 +186,38 @@ def _open_checked_folder(name: str, parent: int, checked: os.stat_result) -> tup
 def _count_group_unwritable(root: str, gid: int, limit: int) -> tuple[int, int, int, bool]:
     """(entries the group cannot write, entries checked, folders or entries not read, whether the limit stopped it).
 
-    Each folder is listed through a descriptor bound to the entry that was checked, so the walk never follows a
-    symbolic link or leaves the worktree. Every entry named ``.git`` is skipped. A folder that cannot be opened or
-    listed, or that changed after its check, is counted as not read, so the caller never reports a complete pass.
+    Each folder is listed lazily through a descriptor bound to the entry that was checked, so the walk never follows
+    a symbolic link or leaves the worktree, and the limit also bounds how much of any listing is read. Every entry
+    named ``.git`` is skipped. A folder that cannot be opened or listed, or that changed after its check, is counted
+    as not read, so the caller never reports a complete pass.
     """
-    stack: list[tuple[int, Iterator[str]]] = [(os.open(root, _FOLDER_FLAGS), iter(()))]
+    stack: list[tuple[int, _Listing | None]] = [(os.open(root, _FOLDER_FLAGS), None)]
     try:
         top = stack[0][0]
         info = os.fstat(top)
         entries, checked, unread = int(not _group_writable(info, gid)), 1, 0
         try:
-            stack[0] = (top, iter(os.listdir(top)))
+            stack[0] = (top, os.scandir(top))
         except OSError:
             unread += 1
         while stack:
-            folder, names = stack[-1]
-            name = next(names, None)
-            if name is None:
-                os.close(stack.pop()[0])
+            folder, listing = stack[-1]
+            try:
+                entry = next(listing, None) if listing is not None else None
+            except OSError:  # the listing failed part way
+                unread += 1
+                entry = None
+            if entry is None:
+                stack.pop()
+                _close_listing(folder, listing)
                 continue
-            if name == ".git":
+            if entry.name == ".git":
                 continue
             if checked >= limit:
                 return entries, checked, unread, True
             checked += 1
             try:
-                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                info = entry.stat(follow_symlinks=False)
             except OSError:
                 unread += 1
                 continue
@@ -210,15 +225,21 @@ def _count_group_unwritable(root: str, gid: int, limit: int) -> tuple[int, int, 
                 continue
             entries += not _group_writable(info, gid)
             if stat.S_ISDIR(info.st_mode):
-                opened = _open_checked_folder(name, folder, info)
+                opened = _open_checked_folder(entry.name, folder, info)
                 if opened is None:
                     unread += 1
                 else:
-                    stack.append((opened[0], iter(opened[1])))
+                    stack.append(opened)
         return entries, checked, unread, False
     finally:
-        for folder, _names in stack:
-            os.close(folder)
+        for folder, listing in stack:
+            _close_listing(folder, listing)
+
+
+def _close_listing(folder: int, listing: _Listing | None) -> None:
+    if listing is not None:
+        listing.close()
+    os.close(folder)
 
 
 def _judge_group_write(workspace_id: int, scope_id: int, path: str, gid: int) -> Reading:
