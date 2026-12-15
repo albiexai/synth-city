@@ -52,6 +52,11 @@ async def _check_registration_actor(db, actor, principal: Principal) -> None:
         raise UserPolicyError(403, "factory_supervisor_not_owned")
 
 
+def _check_initial_registration_version(expected_binding_version: int) -> None:
+    if expected_binding_version != 0:
+        raise UserPolicyError(409, "factory_supervisor_binding_changed")
+
+
 async def bind_factory_supervisor(db, *, actor_id: int | None, expected_binding_version: int,
                                   principal: Principal) -> dict:
     await serialize_policy_write(db)
@@ -59,8 +64,8 @@ async def bind_factory_supervisor(db, *, actor_id: int | None, expected_binding_
         raise UserPolicyError(403, "admin_required")
     binding = await db.get(FactorySupervisorBinding, 1, populate_existing=True)
     before = _registration_view(binding)
-    if binding is None and expected_binding_version != 0:
-        raise UserPolicyError(409, "factory_supervisor_binding_changed")
+    if binding is None:
+        _check_initial_registration_version(expected_binding_version)
     actor_ids = {value for value in (before["actor_id"], actor_id) if value is not None}
     if actor_ids:
         await db.execute(select(MailExternalActor.id).where(MailExternalActor.id.in_(actor_ids))

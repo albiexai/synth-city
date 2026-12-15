@@ -1,16 +1,23 @@
 """Factory Supervisor registration and inherited coverage with isolated data."""
 
+import asyncio
+from contextlib import asynccontextmanager, nullcontext
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, literal, select, text
+from sqlalchemy.sql import Select, Update
 
 from app.database import _backfill_supervisor_binding_source
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, MailExternalActor, TeamDirector
-from app.services import factory_supervisor
+from app.services import factory_supervisor, team_directors_service
 from app.services.factory_audit_service import derive_actor
+from app.services.principal import Principal
+from app.services.team_directors_service import UserPolicyError
 from tests.agent_teams.test_agent_team_supervisor import make_actor
+from tests.test_test_instance import startup_calls as startup_calls
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import signin_config as signin_config
@@ -27,6 +34,13 @@ USERS = "/api/v1/users"
 @pytest.fixture(autouse=True)
 def match_production_session(user_store):
     user_store.configure(autoflush=False)
+
+
+def _removed_guard(guard, *values):
+    return pytest.param(*(values or (guard,)), marks=[
+        pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"The {guard} guard must hold."),
+    ], id=f"without-{guard}")
 
 
 async def setup_factory(user_store):
@@ -80,10 +94,15 @@ async def test_register_and_clear_factory_supervisor(read_client, user_store):
 
 
 async def test_registration_authority(read_client, user_store):
-    _, _, _, actor, _, other_headers, member_headers = await setup_factory(user_store)
+    admin, _, member, actor, _, other_headers, member_headers = await setup_factory(user_store)
     assert (await read_client.get(FACTORY, headers=member_headers)).status_code == 403
     assert (await register(read_client, member_headers, actor)).status_code == 403
     assert refusal(await register(read_client, other_headers, actor)) == (403, "factory_supervisor_not_owned")
+    async with user_store.begin() as db:
+        (await db.get(MailExternalActor, actor)).owner_user_id = member
+    assert refusal(await register(read_client, OPERATOR, actor)) == (403, "factory_supervisor_not_owned")
+    async with user_store.begin() as db:
+        (await db.get(MailExternalActor, actor)).owner_user_id = admin
     response = await register(read_client, OPERATOR, actor)
     assert response.status_code == 200
     assert response.json()["actor_id"] == actor
@@ -228,3 +247,157 @@ async def test_sync_rechecks_factory_admin_role(read_client, user_store, monkeyp
             FactoryAuditEvent.sanitized_reason == "factory_supervisor_sync",
         ).order_by(FactoryAuditEvent.id.desc()).limit(1))
         assert event.actor_kind == "system"
+
+
+@pytest.mark.parametrize("guard", ("caller-admin", "owner-admin", "initial-version"))
+@pytest.mark.parametrize("guard_removed", [False, _removed_guard("eligibility-or-version", True)])
+async def test_registration_rechecks_authority_and_initial_version(user_store, monkeypatch, guard, guard_removed):
+    admin, other, member, actor, _, _, _ = await setup_factory(user_store)
+    actor_id, expected_version, expected = None, 0, (403, "admin_required")
+    principal = Principal(member, "admin", "session", "api")  # Authenticated before demotion.
+    if guard == "owner-admin":
+        async with user_store.begin() as db:
+            (await db.get(MailExternalActor, actor)).owner_user_id = member
+        principal = Principal(other, "admin", "emergency_key", "api")
+        actor_id, expected = actor, (403, "factory_supervisor_not_owned")
+    if guard == "initial-version":
+        principal = Principal(admin, "admin", "session", "api")
+        expected_version, expected = 1, (409, "factory_supervisor_binding_changed")
+    if guard_removed:
+        if guard == "initial-version":
+            monkeypatch.setattr(factory_supervisor, "_check_initial_registration_version", lambda _: None)
+        else:
+            monkeypatch.setattr(factory_supervisor, "is_active_admin", AsyncMock(return_value=True))
+    async with user_store() as db:
+        try:
+            await factory_supervisor.bind_factory_supervisor(
+                db, principal=principal, actor_id=actor_id, expected_binding_version=expected_version,
+            )
+        except UserPolicyError as error:
+            detail = error.detail["code"] if isinstance(error.detail, dict) else error.detail
+            observed = (error.status, detail)
+        else:
+            observed = (200, None)
+    assert observed == expected
+
+
+@pytest.mark.parametrize(("operation", "skip"), [
+    ("register", None), ("add", None), ("remove", None),
+    _removed_guard("policy", "register", "policy"),
+    _removed_guard("registration-actor", "register", "actor"),
+    _removed_guard("registered-actor", "add", "actor"),
+    _removed_guard("role-removal-actor", "remove", "actor"),
+])
+async def test_policy_and_actor_locks_precede_team_locks(read_client, user_store, operation, skip):
+    admin, other, _, actor, headers, _, _ = await setup_factory(user_store)
+    principal = Principal(admin, "admin", "session", "api")
+    expected = ["policy", "actor"]
+    if operation != "register":
+        async with user_store.begin() as db:
+            team_id = await seed_directed_team(db, "Lock order fixture", other)
+            if operation == "remove":
+                db.add(TeamDirector(preset_id=team_id, user_id=admin))
+        assert (await register(read_client, headers, actor)).is_success
+        expected.append("team")
+
+    observed = []
+    skipped = False
+    async with user_store() as db:
+        @event.listens_for(db.sync_session, "do_orm_execute")
+        def watch(state):
+            nonlocal skipped
+            statement = state.statement
+            if isinstance(statement, Update) and statement.table.name == "factory_users":
+                step = "policy"
+            elif isinstance(statement, Select) and statement._for_update_arg is not None:
+                model = statement.column_descriptions[0].get("entity")
+                step = {MailExternalActor: "actor", AgentTeamPreset: "team"}.get(model)
+            else:
+                return
+            if step is None:
+                return
+            if step == skip and not skipped:
+                skipped = True
+                state.statement = select(literal(1))  # Drop the lock in this isolated transaction.
+            else:
+                observed.append(step)
+
+        if operation == "register":
+            await factory_supervisor.bind_factory_supervisor(
+                db, principal=principal, actor_id=actor, expected_binding_version=0,
+            )
+        else:
+            operation_fn = (team_directors_service.add_director if operation == "add"
+                            else team_directors_service.remove_director)
+            await operation_fn(db, principal, team_id, admin)
+            await db.commit()
+    if skip and not skipped:
+        pytest.fail("The fixture did not reach the lock under test.")
+    assert observed[:len(expected)] == expected
+
+
+@pytest.mark.parametrize("skip", (None, _removed_guard("policy-lock"), _removed_guard("sync")))
+async def test_reconcile_tick_runs_with_policy_lock_and_system_attribution(user_store, monkeypatch, skip):
+    calls = []
+    sleeps = asyncio.Queue()
+    tick = asyncio.Event()
+    lock, sync = factory_supervisor.serialize_policy_write, factory_supervisor.sync_factory_supervisor
+
+    async def sleep(seconds):
+        sleeps.put_nowait(seconds)
+        await tick.wait()
+        tick.clear()
+
+    async def observe_lock(db):
+        calls.append("policy")
+        await lock(db)
+
+    async def observe_sync(db, *, recording_actor):
+        calls.append(recording_actor["actor_kind"])
+        return await sync(db, recording_actor=recording_actor)
+
+    monkeypatch.setattr(factory_supervisor, "asyncio", SimpleNamespace(
+        sleep=sleep, create_task=asyncio.create_task, gather=asyncio.gather,
+    ))
+    monkeypatch.setattr(factory_supervisor, "serialize_policy_write",
+                        AsyncMock() if skip == "policy-lock" else observe_lock)
+    monkeypatch.setattr(factory_supervisor, "sync_factory_supervisor",
+                        AsyncMock() if skip == "sync" else observe_sync)
+    async with factory_supervisor.reconcile_factory_supervisor(user_store):
+        assert await asyncio.wait_for(sleeps.get(), timeout=2) == 60
+        tick.set()
+        assert await asyncio.wait_for(sleeps.get(), timeout=2) == 60
+    assert calls == ["policy", "system"]
+
+
+@pytest.mark.parametrize(("test_instance", "skip"), [
+    (False, False), (True, False), _removed_guard("lifespan-start", False, True),
+])
+async def test_lifespan_starts_and_stops_reconcile_only_in_normal_controller(
+    user_store, startup_calls, monkeypatch, skip, test_instance,
+):
+    from app import main
+    from app.services import provider_upgrade
+
+    calls = []
+
+    @asynccontextmanager
+    async def observe(sessions):
+        assert sessions is user_store
+        calls.append("start")
+        try:
+            yield
+        finally:
+            calls.append("stop")
+
+    monkeypatch.setattr(main.settings, "test_instance", test_instance)
+    monkeypatch.setattr(main, "AsyncSessionLocal", user_store)
+    monkeypatch.setattr(main, "engine", SimpleNamespace(dispose=AsyncMock()))
+    monkeypatch.setattr(main, "stop_live_snapshot_reads", AsyncMock())
+    monkeypatch.setattr(provider_upgrade, "upgrade_providers", AsyncMock())
+    for component in ("memory_diagnostics", "installation_runner_lifespan", "revocation_sweep", "campaign_finish_poller"):
+        monkeypatch.setattr(main, component, lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(main, "reconcile_factory_supervisor", nullcontext if skip else observe)
+    async with main.lifespan(main.app):
+        assert calls == ([] if test_instance else ["start"])
+    assert calls == ([] if test_instance else ["start", "stop"])
