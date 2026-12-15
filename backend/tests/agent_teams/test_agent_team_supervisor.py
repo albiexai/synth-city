@@ -233,13 +233,13 @@ async def test_team_member_can_address_only_the_current_supervisor(db, superviso
         token_hash=hashlib.sha256(b"synthetic-foreign-token").hexdigest())
     db.add(foreign); await db.commit()
     foreign_auth = {"Authorization": "Bearer synthetic-foreign-token"}
-    assert (await supervisor_client.get(thread_path, headers=foreign_auth)).status_code == 403
+    assert (await supervisor_client.get(thread_path, headers=foreign_auth)).status_code == 404
     assert (await supervisor_client.post(thread_path + "/replies", headers=foreign_auth,
         json={"body_markdown": "Foreign message."})).status_code == 403
     assert (await supervisor_client.post(path, headers=auth, json={**message, "actor_id": actor_id + 100})).status_code == 403
     await bind_supervisor(db, team_id, actor_id=None, grace_seconds=None, set_grace=False)
     assert (await supervisor_client.get(inbox_path, headers={"Authorization": "Bearer synthetic-actor-token"})).status_code == 403
-    assert (await supervisor_client.get(thread_path, headers=actor_auth)).status_code == 403
+    assert (await supervisor_client.get(thread_path, headers=actor_auth)).status_code == 404
 
 
 @pytest.mark.invariant

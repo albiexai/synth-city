@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -926,7 +927,7 @@ async def test_removed_browser_actor_stays_retired_after_readmission(client, db,
     assert new_actor["id"] != old_actor["id"]
     assert (await send(new_token)).status_code == 200
     assert (await client.get(f"/api/v1/external/agent-mail/threads/{old_thread_id}",
-                             headers=_auth(new_token))).status_code == 403
+                             headers=_auth(new_token))).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1219,7 +1220,14 @@ async def test_legacy_message_create_cannot_spoof_external_actor(client, db):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_external_actor_cannot_read_other_actor_threads(client, db):
+@pytest.mark.parametrize("remove_mask", [
+    pytest.param(False, id="uniform-refusal"),
+    pytest.param(True, id="without-mask", marks=[
+        pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="Both thread refusals must match."),
+    ]),
+])
+async def test_external_actor_cannot_read_other_actor_threads(client, db, monkeypatch, remove_mask):
     recipient = await _member(db, "repo-beta", "beta")
     token, _ = await _actor_token(client, key="openclaw", name="OpenClaw")
     other_token, _ = await _actor_token(client, key="runner", name="Runner")
@@ -1234,10 +1242,32 @@ async def test_external_actor_cannot_read_other_actor_threads(client, db):
     )
     message_id = created.json()["message"]["id"]
 
+    if remove_mask:
+        # Restore the previous HTTP refusal only for this test. Keep the ownership check.
+        read = external_agent_mail_service.thread
+
+        async def unmasked(*args, **kwargs):
+            try:
+                return await read(*args, **kwargs)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        monkeypatch.setattr(external_agent_mail_service, "thread", unmasked)
+
     thread = await client.get(
         f"/api/v1/external/agent-mail/threads/{message_id}",
         headers=_auth(other_token),
     )
+    missing = await client.get(
+        f"/api/v1/external/agent-mail/threads/{message_id + 1}",
+        headers=_auth(other_token),
+    )
+    if remove_mask and (thread.status_code, missing.status_code) != (403, 404):
+        pytest.fail("The probe did not restore the previous thread refusals.")
+    assert thread.status_code == missing.status_code == 404
+    assert thread.content == missing.content
+    assert thread.json() == {"detail": "thread_not_found"}
+
     status = await client.get(
         f"/api/v1/external/agent-mail/requests/{message_id}/status",
         headers=_auth(other_token),
@@ -1247,7 +1277,6 @@ async def test_external_actor_cannot_read_other_actor_threads(client, db):
         headers=_auth(other_token),
     )
 
-    assert thread.status_code == 403
     assert status.status_code == 403
     assert wait.status_code == 403
 
