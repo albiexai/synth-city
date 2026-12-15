@@ -14,7 +14,7 @@ import (
 func TestSupervisorReadsActorAndTiming(t *testing.T) {
 	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "fixture-operator")
 	const healthy = `{"status":"healthy","actor_id":5,"address":{"actor_id":5,"display_name":"\u001b[31mNorth"},"note":"ready\nnow","checked_at":"2026-12-03T08:00:00","next_check_at":"2026-12-03T10:15:00+02:00","grace_seconds":90,"binding_version":0,"team_context_key":"scope"}`
-	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+	c := serveSignInOff(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.RequestURI() != "/api/v1/agent-teams/presets/9/supervisor" || r.Header.Get("X-Synth-City-Operator-Token") != "fixture-operator" {
 			t.Errorf("unexpected observation request")
 		}
@@ -32,7 +32,7 @@ func TestSupervisorStatuses(t *testing.T) {
 		ok, overdue bool
 	}{{"legacy unbound", `{"status":"none","grace_seconds":60}`, true, false}, {"absent without promise", `{"status":"absent","actor_id":2,"grace_seconds":60,"attention":"Supervisor check-in overdue"}`, true, true}, {"quiet late", `{"status":"late","actor_id":2,"checked_at":"2026-12-03T08:00:00Z","next_check_at":"2026-12-03T08:10:00Z","grace_seconds":120,"attention":null}`, true, false}, {"unknown status", `{"status":"offline","actor_id":2,"grace_seconds":120}`, false, false}, {"actor mismatch", `{"status":"absent","actor_id":2,"address":{"actor_id":7},"grace_seconds":60}`, false, false}, {"invalid timestamp", `{"status":"absent","actor_id":5,"checked_at":"never","grace_seconds":90}`, false, false}} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := serve(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, tc.wire) })
+			c := serveSignInOff(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, tc.wire) })
 			o, err := c.Supervisor(t.Context(), 4)
 			if (err == nil) != tc.ok || (!tc.ok && !errors.Is(err, ErrSchema)) || o.BindingVersion != nil || o.Overdue != tc.overdue {
 				t.Fatalf("%+v %v", o, err)
@@ -44,7 +44,7 @@ func TestSupervisorCredentialBoundary(t *testing.T) {
 	const token = "fixture-secret"
 	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", token)
 	c, _ := New("http://controller.example")
-	c.http.Transport = transportFunc(func(*http.Request) (*http.Response, error) {
+	c.http.Transport = signInOffTransport(func(*http.Request) (*http.Response, error) {
 		t.Error("request escaped credential boundary")
 		return nil, errors.New("unexpected request")
 	})
@@ -60,7 +60,7 @@ func TestSupervisorCredentialBoundary(t *testing.T) {
 	defer target.Close()
 	for _, status := range []int{401, 403, 404, 302} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			c := serveSignInOff(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Location", target.URL)
 				http.Error(w, token, status)
 			})
@@ -71,7 +71,7 @@ func TestSupervisorCredentialBoundary(t *testing.T) {
 		})
 	}
 	c, _ = New("https://controller.example")
-	c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+	c.http.Transport = signInOffTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("X-Synth-City-Operator-Token") != token {
 			t.Error("missing HTTPS auth")
 		}
