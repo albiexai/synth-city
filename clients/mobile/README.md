@@ -80,7 +80,13 @@ Each factory has its own read-only session, encrypted using Android Keystore on 
 
 The bottom bar opens **Overview**, **Work**, **Teams** and **Campaigns**. Switching destinations keeps your place. Android Back returns from detail to its list, then from a root tab to Overview. Only the screen in front refreshes: on opening, then 30 seconds after its previous refresh completes. Pull down for an earlier read, or tap **Refresh** in the Overview toolbar. On narrower layouts, at larger text sizes, and on other tabs, use **More options → Refresh**. A menu, dialog, another screen, or putting the app in the background pauses automatic reads. Returning to a screen refreshes it once if due; missed intervals do not queue up.
 
-**More options → About** shows the app version and the last controller version for the selected factory. The app reads the version from public `GET /health` when you open the factory. About shows **Unknown** if the version is missing or invalid. Controllers with sign-in enabled omit this public field.
+**More options → About** shows the app version and the controller version for the selected factory.
+When you sign in or restore a session, the app verifies the factory identity from `GET /api/v1/auth/me`.
+About and Overview use `controller_version` from that response.
+If the field is missing or invalid, About shows **Unknown** and Overview shows no version warning.
+
+The anonymous debug connection still reads the public version from `GET /health`.
+Factories with sign-in enabled omit the public version.
 
 The app supports its own minor release and the previous minor release within the same major version. For example, app 4.6 supports controllers 4.5 and 4.6. Overview explains when to update the controller or the app. A version warning leaves readable data available. An unversioned development build cannot determine the supported range.
 

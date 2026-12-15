@@ -2,7 +2,7 @@ import 'app_version.g.dart';
 
 typedef VersionNotice = ({String title, String message});
 
-/// Keep only a version label from the public health response.
+/// Validate version labels from public health or a signed-in identity.
 final class ControllerVersion {
   const ControllerVersion._(this.label, this.notice);
 

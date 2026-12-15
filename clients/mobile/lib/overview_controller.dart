@@ -36,8 +36,11 @@ class OverviewController extends ChangeNotifier {
   String? get factoryName => _factoryName;
   ControllerVersion _version = ControllerVersion.unknown;
   ControllerVersion get version => _version;
+  bool _signedIn = false;
 
   Future<void> readVersion() async {
+    // Keep the verified session's version even when the field was absent.
+    if (_signedIn || _status == OverviewStatus.signInRequired) return;
     final generation = _generation;
     final value = await _client.controllerVersion(_origin);
     if (generation != _generation) return;
@@ -116,6 +119,7 @@ class OverviewController extends ChangeNotifier {
     _generation++;
     _busy = false;
     _factoryName = null;
+    _signedIn = false;
     _version = ControllerVersion.unknown;
     _refusal = null;
     _observation = null;
@@ -125,12 +129,18 @@ class OverviewController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void selectOrigin(Uri origin, {bool reconnect = false, String? verifiedName}) {
+  void selectOrigin(
+    Uri origin, {
+    bool reconnect = false,
+    String? verifiedName,
+    ControllerVersion? verifiedVersion,
+  }) {
     if (!reconnect && origin == _origin) return;
     _generation++;
     _origin = origin;
     _factoryName = verifiedName;
-    _version = ControllerVersion.unknown;
+    _signedIn = verifiedVersion != null;
+    _version = verifiedVersion ?? ControllerVersion.unknown;
     _refusal = null;
     _nameRequested = verifiedName != null;
     _observation = null;

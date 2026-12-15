@@ -210,7 +210,12 @@ class _SynthMobileState extends State<SynthMobile> {
     if (!mounted || current != selection) return;
     final name = identity.name ?? origin.host;
     denied = false;
-    controller.selectOrigin(origin, reconnect: true, verifiedName: name);
+    controller.selectOrigin(
+      origin,
+      reconnect: true,
+      verifiedName: name,
+      verifiedVersion: identity.version,
+    );
     client.selectAccess((uri) {
       if (uri != candidate.origin) throw const SignInRequired();
       return candidate;

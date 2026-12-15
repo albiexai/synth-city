@@ -594,7 +594,9 @@ final class FactoryClient {
 
   // Verify a candidate in isolation. It is not yet a credential for normal
   // reads and cannot survive process death before identity confirmation.
-  Future<({String? instanceId, String? name})> authMe(PhoneSession candidate) async {
+  Future<({String? instanceId, String? name, ControllerVersion version})> authMe(
+    PhoneSession candidate,
+  ) async {
     final response = await _request(
       candidate.origin, '/api/v1/auth/me', candidate: candidate,
     );
@@ -603,6 +605,7 @@ final class FactoryClient {
     final name = identity['factory_name'];
     return (
       instanceId: parseInstanceId(id),
+      version: ControllerVersion.read(identity['controller_version']),
       name: name is String && name.trim().isNotEmpty && name.length <= 128 &&
           !_nonDisplayText.hasMatch(name) ? name.trim() : null,
     );
