@@ -36,8 +36,9 @@ type Client struct {
 	credential credentialSource
 	sessions   SessionStore
 
-	mu       sync.Mutex
-	signinOn bool // the controller said sign-in is on; kept for the life of the client
+	mu         sync.Mutex
+	signinOn   bool // the controller said sign-in is on; kept for the life of the client
+	needSignIn bool // a request found that sign-in is needed
 }
 
 // Hostname identifies the configured endpoint, without a port or DNS lookup.
@@ -126,8 +127,9 @@ func New(server string) (*Client, error) {
 // HTTPError exposes only the public Factory error vocabulary. Neither arbitrary
 // error bodies nor request URLs (which can carry cursors) reach diagnostics.
 type HTTPError struct {
-	Status int
-	Code   string
+	Status     int
+	Code       string
+	RetryAfter string // the Retry-After header of a 429, unparsed
 }
 
 var messages = map[string]string{
@@ -135,6 +137,12 @@ var messages = map[string]string{
 	"invalid_cursor":     "Refresh from start with the selected filters.",
 	"resource_not_found": "The selected resource was not found.",
 	"projection_failed":  "Factory observations could not be loaded.",
+
+	"slow_down":                "Polling is too fast.",
+	"too_many_signin_attempts": "Too many sign-in attempts. Try again later.",
+	"github_state_invalid":     "The sign-in code is not valid.",
+	"access_denied":            "Sign-in was denied on GitHub.",
+	"not_team_director":        "Read only: you do not direct this team.",
 }
 
 func (e *HTTPError) Error() string {
@@ -149,7 +157,7 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) (json.
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, params url.Values, authenticated bool) (json.RawMessage, error) {
-	raw, _, err := c.send(ctx, http.MethodGet, path, params, nil, authenticated)
+	raw, _, err := c.send(ctx, call{method: http.MethodGet, path: path, params: params, authenticated: authenticated})
 	return raw, err
 }
 
@@ -160,40 +168,76 @@ func (c *Client) postJSON(ctx context.Context, path string, body any, authentica
 	if err != nil {
 		return nil, 0, errors.New("invalid Factory request")
 	}
-	return c.send(ctx, http.MethodPost, path, nil, payload, authenticated)
+	return c.send(ctx, call{method: http.MethodPost, path: path, body: payload, authenticated: authenticated})
 }
 
-func (c *Client) send(ctx context.Context, method, path string, params url.Values, body []byte, authenticated bool) (json.RawMessage, int, error) {
-	u := c.base
-	u.Path = path
-	u.RawQuery = params.Encode()
-	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
+// call is one request. session, when set, is a session that is not stored yet;
+// it is sent for this call only, and a 401 does not touch the store.
+type call struct {
+	method, path  string
+	params        url.Values
+	body          []byte
+	authenticated bool
+	session       string
+}
+
+func (c *Client) secureTransport() bool {
+	host := c.base.Hostname()
+	return c.base.Scheme == "https" || strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+}
+
+// credentials picks the one header a call carries. A stored session goes on
+// every call, reads included. The operator token goes only on authenticated
+// calls, by the rules in credentialFor.
+func (c *Client) credentials(ctx context.Context, k call) (header, value string, stored bool, err error) {
+	switch {
+	case k.session != "":
+		header, value = sessionHeader, k.session
+	case k.authenticated:
+		if header, value, err = c.credential(ctx); err != nil {
+			return "", "", false, err
+		}
+		if value == "" {
+			return "", "", false, errNoCredential
+		}
+		stored = header == sessionHeader
+	default:
+		session, found, err := c.sessions.Load(c.origin)
+		if err != nil || !found {
+			return "", "", false, err // no credential: the read goes out as it always did
+		}
+		header, value, stored = sessionHeader, session, true
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
+	if !c.secureTransport() {
+		if header == sessionHeader {
+			return "", "", false, errors.New("user sessions require HTTPS or a loopback controller")
+		}
+		return "", "", false, errors.New("operator credentials require HTTPS or a loopback controller")
+	}
+	return header, value, stored, nil
+}
+
+func (c *Client) send(ctx context.Context, k call) (json.RawMessage, int, error) {
+	u := c.base
+	u.Path = k.path
+	u.RawQuery = k.params.Encode()
+	var reader io.Reader
+	if k.body != nil {
+		reader = bytes.NewReader(k.body)
+	}
+	req, err := http.NewRequestWithContext(ctx, k.method, u.String(), reader)
 	if err != nil {
 		return nil, 0, errors.New("invalid Factory request")
 	}
 	req.Header.Set("Accept", "application/json")
-	if body != nil {
+	if k.body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if authenticated {
-		header, value, err := c.credential(ctx)
-		if err != nil {
-			return nil, 0, err
-		}
-		if value == "" {
-			return nil, 0, errNoCredential
-		}
-		host := c.base.Hostname()
-		if c.base.Scheme != "https" && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
-			if header == sessionHeader {
-				return nil, 0, errors.New("user sessions require HTTPS or a loopback controller")
-			}
-			return nil, 0, errors.New("operator credentials require HTTPS or a loopback controller")
-		}
+	header, value, stored, err := c.credentials(ctx, k)
+	if err != nil {
+		return nil, 0, err
+	}
+	if value != "" {
 		req.Header.Set(header, value)
 	}
 	resp, err := c.http.Do(req)
@@ -207,14 +251,13 @@ func (c *Client) send(ctx context.Context, method, path string, params url.Value
 		return nil, 0, ErrUnavailable
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && (method == http.MethodGet || resp.StatusCode/100 != 2) {
-		status := &HTTPError{Status: resp.StatusCode}
-		var envelope struct{ Detail struct{ Code string } }
-		detail, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
-		if err == nil && len(detail) <= 8192 && json.Unmarshal(detail, &envelope) == nil {
-			if _, ok := messages[envelope.Detail.Code]; ok {
-				status.Code = envelope.Detail.Code
-			}
+	if resp.StatusCode != http.StatusOK && (k.method == http.MethodGet || resp.StatusCode/100 != 2) {
+		status := &HTTPError{Status: resp.StatusCode, Code: errorCode(resp.Body)}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			status.RetryAfter = resp.Header.Get("Retry-After")
+		}
+		if resp.StatusCode == http.StatusUnauthorized && k.session == "" && k.path != statusPath {
+			return nil, resp.StatusCode, c.unauthorized(ctx, status, stored, k.authenticated)
 		}
 		return nil, resp.StatusCode, status
 	}
@@ -229,6 +272,28 @@ func (c *Client) send(ctx context.Context, method, path string, params url.Value
 		return nil, 0, errors.New("Factory response exceeds size limit")
 	}
 	return raw, resp.StatusCode, nil
+}
+
+// errorCode reads the public error code of a failed response. The controller
+// sends it as detail.code or as a plain detail string. Nothing else is kept.
+func errorCode(body io.Reader) string {
+	raw, err := io.ReadAll(io.LimitReader(body, 8193))
+	if err != nil || len(raw) > 8192 {
+		return ""
+	}
+	var envelope struct{ Detail json.RawMessage }
+	if json.Unmarshal(raw, &envelope) != nil {
+		return ""
+	}
+	var code string
+	var object struct{ Code string }
+	if json.Unmarshal(envelope.Detail, &code) != nil && json.Unmarshal(envelope.Detail, &object) == nil {
+		code = object.Code
+	}
+	if _, ok := messages[code]; !ok {
+		return ""
+	}
+	return code
 }
 
 func listParams(q Query) (url.Values, error) {
