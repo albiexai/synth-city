@@ -8,6 +8,11 @@ import 'read_scaffold.dart';
 import 'relative_time.dart';
 import 'visible_refresh.dart';
 
+extension on CampaignHealth {
+  bool get snapshotNotRecorded =>
+      source == 'unavailable' && itemTimeReason == 'no_snapshot';
+}
+
 class CampaignRetrospective extends StatefulWidget {
   const CampaignRetrospective({
     super.key,
@@ -138,7 +143,7 @@ class _CampaignRetrospectiveState extends State<CampaignRetrospective> {
               ),
             RelativeReadTime(time: stored.readAt, clock: widget.client.now),
             const SizedBox(height: 12),
-            if (stored.health.source == 'unavailable' && stored.pace == null)
+            if (stored.health.snapshotNotRecorded && stored.pace == null)
               const ReadNotice(
                 icon: Icons.history,
                 title: 'Not recorded',
@@ -171,7 +176,7 @@ class _HealthSection extends StatelessWidget {
         children: [
           const _Heading('Final snapshot'),
           if (health.source == 'unavailable')
-            const Text('Not recorded')
+            Text(health.snapshotNotRecorded ? 'Not recorded' : 'Unavailable')
           else ...[
             if (health.asOf case final cutoff?)
               Text(
@@ -195,11 +200,11 @@ class _HealthSection extends StatelessWidget {
                   ),
                 ),
             ] else
-              Text(
-                health.itemTimeReason == 'item_time_invalid'
-                    ? 'Item timing: unavailable'
-                    : 'Item timing: not recorded',
-              ),
+              Text(switch (health.itemTimeReason) {
+                'snapshot_without_item_time' || 'no_snapshot' =>
+                  'Item timing: not recorded',
+                _ => 'Item timing: unavailable',
+              }),
             const SizedBox(height: 12),
             Text(
               cost == null
