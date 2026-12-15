@@ -55,6 +55,10 @@ _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
 
 _DIRECTOR_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
     "/agent-teams/presets/{preset_id}/supervisor": (("preset", "preset_id"),),
+    # S3c part B: the two redacted projections a Supervisor reads (#2442).
+    "/agent-teams/presets/{preset_id}/supervisor-view/workspaces": (("preset", "preset_id"),),
+    "/agent-teams/presets/{preset_id}/work-items/{item_id}/supervisor-view/acceptance": (
+        ("preset", "preset_id"), ("work_item", "item_id")),
 }
 
 # S3c: what a managed Supervisor may read, only for the teams it acts for. A target names the resource whose team
@@ -75,6 +79,9 @@ SUPERVISOR_READS: dict[tuple[str, str], tuple[tuple[TargetKind, str], ...] | Lit
         ("/agent-teams/presets/{preset_id}/github-scopes", _PRESET),
         ("/agent-teams/presets/{preset_id}/terminal-revisions", _PRESET),
         ("/agent-teams/presets/{preset_id}/supervisor", _PRESET),
+        ("/agent-teams/presets/{preset_id}/supervisor-view/workspaces", _PRESET),
+        ("/agent-teams/presets/{preset_id}/work-items/{item_id}/supervisor-view/acceptance",
+         (("preset", "preset_id"), ("work_item", "item_id"))),
         ("/agent-teams/github-scopes/{scope_id}/coordination", _SCOPE),
         ("/agent-teams/github-scopes/{scope_id}/settings", _SCOPE),
         ("/factory/repositories/{scope_id}", _SCOPE),

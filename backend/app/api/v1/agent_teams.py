@@ -6,7 +6,7 @@ import logging
 import ipaddress
 from datetime import datetime, timedelta, timezone
 from string import Formatter
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import httpx
 
@@ -49,6 +49,7 @@ from app.models.database import (
     FactoryAuditEvent,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
+    GithubHeadReview,
     GithubMilestoneWait,
     GithubWorkItem,
     GithubWorkspace,
@@ -383,6 +384,93 @@ async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
     if observation is None:
         raise HTTPException(status_code=404, detail="supervisor_team_missing")
     return observation
+
+
+class SupervisorViewWorkspace(BaseModel):
+    """S3c: one workspace lease as a Supervisor may see it. No path, token, process or error text."""
+
+    workspace_id: int
+    scope_id: int
+    state: Literal["leased", "available", "disabled"]
+    item_id: int | None
+    slot_id: int | None
+
+
+class SupervisorViewAcceptance(BaseModel):
+    """S3c: the exact-head verdict a Supervisor may see. No summary, evidence link or member ids."""
+
+    item_id: int
+    head_sha: str | None
+    verdict: str | None
+    verifier_slot_id: int | None
+    recorded_at: datetime | None
+
+
+async def _team_workspaces(db: AsyncSession, preset_id: int) -> list[tuple[GithubWorkspace, int | None]]:
+    """This team's workspaces with the leased item's owner slot; never another team's."""
+    rows = await db.execute(
+        select(GithubWorkspace, GithubWorkItem.owner_slot_id)
+        .join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id)
+        .outerjoin(GithubWorkItem, GithubWorkItem.id == GithubWorkspace.leased_item_id)
+        .where(TeamGithubScope.preset_id == preset_id)
+        .order_by(GithubWorkspace.id)
+    )
+    return [(workspace, slot_id) for workspace, slot_id in rows.all()]
+
+
+async def _team_work_item(db: AsyncSession, preset_id: int, item_id: int) -> GithubWorkItem | None:
+    """The work item only if it belongs to this team; an admin read names the team too."""
+    return await db.scalar(
+        select(GithubWorkItem).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+        .where(GithubWorkItem.id == item_id, TeamGithubScope.preset_id == preset_id)
+    )
+
+
+async def _current_head_review(db: AsyncSession, item: GithubWorkItem) -> GithubHeadReview | None:
+    """The current attempt's latest active verdict only; an earlier attempt's review is history."""
+    if not item.dispatch_nonce:
+        return None
+    return await db.scalar(
+        select(GithubHeadReview).where(
+            GithubHeadReview.work_item_id == item.id, GithubHeadReview.dispatch_nonce == item.dispatch_nonce,
+            GithubHeadReview.status == "active",
+        ).order_by(GithubHeadReview.created_at.desc(), GithubHeadReview.id.desc()).limit(1)
+    )
+
+
+@router.get("/presets/{preset_id}/supervisor-view/workspaces", response_model=list[SupervisorViewWorkspace],
+            dependencies=[Depends(require_user_or_legacy_operator)])
+async def supervisor_view_workspaces(preset_id: int, response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    if await db.get(AgentTeamPreset, preset_id) is None:
+        raise HTTPException(status_code=404, detail="preset_not_found")
+    views = []
+    for workspace, slot_id in await _team_workspaces(db, preset_id):
+        leased = workspace.leased_item_id is not None
+        state = "leased" if leased else "available" if workspace.enabled and workspace.dispatchable else "disabled"
+        views.append(SupervisorViewWorkspace(
+            workspace_id=workspace.id, scope_id=workspace.scope_id, state=state,
+            item_id=workspace.leased_item_id, slot_id=slot_id if leased else None,
+        ))
+    return views
+
+
+@router.get("/presets/{preset_id}/work-items/{item_id}/supervisor-view/acceptance",
+            response_model=SupervisorViewAcceptance, dependencies=[Depends(require_user_or_legacy_operator)])
+async def supervisor_view_acceptance(
+    preset_id: int, item_id: int, response: Response, db: AsyncSession = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    item = await _team_work_item(db, preset_id, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="work_item_not_found")
+    review = await _current_head_review(db, item)
+    if review is None:
+        return SupervisorViewAcceptance(item_id=item.id, head_sha=None, verdict=None, verifier_slot_id=None,
+                                        recorded_at=None)
+    slot_id = await db.scalar(select(MailTeamMember.team_slot_id).where(MailTeamMember.id == review.reviewer_member_id))
+    return SupervisorViewAcceptance(item_id=item.id, head_sha=review.head_sha, verdict=review.verdict,
+                                    verifier_slot_id=slot_id, recorded_at=review.created_at)
 
 
 @router.put("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation)

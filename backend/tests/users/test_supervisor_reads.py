@@ -11,7 +11,9 @@ from app.api.v1 import deps, factory_maintenance
 from app.api.v1.read_authority import (
     READ_AUTHORITY, SUPERVISOR_READS, ActorReadIdentity, require_user_or_legacy_operator,
 )
-from app.models.database import Campaign, SupervisorSession
+from app.models.database import (
+    AgentTeamSlot, Campaign, GithubHeadReview, GithubWorkItem, GithubWorkspace, SupervisorSession, TeamDirector,
+)
 from app.services import factory_projection_service as projections
 from app.services import supervisor_caller as caller
 from tests.users.test_supervisor_caller import API, HEADERS
@@ -190,3 +192,87 @@ async def test_terminal_revisions_are_redacted_for_a_supervisor(monkeypatch):
     monkeypatch.setattr(factory_maintenance, "terminal_revision_report", fixture_report)
     result = await factory_maintenance.terminal_revisions(11, Response(), ActorReadIdentity(41, frozenset({11})), None)
     assert result["revisions"] == [{"id": 1, "details_redacted": True}]
+
+
+WORKSPACES = API + "/agent-teams/presets/{preset_id}/supervisor-view/workspaces"
+ACCEPTANCE = API + "/agent-teams/presets/{preset_id}/work-items/{item_id}/supervisor-view/acceptance"
+SECRETS = ("fixture-lease-token", "/fixture/private/dispatch-1", "Fixture review summary", "https://evidence.invalid")
+
+
+async def _seed_projections(user_store, teams):
+    """Team 11: one leased and one disabled workspace; an old-attempt review newer than the current one."""
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import select
+
+    now = datetime.utcnow()
+    async with user_store.begin() as db:
+        slot = await db.scalar(select(AgentTeamSlot.id).where(AgentTeamSlot.preset_id == 11))
+        item = await db.get(GithubWorkItem, 51)
+        item.dispatch_nonce, item.owner_slot_id = "nonce-current", slot
+        db.add_all([
+            GithubWorkspace(scope_id=21, path="/fixture/private/dispatch-1", leased_item_id=51,
+                            lease_token="fixture-lease-token", leased_owner_pid=4242, leased_owner_proc_start="99"),
+            GithubWorkspace(scope_id=21, path="/fixture/private/dispatch-2", enabled=False, provision_error="boom"),
+            GithubWorkspace(scope_id=21, path="/fixture/private/dispatch-3"),
+            GithubWorkspace(scope_id=22, path="/fixture/other-team/dispatch-1"),  # team 12: never listed for 11
+        ])
+        for nonce, head, minutes in (("nonce-current", "a" * 40, 2), ("nonce-old", "b" * 40, 1)):
+            db.add(GithubHeadReview(
+                work_item_id=51, dispatch_nonce=nonce, pr_number=7, head_sha=head, reviewer_member_id=teams[0]["member_id"],
+                verdict="accepted", summary="Fixture review summary", evidence_url="https://evidence.invalid/r",
+                created_at=now - timedelta(minutes=minutes)))
+    return slot
+
+
+async def test_projections_return_only_their_whitelisted_keys(client, teams, user_store):
+    from sqlalchemy import select
+
+    from app.models.database import MailTeamMember
+
+    slot = await _seed_projections(user_store, teams)
+    async with user_store() as db:
+        verifier_slot = await db.scalar(select(MailTeamMember.team_slot_id).where(
+            MailTeamMember.id == teams[0]["member_id"]))
+    workspaces = await client.get(_on(WORKSPACES, teams[0]), headers=HEADERS)
+    acceptance = await client.get(_on(ACCEPTANCE, teams[0]), headers=HEADERS)
+    for response in (workspaces, acceptance):
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert not any(secret in response.text for secret in SECRETS)
+    rows = workspaces.json()
+    assert {frozenset(row) for row in rows} == {frozenset({"workspace_id", "scope_id", "state", "item_id", "slot_id"})}
+    assert [(row["state"], row["item_id"], row["slot_id"]) for row in rows] == [
+        ("leased", 51, slot), ("disabled", None, None), ("available", None, None)]
+    # The current attempt's verdict, not a newer one from an earlier attempt.
+    assert acceptance.json() == {"item_id": 51, "head_sha": "a" * 40, "verdict": "accepted",
+                                 "verifier_slot_id": verifier_slot, "recorded_at": acceptance.json()["recorded_at"]}
+    assert acceptance.json()["recorded_at"] is not None
+
+
+@pytest.mark.parametrize("path", [WORKSPACES, ACCEPTANCE])
+async def test_projections_are_refused_after_the_supervisor_stops(client, teams, user_store, path):
+    assert (await client.get(_on(path, teams[0]), headers=HEADERS)).status_code == 200
+    async with user_store.begin() as db:
+        await db.execute(update(SupervisorSession).where(SupervisorSession.id == 101).values(state="stopped"))
+    assert refusal(await client.get(_on(path, teams[0]), headers=HEADERS)) == (403, "supervisor_pane_not_bound")
+
+
+async def test_acceptance_refuses_another_teams_item_under_an_acting_team(client, teams, user_store):
+    path = ACCEPTANCE.format(preset_id=11, item_id=52)
+    assert refusal(await client.get(path, headers=HEADERS)) == (403, "supervisor_team_not_acting")
+    director_id, _, director = await issue_session(user_store, "director-11", role="member")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=11, user_id=director_id))
+    assert refusal(await client.get(path, headers=director)) == (403, "not_team_director")
+    _, _, admin = await issue_session(user_store, "admin-11", role="admin")
+    assert refusal(await client.get(path, headers=admin)) == (404, "work_item_not_found")
+
+
+@pytest.mark.parametrize("path", [WORKSPACES, ACCEPTANCE])
+async def test_projections_are_director_reads(client, teams, user_store, path):
+    _, _, member = await issue_session(user_store, "member-11", role="member")
+    assert refusal(await client.get(_on(path, teams[0]), headers=member)) == (403, "not_team_director")
+    director_id, _, director = await issue_session(user_store, "director-11", role="member")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=11, user_id=director_id))
+    assert (await client.get(_on(path, teams[0]), headers=director)).status_code == 200
