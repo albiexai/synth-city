@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import agent_teams
@@ -14,6 +14,7 @@ from app.api.v1.read_authority import is_admin_read_session
 from app.config import Settings, settings
 from app.database import get_db
 from app.services import factory_audit_service as audit
+from app.services import connect_phone
 from app.services.installation import fixes, runner, settings_view
 from app.services.installation.layout import load_layout
 
@@ -65,6 +66,21 @@ async def read_installation_checks(request: Request = None):
     ):
         response["operator_key_configured"] = key_configured
     return response
+
+
+@router.get("/connect-phone")
+async def read_connect_phone(response: Response, db: AsyncSession = Depends(get_db)):
+    """#2129: the text and the QR code that add this factory to the Android app. Nothing when a condition fails.
+
+    No Director-key dependency: the route returns no file content, and the browser sends the key only on some reads.
+    With sign-in on, the admin read class (read_authority.py) lets only an admin in. With sign-in off, the answer is
+    always {available: false}.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    payload = await connect_phone.connect_phone_payload(db)
+    if payload is None:
+        return {"available": False}
+    return {"available": True, "payload": payload, "svg": connect_phone.render_svg(payload)}
 
 
 @router.get("/settings", dependencies=[Depends(require_operator_for_file_access)])
