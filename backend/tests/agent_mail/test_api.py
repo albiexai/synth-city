@@ -3707,7 +3707,7 @@ async def test_actor_replies_apply_the_same_thread_gate_as_reads(auth_client, db
     auth = {"Authorization": f"Bearer {created.json()['token']}"}
     refused = await auth_client.post(f"/api/v1/external/agent-mail/threads/{root.id}/replies", headers=auth,
                                 json={"body_markdown": "Reply"})
-    assert refused.status_code == 403
+    assert refused.status_code == 404
     assert await db.scalar(select(MailMessage.id).where(MailMessage.thread_root_id == root.id,
                                                       MailMessage.sender_actor_id == actor_id)) is None
     preset = AgentTeamPreset(name="Addressed team", supervisor_actor_id=actor_id)
