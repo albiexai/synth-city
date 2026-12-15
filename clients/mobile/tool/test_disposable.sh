@@ -13,8 +13,9 @@ port=${E2E_PORT:-18765}
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 ]] || exit 2
 origin=http://127.0.0.1:$port
 read_local() { curl --fail --silent --show-error --noproxy '*' "$origin$1"; }
-read_local /health | jq -e '(.test_instance | type) == "object"' >/dev/null || {
-  echo 'Refusing a controller that does not report a test instance.' >&2
+version=$(read_local /health | jq -er 'select((.test_instance | type) == "object") |
+  (.version // "Unknown") | select(type == "string" and length <= 64 and test("^[0-9A-Za-z.+-]+$"))') || {
+  echo 'Refusing a controller without a test instance or with an invalid version.' >&2
   exit 2
 }
 factory=/api/v1/factory
@@ -36,6 +37,7 @@ fi
 campaign=$(jq -c 'if . == null then null else {id,selector,team:.team.name,merged:.merged.value,scope:.in_scope.value,source:.source.kind,reason:(.merged.reason // .in_scope.reason)} end' <<<"$campaign")
 adb -s "$EMULATOR" reverse tcp:18765 tcp:"$port"
 flutter test integration_test/overview_test.dart -d "$EMULATOR" \
+  --dart-define="EXPECTED_VERSION=$version" \
   --dart-define="EXPECTED_FACTORY=$factory_name" \
   --dart-define="EXPECTED_COUNTS=$counts" --dart-define="EXPECTED_ITEM=$item" \
   --dart-define="EXPECTED_TEAMS=$roster" --dart-define="BOUND_TEAM=$bound" \

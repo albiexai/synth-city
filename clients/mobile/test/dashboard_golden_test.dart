@@ -34,7 +34,19 @@ final class _Seed implements FactoryTransport {
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    if (uri.path == '/health') {
+      return ok({
+        'version': switch (screen) {
+          'controller_old' => '4.4.3',
+          'controller_new' => '4.7.0',
+          _ => '4.5.0',
+        },
+      });
+    }
     if (uri.path.endsWith('/overview')) {
+      if (screen == 'controller_old' || screen == 'controller_new') {
+        return ok({'schema_version': 2});
+      }
       if (screen == 'loading') {
         pending = Completer<FactoryResponse>();
         return pending!.future;
@@ -219,6 +231,8 @@ void main() {
         'campaigns',
         ..._historyScreens,
         'about',
+        'controller_old',
+        'controller_new',
         'loading',
         'stale',
         'unavailable',
@@ -236,6 +250,9 @@ void main() {
         'members',
         'campaigns',
         ..._historyScreens,
+        'about',
+        'controller_old',
+        'controller_new',
         'loading',
         'stale',
         'unavailable',
@@ -347,6 +364,13 @@ void main() {
             await tap(find.byTooltip('More options'));
             await tap(find.text('About'));
             expect(find.text('Read-only prototype'), findsOneWidget);
+            expect(find.text('Controller version 4.5.0'), findsOneWidget);
+          } else if (screen == 'controller_old' || screen == 'controller_new') {
+            expect(find.text('Overview unavailable'), findsNothing);
+            expect(
+              find.text(screen == 'controller_old' ? 'Controller too old' : 'Controller too new'),
+              findsOneWidget,
+            );
           } else if (screen == 'overview') {
             expect(find.text('Live'), findsOneWidget);
             expect(t.widget<RawImage>(find.byType(RawImage)).image, isNotNull);

@@ -140,9 +140,10 @@ void main() {
       final pubspec = File('pubspec.yaml').readAsLinesSync();
       final version = pubspec.singleWhere((s) => s.startsWith('version:'));
       expect(
-        find.text('Version ${version.substring(8).trim()}'),
+        find.text('App version ${version.substring(8).trim()}'),
         findsOneWidget,
       );
+      expect(find.text('Controller version Unknown'), findsOneWidget);
       expect(find.text('Read-only prototype'), findsOneWidget);
       expect(
         find.text(

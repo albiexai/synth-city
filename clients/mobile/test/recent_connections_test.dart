@@ -28,6 +28,8 @@ class _Transport implements FactoryTransport {
   String? instanceId = _id;
   String? offline;
   bool enabled = true, deviceFlow = true;
+  FactoryResponse? authStatus;
+  String? version;
   Completer<FactoryResponse>? pendingMe;
   Completer<FactoryResponse>? pendingSignOut;
   Completer<FactoryResponse>? lateName;
@@ -58,8 +60,8 @@ class _Transport implements FactoryTransport {
     }
     if (uri.path == refuse) return const FactoryResponse(401, []);
     return switch (uri.path) {
-      '/health' => ok({'status': 'running'}),
-      _status => ok({
+      '/health' => ok({'status': 'running', if (version != null) 'version': version}),
+      _status => authStatus ?? ok({
         'instance_id': _id,
         'signin_enabled': enabled,
         'device_flow_enabled': deviceFlow,
@@ -174,7 +176,7 @@ void main() {
       );
       await t.pumpAndSettle();
       expect(find.text('Live workshop'), findsWidgets);
-      expect(paths(), [_status, _me, _overview, campaignListPath]);
+      expect(paths(), [_status, _me, '/health', _overview, campaignListPath]);
       expect(wire.visits.map((u) => u.origin).toSet(), {_first});
     },
   );
@@ -195,7 +197,7 @@ void main() {
         });
         await start(t);
         expect(wire.visits.map((u) => u.origin).toSet(), {_loopback});
-        expect(paths(), [_overview, '/api/v1/status', campaignListPath]);
+        expect(paths(), ['/health', _overview, '/api/v1/status', campaignListPath]);
       },
     );
   }
@@ -356,6 +358,19 @@ void main() {
     },
   );
 
+  testWidgets('a missing sign-in route alone cannot identify an old controller', (t) async {
+    wire.authStatus = const FactoryResponse(404, []);
+    await start(t);
+    expect(find.textContaining('does not report phone sign-in support'), findsOneWidget);
+    expect(find.textContaining('Update the controller.'), findsNothing);
+    wire.version = '4.4.0';
+    await t.tap(find.text('Retry'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Update the controller.'), findsOneWidget);
+    expect(paths(), [_status, '/health', _status, '/health']);
+    expect(wire.stored.keys, contains(_first));
+  });
+
   for (final enabled in [false, true]) {
     testWidgets(
       'disabled ${enabled ? 'device flow' : 'sign-in'} does not fall back to anonymous HTTPS',
@@ -364,7 +379,7 @@ void main() {
         wire.enabled = enabled;
         wire.deviceFlow = false;
         await start(t);
-        expect(paths(), [_status]);
+        expect(paths(), [_status, if (!enabled) '/health']);
         expect(
           find.textContaining(enabled ? 'not enabled' : 'sign-in off'),
           findsOneWidget,

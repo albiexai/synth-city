@@ -98,6 +98,14 @@ class _SynthMobileState extends State<SynthMobile> {
     access = _Access.blocked;
   });
 
+  // An absent or incomplete sign-in endpoint does not prove a release number.
+  Future<void> _signInProblem(int current, String reason) async {
+    final version = await client.controllerVersion(origin);
+    if (!mounted || current != selection) return;
+    final notice = version.notice;
+    _block(notice == null ? reason : '${notice.message}\n\n$reason');
+  }
+
   Future<void> _select(
     Uri next, {
     bool explicit = false,
@@ -126,9 +134,10 @@ class _SynthMobileState extends State<SynthMobile> {
       final status = await client.authStatus(next);
       if (!mounted || current != selection) return;
       if (status == null) {
-        _block('This factory needs Synth City 4.5 or later.');
+        await _signInProblem(current, 'This factory does not report phone sign-in support.');
       } else if (!status.enabled) {
-        _block(
+        await _signInProblem(
+          current,
           'This factory has sign-in off. The app connects only to factories with sign-in.',
         );
       } else {
@@ -165,14 +174,16 @@ class _SynthMobileState extends State<SynthMobile> {
       }
     } on Exception catch (error) {
       if (!mounted || current != selection) return;
+      if (error is FormatException) {
+        await _signInProblem(current, 'This app cannot verify phone sign-in for this factory.');
+        return;
+      }
       _block(switch (error) {
         PlatformException() || MissingPluginException() =>
           'Unlock this phone to use secure session storage.',
         ReadForbidden() => 'Not allowed',
         FactoryRateLimited() => 'Rate limited. Try again later.',
         SignInRequired() => 'Sign in needed',
-        FormatException() =>
-          'This factory needs Synth City 4.6 or later for phone sign-in.',
         _ => 'Not reachable from this network',
       });
     }

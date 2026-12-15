@@ -36,6 +36,7 @@ class OverviewDashboard extends StatelessWidget {
     listenable: controller,
     builder: (context, _) {
       final observation = controller.observation;
+      final notice = controller.version.notice;
       final lastRead = controller.lastRead;
       final wait = controller.retryIn();
       final limited = wait > Duration.zero;
@@ -68,6 +69,15 @@ class OverviewDashboard extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
               children: [
                 if (observation != null && lastRead != null) ...[
+                  if (notice != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: ReadNotice(
+                        icon: Icons.info_outline,
+                        title: notice.title,
+                        message: notice.message,
+                      ),
+                    ),
                   ReadAgeClock(
                     time: lastRead,
                     observedAt: observation.generatedAt,
@@ -167,6 +177,15 @@ class OverviewDashboard extends StatelessWidget {
                         onAction: checkSignIn ?? changeController,
                         primaryAction: true,
                       ),
+                      OverviewStatus.unavailable when notice != null && !limited =>
+                        ReadNotice(
+                          icon: Icons.info_outline,
+                          title: notice.title,
+                          message: notice.message,
+                          action: 'Retry',
+                          onAction: canRefresh ? refresh : null,
+                          primaryAction: true,
+                        ),
                       _ => ReadNotice(
                         icon: Icons.cloud_off_outlined,
                         title: 'Overview unavailable',
