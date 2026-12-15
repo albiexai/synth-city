@@ -933,10 +933,12 @@ async def _backfill_supervisor_mail_actor_provenance(conn) -> None:
 
 
 async def _backfill_supervisor_binding_source(conn) -> None:
-    if await record_compat_migration(conn, "v46_team_supervisor_binding_source", if_absent=True):
+    unclassified = "supervisor_actor_id IS NOT NULL AND supervisor_binding_source IS NULL"
+    has_legacy_bindings = await conn.scalar(text(f"SELECT 1 FROM agent_team_presets WHERE {unclassified} LIMIT 1"))
+    if has_legacy_bindings and await record_compat_migration(conn, "v46_team_supervisor_binding_source", if_absent=True):
         await conn.execute(text(
             "UPDATE agent_team_presets SET supervisor_binding_source = 'team' "
-            "WHERE supervisor_actor_id IS NOT NULL AND supervisor_binding_source IS NULL"
+            f"WHERE {unclassified}"
         ))
 
 

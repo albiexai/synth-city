@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.database import _backfill_supervisor_binding_source
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, MailExternalActor, TeamDirector
@@ -144,6 +144,9 @@ async def test_legacy_binding_source_backfill(user_store):
         await db.flush()
         await _backfill_supervisor_binding_source(await db.connection())
         await _backfill_supervisor_binding_source(await db.connection())
+        assert await db.scalar(text(
+            "SELECT count(*) FROM deck_compat_migrations WHERE name = 'v46_team_supervisor_binding_source'"
+        )) == 1
     assert await team_binding(user_store, legacy) == (actor, "team", 0)
     assert await team_binding(user_store, inherited) == (actor, "factory", 0)
 
