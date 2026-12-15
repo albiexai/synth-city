@@ -179,7 +179,7 @@ func TestOverviewCountOpensTheBoardWithItsCategory(t *testing.T) {
 				m.key("down", epoch)
 			}
 			cmd := m.key("enter", epoch)
-			if m.overview != nil || m.query.Category != tc.want || m.query.Team != 42 || cmd == nil {
+			if m.overview != nil || m.query.Category != tc.want || m.query.Team != 0 || cmd == nil {
 				t.Fatalf("category %q, team %d, overview open %v", m.query.Category, m.query.Team, m.overview != nil)
 			}
 			cmd()
@@ -523,4 +523,189 @@ func TestOverviewGoldens(t *testing.T) {
 		openOverview(t, m, epoch)
 		assertGolden(t, "overview_narrow", frame(t, m, 40, 16))
 	})
+}
+
+// twoTeams is a factory with two teams. Its List filters as the controller does: by team, by campaign and by
+// category. The Overview counts are those of the whole factory.
+type twoTeams struct {
+	*overviewScript
+	items    []factory.Work
+	campaign map[int64]bool // the items of team 42's live campaign
+	seen     []factory.Query
+}
+
+const campaignSelector = "label:a"
+
+func newTwoTeams(t *testing.T, team int64) (*model, *twoTeams) {
+	t.Helper()
+	t.Setenv("NO_COLOR", "1")
+	c := &twoTeams{overviewScript: &overviewScript{script: &script{}, list: campaignFixture()}, campaign: map[int64]bool{}}
+	counts := map[string]int{}
+	id := int64(0)
+	add := func(category string, team int64, inCampaign bool) {
+		id++
+		c.items = append(c.items, factory.Work{ID: id, TeamID: team, Category: category, Title: "work"})
+		c.campaign[id] = inCampaign
+		counts[category]++
+		counts["total"]++
+	}
+	for i, category := range factory.BoardCategories() {
+		add(category, 42, true)  // in team 42's live campaign
+		add(category, 42, false) // team 42, an earlier campaign
+		for range i + 1 {
+			add(category, 43, false)
+		}
+	}
+	c.data = factory.Overview{GeneratedAt: epoch, Counts: counts}
+	m := newModel(t.Context(), c, factory.Query{Team: team, Category: "all"}, 0, 5*time.Second)
+	m.width, m.height, m.host = 80, 50, "factory.test"
+	if team != 0 {
+		m.teamName = "Team 42"
+	}
+	t.Cleanup(func() { m.key("q", epoch) })
+	return m, c
+}
+
+func (c *twoTeams) List(ctx context.Context, q factory.Query) (factory.Page, error) {
+	c.seen = append(c.seen, q)
+	page := factory.Page{}
+	for _, w := range c.items {
+		switch {
+		case q.Team != 0 && w.TeamID != q.Team,
+			q.Campaign != 0 && !c.campaign[w.ID],
+			q.Category != "" && q.Category != "all" && w.Category != q.Category:
+			continue
+		}
+		page.Items = append(page.Items, w)
+	}
+	page.Total = len(page.Items)
+	page.Counts = map[string]int{"total": page.Total}
+	if q.Campaign != 0 {
+		page.CampaignSelector = campaignSelector
+	}
+	return page, nil
+}
+
+func (c *twoTeams) CampaignList(ctx context.Context, q factory.CampaignQuery) (factory.CampaignPage, error) {
+	if q.Team != 42 {
+		return factory.CampaignPage{}, nil
+	}
+	live := factory.Campaign{ID: 7, TeamID: 42, Selector: campaignSelector, Status: "active"}
+	return factory.CampaignPage{Items: []factory.Campaign{live}, Total: 1}, nil
+}
+
+// openCount opens the Overview, selects the nth count and presses Enter. It returns the board the count opened.
+func openCount(t *testing.T, m *model, row int) {
+	t.Helper()
+	openOverview(t, m, epoch)
+	for range row {
+		m.key("down", epoch)
+	}
+	cmd := m.key("enter", epoch)
+	if cmd == nil || m.overview != nil {
+		t.Fatalf("Enter did not open the board for row %d", row)
+	}
+	m.apply(cmd().(result), epoch)
+}
+
+func TestOverviewCountOpensABoardWithAsManyItemsAsTheCount(t *testing.T) {
+	for row, name := range overviewRows {
+		t.Run(name, func(t *testing.T) {
+			m, c := newTwoTeams(t, 42) // the board is scoped to one team and its live campaign
+			sendPage(m, epoch, row0(1))
+			openCount(t, m, row)
+			category := name
+			if name == "total" {
+				category = "all"
+			}
+			want := c.data.Counts[name]
+			last := c.seen[len(c.seen)-1]
+			if last.Team != 0 || last.Campaign != 0 || last.Category != category {
+				t.Errorf("the board read %+v, want no team, no campaign and category %q", last, category)
+			}
+			if m.page.Total != want || len(m.page.Items) != want {
+				t.Errorf("the board holds %d items for a count of %d", m.page.Total, want)
+			}
+			if m.teamName != "" || m.allTime {
+				t.Errorf("team name %q and all-time %v were not cleared", m.teamName, m.allTime)
+			}
+		})
+	}
+}
+
+func row0(id int64) factory.Work { return factory.Work{ID: id, Category: "active", Title: "work"} }
+
+func TestOverviewCountSaysThatTheTeamFilterWentOnlyWhenThereWasOne(t *testing.T) {
+	m, _ := newTwoTeams(t, 42)
+	openCount(t, m, 0)
+	if m.note != "Showing all teams" {
+		t.Errorf("note %q", m.note)
+	}
+	m, _ = newTwoTeams(t, 0)
+	openCount(t, m, 0)
+	if m.note != "" {
+		t.Errorf("note %q on a board that had no team filter", m.note)
+	}
+}
+
+func TestEscapeOnTheBoardReturnsToTheOverviewOnTheSameCount(t *testing.T) {
+	m, _ := newTwoTeams(t, 42)
+	openCount(t, m, 3)
+	cmd := m.key("esc", epoch)
+	if m.overview == nil || m.overview.selected != 3 || m.overview.counts == nil || m.overviewBack != nil {
+		t.Fatalf("Esc did not bring back the Overview on the same row: %+v", m.overview)
+	}
+	if cmd == nil {
+		t.Fatal("the returned Overview did not start a refresh")
+	}
+	deliver(t, m, cmd, epoch)
+	if !strings.Contains(show(m, epoch), "Needs attention") || m.overview.err != nil {
+		t.Errorf("the refreshed Overview is wrong:\n%s", show(m, epoch))
+	}
+	m.key("esc", epoch) // the Overview closes to the board
+	if m.overview != nil || m.key("esc", epoch) != nil || m.overview != nil {
+		t.Error("a second Esc on the plain board must do nothing")
+	}
+}
+
+func TestEscapeInADetailViewStillReturnsToTheBoardFirst(t *testing.T) {
+	m, _ := newTwoTeams(t, 42)
+	openCount(t, m, 2)
+	m.key("enter", epoch) // inspect the selected item
+	if m.inspect == nil {
+		t.Fatal("no detail view")
+	}
+	m.key("esc", epoch)
+	if m.inspect != nil || m.overview != nil {
+		t.Fatal("Esc in the detail view must return to the board, not to the Overview")
+	}
+	if m.key("esc", epoch); m.overview == nil {
+		t.Error("the next Esc must return to the Overview")
+	}
+}
+
+func TestOpeningTheOverviewAgainForgetsTheEarlierOne(t *testing.T) {
+	m, _ := newTwoTeams(t, 42)
+	openCount(t, m, 1)
+	m.key("H", epoch)
+	if m.overview == nil || m.overview.counts != nil || m.overviewBack != nil {
+		t.Fatal("H must open a new Overview and clear the kept one")
+	}
+	m.key("esc", epoch)
+	if m.key("esc", epoch) != nil || m.overview != nil {
+		t.Error("Esc on the board went back to an Overview the user had left")
+	}
+}
+
+func TestALateAnswerCannotReachAReturnedOverview(t *testing.T) {
+	m, _ := newTwoTeams(t, 42)
+	cmd := m.key("H", epoch)
+	first := cmd().(overviewResult)
+	m.receiveOverview(first, epoch)
+	next := m.key("enter", epoch)
+	m.apply(next().(result), epoch)
+	m.key("esc", epoch)
+	if m.receiveOverview(overviewResult{panel: first.panel, err: context.Canceled}, epoch) != nil || m.overview.err != nil {
+		t.Error("an answer for the closed panel reached the returned one")
+	}
 }
