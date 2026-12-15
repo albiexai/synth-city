@@ -1017,7 +1017,7 @@ async def test_a_skipped_item_whose_pr_merges_settles_and_both_findings_clear_on
         revision.status = "completed"  # WI190's shape: completed, but not a positive settlement (no completed time)
         revision.completed_at = None
         await db.commit()
-        scope_id, item_id = scope.id, item.id
+        scope_id, item_id, preset_id = scope.id, item.id, scope.preset_id
     client = _PullClient()
     client.pull.update(state="open", merged=False, merged_at=None)
 
@@ -1038,5 +1038,7 @@ async def test_a_skipped_item_whose_pr_merges_settles_and_both_findings_clear_on
     await poll()  # the next poll settles the merge, and both findings resolve with no operator action
     async with ops.maker() as db:
         assert await db.scalar(select(GithubWorkItem.dispatch_status).where(GithubWorkItem.id == item_id)) == "merged"
-    assert await _findings(ops, status="open") == []
+    [uncovered] = await _findings(ops, status="open")
+    assert uncovered.kind == ops_module.SUPERVISOR_NOTICE_UNCOVERED
+    assert uncovered.subject == f"team:{preset_id}:operations_finding"
     assert {f.kind for f in await _findings(ops, status="resolved")} == {ITEM_SKIPPED, VERIFYING_AFTER_MERGE}
