@@ -8,6 +8,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app import database
+from app.services.supervisor_caller import SESSION_HEADER
 from app.services.user_sessions import USER_SESSION_HEADER, resolve_mobile_session_identity, signin_enabled
 
 MOBILE_WRITE_EXEMPTIONS = frozenset({("POST", "/auth/sign-out")})
@@ -42,8 +43,11 @@ class MobileSessionAuthority:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and signin_enabled():
-            token = Headers(scope=scope).get(USER_SESSION_HEADER)
-            if token and self._restricted(scope) and await _has_current_mobile_session(scope, token):
+            headers = Headers(scope=scope)
+            token = headers.get(USER_SESSION_HEADER)
+            # Mounted Supervisor routes validate combined credentials with their own request guards.
+            if (token and SESSION_HEADER not in headers and self._restricted(scope)
+                    and await _has_current_mobile_session(scope, token)):
                 response = JSONResponse({"detail": "read_only_session"}, status_code=403)
                 await response(scope, receive, send)
                 return

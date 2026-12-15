@@ -320,9 +320,12 @@ def derive_actor(
         principal = current_principal.get()
         if principal is not None:
             actor["actor_user_id"] = principal.user_id
-            if principal.credential == "session":
-                actor["actor_credential"] = "session"
+            if principal.credential in {"session", "supervisor_pane"}:
+                actor["actor_credential"] = principal.credential
                 actor["actor_reference"] = f"user:{principal.user_id}"
+            if principal.credential == "supervisor_pane":
+                actor["external_actor_id"] = principal.supervisor_actor_id
+                actor["via"] = principal.via
     return actor
 
 
@@ -1025,6 +1028,8 @@ async def record_event(
     for key, value in (context_snapshot or {}).items():
         if value is not None or key not in enriched:
             enriched[key] = value
+    if actor.get("actor_credential") == "supervisor_pane":
+        enriched["external_actor_id"] = actor.get("external_actor_id")
     projected_snapshot = project_snapshot(enriched)
     projected_before = allowlist_values(before_values)
     projected_after = allowlist_values(after_values)

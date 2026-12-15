@@ -4,7 +4,7 @@ import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -33,6 +33,7 @@ from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
+from app.services.supervisor_caller import supervisor_header_gate
 from app.services.user_sessions import missing_signin_settings, signin_enabled
 
 logger = logging.getLogger(__name__)
@@ -130,10 +131,11 @@ app.add_middleware(
 app.add_middleware(MobileSessionAuthority, api_prefix=settings.api_v1_prefix)
 
 # Include API routers
-app.include_router(api_v1_router, prefix=settings.api_v1_prefix, dependencies=[Depends(require_read_authority)])
+app.include_router(api_v1_router, prefix=settings.api_v1_prefix,
+                   dependencies=[Depends(supervisor_header_gate), Depends(require_read_authority)])
 
 
-@app.get("/health", dependencies=[Depends(require_read_authority)])
+@app.get("/health", dependencies=[Depends(supervisor_header_gate), Depends(require_read_authority)])
 async def health():
     """Health check endpoint."""
     if signin_enabled():
@@ -162,6 +164,7 @@ REVALIDATE = "no-cache"
 
 class FrontendFiles(StaticFiles):
     async def get_response(self, path, scope):
+        await supervisor_header_gate(Request(scope))
         response = await super().get_response(path, scope)
         if path.lstrip("/").startswith("assets/"):
             response.headers["Cache-Control"] = HASHED_ASSET_CACHE
@@ -208,7 +211,7 @@ if os.path.exists(frontend_path):
     app.mount("/", FrontendFiles(directory=frontend_path, html=True), name="frontend")
     app.add_exception_handler(404, spa_not_found_exception_handler)
 else:
-    @app.get("/")
+    @app.get("/", dependencies=[Depends(supervisor_header_gate)])
     async def root():
         """Root endpoint fallback when frontend is not built."""
         return {

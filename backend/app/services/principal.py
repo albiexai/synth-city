@@ -7,9 +7,12 @@ from datetime import datetime, timezone
 from typing import Literal, cast
 
 from fastapi import HTTPException, Request
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import enforce_director_access_path, operator_write_context, require_operator
+from app.models.database import FactoryUser
+from app.services import supervisor_caller
 from app.services.user_bootstrap import bootstrap_user_id
 from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity, signin_enabled
 
@@ -18,10 +21,11 @@ from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_iden
 class Principal:
     user_id: int
     role: Literal["admin", "member"]
-    credential: Literal["emergency_key", "session"]
+    credential: Literal["emergency_key", "session", "supervisor_pane"]
     via: str
     is_bootstrap_operator: bool = field(default=False, compare=False, repr=False)
     session_id: int | None = None
+    supervisor_actor_id: int | None = None
 
 
 current_principal: ContextVar[Principal | None] = ContextVar("current_principal", default=None)
@@ -69,6 +73,20 @@ async def resolve_principal(
     request: Request, db: AsyncSession, context: dict, *, source: str, preset_id: int | None = None,
 ) -> Principal:
     """Use the first applicable user credential after the existing Mail refusal."""
+    if supervisor_caller.SESSION_HEADER in request.headers:
+        if supervisor_caller.supervisor_route_key(request) not in supervisor_caller.SUPERVISOR_WRITES:
+            raise HTTPException(403, detail="supervisor_route_not_allowed")
+        caller = await supervisor_caller.resolve_supervisor_caller(request, db)
+        if caller is None:
+            raise HTTPException(403, detail="supervisor_pane_not_bound")
+        role = await db.scalar(select(FactoryUser.role).where(
+            FactoryUser.id == caller.owner_user_id, FactoryUser.removed_at.is_(None),
+        ))
+        if role not in {"admin", "member"}:
+            raise HTTPException(403, detail="supervisor_pane_not_bound")
+        return Principal(caller.owner_user_id, role, "supervisor_pane", "supervisor_pane",
+                         supervisor_actor_id=caller.actor_id)
+
     via = context["via"]
     operator_token = request.headers.get(_OPERATOR_HEADER)
     session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()

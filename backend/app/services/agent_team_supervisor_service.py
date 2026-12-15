@@ -254,7 +254,8 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
 
 async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
                              note: str | None = None, *, now: datetime | None = None,
-                             managed: tuple[str, str] | None = None) -> dict:
+                             managed: tuple[str, str] | None = None,
+                             via: str = "token") -> dict:
     """Accept a promise only from the currently bound external actor."""
     from app.services.operations_health_service import resolve_uncovered_notices
     from app.services.supervisor_ownership import lock_owned_actor, owned_actor_allows_team
@@ -278,7 +279,7 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
         guards.append(report_authority(*managed, preset_id).scalar_subquery() == actor.id)
     result = await db.execute(update(AgentTeamPreset).where(*guards)
         .values(supervisor_checked_at=current.replace(tzinfo=None),
-                supervisor_last_run_id=managed[0] if managed else None,
+                supervisor_last_run_id=managed[0] if managed else None, supervisor_checkin_via=via,
                 supervisor_next_check_at=promise.replace(tzinfo=None), supervisor_note=clean_note(note),
                 supervisor_observed_status="healthy").execution_options(synchronize_session=False))
     if result.rowcount != 1:

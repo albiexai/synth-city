@@ -17,6 +17,7 @@ from app.config import settings
 from app.database import get_db
 from app.models.database import AgentTeamPreset, MailAgentSession
 from app.services.principal import Principal, resolve_principal, validate_supplied_operator_key
+from app.services.supervisor_caller import SESSION_HEADER, supervisor_header_gate
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.team_targets import team_for_route
 from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
@@ -324,13 +325,17 @@ async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity |
     team_ids = frozenset({identity_team}) if identity_team is not None else frozenset()
     async with _read_db(request) as db:
         authorization = request.headers.get("authorization")
-        if authorization is not None:
-            actor = await external_actor(authorization, db)
+        if authorization is not None or SESSION_HEADER in request.headers:
+            actor = await external_actor(request, authorization, db)
             actor_id = actor.id
-            owned_teams = await teams_acting(db, actor_id)
-            actor_teams = frozenset(owned_teams if owned_teams is not None else await db.scalars(
-                select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
-            ))
+            caller = getattr(request.state, "supervisor_caller", None)
+            if caller is not None:
+                actor_teams = caller.teams
+            else:
+                owned_teams = await teams_acting(db, actor_id)
+                actor_teams = frozenset(owned_teams if owned_teams is not None else await db.scalars(
+                    select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
+                ))
             if is_mail:
                 team_ids &= actor_teams
             else:
@@ -370,11 +375,13 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
     if authority in {"public", "ticket"}:
         # Ticket handlers verify their exact target and ticket purpose inline.
         return
-    if (
-        path in _EXTERNAL_ACTOR_READS
-        and request.headers.get("authorization")
-        and USER_SESSION_HEADER not in request.headers
-        and _OPERATOR_HEADER not in request.headers
+    via_supervisor = SESSION_HEADER in request.headers
+    if path in _EXTERNAL_ACTOR_READS and (
+        via_supervisor or (
+            request.headers.get("authorization")
+            and USER_SESSION_HEADER not in request.headers
+            and _OPERATOR_HEADER not in request.headers
+        )
     ):
         # These routes already authenticate an actor and restrict its reads.
         # The existing actor dependency, not the header itself, grants access.
@@ -386,8 +393,10 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
     shim_read = allow_agent and path in _MOUNTED_SHIM_TARGETS
     actor_only = (
         shim_read
-        and "authorization" in request.headers
-        and not any(header in request.headers for header in (_MAIL_HEADER, _OPERATOR_HEADER, USER_SESSION_HEADER))
+        and (via_supervisor or (
+            "authorization" in request.headers
+            and not any(header in request.headers for header in (_MAIL_HEADER, _OPERATOR_HEADER, USER_SESSION_HEADER))
+        ))
     )
     identity = None if actor_only else await _authenticate_read(request, allow_mail=allow_agent)
     if shim_read and (actor_only or isinstance(identity, MailAgentSession)):
@@ -408,7 +417,8 @@ async def require_read_authority(connection: HTTPConnection) -> None:
     """Apply the sign-in read gate once to the effective app route."""
     if not isinstance(connection, Request) or not signin_enabled():
         return
-    await validate_supplied_operator_key(connection.headers.get(_OPERATOR_HEADER))
+    if SESSION_HEADER not in connection.headers:
+        await validate_supplied_operator_key(connection.headers.get(_OPERATOR_HEADER))
     if connection.method in _READ_METHODS:
         route = connection.scope.get("fastapi", {}).get("effective_route_context") or connection.scope["route"]
         await _enforce_read_authority(connection, route.path_format)
@@ -417,6 +427,7 @@ async def require_read_authority(connection: HTTPConnection) -> None:
 def protect_api_documentation(route: Route) -> Route:
     """Keep FastAPI's built-in docs responses behind the same read gate."""
     async def protected(request: Request) -> Response:
+        await supervisor_header_gate(request)
         if signin_enabled():
             await validate_supplied_operator_key(request.headers.get(_OPERATOR_HEADER))
             await _enforce_read_authority(request, route.path_format)

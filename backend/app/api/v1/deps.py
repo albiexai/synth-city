@@ -16,6 +16,7 @@ from app.config import settings
 from app.database import get_db
 from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
+from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.team_targets import team_for_route
 from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 from app.utils import peer_process
@@ -29,6 +30,7 @@ def resolve_request_pane_detailed(
     http_request: Request,
     *,
     max_parent_walk: int = 32,
+    supervisor_server: bool = False,
 ) -> peer_process.PeerPaneResolution:
     """Resolve a live request's process tree while its socket still exists."""
     client = http_request.client
@@ -36,12 +38,14 @@ def resolve_request_pane_detailed(
         return peer_process.PeerPaneResolution(
             None, (), "client_unavailable", max_parent_walk
         )
-    local_port = http_request.scope.get("server", (None, None))[1]
+    local_port = (http_request.scope.get("server") or (None, None))[1]
+    server = {"supervisor_server": True} if supervisor_server else {}
     return peer_process.resolve_peer_pane_detailed(
         client.host,
         client.port,
         local_port=local_port,
         max_parent_walk=max_parent_walk,
+        **server,
     )
 
 
@@ -346,7 +350,9 @@ async def _authorize_user_route(
     if holder == "settings" and not settings.operator_token:
         return None
     session_token = request.headers.get("x-synth-city-session-token")
-    if session_token and (holder == "agent_or_team_director" or authority.allow_mail_session):
+    if SESSION_HEADER not in request.headers and session_token and (
+        holder == "agent_or_team_director" or authority.allow_mail_session
+    ):
         session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
         if session_supplied:
             await validate_supplied_operator_key(request.headers.get("x-synth-city-operator-token"))
@@ -366,10 +372,11 @@ async def _authorize_user_route(
         except ValidationError:
             pass
     principal = await resolve_principal(request, db, context, source=f"director_action.{route_name}", preset_id=preset_id)
-    if holder in {"admin", "settings"} and principal.role != "admin":
+    via_supervisor = principal.credential == "supervisor_pane"
+    if (via_supervisor or holder in {"admin", "settings"}) and principal.role != "admin":
         raise HTTPException(403, detail={"code": "admin_required"})
 
-    if holder in {"team_director", "agent_or_team_director"}:
+    if via_supervisor or holder in {"team_director", "agent_or_team_director"}:
         parameters = dict(request.query_params)
         parameters.update((name, str(value)) for name, value in request.path_params.items())
         if authority.targets == (("pane", "target"),) and await _uses_operator_key(request, principal):
@@ -377,7 +384,13 @@ async def _authorize_user_route(
             pass
         else:
             team_id = await team_for_route(db, authority.targets, parameters)
-            admin_override = authority.allow_admin_without_directorship and principal.role == "admin"
+            if via_supervisor:
+                caller = await resolve_supervisor_caller(request, db)
+                if caller is None or team_id not in caller.teams:
+                    raise HTTPException(403, detail="supervisor_team_not_acting")
+            admin_override = (
+                not via_supervisor and authority.allow_admin_without_directorship and principal.role == "admin"
+            )
             if not admin_override and not await _is_team_director(request, db, principal, team_id):
                 raise HTTPException(403, detail={"code": "not_team_director"})
 

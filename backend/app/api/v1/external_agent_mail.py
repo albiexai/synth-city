@@ -45,6 +45,7 @@ from app.services.campaign_pace_catalog import Submission
 from app.services.mail_redaction import redact_lease_thread
 from app.services.principal import Principal
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
+from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.supervisor_ownership import SupervisorOwnershipError, assign_owner, unowned_supervisors
 
 from app.services.github_coordination_service import CoordinationError
@@ -70,9 +71,20 @@ def _is_loopback_request(request: Request) -> bool:
 
 
 async def external_actor(
+    request: Request,
     authorization: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> MailExternalActor:
+    caller = await resolve_supervisor_caller(request, db)
+    if caller is not None:
+        actor = await db.scalar(select(MailExternalActor).where(
+            MailExternalActor.id == caller.actor_id, MailExternalActor.revoked_at.is_(None),
+            MailExternalActor.owner_user_id == caller.owner_user_id,
+        ).execution_options(populate_existing=True))
+        if actor is None:
+            raise HTTPException(403, detail="supervisor_pane_not_bound")
+        return actor
+
     try:
         return await external_agent_mail_service.authenticate_actor(
             db,
@@ -246,7 +258,10 @@ async def _checkin_credential(
     except ValueError:
         payload = None
     if not isinstance(payload, dict) or payload.get("run_id") is None:
-        return await external_actor(authorization, db)
+        return await external_actor(request, authorization, db)
+    if SESSION_HEADER in request.headers:
+        await resolve_supervisor_caller(request, db)
+        raise HTTPException(403, detail="managed_report_refused")
 
     token = _bearer_token(authorization)
     if not token:
@@ -257,6 +272,7 @@ async def _checkin_credential(
 
 @router.post("/supervisor-checkin", response_model=SupervisorReportObservation)
 async def checkin_supervisor(
+    http_request: Request,
     request: SupervisorCheckinRequest,
     credential: MailExternalActor | str = Depends(_checkin_credential),
     db: AsyncSession = Depends(get_db),
@@ -277,7 +293,10 @@ async def checkin_supervisor(
         if actor is None:
             raise HTTPException(status_code=403, detail="managed_report_refused")
     try:
-        return await supervisor_checkin(db, actor, request.preset_id, request.next_check_at, request.note, managed=managed)
+        return await supervisor_checkin(
+            db, actor, request.preset_id, request.next_check_at, request.note, managed=managed,
+            via="pane" if getattr(http_request.state, "supervisor_caller", None) is not None else "token",
+        )
     except PermissionError as exc:
         if managed:
             logging.getLogger(__name__).warning("managed_report_denied: binding changed before write")
@@ -337,10 +356,13 @@ async def submit_supervisor_campaign_pace(
 
 @router.post("/broadcasts", response_model=ExternalAgentMailSendResponse)
 async def send_external_agent_mail_broadcast(
+    http_request: Request,
     request: ExternalAgentMailMessageRequest,
     actor: MailExternalActor = Depends(external_actor),
     db: AsyncSession = Depends(get_db),
 ):
+    if SESSION_HEADER in http_request.headers:
+        raise HTTPException(403, detail="supervisor_route_not_allowed")
     if request.audience_type == "operator_global":
         raise HTTPException(status_code=403, detail="operator_global_forbidden")
     if request.audience_type not in {"team_preset", "repository", "work_item"}:

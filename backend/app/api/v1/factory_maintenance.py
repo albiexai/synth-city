@@ -26,6 +26,7 @@ from app.services.github_end_stopped_item_service import EndStoppedItemRequest, 
 from app.services.owner_observation_pause import resume_observation_pause
 from app.services.maintenance_operations import digest
 from app.services.principal import Principal
+from app.services.supervisor_caller import resolve_supervisor_caller
 from app.services.team_directors_service import serialize_policy_write
 from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity, signin_enabled
 from typing import Literal
@@ -65,8 +66,17 @@ async def check_recovery_caller(
     db: AsyncSession, request: Request, principal: Principal, preset_id: int,
     *, allow_admin_without_directorship: bool = False,
 ) -> None:
-    from app.services.supervisor_ownership import is_active_team_director
+    from app.services.supervisor_ownership import is_active_admin, is_active_team_director
 
+    if principal.credential == "supervisor_pane":
+        caller = await resolve_supervisor_caller(request, db, fresh=True)
+        if caller is None or (caller.actor_id, caller.owner_user_id) != (principal.supervisor_actor_id, principal.user_id):
+            raise HTTPException(403, detail="supervisor_pane_not_bound")
+        if not await is_active_admin(db, caller.owner_user_id):
+            raise HTTPException(403, detail={"code": "admin_required"})
+        if preset_id not in caller.teams:
+            raise HTTPException(403, detail="supervisor_team_not_acting")
+        return
     if principal.credential == "emergency_key":
         await require_operator(request.headers.get("x-synth-city-operator-token"))
         return
