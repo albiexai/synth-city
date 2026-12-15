@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factories_screen.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/factory_pairing.dart';
 import 'package:synth_mobile/recent_controllers.dart';
 
 import 'factory_fixture.dart';
@@ -17,6 +18,19 @@ const _a = 'https://atlas.example.invalid';
 const _b = 'https://atlas.example.invalid:8443';
 const _c = 'https://lab.example.invalid';
 const _overview = '/api/v1/factory/overview';
+const _status = '/api/v1/auth/status';
+const _id = '6033ba6a-cc31-4153-bfff-7dd22a7802ee';
+const _other = 'c22f4218-4ed1-4284-8aa7-84c91bfa19d2';
+
+FactoryResponse _reply({
+  String id = _other,
+  bool enabled = true,
+  bool phone = true,
+}) => ok({
+  'instance_id': id,
+  'signin_enabled': enabled,
+  'device_flow_enabled': phone,
+});
 const _frame = ValueKey('factories-proof');
 
 class _Wire implements FactoryTransport {
@@ -36,17 +50,19 @@ class _Wire implements FactoryTransport {
     Map<String, Object?>? post,
   }) async {
     final health = uri.path == '/health';
+    final public = health || uri.path == _status;
     final remove = uri.path == AuthPost.signOut.path;
-    expect(health || remove || uri.path == _overview, isTrue);
+    expect(public || remove || uri.path == _overview, isTrue);
     expect(post != null, remove);
-    expect(session == (health ? null : 'synthetic-${uri.port}'), isTrue);
-    if (!health) expect(signed.contains(uri.origin), isTrue);
+    expect(session == (public ? null : 'synthetic-${uri.port}'), isTrue);
+    if (!public) expect(signed.contains(uri.origin), isTrue);
     expect(busy, 0, reason: 'One factory request at a time');
     busy++;
     try {
       log.add('$uri');
       final replacement = await intercept?.call(uri);
       if (replacement != null) return replacement;
+      if (uri.path == _status) return _reply();
       if (uri.origin == _c) throw const SocketException('off network');
       if (remove) return const FactoryResponse(204, []);
       if (health) return ok({'status': 'running', 'name': 'Untrusted name'});
@@ -76,6 +92,7 @@ Future<void> _open(
     for (final address in origins)
       {
         'origin': address,
+        if (address == _a) 'instance_id': _id,
         'name': address == _c ? 'Private lab' : 'Atlas Factory',
         'sign_in_state': 'signed_in', // Stale flags never grant access.
         'last_seen_at': t.binding.clock
@@ -134,6 +151,24 @@ Future<void> _open(
     ),
   );
   await t.pumpAndSettle();
+}
+
+Future<void> _tap(WidgetTester t, String label) async {
+  final target = find.text(label);
+  await t.ensureVisible(target);
+  await t.pumpAndSettle();
+  await t.tap(target);
+  await t.pumpAndSettle();
+}
+
+Future<void> _add(WidgetTester t) async {
+  await t.tap(find.byTooltip('Add factory'));
+  await t.pumpAndSettle();
+}
+
+Future<void> _check(WidgetTester t, String address) async {
+  await t.enterText(find.byType(TextField), address);
+  await _tap(t, 'Check address');
 }
 
 void main() {
@@ -362,15 +397,223 @@ void main() {
       for (final address in ['$_a/private', 'http://example.invalid', _b]) {
         await t.enterText(find.byType(TextField), address);
         await t.pumpAndSettle();
-        await t.ensureVisible(find.text('Connect'));
-        await t.tap(find.text('Connect'));
-        await t.pumpAndSettle();
+        await _tap(t, 'Check address');
         if (address != _b) expect(find.byType(TextField), findsOneWidget);
       }
+      expect(wire.log, [
+        for (final origin in origins) '$origin/health',
+        '$_b$_status',
+      ]);
+      expect(wire.opened, [Uri.parse(origins.last)]);
+      await _tap(t, 'Add');
       expect(wire.opened, [Uri.parse(origins.last), Uri.parse(_b)]);
-      expect(wire.log, [for (final origin in origins) '$origin/health']);
+      expect(jsonDecode(wire.disk), hasLength(8));
+      expect(wire.disk, isNot(contains(origins.last)));
     },
   );
+
+  testWidgets(
+    'a QR scan checks only public status and needs explicit confirmation',
+    (t) async {
+      final wire = _Wire();
+      await _open(t, wire, origins: []);
+      final messenger = t.binding.defaultBinaryMessenger;
+      var id = _id;
+      messenger.setMockMethodCallHandler(pairingChannel, (call) async {
+        if (call.method == 'prepare') return true;
+        return 'synth-city://factory?url=${Uri.encodeComponent(_b)}&id=$id&v=1';
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(pairingChannel, null),
+      );
+      await _add(t);
+      await _tap(t, 'Scan QR code');
+      expect(find.textContaining('not the factory'), findsOneWidget);
+      id = _other;
+      await _tap(t, 'Scan QR code');
+      expect(find.text(_b), findsOneWidget);
+      await t.pump(const Duration(minutes: 1));
+      expect(wire.log, ['$_b$_status', '$_b$_status']);
+      expect(wire.disk, '[]');
+      await _tap(t, 'Cancel');
+      expect(wire.opened, isEmpty);
+      expect(wire.disk, '[]');
+      await _add(t);
+      await _tap(t, 'Scan QR code');
+      await _tap(t, 'Add');
+      expect(wire.opened.single.origin, _b);
+      final entry = (jsonDecode(wire.disk) as List).single;
+      expect(entry['instance_id'], _other);
+      expect(entry['sign_in_state'], 'signed_out');
+      expect(entry['name'], isNull);
+    },
+  );
+
+  testWidgets(
+    'typing supersedes scanner preparation and cancelled scans leave it available',
+    (t) async {
+      final wire = _Wire();
+      await _open(t, wire, origins: []);
+      final messenger = t.binding.defaultBinaryMessenger;
+      final pending = Completer<bool>();
+      var calls = 0;
+      messenger.setMockMethodCallHandler(pairingChannel, (call) async {
+        if (call.method == 'scan') {
+          calls++;
+          return null;
+        }
+        return pending.future;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(pairingChannel, null),
+      );
+      await _add(t);
+      await _tap(t, 'Scan QR code');
+      await t.enterText(find.byType(TextField), _b);
+      pending.complete(true);
+      await t.pumpAndSettle();
+      expect(calls, 0);
+      await _tap(t, 'Scan QR code');
+      expect(calls, 1);
+      messenger.setMockMethodCallHandler(pairingChannel, (_) async => false);
+      await _tap(t, 'Scan QR code');
+      expect(find.textContaining('downloading'), findsOneWidget);
+      messenger.setMockMethodCallHandler(
+        pairingChannel,
+        (_) async => throw PlatformException(code: 'unavailable'),
+      );
+      await _tap(t, 'Scan QR code');
+      expect(find.textContaining('Scanner unavailable'), findsOneWidget);
+      expect(wire.log, isEmpty);
+      await _tap(t, 'Check address');
+      expect(find.text('Add this factory?'), findsOneWidget);
+      expect(wire.log, ['$_b$_status']);
+    },
+  );
+
+  testWidgets('refusals leave no entry and disabled phone sign-in persists', (
+    t,
+  ) async {
+    final wire = _Wire();
+    await _open(t, wire, origins: []);
+    await _add(t);
+    for (final (response, reason) in [
+      (const FactoryResponse(404, []), 'needs Synth City 4.5 or later'),
+      (_reply(enabled: false), 'has sign-in off'),
+      (ok({'signin_enabled': true}), 'valid sign-in status'),
+    ]) {
+      wire.intercept = (_) => response;
+      await _check(t, _b);
+      expect(find.textContaining(reason), findsOneWidget);
+      expect(wire.disk, '[]');
+    }
+    wire.intercept = (uri) => uri.path == _status ? _reply(phone: false) : null;
+    await _check(t, _b);
+    expect(wire.log, List.filled(4, '$_b$_status'));
+    await _tap(t, 'Add');
+    expect(wire.opened, isEmpty);
+    expect(find.text('Sign-in from a phone is not enabled'), findsOneWidget);
+    expect(jsonDecode(wire.disk).single['phone_disabled'], true);
+    await _add(t);
+    await _check(t, _b);
+    expect(find.textContaining('already in Factories'), findsOneWidget);
+    expect(wire.log.where((s) => s.endsWith(_status)), hasLength(4));
+  });
+
+  testWidgets(
+    'a full list cannot evict the previous address of a matching factory',
+    (t) async {
+      final wire = _Wire();
+      wire.intercept = (uri) => uri.path == _status ? _reply(id: _id) : null;
+      await _open(
+        t,
+        wire,
+        origins: [for (var i = 1; i < 8; i++) 'https://station$i.invalid', _a],
+      );
+      final before = wire.disk;
+      wire.log.clear();
+      await _add(t);
+      await _check(t, _b);
+      expect(find.textContaining('Remove another factory'), findsOneWidget);
+      expect(wire.log, ['$_b$_status']);
+      expect(wire.disk, before);
+      expect(wire.signed, {_a});
+    },
+  );
+
+  for (final remove in [false, true]) {
+    testWidgets('same instance at a different port, remove old = $remove', (
+      t,
+    ) async {
+      final wire = _Wire()..signed.add(_b);
+      wire.intercept = (uri) => uri.path == _status ? _reply(id: _id) : null;
+      await _open(t, wire, origins: [_a]);
+      wire.log.clear();
+      await _add(t);
+      await _check(t, _b);
+      expect(
+        find.textContaining('Atlas Factory at a new address'),
+        findsOneWidget,
+      );
+      expect(wire.log, ['$_b$_status']);
+      expect(wire.signed, {_a, _b});
+      await _tap(t, 'Add');
+      expect(wire.signed, {_a});
+      expect(wire.opened, isEmpty);
+      expect(find.text('Remove the old address?'), findsOneWidget);
+      expect(jsonDecode(wire.disk), hasLength(2));
+      await _tap(t, remove ? 'Remove' : 'Cancel');
+      expect(wire.signed, {if (!remove) _a});
+      expect(wire.log.where((s) => s.endsWith(AuthPost.signOut.path)), [
+        if (remove) '$_a${AuthPost.signOut.path}',
+      ]);
+      expect(wire.log, isNot(contains('$_b$_overview')));
+      expect(jsonDecode(wire.disk).first['instance_id'], _id);
+    });
+  }
+
+  for (final mode in Brightness.values) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets(
+        'Add factory at 390dp ${mode.name} text $scale',
+        (t) async {
+          t.view.devicePixelRatio = 1;
+          t.view.physicalSize = const Size(390, 844);
+          t.platformDispatcher.textScaleFactorTestValue = scale;
+          addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+          addTearDown(t.view.reset);
+          final wire = _Wire();
+          await _open(t, wire, origins: [_a], brightness: mode);
+          final suffix = scale == 1 ? '' : '_200pct';
+          Future<void> capture(String state) => expectLater(
+            find.byKey(_frame),
+            matchesGoldenFile(
+              'goldens/factory_${state}_${mode.name}$suffix.png',
+            ),
+          );
+
+          await _add(t);
+          await capture('add');
+          wire.intercept = (_) => _reply(enabled: false);
+          await _check(t, _b);
+          await capture('refusal');
+          wire.intercept = null;
+          await _check(t, _b);
+          await capture('confirm');
+          await _tap(t, 'Cancel');
+          await _add(t);
+          wire.intercept = (uri) =>
+              uri.path == _status ? _reply(id: _id, phone: false) : null;
+          await _check(t, _b);
+          await capture('move');
+          await _tap(t, 'Add');
+          await _tap(t, 'Cancel');
+          await capture('phone_off');
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+    }
+  }
 
   for (final mode in Brightness.values) {
     for (final scale in [1.0, 2.0]) {

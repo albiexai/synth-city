@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/factory_pairing.dart';
 import 'package:synth_mobile/main.dart' as app;
 import 'package:synth_mobile/recent_controllers.dart';
 import 'package:synth_mobile/session_store.dart';
@@ -195,11 +196,17 @@ void main() {
       await overview(first);
       await openFactories();
       await checkRow(first, firstCounts);
+      final international = await parseFactoryAddress('https://bücher.example:9443');
+      expect(international.origin.origin, 'https://xn--bcher-kva.example:9443');
       await t.tap(find.byTooltip('Add factory'));
       await t.pumpAndSettle();
       await t.enterText(find.byType(TextField), second.origin);
       await t.pumpAndSettle();
-      await t.tap(find.text('Connect'));
+      await t.tap(find.text('Check address'));
+      await waitFor(find.text('Add this factory?'));
+      expect(find.text(second.origin), findsOneWidget);
+      await checkSaved([first]);
+      await t.tap(find.text('Add'));
       final secondCounts = await signIn(second);
 
       await restart();

@@ -98,8 +98,16 @@ Future<void> _select(WidgetTester t, String origin) async {
   await t.tap(find.byTooltip('Add factory'));
   await t.pumpAndSettle();
   await t.enterText(find.byType(TextField), origin);
-  await t.tap(find.text('Connect'));
+  await t.tap(find.text('Check address'));
   await t.pumpAndSettle();
+  await t.tap(find.text('Add'));
+  await t.pumpAndSettle();
+  if (find.text('Remove the old address?').evaluate().isNotEmpty) {
+    await t.tap(find.text('Cancel'));
+    await t.pumpAndSettle();
+    await t.tap(find.text(origin));
+    await t.pumpAndSettle();
+  }
 }
 
 void main() {
@@ -303,6 +311,7 @@ void main() {
     const local = 'http://127.0.0.1:18766';
     await _select(t, local);
     await _select(t, _second);
+    await approve(t);
     wire.lateName!.complete(
       ok({
         'instance': {'name_configured': true, 'name': 'Stale name'},
@@ -351,6 +360,7 @@ void main() {
     wire.lateOverview = null;
     wire.signedInVersion = '4.6.1';
     await _select(t, _second);
+    await approve(t);
     late.complete(const FactoryResponse(401, []));
     await t.pumpAndSettle();
     expect(find.text('Workshop 9443'), findsWidgets);

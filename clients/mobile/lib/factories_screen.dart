@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'add_factory.dart';
 import 'brand.dart';
 import 'factory_client.dart';
 import 'read_components.dart';
@@ -28,10 +29,11 @@ class FactoriesScreen extends StatefulWidget {
 class _FactoriesScreenState extends State<FactoriesScreen> {
   final rows = <Uri, GlobalKey>{};
   Uri? removing;
+  bool adding = false;
 
   Future<void> _refresh() async {
     if (widget.recents.storageFailed) await widget.recents.load();
-    if (!mounted || removing != null) return;
+    if (!mounted || removing != null || adding) return;
     await Future.wait([
       for (final key in rows.values)
         if (key.currentContext case final row?) VisibleRefresh.manual(row),
@@ -39,19 +41,37 @@ class _FactoriesScreenState extends State<FactoriesScreen> {
   }
 
   Future<void> _add() async {
-    final next = await showDialog<Uri>(
+    final next = await showDialog<FactoryAddition>(
       context: context,
-      builder: (_) => const _AddressDialog(),
+      builder: (_) => AddFactory(
+        client: widget.client,
+        recents: widget.recents,
+        verifiedName: (origin) => rows[origin]?.currentContext
+            ?.findAncestorStateOfType<_FactoryRowState>()
+            ?.displayName,
+      ),
     );
-    if (mounted && next != null) widget.onOpen(next);
+    if (!mounted || next == null) return;
+    setState(() => adding = true);
+    await widget.recents.add(next.origin, next.status);
+    if (!mounted) return;
+    setState(() => adding = false);
+    if (widget.recents.storageFailed ||
+        !widget.recents.entries.any((e) => e.origin == next.origin))
+      return;
+    if (next.previous case final previous?) {
+      await _remove(previous, oldAddress: true);
+    } else if (!next.status.enabled || next.status.deviceFlow) {
+      widget.onOpen(next.origin);
+    }
   }
 
-  Future<void> _remove(Uri origin) async {
+  Future<void> _remove(Uri origin, {bool oldAddress = false}) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         scrollable: true,
-        title: const Text('Remove factory?'),
+        title: Text(oldAddress ? 'Remove the old address?' : 'Remove factory?'),
         content: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -90,7 +110,7 @@ class _FactoriesScreenState extends State<FactoriesScreen> {
     listenable: widget.recents,
     builder: (context, _) {
       final entries = widget.recents.entries;
-      final busy = removing != null;
+      final busy = removing != null || adding;
       return Scaffold(
         appBar: AppBar(
           toolbarHeight:
@@ -105,7 +125,7 @@ class _FactoriesScreenState extends State<FactoriesScreen> {
               ),
             IconButton(
               tooltip: 'Add factory',
-              onPressed: busy ? null : _add,
+              onPressed: busy || widget.recents.storageFailed ? null : _add,
               icon: const Icon(Icons.add),
             ),
           ],
@@ -149,7 +169,7 @@ class _FactoriesScreenState extends State<FactoriesScreen> {
                         ),
                         const SizedBox(height: 20),
                         FilledButton(
-                          onPressed: _add,
+                          onPressed: busy ? null : _add,
                           child: const Text('Add factory'),
                         ),
                       ],
@@ -188,6 +208,7 @@ enum _State {
   checking('Checking', Icons.sync),
   signedIn('Signed in', Icons.check_circle_outline, ChipTone.success),
   signedOut('Sign in needed', Icons.lock_outline, ChipTone.warning),
+  phoneDisabled('Sign-in from a phone is not enabled', Icons.phonelink_off),
   unreachable('Not reachable from this network', Icons.cloud_off_outlined),
   locked('Unlock phone to check session', Icons.lock_outline),
   limited('Rate limited', Icons.hourglass_bottom),
@@ -227,6 +248,8 @@ class _FactoryRowState extends State<_FactoryRow> {
   ({int attention, int review})? counts;
   bool interrupted = false;
   Uri get origin => widget.entry.origin;
+  String? get displayName =>
+      state == _State.signedIn ? widget.entry.name : null;
 
   bool _visible() {
     if (!mounted) return false;
@@ -244,7 +267,9 @@ class _FactoryRowState extends State<_FactoryRow> {
       return;
     }
     var reachable = false;
-    var next = _State.signedOut;
+    var next = widget.entry.phoneDisabled
+        ? _State.phoneDisabled
+        : _State.signedOut;
     ({int attention, int review})? result;
     try {
       await widget.client.health(origin);
@@ -374,79 +399,4 @@ class _FactoryRowState extends State<_FactoryRow> {
       ),
     );
   }
-}
-
-class _AddressDialog extends StatefulWidget {
-  const _AddressDialog();
-  @override
-  State<_AddressDialog> createState() => _AddressDialogState();
-}
-
-class _AddressDialogState extends State<_AddressDialog> {
-  final input = TextEditingController();
-  String? error;
-
-  @override
-  void dispose() {
-    input.dispose();
-    super.dispose();
-  }
-
-  void _connect() {
-    try {
-      final origin = FactoryClient.parseOrigin(input.text);
-      if (!FactoryClient.allowsRead(origin)) {
-        setState(() => error = 'Use HTTPS for this factory.');
-        return;
-      }
-      Navigator.pop(context, origin);
-    } on FormatException {
-      setState(
-        () => error =
-            'Enter an address without credentials, path, query or fragment.',
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    scrollable: true,
-    title: const Text('Add factory'),
-    content: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const Text('Check the full HTTPS address before connecting.'),
-        const SizedBox(height: 16),
-        TextField(
-          controller: input,
-          keyboardType: TextInputType.url,
-          textInputAction: TextInputAction.done,
-          maxLines: null,
-          autocorrect: false,
-          enableSuggestions: false,
-          enableIMEPersonalizedLearning: false,
-          onChanged: (_) {
-            if (error != null) setState(() => error = null);
-          },
-          decoration: InputDecoration(
-            labelText: 'Factory address',
-            errorText: error,
-            errorMaxLines: 8,
-          ),
-        ),
-        const SizedBox(height: 16),
-        Wrap(
-          alignment: WrapAlignment.end,
-          spacing: 8,
-          children: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(onPressed: _connect, child: const Text('Connect')),
-          ],
-        ),
-      ],
-    ),
-  );
 }
