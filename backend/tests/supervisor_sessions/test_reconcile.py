@@ -1,6 +1,7 @@
 """Reconcile database lifecycles against a fake managed server and clock."""
 
 from datetime import datetime, timedelta, timezone
+from inspect import getsource, getsourcefile
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -82,9 +83,11 @@ async def test_stale_start_detects_orphan_and_never_touches_team_panes(env, has_
             finding = await db.scalar(select(OperationsFinding).where(
                 OperationsFinding.kind == "launch_incomplete_orphan_pane"))
             assert finding is not None
-            probe.rows.pop(row.tmux_session)
             outcome = await reconcile.reconcile_all(db, probe=probe, now=now + timedelta(seconds=2), spawner=env.spawner)
-            assert outcome["released"] == 1 and starting.ended_at == now + timedelta(seconds=2)
+            assert outcome["released"] == 0 and starting.ended_at is None, "A visible orphan must keep its reservation"
+            probe.rows.pop(row.tmux_session)
+            outcome = await reconcile.reconcile_all(db, probe=probe, now=now + timedelta(seconds=3), spawner=env.spawner)
+            assert outcome["released"] == 1 and starting.ended_at == now + timedelta(seconds=3)
             await db.refresh(finding)
             assert finding.status == "resolved"
         else:
@@ -130,6 +133,43 @@ async def test_stopping_retry_requires_proof(env, monkeypatch, verified):
         assert results[expected] == 1 and stopping.state == expected
         assert (stopping.ended_at is not None) == verified
     assert bool(env.spawner.kills) == verified
+
+
+@pytest.mark.parametrize(("prior_boot", "visible", "expected"), [
+    (True, False, "lost"),
+    (True, True, "stopping"),
+    (False, False, "stopping"),
+])
+async def test_stopping_reconciliation_resolves_only_absent_prior_boot(env, prior_boot, visible, expected):
+    row = await _launch(env)
+    probe = FakePaneProbe(row)
+    if prior_boot:
+        probe.boot = "different-boot"
+    if not visible:
+        probe.rows.clear()
+    now = datetime.utcnow()
+    async with env.sessions() as db:
+        stopping = await db.get(SupervisorSession, row.id)
+        stopping.state = "stopping"
+        await db.commit()
+        counts = await reconcile.reconcile_all(db, probe=probe, now=now, spawner=env.spawner)
+        assert counts[expected] == 1 and stopping.state == expected
+        assert stopping.ended_at == (now if expected == "lost" else None)
+    assert not env.spawner.kills
+
+
+@pytest.mark.removal_probe
+async def test_orphan_release_depends_on_pane_disappearance(env, monkeypatch):
+    original = reconcile._reconcile_record
+    source = getsource(original)
+    condition = "record.end_reason == _ORPHAN_PANE and name not in panes"
+    assert source.count(condition) == 1
+    variant = {}
+    exec(compile(source.replace(condition, "record.end_reason == _ORPHAN_PANE"),
+                 getsourcefile(original), "exec"), vars(reconcile), variant)
+    monkeypatch.setattr(reconcile, "_reconcile_record", variant["_reconcile_record"])
+    with pytest.raises(AssertionError, match="A visible orphan must keep its reservation"):
+        await test_stale_start_detects_orphan_and_never_touches_team_panes(env, True)
 
 
 async def test_tick_recovers_user_removal_committed_before_cleanup(env, monkeypatch):
@@ -180,8 +220,6 @@ async def test_raw_probe_distinguishes_absence_from_unavailable_server(monkeypat
     ("probe.process_matches(pid, record.pane_proc_start)", lambda row, probe: probe.starts.clear()),
 ])
 async def test_proof_guard_removal_is_visible_with_fake_identity(check, alter):
-    from inspect import getsource, getsourcefile
-
     row = SimpleNamespace(
         actor_id=2, id=1, tmux_session="synth-supervisor-2-1", pane_id="%42",
         pane_pid=123, pane_proc_start="222", boot_id="initial-boot",

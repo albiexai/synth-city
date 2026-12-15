@@ -52,6 +52,11 @@ async def _reconcile_record(
             return record.state
 
     if record.state == "stopping":
+        if (record.end_reason != "stop_waiting_for_pane" and record.boot_id
+                and record.boot_id != await asyncio.to_thread(probe.boot_id)
+                and service.session_name(record) not in await asyncio.to_thread(probe.panes)):
+            await service.mark_lost(db, record, now, "pane_lost", actor)
+            return "lost"
         try:
             await service.stop_record(db, record, actor, probe=probe, spawner=spawner, reason="reconcile_stop")
         except service.SupervisorSessionError as exc:

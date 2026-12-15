@@ -1,8 +1,12 @@
 """Supervisor lifecycle decisions with synthetic process and harness boundaries."""
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime
+from inspect import getsource, getsourcefile
 import re
+import shlex
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -15,6 +19,8 @@ from app import database
 from app.database import get_db
 from app.main import app
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector
+from app.services.agent_bridge import spawn
+from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
 from tests.supervisor_sessions.test_launch import _launch, env as env
@@ -90,16 +96,35 @@ async def test_stop_refuses_unproven_pane_identity(env, monkeypatch, drift):
     assert not env.spawner.kills
 
 
-@pytest.mark.parametrize("acknowledged", [False, True])
-async def test_stop_keeps_reservation_when_pane_still_exists(env, monkeypatch, acknowledged):
+async def _assert_stopping_rechecks(env, monkeypatch, acknowledged):
     row = await _launch(env)
     probe = FakePaneProbe(row)
-    kill = Mock(return_value={"killed": acknowledged})
-    monkeypatch.setattr(env.spawner, "kill_session", kill)
+    recheck = Mock()
+    monkeypatch.setattr(service.access_revocation, "recheck_after_commit", recheck)
+
+    def fake_kill(name, *, supervisor):
+        assert name == row.tmux_session and supervisor
+        assert recheck.call_count == 1, "Expected a connection recheck before the fake kill"
+        return {"killed": acknowledged}
+
+    monkeypatch.setattr(env.spawner, "kill_session", fake_kill)
     async with env.sessions() as db:
         stopping = await service.stop(db, env.principal, row.id, probe=probe, spawner=env.spawner)
         assert stopping.state == "stopping" and stopping.ended_at is None
-        kill.assert_called_once_with(row.tmux_session, supervisor=True)
+    async with env.sessions() as db:
+        assert (await db.get(SupervisorSession, row.id)).state == "stopping"
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_stop_keeps_reservation_when_pane_still_exists(env, monkeypatch, acknowledged):
+    await _assert_stopping_rechecks(env, monkeypatch, acknowledged)
+
+
+@pytest.mark.removal_probe
+async def test_stop_entry_recheck_guard_is_required(env, monkeypatch):
+    _replace_guard(monkeypatch, "stop_record", "access_revocation.recheck_after_commit(db)", "pass")
+    with pytest.raises(AssertionError, match="Expected a connection recheck before the fake kill"):
+        await _assert_stopping_rechecks(env, monkeypatch, False)
 
 
 async def test_managed_checkin_does_not_prevent_owner_restart(env, monkeypatch):
@@ -151,6 +176,70 @@ async def test_resume_only_for_exact_recorded_session(env, monkeypatch, provider
         records.claude_session_exists.assert_not_called()
 
 
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkeypatch, provider):
+    row = await _launch(env, payload=env.payload.model_copy(update={"provider": provider}))
+    probe = _fake_runtime(env, row, monkeypatch)
+    session_id = row.harness_session_id or str(uuid4())
+    records = Mock(spec=service.HarnessRecords)
+    records.claude_session_exists.return_value = True
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "123|%42|0.0\n", ""))
+    monkeypatch.setattr(spawn, "subprocess", SimpleNamespace(run=run))
+    monkeypatch.setattr(spawn, "kill_session", env.spawner.kill_session)
+    async with env.sessions() as db:
+        if provider == "codex-cli":
+            (await db.get(SupervisorSession, row.id)).harness_session_id = session_id
+            await db.commit()
+        new = await service.restart(db, env.principal, row.id, service.SupervisorRestart(mode="resume"),
+                                    probe=probe, spawner=spawn, records=records)
+        assert new.state == "running" and new.harness_session_id == session_id
+        assert (await db.get(SupervisorSession, row.id)).state == "stopped"
+    run.assert_called_once()
+    argv = run.call_args.args[0]
+    assert argv[:3] == ["tmux", "--supervisor-server", "new-session"]
+    command = shlex.split(argv[-1])
+    expected = ["claude", "--resume", session_id] if provider == "claude-code" else [
+        "codex", "--cd", str(env.path), "resume", session_id,
+    ]
+    assert command == expected
+
+
+@pytest.mark.parametrize("mode,session_id,use_last", [
+    ("resume", None, False), ("resume", "fixture", True), ("fork", "fixture", False),
+])
+async def test_managed_launcher_refuses_unbound_or_unsupported_mode(tmp_path, monkeypatch, mode, session_id, use_last):
+    run = Mock(side_effect=AssertionError("Unverified resume reached the fake process boundary"))
+    monkeypatch.setattr(spawn, "subprocess", SimpleNamespace(run=run))
+    options = SpawnCommandOptions(directory=str(tmp_path), mode=mode, session_id=session_id, use_last=use_last)
+    with pytest.raises(ValueError, match="plain launch or an exact resume ID"):
+        spawn.spawn_session("codex-cli", options, session_name="synth-supervisor-1-2", supervisor=True)
+    run.assert_not_called()
+
+
+async def _assert_resume_rejects_checkout_change(env, monkeypatch):
+    row = await _launch(env, payload=env.payload.model_copy(update={"provider": "claude-code"}))
+    probe = _fake_runtime(env, row, monkeypatch)
+    records = Mock(spec=service.HarnessRecords)
+    records.claude_session_exists.return_value = True
+    env.checkout.return_value = env.path / "different-checkout"
+    async with env.sessions() as db:
+        with pytest.raises(service.SupervisorSessionError, match="^supervisor_resume_unverified$"):
+            await service.restart(db, env.principal, row.id, service.SupervisorRestart(mode="resume"),
+                                  probe=probe, spawner=env.spawner, records=records)
+    assert len(env.spawner.calls) == 1
+
+
+async def test_resume_rejects_checkout_change(env, monkeypatch):
+    await _assert_resume_rejects_checkout_change(env, monkeypatch)
+
+
+@pytest.mark.removal_probe
+async def test_resume_checkout_guard_is_required(env, monkeypatch):
+    _replace_guard(monkeypatch, "launch", "resume_id is not None and str(checkout) != resume_checkout", "False")
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        await _assert_resume_rejects_checkout_change(env, monkeypatch)
+
+
 async def test_claude_record_reader_stays_with_exact_project_and_id(tmp_path, monkeypatch):
     checkout = tmp_path / "checkout"
     projects = tmp_path / ".claude" / "projects"
@@ -170,16 +259,20 @@ async def test_claude_record_reader_stays_with_exact_project_and_id(tmp_path, mo
 async def test_api_stop_is_owner_only_with_emergency_exception(env, monkeypatch, signin_config):
     row = await _launch(env)
     probe = _fake_runtime(env, row, monkeypatch)
-    original_stop = service.stop
+    original_stop, original_restart = service.stop, service.restart
 
     async def stop_with_fake(db, principal, session_id):
         return await original_stop(db, principal, session_id, probe=probe, spawner=env.spawner)
+
+    async def restart_with_fake(db, principal, session_id, request):
+        return await original_restart(db, principal, session_id, request, probe=probe, spawner=env.spawner)
 
     async def fixture_db():
         async with env.sessions() as db:
             yield db
 
     monkeypatch.setattr(service, "stop", stop_with_fake)
+    monkeypatch.setattr(service, "restart", restart_with_fake)
     monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
     async with env.sessions() as db:
         nonowner = await create_session(db, 2, "browser", None)
@@ -196,6 +289,40 @@ async def test_api_stop_is_owner_only_with_emergency_exception(env, monkeypatch,
     async with env.sessions() as db:
         evidence = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "supervisor_session.stop"))
         assert evidence.sanitized_reason == "break_glass"
+
+
+async def _assert_owner_matching_emergency_restart_denied(env, monkeypatch):
+    row = await _launch(env)
+    probe = FakePaneProbe(row)
+    kill = Mock(side_effect=AssertionError("Emergency restart reached the fake kill boundary"))
+    monkeypatch.setattr(env.spawner, "kill_session", kill)
+    principal = replace(env.principal, role="admin", credential="emergency_key")
+    async with env.sessions() as db:
+        with pytest.raises(service.SupervisorSessionError, match="^signin_required$"):
+            await service.restart(db, principal, row.id, service.SupervisorRestart(mode="plain"),
+                                  probe=probe, spawner=env.spawner)
+        assert (await db.get(SupervisorSession, row.id)).state == "running"
+    kill.assert_not_called()
+
+
+async def test_owner_matching_emergency_key_cannot_restart(env, monkeypatch):
+    await _assert_owner_matching_emergency_restart_denied(env, monkeypatch)
+
+
+@pytest.mark.removal_probe
+async def test_emergency_restart_credential_guard_is_required(env, monkeypatch):
+    _replace_guard(monkeypatch, "_owned_session", "require_user(principal)", "pass")
+    with pytest.raises(AssertionError, match="Emergency restart reached the fake kill boundary"):
+        await _assert_owner_matching_emergency_restart_denied(env, monkeypatch)
+
+
+def _replace_guard(monkeypatch, name, condition, replacement):
+    function = getattr(service, name)
+    source = getsource(function)
+    assert source.count(condition) == 1
+    variant = {}
+    exec(compile(source.replace(condition, replacement), getsourcefile(function), "exec"), vars(service), variant)
+    monkeypatch.setattr(service, name, variant[name])
 
 
 @pytest.mark.parametrize("verified", [True, False])
@@ -251,8 +378,6 @@ async def test_guard_dependency_stops_before_fake_process_boundary(env, monkeypa
     monkeypatch.setattr(env.spawner, "kill_session", boundary)
     async with env.sessions() as db:
         if guard == "owner":
-            from dataclasses import replace
-
             principal = replace(env.principal, user_id=3)
             monkeypatch.setattr(service, "_owned_session", AsyncMock(return_value=await db.get(SupervisorSession, row.id)))
             action = service.stop(db, principal, row.id, probe=probe, spawner=env.spawner)
@@ -272,8 +397,6 @@ async def test_guard_dependency_stops_before_fake_process_boundary(env, monkeypa
 @pytest.mark.removal_probe
 @pytest.mark.parametrize("guard", ["kill_acknowledged", "pane_gone"])
 async def test_stopped_transition_depends_on_both_completion_guards(env, monkeypatch, guard):
-    from inspect import getsource, getsourcefile
-
     row = await _launch(env)
     probe = FakePaneProbe(row)
 

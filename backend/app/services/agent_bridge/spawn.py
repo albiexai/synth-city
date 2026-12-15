@@ -136,9 +136,13 @@ def spawn_session(
     if name.startswith(SUPERVISOR_SESSION_PREFIX) != supervisor:
         raise ValueError("The Supervisor session prefix is reserved for managed spawns")
     if supervisor and (
-        session_name is None or provider.id not in {"claude-code", "codex-cli"} or options.mode != "plain"
+        session_name is None
+        or provider.id not in {"claude-code", "codex-cli"}
+        or options.mode not in {"plain", "resume"}
+        or options.use_last
+        or (options.mode == "resume" and not options.session_id)
     ):
-        raise ValueError("A managed Supervisor requires an explicit name and a supported plain launch")
+        raise ValueError("A managed Supervisor requires an explicit name and either a plain launch or an exact resume ID")
     if supervisor and extra_env:
         session_id = extra_env.get("SYNTH_CITY_SUPERVISOR_SESSION_ID", "")
         if len(extra_env) != 1 or not re.fullmatch(r"[1-9][0-9]*", session_id):
