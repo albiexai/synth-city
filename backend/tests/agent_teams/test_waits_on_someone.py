@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
+from tests.agent_teams.open_waits import unended_decision_waits
 from app.models.database import FactoryAuditEvent, MailExternalActor, MailMessage
 from app.models.schemas import ExternalAgentMailContextRequest, MailMessageCreate
 from app.services import decision_wait_service as waits
@@ -32,7 +33,7 @@ async def _ask(db, members, kind="context_request"):
 
 
 async def _open(db, kind):
-    return [w for w in await waits.unended_decision_waits(db, now=datetime.utcnow()) if w.wait_kind == kind]
+    return [w for w in await unended_decision_waits(db, now=datetime.utcnow()) if w.wait_kind == kind]
 
 
 # Mail requests
@@ -45,7 +46,7 @@ async def test_an_unanswered_mail_request_is_one_open_wait_on_its_recipient(db, 
     assert start.after_values == {"wait_message_id": root.id, "request_kind": kind, "owner_member_id": members[1].id,
                                   "owner_actor_id": None, "awaited_member_id": members[0].id}
     assert start.fact_time == root.created_at
-    (wait,) = await waits.unended_decision_waits(db, now=root.created_at + timedelta(minutes=90))
+    (wait,) = await unended_decision_waits(db, now=root.created_at + timedelta(minutes=90))
     assert (wait.wait_kind, wait.request_id, wait.state, wait.age_seconds) == ("mail", root.id, "open", 5400.0)
     assert (wait.owner_member_id, wait.awaited_member_id, wait.awaited_actor_id) == (members[1].id, members[0].id, None)
 
@@ -109,7 +110,7 @@ async def test_a_structured_requests_mail_root_is_not_a_second_wait(db):
         authenticated_sender_member_id=members[1].id, auto_nudge=False,
         delivery_key=f"github-approval:{request.id}:request")
     assert await _events(db) == []
-    (wait,) = await waits.unended_decision_waits(db, now=datetime.utcnow())
+    (wait,) = await unended_decision_waits(db, now=datetime.utcnow())
     assert (wait.wait_kind, wait.request_id) == ("decision", request.id)
 
 

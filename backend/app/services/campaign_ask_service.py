@@ -408,7 +408,7 @@ async def frozen_lesson_mail(db, version: CampaignSnapshot, request_ids: list[in
     return suggestions, views
 
 
-async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None, client, actor: dict,
+async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None, client,
                      director_question: str | None = None, acknowledge_verifier_warning: bool = False) -> CampaignAskView:
     campaign_id, preset_id = campaign.id, campaign.preset_id
     # Take the write reservation first, so concurrent callers run one after the other (SQLite) and each reads what

@@ -13,6 +13,7 @@ import httpx
 import pytest
 from sqlalchemy import event, select, text, update
 
+from tests.agent_teams.open_waits import unended_decision_waits
 from app.config import settings
 from app.database import get_db
 from app.main import app
@@ -133,7 +134,7 @@ async def _assert_a_release_records_only_the_actor_it_was_given(client, db, monk
 async def test_an_unreleased_hold_stays_open_with_its_age(client, db, monkeypatch):
     _item, _members, _tokens, approval_id, _number = await _held(client, db, monkeypatch)
     (start,) = await _events(db, HOLD)
-    (wait,) = [w for w in await waits.unended_decision_waits(db, now=start.fact_time + timedelta(minutes=7))
+    (wait,) = [w for w in await unended_decision_waits(db, now=start.fact_time + timedelta(minutes=7))
                if w.wait_kind == "hold"]
     assert (wait.request_id, wait.state, wait.age_seconds, wait.request_kind) == (
         approval_id, "open", 420, "checkpoint_hold")
@@ -201,7 +202,7 @@ async def test_a_deleted_items_hold_is_unknown_not_open(client, db, monkeypatch)
     item, *_ = await _held(client, db, monkeypatch)
     await db.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": item.id})
     await db.commit()
-    (wait,) = [w for w in await waits.unended_decision_waits(db, now=datetime.utcnow()) if w.wait_kind == "hold"]
+    (wait,) = [w for w in await unended_decision_waits(db, now=datetime.utcnow()) if w.wait_kind == "hold"]
     assert (wait.state, wait.age_seconds, wait.reason) == ("unknown", None, "work item deleted")
 
 
@@ -380,7 +381,7 @@ async def _assert_a_resume_records_only_the_actor_it_was_given(db, monkeypatch, 
 @pytest.mark.invariant
 async def test_a_pause_open_when_the_item_ends_closes_with_item_terminal(db, monkeypatch, tmp_path):
     scope, item, _record = await _paused(db, monkeypatch, tmp_path)
-    (wait,) = [w for w in await waits.unended_decision_waits(db, now=datetime.utcnow()) if w.wait_kind == "pause"]
+    (wait,) = [w for w in await unended_decision_waits(db, now=datetime.utcnow()) if w.wait_kind == "pause"]
     assert wait.state == "open" and wait.owner_member_id is not None  # the verified owner, not the operator
     await waits.reconcile_operator_waits(db, scope_id=scope.id, now=datetime.utcnow())  # a live item: still open
     assert [e.event_kind for e in await _events(db, PAUSE)] == [waits.PAUSE_STARTED]

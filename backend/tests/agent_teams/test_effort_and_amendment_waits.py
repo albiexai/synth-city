@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select, text
 
+from tests.agent_teams.open_waits import unended_decision_waits
 from app.models.database import FactoryAuditEvent, GithubWorkItem, MailMessage
 from app.models.schemas import MailMessageCreate
 from app.services import decision_wait_service as waits
@@ -123,7 +124,7 @@ async def test_an_extension_after_an_interrupted_start_records_the_whole_episode
         from app.services import github_effort_limit_service as effort
         await effort.effort_limit_service._record_effort_waits(session, fx.item_id, now=T0 + timedelta(minutes=9))
         await session.commit()
-        assert await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1)) == []
+        assert await unended_decision_waits(session, now=T0 + timedelta(hours=1)) == []
     assert len(await _effort_events(fx)) == 2
 
 
@@ -190,7 +191,7 @@ async def _check_a_notice_the_extension_did_not_answer_ends_unattributed(fx, mon
     if found_by == "reconciliation":
         later = (await _leader_notice(fx))[-1]
         async with fx.maker() as session:
-            open_waits = await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1))
+            open_waits = await unended_decision_waits(session, now=T0 + timedelta(hours=1))
         assert [(w.wait_kind, w.request_id) for w in open_waits] == [("effort", later.id)]
 
 
@@ -255,13 +256,13 @@ async def test_a_reused_mail_id_still_starts_and_reads_another_items_wait(fx):
         await session.commit()
         assert [e.item_id for e in await _events(session, (waits.EFFORT_STARTED, waits.EFFORT_ENDED))] == [
             fx.item_id, other.id, fx.item_id]
-        (wait,) = await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1))
+        (wait,) = await unended_decision_waits(session, now=T0 + timedelta(hours=1))
         assert (wait.wait_kind, wait.request_id, wait.state) == ("effort", 7, "open")
         await waits.record_effort_wait_ended(session, item_id=other.id, outcome="item_ended", ended_at=T0,
                                              source="test")
         await session.commit()
         assert len(await _events(session, (waits.EFFORT_ENDED,))) == 2
-        assert await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1)) == []
+        assert await unended_decision_waits(session, now=T0 + timedelta(hours=1)) == []
 
 
 async def _scenario_rebuilding_after_an_owner_change_keeps_the_recorded_start(fx):
@@ -306,7 +307,7 @@ async def test_an_unanswered_effort_wait_stays_open_with_its_age(fx):
     await _at_limit(fx)
     (notice,) = await _leader_notice(fx)
     async with fx.maker() as session:
-        (wait,) = await waits.unended_decision_waits(session, now=notice.created_at + timedelta(minutes=40))
+        (wait,) = await unended_decision_waits(session, now=notice.created_at + timedelta(minutes=40))
     assert (wait.wait_kind, wait.request_id, wait.state, wait.age_seconds) == ("effort", notice.id, "open", 2400.0)
     assert wait.awaited_member_id == fx.leader
 
@@ -316,7 +317,7 @@ async def _scenario_a_deleted_items_effort_wait_is_unknown(fx):
     async with fx.maker() as session:
         await session.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": fx.item_id})
         await session.commit()
-        (wait,) = await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1))
+        (wait,) = await unended_decision_waits(session, now=T0 + timedelta(hours=1))
     assert (wait.wait_kind, wait.state, wait.reason) == ("effort", "unknown", "work item deleted")
 
 
@@ -337,7 +338,7 @@ async def _scenario_ending_a_reused_items_wait_leaves_the_deleted_items_wait_unk
         await effort_limit_service._record_effort_waits(session, fx.item_id, now=T0)  # the old notice is not its own
         await session.commit()
         assert await _events(session, (waits.EFFORT_ENDED,)) == []
-        (wait,) = await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1))
+        (wait,) = await unended_decision_waits(session, now=T0 + timedelta(hours=1))
     assert (wait.wait_kind, wait.state) == ("effort", "unknown")
 
 
@@ -370,7 +371,7 @@ async def test_the_effort_wait_and_the_owners_mail_request_are_both_recorded(fx)
     async with fx.maker() as session:
         effort = await _events(session, EFFORT)
         mail = await _events(session, (waits.MAIL_STARTED,))
-        waiting = await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1))
+        waiting = await unended_decision_waits(session, now=T0 + timedelta(hours=1))
     assert [e.after_values["wait_message_id"] for e in mail] == [sent.id]
     assert effort[0].after_values["wait_message_id"] != sent.id
     assert {e.after_values["awaited_member_id"] for e in (effort[0], *mail)} == {fx.leader}

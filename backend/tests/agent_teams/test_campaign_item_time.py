@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import text
 
+from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.models.database import (
     CampaignSnapshot,
     CampaignUpgradeCoverage,
@@ -488,7 +489,7 @@ async def test_a_stored_v2_snapshot_without_the_section_still_reads_back_unchang
     db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v2",
                             payload=old, created_by="operator"))
     await db.commit()
-    frozen = await snapshots.freeze(db, campaign, FakeGithub(), actor=OPERATOR)
+    frozen = await freeze_snapshot(db, campaign, FakeGithub(), actor=OPERATOR)
     assert (frozen.item_time, frozen.calculation_version) == (None, "campaign-snapshot-v2")
     assert frozen.model_dump(mode="json", exclude={"item_time"}) == old
     assert (await snapshots.latest(db, campaign.id)).payload == old
@@ -498,7 +499,7 @@ async def test_a_stored_v2_snapshot_without_the_section_still_reads_back_unchang
 async def test_a_new_freeze_stores_the_current_version_with_the_section(db, world):
     await _snapshot(db, world, [(10, 0, 30, 10)])
     campaign = await campaigns.current(db, world.team)
-    frozen = await snapshots.freeze(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 10, "closed")]}),
+    frozen = await freeze_snapshot(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 10, "closed")]}),
                                     actor=OPERATOR, as_of=AS_OF)
     stored = await snapshots.latest(db, campaign.id)
     assert (stored.calculation_version, frozen.calculation_version) == (snapshots.CALCULATION_VERSION,) * 2

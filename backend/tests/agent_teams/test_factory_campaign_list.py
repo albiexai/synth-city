@@ -13,6 +13,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import delete, event, update
 
+from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.database import get_db
 from app.main import app
 from app.models.database import (
@@ -145,7 +146,7 @@ async def test_milestone_progress_agrees_on_both_reads(db, world, done_status, c
 
 async def test_a_frozen_snapshot_beats_a_live_one(db, world):
     campaign = await _start(db, world.team)
-    await snapshots.freeze(db, campaign, _client(), actor=OPERATOR, as_of=AS_OF)
+    await freeze_snapshot(db, campaign, _client(), actor=OPERATOR, as_of=AS_OF)
     snapshots.clear_cache()
     changed = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 4)]})
     await snapshots.build_snapshot(db, campaign, changed, as_of=AS_OF + timedelta(days=1))  # a different live count
@@ -339,7 +340,7 @@ async def test_a_partial_measure_keeps_its_value_coverage_unknown_count_and_reas
 
 async def test_the_age_of_frozen_counts_is_the_snapshot_cutoff_and_the_freeze_time_is_separate(db, world):
     campaign = await _start(db, world.team)
-    await snapshots.freeze(db, campaign, _client(), actor=OPERATOR, as_of=AS_OF)
+    await freeze_snapshot(db, campaign, _client(), actor=OPERATOR, as_of=AS_OF)
     source = (await _list(db)).campaigns[0].source
     assert (source.kind, source.as_of) == ("frozen", AS_OF)
     assert source.frozen_at is not None and source.frozen_at != AS_OF
@@ -435,7 +436,7 @@ async def _frozen_while_the_team_watched_nothing(db, world):
     campaign = await _start(db, world.team)
     await db.execute(delete(TeamGithubScope).where(TeamGithubScope.preset_id == world.team))
     await db.commit()
-    await snapshots.freeze(db, campaign, FakeGithub(), actor=OPERATOR, as_of=AS_OF)
+    await freeze_snapshot(db, campaign, FakeGithub(), actor=OPERATOR, as_of=AS_OF)
     await db.execute(update(Campaign).where(Campaign.id == campaign.id).values(status="finished", finished_at=AS_OF))
     await db.commit()
     return campaign

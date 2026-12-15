@@ -8,6 +8,7 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
+from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.api.v1 import factory as factory_api
 from app.database import get_db
 from app.main import app
@@ -132,7 +133,7 @@ async def test_the_snapshot_has_attributed_repository_measurements_and_preserves
     selected = (await _read(client, campaign, "O/A1")).json()["snapshot"]["repositories"]
     assert selected == [first]
 
-    await snapshots.freeze(db, campaign, github, actor=SYSTEM, as_of=datetime.fromisoformat(snapshot["as_of"]))
+    await freeze_snapshot(db, campaign, github, actor=SYSTEM, as_of=datetime.fromisoformat(snapshot["as_of"]))
     campaign.status = "finished"
     campaign.finished_at = AS_OF
     await db.commit()
