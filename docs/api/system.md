@@ -32,7 +32,7 @@ With sign-in off, it returns the full body. The `version` value below is illustr
 - `read_admission` reports current heavy-read admission limits (`overloaded` becomes `true` when `team_summary_overload` is open, scaling `requests_per_second` and `burst` by `FACTORY_READ_OVERLOAD_FACTOR`).
 - When any operational finding or GitHub rate-limit degradation is active (`reasons` non-empty), the response merges `health` (`"degraded"`), `reasons`, `open_findings`, and (when applicable) `github_rate_limit`.
 - When running an isolated test instance (`TEST_INSTANCE=true`), the response also includes `test_instance: {"root": "...", "token": "..."}`.
-- With [sign-in](/guide/users-and-team-directors) on, the response is `{"status": "running"}` only (plus `test_instance` on a test instance). Name, version, read admission and health reasons move to `GET /api/v1/health`, which requires a signed-in user. See [Installation health](/guide/installation-health#sign-in-off-vs-sign-in-on).
+- With [sign-in](/guide/users-and-team-directors) on, the response is `{"status": "running"}` only (plus `test_instance` on a test instance). Name, version, read admission and health reasons move to `GET /api/v1/health`, which requires a signed-in user. See [Installation health](/guide/installation-health#sign-in-off-vs-sign-in-on). Signed-in clients read the controller version from `controller_version` in [`GET /api/v1/auth/me`](#signed-in-identity).
 
 ### API v1 Health
 
@@ -54,6 +54,33 @@ Unauthenticated v1 health endpoint with sign-in off. With sign-in on, it require
 When operational findings are open, cannot be read (`findings_unreadable`), or GitHub polling quota is degraded, `health` becomes `"degraded"`, `reasons` lists the sorted reason codes, and `github_rate_limit` is included when rate-limit telemetry is present. File-backed installation checks can add `installation_check_failed` and `installation_checks_unknown` (see [Installation health](/guide/installation-health)).
 
 With sign-in on, the response also includes `name`, `version` and `read_admission`, the fields that `/health` no longer shows.
+
+### Signed-in identity
+
+```http
+GET /api/v1/auth/me
+```
+
+Returns the signed-in caller and this factory. It answers only with sign-in on (`404 signin_not_configured` otherwise) and refuses an anonymous caller with `401 signin_required`. The response is sent with `Cache-Control: no-store`.
+
+```json
+{
+  "user_id": 7,
+  "github_login": "example-member",
+  "display_name": "Example Member",
+  "role": "member",
+  "credential": "session",
+  "directed_preset_ids": [3],
+  "github_avatar_url": "https://avatars.githubusercontent.com/u/7",
+  "instance_id": "1f0c6a52-6d0e-4f7a-9a53-2b8c1e4d5f60",
+  "factory_name": null,
+  "controller_version": "4.5.0"
+}
+```
+
+- `role` is `admin` and `directed_preset_ids` is `"all"` when the caller uses the emergency key (`credential: "emergency_key"`).
+- `instance_id` is this factory's stable ID, also shown by the public `GET /api/v1/auth/status`. `factory_name` is the configured `SYNTH_CITY_INSTANCE_NAME`, or `null`.
+- `controller_version` is the configured `app_version` setting as-is, which matches the repository `VERSION` file. There is no separate development value. Clients compare it with their own version; the public `/health` leaves it out with sign-in on.
 
 ### Operations Findings
 

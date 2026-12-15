@@ -121,7 +121,10 @@ async def test_session_resolves_to_user_principal(client, user_store, monkeypatc
         "github_avatar_url": "https://avatars.invalid/member",
         "instance_id": instance_id,
         "factory_name": factory_name,
+        "controller_version": settings.app_version,
     }
+    # #2402: the setting as-is, which bump-version.sh keeps equal to VERSION.
+    assert result.json()["controller_version"] == (Path(__file__).parents[3] / "VERSION").read_text().strip()
     public = await client.get(f"{AUTH}/status")
     assert public.json() == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id}
     assert refusal(await client.get(f"{AUTH}/me")) == (401, "signin_required")

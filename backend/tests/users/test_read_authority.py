@@ -483,7 +483,8 @@ async def test_public_liveness_and_protected_reads(read_client, user_store, sign
         assert refusal(await read_client.get(path)) == (401, "signin_required")
         assert (await read_client.head(path)).status_code == 401
         assert (await read_client.get(path, headers=member)).status_code == 200
-    assert (await read_client.get("/health")).json()["status"] == "running"
+    # #2402: the public probe names no version with sign-in on; signed-in clients read it from /auth/me.
+    assert (await read_client.get("/health")).json() == {"status": "running"}
 
     def unexpected_database():
         pytest.fail("The documentation read gate opened a database without a session")
