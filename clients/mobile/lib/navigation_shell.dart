@@ -37,6 +37,13 @@ class _ShellState extends State<_Shell> {
   late final origin = widget.controller.origin;
   bool get denied => widget.controller.status == OverviewStatus.signInRequired;
 
+  @override
+  void initState() {
+    super.initState();
+    // Read once per selection. The dashboard can load independently.
+    if (!denied) unawaited(widget.controller.readVersion());
+  }
+
   void select(int next) {
     if (next == tab || denied) return;
     setState(() {
@@ -80,6 +87,7 @@ class _ShellState extends State<_Shell> {
           builder: (_, _) => AboutScreen(
             origin: controller.origin,
             factoryName: controller.factoryName,
+            controllerVersion: controller.version.label,
           ),
         ),
       ),

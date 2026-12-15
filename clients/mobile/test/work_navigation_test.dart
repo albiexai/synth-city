@@ -21,7 +21,9 @@ final class _Queue implements FactoryTransport {
   FactoryResponse Function(Uri)? workCampaigns;
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
-    if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path == '/api/v1/status' || uri.path == '/health') {
+      return const FactoryResponse(404, []);
+    }
     if (uri.path.endsWith('/campaigns')) {
       return uri.queryParameters['limit'] == '1' && workCampaigns != null
           ? workCampaigns!(uri)

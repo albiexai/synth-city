@@ -20,10 +20,12 @@ class _Transport implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse> Function()>();
   final visits = <Uri>[];
   FutureOr<FactoryResponse> Function(Uri)? campaignRead;
+  FactoryResponse health = const FactoryResponse(404, []);
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path == '/health') return health;
     if (uri.path == campaignListPath || uri.path.endsWith('/summary')) {
       if (campaignRead != null) return campaignRead!(uri);
       if (uri.path == campaignListPath) return liveCampaignPage(const []);
@@ -94,24 +96,29 @@ void main() {
   setUp(mockRecentControllerHistory);
   testWidgets('401 requires sign-in, not permission or network recovery', (t) async {
     final transport = _Transport()
+      ..health = FactoryResponse(200, '{"version":"4.4.0"}'.codeUnits)
       ..replies.add(() => FactoryResponse(401, '{"detail":{"code":"signin_required"}}'.codeUnits));
     await open(t, transport);
     expect(find.text('Sign-in required'), findsOneWidget);
+    expect(find.text('Controller too old'), findsNothing);
     expect(find.text('Not allowed'), findsNothing);
     expect(find.text('Retry'), findsNothing);
   });
 
   testWidgets('403 replaces old counts, names the reason and stops polling', (t) async {
     final transport = _Transport()
+      ..health = FactoryResponse(200, '{"version":"4.7.0"}'.codeUnits)
       ..replies.addAll([
         () => counts(5),
         () => FactoryResponse(403, '{"detail":{"code":"admin_required"}}'.codeUnits),
       ]);
     await open(t, transport);
     _expectAttention(5);
+    expect(find.text('Controller too new'), findsOneWidget);
     await t.pump(const Duration(seconds: 31));
     await t.pumpAndSettle();
     expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.text('Controller too new'), findsNothing);
     expect(find.textContaining('admin_required'), findsOneWidget);
     expect(find.text('Factories'), findsOneWidget);
     expect(find.text('Retry'), findsNothing);

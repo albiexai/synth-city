@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:synth_mobile/app_version.g.dart';
 import 'package:synth_mobile/main.dart' as app;
 import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
@@ -80,6 +81,17 @@ void main() {
     expect(find.text('All time · No active campaign'), findsOneWidget);
     expect(find.text('View all ${counts['total']}'), findsOneWidget);
     expect(find.byKey(const ValueKey('nav-overview')), findsOneWidget);
+
+    const version = String.fromEnvironment('EXPECTED_VERSION');
+    expect(version, isNotEmpty);
+    await tester.tap(find.byTooltip('More options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('About'));
+    await tester.pumpAndSettle();
+    expect(find.text('App version $appVersion'), findsOneWidget);
+    expect(find.text('Controller version $version'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('open a counted category, read its live item and return to it', (

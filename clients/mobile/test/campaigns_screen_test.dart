@@ -28,7 +28,9 @@ final class _Wire implements FactoryTransport {
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
-    if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
+    if (uri.path == '/api/v1/status' || uri.path == '/health') {
+      return const FactoryResponse(404, []);
+    }
     visits.add(uri);
     return replies.removeFirst();
   }

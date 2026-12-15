@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 
+import 'controller_version.dart';
+
 part 'attention_models.dart';
 part 'campaign_models.dart';
 part 'retrospective_models.dart';
@@ -306,6 +308,16 @@ final class FactoryClient {
     // Nothing else in the public health response belongs in the list.
     final response = await _request(origin, '/health');
     if (response.statusCode != HttpStatus.ok) throw const FactoryReadException();
+  }
+
+  Future<ControllerVersion> controllerVersion(Uri origin) async {
+    try {
+      final health = await _getJson(origin, '/health');
+      return ControllerVersion.read(health['version']);
+    } on FactoryReadException {
+      // Public metadata cannot sign out a user or make the factory unavailable.
+      return ControllerVersion.unknown;
+    }
   }
 
   // List reads and removal never borrow the selected tab's credential or

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'controller_version.dart';
 import 'factory_client.dart';
 
 enum OverviewStatus { loading, current, stale, unavailable, signInRequired, forbidden }
@@ -33,6 +34,17 @@ class OverviewController extends ChangeNotifier {
   Duration retryIn() => _client.retryIn(_origin);
   String? _factoryName;
   String? get factoryName => _factoryName;
+  ControllerVersion _version = ControllerVersion.unknown;
+  ControllerVersion get version => _version;
+
+  Future<void> readVersion() async {
+    final generation = _generation;
+    final value = await _client.controllerVersion(_origin);
+    if (generation != _generation) return;
+    _version = value;
+    notifyListeners();
+  }
+
   bool _nameRequested = false;
   Overview? _observation;
   Overview? get observation => _observation;
@@ -104,6 +116,7 @@ class OverviewController extends ChangeNotifier {
     _generation++;
     _busy = false;
     _factoryName = null;
+    _version = ControllerVersion.unknown;
     _refusal = null;
     _observation = null;
     _lastRead = null;
@@ -117,6 +130,7 @@ class OverviewController extends ChangeNotifier {
     _generation++;
     _origin = origin;
     _factoryName = verifiedName;
+    _version = ControllerVersion.unknown;
     _refusal = null;
     _nameRequested = verifiedName != null;
     _observation = null;

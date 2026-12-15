@@ -14,12 +14,14 @@ import 'overview_campaign_fixture.dart';
 const _origin = 'http://127.0.0.1:18765';
 
 class _Transport implements FactoryTransport {
-  _Transport(this.status);
+  _Transport(this.status, this.health);
   final Future<FactoryResponse> status;
+  final Future<FactoryResponse>? health;
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async =>
       switch (uri.path) {
+        '/health' => await health ?? ok({'status': 'running'}),
         '/api/v1/status' => await status,
         '/api/v1/factory/overview' => ok(fixture('overview', 'normal')),
         campaignListPath => liveCampaignPage(const []),
@@ -43,6 +45,7 @@ Future<void> _open(
   WidgetTester tester,
   Future<FactoryResponse> status, {
   double scale = 1,
+  Future<FactoryResponse>? health,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(360, 800);
@@ -52,7 +55,7 @@ Future<void> _open(
   await tester.pumpWidget(
     SynthMobile(
       client: FactoryClient(
-        transport: _Transport(status),
+        transport: _Transport(status, health),
         now: tester.binding.clock.now,
       ),
     ),
@@ -108,6 +111,23 @@ void main() {
       _expectIdentity(tester, about, name);
     });
   }
+
+  testWidgets('an advisory leaves valid counts and updates open About', (t) async {
+    final pending = Completer<FactoryResponse>();
+    await _open(t, Future.value(ok({})), health: pending.future);
+    final attention = find.byKey(const ValueKey('tile-attention'));
+    expect(attention, findsOneWidget);
+    await chooseOverflow(t, 'About');
+    await t.pumpAndSettle();
+    expect(find.text('Controller version Unknown'), findsOneWidget);
+    pending.complete(ok({'version': '4.7.1'}));
+    await t.pumpAndSettle();
+    expect(find.text('Controller version 4.7.1'), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(find.textContaining('Update the app.'), findsOneWidget);
+    expect(attention, findsOneWidget);
+  });
 
   testWidgets('late long name updates open About and stays audible at 200%', (
     tester,

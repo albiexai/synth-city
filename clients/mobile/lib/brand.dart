@@ -88,10 +88,16 @@ class FactoryIdentity extends StatelessWidget {
 }
 
 class AboutScreen extends StatelessWidget {
-  const AboutScreen({required this.origin, this.factoryName, super.key});
+  const AboutScreen({
+    required this.origin,
+    this.factoryName,
+    this.controllerVersion = 'Unknown',
+    super.key,
+  });
 
   final Uri origin;
   final String? factoryName;
+  final String controllerVersion;
 
   @override
   Widget build(BuildContext context) {
@@ -115,7 +121,14 @@ class AboutScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'Version $appVersion',
+                    'App version $appVersion',
+                    style: text.labelLarge!.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Controller version $controllerVersion',
                     style: text.labelLarge!.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
