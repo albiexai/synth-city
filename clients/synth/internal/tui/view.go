@@ -122,6 +122,9 @@ func compose(s screen, p ink) frame {
 	}
 	if s.TeamLabel != "" && !s.Help && h >= 4 {
 		f.header = append(f.header, p.apply(heading, clip("Team: "+plain(s.TeamLabel), w)))
+		if s.BoardScope != "" && h >= 5 {
+			f.header = append(f.header, p.apply(accent, clip(plain(s.BoardScope), w)))
+		}
 	}
 	if !s.Help && !s.Follow && s.Counts != nil && h >= 7 {
 		parts := []string{p.apply(heading, strconv.Itoa(s.Total)+" total")}
@@ -574,6 +577,9 @@ func keyStrip(s screen, p ink) string {
 		hints = append(hints, "a attention")
 	default:
 		hints = []string{"Enter details", "n needs you", "i issue", "/ find", "m agents", "S Supervisor", feedHint}
+		if s.BoardScope != "" {
+			hints = append([]string{"w scope"}, hints...)
+		}
 		if s.CanRecall {
 			hints = append(hints, "d recall")
 		}
@@ -627,6 +633,7 @@ func helpRows(s screen, p ink) []string {
 		bind("Esc", "Back to previous view")
 		bind("a", "Jump to latest attention")
 		bind("t", "Filter board by team")
+		bind("w", "Switch this team between its campaign and all time")
 		bind("T", "Browse teams, members and campaigns (read-only)")
 		bind("C", "List campaigns, live then finished (read-only)")
 		bind("c", "Cycle board category")

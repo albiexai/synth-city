@@ -64,7 +64,7 @@ func readOne(t *testing.T, row wire) Campaign {
 func TestCampaignListDecodesAndNeverDefaultsMissingFacts(t *testing.T) {
 	t.Run("live values, coverage and naive UTC times", func(t *testing.T) {
 		c := readOne(t, campaignRow(17, "finishing"))
-		if c.ID != 17 || c.TeamName != "Fixture team" || c.Selector != "label:mobile" || c.Status != "finishing" || !c.FinishedAt.IsZero() {
+		if c.ID != 17 || c.TeamID != 42 || c.TeamName != "Fixture team" || c.Selector != "label:mobile" || c.Status != "finishing" || !c.FinishedAt.IsZero() {
 			t.Errorf("%+v", c)
 		}
 		if !c.StartedAt.Equal(time.Date(2026, 3, 8, 2, 30, 0, 0, time.UTC)) || c.Source == nil || c.Source.Kind != "live" ||
@@ -141,6 +141,11 @@ func TestCampaignListRejectsInconsistentPagesAndAsksForTheRightPage(t *testing.T
 	}
 
 	var seen url.Values
+	incomplete := campaignPage(nil, 1, 0, "")
+	incomplete["total"] = 0
+	if _, err := listClient(t, incomplete, nil).CampaignList(t.Context(), CampaignQuery{Team: 42}); !errors.Is(err, ErrSchema) {
+		t.Errorf("missing live campaign: %v", err)
+	}
 	// The wire total (2) counts the finished filter; the list adds the 2 live campaigns.
 	c := listClient(t, campaignPage(rows, 2, 3, "next"), &seen)
 	page, err := c.CampaignList(t.Context(), CampaignQuery{Finished: true, Team: 7, Cursor: "a&b=c d"})

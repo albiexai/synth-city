@@ -8,7 +8,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"synth.local/client/internal/factory"
-	"synth.local/client/internal/observe"
 )
 
 // The filter picker includes “All teams”; Supervisor observation requires one team.
@@ -117,8 +116,7 @@ func (m *model) applyTeamFilter(team factory.Team) tea.Cmd {
 		return nil
 	}
 	m.query.Team, m.teamName = team.ID, team.Name
-	m.pages, m.events, m.attention = nil, observe.Feed{}, sample{}
-	return m.changePage("", sample{})
+	return m.switchScope(false)
 }
 
 func renderPicker(s screen, p ink) string {

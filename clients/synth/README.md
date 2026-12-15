@@ -63,6 +63,10 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 
 ### Workboard and detail view
 
+When you select a team, the board shows work for its active or finishing campaign. The header names the campaign. Press `w` to switch between **This campaign** and **All time**. The switch keeps the category and sort order and returns to the first page.
+
+With no active campaign, the board shows all time and explains why. If the board cannot confirm the campaign, it keeps the last page with a disconnected status. Without a previous page, it shows that the scope is unavailable. Press `w` to request all time. **All teams** and `synth work list` keep their existing filters.
+
 | Key | Action |
 |---|---|
 | `↑`/`↓` or `j`/`k` | Select work item on the board, or scroll detail panel |
@@ -71,9 +75,10 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 | `Esc` | Return to the previous view |
 | `a` | Jump to the latest attention item |
 | `t` | Filter board by team |
+| `w` | Switch the selected team between its current campaign and all time |
 | `c` | Cycle board category filter |
 | `s` | Cycle sort order: `updated` → `status` (attention first) → `priority` (1 first, unreported last) |
-| `/` | Search across pages by GitHub issue number within current team/category filters |
+| `/` | Search across pages by GitHub issue number within the current team, campaign and category filters |
 | `[` / `]` | Previous / next workboard page |
 | `n` | Open **Needs you** for the current team filter (`Enter` opens the referenced work item, agent list, or Supervisor panel) |
 | `S` (`Shift+s`) | Observe a team's Supervisor check-ins and last report (read-only; requires `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback) |
