@@ -4502,6 +4502,105 @@ async def test_review_hold_blocks_merge_and_removal_merges_verified_head():
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
+async def test_old_green_checks_survive_a_base_move_and_return_from_draft(db, monkeypatch):
+    from app.models.schemas import InitialPathComparison
+    from app.services import github_head_acceptance_service as acceptance
+
+    head, old_base, new_base = "a" * 40, "b" * 40, "c" * 40
+    allowed_path = "backend/accepted.py"
+    checks_finished_at = "2026-12-15T10:06:59Z"
+    scope = await _scope(db, merge_policy="auto", review_hold_label="review-hold")
+    item = await _item(db, scope, dispatch_status="verifying", pr_number=5,
+                       dispatch_nonce="fixture-older-checks", verification_head_sha=head,
+                       delivery_policy={"required_checks": [{"name": "ci"}]})
+    client = _HoldClient(check_runs=[{
+        "name": "ci", "head_sha": head, "app": {"slug": "github-actions"},
+        "status": "completed", "conclusion": "success", "completed_at": checks_finished_at,
+    }])
+    client.pull["head"]["sha"] = head
+    client.pull["base"]["sha"] = old_base
+    client.pull.update(draft=True, labels=[{"name": "review-hold"}], updated_at="2026-12-15T11:20:41Z")
+
+    async def compare(_scope, _client, base, candidate, allowed, companions):
+        assert candidate == head and allowed == [allowed_path] and companions == []
+        return InitialPathComparison(head_sha=head, base_sha=base, in_scope=[allowed_path],
+                                     approved_companions=[], outside_scope=[], note=None)
+
+    plan = AsyncMock(return_value=([allowed_path], []))
+    compared = AsyncMock(side_effect=compare)
+    monkeypatch.setattr(github_verification_service, "_initial_plan_path_groups", plan)
+    monkeypatch.setattr(github_verification_service, "_compare_initial_paths", compared)
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.dispatch_status == "verifying" and item.last_verified_sha == head
+    assert client.merge_head_shas == []
+    assert compared.await_args.args[2] == old_base
+
+    client.pull["base"] = {**client.pull["base"], "sha": new_base}
+    client.pull.update(draft=False, updated_at="2026-12-15T11:29:50Z")
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.dispatch_status == "ready_for_review"
+    assert "held for independent review" in item.status_note
+    assert client.merge_head_shas == []
+    assert compared.await_args.args[2] == new_base
+
+    client.pull.update(labels=[], updated_at="2026-12-15T11:30:00Z")
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.dispatch_status == "merged" and item.retry_count == 0
+    assert client.merge_head_shas == [head] and client.ready_calls == 0
+    assert client.check_runs[0]["completed_at"] == checks_finished_at
+    assert compared.await_args.args[2] == new_base
+    assert all(call.args[3] == head for call in acceptance.gate_note.await_args_list)
+    acceptance.gate_note.assert_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("newer_note", [None, "GitHub checks are still running."], ids=["same-state", "newer-note"])
+async def test_deferred_named_check_observation_explains_the_wait_and_retries(db, monkeypatch, newer_note):
+    scope = await _scope(db, merge_policy="auto")
+    preset = await db.get(AgentTeamPreset, scope.preset_id)
+    preset.autonomy_enabled = True
+    head = "a" * 40
+    item = await _item(db, scope, dispatch_status="verifying", pr_number=5,
+                       dispatch_nonce="fixture-deferred-observation", verification_head_sha=head,
+                       delivery_policy={"required_checks": [{"name": "ci"}]})
+    db.add(GithubWorkspace(scope_id=scope.id, path="/fixture/deferred-observation", leased_item_id=item.id,
+                           lease_token="fixture-lease", leased_at=datetime.utcnow()))
+    await db.commit()
+    client = _Client(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success",
+                                 "head_sha": head, "app": {"slug": "github-actions"}}])
+    client.pull["head"]["sha"] = head
+
+    async def defer(session, _context, _watch_id):
+        if newer_note is not None:
+            await session.execute(update(GithubWorkItem).where(GithubWorkItem.id == item.id)
+                                  .values(status_note=newer_note))
+            await session.commit()
+        return False
+
+    wake = AsyncMock(side_effect=defer)
+    monkeypatch.setattr(github_ci_watch_service, "_wake", wake)
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.dispatch_status == "verifying" and item.retry_count == 0
+    assert item.status_note == (newer_note or "Required CI observation was deferred. The controller will check again.")
+    assert client.merge_calls == 0
+
+    wake.side_effect = None
+    wake.return_value = True
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.dispatch_status == "merged" and item.retry_count == 0
+    assert client.merge_head_shas == [head]
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unknown_draft_state_never_merges():
     for draft in [None, "false", 0, "missing"]:
         async with _database() as db:

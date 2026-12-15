@@ -161,6 +161,53 @@ async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_c
 
 
 @pytest.mark.invariant
+@pytest.mark.parametrize(("status", "note", "actor", "code", "summary"), [
+    ("verifying", "PR #42 is draft. The owner must mark it ready.", "owner", "pr_draft",
+     "The pull request is a draft. The owner must mark it ready."),
+    ("verifying", f"Required GitHub checks blocked: {PRIVATE}: missing", "unknown", "required_check_missing",
+     "One or more configured required checks are missing on the candidate commit."),
+    ("verifying", f"GitHub checks inconclusive: {PRIVATE} (cancelled). Required CI remains blocked.", "unknown",
+     "required_checks_inconclusive", "A required check was inconclusive and still needs a successful result."),
+    ("verifying", f"GitHub checks are unavailable; will poll again: {PRIVATE}", "unknown", "required_ci_unreadable",
+     "Required GitHub check evidence could not be read."),
+    ("verifying", "Required CI observation was deferred. The controller will check again.", "unknown",
+     "ci_observation_deferred", "The required check observation could not be completed. The controller will check again."),
+    ("ready_for_review", f"PR #42 is held for independent review. Hold label: {PRIVATE}.", "human",
+     "independent_review_hold", "The pull request is held for independent review."),
+    ("ready_for_review", "initial_paths_inconclusive: the PR base changed during the comparison.", "unknown",
+     "merge_base_changed", "The pull request base changed during the approved-path comparison."),
+    ("ready_for_review", "PR #42 is ready for review.", "unknown", "auto_merge_pending",
+     "Waiting for the controller to evaluate automatic merge."),
+    ("ready_for_review", f"Transient merge failure: {PRIVATE}", "unknown", "auto_merge_retry_pending",
+     "The last automatic merge attempt failed temporarily. The controller will try again."),
+    ("ready_for_review", f"Auto-merge retry budget exhausted after transient merge failure: {PRIVATE}", "human",
+     "auto_merge_retries_exhausted", "Automatic merge exhausted its retries. A human must review the merge failure."),
+    ("verifying", PRIVATE, "unknown", "checks_running", "Checks are being verified."),
+])
+async def test_work_projects_safe_verification_and_merge_waits(
+    factory_client, factory_store, status, note, actor, code, summary,
+):
+    item_id = factory_store.ids.by_status["verifying"]
+    async with factory_store.maker() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        item.pr_number = 42
+        item.dispatch_status = status
+        item.status_note = note
+        scope_id, issue_number = item.scope_id, item.issue_number
+        scope = await db.get(TeamGithubScope, scope_id)
+        scope.merge_policy = "auto"
+        await db.commit()
+
+    detail = await get_ok(factory_client, f"work-items/{item_id}")
+    expected = {"actor": actor, "reason_code": code, "summary": summary}
+    assert detail["work_item"]["waiting"] == expected
+    listing = await get_ok(factory_client, "work-items", scope_id=scope_id, issue_number=issue_number)
+    row = next(row for row in listing["items"] if row["item"]["id"] == item_id)
+    assert row["waiting"] == expected
+    assert PRIVATE not in json.dumps(detail) and PRIVATE not in json.dumps(listing)
+
+
+@pytest.mark.invariant
 async def test_work_detail_only_projects_current_first_plan_comparison(factory_client, factory_store, expire_shared_reads):
     item_id = factory_store.ids.by_status["verifying"]
     head, base = "a" * 40, "b" * 40

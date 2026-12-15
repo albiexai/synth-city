@@ -59,6 +59,25 @@ REASON_SUMMARIES = {
     "job_not_scheduled": "Repository intake is not scheduled.",
     "intake_eligible": "Configured intake is available; work eligibility still applies.",
     "work_queued": "Waiting for dispatch.", "checks_running": "Checks are being verified.",
+    "pr_draft": "The pull request is a draft. The owner must mark it ready.",
+    "pr_readiness_unavailable": "Pull request readiness could not be verified.",
+    "independent_review_hold": "The pull request is held for independent review.",
+    "review_hold_unavailable": "The review hold state could not be verified.",
+    "independent_acceptance_required": "A current independent reviewer must accept the candidate commit.",
+    "required_check_missing": "One or more configured required checks are missing on the candidate commit.",
+    "required_check_unsuccessful": "One or more configured required checks still need a successful result.",
+    "required_checks_inconclusive": "A required check was inconclusive and still needs a successful result.",
+    "required_ci_unreadable": "Required GitHub check evidence could not be read.",
+    "ci_observation_deferred": "The required check observation could not be completed. The controller will check again.",
+    "merge_base_changed": "The pull request base changed during the approved-path comparison.",
+    "initial_paths_inconclusive": "The comparison against the approved paths could not be verified.",
+    "initial_paths_out_of_scope": "The candidate changes paths outside the approved plan.",
+    "merge_checks_pending": "GitHub checks or commit statuses are still pending for this merge.",
+    "merge_checks_stalled": "GitHub checks exceeded the configured automatic merge wait.",
+    "auto_merge_retry_pending": "The last automatic merge attempt failed temporarily. The controller will try again.",
+    "auto_merge_retries_exhausted": "Automatic merge exhausted its retries. A human must review the merge failure.",
+    "auto_merge_cap_reached": "The repository has reached its daily automatic merge limit.",
+    "auto_merge_pending": "Waiting for the controller to evaluate automatic merge.",
     "owner_ack_required": "Waiting for the assigned owner to acknowledge the plan.",
     "work_assigned": "Work is assigned to the owner.", "human_review": "Ready for human review.",
     "abandoned_by_operator": "Operator requested stop. Retry may remain available.",
@@ -77,6 +96,26 @@ REASON_SUMMARIES = {
     "workspace_lease_required": "Recovery requires the current workspace lease.",
     "continuation_budget_exhausted": "The existing continuation budget is exhausted.",
 }
+
+# These prefixes are written by the verification poll. Return only fixed summaries,
+# since the remainder can contain check names, paths, or GitHub error details.
+_VERIFICATION_WAIT_PREFIXES = (
+    (("PR draft state could not be read", "PR readiness could not be read"), "unknown", "pr_readiness_unavailable"),
+    (("Review hold labels could not be read", "Review hold label is invalid"), "unknown", "review_hold_unavailable"),
+    (("Waiting for reviewer acceptance", "Reviewer requires changes at head", "Head changed since acceptance",
+      "The acceptance at head"), "human", "independent_acceptance_required"),
+    (("GitHub checks inconclusive:",), "unknown", "required_checks_inconclusive"),
+    (("GitHub checks are unavailable",), "unknown", "required_ci_unreadable"),
+    (("Required CI observation was deferred.",), "unknown", "ci_observation_deferred"),
+    (("initial_paths_inconclusive: the PR base changed",), "unknown", "merge_base_changed"),
+    (("initial_paths_inconclusive:",), "unknown", "initial_paths_inconclusive"),
+    (("initial_paths_out_of_scope:",), "leader", "initial_paths_out_of_scope"),
+    (("Auto-merge waiting for checks",), "unknown", "merge_checks_pending"),
+    (("Auto-merge blocked: GitHub checks stalled",), "human", "merge_checks_stalled"),
+    (("Transient merge failure",), "unknown", "auto_merge_retry_pending"),
+    (("Auto-merge retry budget exhausted",), "human", "auto_merge_retries_exhausted"),
+    (("Auto-merge budget exhausted",), "human", "auto_merge_cap_reached"),
+)
 # #1181: the dispatcher's own list, so the projection never falls behind it.
 KNOWN_ESCALATIONS = ESCALATION_REASONS
 
@@ -362,7 +401,30 @@ def association(slot, member, sessions, bindings, retired, now):
                                        member_id=member.id, session_id=current.id))
 
 
-def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None):
+def _verification_wait(item, legacy, *, auto_merge):
+    note = item.status_note or ""
+    if legacy.required_ci_unreadable is not None:
+        return "unknown", "required_ci_unreadable"
+    if note.startswith(f"PR #{item.pr_number} is draft."):
+        return "owner", "pr_draft"
+    if note.startswith(f"PR #{item.pr_number} is held for independent review."):
+        return "human", "independent_review_hold"
+    if note.startswith("Required GitHub checks blocked: "):
+        blockers = note.removeprefix("Required GitHub checks blocked: ")
+        blockers = blockers.partition(" Non-blocking GitHub check failures (")[0]
+        missing = any(check.endswith(": missing") for check in blockers.split("; "))
+        return "unknown", "required_check_missing" if missing else "required_check_unsuccessful"
+    for prefixes, actor, code in _VERIFICATION_WAIT_PREFIXES:
+        if note.startswith(prefixes):
+            return actor, code
+    if item.dispatch_status == "verifying":
+        return "unknown", "checks_running"
+    if auto_merge and note.startswith(f"PR #{item.pr_number} is ready for review."):
+        return "unknown", "auto_merge_pending"
+    return "human", "human_review"
+
+
+def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, auto_merge=False):
     status = item.dispatch_status
     if display_state is not None:
         if display_state.kind == "split" and display_state.ready_to_end:
@@ -386,11 +448,11 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
         actor, code = "leader", "approval_pending"
     elif status == "pending":
         actor, code = "unknown", "work_queued"
-    elif status == "verifying":
-        actor, code = "unknown", "checks_running"
+    elif status in ("verifying", "ready_for_review"):
+        actor, code = _verification_wait(item, legacy, auto_merge=auto_merge)
     elif status == "dispatched":
         actor, code = "owner", "owner_ack_required" if item.ack_received_at is None else "work_assigned"
-    elif status in ("ready_for_review", "awaiting_human_review"):
+    elif status == "awaiting_human_review":
         actor, code = "human", "human_review"
     else:
         actor, code = "unknown", "unknown"
@@ -537,7 +599,8 @@ async def work_projections(db, rows, now, owner_positions=None):
                 name=slot.display_name, configured_provider=slot.provider, provider_label=providers.get(slot.provider)) if slot else None,
             approver=wire.ApproverReference(slot_id=leader_slot.id, member_id=leader_member.id if leader_member else None,
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
-            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state),
+            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state,
+                            auto_merge=scope.merge_policy == "auto"),
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
                                   max_approval_rounds=scope.max_approval_rounds, continuation_enabled=scope.continuation_enabled),
