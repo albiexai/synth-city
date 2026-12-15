@@ -1894,5 +1894,6 @@ class OperationsFinding(Base):
             "subject",
             unique=True,
             sqlite_where=text("status = 'open'"),
+            postgresql_where=text("status = 'open'"),
         ),
     )

@@ -932,6 +932,28 @@ async def _backfill_supervisor_mail_actor_provenance(conn) -> None:
     ))
 
 
+async def _repair_open_findings_index(conn) -> None:
+    """#2408: make an older PostgreSQL database's open-findings index partial, as the model declares it.
+
+    The index used to be unconditional on PostgreSQL, so a resolved finding blocked a later episode. It runs in the
+    startup transaction and leaves a partial index alone. The old index already kept one row per kind and subject,
+    so recreating it never meets a duplicate. SQLite always had the partial index and is never touched.
+    """
+    if conn.dialect.name != "postgresql":
+        return
+    definition = await conn.scalar(text(
+        "SELECT indexdef FROM pg_indexes "
+        "WHERE schemaname = current_schema() AND indexname = 'uix_operations_findings_open'"
+    ))
+    if definition is not None and " WHERE " in definition:
+        return
+    await conn.execute(text("DROP INDEX IF EXISTS uix_operations_findings_open"))
+    await conn.execute(text(
+        "CREATE UNIQUE INDEX uix_operations_findings_open ON operations_findings (kind, subject) "
+        "WHERE status = 'open'"
+    ))
+
+
 async def _backfill_supervisor_binding_source(conn) -> None:
     unclassified = "supervisor_actor_id IS NOT NULL AND supervisor_binding_source IS NULL"
     has_legacy_bindings = await conn.scalar(text(f"SELECT 1 FROM agent_team_presets WHERE {unclassified} LIMIT 1"))
@@ -1680,6 +1702,7 @@ async def init_db() -> None:
             await conn.run_sync(Base.metadata.create_all)
             await install_factory_instance(conn)
             if conn.dialect.name == "postgresql":
+                await _repair_open_findings_index(conn)
                 client_constraint = await conn.scalar(text(
                     "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
                     "WHERE conrelid = 'user_sessions'::regclass AND conname = 'ck_user_sessions_client'"
