@@ -224,6 +224,7 @@ class AgentTeamSummaryService:
             AgentTeamPreset.parent_issue_url, AgentTeamPreset.autonomy_enabled, AgentTeamPreset.updated_at,
             AgentTeamPreset.backlog_milestone, AgentTeamPreset.planned_decisions,
             AgentTeamPreset.supervisor_actor_id, AgentTeamPreset.supervisor_checked_at,
+            AgentTeamPreset.supervisor_binding_source,
             AgentTeamPreset.supervisor_next_check_at, AgentTeamPreset.supervisor_grace_seconds,
             AgentTeamPreset.supervisor_note, AgentTeamPreset.supervisor_observed_status,
             AgentTeamPreset.supervisor_binding_version, active_team_key_subquery().label("team_context_key"),
@@ -701,6 +702,9 @@ class AgentTeamSummaryService:
             confidence=confidence, reason="complete" if known else "context_changed" if changed
             else "observation_incomplete" if not items_complete else "report_unknown")
         final_team = final[0]
+        supervisor_source = (
+            (final_team.supervisor_binding_source or "team") if final_team.supervisor_actor_id is not None else None
+        )
         supervisor = supervisor_observation(final_team, now=now, actor=SimpleNamespace(
             id=final_team.supervisor_actor_id, display_name=final_team.supervisor_display_name)
             if final_team.supervisor_actor_id is not None else None,
@@ -828,7 +832,8 @@ class AgentTeamSummaryService:
             human_actions=human_actions,
             required_ci_unreadable=unreadable, reminder_attention=reminders["rows"],
             reminder_attention_complete=reminders["complete"],
-            supervisor_observation=supervisor, waiting_input=waiting_input if not changed else None,
+            supervisor_source=supervisor_source, supervisor_observation=supervisor,
+            waiting_input=waiting_input if not changed else None,
             remaining_work=remaining, next_actors=[actor for actor in _ACTORS if actor in actors],
             next_actor_coverage_complete=complete and len(observations) == total, campaign=campaign)
 

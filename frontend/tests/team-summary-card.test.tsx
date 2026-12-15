@@ -70,6 +70,17 @@ const hold = summary({
 
 const cases = [
   {
+    name: 'a team covered by the factory Supervisor',
+    data: summary({
+      supervisor_source: 'factory',
+      supervisor_observation: {
+        status: 'healthy', actor_id: 7, checked_at: stamp, next_check_at: null,
+        grace_seconds: 1800, note: null, attention: null,
+      },
+    }),
+    expects: [/^Factory Supervisor$/, 'Healthy'],
+  },
+  {
     name: 'a team with a native restart and a transient observation gap',
     data: summary({ coverage_complete: false, coverage_reason: [
       { code: 'native_unknown', slot_id: 4, activity_reason: 'restart_needed_for_observation' },

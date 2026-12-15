@@ -124,7 +124,9 @@ export function TeamSummaryCard({ presetId, name, running, compact = false, slot
                 ) : 'None set.'}
               </Row>
             )}
-            <Row label="Supervisor"><SupervisorStatus summary={summary} /></Row>
+            <Row label={summary.supervisor_source === 'factory' ? 'Factory Supervisor' : 'Supervisor'}>
+              <SupervisorStatus summary={summary} />
+            </Row>
             <Row label="Attention">
               {summary.attention.length === 0 && unreadable.length === 0 && !overdue && reminders.length === 0 ? 'None open.' : (
                 <ul className="space-y-1">

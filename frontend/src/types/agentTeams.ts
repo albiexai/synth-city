@@ -293,6 +293,7 @@ export interface AgentTeamSummary {
   description: string | null
   parent_issue_url: string | null
   supervisor: 'none'
+  supervisor_source?: 'team' | 'factory' | null
   // Missing on an older server. Null means Albiex Synth City could not read it.
   supervisor_observation?: SupervisorObservation | null
   waiting_input?: TeamWaitingInput[] | null

@@ -251,6 +251,7 @@ async def test_empty_team_has_zero_effort_and_no_actor(db, monkeypatch):
     assert "done_when" not in type(result).model_fields
     assert result.parent_issue_url.endswith("/issues/506")
     assert result.supervisor == "none"
+    assert result.supervisor_source is None
     assert result.remaining_work.state == "known"
     assert result.remaining_work.effort_low_minutes == result.remaining_work.effort_high_minutes == 0
     assert result.next_actors == [] and result.next_actor_coverage_complete
@@ -906,7 +907,8 @@ async def test_harness_filter_keeps_a_reason_without_exposing_the_other_slot(db,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_supervisor_summary_is_additive_sanitized_and_clock_derived(db, monkeypatch):
+@pytest.mark.parametrize(("binding_source", "expected"), [(None, "team"), ("team", "team"), ("factory", "factory")])
+async def test_supervisor_summary_is_additive_sanitized_and_clock_derived(db, monkeypatch, binding_source, expected):
     import hashlib
     import json
     from app.models.database import MailExternalActor
@@ -916,6 +918,7 @@ async def test_supervisor_summary_is_additive_sanitized_and_clock_derived(db, mo
     db.add(actor); await db.flush()
     now = datetime.now(timezone.utc)
     team.supervisor_actor_id = actor.id
+    team.supervisor_binding_source = binding_source
     team.supervisor_checked_at = (now - timedelta(minutes=10)).replace(tzinfo=None)
     team.supervisor_next_check_at = (now - timedelta(seconds=1)).replace(tzinfo=None)
     team.supervisor_note = "token=private-note Checked."
@@ -924,6 +927,7 @@ async def test_supervisor_summary_is_additive_sanitized_and_clock_derived(db, mo
     summary, _ = service(monkeypatch)
     result = await summary.summary(db, team.id)
     assert result.supervisor == "none"
+    assert result.supervisor_source == expected
     observation = result.supervisor_observation
     assert observation.status == "late" and observation.attention == "Supervisor check-in overdue"
     assert observation.address.actor_id == actor_id and observation.grace_seconds == 1800

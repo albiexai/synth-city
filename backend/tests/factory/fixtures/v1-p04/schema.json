@@ -1750,6 +1750,22 @@
           ],
           "default": null
         },
+        "supervisor_source": {
+          "anyOf": [
+            {
+              "enum": [
+                "team",
+                "factory"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Supervisor Source"
+        },
         "valid_until": {
           "format": "date-time",
           "title": "Valid Until",

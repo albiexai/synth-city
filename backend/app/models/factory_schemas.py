@@ -511,6 +511,7 @@ class AgentTeamSummaryResponse(FactoryModel):
     description: str | None
     parent_issue_url: str | None
     supervisor: Literal["none"] = "none"
+    supervisor_source: Literal["team", "factory"] | None = None
     supervisor_observation: SupervisorObservation | None = None
     waiting_input: list[TeamWaitingInput] | None = None
     checked_at: Timestamp
