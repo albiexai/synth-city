@@ -359,3 +359,55 @@ func TestSessionRefusedOverPlainHTTPToRemoteHost(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestOperatorTokenIgnoredOnlyWhenTheClientWillNotSendIt(t *testing.T) {
+	const token = "operator-secret"
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", token)
+	for name, tc := range map[string]struct {
+		code  int
+		body  string
+		saved bool
+		want  bool
+		reads int
+	}{
+		"sign-in on":          {200, `{"signin_enabled":true}`, false, true, 1},
+		"sign-in off":         {200, signInOffBody, false, false, 1},
+		"stored session":      {200, signInOffBody, true, true, 0},
+		"route missing":       {404, `{"detail":"Not Found"}`, false, false, 1},
+		"bad body":            {200, `sign-in`, false, false, 1},
+		"state not a boolean": {200, `{"signin_enabled":"true"}`, false, false, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, k, store := signInController(t, tc.code, tc.body)
+			if tc.saved {
+				store.Save(c.origin, "session-secret")
+			}
+			if got := c.OperatorTokenIgnored(t.Context()); got != tc.want || k.reads() != tc.reads {
+				t.Fatalf("got %v after %d status reads; want %v after %d", got, k.reads(), tc.want, tc.reads)
+			}
+			for _, r := range k.requests() {
+				if r.operator != "" || strings.Contains(r.path, token) {
+					t.Errorf("the token went out: %+v", r)
+				}
+			}
+		})
+	}
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "")
+	c, k, _ := signInController(t, 200, `{"signin_enabled":true}`)
+	if c.OperatorTokenIgnored(t.Context()) || len(k.requests()) != 0 {
+		t.Error("without a token the client must say nothing and ask nothing")
+	}
+}
+
+func TestOperatorTokenNoticeSaysNothingWhenTheSessionFileIsRefused(t *testing.T) {
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "operator-secret")
+	c, k, _ := signInController(t, 200, `{"signin_enabled":true}`)
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.sessions = FileSessionStore(path)
+	if c.OperatorTokenIgnored(t.Context()) || len(k.requests()) != 0 {
+		t.Error("said something about a refused session file")
+	}
+}
