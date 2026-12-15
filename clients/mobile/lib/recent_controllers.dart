@@ -236,7 +236,9 @@ class RecentControllers extends ChangeNotifier {
   // Read before the first mutation, even when it races startup. An unreadable
   // snapshot is not an empty history: abort and retry the read on the next call.
   Future<void> _load() async {
-    if (_loaded) return;
+    // After a failed write, Retry must check the committed history on disk.
+    // Never replay a removal or sign-out just to check storage availability.
+    if (_loaded && !_storageFailed) return;
     final entries = _decode(await _channel.invokeMethod<Object?>('read'));
     _loaded = true;
     _publish(entries, failed: false);
