@@ -349,10 +349,10 @@ async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity |
     return identity
 
 
-async def authorize_attachment_ticket(request: Request) -> None:
+async def authorize_attachment_ticket(request: Request) -> ReadIdentity:
     """Use the mounted read identity or authenticate a standalone request."""
-    if read_identity(request) is None:
-        await _authenticate_read(request, allow_mail=False)
+    identity = read_identity(request)
+    return identity if identity is not None else await _authenticate_read(request, allow_mail=False)
 
 
 async def _enforce_read_authority(request: Request, path: str) -> None:

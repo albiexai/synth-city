@@ -129,7 +129,7 @@ async def test_removing_user_revokes_mobile_session(user_store, mobile_config, m
 
 @pytest.mark.parametrize("bridge", ["agent_bridge", "cc_bridge"])
 async def test_mobile_terminal_ticket_is_readonly(user_store, mobile_config, monkeypatch, bridge):
-    _, _, headers = await issue_session(user_store, "mobile-admin", role="admin", client="mobile")
+    user_id, session_id, headers = await issue_session(user_store, "mobile-admin", role="admin", client="mobile")
     monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
     monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [
         {"tmux_target": "fixture:0.0", "pane_id": "%7", "pid": "1234"},
@@ -145,7 +145,9 @@ async def test_mobile_terminal_ticket_is_readonly(user_store, mobile_config, mon
         for purpose in ("interactive", "attachment"):
             response = await client.get(path, headers=headers, params={**params, "purpose": purpose})
             assert refusal(response) == (403, "read_only_session")
-    issue.assert_called_once_with("fixture:0.0", "readonly", member_user_id=None)
+    from app.services.bridge_terminal_tokens import TicketPrincipal
+
+    issue.assert_called_once_with("fixture:0.0", "readonly", principal=TicketPrincipal(user_id, session_id, False))
 
 
 @pytest.mark.parametrize(("absolute_hours", "idle_minutes"), [(720, 10080), (26, 30)])

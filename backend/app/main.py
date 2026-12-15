@@ -19,6 +19,7 @@ from app.api.v1.read_authority import (
 from app.api.v1.router import router as api_v1_router
 from app.config import settings
 from app.database import AsyncSessionLocal, engine, init_db
+from app.services.access_revocation import revocation_sweep
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_offline import warn_ignored_github_api_base
@@ -99,6 +100,7 @@ async def lifespan(app: FastAPI):
             from app.services.cc_bridge.pty_relay import cleanup_orphaned_relays
             cleanup_orphaned_relays()
             await cleanup.enter_async_context(installation_runner_lifespan())
+            await cleanup.enter_async_context(revocation_sweep())
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 

@@ -8,7 +8,7 @@ from sqlalchemy import JSON, exists, insert, literal, select, update
 from app.models.api_model import utc_datetime
 from app.models.database import (AgentTeamPreset, AgentTeamSlot, FactoryContextKey, MailAgentSession, MailExternalActor,
                                  MailMessage, MailReceipt, MailTeamMember)
-from app.services import factory_audit_service as audit
+from app.services import access_revocation, factory_audit_service as audit
 from app.services.factory_audit_service import sanitize_text
 
 MINIMUM_GRACE_SECONDS = 30 * 60
@@ -216,6 +216,8 @@ async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_secon
         sanitized_reason=reason if reason is not None else (
             "supervisor_registered" if actor_id is not None else "supervisor_removed"
         ))
+    if actor_id != old_actor:
+        access_revocation.recheck_after_commit(db)
     return {"actor_id": actor_id, "grace_seconds": new_grace,
             "binding_version": team.supervisor_binding_version + 1}
 

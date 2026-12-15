@@ -15,6 +15,7 @@ from starlette.routing import Route
 
 from app import database
 from app.api.v1 import agent_mail, auth_github, factory, read_authority
+from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.config import config_service
 from app.api.v1.mcp import oauth_service
 from app.api.v1.read_authority import API_DOCUMENTATION_PATHS, READ_AUTHORITY
@@ -28,6 +29,7 @@ from app.models.database import (
 from app.services import agent_mail_install_service, github_device_signin, github_signin
 from app.services.agent_mail_service import agent_mail_service
 from app.services.backup_service import BackupService
+from app.services.bridge_terminal_tokens import ActorTicketPrincipal, MailTicketPrincipal, TerminalTokenStore
 from app.services.codex_config_service import CodexConfigService
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.github_client import GithubUserProfile, github_client
@@ -674,6 +676,9 @@ async def test_readonly_ticket_needs_signin_when_on(bridge, purpose, read_client
     if purpose == "readonly":
         assert refusal(await read_client.get(path, params=params, headers=member)) == (403, "admin_required")
         _, member = await watch.director_session()
+    else:
+        assert refusal(await read_client.get(path, params=params, headers=member)) == (403, "admin_required")
+        _, _, member = await issue_session(user_store, "attachment-admin", role="admin")
     response = await read_client.get(path, params=params, headers=member)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
@@ -681,7 +686,15 @@ async def test_readonly_ticket_needs_signin_when_on(bridge, purpose, read_client
 
 
 @pytest.mark.asyncio
-async def test_shim_ticket_with_mail_session_still_works(read_client, mail_headers, monkeypatch):
+async def test_shim_ticket_with_mail_session_still_works(read_client, user_store, mail_headers, monkeypatch):
+    async with user_store.begin() as db:
+        session = await db.scalar(select(MailAgentSession).where(MailAgentSession.session_key == "read-fixture"))
+        session.tmux_target, session.pane_id = "own-pane", "%7"
+        session.pid = session.bound_pane_pid = 12
+        session.bound_pane_proc_start = "34"
+    store = TerminalTokenStore()
+    monkeypatch.setattr(agent_bridge, "_terminal_tokens", store)
+
     async def target_team(db, targets, params):
         assert targets == (("pane", "target"),)
         return {"own-pane": 98, "other-pane": 99}.get(params["target"])
@@ -690,10 +703,42 @@ async def test_shim_ticket_with_mail_session_still_works(read_client, mail_heade
     path = f"{API}/agent-bridge/token"
     response = await read_client.get(path, params={"target": "own-pane", "purpose": "attachment"}, headers=mail_headers)
     assert response.status_code == 200
+    assert store._tokens[response.json()["token"]].principal == MailTicketPrincipal(session.member_id, session.id, "%7", 12, "34")
     response = await read_client.get(path, params={"target": "other-pane", "purpose": "attachment"}, headers=mail_headers)
     assert refusal(response) == (403, "not_team_member")
     response = await read_client.get(path, params={"target": "own-pane", "purpose": "readonly"}, headers=mail_headers)
     assert refusal(response) == (401, "signin_required")
+
+
+@pytest.mark.asyncio
+async def test_bound_actor_attachment_ticket_retains_actor_and_team(read_client, user_store, monkeypatch):
+    await add_team(user_store, 1, "Actor attachment team")
+    credential = "synthetic-attachment-actor-key"
+    async with user_store.begin() as db:
+        actor = MailExternalActor(actor_key="attachment-actor", display_name="Attachment actor",
+                                  token_hash=external_agent_mail_service._hash_token(credential))
+        db.add(actor)
+        await db.flush()
+        (await db.get(AgentTeamPreset, 1)).supervisor_actor_id = actor.id
+    store = TerminalTokenStore()
+    monkeypatch.setattr(agent_bridge, "_terminal_tokens", store)
+
+    async def fixture_team(_db, _kind, target):
+        return 1 if target == "own-pane" else 2
+
+    async def target_team(db, targets, params):
+        assert targets == (("pane", "target"),)
+        return await fixture_team(db, "pane", params["target"])
+
+    monkeypatch.setattr(read_authority, "team_for_route", target_team)
+    monkeypatch.setattr(agent_bridge, "team_for", fixture_team)
+    headers = {"Authorization": f"Bearer {credential}"}
+    path = f"{API}/agent-bridge/token"
+    response = await read_client.get(path, params={"target": "own-pane", "purpose": "attachment"}, headers=headers)
+    assert response.status_code == 200
+    assert store._tokens[response.json()["token"]].principal == ActorTicketPrincipal(actor.id, 1)
+    denied = await read_client.get(path, params={"target": "other-pane", "purpose": "attachment"}, headers=headers)
+    assert refusal(denied) == (403, "not_team_member")
 
 
 @pytest.mark.asyncio

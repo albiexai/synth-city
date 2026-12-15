@@ -44,6 +44,11 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def session_is_idle(client: str, last_used_at: datetime, now: datetime) -> bool:
+    idle_minutes = settings.mobile_session_idle_minutes if client == "mobile" else settings.user_session_idle_minutes
+    return last_used_at < now - timedelta(minutes=idle_minutes)
+
+
 async def create_session(
     db: AsyncSession, user_id: int, client: SessionClient, user_agent: str | None,
 ) -> str:
@@ -92,8 +97,7 @@ async def resolve_session_identity(
     if match is None:
         return None
     user, session_id, last_used_at, client = match
-    idle_minutes = settings.mobile_session_idle_minutes if client == "mobile" else settings.user_session_idle_minutes
-    if last_used_at < now - timedelta(minutes=idle_minutes):
+    if session_is_idle(client, last_used_at, now):
         return None
     touch_cutoff = now - _TOUCH_INTERVAL
     if touch and last_used_at <= touch_cutoff:
@@ -119,19 +123,28 @@ async def resolve_session(db: AsyncSession, token: str, now: datetime) -> Factor
 
 async def revoke_user_sessions(db: AsyncSession, user_id: int, reason: str) -> int:
     """Revoke a user's sessions in the transaction that made the policy change."""
+    from app.services import access_revocation
+
     revoked = await db.scalars(
         update(UserSession).where(UserSession.user_id == user_id, UserSession.revoked_at.is_(None))
         .values(revoked_at=_utc_now()).returning(UserSession.id)
     )
-    return len(revoked.all())
+    count = len(revoked.all())
+    if count:
+        access_revocation.recheck_after_commit(db, user_id=user_id)
+    return count
 
 
 async def revoke_session(db: AsyncSession, session_id: int, *, owner_id: int | None) -> bool:
     """Revoke a session by id, scoped to the owner unless an admin is acting."""
+    from app.services import access_revocation
+
     statement = update(UserSession).where(UserSession.id == session_id)
     if owner_id is not None:
         statement = statement.where(UserSession.user_id == owner_id)
-    revoked = await db.scalar(
-        statement.values(revoked_at=func.coalesce(UserSession.revoked_at, _utc_now())).returning(UserSession.id)
+    user_id = await db.scalar(
+        statement.values(revoked_at=func.coalesce(UserSession.revoked_at, _utc_now())).returning(UserSession.user_id)
     )
-    return revoked is not None
+    if user_id is not None:
+        access_revocation.recheck_after_commit(db, user_id=user_id)
+    return user_id is not None

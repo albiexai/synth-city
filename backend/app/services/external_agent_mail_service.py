@@ -28,7 +28,7 @@ from app.models.schemas import (
     MailThreadResponse,
     TeamListResponse,
 )
-from app.services import decision_wait_service as decision_waits
+from app.services import access_revocation, decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service
 from app.services.sqlite_busy_retry import retry_when_busy
@@ -276,6 +276,7 @@ class ExternalAgentMailService:
         # Allocation, revocation and the audit record commit together.
         try:
             response = await retry_when_busy(db, change, route="external_actor_credential")
+            access_revocation.recheck_after_commit(db)
             await db.commit()
         except Exception:
             await db.rollback()

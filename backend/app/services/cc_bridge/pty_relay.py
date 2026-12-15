@@ -11,9 +11,14 @@ import struct
 import subprocess
 import termios
 from typing import Optional
+from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
+
+from app.services import access_revocation
+from app.services.agent_bridge.terminal_access import DiscoveredPane, pane_start
+from app.services.bridge_terminal_tokens import TerminalPrincipal, TicketPrincipal
 
 logger = logging.getLogger(__name__)
 
@@ -121,13 +126,17 @@ def resize_pty(fd: int, rows: int, cols: int) -> Optional[Exception]:
 class PtyRelay:
     """Bridges a tmux session to a WebSocket via a pseudo-terminal."""
 
-    def __init__(self, target: str, read_only: bool = True, attach_target: str | None = None):
+    def __init__(self, target: str, read_only: bool = True, attach_target: str | None = None, *,
+                 principal: TerminalPrincipal | None = None, pane_pid: int | None = None):
         self.target = target
         # #2191: tmux attaches by this stable pane id when given. The relay stays registered and logged under the
         # requested target, which is what is_target_interactive is asked about.
         self.attach_target = attach_target
         self.read_only = read_only
         self._interactive_granted = not read_only
+        self._principal = principal
+        self._pane_pid = pane_pid
+        self._authority_ended = asyncio.Event()
         self.master_fd: Optional[int] = None
         self.process: Optional[subprocess.Popen] = None
         self._closed = False
@@ -217,7 +226,34 @@ class PtyRelay:
 
     async def run(self, websocket: WebSocket, *, subprotocol: str | None = None) -> None:
         """Main relay loop — connect tmux to the WebSocket."""
+        principal = self._principal
+        if principal is None:
+            await self._run(websocket, subprotocol=subprotocol)
+            return
+
+        async def end_authority(_reason: str) -> None:
+            self._authority_ended.set()
+
+        start = None
+        if self.attach_target is not None and self._pane_pid is not None:
+            start = await pane_start(DiscoveredPane(self.attach_target, self._pane_pid))
+        conn = access_revocation.LiveConnection(uuid4().hex, principal, self.target, self._pane_pid, start,
+                                                self._interactive_granted, end_authority)
+        access_revocation.register(conn)
+        try:
+            # Register first so a concurrent commit cannot slip between this check and the relay.
+            if not await access_revocation.connection_allowed(conn) or self._authority_ended.is_set():
+                await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="access_ended")
+                return
+            await self._run(websocket, subprotocol=subprotocol)
+        finally:
+            access_revocation.unregister(conn.connection_id)
+
+    async def _run(self, websocket: WebSocket, *, subprotocol: str | None) -> None:
         await websocket.accept(subprotocol=subprotocol)
+        if self._authority_ended.is_set():
+            await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="access_ended")
+            return
 
         master_fd, slave_fd = pty.openpty()
         self.master_fd = master_fd
@@ -250,6 +286,18 @@ class PtyRelay:
 
         _active_relays[self.target] = self
         loop = asyncio.get_event_loop()
+        last_touch = float("-inf")
+
+        async def activity() -> None:
+            nonlocal last_touch
+            principal = self._principal
+            if (isinstance(principal, TicketPrincipal) and principal.session_id is not None
+                    and loop.time() - last_touch >= 60):
+                last_touch = loop.time()
+                try:
+                    await access_revocation.touch_connection(principal)
+                except Exception as exc:
+                    logger.warning("Terminal activity could not be recorded (%s)", type(exc).__name__)
 
         output_queue: asyncio.Queue[bytes] = asyncio.Queue()
 
@@ -279,9 +327,12 @@ class PtyRelay:
 
         async def relay_output():
             try:
-                while True:
+                while not self._authority_ended.is_set():
                     data = await output_queue.get()
                     if not data:
+                        break
+                    await activity()
+                    if self._authority_ended.is_set():
                         break
                     if websocket.client_state == WebSocketState.CONNECTED:
                         await websocket.send_bytes(data)
@@ -290,11 +341,14 @@ class PtyRelay:
 
         async def relay_input():
             try:
-                while True:
+                while not self._authority_ended.is_set():
                     message = await websocket.receive()
                     msg_type = message.get("type", "")
 
                     if msg_type == "websocket.disconnect":
+                        break
+                    await activity()
+                    if self._authority_ended.is_set():
                         break
 
                     if "bytes" in message and message["bytes"]:
@@ -322,27 +376,34 @@ class PtyRelay:
 
         output_task = asyncio.create_task(relay_output())
         input_task = asyncio.create_task(relay_input())
+        authority_task = asyncio.create_task(self._authority_ended.wait())
+        tasks = (output_task, input_task, authority_task)
         attach_failed = False
         try:
             await asyncio.wait(
-                {output_task, input_task}, return_when=asyncio.FIRST_COMPLETED
+                tasks, return_when=asyncio.FIRST_COMPLETED
             )
-            if output_task.done() and not self._output_seen:
+            if output_task.done() and not self._output_seen and not self._authority_ended.is_set():
                 # The stream ended before any output. Did the attach process fail?
                 attach_failed = await asyncio.to_thread(self._attach_failed)
         finally:
-            for task in (output_task, input_task):
+            for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(output_task, input_task, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
             loop.remove_reader(master_fd)
             if self._stderr_fd is not None:
                 self._read_attach_stderr()  # keep the last lines the process wrote
                 loop.remove_reader(self._stderr_fd)
             if _active_relays.get(self.target) is self:
                 _active_relays.pop(self.target, None)
-            await asyncio.to_thread(self.close)
-            if websocket.client_state == WebSocketState.CONNECTED:
+            ended = self._authority_ended.is_set()
+            try:
+                if ended and websocket.client_state == WebSocketState.CONNECTED:
+                    await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="access_ended")
+            finally:
+                await asyncio.to_thread(self.close)
+            if not ended and websocket.client_state == WebSocketState.CONNECTED:
                 if attach_failed:
                     # The reason is in the log. The client gets one fixed message.
                     logger.warning("tmux attach for %s ended with a failure before any output", self.target)
