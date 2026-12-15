@@ -16,9 +16,7 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, text, update
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy import DateTime, String, and_, bindparam, cast, func, literal, or_, select, text, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,25 +74,25 @@ _SUMMARY_ENDPOINTS = {
 _SUMMARY_FAILURE_PHASES = {"native", "dispatch", "pauses", "human_actions", "progress"}
 
 
+# #2408: one statement for SQLite and PostgreSQL. Its conflict target names the open-row predicate of
+# uix_operations_findings_open, so a resolved row stays history and a later gap opens a new episode on both.
+_RECORD_UNCOVERED_NOTICE = text("""
+    INSERT INTO operations_findings (kind, subject, detail, status, occurrences, first_seen_at, last_seen_at)
+    SELECT :kind, :subject, :detail, 'open', 1, :now, :now
+    WHERE EXISTS (SELECT 1 FROM agent_team_presets WHERE id = :preset_id AND supervisor_actor_id IS NULL)
+    ON CONFLICT (kind, subject) WHERE status = 'open'
+    DO UPDATE SET last_seen_at = :now, occurrences = operations_findings.occurrences + 1
+    RETURNING id
+""").bindparams(bindparam("now", type_=DateTime()))
+
+
 async def record_uncovered_notice(db: AsyncSession, preset_id: int, notice_kind: str) -> bool:
     """Stage a missed notice in the caller's transaction, without sending Mail."""
-    now = datetime.utcnow()
-    subject = f"team:{preset_id}:{notice_kind}"
-    detail = f"Team {preset_id} has no Supervisor for the {notice_kind} notice."
-    uncovered = exists(select(AgentTeamPreset.id).where(
-        AgentTeamPreset.id == preset_id, AgentTeamPreset.supervisor_actor_id.is_(None),
-    ))
-    insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-    statement = insert(OperationsFinding).from_select(
-        ["kind", "subject", "detail", "status", "first_seen_at", "last_seen_at"],
-        select(literal(SUPERVISOR_NOTICE_UNCOVERED), literal(subject), literal(detail),
-               literal("open"), literal(now), literal(now)).where(uncovered),
-    ).on_conflict_do_update(
-        index_elements=[OperationsFinding.kind, OperationsFinding.subject],
-        index_where=text("status = 'open'"),
-        set_={"last_seen_at": now, "occurrences": OperationsFinding.occurrences + 1},
-    ).returning(OperationsFinding.id)
-    return (await db.scalar(statement)) is not None
+    return (await db.scalar(_RECORD_UNCOVERED_NOTICE, {
+        "kind": SUPERVISOR_NOTICE_UNCOVERED, "subject": f"team:{preset_id}:{notice_kind}",
+        "detail": f"Team {preset_id} has no Supervisor for the {notice_kind} notice.",
+        "now": datetime.utcnow(), "preset_id": preset_id,
+    })) is not None
 
 
 async def resolve_uncovered_notices(db: AsyncSession, preset_id: int, *, now: datetime | None = None) -> None:

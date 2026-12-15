@@ -101,6 +101,9 @@ def fingerprint(apk):
 
 
 def publish_files(version, inputs):
+    expected = os.environ.get("ANDROID_SIGNING_CERT_SHA256", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        raise ReleaseError("Set ANDROID_SIGNING_CERT_SHA256 to 64 hexadecimal digits.")
     check_package(APK, version)
     target = ROOT / f"albiex-synth-city-v{version}.apk"
     with tempfile.TemporaryDirectory(dir=ROOT) as directory:
@@ -108,6 +111,8 @@ def publish_files(version, inputs):
         sign(APK, signed, inputs)
         check_package(signed, version)
         cert = fingerprint(signed)
+        if cert != expected.lower():
+            raise ReleaseError("The Android signing certificate differs from the trusted fingerprint.")
         digest = hashlib.sha256(signed.read_bytes()).hexdigest()
         signed.replace(target)
     target.with_suffix(".apk.sha256").write_text(f"{digest}  {target.name}\n")
