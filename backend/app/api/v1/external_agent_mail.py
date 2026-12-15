@@ -453,10 +453,9 @@ async def get_external_agent_mail_thread(
         return redact_lease_thread(
             await external_agent_mail_service.thread(db, actor, message_id)
         )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (PermissionError, ValueError) as exc:
+        # A refusal must not reveal whether the message exists.
+        raise HTTPException(status_code=404, detail="thread_not_found") from exc
 
 
 @router.get("/requests/{message_id}/status", response_model=ExternalAgentMailRequestStatus)
