@@ -212,6 +212,13 @@ class OperationsHealthService:
         await self._open(db, kind=code, subject=f"supervisor_session:{session_id}",
                          detail=detail, scope_id=scope_id)
 
+    async def resolve_supervisor_orphan_finding(self, db: AsyncSession, *, session_id: int, now: datetime) -> None:
+        await db.execute(update(OperationsFinding).where(
+            OperationsFinding.kind == "launch_incomplete_orphan_pane",
+            OperationsFinding.subject == f"supervisor_session:{session_id}",
+            OperationsFinding.status == "open",
+        ).values(status="resolved", resolved_at=now).execution_options(synchronize_session=False))
+
     async def reconcile_recovery_merge_findings(
         self, db: AsyncSession, *, item_id: int | None = None, repository: tuple[str, str] | None = None,
     ) -> None:

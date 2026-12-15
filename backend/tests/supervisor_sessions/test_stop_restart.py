@@ -34,8 +34,8 @@ class FakePaneProbe:
     def boot_id(self):
         return self.boot
 
-    def start_time(self, pid):
-        return self.starts.get(pid)
+    def process_matches(self, pid, start_time):
+        return self.starts.get(pid) == start_time
 
 
 def _fake_runtime(env, row, monkeypatch, *, killed=True):
@@ -276,7 +276,7 @@ async def test_stopped_transition_depends_on_both_completion_guards(env, monkeyp
     check = {
         "kill_acknowledged": 'result.get("killed") is True',
         "pane_gone": 'record.end_reason = "stop_waiting_for_pane"\n'
-        '            if name not in await asyncio.to_thread(probe.panes)', 
+        '            if name not in await asyncio.to_thread(probe.panes)',
     }[guard]
     stop_record = service.stop_record
     source = getsource(stop_record)

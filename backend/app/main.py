@@ -20,7 +20,7 @@ from app.api.v1.router import router as api_v1_router
 from app.config import settings
 from app.database import AsyncSessionLocal, engine, init_db
 from app.services.access_revocation import revocation_sweep
-from app.services.factory_supervisor import reconcile_factory_supervisor
+from app.services.supervisor_sessions.reconcile import reconcile_supervisor_sessions
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_offline import warn_ignored_github_api_base
@@ -93,6 +93,7 @@ async def lifespan(app: FastAPI):
             logger.warning("Test instance: dispatch scheduler and relay cleanup are off")
             await test_instance_campaign_poller.start()
         else:
+            await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
             try:
                 await github_dispatch_scheduler.start()
             except Exception:
@@ -102,7 +103,6 @@ async def lifespan(app: FastAPI):
             cleanup_orphaned_relays()
             await cleanup.enter_async_context(installation_runner_lifespan())
             await cleanup.enter_async_context(revocation_sweep())
-            await cleanup.enter_async_context(reconcile_factory_supervisor(AsyncSessionLocal))
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 

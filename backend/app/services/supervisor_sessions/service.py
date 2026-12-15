@@ -219,6 +219,9 @@ async def _record_failure(
     await db.rollback()
     await serialize_policy_write(db)
     record = await db.get(SupervisorSession, session_id, populate_existing=True)
+    if record.state != "starting" or record.ended_at is not None:
+        await db.commit()
+        return
     record.end_reason = code
     if definite:
         record.state = "failed"
@@ -275,6 +278,9 @@ async def launch(
             )
         # Recheck the launch authority after checkout and trust setup.
         await serialize_policy_write(db)
+        await db.refresh(record)
+        if record.state != "starting" or record.ended_at is not None:
+            raise SupervisorSessionError("supervisor_launch_context_changed")
         await _recheck_launch_context(db, principal, request, record.actor_id, scope_identity)
         options = await _launch_options(db, record, str(checkout))
         spawned = await asyncio.to_thread(
@@ -334,7 +340,7 @@ def pane_matches(
         and panes.get(name) == [(record.pane_id, pid)]
         and record.boot_id == boot_id
         and bool(record.pane_proc_start)
-        and probe.start_time(pid) == record.pane_proc_start
+        and probe.process_matches(pid, record.pane_proc_start)
     )
 
 
@@ -475,9 +481,12 @@ async def restart(
                         resume_id=resume_id, resume_checkout=checkout)
 
 
-async def mark_lost(db: AsyncSession, record: SupervisorSession, now: datetime, reason: str, actor: dict) -> None:
+async def mark_lost(
+    db: AsyncSession, record: SupervisorSession, now: datetime, reason: str, actor: dict, *,
+    hold_reservation: bool = False,
+) -> None:
     record.state = "lost"
-    record.ended_at = now
+    record.ended_at = None if hold_reservation else now
     record.end_reason = reason
     record.verified_at = None
     access_revocation.recheck_after_commit(db)
@@ -488,8 +497,6 @@ async def stop_owned_sessions(
     db: AsyncSession, user_id: int, *, probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn,
 ) -> None:
     """Run after user removal commits, with no remaining user authority."""
-    from app.services.operations_health_service import operations_health_service
-
     active = ("running", "stopping")
     session_ids = (await db.scalars(select(SupervisorSession.id).where(
         SupervisorSession.owner_user_id == user_id, SupervisorSession.state.in_(active),
@@ -502,12 +509,20 @@ async def stop_owned_sessions(
         if session is None or session.state not in active:
             await db.commit()
             continue
-        try:
-            await stop_record(db, session, actor, probe=probe, spawner=spawner, reason="user_removed")
-        except SupervisorSessionError as exc:
-            if exc.code != "supervisor_identity_unproven":
-                raise
-            await mark_lost(db, session, datetime.utcnow(), "supervisor_stop_unproven", actor)
-            await operations_health_service.record_supervisor_session_finding(
-                db, session_id=session.id, scope_id=session.scope_id, code="supervisor_stop_unproven",
-            )
+        await stop_removed_record(db, session, actor, probe=probe, spawner=spawner)
+
+
+async def stop_removed_record(
+    db: AsyncSession, record: SupervisorSession, actor: dict, *, probe: PaneProbe, spawner: Spawner,
+) -> None:
+    from app.services.operations_health_service import operations_health_service
+
+    try:
+        await stop_record(db, record, actor, probe=probe, spawner=spawner, reason="user_removed")
+    except SupervisorSessionError as exc:
+        if exc.code != "supervisor_identity_unproven":
+            raise
+        await mark_lost(db, record, datetime.utcnow(), "supervisor_stop_unproven", actor)
+        await operations_health_service.record_supervisor_session_finding(
+            db, session_id=record.id, scope_id=record.scope_id, code="supervisor_stop_unproven",
+        )

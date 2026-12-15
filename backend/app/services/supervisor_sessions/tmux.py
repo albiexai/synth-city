@@ -55,8 +55,10 @@ class PaneProbe:
             raise OSError("Supervisor boot identity unavailable")
         return value
 
-    def start_time(self, pid: int) -> str | None:
-        from app.utils.peer_process import read_proc_stat
+    def process_matches(self, pid: int, start_time: str) -> bool:
+        from app.utils.peer_process import pane_is_alive_strict
 
-        stat = read_proc_stat(pid)
-        return stat[1] if stat is not None else None
+        matches = pane_is_alive_strict(pid, start_time)
+        if matches is None:
+            raise OSError("Supervisor process identity unavailable")
+        return matches

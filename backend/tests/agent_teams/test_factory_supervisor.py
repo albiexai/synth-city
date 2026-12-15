@@ -425,10 +425,12 @@ async def test_policy_and_actor_locks_precede_team_locks(read_client, user_store
 
 @pytest.mark.parametrize("skip", (None, _removed_guard("policy-lock"), _removed_guard("sync")))
 async def test_reconcile_tick_runs_with_policy_lock_and_system_attribution(user_store, monkeypatch, skip):
+    from app.services.supervisor_sessions import reconcile
+
     calls = []
     sleeps = asyncio.Queue()
     tick = asyncio.Event()
-    lock, sync = factory_supervisor.serialize_policy_write, factory_supervisor.sync_factory_supervisor
+    lock, sync = reconcile.serialize_policy_write, reconcile.sync_factory_supervisor
 
     async def sleep(seconds):
         sleeps.put_nowait(seconds)
@@ -443,18 +445,19 @@ async def test_reconcile_tick_runs_with_policy_lock_and_system_attribution(user_
         calls.append(recording_actor["actor_kind"])
         return await sync(db, recording_actor=recording_actor)
 
-    monkeypatch.setattr(factory_supervisor, "asyncio", SimpleNamespace(
+    monkeypatch.setattr(reconcile, "asyncio", SimpleNamespace(
         sleep=sleep, create_task=asyncio.create_task, gather=asyncio.gather,
     ))
-    monkeypatch.setattr(factory_supervisor, "serialize_policy_write",
+    monkeypatch.setattr(reconcile, "serialize_policy_write",
                         AsyncMock() if skip == "policy-lock" else observe_lock)
-    monkeypatch.setattr(factory_supervisor, "sync_factory_supervisor",
+    monkeypatch.setattr(reconcile, "sync_factory_supervisor",
                         AsyncMock() if skip == "sync" else observe_sync)
-    async with factory_supervisor.reconcile_factory_supervisor(user_store):
-        assert await asyncio.wait_for(sleeps.get(), timeout=2) == 60
+    async with reconcile.reconcile_supervisor_sessions(user_store):
+        assert calls == ["policy", "system"]
+        assert await asyncio.wait_for(sleeps.get(), timeout=2) == 30
         tick.set()
-        assert await asyncio.wait_for(sleeps.get(), timeout=2) == 60
-    assert calls == ["policy", "system"]
+        assert await asyncio.wait_for(sleeps.get(), timeout=2) == 30
+    assert calls == ["policy", "system", "policy", "system"]
 
 
 @pytest.mark.parametrize(("test_instance", "skip"), [
@@ -484,7 +487,7 @@ async def test_lifespan_starts_and_stops_reconcile_only_in_normal_controller(
     monkeypatch.setattr(provider_upgrade, "upgrade_providers", AsyncMock())
     for component in ("memory_diagnostics", "installation_runner_lifespan", "revocation_sweep", "campaign_finish_poller"):
         monkeypatch.setattr(main, component, lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr(main, "reconcile_factory_supervisor", nullcontext if skip else observe)
+    monkeypatch.setattr(main, "reconcile_supervisor_sessions", nullcontext if skip else observe)
     async with main.lifespan(main.app):
         assert calls == ([] if test_instance else ["start"])
     assert calls == ([] if test_instance else ["start", "stop"])
