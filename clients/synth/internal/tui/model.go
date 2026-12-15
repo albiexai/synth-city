@@ -40,6 +40,7 @@ type screen struct {
 	picker                                 *teamPicker
 	issue                                  *issueReader
 	campaigns                              *campaignPanel
+	overview                               *overviewPanel
 	teams                                  *teamsPanel
 	campaignList                           *campaignListPanel
 	search                                 *issueSearch
@@ -137,6 +138,8 @@ type model struct {
 	picker               *teamPicker
 	issue                *issueReader
 	campaigns            *campaignPanel
+	overview             *overviewPanel
+	overviewer           overviewReader // nil when the client cannot read the Overview
 	teams                *teamsPanel
 	campaignList         *campaignListPanel
 	search               *issueSearch
@@ -194,6 +197,7 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 	m := &model{ctx: ctx, client: c, query: q, interval: interval, index: make(map[int64]int)}
 	m.signer, _ = c.(signer)
 	m.tokenNotice, _ = c.(tokenNoticer)
+	m.overviewer, _ = c.(overviewReader)
 	if follow > 0 {
 		m.follow = true
 		m.inspect = &inspection{id: follow}
@@ -428,6 +432,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		m.closeCampaignList()
 		m.closeIssue()
 		m.closeCampaigns()
+		m.closeOverview()
 		m.closeSearch()
 		m.closeAgents()
 		m.closeInbox()
@@ -463,6 +468,9 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	}
 	if m.picker != nil {
 		return m.teamKey(key)
+	}
+	if m.overview != nil {
+		return m.overviewKey(key, now)
 	}
 	if m.campaigns != nil {
 		return m.campaignKey(key)
@@ -518,6 +526,10 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		}
 	case "v":
 		m.feedHidden = !m.feedHidden
+	case "H":
+		if m.inspect == nil {
+			return m.openOverview(now)
+		}
 	case "p":
 		m.campaigns = &campaignPanel{team: m.query.Team}
 		return m.readCampaigns()
@@ -674,7 +686,12 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 	} else if m.inbox != nil && m.inspect == nil && m.agents == nil {
 		earliest(m.inbox.due)
 	}
-	if m.campaigns != nil {
+	if m.overview != nil {
+		earliest(m.overview.due)
+		if o := m.overview.counts; o != nil {
+			earliest(age(o.GeneratedAt, now).next)
+		}
+	} else if m.campaigns != nil {
 		earliest(m.campaigns.due)
 	} else if !m.help && m.issue == nil {
 		_, seen := m.displayRead()
@@ -774,6 +791,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveSearch(msg, now)
 	case campaignResult:
 		m.receiveCampaigns(msg, now)
+	case overviewResult:
+		cmd = m.receiveOverview(msg, now)
+	case overviewCampaignsResult:
+		m.receiveOverviewCampaigns(msg, now)
 	case teamResult:
 		m.receiveTeams(msg)
 	case campaignRetroResult:
@@ -803,6 +824,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if p := m.campaigns; p != nil && !p.due.IsZero() && !now.Before(p.due) {
 			campaigns = m.readCampaigns()
+		}
+		if p := m.overview; p != nil && !p.due.IsZero() && !now.Before(p.due) {
+			campaigns = tea.Batch(campaigns, m.readOverview())
 		}
 		var inbox tea.Cmd
 		if p := m.inbox; p != nil && m.supervisor == nil && m.inspect == nil && m.agents == nil && !p.due.IsZero() && !now.Before(p.due) {
@@ -877,6 +901,7 @@ func (m *model) screen(now time.Time) screen {
 	s.agents = m.agents
 	s.issue = m.issue
 	s.campaigns = m.campaigns
+	s.overview = m.overview
 	s.teams = m.teams
 	s.campaignList = m.campaignList
 	s.signIn, s.Account = m.signIn, m.account
