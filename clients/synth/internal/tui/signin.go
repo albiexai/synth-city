@@ -27,6 +27,7 @@ type signer interface {
 	FinishSignIn(context.Context, factory.Challenge, factory.NewSession) (factory.Identity, error)
 	SignOut(context.Context) error
 	Identity(context.Context) (factory.Identity, bool, error)
+	DiscardSession(context.Context, factory.NewSession)
 	SignInNeeded() bool
 }
 
@@ -151,6 +152,10 @@ func (m *model) receiveSignInTick(msg signInTick, now time.Time) tea.Cmd {
 func (m *model) receiveSignInPolled(msg signInPolled, now time.Time) tea.Cmd {
 	p := msg.panel
 	if p != m.signIn || p.phase != "code" {
+		if msg.err == nil && msg.out.Kind == factory.PollApproved { // Esc came first
+			client, ctx, session := m.signer, m.ctx, msg.out.Session
+			return func() tea.Msg { client.DiscardSession(ctx, session); return nil }
+		}
 		return nil
 	}
 	switch {
@@ -179,6 +184,9 @@ func (m *model) receiveSignInPolled(msg signInPolled, now time.Time) tea.Cmd {
 func (m *model) receiveSignInFinished(msg signInFinished, now time.Time) tea.Cmd {
 	p := msg.panel
 	if p != m.signIn {
+		if msg.err == nil { // the session was saved before Esc took effect
+			m.account = accountLabel(msg.identity)
+		}
 		return nil
 	}
 	if msg.err != nil {

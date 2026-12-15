@@ -50,6 +50,9 @@ func (s *signing) SignOut(context.Context) error {
 func (s *signing) Identity(context.Context) (factory.Identity, bool, error) {
 	return s.identity, s.identityOK, nil
 }
+func (s *signing) DiscardSession(context.Context, factory.NewSession) {
+	s.calls = append(s.calls, "discard")
+}
 func (s *signing) SignInNeeded() bool { return s.needed }
 
 func challenge() factory.Challenge {
@@ -182,17 +185,35 @@ func TestEscEndsSignInAndLateAnswersChangeNothing(t *testing.T) {
 	if m.signIn != nil || p.ctx.Err() == nil {
 		t.Fatal("Esc did not end the flow and cancel its context")
 	}
-	late := tick().(signInPolled)
-	if m.receiveSignInPolled(late, epoch) != nil || m.receiveSignInTick(signInTick{p}, epoch) != nil || m.signIn != nil {
-		t.Error("a late message restarted the flow")
+	late := tick().(signInPolled) // the poll was in flight and the controller approved it
+	if m.receiveSignInTick(signInTick{p}, epoch) != nil || m.signIn != nil {
+		t.Error("a late tick restarted the flow")
 	}
-	// Esc while checking the factory: the finish answer must not sign in.
+	discard := m.receiveSignInPolled(late, epoch)
+	if discard == nil {
+		t.Fatal("an approved session was dropped without being signed out")
+	}
+	discard()
+	if got := strings.Join(api.calls, " "); !strings.HasSuffix(got, "poll discard") || m.signIn != nil {
+		t.Errorf("calls %q", got)
+	}
+	// Esc while checking the factory: Finish saved the session before Esc took effect.
+	api.polls = []factory.PollOutcome{{Kind: factory.PollApproved}}
 	p = start(t, m, epoch)
 	cmd := m.receiveSignInTick(signInTick{p}, epoch.Add(5*time.Second))
 	cmd = m.receiveSignInPolled(cmd().(signInPolled), epoch.Add(5*time.Second))
 	m.key("esc", epoch)
-	if m.receiveSignInFinished(cmd().(signInFinished), epoch) != nil || m.account != "" || m.signIn != nil {
-		t.Error("a cancelled sign-in finished")
+	if m.receiveSignInFinished(cmd().(signInFinished), epoch) != nil || m.account != "Ada (member)" || m.signIn != nil {
+		t.Errorf("the header must show a saved session: %q", m.account)
+	}
+	api.finishErr = errors.New("cancelled")
+	m.account = ""
+	p = start(t, m, epoch)
+	cmd = m.receiveSignInTick(signInTick{p}, epoch.Add(5*time.Second))
+	cmd = m.receiveSignInPolled(cmd().(signInPolled), epoch.Add(5*time.Second))
+	m.key("esc", epoch)
+	if m.receiveSignInFinished(cmd().(signInFinished), epoch); m.account != "" {
+		t.Error("a cancelled sign-in set the header")
 	}
 }
 

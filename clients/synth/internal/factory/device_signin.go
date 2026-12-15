@@ -205,25 +205,29 @@ func (c *Client) FinishSignIn(ctx context.Context, ch Challenge, s NewSession) (
 	if err != nil {
 		var he *HTTPError
 		if !errors.As(err, &he) || he.Status != http.StatusUnauthorized {
-			c.discard(ctx, s) // the session may still be valid; nobody will use it
+			c.DiscardSession(ctx, s) // the session may still be valid; nobody will use it
 		}
 		return Identity{}, err
 	}
 	if instance != ch.instance {
-		c.discard(ctx, s)
+		c.DiscardSession(ctx, s)
 		return Identity{}, ErrWrongFactory
 	}
+	if ctx.Err() != nil { // Esc arrived while the identity was read: do not keep the session
+		c.DiscardSession(ctx, s)
+		return Identity{}, ctx.Err()
+	}
 	if err := c.sessions.Save(c.origin, s.token); err != nil {
-		c.discard(ctx, s) // a session nobody can use must not stay valid
+		c.DiscardSession(ctx, s) // a session nobody can use must not stay valid
 		return Identity{}, err
 	}
 	c.setSignInNeeded(false)
 	return id, nil
 }
 
-// discard signs a session out on the controller. It is best effort: the caller
-// already has an error to report.
-func (c *Client) discard(ctx context.Context, s NewSession) {
+// DiscardSession signs a session out on the controller. It is best effort: the
+// caller already has a reason to drop the session, for example an Esc.
+func (c *Client) DiscardSession(ctx context.Context, s NewSession) {
 	// A cancelled caller (Esc) must not leave the session valid.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
@@ -306,12 +310,11 @@ func (c *Client) setSignInNeeded(v bool) {
 // sent anything.
 func (c *Client) unauthorized(ctx context.Context, status *HTTPError, stored bool, sent string, authenticated bool) error {
 	if stored {
-		current, found, _ := c.sessions.Load(c.origin)
-		if found && current != sent {
-			return status // a newer session was saved meanwhile; this 401 is about the old one
-		}
-		if found {
-			c.sessions.Delete(c.origin)
+		// One atomic step: a newer session, saved while this read ran, survives.
+		if deleted, _ := c.sessions.DeleteIf(c.origin, sent); !deleted {
+			if _, found, _ := c.sessions.Load(c.origin); found {
+				return status // the 401 is about an old session
+			}
 		}
 		c.setSignInNeeded(true)
 		return fmt.Errorf("%w: %w", ErrSignInNeeded, status)
