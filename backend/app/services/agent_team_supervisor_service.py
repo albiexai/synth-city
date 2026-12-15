@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from sqlalchemy import JSON, exists, insert, literal, select, update
 
@@ -163,7 +164,7 @@ async def observe_supervisor(db, preset_id: int, *, now: datetime | None = None)
 async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_seconds: int | None,
                         set_grace: bool, recording_actor: dict | None, expected_binding_version: int | None = None,
                         expected_team_context_key: str | None = None, now: datetime | None = None,
-                        reason: str | None = None) -> dict:
+                        reason: str | None = None, source: Literal["team", "factory"] = "team") -> dict:
     """Apply a binding and its audit event in the caller’s transaction.
 
     ``expected_binding_version`` and ``expected_team_context_key``: when given (they come together), the write applies only to
@@ -184,6 +185,7 @@ async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_secon
     if actor_id is not None and actor is None:
         raise ValueError("supervisor_actor_missing")
     old_actor, old_grace = team.supervisor_actor_id, team.supervisor_grace_seconds
+    new_source = source if actor_id is not None else None
     expected_binding = _current_binding(team)
     # Mail sends lock the actor before reading its bound teams. Keep that lock order here.
     actor_ids = {bound_id for bound_id in (old_actor, actor_id) if bound_id is not None}
@@ -191,6 +193,7 @@ async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_secon
         await db.execute(select(MailExternalActor.id).where(MailExternalActor.id.in_(actor_ids))
                          .order_by(MailExternalActor.id).with_for_update())
     values = {"supervisor_actor_id": actor_id, "updated_at": current.replace(tzinfo=None),
+              "supervisor_binding_source": new_source,
               "supervisor_last_run_id": None,
               "supervisor_binding_version": AgentTeamPreset.supervisor_binding_version + 1}
     if actor_id != old_actor:
@@ -211,8 +214,10 @@ async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_secon
     new_grace = values.get("supervisor_grace_seconds", old_grace)
     await audit.record_event(db, event_kind="policy_change", source="agent_team_supervisor.registration",
         occurred_at=current, actor=recording_actor or audit.derive_actor(actor_kind="operator"), team_preset_id=preset_id,
-        before_values={"supervisor_actor_id": old_actor, "supervisor_grace_seconds": old_grace},
-        after_values={"supervisor_actor_id": actor_id, "supervisor_grace_seconds": new_grace},
+        before_values={"supervisor_actor_id": old_actor, "supervisor_grace_seconds": old_grace,
+                       "supervisor_binding_source": team.supervisor_binding_source},
+        after_values={"supervisor_actor_id": actor_id, "supervisor_grace_seconds": new_grace,
+                      "supervisor_binding_source": new_source},
         sanitized_reason=reason if reason is not None else (
             "supervisor_registered" if actor_id is not None else "supervisor_removed"
         ))

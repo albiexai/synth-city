@@ -141,6 +141,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/external/agent-mail/actors",
         "/external/agent-mail/actors/unowned-supervisors",
         "/factory/context-keys",
+        "/factory/supervisor",
         "/harness-scope",
         "/health/memory-diagnostics",
         "/hooks",
