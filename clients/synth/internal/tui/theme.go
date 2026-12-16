@@ -118,6 +118,7 @@ func fieldIn(p ink, col int, label, value string, tone lipgloss.Style, width int
 	case width < 30 || width < col+8:
 		text := label + " " + value
 		for i, line := range strings.Split(ansi.Wrap(text, width, ""), "\n") {
+			line = clip(line, width) // Wrap can leave a line wider than a tiny width
 			if rest, ok := strings.CutPrefix(line, label+" "); ok && i == 0 {
 				out = append(out, p.apply(labelStyle, label+" ")+p.apply(tone, rest))
 			} else {
