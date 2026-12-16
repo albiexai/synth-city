@@ -13,11 +13,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
-from app.api.v1.agent_teams import _scope_response
+from app.api.v1.agent_teams import _scope_response, reprobe_github_workspace
 from app.api.v1.operations import list_operations_findings
 from app.api.v1.router import health_check
 from app.config import settings
@@ -25,7 +26,7 @@ from app.database import Base
 from app.main import health as root_health
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubRequiredCheckWatch, GithubWorkItem, MailAgentSession, MailMessage,
-    MailReceipt, MailTeamMember, OperationsFinding, TeamGithubScope,
+    GithubWorkspace, MailReceipt, MailTeamMember, OperationsFinding, TeamGithubScope,
 )
 from app.services import github_dispatch_scheduler as scheduler_module
 from app.services import operations_health_service as ops_module
@@ -36,6 +37,7 @@ from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.github_work_item_projection import _work_item_response
 from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import GithubWatcherService
+from app.services.github_workspace_service import GithubWorkspaceResetError, github_workspace_service
 from app.services.operations_health_service import (
     ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, ITEM_SKIPPED, MISSING_ADMISSION_POLLS, POLL_ROLLED_BACK, SKIPPED_POLLS, VERIFYING_AFTER_MERGE,
     VERIFYING_AFTER_MERGE_MINUTES, OperationsHealthService,
@@ -644,6 +646,66 @@ async def test_a_replacement_owner_resolves_the_old_findings_without_alerting_on
     await ops.service.record_assigned_mail_wakes(seeded.scope_id, interval_seconds=60)
     [finding] = await _findings(ops, ASSIGNED_MEMBER_CANNOT_WAKE)
     assert (finding.id, finding.status) == (old_finding.id, "resolved")
+    assert len(await _notices(ops)) == 1
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_disabled_workspace_alerts_once_and_resolves_after_reprobe(ops, monkeypatch):
+    seeded = await _seed(ops)
+    scope_id = seeded.scope_id
+    workspace = GithubWorkspace(
+        scope_id=scope_id, path="/fixture/dispatch-1", enabled=False,
+        provision_error="reset failed --lease=fixture-one --lease fixture-two\r\nprivate file contents",
+    )
+    async with ops.maker() as db:
+        db.add_all([
+            workspace,
+            GithubWorkspace(scope_id=scope_id, path="/fixture/disabled", enabled=False),
+            GithubWorkspace(scope_id=scope_id, path="/fixture/transient", enabled=True, provision_error="fetch failed"),
+            GithubWorkspace(scope_id=scope_id, path="/fixture/reserved", enabled=False, dispatchable=False,
+                            provision_error="workspace_auto_provision_pending"),
+        ])
+        await db.commit()
+
+    await ops.service.record_poll_success("o", "other")
+    assert await _findings(ops) == []
+    for _ in range(2):
+        await ops.service.record_poll_success("o", "r")
+    [finding] = await _findings(ops)
+    assert finding.kind == "workspace_provision_failed" and finding.scope_id == scope_id
+    assert finding.status == "open" and finding.occurrences == 2
+    assert f"scope {scope_id}" in finding.detail and workspace.path in finding.detail
+    assert "reset failed --lease=<redacted> --lease <redacted>" in finding.detail
+    [notice] = await _notices(ops)
+    assert is_supervisor_message(notice) and notice.payload["finding_id"] == finding.id
+    assert notice.payload["detail"] == finding.detail
+    for private in ("fixture-one", "fixture-two", "private file contents"):
+        assert private not in finding.detail and private not in notice.body_markdown and private not in str(notice.payload)
+    assert (await health_check())["reasons"] == [finding.kind]
+
+    await ops.service.record_poll_success("o", "other")
+    assert len(await _findings(ops, status="open")) == 1
+
+    async def fail_reset(*args, **kwargs):
+        raise GithubWorkspaceResetError("still disabled --lease=fixture-three\nsecond line", transient=False)
+
+    monkeypatch.setattr(github_workspace_service, "reset_workspace", fail_reset)
+    async with ops.maker() as db:
+        with pytest.raises(HTTPException) as failure:
+            await reprobe_github_workspace(scope_id, workspace.id, None, db)
+        assert failure.value.status_code == 409
+    [refreshed] = await _findings(ops)
+    assert refreshed.id == finding.id and refreshed.status == "open"
+    assert refreshed.detail.endswith("still disabled --lease=<redacted>")
+
+    monkeypatch.setattr(github_workspace_service, "reset_workspace", _async_noop)
+    async with ops.maker() as db:
+        result = await reprobe_github_workspace(scope_id, workspace.id, None, db)
+        assert result.lease_state == "available" and result.provision_error is None
+    [resolved] = await _findings(ops)
+    assert resolved.id == finding.id and resolved.status == "resolved" and resolved.resolved_at is not None
+    assert (await health_check())["health"] == "ok"
     assert len(await _notices(ops)) == 1
 
 

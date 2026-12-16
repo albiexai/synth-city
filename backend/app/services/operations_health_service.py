@@ -5,7 +5,8 @@ clears. Each open finding appears through the API and in ``/health`` (as ``healt
 A finding with a team is also sent once to its Supervisor. The finding and its notice share one transaction.
 
 Detection never breaks the work it watches: every public method catches its own failure, logs it and returns.
-Findings hold identifiers and counts only; no prompt, token or raw error text.
+Keep prompts, tokens and raw errors out of findings. Workspace findings include the path and the redacted first
+diagnostic line. Never include file contents.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from app.models.database import (
     FactoryAuditEvent,
     GithubRequiredCheckWatch,
     GithubWorkItem,
+    GithubWorkspace,
     MailMessage,
     MailTeamMember,
     OperationsFinding,
@@ -53,9 +55,10 @@ INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
 RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
 SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
 TWO_SUPERVISORS = "two_supervisors"
+WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
          ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, SUPERVISOR_NOTICE_UNCOVERED,
-         TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE)
+         TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -529,6 +532,39 @@ class OperationsHealthService:
             self._assigned_unwakeable_since.pop(scope_id, None)
             self._failed("assigned Mail wake observation")
 
+    async def record_workspace_health(self, scope_id: int, *, workspace_id: int | None = None) -> None:
+        """Check committed provisioning results after a repository poll or a single workspace reprobe."""
+        from app.services.dispatch_workspace_provisioning import _PENDING
+        from app.services.github_workspace_service import _redact_git_diagnostic
+
+        try:
+            async with self._session() as db:
+                query = select(GithubWorkspace.id, GithubWorkspace.path, GithubWorkspace.provision_error).where(
+                    GithubWorkspace.scope_id == scope_id, GithubWorkspace.enabled.is_(False),
+                    GithubWorkspace.provision_error.is_not(None), GithubWorkspace.provision_error != _PENDING,
+                )
+                target_subject = None
+                if workspace_id is not None:
+                    query = query.where(GithubWorkspace.id == workspace_id)
+                    target_subject = f"workspace:{workspace_id}"
+                findings = await self._open_findings(
+                    db, WORKSPACE_PROVISION_FAILED, scope_id=scope_id, subject=target_subject,
+                )
+                failed = set()
+                for row in (await db.execute(query)).all():
+                    if not row.provision_error.strip():
+                        continue
+                    subject = f"workspace:{row.id}"
+                    failed.add(subject)
+                    first_line = _redact_git_diagnostic(row.provision_error.splitlines()[0])
+                    await self._open(
+                        db, kind=WORKSPACE_PROVISION_FAILED, subject=subject, scope_id=scope_id,
+                        detail=f"Provisioning disabled workspace {row.path} in scope {scope_id}. {first_line}",
+                    )
+                await self._resolve(db, [finding for finding in findings if finding.subject not in failed])
+        except Exception as error:
+            logger.warning("Workspace health check failed (%s)", type(error).__name__)
+
     # ---- detector 4: a poll whose writes were rolled back -----------------------------------------------
 
     async def record_poll_failure(self, owner: str, repo: str, error: BaseException, stage: str | None = None) -> None:
@@ -549,6 +585,11 @@ class OperationsHealthService:
                 await self._resolve(db, await self._open_findings(
                     db, POLL_ROLLED_BACK, subject=f"repo:{owner}/{repo}"))
                 await self.reconcile_recovery_merge_findings(db, repository=(owner, repo))
+                scope_ids = (await db.scalars(select(TeamGithubScope.id).where(
+                    TeamGithubScope.repo_owner == owner, TeamGithubScope.repo_name == repo,
+                ))).all()
+            for scope_id in scope_ids:
+                await self.record_workspace_health(scope_id)
         except Exception:
             self._failed("poll success record")
 
