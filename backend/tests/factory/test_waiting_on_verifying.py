@@ -260,6 +260,9 @@ RECORDED = ("unknown", "acceptance_recorded", None)
 UNSETTLED = ("unknown", "revision_acceptance_unsettled", None)
 UNCLEAR = ("unknown", "review_state_unclear", None)
 CHANGES = ("owner", "changes_requested", None)
+# #2153: the Leader can restore the assignment, or an eligible replacement can supersede the review.
+REASSIGNED = ("leader", "negative_review_reviewer_changed", None)
+REPLACEABLE = ("leader", "negative_review_replacement_available", None)
 NOT_OBSERVED = ("unknown", "checks_not_observed", None)
 INCOMPLETE = ("unknown", "checks_incomplete", None)
 DRAFT = {"status_note": "PR #41 is draft. The owner must mark it ready."}
@@ -372,11 +375,11 @@ STORED = [
      lambda db, store, w: _revise(db, store, w, negative="otheritem", **OPEN), UNCLEAR),
     ("a negative review of the bound reviewer is the owner's to correct", lambda db, store, w: _revise(db, store, w, **NEGATIVE), CHANGES),
     ("a negative review of a reviewer that the watch no longer binds does not name the owner",
-     lambda db, store, w: (_revise(db, store, w, **NEGATIVE), _set(w.watch, reviewer_member_id=w.v2.member.id)), UNCLEAR),
+     lambda db, store, w: (_revise(db, store, w, **NEGATIVE), _set(w.watch, reviewer_member_id=w.v2.member.id)), REASSIGNED),
     ("a negative review of the bound reviewer who was disabled does not name the owner",
-     lambda db, store, w: (_revise(db, store, w, **NEGATIVE), _disable(w)), UNCLEAR),
+     lambda db, store, w: (_revise(db, store, w, **NEGATIVE), _disable(w)), REPLACEABLE),
     ("a negative review by another reviewer than the bound one does not name the owner",
-     lambda db, store, w: _revise(db, store, w, reviewer=w.v2.member.id, **NEGATIVE), UNCLEAR),
+     lambda db, store, w: _revise(db, store, w, reviewer=w.v2.member.id, **NEGATIVE), REASSIGNED),
     ("a negative review of a superseded revision is unclear", lambda db, store, w: _revise(db, store, w, rev_status="superseded", **NEGATIVE), UNCLEAR),
     ("a negative review of another work item's revision is ignored",
      lambda db, store, w: _revise(db, store, w, rev_item=store.ids.by_status["dispatched"], **NEGATIVE), V1R),
