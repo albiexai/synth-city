@@ -342,6 +342,7 @@ from app.services.github_app_auth_service import (
     github_app_auth_service,
 )
 from app.services.github_workspace_readiness import WorkspaceReadinessLimitExceeded, read_workspace_readiness
+from app.services.operations_health_service import operations_health_service
 from app.services.github_workspace_service import (
     _RELEASABLE_STATUSES,
     GithubWorkspaceCredentialRevokeError,
@@ -3470,11 +3471,13 @@ async def reprobe_github_workspace(
         workspace.provision_error = str(exc)
         workspace.updated_at = datetime.utcnow()
         await db.commit()
+        await operations_health_service.record_workspace_health(scope_id, workspace_id=workspace_id)
         raise _conflict(str(exc), block_code="workspace_reset_failed") from exc
     workspace.enabled = True
     workspace.provision_error = None
     workspace.updated_at = datetime.utcnow()
     await db.commit()
+    await operations_health_service.record_workspace_health(scope_id, workspace_id=workspace_id)
     await db.refresh(workspace)
     return _workspace_response(workspace)
 
