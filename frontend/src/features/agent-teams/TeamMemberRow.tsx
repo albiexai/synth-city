@@ -57,11 +57,11 @@ export function TeamMemberRow({
   }
   return (
     <li className={cn('rounded-lg border', colors.card)}>
-      <div className="flex flex-wrap items-center gap-3 px-3 py-2">
-        <div className="flex min-w-40 flex-1 flex-col">
+      <div className="flex flex-wrap items-center gap-3 px-3 py-1">
+        <div className="flex min-w-40 max-w-full flex-1 flex-wrap items-center gap-x-3">
         <button
           type="button"
-          className="flex items-center gap-2 text-left"
+          className="flex min-w-0 max-w-full items-center gap-2 text-left"
           aria-expanded={expanded}
           aria-controls={detailsId}
           aria-label={`Details for ${slot.display_name}`}

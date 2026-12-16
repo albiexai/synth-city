@@ -205,6 +205,23 @@ test('@active the header and all 4 members are visible without scrolling', async
   expect(await page.evaluate(() => window.scrollY)).toBe(0)
 })
 
+// #1413 (review 388): the member queue lines are part of the page. The names journey above needs one pixel of each name
+// in view, so it could not see a queue line that fell below the pane once the queue data had arrived.
+test('@active the queue lines of all 4 members are visible without scrolling once the data has settled', async ({ page }) => {
+  await page.goto(TEAM)
+  const queues = page.locator('main').getByRole('group', { name: /^Queue of / })
+  await expect(queues).toHaveCount(MEMBERS.length)
+  // The read has answered when each line shows its settled text instead of "Reading the queue…".
+  for (let index = 0; index < MEMBERS.length; index += 1) {
+    await expect(queues.nth(index)).toHaveText(/Nothing queued/)
+  }
+  expect(await page.evaluate(() => window.scrollY)).toBe(0)
+  for (let index = 0; index < MEMBERS.length; index += 1) {
+    // ratio 1: the whole line is inside the viewport and inside every scrolling pane around it.
+    await expect(queues.nth(index), `queue line ${index + 1}`).toBeInViewport({ ratio: 1 })
+  }
+})
+
 test('@active no editable field shows until Edit team', async ({ page }) => {
   await page.goto(TEAM)
   const main = page.locator('main')

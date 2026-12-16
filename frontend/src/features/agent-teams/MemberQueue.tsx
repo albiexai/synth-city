@@ -99,16 +99,23 @@ function Next({ read, teamId, slotId }: { read: TeamRead; teamId: number; slotId
 }
 
 /**
- * The item a member runs now and the first queued items, on one line under the member's name. The order is the order
+ * The item a member runs now and the first queued items, on one line beside the member's name. The order is the order
  * of Work's Owner filter. A disabled member shows nothing, and a line that the answer cannot prove says so.
  */
 export function MemberQueue({ teamId, slotId, name, enabled }: { teamId: number; slotId: number; name: string; enabled: boolean }) {
   const read = useContext(QueueContext)
   if (!enabled || !read) return null
+  // An idle member takes one short phrase, so the line fits beside the name and adds no row height.
+  const idle = read.data !== null && !read.failed && readAnswer(read.data).complete &&
+    !read.data.items.some((work) => (work.category === 'active' || work.category === 'queued') && work.owner?.slot_id === slotId)
   return (
-    <div role="group" aria-label={`Queue of ${name}`} className="flex flex-wrap items-baseline gap-x-4 pl-6 text-xs">
-      <Now read={read} teamId={teamId} slotId={slotId} />
-      <Next read={read} teamId={teamId} slotId={slotId} />
+    <div role="group" aria-label={`Queue of ${name}`} className="flex flex-wrap items-baseline gap-x-4 text-xs">
+      {idle ? <span className="text-muted-foreground">Idle · Nothing queued</span> : (
+        <>
+          <Now read={read} teamId={teamId} slotId={slotId} />
+          <Next read={read} teamId={teamId} slotId={slotId} />
+        </>
+      )}
     </div>
   )
 }

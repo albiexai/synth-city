@@ -56,7 +56,7 @@ describe('the queue on a member card (#1413)', () => {
     show([1, 2, 3, 4, 5, 6, 7, 8])
     await settle()
     await settle()
-    expect(screen.getAllByText('Nothing queued')).toHaveLength(8)
+    expect(screen.getAllByText('Idle · Nothing queued')).toHaveLength(8)
     expect(requests).toHaveLength(1)
     expect(`${requests[0].path}?${requests[0].query}`).toBe('factory/work-items?team_id=3&category=open&sort=status&limit=100')
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
@@ -88,12 +88,22 @@ describe('the queue on a member card (#1413)', () => {
     expect(card(6).getAllByRole('link').map((link) => link.textContent)).toEqual(['#1500', '#1999'])
   })
 
-  it('says nothing is queued or running only for an answer that holds the whole list', async () => {
-    serve(() => answer([row(30, 1, 'other member', 'queued', 9)]))
-    show()
-    await waitFor(() => expect(card().getByText('Nothing queued')).toBeVisible())
-    expect(card().getByText('Nothing running')).toBeVisible()
-    expect(card().queryByText(/more/)).not.toBeInTheDocument()
+  it('says a member is idle, or says nothing running or nothing queued, only for an answer that holds the whole list', async () => {
+    serve(() => answer([
+      row(11, 1, 'busy', 'active', 6),
+      row(12, 2, 'queued only', 'queued', 7, { position: 1 }),
+      row(30, 3, 'other team member', 'queued', 9),
+    ]))
+    show([5, 6, 7])
+    await waitFor(() => expect(card(5).getByText('Idle · Nothing queued')).toBeVisible())
+    expect(card(5).queryByText(/more/)).not.toBeInTheDocument()
+    // A member that runs something and has no queue still says so; a member with a queue and nothing running too.
+    expect(card(6).getByText('busy')).toBeVisible()
+    expect(card(6).getByText('Nothing queued')).toBeVisible()
+    expect(card(6).queryByText(/Idle/)).not.toBeInTheDocument()
+    expect(card(7).getByText('Nothing running')).toBeVisible()
+    expect(card(7).getByRole('link', { name: '#2' })).toBeVisible()
+    expect(card(7).queryByText(/Idle/)).not.toBeInTheDocument()
   })
 
   it('adds no "more" link for exactly three queued items and counts the rest for more', async () => {

@@ -60,7 +60,7 @@ test('shows the member queue inside the card of an enabled member only', async (
     </MemberQueues>,
   )
   const { rerender } = render(queues(slot))
-  await waitFor(() => expect(screen.getByText('Nothing queued')).toBeVisible())
+  await waitFor(() => expect(screen.getByText('Idle · Nothing queued')).toBeVisible())
   expect(screen.getByRole('group', { name: 'Queue of Builder' })).toBeVisible()
   rerender(queues({ ...slot, enabled: false }))
   expect(screen.queryByRole('group', { name: 'Queue of Builder' })).not.toBeInTheDocument()
