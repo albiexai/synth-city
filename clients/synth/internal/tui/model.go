@@ -131,6 +131,7 @@ type returnPoint struct {
 	sel     sample
 	overlay bool
 	details bool // the Details pane was open before the jump
+	full    bool // a pane filled the screen before the jump
 }
 
 type bookmark struct {
@@ -433,8 +434,14 @@ func (m *model) selectWork(s sample) tea.Cmd {
 // page is selected. Any other is pinned: the pane shows it by ID, with "not in this list".
 func (m *model) showWork(s sample, now time.Time) tea.Cmd {
 	m.panes.open[paneDetails] = true
+	if m.panes.full && m.panes.focus == focusList {
+		m.panes.full = false // the list fills the screen and would hide the Details that the jump opened
+	}
 	if i, ok := m.index[s.work.ID]; ok {
 		return m.selectWork(sample{m.page.Items[i], m.reads[board].lastGood})
+	}
+	if s.work.ID != m.selected.work.ID {
+		m.paneScroll = [paneKinds]int{} // a new item reads from its top
 	}
 	m.selected = s
 	return m.syncPin(now, true)
@@ -443,7 +450,7 @@ func (m *model) showWork(s sample, now time.Time) tea.Cmd {
 // jumpFromPanel shows an item chosen in Needs you or find. The panel stays open
 // underneath, out of sight, and Esc brings it back.
 func (m *model) jumpFromPanel(s sample, now time.Time) tea.Cmd {
-	m.returns = append(m.returns, returnPoint{sel: m.selected, overlay: true, details: m.panes.open[paneDetails]})
+	m.returns = append(m.returns, returnPoint{sel: m.selected, overlay: true, details: m.panes.open[paneDetails], full: m.panes.full})
 	m.overlayHidden = true
 	return m.showWork(s, now)
 }
@@ -506,6 +513,7 @@ func (m *model) back(now time.Time) tea.Cmd {
 			m.closeDetails()
 			return nil
 		}
+		m.panes.full = rp.full
 		return m.syncPin(now, true)
 	}
 	if m.panes.open[paneDetails] {
@@ -530,7 +538,7 @@ func (m *model) jump(now time.Time) tea.Cmd {
 		m.notice("Already inspecting the latest attention item", now)
 		return nil
 	}
-	m.returns = append(m.returns, returnPoint{sel: m.selected, details: m.panes.open[paneDetails]})
+	m.returns = append(m.returns, returnPoint{sel: m.selected, details: m.panes.open[paneDetails], full: m.panes.full})
 	if i, ok := m.index[s.work.ID]; ok {
 		s = sample{m.page.Items[i], m.reads[board].lastGood}
 	}

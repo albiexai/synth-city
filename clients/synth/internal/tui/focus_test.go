@@ -290,3 +290,77 @@ func TestPaneGoldens(t *testing.T) {
 		})
 	}
 }
+
+func TestFooterOffersOnlyKeysThatWork(t *testing.T) {
+	m := paneBoard(t, 160, 40, int(paneDetails), paneDetails)
+	if v := m.view(); strings.Contains(v, "Space") {
+		t.Fatalf("a focused pane offers Space, which it drops:\n%s", v)
+	}
+	m.frozen = true
+	if v := m.view(); strings.Contains(v, "Space") {
+		t.Fatalf("a focused pane offers Space resume, which it drops:\n%s", v)
+	}
+	m.panes.focus = focusList
+	m.width = 300 // wide enough that no hint is dropped
+	if v := m.view(); !strings.Contains(v, "Space resume") {
+		t.Fatalf("the list does not offer Space resume:\n%s", v)
+	}
+	m.frozen, m.width = false, 160
+	// Details in full screen: f goes back.
+	m.panes.focus, m.panes.full = int(paneDetails), true
+	if v := m.view(); !strings.Contains(v, "f back") || strings.Contains(v, "f full screen") {
+		t.Fatalf("the footer does not say that f goes back:\n%s", v)
+	}
+	// The list in full screen, then a short terminal: f does nothing, so the footer does not offer it.
+	m.panes.focus = focusList
+	m.height = 45
+	if v := m.view(); !strings.Contains(v, "f back") {
+		t.Fatalf("the list in full screen does not offer f back:\n%s", v)
+	}
+	m.height = 18
+	if v := m.view(); strings.Contains(v, "f back") {
+		t.Fatalf("f back is offered under 20 rows, where f does nothing:\n%s", v)
+	}
+}
+
+func TestJumpLeavesListFullScreen(t *testing.T) {
+	for _, via := range []string{"attention", "panel"} {
+		t.Run(via, func(t *testing.T) {
+			m := paneBoard(t, 160, 40, focusList, paneDetails)
+			m.key("f", epoch) // the list fills the screen
+			if !m.panes.full {
+				t.Fatal("f did not fill the screen with the list")
+			}
+			off := row(9, "attention")
+			off.Title = "Off the page"
+			if via == "attention" {
+				m.attention = sample{off, epoch}
+				m.key("a", epoch)
+			} else {
+				m.jumpFromPanel(sample{off, epoch}, epoch)
+			}
+			if v := m.view(); m.panes.full || !strings.Contains(v, "Details · work #9 · not in this list") {
+				t.Fatalf("the jump left the list full screen and its item out of sight:\n%s", v)
+			}
+			m.key("esc", epoch)
+			if !m.panes.full || m.selected.work.ID != 11 {
+				t.Fatalf("Esc did not restore the full screen list (full %v, selected %d)", m.panes.full, m.selected.work.ID)
+			}
+		})
+	}
+}
+
+func TestJumpToAnotherItemReadsFromItsTop(t *testing.T) {
+	m := paneBoard(t, 80, 24, int(paneDetails), paneDetails)
+	m.key("end", epoch)
+	if m.paneScroll[paneDetails] == 0 {
+		t.Fatal("End did not scroll")
+	}
+	off := row(9, "attention")
+	off.Title = "Off the page"
+	m.attention = sample{off, epoch}
+	m.key("a", epoch)
+	if v := m.view(); m.paneScroll[paneDetails] != 0 || strings.Contains(v, "▲") || !strings.Contains(v, "Off the page") {
+		t.Fatalf("a jump kept the old scroll position:\n%s", v)
+	}
+}

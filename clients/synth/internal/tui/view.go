@@ -619,7 +619,11 @@ func keyStrip(s screen, p ink) string {
 		// A pane has focus: its keys first, then the keys that always work.
 		hints = []string{"↑/↓ scroll", "PgUp/PgDn page", "Tab next", "Shift+↑/↓ item"}
 		if s.Height >= 20 {
-			hints = append(hints, "f full screen")
+			if s.Panes.full {
+				hints = append(hints, "f back")
+			} else {
+				hints = append(hints, "f full screen")
+			}
 		}
 		hints = append(hints, "d hide details", "i issue", "Esc back")
 	default:
@@ -633,7 +637,7 @@ func keyStrip(s screen, p ink) string {
 		}
 		if len(s.Panes.visible()) > 0 {
 			hints = append([]string{"Tab pane"}, hints...)
-			if s.Panes.full {
+			if s.Panes.full && s.Height >= 20 { // under 20 rows f does nothing
 				hints = append([]string{"f back"}, hints...)
 			}
 		}
@@ -647,7 +651,10 @@ func keyStrip(s screen, p ink) string {
 		if s.Frozen {
 			freeze = "Space resume"
 		}
-		hints = append(hints, "r refresh", freeze)
+		hints = append(hints, "r refresh")
+		if s.Panes.focus == focusList || !s.Panes.open[s.Panes.focus] { // a focused pane drops Space
+			hints = append(hints, freeze)
+		}
 	}
 	var strip strings.Builder
 	used := endWidth
