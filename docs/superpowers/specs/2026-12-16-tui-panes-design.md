@@ -179,7 +179,7 @@ SYNTH CITY · main factory · v4.6                        2 active · observed 4
 
 - **Details replaces inspect mode.**
   - The Details pane follows the selection. The old pinned `inspection` (a single polled item with list keys disabled) is removed from the board.
-  - **The jumps:** `a`, Enter in Needs you, and Enter in find select their item. If it is on another page, they load that page; if it is in no loadable list, the panes show it with "not in this list", and `Shift+↑/↓` returns to the list's order.
+  - **The jumps:** `a`, Enter in Needs you, and Enter in find select their item when it is on the current page. Otherwise the panes show it with "not in this list", and `Shift+↑/↓` returns to the list's order. (Paging is by opaque cursor, so loading "the page containing an item" would need a factory change; dropped during planning.)
   - **The Esc-back stack** survives for those jumps, and `d` recall is replaced by the Details toggle.
   - **`synth watch work ID`** stays as it is: details only, no list. Its `i`, `P` and `m` keep working.
 - **Refresh:**
