@@ -1,6 +1,6 @@
 import { ReadOnlyNotice } from './ReadOnlyNotice'
 import { useTeamAction } from './teamActionPermissions'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -12,6 +12,8 @@ import { formatServerTime } from '@/lib/serverTime'
 import type { SupervisorBindingUpdate, SupervisorObservation } from '@/types/agentTeams'
 import { fetchAuditEvents, type AuditEventRead } from '../factory/auditApi'
 import { updateTeamSupervisor } from './api'
+import { SettingsHistoryList } from './SettingsHistoryList'
+import { useDialogHistoryAndSave } from './useDialogHistoryAndSave'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 
 const SOURCE = 'agent_team_supervisor.registration'
@@ -22,10 +24,12 @@ const REFUSALS: Record<string, string> = {
   supervisor_team_missing: 'This team does not exist any more.',
 }
 const REASONS: Record<string, string> = { supervisor_registered: 'Binding saved', supervisor_removed: 'Supervisor removed' }
+const eventId = (event: AuditEventRead) => event.id
 const words = (failure: unknown, fallback: string) => {
   const message = failure instanceof Error ? failure.message : fallback
   return REFUSALS[message] ?? message
 }
+const historyError = (failure: unknown) => words(failure, 'unknown error')
 const actorWords = (value: unknown) => (value === null || value === undefined ? 'none' : `actor ${String(value)}`)
 const graceWords = (value: unknown) => (value === null || value === undefined ? 'default' : `${String(value)} seconds`)
 // A binding is named by its version (the writes of the team) and the team's context key (a deleted team's id can be reused, its key cannot).
@@ -46,7 +50,7 @@ function changes(event: AuditEventRead) {
  * Bind, change the grace of, and remove the supervisor of a team (#1298). The actor is chosen by its id: the server
  * checks it. The history is the audit record of each change. A field that the user has not touched follows the server.
  */
-export function SupervisorBindingDialog({ presetId, presetName, observation, open, onOpenChange, refresh, onReturnFocus }: {
+type SupervisorBindingDialogProps = {
   presetId: number
   presetName: string
   observation: SupervisorObservation | null
@@ -54,19 +58,30 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
   onOpenChange: (open: boolean) => void
   refresh: () => Promise<void>
   onReturnFocus: () => void
-}) {
+}
+
+export function SupervisorBindingDialog(props: SupervisorBindingDialogProps) {
+  return props.open ? <SupervisorBindingBody key={props.presetId} {...props} /> : null
+}
+
+function SupervisorBindingBody({ presetId, presetName, observation, onOpenChange, refresh, onReturnFocus }: SupervisorBindingDialogProps) {
   const director = useTeamAction('team_director', presetId)
   const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow('to read or change the supervisor of a team')
-  const [history, setHistory] = useState<AuditEventRead[]>([])
-  const [nextPage, setNextPage] = useState<number | null>(null)
-  const [historyState, setHistoryState] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const readPage = useCallback(async (page = 1) => {
+    const result = await withOperatorToken((credential) => fetchAuditEvents({
+      teamId: presetId, eventKind: 'policy_change', page, pageSize: PAGE_SIZE, credential,
+    }))
+    return {
+      entries: result.items.filter((item) => item.source === SOURCE),
+      next: page * PAGE_SIZE < result.total ? page + 1 : null,
+    }
+  }, [presetId, withOperatorToken])
+  const { history, historyState, error, setError, saving, loadHistory, runSave } = useDialogHistoryAndSave({
+    readPage, entryId: eventId, describeError: historyError,
+  })
+  const nextPage = history?.page.next ?? null
   const [draft, setDraft] = useState<{ actor?: string; grace?: string; useDefault?: boolean; baseline?: BindingKey }>({})
   const [confirmKey, setConfirmKey] = useState<BindingKey | null>(null) // the binding a removal was confirmed for
-  const [error, setError] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
-  const generation = useRef(0) // a newer first page, or closing the dialog, makes older answers obsolete
-  const pending = useRef(new Set<number>()) // one request for each page at a time
-  const session = useRef(0) // each open and each close starts a new session; a save from an older one changes nothing
   const boundId = observation?.actor_id ?? null
   const actorText = draft.actor ?? (boundId === null ? '' : String(boundId))
   const graceText = draft.grace ?? (boundId === null ? '' : String(observation?.grace_seconds ?? ''))
@@ -85,71 +100,30 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
   const edit = (patch: { actor?: string; grace?: string; useDefault?: boolean }) =>
     setDraft((previous) => ({ ...previous, ...patch, baseline: previous.baseline ?? current }))
 
-  const load = useCallback(async (page = 1) => {
-    if (page === 1) {
-      generation.current += 1
-      pending.current.clear()
-    } else if (pending.current.has(page)) {
-      return
-    }
-    const mine = generation.current
-    pending.current.add(page)
-    try {
-      const result = await withOperatorToken((token) => fetchAuditEvents({ teamId: presetId, eventKind: 'policy_change', page, pageSize: PAGE_SIZE, credential: token }))
-      if (mine !== generation.current) return
-      const items = result.items.filter((item) => item.source === SOURCE)
-      setHistory((current) => (page === 1 ? items : [...current, ...items.filter((item) => !current.some((seen) => seen.id === item.id))]))
-      setNextPage(page * PAGE_SIZE < result.total ? page + 1 : null)
-      setHistoryState('ready')
-    } catch (failure) {
-      if (mine !== generation.current) return
-      if (page === 1) setHistoryState('failed')
-      setError(`Could not read the history: ${words(failure, 'unknown error')}`)
-    } finally {
-      pending.current.delete(page)
-    }
-  }, [presetId, withOperatorToken])
-
-  useEffect(() => {
-    session.current += 1
-  }, [open])
-
-  useEffect(() => {
-    if (!open) {
-      generation.current += 1
-      return
-    }
-    queueMicrotask(() => {
-      setDraft({}); setConfirmKey(null); setError(null); setSaving(false); setHistory([]); setNextPage(null); setHistoryState('loading')
-      void load()
-    })
-  }, [open, load])
-
   const send = async (update: SupervisorBindingUpdate) => {
     if (!director.isAllowed()) return
-    const mine = session.current
-    setSaving(true)
-    try {
-      await withOperatorToken((token) => {
-        director.assertAllowed()
-        return updateTeamSupervisor(presetId, update, token)
-      })
-      await refresh()
-      if (mine !== session.current) return
-      setDraft({}); setConfirmKey(null)
-      await load()
-      toast.success('Supervisor binding saved')
-    } catch (failure) {
-      if (mine === session.current) {
+    await runSave(async (isCurrent) => {
+      try {
+        await withOperatorToken((token) => {
+          director.assertAllowed()
+          return updateTeamSupervisor(presetId, update, token)
+        })
+        await refresh()
+        if (!isCurrent()) return
+        setDraft({})
+        setConfirmKey(null)
+        await loadHistory()
+        if (isCurrent()) toast.success('Supervisor binding saved')
+      } catch (failure) {
+        if (!isCurrent()) return
         setError(words(failure, 'Failed to save the supervisor binding'))
         if (failure instanceof Error && failure.message === 'supervisor_binding_changed') {
-          setDraft({}); setConfirmKey(null)
+          setDraft({})
+          setConfirmKey(null)
           void refresh().catch(() => undefined)
         }
       }
-    } finally {
-      if (mine === session.current) setSaving(false)
-    }
+    })
   }
 
   const submit = () => {
@@ -179,7 +153,7 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className={MODAL_SIZES.SM} onCloseAutoFocus={(event) => { event.preventDefault(); onReturnFocus() }}>
         <DialogHeader>
           <DialogTitle>Supervisor binding</DialogTitle>
@@ -228,22 +202,21 @@ export function SupervisorBindingDialog({ presetId, presetName, observation, ope
             </div>
           )}
         </div>
-        <section aria-label="History" className="space-y-2">
-          <h4 className="text-sm font-semibold">History</h4>
-          {historyState === 'ready' && history.length === 0 && nextPage === null && <p className="text-sm text-muted-foreground">No changes recorded yet.</p>}
-          {historyState === 'ready' && history.length === 0 && nextPage !== null && <p className="text-sm text-muted-foreground">No supervisor binding change in the events loaded so far. Load older history to look further.</p>}
-          {historyState === 'failed' && <p className="text-sm text-muted-foreground">The history is not available.</p>}
-          <ul className="space-y-2 text-sm">
-            {history.map((item) => (
-              <li key={item.id} className="rounded-md border p-2">
-                <p className="text-xs text-muted-foreground">{formatServerTime(item.occurred_at)} · {item.actor_reference ?? item.actor_kind}</p>
-                {changes(item).map((line) => <p key={line}>{line}</p>)}
-                {item.sanitized_reason && <p className="break-words text-muted-foreground">{REASONS[item.sanitized_reason] ?? item.sanitized_reason}</p>}
-              </li>
-            ))}
-          </ul>
-          {historyState === 'ready' && nextPage !== null && <Button variant="outline" size="sm" onClick={() => void load(nextPage)}>Load older history</Button>}
-        </section>
+        <SettingsHistoryList
+          entries={history?.entries ?? []}
+          entryId={eventId}
+          state={historyState}
+          emptyMessage={nextPage === null ? undefined : 'No supervisor binding change in the events loaded so far. Load older history to look further.'}
+          renderEntry={(item) => (
+            <>
+              <p className="text-xs text-muted-foreground">{formatServerTime(item.occurred_at)} · {item.actor_reference ?? item.actor_kind}</p>
+              {changes(item).map((line) => <p key={line}>{line}</p>)}
+              {item.sanitized_reason && <p className="break-words text-muted-foreground">{REASONS[item.sanitized_reason] ?? item.sanitized_reason}</p>}
+            </>
+          )}
+        >
+          {historyState === 'ready' && nextPage !== null && <Button variant="outline" size="sm" onClick={() => void loadHistory(nextPage)}>Load older history</Button>}
+        </SettingsHistoryList>
         {tokenDialog}
       </DialogContent>
     </Dialog>

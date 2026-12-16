@@ -80,13 +80,13 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
   const { saveScope, savePolicy, removeScope, tokenDialog } = useScopeSettings({ presetId: scope.preset_id, refresh })
   const [scopeDialog, setScopeDialog] = useState<ScopeDialogState>(null)
   const [policyDialog, setPolicyDialog] = useState<PolicyDialogState>(null)
-  const [limitsOpen, setLimitsOpen] = useState(false)
-  const [checksOpen, setChecksOpen] = useState(false)
-  const [deliveryOpen, setDeliveryOpen] = useState(false)
+  const [activeDialog, setActiveDialog] = useState<'limits' | 'checks' | 'delivery' | null>(null)
   const revisions = useDeliveryRevisions() // one view of the policy revision for both delivery policy dialogs
   const [scopeToRemove, setScopeToRemove] = useState<TeamGithubScope | null>(null)
   const [removalPending, setRemovalPending] = useState(false)
   const trigger = useRef<HTMLButtonElement | null>(null)
+  const onSettingsOpenChange = (open: boolean) => { if (!open) setActiveDialog(null) }
+  const returnFocus = () => trigger.current?.focus()
   const auth = authStatus(scope)
   const design = scope.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW
 
@@ -145,8 +145,8 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         presetId={scope.preset_id}
         title="Review hold and effort limit"
         editLabel={`Edit review hold and effort limit for ${scope.repo_owner}/${scope.repo_name}`}
-        onEdit={(element) => { trigger.current = element; setLimitsOpen(true) }}
-        onViewHistory={(element) => { trigger.current = element; setLimitsOpen(true) }}
+        onEdit={(element) => { trigger.current = element; setActiveDialog('limits') }}
+        onViewHistory={(element) => { trigger.current = element; setActiveDialog('limits') }}
       >
         <Row label="Review hold label">{scope.review_hold_label ? <code>{scope.review_hold_label}</code> : 'No hold label'}</Row>
         <Row label="Effort ceiling per item">{scope.max_item_effort_minutes ?? 120} minutes</Row>
@@ -155,7 +155,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         presetId={scope.preset_id}
         title="Required checks"
         editLabel={`Edit required checks for ${scope.repo_owner}/${scope.repo_name}`}
-        onEdit={(element) => { trigger.current = element; setChecksOpen(true) }}
+        onEdit={(element) => { trigger.current = element; setActiveDialog('checks') }}
       >
         <Row label="Must succeed to merge">
           {!scope.delivery_policy
@@ -176,7 +176,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         presetId={scope.preset_id}
         title="Delivery policy"
         editLabel={`Edit delivery policy for ${scope.repo_owner}/${scope.repo_name}`}
-        onEdit={(element) => { trigger.current = element; setDeliveryOpen(true) }}
+        onEdit={(element) => { trigger.current = element; setActiveDialog('delivery') }}
       >
         {!scope.delivery_policy ? <Row label="Choices">Not available from this server</Row> : (
           <>
@@ -228,31 +228,31 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         state={scopeDialog}
         onOpenChange={setScopeDialog}
         onSave={(input) => saveScope(scope.id, input as TeamGithubScopeUpdate)}
-        onReturnFocus={() => trigger.current?.focus()}
+        onReturnFocus={returnFocus}
       />
-      <ScopeLimitsDialog
+      {activeDialog === 'limits' && <ScopeLimitsDialog
         scope={scope}
-        open={limitsOpen}
-        onOpenChange={setLimitsOpen}
+        open
+        onOpenChange={onSettingsOpenChange}
         refresh={refresh}
-        onReturnFocus={() => trigger.current?.focus()}
-      />
-      <RequiredChecksDialog
-        scope={scope}
-        revisions={revisions}
-        open={checksOpen}
-        onOpenChange={setChecksOpen}
-        refresh={refresh}
-        onReturnFocus={() => trigger.current?.focus()}
-      />
-      <DeliveryPolicyDialog
+        onReturnFocus={returnFocus}
+      />}
+      {activeDialog === 'checks' && <RequiredChecksDialog
         scope={scope}
         revisions={revisions}
-        open={deliveryOpen}
-        onOpenChange={setDeliveryOpen}
+        open
+        onOpenChange={onSettingsOpenChange}
         refresh={refresh}
-        onReturnFocus={() => trigger.current?.focus()}
-      />
+        onReturnFocus={returnFocus}
+      />}
+      {activeDialog === 'delivery' && <DeliveryPolicyDialog
+        scope={scope}
+        revisions={revisions}
+        open
+        onOpenChange={onSettingsOpenChange}
+        refresh={refresh}
+        onReturnFocus={returnFocus}
+      />}
       <ContinuationPolicyDialog
         state={policyDialog}
         autonomyEnabled={autonomyEnabled}

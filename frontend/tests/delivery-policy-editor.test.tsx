@@ -1,5 +1,5 @@
 import { MemoryRouter } from 'react-router-dom'
-import { act, cleanup, render as renderUi, screen, within } from '@testing-library/react'
+import { act, cleanup, render as renderUi, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RepositorySettings } from '../src/features/agent-teams/RepositorySettings'
@@ -246,6 +246,7 @@ describe('a policy that changed on the server', () => { // invariant
     await user.click(field('Caller inventory required'))
     await type(user, field('Reason'), 'Conflict')
     await user.click(save())
+    expect(await screen.findByText('The policy changed on the server, so nothing was saved. Discard your changes to use the current policy.')).toBeInTheDocument()
     expect(await screen.findByText(/The server refused the save because the policy changed/)).toBeInTheDocument()
     expect(screen.getByText(/revision 4 is out of date/)).toBeInTheDocument()
     expect(field('Broad checks')).toBeDisabled()
@@ -258,6 +259,17 @@ describe('a policy that changed on the server', () => { // invariant
     expect(save()).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Discard my changes' }))
     expect(field('Regression proof required')).toBeChecked()
+  })
+
+  it('gives the same recovery instructions when saving required checks meets a conflict', async () => {
+    vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new ApiHttpError('delivery_policy_revision_changed', 409))
+    const { user } = await openEditor()
+    await openOther(user, 'Edit required checks')
+    await type(user, field('Check 1 name'), 'Updated unit tests')
+    await type(user, field('Reason'), 'Conflict')
+    await user.click(save())
+    expect(await screen.findByText('The policy changed on the server, so nothing was saved. Discard your changes to use the current policy.')).toBeInTheDocument()
+    expect(save()).toBeDisabled()
   })
 
   it('shows another error without a lock', async () => {
@@ -278,7 +290,9 @@ describe('a policy that changed on the server', () => { // invariant
     await type(user, field('Reason'), 'Slow')
     await user.click(save())
     await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit delivery policy for example/project' }))
+    const trigger = screen.getByRole('button', { name: 'Edit delivery policy for example/project' })
+    await waitFor(() => expect(trigger).toHaveFocus())
+    await user.click(trigger)
     await screen.findByText('History')
     await user.click(field('Regression proof required')) // a draft on revision 4
     await act(async () => resolve({ scope_id: 2, revision: 5, policy: policy({ caller_inventory_required: true }) }))
