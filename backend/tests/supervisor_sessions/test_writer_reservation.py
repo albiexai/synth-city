@@ -99,6 +99,23 @@ async def test_one_live_writer_per_session(env):
     assert await rows(env) == {"tab-a": (True, None)}
 
 
+async def test_a_busy_refusal_leaves_no_open_transaction(env):
+    first = await take(env, "tab-a")
+    before = await rows(env)
+    async with env.sessions() as refused:
+        with pytest.raises(writer.WriterBusy):
+            await writer.acquire(refused, session_id=1, holder_kind="paste", holder_ref="paste-b", user_id=1,
+                                 now=T0 + timedelta(seconds=1), actor=ACTOR)
+        assert not refused.in_transaction()
+        # While the refused session is still open, the holder writes through another connection.
+        await write(env, first, b"still writing", at=T0 + timedelta(seconds=2))
+    async with env.sessions() as db:
+        events = (await db.scalars(select(FactoryAuditEvent.event_kind).where(
+            FactoryAuditEvent.event_kind.like("supervisor_writer.%")))).all()
+    assert env.sent == [b"still writing"] and await rows(env) == before
+    assert events == ["supervisor_writer.acquire"]
+
+
 async def test_an_expired_writer_is_taken_over(env):
     await take(env, "tab-a")
     later = await take(env, "tab-b", at=T0 + timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS + 1))
