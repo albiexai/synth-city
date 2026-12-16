@@ -396,6 +396,15 @@ void main() {
               find.byKey(frame),
               matchesGoldenFile('goldens/overview_work_${mode.name}$scaleSuffix.png'),
             );
+            if (scale == 2.0) {
+              // The single column puts Deferred below the first Work screen.
+              await t.scrollUntilVisible(find.text('Deferred'), 200);
+              await t.pumpAndSettle();
+              await expectLater(
+                find.byKey(frame),
+                matchesGoldenFile('goldens/overview_deferred_${mode.name}$scaleSuffix.png'),
+              );
+            }
             position.jumpTo(0);
             await t.pumpAndSettle();
           }

@@ -191,6 +191,7 @@ final class Overview {
     'active',
     'queued',
     'waiting',
+    'deferred',
     'split',
     'finished',
     'unknown',
@@ -200,8 +201,10 @@ final class Overview {
     if (raw is! Map<String, dynamic>) throw const FactoryReadException();
     final counts = <String, int>{};
     for (final category in _categories) {
-      // The v1 schema omits these two additive categories at zero.
-      if ((category == 'split' || category == 'waiting') &&
+      // Older controllers can omit these counts.
+      if ((category == 'split' ||
+              category == 'waiting' ||
+              category == 'deferred') &&
           !raw.containsKey(category)) {
         counts[category] = 0;
         continue;
