@@ -36,6 +36,16 @@ class InstallationLayout(BaseModel):
     disk_warn_gb: int = Field(default=20, ge=0)
     wsl: bool
 
+    @property
+    def supervisor_stream_dir(self) -> Path:
+        return self.state_dir / "supervisor-streams"
+
+
+def supervisor_stream_directory_matches(info: os.stat_result, owner: int, group: int | None) -> bool:
+    mode = 0o700 if group is None else 0o2750
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid == owner
+            and stat.S_IMODE(info.st_mode) == mode and (group is None or info.st_gid == group))
+
 
 class LayoutResult(NamedTuple):
     layout: InstallationLayout
