@@ -1,10 +1,13 @@
 import asyncio
 import os
+import re
 import statistics
 import subprocess
 import sys
 import time
-from unittest.mock import AsyncMock
+from dataclasses import dataclass
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -15,20 +18,71 @@ from app.services.supervisor_sessions.pane_tmux import BoundPane, PaneInputRefus
 
 PANE = BoundPane(session_id=17, pane_id="%4", pane_pid=42)
 MARKER = "fixture-input"
+FORMAT_TERM = re.compile(r"#\{([^{}]+)\}")
+
+
+@dataclass(frozen=True)
+class FakePane:
+    pane_id: str = "%4"
+    pane_pid: int = 42
+    pane_dead: int = 0
+    pane_in_mode: int = 0
+
+
+def allows_write(condition, pane):
+    fields = {
+        "pane_id": pane.pane_id,
+        "pane_pid": str(pane.pane_pid),
+        "pane_dead": str(pane.pane_dead),
+        "pane_in_mode": str(pane.pane_in_mode),
+    }
+
+    def replace(match):
+        term = match.group(1)
+        if term in fields:
+            return fields[term]
+        operator, arguments = term.split(":", 1)
+        left, right = arguments.split(",")
+        if operator == "==":
+            result = left == right
+        elif operator == "&&":
+            result = left == right == "1"
+        elif operator == "||":
+            result = "1" in (left, right)
+        else:
+            pytest.fail(f"Unexpected fixture format operator {operator}")
+        return "1" if result else "0"
+
+    while "#{" in condition:
+        condition, replaced = FORMAT_TERM.subn(replace, condition)
+        assert replaced
+    assert condition in {"0", "1"}
+    return condition == "1"
 
 
 class FakeTmux:
-    def __init__(self, *, refuse=False, leak_marker=False):
+    def __init__(self, *, pane=FakePane(), leak_marker=False, load_exit_status=0):
         self.calls = []
-        self.refuse = refuse
+        self.writes = []
+        self.panes = {} if pane is None else {PANE.pane_id: pane}
         self.leak_marker = leak_marker
+        self.load_exit_status = load_exit_status
 
     async def run(self, *args, stdin=None):
         if self.leak_marker and stdin is not None:
             args = (*args, MARKER)
         self.calls.append((args, stdin))
-        if self.refuse and args[0] == "if-shell":
-            return 0, b"S5_BOUND_PANE_REFUSED\n"
+        if args[0] == "load-buffer":
+            return self.load_exit_status, b""
+        if args[0] == "if-shell":
+            assert args[1:3] == ("-F", "-t")
+            pane = self.panes.get(args[3])
+            if pane is None:
+                return 1, b""
+            if not allows_write(args[4], pane):
+                assert args[6] == "display-message -p S5_BOUND_PANE_REFUSED"
+                return 0, b"S5_BOUND_PANE_REFUSED\n"
+            self.writes.append(args[5])
         return 0, b""
 
 
@@ -78,6 +132,7 @@ async def test_allowlisted_key_uses_pane_identity_and_normal_mode():
         assert guard in args[4]
     assert args[5] == "send-keys -t %4 Up"
     assert stdin is None
+    assert tmux.writes == ["send-keys -t %4 Up"]
 
 
 @pytest.mark.asyncio
@@ -91,12 +146,41 @@ async def test_invalid_key_and_target_are_rejected_before_tmux():
 
 
 @pytest.mark.asyncio
-async def test_refused_paste_cleans_its_buffer_and_stops_before_next_item():
-    tmux = FakeTmux(refuse=True)
+@pytest.mark.parametrize("pane", [
+    FakePane(pane_id="%9"), FakePane(pane_pid=43), FakePane(pane_dead=1), FakePane(pane_in_mode=1), None,
+], ids=["changed-id", "changed-pid", "dead", "copy-mode", "missing"])
+async def test_refused_paste_cleans_its_buffer_and_stops_before_next_item(pane):
+    tmux = FakeTmux(pane=pane)
     with pytest.raises(PaneInputRefused):
         await send_input(tmux, PANE, [("text", MARKER), ("key", "Enter")])
     assert [args[0] for args, _ in tmux.calls] == ["load-buffer", "if-shell", "delete-buffer"]
     assert tmux.calls[-1] == (("delete-buffer", "-b", tmux.calls[0][0][2]), None)
+    assert tmux.writes == []
+
+
+@pytest.mark.asyncio
+async def test_missing_pane_refuses_a_key():
+    tmux = FakeTmux(pane=None)
+    with pytest.raises(PaneInputRefused):
+        await send_input(tmux, PANE, [("key", "Up")])
+    assert tmux.writes == []
+
+
+@pytest.mark.asyncio
+async def test_failed_buffer_load_stops_before_pasting():
+    tmux = FakeTmux(load_exit_status=1)
+    with pytest.raises(PaneInputRefused):
+        await send_input(tmux, PANE, [("text", MARKER)])
+    assert [args[0] for args, _ in tmux.calls] == ["load-buffer", "delete-buffer"]
+    assert tmux.writes == []
+
+
+@pytest.mark.parametrize("field", ["session_id", "pane_pid"])
+@pytest.mark.parametrize("value", [0, "42", True])
+def test_bound_pane_requires_positive_integer_ids(field, value):
+    binding = {"session_id": 17, "pane_id": "%4", "pane_pid": 42, field: value}
+    with pytest.raises(ValueError):
+        BoundPane(**binding)
 
 
 @pytest.mark.asyncio
@@ -109,6 +193,19 @@ async def test_runner_uses_only_the_supervisor_socket(monkeypatch):
     await SupervisorTmux().run("load-buffer", "-b", "s5-fixture", "-", stdin=MARKER.encode())
     assert create.await_args.args == ("tmux", "--supervisor-server", "load-buffer", "-b", "s5-fixture", "-")
     process.communicate.assert_awaited_once_with(MARKER.encode())
+
+
+@pytest.mark.parametrize("error", [TimeoutError, asyncio.CancelledError])
+@pytest.mark.asyncio
+async def test_runner_kills_and_reaps_tmux_on_timeout_or_cancellation(monkeypatch, error):
+    process = SimpleNamespace(
+        returncode=None, communicate=AsyncMock(side_effect=error), kill=Mock(), wait=AsyncMock(),
+    )
+    monkeypatch.setattr(pane_tmux.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    with pytest.raises(error):
+        await SupervisorTmux().run("delete-buffer", "-b", "s5-fixture")
+    process.kill.assert_called_once_with()
+    process.wait.assert_awaited_once_with()
 
 
 @pytest.mark.tmux_live

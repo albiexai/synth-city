@@ -2,7 +2,13 @@ import random
 
 import pytest
 
-from app.services.supervisor_sessions.pane_input import ALLOWED_KEYS, SEQUENCES, InputBatch, InputDecoder
+from app.services.supervisor_sessions.pane_input import (
+    ALLOWED_KEYS,
+    MAX_PENDING_BYTES,
+    SEQUENCES,
+    InputBatch,
+    InputDecoder,
+)
 
 
 @pytest.mark.parametrize(("sequence", "name"), SEQUENCES.items())
@@ -57,6 +63,26 @@ def test_overlong_control_string_discards_until_its_terminator():
     assert decoder.feed(b"\x1b]" + b"x" * 4097) == []
     assert decoder.feed(b"hidden\x1b") == []
     assert decoder.feed(b"\\visible") == [("text", "visible")]
+
+
+def test_unterminated_osc_keeps_at_most_the_partial_input_limit():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b]") == []
+    for _ in range(4):
+        assert decoder.feed(b"x" * (MAX_PENDING_BYTES // 2)) == []
+        assert len(decoder._pending) <= MAX_PENDING_BYTES
+
+
+def test_escape_inside_a_discarded_control_string_does_not_flush_as_key():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b]" + b"x" * (MAX_PENDING_BYTES + 1)) == []
+    assert decoder.feed(b"\x1b") == []
+    assert decoder.flush() == []
+    assert decoder.feed(b"next") == [("text", "next")]
+
+
+def test_unmapped_insert_sequence_does_not_emit_a_key():
+    assert InputDecoder().feed(b"\x1b[2~") == []
 
 
 def test_mouse_report_drops_all_three_payload_bytes_when_split():
