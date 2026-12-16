@@ -689,8 +689,8 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		if m.follow {
 			return nil
 		}
-		// d shows or hides the Details pane. Enter shows it.
-		if key == "d" && m.panes.open[paneDetails] {
+		// d and Enter show or hide the Details pane.
+		if m.panes.open[paneDetails] {
 			m.closeDetails()
 			return nil
 		}

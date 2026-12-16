@@ -189,9 +189,17 @@ func TestDetailsToggle(t *testing.T) {
 		t.Fatal("d did not close Details")
 	}
 	m.key("enter", epoch)
-	m.key("enter", epoch)
 	if !m.panes.open[paneDetails] {
-		t.Fatal("Enter did not open Details, or a second Enter closed it")
+		t.Fatal("Enter did not open Details")
+	}
+	m.key("enter", epoch)
+	if m.panes.open[paneDetails] || m.reads[item].cancel != nil {
+		t.Fatal("a second Enter did not close Details")
+	}
+	m.key("enter", epoch)
+	m.key("d", epoch)
+	if m.panes.open[paneDetails] {
+		t.Fatal("d did not close what Enter opened")
 	}
 	if m.selected.work.ID != a.ID {
 		t.Fatal("toggling moved the selection")
