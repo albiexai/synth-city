@@ -128,6 +128,8 @@
     "merge_base_changed": "The pull request base changed during the approved-path comparison.",
     "merge_checks_pending": "GitHub checks or commit statuses are still pending for this merge.",
     "merge_checks_stalled": "GitHub checks exceeded the configured automatic merge wait.",
+    "negative_review_replacement_available": "A changes-required review is from a reviewer who can no longer act. An eligible replacement reviewer can supersede it with its own review; cancelling the revision is not required.",
+    "negative_review_reviewer_changed": "A changes-required review is from a reviewer the watch no longer binds. Restore the reviewer assignment so that reviewer can withdraw or replace it.",
     "no_head_recorded": "No verification head is recorded yet.",
     "no_required_checks_recorded": "No required checks are recorded for the current head.",
     "not_escalated": "Only escalated work can be retried.",

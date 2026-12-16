@@ -14,7 +14,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.config import settings
 from app.models import factory_schemas as wire
@@ -36,6 +36,12 @@ SUMMARIES = {
     "acceptance_recorded": "A verifier acceptance is recorded.",
     "revision_acceptance_unsettled": "An acceptance is recorded. The revision is not settled.",
     "review_state_unclear": "The review records at this head conflict or do not match this attempt.",
+    # #2153: a changes-required revision review the bound reviewer cannot dispose of, at the current head and policy.
+    "negative_review_reviewer_changed": ("A changes-required review is from a reviewer the watch no longer binds. "
+                                         "Restore the reviewer assignment so that reviewer can withdraw or replace it."),
+    "negative_review_replacement_available": ("A changes-required review is from a reviewer who can no longer act. "
+                                              "An eligible replacement reviewer can supersede it with its own review; "
+                                              "cancelling the revision is not required."),
     "no_head_recorded": "No verification head is recorded yet.",
     "checks_not_observed": "Required checks have not been observed at the current head.",
     "no_required_checks_recorded": "No required checks are recorded for the current head.",
@@ -50,7 +56,8 @@ _FAILING = {"failure", "cancelled", "timed_out", "action_required", "startup_fai
 _RESULTS = {"pending", "unknown", "success", *_FAILING}
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 # How the stored reviews at the head read, after matching: none, negative (the owner acts), accepted, unsettled (a
-# revision acceptance is recorded), not_current, earlier_head (the verifier acts) or unclear.
+# revision acceptance is recorded), not_current, earlier_head (the verifier acts), reviewer_changed or replaceable
+# (the Leader acts on a revision review the bound reviewer cannot dispose of, #2153) or unclear.
 
 
 @dataclass(frozen=True)
@@ -117,6 +124,10 @@ def explain_verifying(facts: VerifyingFacts | None, now: datetime) -> wire.Waiti
         return result("owner", "checks_failing", facts.owner_name)
     if facts.review == "negative":
         return result("owner", "changes_requested", facts.owner_name)
+    if facts.review == "reviewer_changed":
+        return result("leader", "negative_review_reviewer_changed")
+    if facts.review == "replaceable":
+        return result("leader", "negative_review_replacement_available")
     if facts.review == "unclear":
         return result("unknown", "review_state_unclear")
     if facts.draft and facts.review == "none":
@@ -223,23 +234,29 @@ async def load_verifying_facts(db, rows, now: datetime, *, head_reviews=None) ->
         return required, (match[-1] if match else None)
 
     chosen = {item.id: watch_for(item, scope, heads[item.id]) if heads[item.id] else ((), None) for item, scope, _ in verifying}
+    # #2153: the verifiers of a revised item's team, so a negative review can name an eligible replacement.
+    preset_ids = {scope.preset_id for item, scope, _ in verifying if item.active_scope_revision > 0}
     member_ids = {value for item, _, _ in verifying
                   for value in (chosen[item.id][1].reviewer_member_id if chosen[item.id][1] else None,
                                 *(r.reviewer_member_id for r in head_reviews.get(item.id, ())),
                                 *(r.reviewer_member_id for r in revision_rows.get(item.id, ())))
                   if value is not None}
-    members, latest = {}, {}
-    if member_ids:
+    members, latest, candidates, team_rows = {}, {}, defaultdict(list), defaultdict(int)
+    if member_ids or preset_ids:
         for row in (await db.execute(select(MailTeamMember.id, MailTeamMember.team_preset_id, AgentTeamSlot.id.label("slot_id"),
                 AgentTeamSlot.preset_id, AgentTeamSlot.enabled, AgentTeamSlot.role, AgentTeamSlot.display_name)
                 .join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
-                .where(MailTeamMember.id.in_(member_ids)))).all():
+                .where(or_(MailTeamMember.id.in_(member_ids), MailTeamMember.team_preset_id.in_(preset_ids))))).all():
             members[row.id] = row
+            if row.team_preset_id in preset_ids:
+                candidates[row.team_preset_id].append(row.id)
         slot_ids = {row.slot_id for row in members.values()}
-        for row in (await db.execute(select(MailTeamMember.team_slot_id, MailTeamMember.id, MailTeamMember.updated_at)
+        for row in (await db.execute(select(MailTeamMember.team_slot_id, MailTeamMember.id, MailTeamMember.updated_at,
+                                            MailTeamMember.team_preset_id)
                 .where(MailTeamMember.team_slot_id.in_(slot_ids)))).all() if slot_ids else ():
             if row.team_slot_id not in latest or (row.updated_at, row.id) > latest[row.team_slot_id][0]:
                 latest[row.team_slot_id] = ((row.updated_at, row.id), row.id)
+            team_rows[(row.team_slot_id, row.team_preset_id)] += 1
 
     def eligible(member_id, item, scope, team) -> bool:
         """The acceptance gate's rule for a verifier (github_head_acceptance_service.current_reviewer)."""
@@ -248,6 +265,12 @@ async def load_verifying_facts(db, rows, now: datetime, *, head_reviews=None) ->
         return bool(member is not None and member.team_preset_id == scope.preset_id and member.preset_id == scope.preset_id
                     and member.enabled and _role(member.role) in roles and member.slot_id != item.owner_slot_id
                     and member.slot_id != team.leader_slot_id and latest.get(member.slot_id, (None, None))[1] == member_id)
+
+    def bindable(member_id, item, scope, team) -> bool:
+        """#2153: the check watch can bind this reviewer (GithubCiWatchService._member): one member row in the slot."""
+        member = members.get(member_id)
+        return (eligible(member_id, item, scope, team) and member is not None
+                and team_rows.get((member.slot_id, scope.preset_id)) == 1)
 
     def head_reading(item, scope, team, head) -> str:
         mine = [r for r in head_reviews.get(item.id, ()) if r.dispatch_nonce == item.dispatch_nonce and r.pr_number == item.pr_number]
@@ -282,8 +305,19 @@ async def load_verifying_facts(db, rows, now: datetime, *, head_reviews=None) ->
                 readings.add("accepted" if eligible(r.reviewer_member_id, item, scope, team) else "not_current")
             elif r.review_status == "active" and r.review_verdict == "changes_required" and r.rev_status == "submitted":
                 # Only the reviewer the watch binds can dispose of it; any other reviewer's negative is not the owner's step.
-                readings.add("negative" if bound is not None and r.reviewer_member_id == bound
-                             and eligible(bound, item, scope, team) else "unclear")
+                # #2153: the row matches the current head and policy, so a reassignment is a real route. The author can
+                # withdraw once the watch binds them again, or an eligible replacement's own review supersedes it. Both
+                # routes need a reviewer the watch can bind; an ambiguous slot keeps the neutral reading.
+                if bound is not None and r.reviewer_member_id == bound and eligible(bound, item, scope, team):
+                    readings.add("negative")
+                elif bindable(r.reviewer_member_id, item, scope, team):
+                    readings.add("reviewer_changed")
+                elif not eligible(r.reviewer_member_id, item, scope, team) and any(
+                        bindable(member_id, item, scope, team) for member_id in candidates.get(scope.preset_id, ())
+                        if member_id != r.reviewer_member_id):
+                    readings.add("replaceable")
+                else:
+                    readings.add("unclear")
             else:
                 readings.add("unclear")
         return readings.pop() if len(readings) == 1 else "unclear" if readings else "none"
