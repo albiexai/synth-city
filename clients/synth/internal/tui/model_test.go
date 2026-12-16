@@ -396,3 +396,13 @@ func TestBoardShowsDeferredAndUnknownCategories(t *testing.T) {
 		t.Fatalf("a known category shows a raw line, or the state is not Deferred:\n%s", detail)
 	}
 }
+
+// Follow mode (synth watch work ID) shows the details and nothing else. This
+// golden was captured before the panes were built, and it must not change.
+func TestWatchWorkStaysDetailOnly(t *testing.T) {
+	m, s := testModel(t, 91)
+	m.width, m.height = 100, 20
+	s.detail = factory.Work{ID: 91, GitHubOwner: "team", GitHubRepo: "project", IssueNumber: 720, Title: "Build index", Category: "active", Status: "running", Team: "Core", Repository: "team/project", Session: "bound", PR: 731}
+	m.apply(m.begin()().(result), epoch)
+	assertGolden(t, "follow_detail", render(m.screen(epoch)))
+}
