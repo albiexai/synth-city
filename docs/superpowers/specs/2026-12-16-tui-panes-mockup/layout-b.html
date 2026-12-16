@@ -1,0 +1,69 @@
+<style>
+.term{background:#0f1420;color:#c9d4e3;font:12.5px/1.45 ui-monospace,"JetBrains Mono",Menlo,monospace;border-radius:8px;padding:8px;overflow:hidden;margin-bottom:18px}
+.term .bar{display:flex;justify-content:space-between;color:#62E2D6;font-weight:700;padding:2px 6px 6px}
+.term .bar span.q{color:#9BAFC3;font-weight:400}
+.term .foot{color:#9BAFC3;padding:6px 6px 0;border-top:1px solid #2a3550;margin-top:6px;white-space:nowrap;overflow:hidden}
+.term .foot b{color:#D5DCFF;background:#272C49;padding:0 4px;border-radius:3px;font-weight:600}
+.pane{border:1px solid #2f3d5a;border-radius:6px;padding:4px 8px;min-width:0;overflow:hidden}
+.pane.focus{border-color:#62E2D6;box-shadow:0 0 0 1px #62E2D6 inset}
+.pane h5{margin:0 0 4px;font-size:12px;color:#A4D4FF;display:flex;justify-content:space-between}
+.pane h5 i{font-style:normal;color:#9BAFC3;font-weight:400}
+.row{white-space:pre;overflow:hidden;text-overflow:ellipsis}
+.sel{background:#62E2D6;color:#0f1420;font-weight:700}
+.act{color:#62E2D6}.fin{color:#8FE2A8}.mut{color:#9BAFC3}.lnk{color:#F5ABEB}
+.add{color:#8FE2A8;background:#12301f}.del{color:#FF93A3;background:#3a1620}.hunk{color:#CDA4FF}
+.kv{display:grid;grid-template-columns:60px 1fr;gap:0 6px}.kv .k{color:#9BAFC3}
+.g{display:grid;gap:6px}
+</style>
+
+<h2>Layout B with a PR diff pane</h2>
+<p class="subtitle">The list stays on top. <b>D</b> shows or hides the PR pane, which appears only when the item has a PR. The bottom row shares its width among the open panes. <b>f</b> makes the focused pane, including the list, fill the whole screen, and <b>f</b> or <b>Esc</b> brings the layout back. In full screen, <b>Shift+↑/↓</b> still moves to the previous or next work item, so you can step through PRs without leaving it.</p>
+
+<h3>1. Details, issue and PR open together</h3>
+<div class="term">
+ <div class="bar"><span>SYNTH CITY · main factory · v4.6</span><span class="q">2 active · 0 need you · observed 4 s ago</span></div>
+ <div class="g" style="grid-template-rows:96px 1fr;height:340px">
+  <div class="pane"><h5>Work <i>open · 2</i></h5>
+   <div class="row sel">› #2509  PR #2510  active   B3   Supervisor Stop never completes when it ends the tmux server's last session</div>
+   <div class="row">  #2476  PR #2505  <span class="act">active</span>   B1   Record the review kind on head reviews, so a security acceptance is stored</div>
+   <div class="row">  #2507  PR #2507  <span class="fin">merged</span>   B2   S6d web Supervisor page</div>
+  </div>
+  <div class="g" style="grid-template-columns:.8fr 1fr 1.5fr">
+   <div class="pane"><h5>Details <i>d</i></h5>
+    <div class="kv"><span class="k">State</span><span class="act">verifying</span><span class="k">Owner</span><span>B3</span><span class="k">PR</span><span class="lnk">#2510</span><span class="k">Checks</span><span>4/5 pass</span><span class="k">Effort</span><span>42/240</span></div></div>
+   <div class="pane"><h5>Issue #2509 <i>i</i></h5>
+    <div class="row">Supervisor Stop never completes</div><div class="row">when it ends the tmux server's</div><div class="row">last session.</div><div class="row mut">## What happens</div><div class="row">The stale socket file is read…</div></div>
+   <div class="pane focus"><h5>PR #2510 · +86 −12 · 3 files <i>D</i></h5>
+    <div class="row mut">▸ backend/app/services/pane_hub.py      +31 −9</div>
+    <div class="row mut">  backend/tests/test_pane_hub.py         +55 −3</div>
+    <div class="row hunk">@@ -212,9 +212,14 @@ def _server_present</div>
+    <div class="row del">-    return socket_path.exists()</div>
+    <div class="row add">+    if not socket_path.exists():</div>
+    <div class="row add">+        return False</div>
+    <div class="row add">+    return _server_answers(socket_path)</div></div>
+  </div>
+ </div>
+ <div class="foot"><b>↑↓</b> item <b>Tab</b> pane <b>d</b> details <b>i</b> issue <b>D</b> PR <b>L</b> agent <b>f</b> full screen <b>, .</b> file <b>?</b> help</div>
+</div>
+
+<h3>2. The same screen after <b>f</b> on the PR pane</h3>
+<div class="term">
+ <div class="bar"><span>SYNTH CITY · main factory · v4.6</span><span class="q">2 active · 0 need you · observed 4 s ago</span></div>
+ <div class="g" style="grid-template-rows:1fr;height:340px">
+  <div class="g" style="grid-template-columns:240px 1fr">
+   <div class="pane"><h5>Files · 3</h5>
+    <div class="row sel">› pane_hub.py         +31 −9</div><div class="row">  test_pane_hub.py    +55 −3</div><div class="row">  changelog.md         +0 −0</div></div>
+   <div class="pane focus"><h5>PR #2510 · backend/app/services/pane_hub.py <i>#2509 · 1 of 2 · f restore</i></h5>
+    <div class="row hunk">@@ -212,9 +212,14 @@ def _server_present(socket_path: Path) -> bool:</div>
+    <div class="row">     """True when a tmux server answers on the socket."""</div>
+    <div class="row del">-    return socket_path.exists()</div>
+    <div class="row add">+    if not socket_path.exists():</div>
+    <div class="row add">+        return False</div>
+    <div class="row add">+    # A socket file outlives its server after the last session ends.</div>
+    <div class="row add">+    return _server_answers(socket_path)</div>
+    <div class="row hunk">@@ -301,6 +306,11 @@ async def stop_session(self, ...</div>
+    <div class="row">         await self._kill(session)</div></div>
+  </div>
+ </div>
+ <div class="foot"><b>Shift+↑↓</b> item <b>j/k</b> scroll <b>, .</b> file <b>f</b>/<b>Esc</b> restore <b>o</b> open on GitHub <b>?</b> help</div>
+</div>
