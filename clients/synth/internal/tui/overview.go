@@ -317,9 +317,13 @@ func campaignRowLines(c overviewCampaign, listStale bool, p ink, w int) []string
 	if pr.InScope != nil {
 		text = fmt.Sprintf("%d of %d done", *pr.Done, *pr.InScope)
 	}
-	line := p.apply(stateStyle(meaningRunning), clip("  "+text, w))
+	head := clip("  "+text, w)
+	line := p.apply(stateStyle(meaningRunning), head)
 	if pr.InScope != nil && *pr.InScope > 0 {
-		line += " " + bar(p, min(*pr.Done, *pr.InScope), *pr.InScope, min(20, max(4, w-len(text)-6)))
+		// The bar takes only the room the line has left, so the line never passes the width.
+		if cells := min(20, max(4, w-len(text)-6), w-ansi.StringWidth(head)-1); cells >= 1 {
+			line += " " + bar(p, min(*pr.Done, *pr.InScope), *pr.InScope, cells)
+		}
 	}
 	out = append(out, line)
 	var notes []string

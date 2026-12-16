@@ -279,8 +279,8 @@ func campaignListLines(s screen, p ink) []string {
 		progress, barCells := campaignProgressLines(c, w-2)
 		for i, line := range progress {
 			lines = append(lines, wrapText(p, "  ", line, w, quiet)...)
-			if i == 0 && barCells != nil { // the bar sits under "N of M merged"
-				lines = append(lines, "  "+bar(p, barCells.done, barCells.scope, barCells.cells))
+			if i == 0 && barCells != nil && min(barCells.cells, w-2) >= 1 { // the bar sits under "N of M merged"
+				lines = append(lines, "  "+bar(p, barCells.done, barCells.scope, min(barCells.cells, w-2)))
 			}
 		}
 		source := "No snapshot yet"

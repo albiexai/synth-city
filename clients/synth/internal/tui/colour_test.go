@@ -6,8 +6,10 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // withColour turns colour on for a test, on a dark or a light terminal. TestMain
@@ -142,6 +144,15 @@ func TestFieldAlignsAndWraps(t *testing.T) {
 	if len(narrow) != 1 || narrow[0] != "Role builder" {
 		t.Fatalf("a narrow field: %q", narrow)
 	}
+	// In the narrow fallback no line is wider than the width, at any width.
+	withColour(t, true)
+	for width := 1; width < 30; width++ {
+		for _, line := range fieldIn(ink(true), wideLabelWidth, "Started", "2026-12-01 09:30 UTC", quiet, width) {
+			if got := lipgloss.Width(line); got > width {
+				t.Fatalf("width %d: a %d-cell line %q", width, got, line)
+			}
+		}
+	}
 	// A field with no value shows nothing.
 	if got := field(ink(false), "Role", "", quiet, 40); len(got) != 0 {
 		t.Fatalf("an empty field: %q", got)
@@ -271,5 +282,39 @@ func TestHeadingLevelsDiffer(t *testing.T) {
 	title, section, item := titleStyle.Render("x"), sectionStyle.Render("x"), itemStyle.Render("x")
 	if title == section || section == item || title == item {
 		t.Fatalf("two heading levels render the same: %q %q %q", title, section, item)
+	}
+}
+
+// Bubble Tea cuts a line at the screen edge, but the render keeps its own limit.
+// Every line of the emphasis screens is within the width, at widths 1 to 60.
+func TestEmphasisLinesStayWithinTheScreen(t *testing.T) {
+	screens := colourScreens(t)
+	for _, dark := range []bool{true, false} {
+		withColour(t, dark)
+		for _, c := range screens {
+			for width := 1; width <= 60; width++ {
+				s := c.screen
+				s.Width = width
+				for _, line := range strings.Split(render(s), "\n") {
+					if got := lipgloss.Width(line); got > width {
+						t.Errorf("%s at %d columns (dark %v): a %d-cell line %q", c.name, width, dark, got, line)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestStaleAttentionIsAction(t *testing.T) {
+	const stale = "Reasons unknown · observation is stale."
+	one := teamsOneTeamScreen()
+	one.teams.details[3].summary.Attention.ValidUntil = one.Now.Add(-time.Minute) // the observation has expired
+	withColour(t, true)
+	out := render(one)
+	if !strings.Contains(ansi.Strip(out), stale) {
+		t.Fatalf("the stale line is missing or its words changed:\n%s", ansi.Strip(out))
+	}
+	if !strings.Contains(runFor(t, out, stale).sgr, fgOf(stateStyle(meaningAction))) {
+		t.Fatal("the stale line is not in the action tone")
 	}
 }

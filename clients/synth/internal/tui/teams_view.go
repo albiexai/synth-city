@@ -275,8 +275,8 @@ func teamDetailLines(s screen, p ink, d *teamDetail) []string {
 		sum := d.summary
 		add(sectionStyle, "Why it needs you")
 		for _, line := range attentionText(sum.Attention, s.Now) {
-			if line == sum.Attention.ContextNote {
-				add(stateStyle(meaningAction), line) // the controller's note on why this team needs you
+			if line == sum.Attention.ContextNote || line == attentionStale {
+				add(stateStyle(meaningAction), line) // the controller's note on why this team needs you, or an expired observation
 			} else {
 				add(quiet, line)
 			}
@@ -334,13 +334,16 @@ func teamReadFailure(what string, err error) string {
 	return what + ": " + plain(err.Error())
 }
 
+// attentionStale is the line for an observation past its validity time.
+const attentionStale = "Reasons unknown · observation is stale."
+
 // attentionText is the "Why it needs you" body. A summary past its validity
 // time is stale; one with no validity window is incomplete, never clear.
 func attentionText(a factory.AttentionPreview, now time.Time) []string {
 	if a.ValidUntil.IsZero() {
 		a = factory.AttentionPreview{}
 	} else if !now.Before(a.ValidUntil) {
-		return []string{"Reasons unknown · observation is stale."}
+		return []string{attentionStale}
 	}
 	var lines []string
 	if !a.Complete {
