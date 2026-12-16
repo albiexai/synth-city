@@ -60,8 +60,8 @@ func TestTeamsViewFiltersBoardAndCancelsSupersededRead(t *testing.T) {
 		t.Fatal("a read superseded by a row change was cached")
 	}
 	m.receiveTeamDetail(secondRead().(teamDetailResult), epoch)
-	if m.teams.details[99] == nil || !strings.Contains(m.View(), "Beta") {
-		t.Fatalf("the current team was not shown:\n%s", m.View())
+	if m.teams.details[99] == nil || !strings.Contains(m.view(), "Beta") {
+		t.Fatalf("the current team was not shown:\n%s", m.view())
 	}
 	api.page = page()
 	m.apply(m.key("enter", epoch)().(result), epoch)

@@ -5,28 +5,26 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/charmbracelet/glamour"
-	glamansi "github.com/charmbracelet/glamour/ansi"
-	"github.com/charmbracelet/glamour/styles"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/glamour/v2"
+	glamansi "charm.land/glamour/v2/ansi"
+	"charm.land/glamour/v2/styles"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/muesli/termenv"
 
 	"synth.local/client/internal/termtext"
 )
 
-func markdownProfile() termenv.Profile {
-	if _, off := os.LookupEnv("NO_COLOR"); off {
-		return termenv.Ascii
-	}
-	return lipgloss.ColorProfile()
+// noColor is whether the user asked for no colour. NO_COLOR counts when it is set, even empty.
+func noColor() bool {
+	_, off := os.LookupEnv("NO_COLOR")
+	return off
 }
 
 // Glamour parses GitHub-flavored Markdown. The reader supplies the outer margin
 // and title; the description uses its own headings, lists, tables and code blocks.
-func renderMarkdown(body string, width int, profile termenv.Profile) (string, error) {
+// With colour false the output carries no SGR at all; dark picks the light or dark palette.
+func renderMarkdown(body string, width int, colour, dark bool) (string, error) {
 	style := styles.DarkStyleConfig
-	if profile != termenv.Ascii && !lipgloss.HasDarkBackground() {
+	if colour && !dark {
 		style = styles.LightStyleConfig
 	}
 	style.Document = glamansi.StyleBlock{}
@@ -36,7 +34,7 @@ func renderMarkdown(body string, width int, profile termenv.Profile) (string, er
 	// Use one code color rather than language-specific lexers on the UI loop.
 	style.CodeBlock.Chroma, style.CodeBlock.Theme = nil, ""
 	style.CodeBlock.Color = style.Code.Color
-	r, err := glamour.NewTermRenderer(glamour.WithStyles(style), glamour.WithColorProfile(profile), glamour.WithWordWrap(width))
+	r, err := glamour.NewTermRenderer(glamour.WithStyles(style), glamour.WithWordWrap(width))
 	if err != nil {
 		return "", err
 	}
@@ -44,7 +42,7 @@ func renderMarkdown(body string, width int, profile termenv.Profile) (string, er
 	if err != nil {
 		return "", err
 	}
-	text = safeMarkdownOutput(text, profile != termenv.Ascii)
+	text = safeMarkdownOutput(text, colour)
 	return strings.Trim(text, "\n"), nil
 }
 

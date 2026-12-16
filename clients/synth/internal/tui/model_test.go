@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"synth.local/client/internal/factory"
 )
@@ -207,7 +207,7 @@ func TestCursorHistoryAndFilterInvalidateOldRequests(t *testing.T) {
 	m, s := testModel(t, 0)
 	s.page = page(row(1, "active"), row(2, "review"))
 	s.page.NextCursor = "opaque+/=cursor"
-	m.apply(m.Init()().(result), epoch)
+	m.apply(m.begin()().(result), epoch)
 	m.key("j", epoch)
 	old := m.start(board)().(result)
 	oldCtx := s.lastCtx
@@ -302,7 +302,7 @@ func TestFreezeDiscardsInflightResultAndAllowsOneManualRead(t *testing.T) {
 func TestFollowPollsOnlyRequestedIDAndKeepsLastGoodOnFailure(t *testing.T) {
 	m, s := testModel(t, 51)
 	s.detail = row(51, "active")
-	m.apply(m.Init()().(result), epoch)
+	m.apply(m.begin()().(result), epoch)
 	m.key("esc", epoch)
 	m.key("c", epoch)
 	s.detail.Category = "attention"
@@ -335,7 +335,7 @@ func TestWakeStartsOnlyDueResourcesAndQuitCancelsReads(t *testing.T) {
 	fetch := m.start(item)
 	fetch()
 	ctx := s.lastCtx
-	_, quit := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	_, quit := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	if ctx.Err() != context.Canceled || quit == nil {
 		t.Fatal("quit left an in-flight read")
 	}

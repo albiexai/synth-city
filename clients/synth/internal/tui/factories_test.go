@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"synth.local/client/internal/factory"
 )
@@ -19,22 +19,22 @@ func TestFactoriesGolden(t *testing.T) {
 	south := factory.KnownFactory{Origin: "http://127.0.0.1:8080", Name: "127.0.0.1"}
 	p := NewFactoryPicker(t.Context(), nil)
 	p.width = 64
-	assertGolden(t, "factories_empty", p.View())
+	assertGolden(t, "factories_empty", p.view())
 	p.rows = []factory.KnownFactory{north, south}
 	p.index = 1
 	p.input = south.Origin
 	p.target = south
 	for _, mode := range []string{"", "input", "checking", "add", "remove", "old", "removing", "warning"} {
 		p.mode = mode
-		assertGolden(t, "factories_"+mode+"view", p.View())
+		assertGolden(t, "factories_"+mode+"view", p.view())
 	}
 	p.mode = "add"
 	p.previous = &north
-	assertGolden(t, "factories_move", p.View())
+	assertGolden(t, "factories_move", p.view())
 	p.target = north
 	for _, mode := range []string{"remove", "old"} {
 		p.mode = mode
-		assertGolden(t, "factories_"+mode+"_signed_in", p.View())
+		assertGolden(t, "factories_"+mode+"_signed_in", p.view())
 		p.width, p.height = 52, 6 // Only the sign-out explanation wraps.
 		if p.fits() {
 			t.Fatal("allowed confirmation with an incomplete prompt")
@@ -58,16 +58,16 @@ func TestFactoryPickerConfirmsAndOffersRemoval(t *testing.T) {
 	a, b := server(), server()
 	p := NewFactoryPicker(t.Context(), nil)
 	key := func(k string) {
-		if _, cmd := p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}); cmd != nil {
+		if _, cmd := p.Update(tea.KeyPressMsg{Code: []rune(k)[0], Text: k}); cmd != nil {
 			p.Update(cmd())
 		}
 	}
-	enter := func() tea.Cmd { _, cmd := p.Update(tea.KeyMsg{Type: tea.KeyEnter}); return cmd }
+	enter := func() tea.Cmd { _, cmd := p.Update(tea.KeyPressMsg{Code: tea.KeyEnter}); return cmd }
 	add := func(raw string) {
 		key("a")
 		key(raw)
 		p.Update(enter()())
-		if !strings.Contains(p.View(), raw) {
+		if !strings.Contains(p.view(), raw) {
 			t.Fatal("missing full origin")
 		}
 	}
@@ -86,7 +86,7 @@ func TestFactoryPickerConfirmsAndOffersRemoval(t *testing.T) {
 	}
 	p.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	key("y")
-	if !strings.Contains(p.View(), a.URL) || len(p.rows) != 2 {
+	if !strings.Contains(p.view(), a.URL) || len(p.rows) != 2 {
 		t.Fatal("did not offer old address removal")
 	}
 	key("n")
@@ -125,25 +125,25 @@ func TestPickerWarnsAfterLocalRemovalWhenSignOutFails(t *testing.T) {
 			p := NewFactoryPicker(t.Context(), nil)
 			p.reload(nil)
 			p.target, p.mode = p.rows[0], tc.mode
-			yes := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")}
-			output := p.View()
+			yes := tea.KeyPressMsg{Code: 'y', Text: "y"}
+			output := p.view()
 			_, cmd := p.Update(yes)
-			output += p.View()
+			output += p.view()
 			if _, duplicate := p.Update(yes); duplicate != nil || cmd == nil {
 				t.Fatal("expected one removal")
 			}
 			p.Update(cmd())
-			output += p.View()
+			output += p.view()
 			if _, ok, err := store.Load(row.Origin); ok || err != nil || len(p.rows) != 0 {
 				t.Fatal("local removal failed")
 			}
 			p.Update(tea.WindowSizeMsg{Width: 20, Height: 6})
-			warning := p.View()
+			warning := p.view()
 			if strings.Contains(output+warning, session) || strings.Count(warning, "\n") >= 6 ||
 				!strings.Contains(strings.Join(strings.Fields(warning), " "), "The controller session stays valid until it expires.") {
 				t.Fatal("missing, clipped or unsafe warning")
 			}
-			p.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			p.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 			if p.mode != "" {
 				t.Error("did not return to the list")
 			}
@@ -156,9 +156,9 @@ func TestCancelledFactoryCheckCannotConfirmLater(t *testing.T) {
 	p := NewFactoryPicker(context.Background(), nil)
 	p.check(false)
 	old := p.checking
-	p.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	p.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	p.Update(factoryChecked{ctx: old, entry: factory.KnownFactory{Origin: "https://old.example:443"}})
-	if old.Err() == nil || p.mode != "" || strings.Contains(p.View(), "old.example") {
+	if old.Err() == nil || p.mode != "" || strings.Contains(p.view(), "old.example") {
 		t.Fatal("stale confirmation")
 	}
 }
