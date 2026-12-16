@@ -1,0 +1,113 @@
+import random
+
+import pytest
+
+from app.services.supervisor_sessions.pane_input import ALLOWED_KEYS, SEQUENCES, InputBatch, InputDecoder
+
+
+@pytest.mark.parametrize(("sequence", "name"), SEQUENCES.items())
+def test_allowlisted_sequence_at_every_frame_boundary(sequence, name):
+    for boundary in range(len(sequence) + 1):
+        decoder = InputDecoder()
+        assert decoder.feed(sequence[:boundary]) + decoder.feed(sequence[boundary:]) == [("key", name)]
+        assert decoder.flush() == []
+
+
+@pytest.mark.parametrize("character", ["é", "界", "🦊"])
+def test_split_utf8_at_every_frame_boundary(character):
+    encoded = character.encode()
+    for boundary in range(1, len(encoded)):
+        decoder = InputDecoder()
+        assert decoder.feed(encoded[:boundary]) == []
+        assert decoder.feed(encoded[boundary:]) == [("text", character)]
+
+
+@pytest.mark.parametrize("partial", [b"\x1b[", b"\x1b[5", b"\x1b]unfinished", b"\xf0\x9f"])
+def test_flush_discards_other_incomplete_input(partial):
+    decoder = InputDecoder()
+    assert decoder.feed(partial) == decoder.flush() == []
+    assert decoder.feed(b"next") == [("text", "next")]
+
+
+def test_lone_escape_flushes_once():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b") == []
+    assert decoder.flush() == [("key", "Escape")]
+    assert decoder.flush() == []
+
+
+@pytest.mark.parametrize("introducer", [b"P", b"X", b"^", b"_"])
+def test_non_osc_string_consumes_internal_bell(introducer):
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b" + introducer + b"hidden\x07") == []
+    assert decoder.feed(b"hidden\x1b") == []
+    assert decoder.feed(b"\\visible") == [("text", "visible")]
+
+
+@pytest.mark.parametrize("terminator", [b"\x07", b"\x1b\\"])
+def test_split_osc_drops_the_entire_string(terminator):
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b]") == []
+    assert decoder.feed(b"hidden") == []
+    assert decoder.feed(terminator + b"visible") == [("text", "visible")]
+
+
+def test_overlong_control_string_discards_until_its_terminator():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b]" + b"x" * 4097) == []
+    assert decoder.feed(b"hidden\x1b") == []
+    assert decoder.feed(b"\\visible") == [("text", "visible")]
+
+
+def test_mouse_report_drops_all_three_payload_bytes_when_split():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b[M!") == []
+    assert decoder.feed(b"\x1b") == []
+    assert decoder.feed(b"~visible") == [("text", "visible")]
+
+
+def test_controls_and_malformed_utf8_preserve_following_text():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x00\x1c\x1d\x1e\x1f\xff\xf0") == []
+    assert decoder.feed(b"ok\x03\r\t\x7f") == [
+        ("text", "ok"), ("key", "C-c"), ("key", "Enter"), ("key", "Tab"), ("key", "BSpace"),
+    ]
+
+
+def test_seeded_input_outputs_printable_characters_or_allowlisted_keys():
+    rng = random.Random(2375)
+    decoder = InputDecoder()
+    for _ in range(10_000):
+        data = rng.randbytes(rng.randrange(64))
+        boundary = rng.randrange(len(data) + 1)
+        items = decoder.feed(data[:boundary]) + decoder.feed(data[boundary:]) + decoder.flush()
+        for kind, value in items:
+            assert value in ALLOWED_KEYS if kind == "key" else kind == "text" and value.isprintable()
+
+
+def test_batch_coalesces_adjacent_text_and_keeps_keys_in_order():
+    batch = InputBatch()
+    assert batch.feed(b"a", now=0) == ([], None)
+    assert batch.feed(b"b\x1b[A", now=0.004) == ([], None)
+    assert batch.feed(b"c", now=0.007) == ([], None)
+    assert batch.next_flush_at == 0.008
+    assert batch.flush(now=0.008) == [("text", "ab"), ("key", "Up"), ("text", "c")]
+    assert batch.next_flush_at is None
+
+
+def test_idle_escape_flushes_after_input_deadline():
+    batch = InputBatch()
+    assert batch.feed(b"\x1b", now=0) == ([], None)
+    assert batch.next_flush_at == 0.050
+    assert batch.flush(now=0.049) == []
+    assert batch.flush(now=0.060) == [("key", "Escape")]
+
+
+def test_rate_limit_is_per_writer_and_renews_a_second_after_input():
+    first, second = InputBatch(), InputBatch()
+    assert first.feed(b"a" * 65_536, now=0) == ([], None)
+    assert first.feed(b"b", now=0.001) == ([], {"type": "input_limited"})
+    assert second.feed(b"b", now=0.001) == ([], None)
+    assert first.flush(now=0.008) == [("text", "a" * 65_536)]
+    assert first.feed(b"c", now=0.999) == ([], {"type": "input_limited"})
+    assert first.feed(b"d", now=1.0) == ([], None)
