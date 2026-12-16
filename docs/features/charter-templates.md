@@ -73,6 +73,8 @@ A template has six placeholders. A value is filled in only when its source state
 
 Repository operators can set `max_plan_estimate_minutes` from 15 minutes up to `max_item_effort_minutes` via the scope settings API (`PATCH /api/v1/agent-teams/github-scopes/{scope_id}`; this field is not currently exposed in the **Review hold and effort limit** UI dialog). Sending `null` restores the inherited limit, and the scope's settings history records changes. Existing charter text stays editable.
 
+A saved repository's settings page shows the templates read-only in its **Charter templates** section. It shows the plan limit the templates use for that scope, and each role's template filled in with the scope's saved values. Values set per slot, such as area labels and the team Supervisor, stay as `{{name}}` there. The section follows the scope's current settings.
+
 ## Edit and append
 
 Every charter stays editable. A template never replaces a charter that has text. It adds the template below the existing text.

@@ -38,6 +38,28 @@ test('@active a repository page shows no Work table copy and no scope number in 
   await expect(page.locator('main a[href^="/work?"]').first()).toBeVisible()
 })
 
+// #1420: a saved repository shows the charter templates with its own current plan limit, and follows a change.
+test('@active a saved repository shows its charter templates with the current plan limit', async ({ page }) => {
+  let limit = 45
+  await page.route('**/api/v1/agent-teams/presets/*/github-scopes', async route => {
+    const response = await route.fetch()
+    const body = await response.json() as { scopes: Array<{ id: number, max_plan_estimate_minutes?: number | null }> }
+    body.scopes = body.scopes.map(scope => scope.id === 1 ? { ...scope, max_plan_estimate_minutes: limit } : scope)
+    await route.fulfill({ response, json: body })
+  })
+
+  for (const minutes of [45, 30]) {
+    limit = minutes
+    await page.goto('/repositories/1')
+    const templates = page.getByRole('region', { name: 'Charter templates' })
+    await expect(templates).toContainText(`Plan limit in the templates${minutes} minutes`)
+    await templates.getByText('Leader template').click()
+    await expect(templates.getByLabel('Leader charter template')).toContainText(`${minutes} active minutes`)
+    await expect(templates.getByLabel('Leader charter template')).not.toContainText('60 active minutes')
+    await expect(templates.getByRole('button')).toHaveCount(0)
+  }
+})
+
 test('@active Teams links to scoped workspace states and wait reasons at desktop and 390 px', async ({ page }) => {
   const longPath = '/fixture/' + 'long-worktree-path-'.repeat(12)
   await page.route('**/api/v1/agent-teams/github-scopes/1/workspaces/readiness', async route => {
