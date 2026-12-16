@@ -273,7 +273,7 @@ async def test_wake_route_requires_identity_and_inbox_work(client, db, monkeypat
     )
     agent_force = await client.post(endpoint, headers=headers, json={"force": True, "reason": "maintenance"})
 
-    assert (anonymous.status_code, anonymous.json()["detail"]) == (401, "operator_token_required")
+    assert (anonymous.status_code, anonymous.json()["detail"]) == (401, "wake_auth_required")
     assert invalid_session.status_code == 401
     assert invalid_operator.status_code == 401
     assert (cross_member.status_code, cross_member.json()["detail"]) == (403, "wake_member_forbidden")
@@ -283,7 +283,7 @@ async def test_wake_route_requires_identity_and_inbox_work(client, db, monkeypat
     attempts = (await db.execute(select(MailWakeAttempt))).scalars().all()
     assert len(attempts) == 7
     assert {attempt.failure_code for attempt in attempts} == {
-        "operator_token_required", "session_token_invalid", "operator_token_invalid",
+        "wake_auth_required", "session_token_invalid", "operator_token_invalid",
         "wake_member_forbidden", "inbox_empty", "wake_force_reason_required",
         "wake_force_operator_only",
     }
@@ -575,7 +575,7 @@ _MAILS = {"no mail": {}, "mail": {"X-Synth-City-Session-Token": _WAKE_MAIL},
 _APP_WIDE_KEY_REFUSAL = (401, "operator_token_invalid", None)
 # (key, web session, Mail) -> (status, code, recorded actor_type). Sign-in is on; the member is in the Director's team.
 _WAKE_MATRIX = {
-    ("no key", "no web", "no mail"): (401, "signin_required", "anonymous"),
+    ("no key", "no web", "no mail"): (401, "wake_auth_required", "anonymous"),
     ("no key", "web", "no mail"): (200, None, "director"),
     ("no key", "bad web", "no mail"): (401, "user_session_invalid", "director_unverified"),
     ("key", "no web", "no mail"): (200, None, "operator"),
@@ -587,18 +587,18 @@ _WAKE_MATRIX = {
     ("no key", "no web", "mail"): (200, None, "session"),
     ("no key", "web", "mail"): (403, "director_action_not_via_mail", "session_unverified"),
     ("no key", "bad web", "mail"): (403, "director_action_not_via_mail", "session_unverified"),
-    ("key", "no web", "mail"): (400, "wake_principal_ambiguous", "session"),
-    ("key", "web", "mail"): (403, "director_action_not_via_mail", "ambiguous"),
-    ("key", "bad web", "mail"): (403, "director_action_not_via_mail", "ambiguous"),
+    ("key", "no web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("key", "web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("key", "bad web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
     ("wrong key", "no web", "mail"): _APP_WIDE_KEY_REFUSAL,
     ("wrong key", "web", "mail"): _APP_WIDE_KEY_REFUSAL,
     ("wrong key", "bad web", "mail"): _APP_WIDE_KEY_REFUSAL,
     ("no key", "no web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
     ("no key", "web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
     ("no key", "bad web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
-    ("key", "no web", "bad mail"): (401, "session_token_invalid", "ambiguous"),
-    ("key", "web", "bad mail"): (401, "session_token_invalid", "ambiguous"),
-    ("key", "bad web", "bad mail"): (401, "session_token_invalid", "ambiguous"),
+    ("key", "no web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("key", "web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("key", "bad web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
     ("wrong key", "no web", "bad mail"): _APP_WIDE_KEY_REFUSAL,
     ("wrong key", "web", "bad mail"): _APP_WIDE_KEY_REFUSAL,
     ("wrong key", "bad web", "bad mail"): _APP_WIDE_KEY_REFUSAL,
@@ -663,26 +663,47 @@ async def test_wake_route_admits_only_directors_of_the_members_team(client, db, 
     assert len(world.sent) == 2
 
 
+# Sign-in off: every combination keeps the base outcome and wake-row attribution (V2 review 1236 B1).
+_SIGNIN_OFF_MATRIX = {
+    ("no key", "no web", "no mail"): (401, "wake_auth_required", "anonymous"),
+    ("no key", "web", "no mail"): (401, "wake_auth_required", "anonymous"),
+    ("key", "no web", "no mail"): (200, None, "operator"),
+    ("key", "web", "no mail"): (200, None, "operator"),
+    ("wrong key", "no web", "no mail"): (401, "operator_token_invalid", "operator_unverified"),
+    ("no key", "no web", "mail"): (200, None, "session"),
+    ("key", "no web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("wrong key", "no web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("no key", "no web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
+    ("key", "no web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("wrong key", "no web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+}
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_wake_route_without_signin_keeps_the_key_and_mail_paths(client, db, monkeypatch):
+@pytest.mark.parametrize("cell", list(_SIGNIN_OFF_MATRIX), ids=" / ".join)
+async def test_wake_route_without_signin_keeps_every_base_outcome(client, db, monkeypatch, cell):
+    world = await _director_wake_world(db, monkeypatch, signin=False)
+    key, web, mail = cell
+    headers = {**_KEYS[key], **_MAILS[mail], **(world.users["director"] if web == "web" else {})}
+    response = await client.post(f"/api/v1/agent-mail/members/{world.member.id}/queue-inbox-check", headers=headers)
+    status, code, actor_type = _SIGNIN_OFF_MATRIX[cell]
+    assert _wake_refusal(response) == (status, code)
+    source = {"operator": "manual_operator", "operator_unverified": "manual_operator", "session": "manual_session",
+              "session_unverified": "manual_session", "ambiguous": "manual_ambiguous",
+              "anonymous": "manual_anonymous"}[actor_type]
+    assert await _wake_rows(db) == [(actor_type, source, "delivered" if status == 200 else "refused", code)]
+    assert len(world.sent) == (2 if status == 200 else 0)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_wake_route_without_signin_keeps_the_key_force(client, db, monkeypatch):
     world = await _director_wake_world(db, monkeypatch, signin=False)
     endpoint = f"/api/v1/agent-mail/members/{world.member.id}/queue-inbox-check"
-
-    anonymous = await client.post(endpoint)
-    web_only = await client.post(endpoint, headers=world.users["director"])
-    mail = await client.post(endpoint, headers=_MAILS["mail"])
-    key = await client.post(endpoint, headers=_KEYS["key"], json={"force": True, "reason": "operator_maintenance"})
-
-    assert _wake_refusal(anonymous) == (401, "operator_token_required")
-    assert _wake_refusal(web_only) == (401, "operator_token_required")
-    assert (_wake_refusal(mail), _wake_refusal(key)) == ((200, None), (200, None))
-    assert await _wake_rows(db) == [
-        ("anonymous", "manual_anonymous", "refused", "operator_token_required"),
-        ("director_unverified", "manual_director", "refused", "operator_token_required"),
-        ("session", "manual_session", "delivered", None),
-        ("operator", "manual_operator", "delivered", None),
-    ]
+    mail_force = await client.post(endpoint, headers=_MAILS["mail"], json={"force": True, "reason": "maintenance"})
+    key_force = await client.post(endpoint, headers=_KEYS["key"], json={"force": True, "reason": "operator_maintenance"})
+    assert (_wake_refusal(mail_force), _wake_refusal(key_force)) == ((403, "wake_force_operator_only"), (200, None))
 
 
 @pytest.mark.invariant

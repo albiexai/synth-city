@@ -474,6 +474,8 @@ async def _table_authority(request: HTTPConnection, db: AsyncSession) -> "Princi
     if authority.inline or authority.holder in {"agent", "open"}:
         return None
     try:
+        if authority.refusal_audit == "mail_wake":
+            _wake_precheck(request)
         identity = await _authorize_user_route(request, db, authority)
     except HTTPException as exc:
         if authority.refusal_audit == "mail_wake":
@@ -481,6 +483,16 @@ async def _table_authority(request: HTTPConnection, db: AsyncSession) -> "Princi
         raise
     request.state.route_authority_identity = identity
     return identity
+
+
+def _wake_precheck(request: Request) -> None:
+    """Keep the wake route's own first refusals, which come before any credential is checked (#2262)."""
+    headers = request.headers
+    mail, key = "x-synth-city-session-token" in headers, "x-synth-city-operator-token" in headers
+    if mail and key:
+        raise HTTPException(status_code=400, detail="wake_principal_ambiguous")
+    if not mail and not key and not (signin_enabled() and USER_SESSION_HEADER in headers):
+        raise HTTPException(status_code=401, detail="wake_auth_required")
 
 
 async def _record_wake_refusal(request: Request, db: AsyncSession, exc: HTTPException) -> None:
@@ -497,7 +509,7 @@ async def _record_wake_refusal(request: Request, db: AsyncSession, exc: HTTPExce
         actor_type, source = "session_unverified", "manual_session"
     elif key:
         actor_type, source = "operator_unverified", "manual_operator"
-    elif USER_SESSION_HEADER in headers:
+    elif signin_enabled() and USER_SESSION_HEADER in headers:
         actor_type, source = "director_unverified", "manual_director"
     else:
         actor_type, source = "anonymous", "manual_anonymous"

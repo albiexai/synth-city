@@ -1091,10 +1091,10 @@ async def queue_inbox_check(
     member_id: int,
     request: Request,
     body: MailWakeRequest = Body(default_factory=MailWakeRequest),
-    x_synth_city_operator_token: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
     # The table guard admits the member's own Mail session, a Director of the member's team, or the key (#2262).
+    # It has already refused a Mail token sent with a key, and a request with no credential.
     identity = route_authority_identity(request)
     actor_session_id = None
     if isinstance(identity, MailAgentSession):
@@ -1107,11 +1107,8 @@ async def queue_inbox_check(
     else:
         raise HTTPException(status_code=500, detail="Route authority is not configured")
     try:
-        if actor_type == "session":
-            if x_synth_city_operator_token is not None:
-                raise HTTPException(status_code=400, detail="wake_principal_ambiguous")
-            if identity.member_id != member_id:
-                raise HTTPException(status_code=403, detail="wake_member_forbidden")
+        if actor_type == "session" and identity.member_id != member_id:
+            raise HTTPException(status_code=403, detail="wake_member_forbidden")
         if body.force and actor_type != "operator":
             raise HTTPException(status_code=403, detail="wake_force_operator_only")
         if body.force and not body.reason:
