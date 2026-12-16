@@ -1,20 +1,20 @@
 SYNTH CITY
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-All work · updated (s)  ─────────────────────────────────────────────── ┃ Details #91 · focused
-  WORK  GITHUB  STATE      TITLE                                        ┃ Build index
-· #91   #720    review     Build index                                  ┃ GitHub      team/project#720
-                                                                        ┃ PR          #731
-                                                                        ┃             https://github.com/team/project/pull/731
-                                                                        ┃ State       review
-                                                                        ┃ Waiting     The PR base SHA could not be read. The
-                                                                        ┃             controller will recheck on its next poll.
-                                                                        ┃ Actor       controller
-                                                                        ┃ Status      running
-                                                                        ┃ Team        Core
-                                                                        ┃ Repo        team/project
-Observed changes   v hide  ───────────────────────────────────────────────────────────────────────────────────────────────────────
-No changes observed yet.
-
-
+┏ ▶ Work ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃All work · updated (s)  ────────────────────────────────────────────────────────────────────────────────────────────────────────┃
+┃> #91   GH#720  review     Build index                                                                                          ┃
+┃                                                                                                                                ┃
+┃                                                                                                                                ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+╭ Details · work #91  d ─────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│Build index                                                                                                                     │
+│GitHub      team/project#720                                                                                                    │
+│PR          #731 https://github.com/team/project/pull/731                                                                       │
+│State       review                                                                                                              │
+│Waiting     The PR base SHA could not be read. The controller will recheck on its next poll.                                    │
+│Actor       controller                                                                                                          │
+│Status      running                                                                                                             │
+│Team        Core                                                                                                                │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-d hide  i issue  m agents  v hide changes  p campaigns  Esc back  j/k scroll  o browser  y copy URL  P open PR  ? help  q quit
+d hide details  n needs you  i issue  / find  m agents  S Supervisor  v hide changes  p campaigns  o browser  ? help  q quit
