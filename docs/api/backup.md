@@ -115,6 +115,7 @@ POST /api/v1/backup/{backup_id}/install-dependencies
 Restore files from unverified archives with `install_dependencies: false` and call this endpoint separately. If confirmation is required, the response has `success: false` and `confirmation_required` listing each selected skill and package manager or plugin. After the operator confirms, send the same installation request with `confirmation_token` from that response. Each confirmation applies only to its own restore or install operation.
 
 The install endpoint also requires confirmation when the selected skill folder's regular files differ from those in the verified archive. The service rechecks the reviewed file inventory before launching each selected package manager.
+If npm finishes and updates its lockfile or dependency directory, pip can proceed with the reviewed index requirements from a private directory. Changes to other inputs or requirements that need local files require another review.
 
 ### Delete
 

@@ -10,12 +10,15 @@ import secrets
 import shlex
 import stat
 import subprocess
+import tempfile
 import zipfile
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 from uuid import uuid4
 
+from packaging.requirements import InvalidRequirement, Requirement
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -63,6 +66,7 @@ from app.services.providers.codex_cli import get_codex_home
 _PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._/-]{0,199}$")
 _CONFIRMATION_KEY = secrets.token_bytes(32)
 _SKILL_PACKAGE_FILES = {"npm": "package.json", "pip": "requirements.txt"}
+_NPM_OUTPUTS = {"node_modules": stat.S_ISDIR, "package-lock.json": stat.S_ISREG}
 
 
 def _plugin_install_argv(command: str) -> Optional[List[str]]:
@@ -337,7 +341,7 @@ def _open_regular_file(parent_fd: int, name: str) -> BinaryIO:
         raise
 
 
-def _skill_inventory(skill_path: Path) -> Dict[str, str]:
+def _skill_inventory(skill_path: Path, *, after_npm: bool = False) -> Dict[str, str]:
     """Hash the files in the exact directory the installer will use."""
     inventory = {}
     pending = {Path(".")}
@@ -353,6 +357,16 @@ def _skill_inventory(skill_path: Path) -> Dict[str, str]:
             relative = Path(directory)
             pending.remove(relative)
             current = os.fstat(fd)
+            if after_npm and relative == Path("."):
+                for name, expected_type in _NPM_OUTPUTS.items():
+                    try:
+                        mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                    except FileNotFoundError:
+                        continue
+                    if not expected_type(mode):
+                        raise ValueError("An npm output is not the expected file type")
+                children[:] = [child for child in children if child not in _NPM_OUTPUTS]
+                names = [name for name in names if name not in _NPM_OUTPUTS]
             pending.update(relative / child for child in children)
             for name in names:
                 with _open_regular_file(fd, name) as file:
@@ -373,6 +387,32 @@ def _skill_inventory(skill_path: Path) -> Dict[str, str]:
 
 def _inventory_digest(inventory: Dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+
+
+def _standalone_pip_requirements(skill_path: Path, reviewed_digest: str) -> bytes:
+    """Return reviewed index requirements that can run outside the skill directory."""
+    root = RestoreRoot(skill_path, from_request=True)
+    try:
+        with root.open_regular(Path("requirements.txt")) as file:
+            data = file.read()
+    finally:
+        root.close()
+    if hashlib.sha256(data).hexdigest() != reviewed_digest:
+        raise ValueError("The pip requirements changed during review")
+
+    requirements = []
+    try:
+        for line in data.decode("utf-8-sig").split("\n"):
+            requirement = re.split(r"\s+#", line.strip(), maxsplit=1)[0].strip()
+            if not requirement or requirement.startswith("#"):
+                continue
+            parsed = Requirement(requirement)
+            if "\\" in requirement or "${" in requirement or parsed.url is not None:
+                raise ValueError("Expected index requirements")
+            requirements.append(str(parsed))
+    except (InvalidRequirement, UnicodeError) as exc:
+        raise ValueError("The pip inputs depend on files outside the reviewed requirements") from exc
+    return "".join(f"{requirement}\n" for requirement in requirements).encode()
 
 
 def _confirmation(
@@ -1372,40 +1412,60 @@ class BackupService:
 
         return len(issues) == 0, issues
 
-    def _install_skill_dependencies(self, skill_path: Path, managers: Dict[str, str]) -> Tuple[bool, str]:
+    def _install_skill_dependencies(self, skill_path: Path, managers: Dict[str, Dict[str, str]]) -> Tuple[bool, str]:
         """
         Install dependencies for a skill.
 
         Args:
             skill_path: Path to skill directory
-            managers: Package managers and the reviewed digest of the skill inventory
+            managers: Selected package managers and their reviewed file inventory
 
         Returns:
             Tuple of (success, log output)
         """
         logs = []
         success = True
+        npm_completed = False
 
         commands = {"npm": ["npm", "install"], "pip": ["pip", "install", "-r", "requirements.txt"]}
-        for kind, reviewed_digest in managers.items():
+        for kind, reviewed in managers.items():
             argv = commands[kind]
             try:
-                if _inventory_digest(_skill_inventory(skill_path)) != reviewed_digest:
-                    logs.append(f"The dependency inputs for {skill_path.name} changed. Review them again.")
-                    success = False
-                    continue
-                result = subprocess.run(
-                    argv,
-                    cwd=str(skill_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
+                with ExitStack() as stack:
+                    cwd = skill_path
+                    try:
+                        current = _skill_inventory(skill_path)
+                    except (OSError, ValueError, RecursionError):
+                        if kind != "pip" or not npm_completed:
+                            raise
+                        current = None
+                    if current != reviewed:
+                        if kind != "pip" or not npm_completed:
+                            raise ValueError("The dependency inputs changed. Review them again.")
+                        approved_inputs = {
+                            name: digest for name, digest in reviewed.items()
+                            if name.split("/", 1)[0] not in _NPM_OUTPUTS
+                        }
+                        if _skill_inventory(skill_path, after_npm=True) != approved_inputs:
+                            raise ValueError("The dependency inputs changed. Review them again.")
+                        # The changed npm outputs are not part of this pip run's working directory.
+                        requirements = _standalone_pip_requirements(skill_path, reviewed["requirements.txt"])
+                        cwd = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="synth-city-pip-")))
+                        (cwd / "requirements.txt").write_bytes(requirements)
+                    result = subprocess.run(
+                        argv,
+                        cwd=str(cwd),
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
                 logs.append(f"{kind} install in {skill_path.name}:")
                 logs.append(result.stdout)
                 if result.returncode != 0:
                     logs.append(f"Error: {result.stderr}")
                     success = False
+                elif kind == "npm":
+                    npm_completed = True
             except Exception as e:
                 logs.append(f"{kind} install failed: {e}")
                 success = False
@@ -1819,7 +1879,7 @@ class BackupService:
                     continue
                 reviewed_digest = _inventory_digest(inventory)
                 managers = {
-                    kind: reviewed_digest
+                    kind: inventory
                     for kind, selected in (("npm", request.install_npm), ("pip", request.install_pip))
                     if selected and _SKILL_PACKAGE_FILES[kind] in inventory
                 }

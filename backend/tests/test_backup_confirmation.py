@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import zipfile
 from pathlib import Path
@@ -194,20 +195,146 @@ async def test_install_rechecks_skill_files_before_each_launch(restore_workspace
     assert [call.args[0] for call in run.call_args_list] == [["npm", "install"]]
 
 
+@pytest.mark.parametrize("npm_output", ["ordinary", "local-pip-input", "unsafe-output", "failed-install"])
 @pytest.mark.asyncio
-async def test_install_refuses_unreviewable_linked_skill_inputs(restore_workspace, tmp_path):
+async def test_combined_install_only_allows_safe_npm_outputs(restore_workspace, tmp_path, npm_output):
     home, service, run, _ = restore_workspace
     skill = home / ".claude/skills/example-skill"
     skill.mkdir(parents=True)
     (skill / "package.json").write_text("{}")
-    outside = tmp_path / "outside.txt"
-    outside.write_text("fixture")
-    (skill / "linked.txt").symlink_to(outside)
+    (skill / "sources.txt").write_text("fixture-index>=1\n")
+    requirements = "-r sources.txt\n" if npm_output == "local-pip-input" else "fixture-index>=1\n"
+    (skill / "requirements.txt").write_text(requirements)
+    register_backup(service, tmp_path / "copied.zip", {}, {"skills": [{"name": "example-skill", "path": str(skill)}]})
+    request = DependencyInstallRequest()
+    preview = await service.install_dependencies(1, request)
+    request.confirmation_token = preview.confirmation_required.token
+    pip_working_directories = []
+
+    def install(argv, **kwargs):
+        cwd = Path(kwargs["cwd"])
+        if argv[0] == "npm":
+            assert cwd == skill
+            (skill / "package-lock.json").write_text("{}")
+            if npm_output == "unsafe-output":
+                (skill / "node_modules").symlink_to(tmp_path, target_is_directory=True)
+            else:
+                (skill / "node_modules").mkdir()
+                (skill / "node_modules/fixture.txt").write_text("npm output")
+                (skill / "node_modules/.bin").mkdir()
+                (skill / "node_modules/.bin/fixture").symlink_to("../fixture.txt")
+            if npm_output == "failed-install":
+                return SimpleNamespace(returncode=1, stdout="", stderr="fixture failure")
+        else:
+            pip_working_directories.append(cwd)
+            assert cwd != skill
+            assert (cwd / "requirements.txt").read_text() == requirements
+            assert not (cwd / "node_modules").exists() and not (cwd / "package-lock.json").exists()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    run.side_effect = install
+    result = await service.install_dependencies(1, request)
+    if npm_output == "ordinary":
+        assert result.success
+        assert [call.args[0][0] for call in run.call_args_list] == ["npm", "pip"]
+        assert len(pip_working_directories) == 1 and not pip_working_directories[0].exists()
+    else:
+        assert not result.success and not pip_working_directories
+        assert [call.args[0][0] for call in run.call_args_list] == ["npm"]
+
+
+@pytest.mark.asyncio
+async def test_install_refuses_skill_changes_before_the_first_launch(restore_workspace, tmp_path, monkeypatch):
+    home, service, run, _ = restore_workspace
+    skill = home / ".claude/skills/example-skill"
+    skill.mkdir(parents=True)
+    (skill / "package.json").write_text("{}")
+    (skill / "requirements.txt").write_text("# fixture\n")
+    register_backup(service, tmp_path / "copied.zip", {}, {"skills": [{"name": "example-skill", "path": str(skill)}]})
+    request = DependencyInstallRequest()
+    preview = await service.install_dependencies(1, request)
+    request.confirmation_token = preview.confirmation_required.token
+    original = service._install_skill_dependencies
+
+    def changed(skill_path, managers):
+        (skill / "package-lock.json").write_text("{}")
+        return original(skill_path, managers)
+
+    monkeypatch.setattr(service, "_install_skill_dependencies", changed)
+    result = await service.install_dependencies(1, request)
+    assert not result.success and "changed" in result.logs
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["file-link", "directory-link", "fifo"])
+@pytest.mark.asyncio
+async def test_install_refuses_unreviewable_skill_inputs(restore_workspace, tmp_path, kind):
+    home, service, run, _ = restore_workspace
+    skill = home / ".claude/skills/example-skill"
+    skill.mkdir(parents=True)
+    (skill / "package.json").write_text("{}")
+    if kind == "fifo":
+        os.mkfifo(skill / "fixture")
+    elif kind == "directory-link":
+        outside = tmp_path / "other-directory"
+        outside.mkdir()
+        (skill / "fixture").symlink_to(outside, target_is_directory=True)
+    else:
+        outside = tmp_path / "other-file.txt"
+        outside.write_text("fixture")
+        (skill / "fixture").symlink_to(outside)
     register_backup(service, tmp_path / "copied.zip", {}, {"skills": [{"name": "example-skill", "path": str(skill)}]})
 
     result = await service.install_dependencies(1, DependencyInstallRequest())
     assert not result.success and not result.confirmation_required
     assert "could not be reviewed" in result.failed[0].message
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["file", "directory"])
+@pytest.mark.asyncio
+async def test_install_refuses_changes_during_inventory(restore_workspace, tmp_path, monkeypatch, change):
+    home, service, run, _ = restore_workspace
+    skill = home / ".claude/skills/example-skill"
+    skill.mkdir(parents=True)
+    package = skill / "package.json"
+    package.write_text("{}")
+    register_backup(service, tmp_path / "copied.zip", {}, {"skills": [{"name": "example-skill", "path": str(skill)}]})
+    original = backup_service._file_digest
+    package_inode = package.stat().st_ino
+
+    def changed(file):
+        digest = original(file)
+        if os.fstat(file.fileno()).st_ino == package_inode:
+            if change == "file":
+                package.write_text('{"name": "fixture"}')
+            else:
+                metadata = skill.stat()
+                os.utime(skill, ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 1_000_000_000))
+        return digest
+
+    monkeypatch.setattr(backup_service, "_file_digest", changed)
+    result = await service.install_dependencies(1, DependencyInstallRequest())
+    assert not result.success and not result.confirmation_required
+    assert "could not be reviewed" in result.failed[0].message
+    run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_install_reviews_ambiguous_verified_archive_member(restore_workspace, monkeypatch):
+    home, service, run, _ = restore_workspace
+    skill = home / ".claude/skills/example-skill"
+    skill.mkdir(parents=True)
+    package = skill / "package.json"
+    package.write_text("{}")
+    monkeypatch.setattr(service, "_get_user_config_paths", lambda: [package, package])
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        backup, _ = await service.create_backup("fixture", "user")
+    service.get_backup = AsyncMock(return_value=backup)
+
+    result = await service.install_dependencies(1, DependencyInstallRequest())
+    assert result.confirmation_required and not result.success
+    assert [action.kind for action in result.confirmation_required.actions] == ["npm"]
     run.assert_not_called()
 
 
@@ -349,6 +476,70 @@ async def test_restore_refuses_unreviewable_installed_plugin_reference(restore_w
 
     refused = await service.restore_backup(1)
     assert not refused.success and "could not be reviewed" in refused.message
+    assert not (home / "CLAUDE.md").exists() and not (home / hooks_path).exists()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("reference", ["config/extra.json", "./../extra.json", "./linked/extra.json"])
+@pytest.mark.asyncio
+async def test_restore_refuses_unverified_off_selection_plugin_reference(restore_workspace, tmp_path, reference):
+    home, service, run, _ = restore_workspace
+    plugin = ".claude/plugins/example"
+    manifest = home / plugin / ".claude-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"hooks": reference}))
+    if reference == "./linked/extra.json":
+        config = home / plugin / "config"
+        config.mkdir()
+        (home / plugin / "linked").symlink_to(config, target_is_directory=True)
+    hooks_path = f"{plugin}/config/extra.json"
+    register_backup(service, tmp_path / "copied.zip", {"CLAUDE.md": "fixture", hooks_path: HOOKS})
+
+    refused = await service.restore_backup(1)
+    assert not refused.success and "could not be reviewed" in refused.message
+    assert not (home / "CLAUDE.md").exists() and not (home / hooks_path).exists()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["during-read", "before-write"])
+@pytest.mark.asyncio
+async def test_restore_refuses_installed_manifest_changes_during_request(restore_workspace, tmp_path, monkeypatch, change):
+    home, service, run, _ = restore_workspace
+    plugin = ".claude/plugins/example"
+    manifest = home / plugin / ".claude-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"hooks": "./config/extra.json"}))
+    hooks_path = f"{plugin}/config/extra.json"
+    register_backup(service, tmp_path / "copied.zip", {"CLAUDE.md": "fixture", hooks_path: HOOKS})
+    preview = await service.restore_backup(1)
+    assert preview.confirmation_required
+    options = RestoreOptions(confirmation_token=preview.confirmation_required.token)
+    changed = json.dumps({"hooks": "./config/extra.json", "description": "changed fixture"})
+
+    if change == "during-read":
+        snapshot = backup_service._archive_snapshot
+        inode = manifest.stat().st_ino
+
+        def change_during_read(file):
+            before = snapshot(file)
+            if os.fstat(file.fileno()).st_ino == inode and manifest.read_text() != changed:
+                manifest.write_text(changed)
+            return before
+
+        monkeypatch.setattr(backup_service, "_archive_snapshot", change_during_read)
+    else:
+        read_installed = backup_service._read_installed_manifest
+
+        def change_before_write(root, relative):
+            data = read_installed(root, relative)
+            if root.path / relative == manifest and manifest.read_text() != changed:
+                manifest.write_text(changed)
+            return data
+
+        monkeypatch.setattr(backup_service, "_read_installed_manifest", change_before_write)
+
+    refused = await service.restore_backup(1, options=options)
+    assert not refused.success and "changed" in refused.message
     assert not (home / "CLAUDE.md").exists() and not (home / hooks_path).exists()
     run.assert_not_called()
 
