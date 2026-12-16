@@ -356,7 +356,7 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
   const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
   const sent = mergeHeaders({
-    'Content-Type': 'application/json',
+    ...(options?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
     ...storedCredentialHeaders(options?.method, endpoint),
     ...scopeUserHeaders(),
   }, options?.headers)

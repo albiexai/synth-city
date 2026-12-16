@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { Eye, Keyboard } from 'lucide-react'
+import { Eye, Image, Keyboard } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { useTerminal } from '@/features/cc-bridge/useTerminal'
 import { fetchSupervisorTicket, supervisorTerminalUrl } from './api'
+import { SupervisorAttachments } from './SupervisorAttachments'
 import type { SupervisorSession } from './types'
 
 const RECONNECT_DELAY = 2000
@@ -29,23 +30,34 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
   const [notice, setNotice] = useState('')
   const [closed, setClosed] = useState<{ code: number; reconnecting: boolean } | null>(null)
   const [attempt, setAttempt] = useState(0)
+  const [writer, setWriter] = useState<{ sessionId: number; id: string } | null>(null)
+  const [pasteOpen, setPasteOpen] = useState(false)
   const purpose = mayType ? 'type' : 'watch'
   const id = session.id
   const typing = mayType && !readOnly
+  const writerId = connected && typing && writer?.sessionId === id ? writer.id : null
 
   useEffect(() => {
     let active = true
     let retried = false
     let timer: number | undefined
     function open() {
+      let connectionId: string | undefined
       connection.current = attachTo({
-        fetchTicket: () => fetchSupervisorTicket(id, purpose),
+        async fetchTicket() {
+          const ticket = await fetchSupervisorTicket(id, purpose)
+          connectionId = ticket.connection_id
+          return ticket
+        },
         url: supervisorTerminalUrl(id, purpose),
         noResize: true,
         onControl(message) {
           switch (message.type) {
             case 'ping': connection.current?.sendControl({ type: 'pong' }); break
-            case 'mode': setNotice(''); break
+            case 'mode':
+              setNotice('')
+              setWriter(message.readOnly === false && connectionId ? { sessionId: id, id: connectionId } : null)
+              break
             case 'writer_busy':
               setNotice(typeof message.holder === 'string' && Object.hasOwn(WRITER_TEXT, message.holder)
                 ? WRITER_TEXT[message.holder] : 'Someone else is typing.')
@@ -57,6 +69,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
         },
         onClose(code) {
           if (!active) return
+          setWriter(null)
           setNotice('')
           const reconnecting = !retried && (code === 1001 || code === 1006)
           setClosed({ code, reconnecting })
@@ -83,7 +96,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
   }
 
   const disconnected = closed !== null && !closed.reconnecting
-  return (
+  return <>
     <section aria-label="Supervisor terminal" className="min-w-0 overflow-hidden rounded-lg border bg-card">
       {waiting && (
         <div role="status" className="border-b border-warning/40 bg-warning/10 px-4 py-2 text-sm">
@@ -106,6 +119,8 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
         </span>
         {typing && <span role="status">You are typing in this tab.</span>}
         {typing && <Button type="button" size="sm" variant="outline" className="sm:ml-auto" onClick={() => setMode(true)}>Stop typing</Button>}
+        {mayType && <Button type="button" size="sm" variant="outline" disabled={!writerId}
+          onClick={() => setPasteOpen(true)}><Image aria-hidden="true" />Paste screenshot</Button>}
       </div>
       {notice && <p role="status" className="border-b bg-muted/40 px-4 py-2 text-sm">{notice}</p>}
       {disconnected && (
@@ -121,5 +136,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
       </div>
       {!mayType && <p className="border-t px-4 py-2 text-sm text-muted-foreground">You can watch this Supervisor but not type.</p>}
     </section>
-  )
+    {mayType && <SupervisorAttachments key={id} sessionId={id} writerId={writerId}
+      pasteOpen={pasteOpen} onPasteOpenChange={setPasteOpen} />}
+  </>
 }

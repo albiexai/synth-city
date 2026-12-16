@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useTerminal } from '@/features/cc-bridge/useTerminal'
-import { fetchSupervisorTicket } from './api'
+import { fetchSupervisorTicket, pasteSupervisorAttachment } from './api'
 import { SupervisorTerminal } from './SupervisorTerminal'
 import type { SupervisorSession } from './types'
 
@@ -46,7 +46,9 @@ vi.mock('@xterm/addon-fit', () => ({
 vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: class {} }))
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class {} }))
 vi.mock('./api', () => ({
-  fetchSupervisorTicket: vi.fn(async () => ({ token: 'fixture-ticket' })),
+  fetchSupervisorTicket: vi.fn(async () => ({ token: 'fixture-ticket', connection_id: 'fixture-connection' })),
+  listSupervisorAttachments: vi.fn(async () => [{ id: 8, original_filename: 'board.png' }]),
+  pasteSupervisorAttachment: vi.fn(async () => undefined),
   supervisorTerminalUrl: (id: number, purpose: string) => `ws://localhost/api/v1/supervisor-sessions/${id}/terminal?purpose=${purpose}`,
 }))
 
@@ -115,6 +117,21 @@ const session: SupervisorSession = {
   id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 7, provider: 'claude-code', model: null, effort: null,
   state: 'running', created_at: '', started_at: null, ended_at: null, end_reason: null, my_role: 'type',
 }
+
+it('uses only the writer reference of the connected Type terminal for screenshot paste', async () => {
+  render(<SupervisorTerminal session={session} waiting={false} />)
+  const socket = await socketAt()
+  const open = screen.getByRole('button', { name: 'Paste screenshot' })
+  expect(open).toBeDisabled()
+  act(() => socket.receive({ type: 'mode', readOnly: false }))
+  expect(open).toBeEnabled()
+  fireEvent.click(open)
+  fireEvent.click(await screen.findByRole('button', { name: 'Paste and submit' }))
+  await waitFor(() => expect(pasteSupervisorAttachment).toHaveBeenCalledWith(21, 8, 'fixture-connection', true))
+  act(() => socket.receive({ type: 'writer_lost' }))
+  expect(open).toBeDisabled()
+  expect(document.body).not.toHaveTextContent('fixture-connection')
+})
 
 it('negotiates the ticket, isolates terminal keys and resize, and exposes control messages and the final close code', async () => {
   const containerRef = { current: document.createElement('div') }
@@ -231,16 +248,34 @@ it.each([
 
 it.each([1001, 1006])('fetches one fresh ticket after close %s, then offers manual reconnect', async (code) => {
   vi.useFakeTimers()
-  vi.mocked(fetchSupervisorTicket).mockResolvedValueOnce({ token: 'first-fixture' }).mockResolvedValueOnce({ token: 'second-fixture' })
+  vi.mocked(fetchSupervisorTicket)
+    .mockResolvedValueOnce({ token: 'first-fixture', connection_id: 'first-writer' })
+    .mockResolvedValueOnce({ token: 'second-fixture', connection_id: 'second-writer' })
   render(<SupervisorTerminal session={session} waiting={false} />)
   await act(async () => { await Promise.resolve() })
-  act(() => { FixtureSocket.instances[0].open(); FixtureSocket.instances[0].close(code) })
+  act(() => {
+    FixtureSocket.instances[0].open()
+    FixtureSocket.instances[0].receive({ type: 'mode', readOnly: false })
+  })
+  const paste = screen.getByRole('button', { name: 'Paste screenshot' })
+  expect(paste).toBeEnabled()
+  act(() => FixtureSocket.instances[0].close(code))
+  expect(paste).toBeDisabled()
   expect(screen.getByText('Reconnecting…')).toBeVisible()
   await act(async () => { await vi.advanceTimersByTimeAsync(1999) })
   expect(fetchSupervisorTicket).toHaveBeenCalledTimes(1)
   await act(async () => { await vi.advanceTimersByTimeAsync(1) })
   expect(FixtureSocket.instances[1].protocols).toEqual(['deck-terminal.second-fixture'])
-  act(() => { FixtureSocket.instances[1].open(); FixtureSocket.instances[1].close(code) })
+  act(() => FixtureSocket.instances[1].open())
+  expect(paste).toBeDisabled()
+  act(() => FixtureSocket.instances[1].receive({ type: 'mode', readOnly: false }))
+  expect(paste).toBeEnabled()
+  fireEvent.click(paste)
+  await act(async () => { await Promise.resolve() })
+  fireEvent.click(screen.getByRole('button', { name: 'Paste and submit' }))
+  expect(pasteSupervisorAttachment).toHaveBeenLastCalledWith(21, 8, 'second-writer', true)
+  await act(async () => { await Promise.resolve() })
+  act(() => FixtureSocket.instances[1].close(code))
   await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
   expect(fetchSupervisorTicket).toHaveBeenCalledTimes(2)
   fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
