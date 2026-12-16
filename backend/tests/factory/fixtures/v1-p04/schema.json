@@ -5267,6 +5267,21 @@
               ],
               "title": "In Scope"
             },
+            "not_started": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/$defs/WorkNotStartedIssue"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Not Started"
+            },
             "selector": {
               "title": "Selector",
               "type": "string"
@@ -5438,6 +5453,57 @@
             "verdict"
           ],
           "title": "WorkHeadReview",
+          "type": "object"
+        },
+        "WorkNotStartedIssue": {
+          "additionalProperties": false,
+          "properties": {
+            "issue_number": {
+              "exclusiveMinimum": 0,
+              "title": "Issue Number",
+              "type": "integer"
+            },
+            "labels": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Labels",
+              "type": "array"
+            },
+            "lanes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Lanes",
+              "type": "array"
+            },
+            "reason": {
+              "enum": [
+                "scope_filtered",
+                "design_label",
+                "dispatch_label_missing",
+                "waiting_for_builder",
+                "ready"
+              ],
+              "title": "Reason",
+              "type": "string"
+            },
+            "repository": {
+              "$ref": "#/$defs/GithubIdentity"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "issue_number",
+            "title",
+            "repository",
+            "labels",
+            "reason"
+          ],
+          "title": "WorkNotStartedIssue",
           "type": "object"
         },
         "WorkPolicy": {
