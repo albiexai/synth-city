@@ -13,7 +13,7 @@ This report changes no production code. The fix goes back to the main factory as
 - A session file that grows gets a new cache entry on each read. Each entry holds every parsed event of that file version.
 - The caches stop at 512 entries each. At that limit they held 1,950 MB (80% of the 2,435 MB growth). Growth after that is slower (see "Conclusion").
 - With the cost readers short-circuited, memory stayed at about 248 MB for 65 minutes.
-- `MALLOC_ARENA_MAX=2` and a periodic `malloc_trim(0)` did not help. The memory is live Python objects.
+- `MALLOC_ARENA_MAX=2` and a periodic `malloc_trim(0)` did not help. The 80% that I counted is live Python objects in the caches. The other 20% is not identified.
 
 **Main limit.** The harness grows the session files faster than a real campaign does. The cause is shown. The growth rate (about 6 GB per hour at the start) is not the rate in #2111 (about 275 MB per hour). See "Limits".
 
@@ -95,7 +95,7 @@ The size is proportional to the file. The guard on file size is `MAX_BYTES` (256
 
 ### Why the cache fills
 
-In both readers `_facts` uses this key (`claude_cost_reader.py:273`, and the same line in `codex_cost_reader.py`):
+In both readers `_facts` uses this key (`claude_cost_reader.py:273` and `codex_cost_reader.py:252`):
 
 ```python
 key = (str(path), identity, session_id, workspaces)   # identity = (st_dev, st_ino, st_size, st_mtime_ns)
