@@ -20,6 +20,7 @@ import { useDeliveryRevisions } from './useDeliveryPolicy'
 import { ScopeLimitsDialog } from './ScopeLimitsDialog'
 import { authStatus } from './scopeAuthStatus'
 import { useScopeSettings } from './useScopeSettings'
+import { charterTemplateValues, resolveCharterTemplate, type CharterRole } from '@/features/factory/charterTemplates'
 
 function Section({ title, editLabel, presetId, onEdit, onViewHistory, children }: {
   title: string
@@ -55,6 +56,41 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0 wrap-break-word">{children}</dd>
     </div>
+  )
+}
+
+const CHARTER_ROLES: [CharterRole, string][] = [['leader', 'Leader'], ['builder', 'Builder'], ['reviewer', 'Reviewer']]
+
+/**
+ * #1420: the charter templates as they apply to this saved repository, read-only. The values come from the same
+ * resolver the "Start from a template" inserts use, so the plan limit shown here is the one a template would insert.
+ */
+function CharterTemplatesView({ scope }: { scope: TeamGithubScope }) {
+  const values = charterTemplateValues({
+    baseRef: scope.base_ref,
+    dispatchLabel: scope.dispatch_label,
+    reviewHoldLabel: scope.review_hold_label,
+    maxItemEffortMinutes: scope.max_item_effort_minutes,
+    maxPlanEstimateMinutes: scope.max_plan_estimate_minutes,
+  })
+  return (
+    <section aria-label="Charter templates" className="space-y-3 rounded-lg border bg-card p-4">
+      <h3 className="font-semibold">Charter templates</h3>
+      <dl className="space-y-2 text-sm">
+        <Row label="Plan limit in the templates">{values.plan_size_limit} minutes</Row>
+      </dl>
+      <p className="text-sm text-muted-foreground">
+        Read-only. Area labels and the team Supervisor are set per slot, so they stay as {'{{name}}'} here.
+      </p>
+      {CHARTER_ROLES.map(([role, label]) => (
+        <details key={role} className="rounded-md border p-3">
+          <summary className="cursor-pointer text-sm font-medium">{label} template</summary>
+          <pre className="mt-2 whitespace-pre-wrap text-sm" aria-label={`${label} charter template`}>
+            {resolveCharterTemplate(role, values)}
+          </pre>
+        </details>
+      ))}
+    </section>
   )
 }
 
@@ -151,6 +187,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         <Row label="Review hold label">{scope.review_hold_label ? <code>{scope.review_hold_label}</code> : 'No hold label'}</Row>
         <Row label="Effort ceiling per item">{scope.max_item_effort_minutes ?? 120} minutes</Row>
       </Section>
+      <CharterTemplatesView scope={scope} />
       <Section
         presetId={scope.preset_id}
         title="Required checks"

@@ -503,3 +503,53 @@ describe('RepositorySettings numeric limits', () => {
   })
 })
 
+
+// #1420: a saved repository shows the charter templates with its own current plan limit.
+describe('RepositorySettings charter templates', () => {
+  beforeEach(resetSettingsScenario)
+
+  function templateView() {
+    return within(screen.getByRole('region', { name: 'Charter templates' }))
+  }
+
+  function expectPlanLimit(minutes: number) {
+    const view = templateView()
+    expect(view.getByText('Plan limit in the templates').nextElementSibling).toHaveTextContent(`${minutes} minutes`)
+    for (const role of ['Leader', 'Builder', 'Reviewer']) {
+      const text = view.getByLabelText(`${role} charter template`).textContent ?? ''
+      expect(text).toContain(`${minutes} active minutes`)
+      expect(text).not.toContain('{{plan_size_limit}}')
+      if (minutes !== 60) expect(text).not.toContain('60 active minutes')
+    }
+  }
+
+  it("shows the scope's own plan limit and follows a changed setting", () => {
+    const view = render(<RepositorySettings {...settingsProps({ scope: { ...scope, max_plan_estimate_minutes: 45 } })} />)
+    expectPlanLimit(45)
+
+    view.rerender(<RepositorySettings {...settingsProps({ scope: { ...scope, max_plan_estimate_minutes: 30 } })} />)
+    expectPlanLimit(30)
+  })
+
+  it('keeps the plan limit within the effort ceiling and falls back to the documented default', () => {
+    const view = render(<RepositorySettings {...settingsProps({
+      scope: { ...scope, max_plan_estimate_minutes: 90, max_item_effort_minutes: 40 },
+    })} />)
+    expectPlanLimit(40)
+
+    view.rerender(<RepositorySettings {...settingsProps({ scope })} />)
+    expectPlanLimit(60)
+  })
+
+  it("fills the scope's saved labels and leaves per-slot values as placeholders, with no edit action", () => {
+    render(<RepositorySettings {...settingsProps({
+      scope: { ...scope, base_ref: 'origin/release/v9', review_hold_label: 'fixture-hold' },
+    })} />)
+    const view = templateView()
+    const leader = view.getByLabelText('Leader charter template').textContent ?? ''
+    expect(leader).toContain('release/v9')
+    expect(leader).toContain('fixture-hold')
+    expect(view.getByLabelText('Builder charter template').textContent).toContain('{{lane_label}}')
+    expect(view.queryByRole('button')).not.toBeInTheDocument()
+  })
+})
