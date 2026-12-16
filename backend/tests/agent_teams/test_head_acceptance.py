@@ -1,6 +1,7 @@
 """#904: auto-merge only a head that the team's reviewer accepted (explicit, authenticated, exact-head facts)."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import uuid
 from types import SimpleNamespace
@@ -107,6 +108,53 @@ async def test_scope_verifier_roles_change_head_eligibility_without_allowing_the
     await db.commit()
     with pytest.raises(GithubApprovalError, match="current_independent_reviewer_required"):
         await case.record(HEAD_A, member=reviewer)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_exact_head_reviews_coexist_and_replay_within_their_kind(db, monkeypatch):
+    case = await make_case(db, monkeypatch)
+    general = await case.record(HEAD_A)
+    security = await case.record(HEAD_A, review_kind="security")
+
+    assert general.review_kind == "general" and security.review_kind == "security"
+    assert security.id != general.id
+    assert (await case.record(HEAD_A)).id == general.id
+    assert (await case.record(HEAD_A, review_kind="security")).id == security.id
+
+    replacement = await case.record(HEAD_A, review_kind="security", summary="Second security review")
+    await db.refresh(security)
+    await db.refresh(general)
+    assert security.status == "superseded" and security.ended_at is not None
+    assert general.status == "active" and general.ended_at is None
+    assert replacement.status == "active" and replacement.review_kind == "security"
+
+    new_general = await case.record(HEAD_A, summary="Second general review")
+    await db.refresh(general)
+    await db.refresh(replacement)
+    assert general.status == "superseded"
+    assert new_general.status == replacement.status == "active"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("security_last", [True, False], ids=["security-last", "general-last"])
+async def test_latest_head_verdict_governs_auto_merge_across_review_kinds(db, monkeypatch, security_last):
+    case = await make_case(db, monkeypatch)
+    general = ("general", "accepted")
+    security = ("security", "changes_required")
+    for kind, verdict in ((general, security) if security_last else (security, general)):
+        await case.record(HEAD_A, verdict=verdict, review_kind=kind)
+
+    active_kinds = await db.scalars(select(GithubHeadReview.review_kind).where(
+        GithubHeadReview.work_item_id == case.item.id, GithubHeadReview.head_sha == HEAD_A,
+        GithubHeadReview.status == "active",
+    ))
+    assert set(active_kinds) == {"general", "security"}
+    expected_note = f"Reviewer requires changes at head {HEAD_A[:7]}." if security_last else None
+    assert await acceptance.gate_note(db, case.scope, case.item, HEAD_A) == expected_note
+    await case.tick()
+    assert case.client.merge_calls == (0 if security_last else 1)
 
 
 @pytest.mark.invariant
@@ -451,12 +499,15 @@ def route_request(**overrides):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_route_binds_the_authenticated_session_and_returns_the_fact(db, monkeypatch):
+@pytest.mark.parametrize("kind", [None, "security"])
+async def test_the_route_binds_the_authenticated_session_and_returns_the_fact(db, monkeypatch, kind):
     from app.api.v1 import agent_teams
     case = await make_case(db, monkeypatch)
-    response = await agent_teams.record_github_head_review(case.item.id, route_request(), FakeSession(case.verifier), db)
+    request = route_request(review_kind=kind) if kind else route_request()
+    response = await agent_teams.record_github_head_review(case.item.id, request, FakeSession(case.verifier), db)
     assert response.reviewer_member_id == case.verifier.id and response.verdict == "accepted"
     assert response.head_sha == HEAD_A and response.pr_number == 5 and response.status == "active"
+    assert response.review_kind == (kind or "general")
     await case.tick()
     assert case.item.dispatch_status == "merged"
 
@@ -498,6 +549,8 @@ def test_the_request_schema_requires_an_explicit_valid_verdict():
         GithubHeadReviewCreate(**base)
     with pytest.raises(ValidationError):
         GithubHeadReviewCreate(**{**base, "head_sha": "abc"}, verdict="accepted")
+    with pytest.raises(ValidationError):
+        GithubHeadReviewCreate(**base, verdict="accepted", review_kind="audit")
 
 
 @pytest.mark.invariant
@@ -532,6 +585,45 @@ async def _twin_database(tmp_path):
 async def twin(tmp_path):
     async with _twin_database(tmp_path) as pair:
         yield pair
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_concurrent_first_reviews_replay_at_the_same_head_and_kind(twin, monkeypatch):
+    from app.services import github_review_causes
+
+    db, maker = twin
+    case = await make_case(db, monkeypatch)
+    first_writing, second_writing = asyncio.Event(), asyncio.Event()
+    snapshot = github_review_causes.snapshot_review_causes
+
+    async def hold_first_writer(session, *args):
+        if session is db:
+            first_writing.set()
+            await asyncio.wait_for(second_writing.wait(), timeout=5)
+        return await snapshot(session, *args)
+
+    monkeypatch.setattr(github_review_causes, "snapshot_review_causes", hold_first_writer)
+    async with maker() as second:
+        item = await second.get(GithubWorkItem, case.item.id)
+        execute = second.execute
+
+        async def observe_write(statement, *args, **kwargs):
+            if isinstance(statement, Update):
+                second_writing.set()
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(second, "execute", observe_write)
+
+        async def record_second():
+            await asyncio.wait_for(first_writing.wait(), timeout=5)
+            return await acceptance.record_head_review(second, item, dispatch_nonce=item.dispatch_nonce,
+                head_sha=HEAD_A, reviewer_member_id=case.verifier.id, verdict="accepted",
+                summary="Reviewed the exact head", evidence_url=EVIDENCE, review_kind="security")
+
+        first, replay = await asyncio.gather(case.record(HEAD_A, review_kind="security"), record_second())
+    assert first.id == replay.id
+    assert (await db.scalars(select(GithubHeadReview.id))).all() == [first.id]
 
 
 async def elsewhere(maker, case, kind):

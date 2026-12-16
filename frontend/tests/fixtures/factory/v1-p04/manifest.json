@@ -1,12 +1,12 @@
 {
   "artifact_sha256": {
     "errors.json": "e43899ff499409803e28ba4b005d408602aeb231a708d0b4d5f9dfbbb58c3a52",
-    "mapping.json": "19558085526e4603ed9dbe2f8abf97eb044b42b60307ca579126995fd862e4bf",
+    "mapping.json": "8629df61f0552ae2bdb7e1cfecefcfb2782d4159b2ac2a8f75d70ae77c0cd458",
     "overview.json": "34e66a5088c84a05387f24342613491a9d12daecfb052491e55117e9c32d8ce2",
     "protected-errors.json": "dd54587e32b53c33ddde27b43bcd8be413662cc2153bf4dfba5a9e93be518151",
     "repositories.json": "1749e1b194b71859891d28adf7d1c2e8683ef0c6ac0ab7000b27fce00e6d9559",
     "repository.json": "0bb10513a04713b1ffefb5897bd765c1b5bea8596e50f3f968913bf02cde61d1",
-    "schema.json": "778da66665afc748dde12ec48dd72f4befc001a14ac88a080d8c931f23cd8174",
+    "schema.json": "ecf4904020cf466e638850ea033c1af0d322c04c26535763ce8bcde11da0b517",
     "work-item.json": "f04c2a17c820fa7a68903392697b78cbeb8d7541bc770a2321f29b5fe4022971",
     "work-items.json": "4a32b54cab9208ae977d9453d73d131863852ab570025a3fad58bdd82eb9b66b"
   },

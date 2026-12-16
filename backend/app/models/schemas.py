@@ -2224,6 +2224,9 @@ class GithubRevisionReviewCreate(GithubReviewCauseRequest):
     verdict: str = Field(default="changes_required", pattern=r"^(changes_required|accepted)$")
 
 
+HeadReviewKind = Literal["general", "security"]
+
+
 class GithubHeadReviewCreate(GithubReviewCauseRequest):
     """An explicit reviewer verdict for the exact current head of a work item's PR; the verdict has no default."""
 
@@ -2232,6 +2235,7 @@ class GithubHeadReviewCreate(GithubReviewCauseRequest):
     verdict: str = Field(pattern=r"^(changes_required|accepted)$")
     summary: str = Field(min_length=1, max_length=12000)
     evidence_url: str = Field(min_length=1, max_length=2000)
+    review_kind: HeadReviewKind = "general"
 
 
 class InitialPathComparison(BaseModel):
@@ -2270,6 +2274,7 @@ class GithubHeadReviewResponse(GithubReviewCauseResponse):
     head_sha: str
     scope_revision: int
     reviewer_member_id: int
+    review_kind: HeadReviewKind
     verdict: str
     summary: str
     evidence_url: str

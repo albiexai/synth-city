@@ -3833,6 +3833,51 @@
           "title": "WaitingWorkItemDisplay",
           "type": "object"
         },
+        "WorkHeadReview": {
+          "additionalProperties": false,
+          "properties": {
+            "review_kind": {
+              "enum": [
+                "general",
+                "security"
+              ],
+              "title": "Review Kind",
+              "type": "string"
+            },
+            "reviewer_member_id": {
+              "exclusiveMinimum": 0,
+              "title": "Reviewer Member Id",
+              "type": "integer"
+            },
+            "reviewer_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reviewer Name"
+            },
+            "verdict": {
+              "enum": [
+                "accepted",
+                "changes_required"
+              ],
+              "title": "Verdict",
+              "type": "string"
+            }
+          },
+          "required": [
+            "review_kind",
+            "reviewer_member_id",
+            "reviewer_name",
+            "verdict"
+          ],
+          "title": "WorkHeadReview",
+          "type": "object"
+        },
         "WorkPolicy": {
           "additionalProperties": false,
           "properties": {
@@ -3964,6 +4009,13 @@
             },
             "repository": {
               "$ref": "#/$defs/WorkRepository"
+            },
+            "review_facts": {
+              "items": {
+                "$ref": "#/$defs/WorkHeadReview"
+              },
+              "title": "Review Facts",
+              "type": "array"
             },
             "session": {
               "$ref": "#/$defs/SessionAssociation"
@@ -5343,6 +5395,51 @@
           "title": "WorkFilters",
           "type": "object"
         },
+        "WorkHeadReview": {
+          "additionalProperties": false,
+          "properties": {
+            "review_kind": {
+              "enum": [
+                "general",
+                "security"
+              ],
+              "title": "Review Kind",
+              "type": "string"
+            },
+            "reviewer_member_id": {
+              "exclusiveMinimum": 0,
+              "title": "Reviewer Member Id",
+              "type": "integer"
+            },
+            "reviewer_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reviewer Name"
+            },
+            "verdict": {
+              "enum": [
+                "accepted",
+                "changes_required"
+              ],
+              "title": "Verdict",
+              "type": "string"
+            }
+          },
+          "required": [
+            "review_kind",
+            "reviewer_member_id",
+            "reviewer_name",
+            "verdict"
+          ],
+          "title": "WorkHeadReview",
+          "type": "object"
+        },
         "WorkPolicy": {
           "additionalProperties": false,
           "properties": {
@@ -5474,6 +5571,13 @@
             },
             "repository": {
               "$ref": "#/$defs/WorkRepository"
+            },
+            "review_facts": {
+              "items": {
+                "$ref": "#/$defs/WorkHeadReview"
+              },
+              "title": "Review Facts",
+              "type": "array"
             },
             "session": {
               "$ref": "#/$defs/SessionAssociation"

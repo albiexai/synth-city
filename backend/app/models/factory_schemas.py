@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from app.models.api_model import ApiModel as BaseModel
 from app.models.schemas import (
-    AgentStatus, InitialPathComparison, IssueDifficultyProvenance, RequiredCIUnreadableSignal,
+    AgentStatus, HeadReviewKind, InitialPathComparison, IssueDifficultyProvenance, RequiredCIUnreadableSignal,
     SupervisorObservation, UnansweredRequestReason, WorkItemDisplayState, wait_label_from_reason,
 )
 
@@ -200,6 +200,13 @@ class SafeWorkItem(FactoryModel):
     plan_refusal: PlanRefusal | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class WorkHeadReview(FactoryModel):
+    review_kind: HeadReviewKind
+    reviewer_member_id: PositiveId
+    reviewer_name: str | None
+    verdict: Literal["accepted", "changes_required"]
+
+
 class WorkProjection(FactoryModel):
     owner_queue_position: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
     item: SafeWorkItem
@@ -210,6 +217,7 @@ class WorkProjection(FactoryModel):
     owner: OwnerReference | None
     approver: ApproverReference | None
     waiting: WaitingActor | None
+    review_facts: list[WorkHeadReview] = Field(default_factory=list, exclude_if=lambda value: not value)
     session: SessionAssociation
     approver_session: SessionAssociation
     policy: WorkPolicy

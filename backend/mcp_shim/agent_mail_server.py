@@ -1931,7 +1931,8 @@ def synth_city_record_revision_review(work_item_id: int, revision: int, dispatch
 @mcp.tool()
 def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_sha: str, verdict: str,
     summary: str, evidence_url: str, cause: str | None = None,
-    corrections: list[dict[str, Any]] | None = None) -> dict:
+    corrections: list[dict[str, Any]] | None = None,
+    review_kind: Literal["general", "security"] = "general") -> dict:
     """Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.
 
     The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the
@@ -1939,10 +1940,12 @@ def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_s
     For changes required, use a cause from the review binding. An acceptance can
     link earlier findings via corrections with review_kind, review_id and an
     optional repository-relative regression_test.
+    The review_kind argument records a general or security verdict for that head.
     """
     return _revision_review_request(f"/github-work-items/{work_item_id}/head-reviews",
         {"dispatch_nonce": dispatch_nonce, "head_sha": head_sha, "verdict": verdict,
-         "summary": summary, "evidence_url": evidence_url, **_review_cause_fields(cause, corrections)})
+         "summary": summary, "evidence_url": evidence_url, **_review_cause_fields(cause, corrections),
+         **({"review_kind": review_kind} if review_kind != "general" else {})})
 
 
 def _review_cause_fields(cause, corrections) -> dict:

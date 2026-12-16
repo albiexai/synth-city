@@ -1,4 +1,4 @@
-import type { WaitingActor } from "@/types/factory";
+import type { WaitingActor, WorkHeadReview } from "@/types/factory";
 
 // #513: the plain name of who a work item waits for. The API value `operator`
 // stays in the data; people read Director.
@@ -14,4 +14,12 @@ export function waitingSentence(waiting: WaitingActor): string {
   if (waiting.actor === "unknown") return `Not determined: ${waiting.summary}`;
   const name = waiting.name ? ` (${waiting.name})` : "";
   return `Waiting for ${waitingActorLabel(waiting.actor)}${name}: ${waiting.summary}`;
+}
+
+export function securityReviewSentence(reviews?: WorkHeadReview[]): string | null {
+  const review = reviews?.find((fact) => fact.review_kind === "security");
+  if (!review) return null;
+  const reviewer = review.reviewer_name ? ` by ${review.reviewer_name}` : "";
+  if (review.verdict === "accepted") return `Security review accepted${reviewer}.`;
+  return `Security review${reviewer} requested changes.`;
 }
