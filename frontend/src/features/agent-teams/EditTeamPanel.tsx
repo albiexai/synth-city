@@ -5,9 +5,10 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
-import { formatServerTime } from '@/lib/serverTime'
 import { ReadOnlyNotice } from './ReadOnlyNotice'
+import { SettingsChangeHistoryList } from './SettingsHistoryList'
 import { useTeamAction } from './teamActionPermissions'
+import { mergeHistoryEntries } from './useDialogHistoryAndSave'
 import type { TeamWorkSettings, TeamWorkSettingsResponse } from '@/types/agentTeams'
 
 /**
@@ -145,7 +146,11 @@ export function TeamWorkSettingsEditor({ load, save }: {
     setError('')
     try {
       const next = await action()
-      setData(append && data ? { ...data, history: [...data.history, ...next.history], next_before_id: next.next_before_id } : next)
+      setData((current) => ({
+        ...(append && current ? current : next),
+        history: mergeHistoryEntries(append ? current?.history ?? [] : [], next.history, (entry) => entry.event_id),
+        next_before_id: next.next_before_id,
+      }))
       if (!append) setDraft({})
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not load or save work settings.')
@@ -199,22 +204,18 @@ export function TeamWorkSettingsEditor({ load, save }: {
           <Button type="submit" disabled={busy || !Object.keys(draft).length}>Save work settings</Button>
           <details className="space-y-2 text-sm">
             <summary className="cursor-pointer font-medium">Work settings history</summary>
-            {data.history.length ? (
-              <ul className="space-y-2">
-                {data.history.map((entry) => (
-                  <li key={entry.event_id} className="break-words">
-                    {formatServerTime(entry.occurred_at)} · {entry.actor_reference ?? entry.actor_kind}
-                    {Object.entries(entry.changes).map(([name, change]) => (
-                      <div key={name}>{labels[name]} · {settingText(change.before)} → {settingText(change.after)}</div>
-                    ))}
-                  </li>
-                ))}
-              </ul>
-            ) : <p>No work settings changes yet.</p>}
-            {data.next_before_id != null && (
-              <Button type="button" variant="outline" disabled={busy}
-                onClick={() => void run(() => load(data.next_before_id ?? undefined), true)}>Older changes</Button>
-            )}
+            <SettingsChangeHistoryList
+              entries={data.history}
+              heading={null}
+              labels={labels}
+              formatValue={(_field, value) => settingText(value)}
+              emptyMessage="No work settings changes yet."
+            >
+              {data.next_before_id != null && (
+                <Button type="button" variant="outline" disabled={busy}
+                  onClick={() => void run(() => load(data.next_before_id ?? undefined), true)}>Older changes</Button>
+              )}
+            </SettingsChangeHistoryList>
           </details>
         </form>
       )}

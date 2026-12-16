@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { ApiHttpError } from '@/lib/api'
 import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import { useDirectorCredential } from '@/features/auth/usePermissions'
@@ -15,9 +15,11 @@ export function useOperatorTokenFlow(reason: string) {
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
   const [tokenInput, setTokenInput] = useState('')
   const [tokenError, setTokenError] = useState<string | null>(null)
+  const lifetime = useRef<symbol | null>(null)
   const tokenResolverRef = useRef<((credential: DirectorCredential | null) => void) | null>(null)
   const tokenPromiseRef = useRef<Promise<DirectorCredential | null> | null>(null)
   const requestToken = useCallback((message: string | null = null): Promise<DirectorCredential | null> => {
+    if (lifetime.current === null) return Promise.resolve(null)
     // The session first, then the stored key, read now; only with neither does the key prompt open.
     const stored = storedCredential()
     if (stored) return Promise.resolve(stored)
@@ -31,10 +33,14 @@ export function useOperatorTokenFlow(reason: string) {
     return pending
   }, [])
 
-  useEffect(() => () => {
-    tokenResolverRef.current?.(null)
-    tokenResolverRef.current = null
-    tokenPromiseRef.current = null
+  useLayoutEffect(() => {
+    lifetime.current = Symbol()
+    return () => {
+      lifetime.current = null
+      tokenResolverRef.current?.(null)
+      tokenResolverRef.current = null
+      tokenPromiseRef.current = null
+    }
   }, [])
 
   const settleTokenDialog = (credential: DirectorCredential | null) => {
@@ -60,9 +66,11 @@ export function useOperatorTokenFlow(reason: string) {
   const withOperatorToken = useCallback(async <Result,>(
     action: (credential: DirectorCredential) => Promise<Result>
   ): Promise<Result> => {
+    const owner = lifetime.current
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (owner === null || lifetime.current !== owner) throw new OperatorTokenRequiredError()
       const credential = await requestToken(attempt > 0 ? 'The Director key was rejected. Enter a valid key to retry.' : null)
-      if (!credential) throw new OperatorTokenRequiredError()
+      if (!credential || lifetime.current !== owner) throw new OperatorTokenRequiredError()
       try {
         return await action(credential)
       } catch (error) {

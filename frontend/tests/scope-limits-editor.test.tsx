@@ -299,14 +299,19 @@ describe('the review hold and effort limit editors', () => {
   })
 
   // invariant
-  it('discards a history page that arrives after a newer load', async () => {
+  it('discards an old history page and waits for the fresh cursor before loading more', async () => {
     vi.mocked(fetchScopeSettings).mockResolvedValueOnce(page([entry(7, { max_item_effort_minutes: { before: 60, after: 120 } })], 7))
     const { user } = await openEditor()
     const old = deferred<ReturnType<typeof page>>()
     vi.mocked(fetchScopeSettings).mockReturnValueOnce(old.promise)
     await user.click(screen.getByRole('button', { name: 'Load more history' }))
-    vi.mocked(fetchScopeSettings).mockResolvedValue(page([entry(9, { max_item_effort_minutes: { before: 120, after: 90 } })]))
+    const fresh = deferred<ReturnType<typeof page>>()
+    vi.mocked(fetchScopeSettings).mockReturnValueOnce(fresh.promise)
     await user.clear(effort()); await user.type(effort(), '90'); await user.click(save())
+    await waitFor(() => expect(fetchScopeSettings).toHaveBeenCalledTimes(3))
+    await user.click(screen.getByRole('button', { name: 'Load more history' }))
+    expect(fetchScopeSettings).toHaveBeenCalledTimes(3)
+    fresh.resolve(page([entry(9, { max_item_effort_minutes: { before: 120, after: 90 } })]))
     expect(await screen.findByText('Effort ceiling: 120 → 90')).toBeInTheDocument()
     old.resolve(page([entry(3, { max_item_effort_minutes: { before: 30, after: 60 } })]))
     await flush()
