@@ -3777,6 +3777,7 @@
                 "operator",
                 "human",
                 "ci",
+                "controller",
                 "verifier",
                 "unknown"
               ],
@@ -5188,6 +5189,7 @@
                 "operator",
                 "human",
                 "ci",
+                "controller",
                 "verifier",
                 "unknown"
               ],

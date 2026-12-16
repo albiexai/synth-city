@@ -99,6 +99,21 @@ describe("compact Work list", () => { // invariant
     expect(within(generalOnly).queryByText(/security review/i)).not.toBeInTheDocument();
   });
 
+  it("shows the approved-path refusal and who rechecks it", async () => {
+    const page = structuredClone(first);
+    page.items[0].waiting = {
+      actor: "controller",
+      reason_code: "initial_paths_base_unreadable",
+      summary: "The PR base SHA could not be read. The controller will recheck on its next poll.",
+    };
+    serve(page);
+    renderRoute(<WorkPage />, "/work");
+    const reason = await screen.findByText(/The PR base SHA could not be read/);
+    expect(reason.textContent).toMatchInlineSnapshot(
+      '"Waiting for the controller: The PR base SHA could not be read. The controller will recheck on its next poll."',
+    );
+  });
+
   it("shows the age and keeps the exact local time in the hover text", async () => {
     vi.useFakeTimers();
     const aged = structuredClone(first);

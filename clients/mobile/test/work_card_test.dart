@@ -82,6 +82,26 @@ void main() {
     expect(t.takeException(), isNull);
   });
 
+  testWidgets('Work shows the approved-path refusal and recovery action', (t) async {
+    const reason = 'The PR base SHA could not be read. The controller will recheck on its next poll.';
+    final list = fixture('work-items', 'first_page');
+    final row = list['items'][0] as Map<String, dynamic>;
+    row['item']['dispatch_status'] = 'ready_for_review';
+    row['category'] = 'review';
+    row['waiting'] = {
+      'actor': 'controller',
+      'reason_code': 'initial_paths_base_unreadable',
+      'summary': reason,
+    };
+    list.addAll({'items': [row], 'total': 1, 'has_more': false, 'next_cursor': null});
+    await mount(t, (_) => ok(list));
+
+    expect(find.text(reason), findsOneWidget);
+    final labels = t.semantics.simulatedAccessibilityTraversal()
+        .map((node) => node.getSemanticsData().label).join('\n');
+    expect(labels, contains(reason));
+  });
+
   testWidgets('Work shows the assigned slot name on the card and in detail', (t) async {
     final page = fixture('work-items', 'first_page');
     final row = page['items'][0];
