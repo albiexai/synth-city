@@ -175,6 +175,16 @@ async def test_still_allowed_needs_a_running_session_on_the_bound_pane(env, drif
     assert await allowed(env, TicketPrincipal(ADMIN, None, True), interactive=True, **kwargs) is False
 
 
+async def test_a_running_session_without_a_recorded_start_admits_nobody(env):
+    # Launch records the start before `running`; a row without one must still refuse a grant and a connection.
+    async with env.sessions() as db:
+        (await db.get(SupervisorSession, 1)).pane_proc_start = None
+        await db.commit()
+    grant = TerminalGrant(0.0, PANE, "interactive", user(env, OWNER), supervisor_session_id=1)
+    assert await revocation.terminal_grant_allowed(grant, PID) is False
+    assert await allowed(env, user(env, OWNER), interactive=True, pane_proc_start=None) is False
+
+
 @pytest.mark.parametrize(("principal", "expected"), [
     ("none", False), ("emergency_key", True), ("owner", True), ("director_of_one", False),
 ])
