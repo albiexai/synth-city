@@ -127,6 +127,7 @@
     },
     "waiting": {
       "actor": "unknown",
+      "name": null,
       "reason_code": "work_queued",
       "summary": "Waiting for dispatch."
     },
