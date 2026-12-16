@@ -1524,7 +1524,7 @@ class GithubRevisionReview(GithubReviewCauseColumns, Base):
 class GithubHeadReview(GithubReviewCauseColumns, Base):
     """Authenticated reviewer verdict bound to one PR head; the auto-merge gate reads it.
 
-    It grants no source authority. A newer fact for the same work item, nonce, PR and head supersedes older ones.
+    A newer fact supersedes older ones of the same kind for that work item, nonce, PR and head.
     """
 
     __tablename__ = "github_head_reviews"
@@ -1535,6 +1535,7 @@ class GithubHeadReview(GithubReviewCauseColumns, Base):
     head_sha: Mapped[str] = mapped_column(String, nullable=False)
     scope_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     reviewer_member_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    review_kind: Mapped[str] = mapped_column(String, default="general", server_default="general", nullable=False)
     verdict: Mapped[str] = mapped_column(String, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_url: Mapped[str] = mapped_column(String, nullable=False)

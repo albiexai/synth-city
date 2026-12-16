@@ -2,7 +2,7 @@
 
 A fact that was not observed, was read for another PR, or cannot be trusted is never read as a known result. The
 loader applies the same rules as the acceptance gate and the check watch (V1 reviews 236 to 241 on the first attempt).
-The factory stores one active head review per head, so a missing second (security) acceptance is never named.
+The wait state does not infer a missing security review from the recorded facts.
 """
 from __future__ import annotations
 
@@ -175,9 +175,10 @@ async def _world(store, db):
                            other_member=store.ids.members[2 * (1 - position) + 1])
 
 
-def _review(w, verdict="accepted", *, member=None, pr=41, head=HEAD, nonce="nonce-1", status="active"):
+def _review(w, verdict="accepted", *, member=None, pr=41, head=HEAD, nonce="nonce-1", status="active", kind="general"):
     return GithubHeadReview(work_item_id=w.item.id, dispatch_nonce=nonce, pr_number=pr, head_sha=head, scope_revision=0,
-        reviewer_member_id=member or w.v1.member.id, verdict=verdict, summary="s", evidence_url="https://github.com/x", status=status)
+        reviewer_member_id=member or w.v1.member.id, verdict=verdict, summary="s", evidence_url="https://github.com/x",
+        status=status, review_kind=kind)
 
 
 LEASE = github_approval_service.lease_token_hash("lease-1")
@@ -466,6 +467,37 @@ async def test_the_work_page_names_the_bound_verifier(factory_client, factory_st
         item_id = world.item.id
     waiting = (await factory_client.get(f"/api/v1/factory/work-items/{item_id}")).json()["work_item"]["waiting"]
     assert (waiting["actor"], waiting["reason_code"], waiting["name"]) == ("verifier", "verifier_acceptance_missing", "Verifier 1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_security", [False, True])
+async def test_work_views_list_only_the_active_review_facts_of_the_current_head(factory_client, factory_store, with_security):
+    async with factory_store.maker() as db:
+        world = await _world(factory_store, db)
+        world.watch.observed_at = projection.utc_now().replace(tzinfo=None)
+        reviewer = world.v2.member.id
+        db.add_all([
+            _review(world),
+            _review(world, member=reviewer, kind="security", status="superseded"),
+            _review(world, member=reviewer, kind="security", pr=44),
+            _review(world, member=reviewer, kind="security", nonce="older-attempt"),
+            _review(world, member=reviewer, kind="security", head="b" * 40),
+        ])
+        expected = [{"review_kind": "general", "reviewer_member_id": world.v1.member.id,
+                     "reviewer_name": "Verifier 1", "verdict": "accepted"}]
+        if with_security:
+            db.add(_review(world, member=reviewer, kind="security"))
+            expected.append({"review_kind": "security", "reviewer_member_id": reviewer,
+                             "reviewer_name": "Verifier 2", "verdict": "accepted"})
+        item_id, number = world.item.id, world.item.issue_number
+        await db.commit()
+    detail = await factory_client.get(f"/api/v1/factory/work-items/{item_id}")
+    listing = await factory_client.get(f"/api/v1/factory/work-items?issue_number={number}")
+    assert detail.status_code == listing.status_code == 200
+    work = detail.json()["work_item"]
+    row = next(projection for projection in listing.json()["items"] if projection["item"]["id"] == item_id)
+    assert work["review_facts"] == row["review_facts"] == expected
+    assert work["waiting"]["reason_code"] == "acceptance_recorded"
 
 
 @pytest.mark.asyncio

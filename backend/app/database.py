@@ -1211,6 +1211,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     for review_table in ("github_head_reviews", "github_revision_reviews"):
         review_columns = await _sqlite_columns(conn, review_table)
         if review_columns:
+            if review_table == "github_head_reviews" and "review_kind" not in review_columns:
+                await conn.execute(text(
+                    "ALTER TABLE github_head_reviews ADD COLUMN review_kind VARCHAR DEFAULT 'general' NOT NULL"
+                ))
             for name, kind in (
                 ("cause", "VARCHAR(120)"), ("cause_options", "JSON"),
                 ("corrected_head_sha", "VARCHAR(40)"), ("regression_test", "VARCHAR(400)"),
@@ -1728,6 +1732,9 @@ async def init_db() -> None:
                 await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE github_head_reviews ADD COLUMN IF NOT EXISTS review_kind VARCHAR DEFAULT 'general' NOT NULL"
                 ))
                 await _repair_open_findings_index(conn)
                 client_constraint = await conn.scalar(text(

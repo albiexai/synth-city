@@ -4713,7 +4713,7 @@ async def record_github_head_review(item_id: int, request: GithubHeadReviewCreat
         fact = await record_head_review(db, item, dispatch_nonce=request.dispatch_nonce, head_sha=request.head_sha,
             reviewer_member_id=session.member_id, verdict=request.verdict, summary=request.summary,
             evidence_url=request.evidence_url, actor=_session_actor(session),
-            cause=request.cause, corrections=request.corrections)
+            cause=request.cause, corrections=request.corrections, review_kind=request.review_kind)
         return GithubHeadReviewResponse(**{key: getattr(fact, key) for key in GithubHeadReviewResponse.model_fields})
     except GithubApprovalError as exc:
         await db.rollback()

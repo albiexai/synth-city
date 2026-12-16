@@ -4,8 +4,8 @@ The Work page applies the rules that already exist and keeps no gate of its own.
 item's own dispatch nonce, PR, scope revision and head. A fact that was not observed, is duplicated, conflicts with another,
 or cannot be matched never names an actor: the answer is a specific reason code and the UI shows "Not determined".
 
-The factory stores one active head review per head, so it cannot tell a missing second (security) acceptance from a recorded
-one. This module never names a missing reviewer for that case (Supervisor 58341).
+The latest active verdict continues to drive the wait state. The Work page can also show the facts recorded
+for each kind when the current head is known.
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ SUMMARIES = {
     "verifier_acceptance_missing": "No verifier acceptance is recorded at the current head.",
     "verifier_acceptance_not_current": "The acceptance at the current head is not from a current verifier.",
     "head_changed_since_acceptance": "The head changed after the last acceptance.",
-    "acceptance_recorded": "An acceptance is recorded. The factory does not track a second one.",
+    "acceptance_recorded": "A verifier acceptance is recorded.",
     "revision_acceptance_unsettled": "An acceptance is recorded. The revision is not settled.",
     "review_state_unclear": "The review records at this head conflict or do not match this attempt.",
     "no_head_recorded": "No verification head is recorded yet.",
@@ -149,25 +149,37 @@ def _join(revision: str, head: str) -> str:
     return "unsettled" if {revision, head} == {"unsettled", "accepted"} else "unclear"
 
 
-async def load_verifying_facts(db, rows, now: datetime) -> dict[int, VerifyingFacts]:
+def observed_head(item) -> str | None:
+    return next((sha for sha in (item.verification_head_sha, item.last_verified_sha)
+                 if isinstance(sha, str) and len(sha) == 40 and set(sha) <= set("0123456789abcdef")), None)
+
+
+async def load_active_head_reviews(db, item_ids):
+    """Active facts for a page of work items in recording order."""
+    reviews = defaultdict(list)
+    if item_ids:
+        for row in (await db.execute(select(GithubHeadReview.work_item_id, GithubHeadReview.dispatch_nonce,
+                GithubHeadReview.pr_number, GithubHeadReview.head_sha, GithubHeadReview.review_kind,
+                GithubHeadReview.verdict, GithubHeadReview.reviewer_member_id)
+                .where(GithubHeadReview.work_item_id.in_(item_ids), GithubHeadReview.status == "active")
+                .order_by(GithubHeadReview.id))).all():
+            reviews[row.work_item_id].append(row)
+    return reviews
+
+
+async def load_verifying_facts(db, rows, now: datetime, *, head_reviews=None) -> dict[int, VerifyingFacts]:
     """Batched reads for the verifying items of one page. The number of statements does not grow with the rows."""
     verifying = [(item, scope, team) for item, scope, team in rows if item.dispatch_status == "verifying"]
     if not verifying:
         return {}
     ids = [item.id for item, _, _ in verifying]
-    heads = {item.id: next((sha for sha in (item.verification_head_sha, item.last_verified_sha)
-                            if isinstance(sha, str) and len(sha) == 40 and set(sha) <= set("0123456789abcdef")), None)
-             for item, _, _ in verifying}
+    heads = {item.id: observed_head(item) for item, _, _ in verifying}
     watches = defaultdict(list)
     for watch in (await db.scalars(select(GithubRequiredCheckWatch).where(GithubRequiredCheckWatch.work_item_id.in_(ids))
                                    .order_by(GithubRequiredCheckWatch.id))).all():
         watches[watch.work_item_id].append(watch)
-    head_reviews = defaultdict(list)
-    for row in (await db.execute(select(GithubHeadReview.work_item_id, GithubHeadReview.dispatch_nonce,
-            GithubHeadReview.pr_number, GithubHeadReview.head_sha, GithubHeadReview.verdict, GithubHeadReview.reviewer_member_id)
-            .where(GithubHeadReview.work_item_id.in_(ids), GithubHeadReview.status == "active")
-            .order_by(GithubHeadReview.id))).all():
-        head_reviews[row.work_item_id].append(row)
+    if head_reviews is None:
+        head_reviews = await load_active_head_reviews(db, ids)
     revised = [item.id for item, _, _ in verifying if item.active_scope_revision > 0]
     revision_rows = defaultdict(list)
     if revised:
@@ -242,7 +254,7 @@ async def load_verifying_facts(db, rows, now: datetime) -> dict[int, VerifyingFa
         at_head = [r for r in mine if r.head_sha == head]
         if not at_head:
             return "earlier_head" if any(r.verdict == "accepted" for r in mine) else "none"
-        review = at_head[-1]  # the factory supersedes older rows of the head, so one row is active
+        review = at_head[-1]  # Match the merge gate's latest-active-verdict rule across kinds.
         current = eligible(review.reviewer_member_id, item, scope, team)
         if review.verdict == "accepted":
             return "accepted" if current else "not_current"

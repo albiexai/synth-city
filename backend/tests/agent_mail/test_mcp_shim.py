@@ -1433,13 +1433,14 @@ def test_head_review_tool_sends_an_explicit_verdict_and_binds_server_identity(mo
         "https://github.com/o/r/pull/5#pullrequestreview-3", cause="missing or wrong test")
     corrections = [{"review_kind": "head", "review_id": 8, "regression_test": "tests/test_input.py"}]
     shim.synth_city_record_head_review(19, "attempt", "b" * 40, "accepted", "Verified fix",
-        "https://github.com/o/r/pull/5#pullrequestreview-4", corrections=corrections)
+        "https://github.com/o/r/pull/5#pullrequestreview-4", corrections=corrections, review_kind="security")
     assert [row[1] for row in calls] == ["/github-work-items/19/head-reviews"] * 3
     assert [row[2]["json"]["verdict"] for row in calls] == ["accepted", "changes_required", "accepted"]
     base = {"dispatch_nonce", "head_sha", "verdict", "summary", "evidence_url"}
-    assert [set(row[2]["json"]) for row in calls] == [base, base | {"cause"}, base | {"corrections"}]
+    assert [set(row[2]["json"]) for row in calls] == [base, base | {"cause"}, base | {"corrections", "review_kind"}]
     assert calls[1][2]["json"]["cause"] == "missing or wrong test"
     assert calls[2][2]["json"]["corrections"] == corrections
+    assert calls[2][2]["json"]["review_kind"] == "security"
     import inspect
     assert inspect.signature(shim.synth_city_record_head_review).parameters["verdict"].default is inspect.Parameter.empty
 

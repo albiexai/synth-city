@@ -22,7 +22,7 @@ from app.models.database import (
     MailTeamMember,
     TeamGithubScope,
 )
-from app.models.schemas import DEFAULT_HEAD_VERIFIER_ROLES
+from app.models.schemas import DEFAULT_HEAD_VERIFIER_ROLES, HeadReviewKind
 from app.services.github_approval_service import GithubApprovalError, github_approval_service, reviewer_role_matches
 from app.services.github_client import GithubClientResponseError, github_client
 
@@ -81,12 +81,14 @@ def _valid_evidence(scope: TeamGithubScope, item: GithubWorkItem, evidence_url) 
 
 
 async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_sha, reviewer_member_id, verdict,
-                             summary, evidence_url, actor=None, cause=None, corrections=None) -> GithubHeadReview:
+                             summary, evidence_url, actor=None, cause=None, corrections=None,
+                             review_kind: HeadReviewKind = "general") -> GithubHeadReview:
     from app.services.github_review_causes import (
         attach_review_corrections, snapshot_review_causes, validate_review_cause_request,
     )
 
-    if verdict not in VERDICTS or not isinstance(summary, str) or not summary.strip():
+    if (verdict not in VERDICTS or review_kind not in ("general", "security")
+            or not isinstance(summary, str) or not summary.strip()):
         raise GithubApprovalError("structured_review_required", status_code=400)
     validate_review_cause_request(verdict, cause, corrections)
     if (item.dispatch_nonce != dispatch_nonce or item.pr_number is None or not isinstance(head_sha, str)
@@ -106,21 +108,33 @@ async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_s
     if (not isinstance(pull, dict) or pull.get("number") != item.pr_number or pull.get("state") != "open"
             or pull.get("merged_at") or head.get("sha") != head_sha):
         raise GithubApprovalError("revision_review_head_changed")
-    # The read above awaited GitHub. Authority and dispatch identity can change meanwhile, so read them again,
-    # fresh, before any fact is superseded or inserted.
-    fresh = await _fresh_item(db, item.id)
-    if (fresh is None or fresh.dispatch_nonce != dispatch_nonce or fresh.pr_number != item.pr_number
-            or fresh.scope_id != item.scope_id):
+    # Serialize review writes on the bound item, even when there are no existing facts to lock.
+    claimed_item = await db.execute(
+        update(GithubWorkItem)
+        .where(
+            GithubWorkItem.id == item.id, GithubWorkItem.dispatch_nonce == dispatch_nonce,
+            GithubWorkItem.pr_number == item.pr_number, GithubWorkItem.scope_id == item.scope_id,
+        )
+        .values(updated_at=GithubWorkItem.updated_at)
+        .returning(GithubWorkItem.active_scope_revision)
+        .execution_options(synchronize_session=False)
+    )
+    scope_revision = claimed_item.scalar_one_or_none()
+    if scope_revision is None:
+        await db.rollback()
         raise GithubApprovalError("stale_revision_review")
     if await current_reviewer(db, scope, item, reviewer_member_id) is None:
+        await db.rollback()
         raise GithubApprovalError("current_independent_reviewer_required", status_code=403)
     where = (GithubHeadReview.work_item_id == item.id, GithubHeadReview.dispatch_nonce == dispatch_nonce,
              GithubHeadReview.pr_number == item.pr_number, GithubHeadReview.head_sha == head_sha,
+             GithubHeadReview.review_kind == review_kind,
              GithubHeadReview.status == "active")
     active = list((await db.scalars(select(GithubHeadReview).where(*where).order_by(GithubHeadReview.id))).all())
     replayed = next((row for row in active if row.reviewer_member_id == reviewer_member_id and row.verdict == verdict
                      and row.summary == summary.strip() and row.evidence_url == evidence_url and row.cause == cause), None)
     if replayed is not None and not corrections:
+        await db.commit()
         return replayed
     now = datetime.utcnow()
     if replayed is None:
@@ -145,7 +159,8 @@ async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_s
         await db.commit()
         return replayed
     fact = GithubHeadReview(work_item_id=item.id, dispatch_nonce=dispatch_nonce, pr_number=item.pr_number,
-        head_sha=head_sha, scope_revision=item.active_scope_revision or 0, reviewer_member_id=reviewer_member_id,
+        head_sha=head_sha, scope_revision=scope_revision, reviewer_member_id=reviewer_member_id,
+        review_kind=review_kind,
         verdict=verdict, summary=summary.strip(), evidence_url=evidence_url, cause=cause, cause_options=cause_options)
     db.add(fact)
     item.status_note = (f"Reviewer accepted head {_short(head_sha)}; merge gates still apply." if verdict == "accepted"
