@@ -344,7 +344,7 @@ def _open_regular_file(parent_fd: int, name: str) -> BinaryIO:
 def _skill_inventory(skill_path: Path, *, after_npm: bool = False) -> Dict[str, str]:
     """Hash the files in the exact directory the installer will use."""
     inventory = {}
-    pending = {Path(".")}
+    pending: Dict[Path, Optional[Tuple[int, int]]] = {Path("."): None}
     root = RestoreRoot(skill_path, from_request=True)
 
     def reject_walk_error(error: OSError) -> None:
@@ -355,8 +355,10 @@ def _skill_inventory(skill_path: Path, *, after_npm: bool = False) -> Dict[str, 
             ".", dir_fd=root.fd, follow_symlinks=False, onerror=reject_walk_error,
         ):
             relative = Path(directory)
-            pending.remove(relative)
+            expected_directory = pending.pop(relative, ())
             current = os.fstat(fd)
+            if expected_directory is not None and expected_directory != (current.st_dev, current.st_ino):
+                raise ValueError("A skill directory changed during review")
             if after_npm and relative == Path("."):
                 for name, expected_type in _NPM_OUTPUTS.items():
                     try:
@@ -367,7 +369,13 @@ def _skill_inventory(skill_path: Path, *, after_npm: bool = False) -> Dict[str, 
                         raise ValueError("An npm output is not the expected file type")
                 children[:] = [child for child in children if child not in _NPM_OUTPUTS]
                 names = [name for name in names if name not in _NPM_OUTPUTS]
-            pending.update(relative / child for child in children)
+            for child in children:
+                child_stat = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISLNK(child_stat.st_mode):
+                    raise OSError(errno.ELOOP, "The skill folder contains a symbolic link")
+                if not stat.S_ISDIR(child_stat.st_mode):
+                    raise ValueError("A skill directory changed during review")
+                pending[relative / child] = (child_stat.st_dev, child_stat.st_ino)
             for name in names:
                 with _open_regular_file(fd, name) as file:
                     before = _archive_snapshot(file)
@@ -377,7 +385,7 @@ def _skill_inventory(skill_path: Path, *, after_npm: bool = False) -> Dict[str, 
                 inventory[(relative / name).as_posix()] = digest
             if current.st_mtime_ns != os.fstat(fd).st_mtime_ns:
                 raise ValueError("The skill directory changed during review")
-        # fwalk can skip a directory that is a link or that was replaced after listing.
+        # A directory can disappear or be skipped after it was listed.
         if pending:
             raise ValueError("A skill directory could not be reviewed")
     finally:
@@ -1871,10 +1879,13 @@ class BackupService:
 
                 try:
                     inventory = _skill_inventory(skill_path)
-                except (OSError, ValueError, RecursionError):
+                except (OSError, ValueError, RecursionError) as exc:
+                    message = "The skill folder's dependency inputs could not be reviewed"
+                    if isinstance(exc, OSError) and exc.errno == errno.ELOOP:
+                        message = "The skill folder contains a symbolic link. Its dependency inputs could not be reviewed."
                     result.failed.append(DependencyInstallStatus(
                         name=skill_info.name, kind="skill", success=False,
-                        message="The skill folder's dependency inputs could not be reviewed",
+                        message=message,
                     ))
                     continue
                 reviewed_digest = _inventory_digest(inventory)

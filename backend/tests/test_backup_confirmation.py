@@ -312,7 +312,43 @@ async def test_install_refuses_unreviewable_skill_inputs(restore_workspace, tmp_
 
     result = await service.install_dependencies(1, DependencyInstallRequest())
     assert not result.success and not result.confirmation_required
-    assert "could not be reviewed" in result.failed[0].message
+    expected = "The skill folder's dependency inputs could not be reviewed" if kind == "fifo" else (
+        "The skill folder contains a symbolic link. Its dependency inputs could not be reviewed."
+    )
+    assert result.failed[0].message == expected
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["disappeared", "replaced"])
+@pytest.mark.asyncio
+async def test_install_refuses_when_a_listed_skill_directory_changes(restore_workspace, tmp_path, monkeypatch, change):
+    home, service, run, _ = restore_workspace
+    skill = home / ".claude/skills/example-skill"
+    child = skill / "inputs"
+    child.mkdir(parents=True)
+    (skill / "package.json").write_text("{}")
+    register_backup(service, tmp_path / "copied.zip", {}, {"skills": [{"name": "example-skill", "path": str(skill)}]})
+    original = os.fwalk
+    reached_root = False
+
+    def changed(*args, **kwargs):
+        nonlocal reached_root
+        walk = original(*args, **kwargs)
+        try:
+            yield next(walk)
+            reached_root = True
+            child.rename(tmp_path / "old-inputs")
+            if change == "replaced":
+                child.mkdir()
+                yield from walk
+            # The vanished directory was listed but the walker has no subtree to yield.
+        finally:
+            walk.close()
+
+    monkeypatch.setattr(backup_service.os, "fwalk", changed)
+    result = await service.install_dependencies(1, DependencyInstallRequest())
+    assert reached_root and not result.success and not result.confirmation_required
+    assert result.failed[0].message == "The skill folder's dependency inputs could not be reviewed"
     run.assert_not_called()
 
 
