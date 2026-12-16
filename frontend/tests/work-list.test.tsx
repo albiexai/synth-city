@@ -85,6 +85,20 @@ describe("compact Work list", () => { // invariant
     expect(screen.queryByText(/No waiting actor established/)).not.toBeInTheDocument();
   });
 
+  it("names the recorded security reviewer and omits the label for general reviews", async () => {
+    const source = first.items[0];
+    const general = { review_kind: "general", reviewer_member_id: 1, reviewer_name: "Verifier 1", verdict: "accepted" };
+    const security = { review_kind: "security", reviewer_member_id: 2, reviewer_name: "Verifier 2", verdict: "accepted" };
+    serve({ ...first, items: [
+      { ...source, review_facts: [general, security] },
+      { ...first.items[1], review_facts: [general] },
+    ] });
+    renderRoute(<WorkPage />, "/work");
+    const [, reviewed, generalOnly] = await screen.findAllByRole("row");
+    expect(within(reviewed).getByText("Security review accepted by Verifier 2.")).toBeInTheDocument();
+    expect(within(generalOnly).queryByText(/security review/i)).not.toBeInTheDocument();
+  });
+
   it("shows the age and keeps the exact local time in the hover text", async () => {
     vi.useFakeTimers();
     const aged = structuredClone(first);

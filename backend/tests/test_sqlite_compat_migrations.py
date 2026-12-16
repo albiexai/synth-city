@@ -1366,7 +1366,7 @@ async def test_legacy_scope_defaults_preserve_custom_settings_on_repeat_migratio
 
 
 @pytest.mark.asyncio
-async def test_review_cause_migration_preserves_legacy_verdicts_and_snapshots_on_repeat():
+async def test_review_migration_preserves_legacy_verdicts_kinds_and_snapshots_on_repeat():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
@@ -1379,15 +1379,22 @@ async def test_review_cause_migration_preserves_legacy_verdicts_and_snapshots_on
                 await conn.execute(text(f"INSERT INTO {table} VALUES (1, 7, 'changes_required')"))
             await _run_sqlite_compat_migrations(conn)
             assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == (None,)
+            kinds = text("SELECT review_kind FROM github_head_reviews ORDER BY id")
+            assert (await conn.execute(kinds)).scalars().all() == ["general"]
+            await conn.execute(text(
+                "INSERT INTO github_head_reviews (id, work_item_id, verdict, review_kind) VALUES (2, 8, 'accepted', 'security')"
+            ))
+            await conn.execute(text("INSERT INTO github_head_reviews (id, work_item_id, verdict) VALUES (3, 9, 'accepted')"))
             await conn.execute(text("UPDATE team_github_scopes SET review_causes='[\"Test gap\"]'"))
             for table in tables:
-                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table} WHERE id=1")
                 assert (await conn.execute(query)).one() == ("changes_required", None, None, None, None)
                 await conn.execute(text(f"UPDATE {table} SET cause='Test gap', cause_options='[\"Test gap\"]'"))
             await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(kinds)).scalars().all() == ["general", "security", "general"]
             assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == ('["Test gap"]',)
             for table in tables:
-                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table} WHERE id=1")
                 assert (await conn.execute(query)).one() == ("changes_required", "Test gap", '["Test gap"]', None, None)
     finally:
         await engine.dispose()

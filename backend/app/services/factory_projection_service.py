@@ -25,7 +25,7 @@ from app.services import campaign_progress_service as campaign_progress
 from app.services import campaign_record_service as campaigns
 from app.services.factory_audit_service import current_context_key
 from app.services.factory_verifying_wait import SUMMARIES as VERIFYING_SUMMARIES
-from app.services.factory_verifying_wait import explain_verifying, load_verifying_facts
+from app.services.factory_verifying_wait import explain_verifying, load_active_head_reviews, load_verifying_facts, observed_head
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.github_client import github_client
@@ -602,7 +602,15 @@ async def work_projections(db, rows, now, owner_positions=None):
             if intake(scope, team, runtime).state == "eligible"
         })
     routing_time = naive_utc(utc_now())
-    verifying_facts = await load_verifying_facts(db, rows, routing_time)
+    observed_heads = {item.id: observed_head(item) for item, _, _ in rows}
+    head_reviews = await load_active_head_reviews(db, [
+        item.id for item, _, _ in rows
+        if item.dispatch_status == "verifying" or (
+            item.pr_number is not None and item.dispatch_nonce and observed_heads[item.id]
+            and item.attempt_phase != "diagnostic"
+        )
+    ])
+    verifying_facts = await load_verifying_facts(db, rows, routing_time, head_reviews=head_reviews)
     for item, scope, team in rows:
         auth = authority[item.id]
         workspace, refusal = bindings_by_item.get(item.id, (None, None))
@@ -653,6 +661,17 @@ async def work_projections(db, rows, now, owner_positions=None):
             safe["last_verified_sha"] = None
         queue_order = owner_positions.get(item.id)
         identity = github_identity(scope)
+        review_facts = []
+        head = observed_heads[item.id]
+        if head and item.attempt_phase != "diagnostic":
+            for review in head_reviews.get(item.id, ()):
+                if (review.dispatch_nonce, review.pr_number, review.head_sha) != (item.dispatch_nonce, item.pr_number, head):
+                    continue
+                reviewer = members_by_id.get(review.reviewer_member_id)
+                review_facts.append(wire.WorkHeadReview(
+                    review_kind=review.review_kind, verdict=review.verdict, reviewer_member_id=review.reviewer_member_id,
+                    reviewer_name=reviewer.display_name if reviewer and reviewer.team_preset_id == team.id else None,
+                ))
         result.append(wire.WorkProjection(
             item=wire.SafeWorkItem(**safe), team=wire.TeamReference(id=team.id, name=team.name),
             repository=wire.WorkRepository(scope_id=scope.id, github=identity,
@@ -669,6 +688,7 @@ async def work_projections(db, rows, now, owner_positions=None):
                             workspace_wait_counts=workspace_waits.get(scope.id),
                             verifying_facts=dataclasses.replace(verifying_facts[item.id], owner_name=slot.display_name if slot else None)
                             if item.id in verifying_facts else None, now=routing_time),
+            review_facts=review_facts,
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
                                   max_approval_rounds=scope.max_approval_rounds, continuation_enabled=scope.continuation_enabled),

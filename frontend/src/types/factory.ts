@@ -225,6 +225,13 @@ export type WaitingActor = {
   name?: string | null;
 };
 
+export type WorkHeadReview = {
+  review_kind: "general" | "security";
+  reviewer_member_id: number;
+  reviewer_name: string | null;
+  verdict: "accepted" | "changes_required";
+};
+
 export type WorkPolicy = {
   continuation_enabled: boolean;
   max_approval_rounds: number;
@@ -252,6 +259,7 @@ export type WorkProjection = {
   owner_queue_position?: number;
   policy: WorkPolicy;
   repository: WorkRepository;
+  review_facts?: WorkHeadReview[];
   session: SessionAssociation;
   team: TeamReference;
   waiting: WaitingActor | null;

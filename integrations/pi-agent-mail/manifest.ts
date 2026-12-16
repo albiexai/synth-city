@@ -1220,7 +1220,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_record_head_review",
-    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    ",
+    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    The review_kind argument records a general or security verdict for that head.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1274,6 +1274,15 @@ export const manifest = [
           ],
           "default": null,
           "title": "Corrections"
+        },
+        "review_kind": {
+          "default": "general",
+          "enum": [
+            "general",
+            "security"
+          ],
+          "title": "Review Kind",
+          "type": "string"
         }
       },
       "required": [

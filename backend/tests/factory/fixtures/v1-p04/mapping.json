@@ -92,7 +92,7 @@
   "fallback_category": "unknown",
   "reason_summaries": {
     "abandoned_by_operator": "Operator requested stop. Retry may remain available.",
-    "acceptance_recorded": "An acceptance is recorded. The factory does not track a second one.",
+    "acceptance_recorded": "A verifier acceptance is recorded.",
     "active_continuation": "Resolve the active continuation before retrying.",
     "approval_pending": "Waiting for the designated Leader's decision.",
     "attempt_escalated": "The attempt is stopped in factory tracking and needs attention.",
