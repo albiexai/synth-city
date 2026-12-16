@@ -50,7 +50,7 @@ func readBoard(ctx context.Context, client reader, q factory.Query, allTime bool
 func (m *model) clearBoardHistory() {
 	m.query.Cursor = ""
 	m.pages, m.events, m.attention = nil, observe.Feed{}, sample{}
-	m.lastPanel, m.selected = nil, sample{}
+	m.selected = sample{}
 	m.note = ""
 	m.closeSearch()
 }

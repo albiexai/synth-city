@@ -32,7 +32,7 @@ func TestIssueSearchInspectsSelectedRepoAndRestoresBoard(t *testing.T) {
 	}
 	m.key("down", epoch)
 	m.key("enter", epoch)
-	if m.inspect.id != 92 || !strings.Contains(m.view(), "Details #92") {
+	if m.pinned == nil || m.pinned.id != 92 || !strings.Contains(m.view(), "Details · work #92 · not in this list") {
 		t.Fatal(m.view())
 	}
 	m.key("esc", epoch)
@@ -40,7 +40,7 @@ func TestIssueSearchInspectsSelectedRepoAndRestoresBoard(t *testing.T) {
 		t.Fatal(v)
 	}
 	m.key("esc", epoch)
-	if m.search != nil || m.selected.work.ID != 37 || m.query.Cursor != "page-two" || m.inspect != nil {
+	if m.search != nil || m.selected.work.ID != 37 || m.query.Cursor != "page-two" || m.pinned != nil {
 		t.Fatal("lost board position")
 	}
 }

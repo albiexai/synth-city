@@ -84,9 +84,9 @@ func frameRails(height, available int) bool {
 // The header and feed reserve their rows before allocating the panes. A new
 // feed entry never moves the row the operator is reading out of view.
 type frame struct {
-	header                  []string
-	body, feed, left, right int
-	rails                   bool
+	header     []string
+	body, feed int
+	rails      bool
 }
 
 func compose(s screen, p ink) frame {
@@ -104,7 +104,7 @@ func compose(s screen, p ink) frame {
 	case strings.HasPrefix(status, "Live"):
 		statusInk = ready
 	}
-	f := frame{right: w}
+	var f frame
 	const brand = "SYNTH CITY"
 	stacked := w < 52 && h >= 5
 	titleWidth := w
@@ -183,14 +183,11 @@ func compose(s screen, p ink) frame {
 		f.header = append(f.header, frameRule(p, "━", w))
 		remaining -= 2
 	}
-	if remaining >= 8 && !s.Help && !s.FeedHidden {
+	// The panes need the room: the changes strip waits for a terminal of 30 rows.
+	if remaining >= 8 && !s.Help && !s.FeedHidden && (h >= 30 || len(s.Panes.visible()) == 0) {
 		f.feed = min(5, max(2, remaining/4))
 	}
 	f.body = max(0, remaining-f.feed)
-	if w >= 100 && s.Inspect && !s.Follow && !s.Help {
-		f.left = w * 55 / 100
-		f.right = w - f.left - 3 // column gutter and separator
-	}
 	return f
 }
 
@@ -239,22 +236,10 @@ func render(s screen) string {
 	switch {
 	case s.Help:
 		body = helpRows(s, p)
-	case f.left > 0:
-		list := listRows(s, p, f.left, f.body)
-		detail, _ := detailRows(s, p, f.right, f.body)
-		separator := " " + p.apply(accent, "┃") + " "
-		for i := range min(f.body, max(len(list), len(detail))) {
-			var l, r string
-			if i < len(list) {
-				l = list[i]
-			}
-			if i < len(detail) {
-				r = detail[i]
-			}
-			body = append(body, pad(clip(l, f.left), f.left)+separator+r)
-		}
 	case s.Follow || s.Inspect:
 		body, _ = detailRows(s, p, s.Width, f.body)
+	case len(s.Panes.visible()) > 0:
+		body = paneRows(s, p, s.Width, f.body)
 	default:
 		body = listRows(s, p, s.Width, f.body)
 	}
@@ -423,6 +408,7 @@ func listRows(s screen, p ink, width, height int) []string {
 	return rows
 }
 
+// detailRows is the follow-mode details screen: a title row, then the facts.
 func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	if height < 1 || width < 1 {
 		return nil, 0
@@ -434,11 +420,19 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	if s.Selected != 0 {
 		label += " " + workID(s.Selected)
 	}
-	var rows []string
-	rows = append(rows, p.selection(label+" · focused", width))
-	height--
-	if height == 0 {
+	rows := []string{p.selection(label+" · focused", width)}
+	if height == 1 {
 		return rows, 0
+	}
+	facts, limit := detailFacts(s, p, width, height-1)
+	return append(rows, facts...), limit
+}
+
+// detailFacts is the body of the details: the item's facts, or why there are none.
+// It is the Details pane's content, and follow mode's under its title.
+func detailFacts(s screen, p ink, width, height int) ([]string, int) {
+	if height < 1 || width < 1 {
+		return nil, 0
 	}
 	work := s.Detail
 	if work == nil || work.ID != s.Selected {
@@ -458,7 +452,7 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 				message = "Reading details…"
 			}
 		}
-		return append(rows, p.apply(quiet, message)), 0
+		return []string{p.apply(quiet, message)}, 0
 	}
 	var facts []string
 	add := func(key, value string, style lipgloss.Style) {
@@ -493,7 +487,7 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	add("", observedLabel(s.DetailAt, s.Now), quiet)
 	limit := max(0, len(facts)-height)
 	offset := min(max(s.DetailScroll, 0), limit)
-	return append(rows, facts[offset:min(offset+height, len(facts))]...), limit
+	return facts[offset:min(offset+height, len(facts))], limit
 }
 
 // observedLabel says how old the last observation of an item is. A missing
@@ -521,7 +515,7 @@ func maxDetailScroll(s screen) int {
 		return 0
 	}
 	f := compose(s, false)
-	_, limit := detailRows(s, false, f.right, f.body)
+	_, limit := detailRows(s, false, s.Width, f.body)
 	return limit
 }
 
@@ -587,12 +581,13 @@ func keyStrip(s screen, p ink) string {
 		}
 		hints = append(hints, "a attention")
 	default:
-		hints = []string{"Enter details", "n needs you", "i issue", "/ find", "m agents", "S Supervisor", feedHint}
+		details := "Enter details"
+		if s.Panes.open[paneDetails] {
+			details = "d hide details"
+		}
+		hints = []string{details, "n needs you", "i issue", "/ find", "m agents", "S Supervisor", feedHint}
 		if s.BoardScope != "" {
 			hints = append([]string{"w scope"}, hints...)
-		}
-		if s.CanRecall {
-			hints = append(hints, "d recall")
 		}
 		hints = append(hints, "p campaigns", "o browser", "y copy URL", "t team", "T teams", "C campaigns", "j/k move", "a attention", "c category")
 		if s.HasPrev || s.HasNext {
@@ -648,7 +643,7 @@ func helpRows(s screen, p ink) []string {
 		bind("/", "Search workboard by GitHub issue number")
 		bind("↑/↓  j/k", "Select work · scroll in detail")
 		bind("Enter", "Open details for the selected item")
-		bind("d", "Hide details / recall the last panel")
+		bind("d", "Show / hide the Details pane")
 		bind("Esc", "Back to previous view")
 		bind("a", "Jump to latest attention")
 		bind("t", "Filter board by team")

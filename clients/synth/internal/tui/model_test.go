@@ -135,40 +135,36 @@ func sendPage(m *model, now time.Time, items ...factory.Work) {
 	reply(m, board, page(items...), factory.Work{}, nil, now)
 }
 
-func TestAttentionJumpReturnsToSameInspectionAndScroll(t *testing.T) {
+func TestEscAfterAttentionJumpRestoresSelection(t *testing.T) {
 	m, _ := testModel(t, 0)
 	a, b := row(81, "active"), row(29, "active")
 	sendPage(m, epoch, b, a)
 	m.key("down", epoch)
 	m.key("enter", epoch)
-	if s := m.screen(epoch); !s.Inspect || s.Detail == nil || s.Detail.ID != a.ID || !s.Loading {
-		t.Fatalf("opening should show the cached row while fetching: %+v", s)
+	if s := m.screen(epoch); !s.Panes.open[paneDetails] || s.Detail == nil || s.Detail.ID != a.ID || s.Loading || s.Pinned {
+		t.Fatalf("opening should show the selected row, read with the board: %+v", s)
 	}
 	a.Owner = "Builder"
-	reply(m, item, factory.Page{}, a, nil, epoch)
-	m.inspect.scroll = 4 // position the reader has reached in the detail view
 	b.Category, b.Waiting = "attention", "choose release branch"
 	sendPage(m, epoch.Add(time.Second), a, b, row(30, "attention"))
 	s := m.screen(epoch.Add(time.Second))
 	events := slices.Clone(s.Events)
 	changes := strings.Join(events, "\n")
-	if s.Selected != a.ID || s.DetailScroll != 4 || !strings.HasPrefix(s.Note, "Attention · #29") || len(events) != 2 || !strings.Contains(changes, b.Waiting) || !strings.Contains(changes, "Builder") {
-		t.Fatalf("board change interrupted reader or was missed: %+v", s)
+	if s.Selected != a.ID || s.Detail.Owner != "Builder" || !strings.HasPrefix(s.Note, "Attention · #29") || len(events) != 2 || !strings.Contains(changes, b.Waiting) || !strings.Contains(changes, "Builder") {
+		t.Fatalf("board change interrupted the pane or was missed: %+v", s)
 	}
 	m.key("a", epoch)
-	if s := m.screen(epoch); s.Detail.ID != b.ID || s.Detail.Waiting != b.Waiting || s.DetailScroll != 0 {
+	if s := m.screen(epoch); s.Selected != b.ID || s.Detail.ID != b.ID || s.Detail.Waiting != b.Waiting || s.Pinned {
 		t.Fatalf("jump didn't show the reason immediately: %+v", s)
 	}
-	obsolete := result{resource: item, ticket: m.reads[item].ticket, work: b}
 	sendPage(m, epoch.Add(2*time.Second), b) // A fell off the page, not necessarily finished
 	m.key("esc", epoch)
-	m.apply(obsolete, epoch)
-	if s := m.screen(epoch); s.Detail.ID != a.ID || s.Detail.Owner != "Builder" || s.DetailScroll != 4 || !slices.Equal(s.Events, events) {
+	if s := m.screen(epoch); s.Selected != a.ID || s.Detail.ID != a.ID || s.Detail.Owner != "Builder" || !s.Pinned || !slices.Equal(s.Events, events) {
 		t.Fatalf("did not restore A intact: %+v", s)
 	}
 	m.key("esc", epoch)
-	if s := m.screen(epoch); s.Inspect || s.Selected != a.ID || s.Detail.ID != a.ID {
-		t.Fatalf("lost selected ID after leaving detail: %+v", s)
+	if s := m.screen(epoch); s.Panes.open[paneDetails] || s.Selected != a.ID || s.Detail.ID != a.ID || s.Pinned {
+		t.Fatalf("lost selected ID after closing the pane: %+v", s)
 	}
 	m.key("down", epoch)
 	if m.selected.work.ID != b.ID {
@@ -176,30 +172,139 @@ func TestAttentionJumpReturnsToSameInspectionAndScroll(t *testing.T) {
 	}
 }
 
-func TestDismissAndRecallDetailsWithoutMovingBoardSelection(t *testing.T) {
+func TestDetailsToggle(t *testing.T) {
 	m, _ := testModel(t, 0)
-	m.width, m.height = 120, 14
+	m.width, m.height = 120, 30
 	a, b := row(81, "active"), row(29, "review")
-	a.Waiting = strings.Repeat("Long explanation. ", 80)
 	sendPage(m, epoch, a, b)
-	m.key("enter", epoch)
-	m.key("j", epoch)
-	if m.inspect.scroll != 1 || m.selected.work.ID != a.ID {
-		t.Fatal("focused arrow did not scroll the detail independently")
+	if m.panes.open[paneDetails] {
+		t.Fatal("Details start closed")
 	}
 	m.key("d", epoch)
-	m.key("j", epoch)
-	if m.inspect != nil || m.reads[item].cancel != nil || m.selected.work.ID != b.ID {
-		t.Fatal("dismissed inspector kept focus or continued to fetch")
+	if !m.panes.open[paneDetails] {
+		t.Fatal("d did not open Details")
 	}
 	m.key("d", epoch)
-	if m.inspect.id != a.ID || m.inspect.scroll != 1 {
-		t.Fatal("recall lost the inspected item or its reading position")
+	if m.panes.open[paneDetails] || m.reads[item].cancel != nil {
+		t.Fatal("d did not close Details")
 	}
-	m.key("esc", epoch)
 	m.key("enter", epoch)
-	if m.inspect.id != b.ID || m.inspect.scroll != 0 {
-		t.Fatal("Enter should inspect the board selection, not recall another item")
+	m.key("enter", epoch)
+	if !m.panes.open[paneDetails] {
+		t.Fatal("Enter did not open Details, or a second Enter closed it")
+	}
+	if m.selected.work.ID != a.ID {
+		t.Fatal("toggling moved the selection")
+	}
+}
+
+func TestDetailsFollowsSelection(t *testing.T) {
+	m, _ := testModel(t, 0)
+	m.width, m.height = 160, 40
+	a, b := row(81, "active"), row(29, "review")
+	a.Title, b.Title = "First item", "Second item"
+	sendPage(m, epoch, a, b)
+	m.key("d", epoch)
+	if v := m.view(); !strings.Contains(v, "Details · work #81") || !strings.Contains(v, "First item") {
+		t.Fatalf("Details does not show the selection:\n%s", v)
+	}
+	m.key("down", epoch)
+	v := m.view()
+	if !strings.Contains(v, "Details · work #29") || strings.Contains(v, "Details · work #81") {
+		t.Fatalf("Details did not follow ↓:\n%s", v)
+	}
+	if m.reads[item].cancel != nil {
+		t.Fatal("an item on the page needs no read by ID")
+	}
+}
+
+func TestJumpOffPagePins(t *testing.T) {
+	m, s := testModel(t, 0)
+	m.width, m.height = 160, 40
+	on := row(1, "active")
+	sendPage(m, epoch, on)
+	off := row(9, "attention")
+	off.Title = "Off the page"
+	m.attention = sample{off, epoch}
+	s.detail = off
+	cmd := m.key("a", epoch)
+	if cmd == nil {
+		t.Fatal("pinning an item starts a read by ID")
+	}
+	if sc := m.screen(epoch); !sc.Pinned || sc.Selected != 9 {
+		t.Fatalf("not pinned: %+v", sc)
+	}
+	if v := m.view(); !strings.Contains(v, "Details · work #9 · not in this list") {
+		t.Fatalf("the pane does not say the item is not in the list:\n%s", v)
+	}
+	m.key("down", epoch)
+	if sc := m.screen(epoch); sc.Pinned || sc.Selected != 1 || m.pinned != nil || m.reads[item].cancel != nil {
+		t.Fatalf("↓ did not return to the list's order and clear the pin: %+v", sc)
+	}
+}
+
+func TestPinnedItemRefreshes(t *testing.T) {
+	m, s := testModel(t, 0)
+	m.width, m.height = 160, 40
+	sendPage(m, epoch, row(1, "active"))
+	off := row(9, "active")
+	m.attention = sample{off, epoch}
+	s.detail = off
+	m.apply(m.key("a", epoch)().(result), epoch)
+	if len(s.ids) != 1 || s.ids[0] != 9 {
+		t.Fatalf("first read: %v", s.ids)
+	}
+	m.reads[item].due = time.Now().Add(-time.Second) // the next tick finds the read due
+	timer := m.schedule(time.Now())
+	if timer == nil {
+		t.Fatal("no refresh scheduled for the pinned item")
+	}
+	_, cmd := m.Update(timer())
+	if cmd == nil || m.reads[item].cancel == nil {
+		t.Fatal("a pinned item is not read again on the next tick")
+	}
+	cmd()
+}
+
+func TestSelectedItemLeavingListKeepsPanes(t *testing.T) {
+	m, _ := testModel(t, 0)
+	m.width, m.height = 160, 40
+	a, b := row(1, "active"), row(2, "active")
+	a.Title, b.Title = "First", "Second"
+	sendPage(m, epoch, a, b)
+	m.key("down", epoch)
+	m.key("d", epoch)
+	sendPage(m, epoch.Add(time.Second), a) // #2 left the page
+	s := m.screen(epoch.Add(time.Second))
+	if !s.Panes.open[paneDetails] || s.Selected != 2 || !s.Pinned || s.Detail.ID != 2 {
+		t.Fatalf("the pane lost the item that left the list: %+v", s)
+	}
+	if v := m.view(); !strings.Contains(v, "Details · work #2 · not in this list") {
+		t.Fatalf("no 'not in this list':\n%s", v)
+	}
+	m.key("down", epoch)
+	if m.selected.work.ID != 1 || m.pinned != nil {
+		t.Fatalf("↓ should select the list's first item, selected %d", m.selected.work.ID)
+	}
+}
+
+func TestChangesStripYieldsToPanes(t *testing.T) {
+	m, _ := testModel(t, 0)
+	sendPage(m, epoch, row(1, "active"))
+	m.events.Add("Observation gap · board paused; new baseline")
+	m.key("d", epoch)
+	m.width, m.height = 160, 24
+	if v := m.view(); strings.Contains(v, "Observed changes") {
+		t.Fatalf("the strip shows at 24 rows with Details open:\n%s", v)
+	}
+	m.width, m.height = 160, 40
+	if v := m.view(); !strings.Contains(v, "Observed changes") {
+		t.Fatalf("the strip is missing at 40 rows:\n%s", v)
+	}
+	m.key("d", epoch)
+	m.height = 24
+	if v := m.view(); !strings.Contains(v, "Observed changes") {
+		t.Fatalf("the strip is missing with no pane open:\n%s", v)
 	}
 }
 
@@ -318,10 +423,11 @@ func TestFollowPollsOnlyRequestedIDAndKeepsLastGoodOnFailure(t *testing.T) {
 
 func TestWakeStartsOnlyDueResourcesAndQuitCancelsReads(t *testing.T) {
 	m, s := testModel(t, 0)
-	a := row(4, "active")
-	sendPage(m, epoch, a)
-	m.key("enter", epoch)
-	reply(m, item, factory.Page{}, a, nil, epoch)
+	sendPage(m, epoch, row(4, "active"))
+	off := row(7, "active") // an item off the page is read by ID, on its own schedule
+	m.attention = sample{off, epoch}
+	m.key("a", epoch)
+	reply(m, item, factory.Page{}, off, nil, epoch)
 	m.reads[item].due = time.Now().Add(time.Hour)
 	timer := m.schedule(time.Now())
 	if timer == nil {
@@ -349,7 +455,6 @@ func TestOffPageDetailDoesNotReplayBoardTransitions(t *testing.T) {
 	a, b := row(15, "active"), row(16, "review")
 	sendPage(m, epoch, a, b)
 	m.key("enter", epoch)
-	reply(m, item, factory.Page{}, a, nil, epoch)
 	a.Category = "attention"
 	sendPage(m, epoch.Add(time.Second), a, b)
 	sendPage(m, epoch.Add(2*time.Second), b)
@@ -384,14 +489,12 @@ func TestBoardShowsDeferredAndUnknownCategories(t *testing.T) {
 	m.query.Category = "all"
 	m.key("down", epoch)
 	m.key("enter", epoch)
-	reply(m, item, factory.Page{}, newer, nil, epoch)
 	if detail := render(m.screen(epoch)); !strings.Contains(detail, "unknown") || !strings.Contains(detail, "Category") || !strings.Contains(detail, "later") {
 		t.Fatalf("the detail does not keep the raw category:\n%s", detail)
 	}
 	m.key("esc", epoch)
 	m.key("up", epoch)
 	m.key("enter", epoch)
-	reply(m, item, factory.Page{}, later, nil, epoch)
 	if detail := render(m.screen(epoch)); strings.Contains(detail, "Category") || !strings.Contains(detail, "State       Deferred") {
 		t.Fatalf("a known category shows a raw line, or the state is not Deferred:\n%s", detail)
 	}
@@ -405,4 +508,51 @@ func TestWatchWorkStaysDetailOnly(t *testing.T) {
 	s.detail = factory.Work{ID: 91, GitHubOwner: "team", GitHubRepo: "project", IssueNumber: 720, Title: "Build index", Category: "active", Status: "running", Team: "Core", Repository: "team/project", Session: "bound", PR: 731}
 	m.apply(m.begin()().(result), epoch)
 	assertGolden(t, "follow_detail", render(m.screen(epoch)))
+}
+
+func TestEscFromNeedsYouReturnsToPanel(t *testing.T) {
+	m, s := testModel(t, 0)
+	m.width, m.height = 160, 40
+	sendPage(m, epoch, row(1, "active"))
+	m.inbox = &inboxPanel{Inbox: factory.Inbox{Rows: []factory.InboxRow{{WorkID: 5, Title: "Needs a decision"}}}}
+	s.detail = row(5, "attention")
+	if v := m.view(); !strings.Contains(v, "Needs you") {
+		t.Fatalf("the panel is not open:\n%s", v)
+	}
+	cmd := m.key("enter", epoch)
+	if cmd == nil || !m.screen(epoch).Pinned || m.inbox == nil {
+		t.Fatal("Enter did not pin the item and keep the panel open underneath")
+	}
+	if v := m.view(); strings.Contains(v, "Needs a decision") || !strings.Contains(v, "Details · work #5 · not in this list") {
+		t.Fatalf("the board does not show the pinned item:\n%s", v)
+	}
+	m.key("esc", epoch)
+	if s := m.screen(epoch); s.Pinned || s.Selected != 1 {
+		t.Fatalf("Esc did not clear the pin and restore the selection: %+v", s)
+	}
+	if v := m.view(); !strings.Contains(v, "Needs a decision") {
+		t.Fatalf("Esc did not show Needs you again:\n%s", v)
+	}
+}
+
+func TestEscFromFindReturnsToResults(t *testing.T) {
+	m, c := testModel(t, 0)
+	m.width, m.height = 160, 40
+	sendPage(m, epoch, row(1, "active"))
+	m.key("/", epoch)
+	m.Update(tea.PasteMsg{Content: "37"})
+	hit := factory.Work{ID: 91, IssueNumber: 37, GitHubOwner: "A", GitHubRepo: "docs", Title: "Found it"}
+	c.searchMatches = []factory.Work{hit}
+	m.receiveSearch(m.key("enter", epoch)().(searchResult), epoch)
+	cmd := m.key("enter", epoch)
+	if cmd == nil || m.pinned == nil || m.pinned.id != 91 || m.search == nil {
+		t.Fatal("Enter on a result did not pin it and keep find open underneath")
+	}
+	if v := m.view(); !strings.Contains(v, "Details · work #91 · not in this list") || strings.Contains(v, "Find GitHub issue") {
+		t.Fatalf("the board does not show the result:\n%s", v)
+	}
+	m.key("esc", epoch)
+	if v := m.view(); !strings.Contains(v, "A/docs#37 · work #91") || m.pinned != nil {
+		t.Fatalf("Esc did not return to the results:\n%s", v)
+	}
 }

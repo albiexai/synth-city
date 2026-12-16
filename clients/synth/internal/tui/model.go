@@ -33,7 +33,8 @@ type screen struct {
 	FeedHidden                             bool
 	SortUnsupported                        bool
 	HasNext, HasPrev                       bool
-	CanRecall                              bool
+	Panes                                  paneSet
+	Pinned                                 bool // the pane shows an item that is not on this page, read by ID
 	TeamLabel, BoardScope                  string
 	Host                                   string
 	Versions                               factory.Versions
@@ -119,6 +120,13 @@ type inspection struct {
 	observing bool // previous detail read was not already covered by the board
 }
 
+// returnPoint is the selection before a jump, and whether the jump left Needs you
+// or find open underneath.
+type returnPoint struct {
+	sel     sample
+	overlay bool
+}
+
 type bookmark struct {
 	cursor    string
 	selection sample
@@ -159,14 +167,17 @@ type model struct {
 	checkVersions        tea.Cmd
 	width, height        int
 
-	reads     [2]readState
-	page      factory.Page
-	index     map[int64]int
-	selected  sample
-	pages     []bookmark
-	inspect   *inspection
-	lastPanel *inspection
-	returns   []inspection
+	reads    [2]readState
+	page     factory.Page
+	index    map[int64]int
+	selected sample
+	pages    []bookmark
+	inspect  *inspection // follow mode: the one item the watch shows, read by ID
+	pinned   *inspection // the Details pane's item while it is not on the current page, read by ID
+	panes    paneSet
+	returns  []returnPoint // where Esc goes back to after a jump
+	// overlayHidden hides Needs you or find while a jump from it shows the board.
+	overlayHidden bool
 
 	events    observe.Feed
 	attention sample
@@ -195,7 +206,7 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 	if q.Category == "" {
 		q.Category = "all"
 	}
-	m := &model{ctx: ctx, client: c, query: q, interval: interval, index: make(map[int64]int)}
+	m := &model{ctx: ctx, client: c, query: q, interval: interval, index: make(map[int64]int), panes: paneSet{focus: focusList}}
 	m.signer, _ = c.(signer)
 	m.tokenNotice, _ = c.(tokenNoticer)
 	m.overviewer, _ = c.(overviewReader)
@@ -232,7 +243,7 @@ func (m *model) start(k resource) tea.Cmd {
 			return msg
 		}
 	}
-	id := m.inspect.id
+	id := m.byID().id
 	return func() tea.Msg {
 		d, err := client.Show(ctx, id)
 		return result{resource: k, ticket: ticket, work: d.Work, err: err}
@@ -244,7 +255,7 @@ func (m *model) refresh() tea.Cmd {
 	if !m.follow {
 		a = m.start(board)
 	}
-	if m.inspect != nil {
+	if m.byID() != nil {
 		b = m.start(item)
 	}
 	return tea.Batch(a, b)
@@ -281,16 +292,8 @@ func (m *model) acceptPage(page factory.Page, now time.Time, compare bool) {
 	} else if m.selected.work.ID == 0 && len(page.Items) > 0 {
 		m.selected = sample{page.Items[0], now}
 	}
-	// The list already contains usable detail. Don't replace a detail-endpoint
-	// observation with a concurrent list read, which could be older.
-	if m.inspect != nil {
-		if i, ok := m.index[m.inspect.id]; ok {
-			m.inspect.observing = false
-			if m.reads[item].lastGood.IsZero() {
-				m.inspect.sample = sample{page.Items[i], now}
-			}
-		}
-	}
+	// The Details pane reads by ID only when its item is off this page.
+	m.syncPin(now, false)
 }
 
 func (m *model) apply(msg result, now time.Time) {
@@ -335,13 +338,17 @@ func (m *model) apply(msg result, now time.Time) {
 			}
 			m.acceptPage(msg.page, now, !baseline)
 		} else {
-			if !baseline && observing && m.inspect.observing {
-				m.compare(m.inspect.work, msg.work, now)
+			ins := m.byID()
+			if ins == nil {
+				return
 			}
-			m.inspect.observing = observing
-			m.inspect.sample = sample{msg.work, now}
+			if !baseline && observing && ins.observing {
+				m.compare(ins.work, msg.work, now)
+			}
+			ins.observing = observing
+			ins.sample = sample{msg.work, now}
 			if m.selected.work.ID == msg.work.ID && !onPage {
-				m.selected = m.inspect.sample
+				m.selected = ins.sample
 			}
 		}
 		r.lastGood, r.err, r.paused, r.delay = now, nil, m.frozen, m.interval
@@ -351,27 +358,112 @@ func (m *model) apply(msg result, now time.Time) {
 	}
 }
 
-func (m *model) open(v inspection) tea.Cmd {
-	m.reads[item].reset()
-	m.inspect = &v
-	return m.start(item)
-}
-
-func (m *model) hideDetails() {
-	m.lastPanel, m.inspect = m.inspect, nil
-	m.returns = nil
-	m.reads[item].reset()
-}
-
-func (m *model) back() tea.Cmd {
-	if n := len(m.returns); n > 0 {
-		v := m.returns[n-1]
-		m.returns[n-1] = inspection{}
-		m.returns = m.returns[:n-1]
-		return m.open(v)
+// byID is the inspection that is read by ID: the followed item, or the pinned one.
+func (m *model) byID() *inspection {
+	if m.follow {
+		return m.inspect
 	}
-	if !m.follow {
-		m.hideDetails()
+	return m.pinned
+}
+
+// shown is the work item the screen is about.
+func (m *model) shown() factory.Work {
+	if m.follow && m.inspect != nil {
+		return m.inspect.work
+	}
+	return m.selected.work
+}
+
+// onPage says whether the item is in the current page of the list.
+func (m *model) onPage(id int64) bool {
+	_, ok := m.index[id]
+	return ok
+}
+
+// syncPin keeps the Details pane's by-ID read in step with the selection. The
+// pane reads by ID only while it is open and its item is not on the page. It starts
+// that read at once when start is true, and otherwise makes it due now.
+func (m *model) syncPin(now time.Time, start bool) tea.Cmd {
+	if m.follow {
+		return nil
+	}
+	id := m.selected.work.ID
+	if !m.panes.open[paneDetails] || id == 0 || m.onPage(id) {
+		if m.pinned != nil {
+			m.pinned = nil
+			m.reads[item].reset()
+		}
+		return nil
+	}
+	if m.pinned != nil && m.pinned.id == id {
+		return nil
+	}
+	m.reads[item].reset()
+	m.pinned = &inspection{id: id, sample: m.selected}
+	if start {
+		return m.start(item)
+	}
+	m.reads[item].due = now
+	return nil
+}
+
+// selectWork is the one place a selection in the list changes. It drops a pin: the
+// selection is on the page again.
+func (m *model) selectWork(s sample) tea.Cmd {
+	m.selected = s
+	if m.pinned != nil {
+		m.pinned = nil
+		m.reads[item].reset()
+	}
+	return nil
+}
+
+// showWork makes the Details pane show an item for a jump. An item on the current
+// page is selected. Any other is pinned: the pane shows it by ID, with "not in this list".
+func (m *model) showWork(s sample, now time.Time) tea.Cmd {
+	m.panes.open[paneDetails] = true
+	if i, ok := m.index[s.work.ID]; ok {
+		return m.selectWork(sample{m.page.Items[i], m.reads[board].lastGood})
+	}
+	m.selected = s
+	return m.syncPin(now, true)
+}
+
+// jumpFromPanel shows an item chosen in Needs you or find. The panel stays open
+// underneath, out of sight, and Esc brings it back.
+func (m *model) jumpFromPanel(s sample, now time.Time) tea.Cmd {
+	m.returns = append(m.returns, returnPoint{sel: m.selected, overlay: true})
+	m.overlayHidden = true
+	return m.showWork(s, now)
+}
+
+func (m *model) closeDetails() {
+	m.panes.open[paneDetails] = false
+	if m.panes.focus == int(paneDetails) {
+		m.panes.focus = focusList
+	}
+	m.pinned = nil
+	m.returns = nil
+	m.overlayHidden = false
+	m.reads[item].reset()
+}
+
+// back undoes the last jump, or else closes the Details pane.
+func (m *model) back(now time.Time) tea.Cmd {
+	if n := len(m.returns); n > 0 {
+		rp := m.returns[n-1]
+		m.returns[n-1] = returnPoint{}
+		m.returns = m.returns[:n-1]
+		m.selected = rp.sel
+		if rp.overlay {
+			m.overlayHidden = false
+		}
+		m.pinned = nil
+		m.reads[item].reset()
+		return m.syncPin(now, true)
+	}
+	if m.panes.open[paneDetails] {
+		m.closeDetails()
 	}
 	return nil
 }
@@ -382,27 +474,31 @@ func (m *model) jump(now time.Time) tea.Cmd {
 		m.notice("No observed transition into attention yet", now)
 		return nil
 	}
-	if m.inspect != nil {
+	if m.follow {
 		if m.inspect.id == s.work.ID {
 			m.notice("Already inspecting the latest attention item", now)
-			return nil
 		}
-		m.returns = append(m.returns, *m.inspect)
+		return nil
 	}
+	if m.panes.open[paneDetails] && m.selected.work.ID == s.work.ID {
+		m.notice("Already inspecting the latest attention item", now)
+		return nil
+	}
+	m.returns = append(m.returns, returnPoint{sel: m.selected})
 	if i, ok := m.index[s.work.ID]; ok {
 		s = sample{m.page.Items[i], m.reads[board].lastGood}
 	}
-	return m.open(inspection{id: s.work.ID, sample: s})
+	return m.showWork(s, now)
 }
 
-func (m *model) move(direction int, now time.Time) {
-	if m.inspect != nil {
+func (m *model) move(direction int, now time.Time) tea.Cmd {
+	if m.follow {
 		limit := maxDetailScroll(m.screen(now))
 		m.inspect.scroll = max(0, min(limit, min(m.inspect.scroll, limit)+direction))
-		return
+		return nil
 	}
 	if len(m.page.Items) == 0 {
-		return
+		return nil
 	}
 	i, found := m.index[m.selected.work.ID]
 	if !found {
@@ -413,7 +509,7 @@ func (m *model) move(direction int, now time.Time) {
 		}
 	}
 	i = max(0, min(len(m.page.Items)-1, i+direction))
-	m.selected = sample{m.page.Items[i], m.reads[board].lastGood}
+	return m.selectWork(sample{m.page.Items[i], m.reads[board].lastGood})
 }
 
 var categoryCycle = slices.Concat([]string{"all"}, factory.BoardCategories(), []string{"open"})
@@ -421,7 +517,8 @@ var categoryCycle = slices.Concat([]string{"all"}, factory.BoardCategories(), []
 func (m *model) changePage(cursor string, selection sample) tea.Cmd {
 	m.reads[board].reset()
 	m.query.Cursor, m.selected = cursor, selection
-	m.lastPanel = nil
+	m.pinned = nil // a new page has its own selection
+	m.reads[item].reset()
 	m.page = factory.Page{}
 	clear(m.index)
 	m.note = ""
@@ -479,11 +576,11 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	if m.campaigns != nil {
 		return m.campaignKey(key)
 	}
-	if m.inbox != nil && m.inspect == nil {
-		return m.inboxKey(key)
+	if m.inbox != nil && !m.overlayHidden {
+		return m.inboxKey(key, now)
 	}
-	if m.search != nil && m.inspect == nil {
-		return m.searchKey(key)
+	if m.search != nil && !m.overlayHidden {
+		return m.searchKey(key, now)
 	}
 	if key == "?" {
 		m.help = !m.help
@@ -497,7 +594,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	}
 	switch key {
 	case "F":
-		if !m.follow && m.inspect == nil {
+		if !m.follow {
 			m.switchFactory = true
 			return m.key("q", now)
 		}
@@ -506,21 +603,21 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	case "O":
 		return m.signOut(now)
 	case "S":
-		if m.inspect == nil {
+		if !m.follow {
 			if m.query.Team == 0 {
 				return m.pickTeam(true)
 			}
 			return m.openSupervisor(factory.Team{ID: m.query.Team, Name: m.teamName})
 		}
 	case "n":
-		if m.inspect == nil {
+		if !m.follow {
 			m.inbox = &inboxPanel{team: m.query.Team}
 			return m.readInbox()
 		}
 	case "m":
 		return m.pickAgent()
 	case "/":
-		if m.inspect == nil {
+		if !m.follow {
 			if m.query.Team != 0 && !m.allTime && m.page.Counts == nil &&
 				(m.frozen || m.reads[board].cancel != nil || m.reads[board].err != nil) {
 				m.notice("Wait for campaign scope or press w for all time", now)
@@ -531,17 +628,14 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	case "v":
 		m.feedHidden = !m.feedHidden
 	case "H":
-		if m.inspect == nil {
+		if !m.follow {
 			return m.openOverview(now)
 		}
 	case "p":
 		m.campaigns = &campaignPanel{team: m.query.Team}
 		return m.readCampaigns()
 	case "i", "o", "y":
-		work := m.selected.work
-		if m.inspect != nil {
-			work = m.inspect.work
-		}
+		work := m.shown()
 		if !githubissue.ValidRef(work.GitHubOwner, work.GitHubRepo, work.IssueNumber) {
 			m.notice("No GitHub issue reference for this selection", now)
 			return nil
@@ -551,10 +645,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		}
 		return m.readIssue(work)
 	case "P":
-		work := m.selected.work
-		if m.inspect != nil {
-			work = m.inspect.work
-		}
+		work := m.shown()
 		url := pullURL(work)
 		if url == "" {
 			m.notice("No pull request for this selection", now)
@@ -562,25 +653,25 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		}
 		return openURL(url, nil)
 	case "C":
-		if m.inspect == nil {
+		if !m.follow {
 			return m.openCampaignList()
 		}
 	case "T":
-		if m.inspect == nil {
+		if !m.follow {
 			return m.openTeams()
 		}
 	case "t":
-		if m.inspect == nil {
+		if !m.follow {
 			return m.pickTeam(false)
 		}
 	case "w":
-		if m.inspect == nil && m.query.Team != 0 {
+		if !m.follow && m.query.Team != 0 {
 			return m.switchScope(!m.allTime)
 		}
 	case "up", "k":
-		m.move(-1, now)
+		return m.move(-1, now)
 	case "down", "j":
-		m.move(1, now)
+		return m.move(1, now)
 	case "r":
 		return m.refresh()
 	case " ":
@@ -598,31 +689,27 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		if m.follow {
 			return nil
 		}
-		if m.inspect != nil {
-			if key == "d" {
-				m.hideDetails()
-			}
+		// d shows or hides the Details pane. Enter shows it.
+		if key == "d" && m.panes.open[paneDetails] {
+			m.closeDetails()
 			return nil
 		}
-		v := inspection{id: m.selected.work.ID, sample: m.selected}
-		if last := m.lastPanel; last != nil && (key == "d" || last.id == v.id) {
-			v = *last
-			if i, ok := m.index[v.id]; ok && m.reads[board].lastGood.After(v.at) {
-				v.sample = sample{m.page.Items[i], m.reads[board].lastGood}
-			}
-		}
-		if v.id != 0 {
-			return m.open(v)
+		if m.selected.work.ID != 0 {
+			m.panes.open[paneDetails] = true
+			return m.syncPin(now, true)
 		}
 	case "esc":
-		if m.inspect != nil {
-			return m.back()
+		if m.follow {
+			return nil
+		}
+		if len(m.returns) > 0 || m.panes.open[paneDetails] {
+			return m.back(now)
 		}
 		if m.overviewBack != nil {
 			return m.returnToOverview()
 		}
 	case "s", "c", "[", "]":
-		if m.inspect != nil {
+		if m.follow {
 			return nil
 		}
 		switch key {
@@ -690,7 +777,7 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 	earliest(m.agentRefreshDue())
 	if m.supervisor != nil {
 		earliest(m.supervisor.due)
-	} else if m.inbox != nil && m.inspect == nil && m.agents == nil {
+	} else if m.inbox != nil && !m.overlayHidden && m.agents == nil {
 		earliest(m.inbox.due)
 	}
 	if m.overview != nil {
@@ -703,9 +790,6 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 	} else if !m.help && m.issue == nil {
 		_, seen := m.displayRead()
 		earliest(age(seen, now).next)
-		if m.inspect != nil && !m.follow && m.reads[board].err != nil {
-			earliest(age(m.reads[board].lastGood, now).next)
-		}
 	}
 	if at.Equal(m.wakeAt) {
 		return nil
@@ -743,7 +827,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.BackgroundColorMsg:
 		setBackground(msg.IsDark())
 	case tea.PasteMsg:
-		if m.search != nil && m.inspect == nil {
+		if m.search != nil && !m.overlayHidden {
 			m.search.typeText(msg.Content)
 		}
 	case tea.KeyPressMsg:
@@ -841,7 +925,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			campaigns = tea.Batch(campaigns, m.readOverview())
 		}
 		var inbox tea.Cmd
-		if p := m.inbox; p != nil && m.supervisor == nil && m.inspect == nil && m.agents == nil && !p.due.IsZero() && !now.Before(p.due) {
+		if p := m.inbox; p != nil && m.supervisor == nil && !m.overlayHidden && m.agents == nil && !p.due.IsZero() && !now.Before(p.due) {
 			inbox = m.readInbox()
 		}
 		var agents tea.Cmd
@@ -887,7 +971,7 @@ func age(at, now time.Time) observationAge {
 }
 
 func (m *model) displayRead() (*readState, time.Time) {
-	if m.inspect == nil {
+	if !m.follow {
 		return &m.reads[board], m.reads[board].lastGood
 	}
 	return &m.reads[item], m.inspect.at
@@ -896,19 +980,18 @@ func (m *model) displayRead() (*readState, time.Time) {
 func (m *model) screen(now time.Time) screen {
 	r, seen := m.displayRead()
 	s := screen{Width: m.width, Height: m.height, Items: m.page.Items, Counts: m.page.Counts, Total: m.page.Total, Selected: m.selected.work.ID,
-		Inspect: m.inspect != nil, Follow: m.follow, Frozen: m.frozen, Loading: r.cancel != nil, Help: m.help,
+		Inspect: m.follow, Follow: m.follow, Panes: m.panes, Pinned: m.pinned != nil, Frozen: m.frozen, Loading: r.cancel != nil, Help: m.help,
 		Category: m.query.Category, Note: m.note, Events: m.events.Entries(), HasNext: m.page.NextCursor != "", HasPrev: len(m.pages) > 0}
 	s.Now = now
 	s.supervisor = m.supervisor
 	s.Sort = m.query.Sort
 	s.SortUnsupported = errors.Is(m.reads[board].err, factory.ErrSortUnsupported)
-	if m.inspect == nil {
+	if !m.overlayHidden {
 		s.inbox = m.inbox
 	}
 	s.Host = m.host
 	s.Versions = m.versions
 	s.FeedHidden = m.feedHidden
-	s.CanRecall = m.lastPanel != nil
 	s.picker = m.picker
 	s.agents = m.agents
 	s.issue = m.issue
@@ -918,7 +1001,7 @@ func (m *model) screen(now time.Time) screen {
 	s.campaignList = m.campaignList
 	s.signIn, s.Account = m.signIn, m.account
 	s.SignInNeeded = m.signer != nil && m.signIn == nil && m.signer.SignInNeeded()
-	if m.inspect == nil {
+	if !m.overlayHidden {
 		s.search = m.search
 	}
 	if m.query.Team > 0 && !m.follow {
@@ -929,7 +1012,7 @@ func (m *model) screen(now time.Time) screen {
 		s.TeamLabel = teamLabel(factory.Team{ID: m.query.Team, Name: name})
 		s.BoardScope = m.boardScope()
 	}
-	if m.inspect != nil {
+	if m.follow {
 		s.Selected, s.DetailScroll = m.inspect.id, m.inspect.scroll
 		if m.inspect.work.ID != 0 {
 			s.Detail, s.DetailAt = &m.inspect.work, m.inspect.at
@@ -939,7 +1022,7 @@ func (m *model) screen(now time.Time) screen {
 	}
 	if !m.follow && s.Note == "" && s.Selected != 0 && !m.reads[board].lastGood.IsZero() {
 		if _, ok := m.index[s.Selected]; !ok {
-			if s.Inspect {
+			if s.Pinned {
 				s.Note = fmt.Sprintf("#%d is not on this page · inspecting by ID", s.Selected)
 			} else {
 				s.Note = fmt.Sprintf("#%d is not on this page · showing last observation", s.Selected)
@@ -965,10 +1048,6 @@ func (m *model) screen(now time.Time) screen {
 	}
 	if m.frozen && r.err != nil {
 		s.Status = "Frozen · " + s.Status
-	}
-	if s.Inspect && !m.follow && m.reads[board].err != nil {
-		boardAge := age(m.reads[board].lastGood, now).String()
-		s.Status = "Board disconnected · " + boardAge + " | Detail: " + s.Status
 	}
 	return s
 }

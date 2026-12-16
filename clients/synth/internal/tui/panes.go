@@ -154,3 +154,69 @@ func boxPane(p ink, title, key string, body []string, w, h int, focused bool) []
 	}
 	return append(rows, edge(border.BottomLeft+strings.Repeat(border.Bottom, w-2)+border.BottomRight))
 }
+
+// paneTitle is the title and toggle key of a pane. A pane names the item its
+// content belongs to; "not in this list" says the item has left the current page.
+func paneTitle(s screen, k paneKind) (title, key string) {
+	switch k {
+	case paneDetails:
+		title, key = "Details", "d"
+		if s.Selected != 0 {
+			title += " · work " + workID(s.Selected)
+		}
+		if s.Pinned {
+			title += " · not in this list"
+		}
+	}
+	return title, key
+}
+
+// paneBody is the content of a pane in a w by h space.
+func paneBody(s screen, p ink, k paneKind, w, h int) []string {
+	if k == paneDetails {
+		rows, _ := detailFacts(s, p, w, h)
+		return rows
+	}
+	return nil
+}
+
+// paneRows draws the board with panes open: the list in a box on top, then the
+// open panes side by side, or one pane under a tab strip when the width is short.
+// A pane that fills the body (full screen) replaces the list.
+func paneRows(s screen, p ink, width, height int) []string {
+	l := layoutPanes(width, height, s.Panes, s.Height < 20)
+	var rows []string
+	if l.list.w > 0 && l.list.h > 0 {
+		list := listRows(s, p, max(1, l.list.w-2), max(1, l.list.h-2))
+		rows = append(rows, boxPane(p, "Work", "", list, l.list.w, l.list.h, s.Panes.focus == focusList)...)
+	}
+	if l.tabs != nil {
+		var tabs []string
+		for _, k := range l.tabs {
+			name, _ := paneTitle(s, k)
+			name, _, _ = strings.Cut(name, " · ")
+			style := quiet
+			if k == l.panes[0].kind {
+				style = accent
+			}
+			tabs = append(tabs, p.apply(style, name))
+		}
+		rows = append(rows, clip(strings.Join(tabs, p.apply(quiet, " · ")), width))
+	}
+	var boxes [][]string
+	for _, r := range l.panes {
+		title, key := paneTitle(s, r.kind)
+		body := paneBody(s, p, r.kind, max(1, r.w-2), max(1, r.h-2))
+		boxes = append(boxes, boxPane(p, title, key, body, r.w, r.h, s.Panes.focus == int(r.kind)))
+	}
+	for i := 0; len(boxes) > 0 && i < len(boxes[0]); i++ {
+		var line strings.Builder
+		for _, b := range boxes {
+			if i < len(b) {
+				line.WriteString(b[i])
+			}
+		}
+		rows = append(rows, line.String())
+	}
+	return rows
+}

@@ -40,7 +40,7 @@ func TestCampaignPanelScopeAndRefresh(t *testing.T) {
 	inFlight := m.key("r", epoch)().(campaignResult)
 	ctx := c.lastCtx
 	m.key("esc", epoch)
-	if ctx.Err() != context.Canceled || m.inspect.id != 9 || m.campaigns != nil {
+	if ctx.Err() != context.Canceled || !m.panes.open[paneDetails] || m.selected.work.ID != 9 || m.campaigns != nil {
 		t.Fatal("closing campaign progress did not return to inspection")
 	}
 	m.key("p", epoch)
