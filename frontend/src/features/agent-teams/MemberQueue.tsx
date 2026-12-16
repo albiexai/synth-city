@@ -12,9 +12,10 @@ export const QUEUE_NOTE = 'Expected order, recomputed on each poll. Relabelling,
 
 const workUrl = (teamId: number, slotId: number, category: 'queued' | 'active') =>
   `factory/work-items?team_id=${teamId}&owner_slot_id=${slotId}&category=${category}&limit=${category === 'queued' ? NEXT_SHOWN : 2}`
-// The link goes to the Work page with the same filters as the read, so its order is the card's order.
+// The link goes to the Work page with the same filters as the read, so its order is the card's order. Without
+// campaign_id=all, Work adds the team's live campaign and can hide items that the card counted (review 1265).
 const workLink = (teamId: number, slotId: number, category: 'queued' | 'active') =>
-  `/work?team_id=${teamId}&owner_slot_id=${slotId}&category=${category}`
+  `/work?team_id=${teamId}&owner_slot_id=${slotId}&category=${category}&campaign_id=all`
 
 type Read = ReadState<WorkListResponse>
 
