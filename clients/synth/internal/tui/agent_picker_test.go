@@ -19,19 +19,19 @@ func TestAgentPickerScopeAndReturn(t *testing.T) {
 	c.panes = []factory.AgentPane{{Name: "Reviewer", TeamID: 42, SlotID: 1, Pane: "%5"}, {Name: "Builder", TeamID: 42, SlotID: 7, Pane: "%6"}}
 	msg := m.key("m", epoch)().(agentResult)
 	m.receiveAgents(msg)
-	if c.panesTeam != 42 || !strings.Contains(m.View(), "> Builder") || !strings.Contains(m.View(), "Enter watch") {
-		t.Fatal(m.View())
+	if c.panesTeam != 42 || !strings.Contains(m.view(), "> Builder") || !strings.Contains(m.view(), "Enter watch") {
+		t.Fatal(m.view())
 	}
 	m.key("up", epoch)
-	if !strings.Contains(m.View(), "> Reviewer") {
-		t.Fatal(m.View())
+	if !strings.Contains(m.view(), "> Reviewer") {
+		t.Fatal(m.view())
 	}
 	m.Update(agentDetached{m.agents, errors.New("bridge unavailable")})
-	if v := m.View(); !strings.Contains(v, "Attach failed") || !strings.Contains(v, "> Reviewer") {
+	if v := m.view(); !strings.Contains(v, "Attach failed") || !strings.Contains(v, "> Reviewer") {
 		t.Fatal(v)
 	}
 	m.Update(agentDetached{m.agents, nil})
-	if v := m.View(); !strings.Contains(v, "> Reviewer") || !strings.Contains(v, "Enter watch") || strings.Contains(v, "Attach failed") {
+	if v := m.view(); !strings.Contains(v, "> Reviewer") || !strings.Contains(v, "Enter watch") || strings.Contains(v, "Attach failed") {
 		t.Fatal(v)
 	}
 	m.key("esc", epoch)
@@ -55,8 +55,8 @@ func TestAgentPickerEmptyAndLateDiscovery(t *testing.T) {
 		t.Fatal("stale discovery reused")
 	}
 	m.receiveAgents(agentResult{m.agents, nil, nil})
-	if m.key("enter", epoch) != nil || !strings.Contains(m.View(), "No live agent panes") {
-		t.Fatal(m.View())
+	if m.key("enter", epoch) != nil || !strings.Contains(m.view(), "No live agent panes") {
+		t.Fatal(m.view())
 	}
 }
 
@@ -71,17 +71,17 @@ func TestAgentTerminalShowsMetadataForSelectedPane(t *testing.T) {
 	}
 	m.receiveAgents(m.key("m", epoch)().(agentResult))
 	for _, want := range []string{"MODEL", "EFFORT", "At launch · Model: launch-model", "Effort: high", "Platform: bedrock", "Subscription: not reported"} {
-		if !strings.Contains(m.View(), want) {
-			t.Fatalf("missing %q:\n%s", want, m.View())
+		if !strings.Contains(m.view(), want) {
+			t.Fatalf("missing %q:\n%s", want, m.view())
 		}
 	}
 	m.width, m.height = 42, 12
 	m.key("down", epoch)
-	if v := m.View(); !strings.Contains(v, "Slot config · Model: configured-model") || strings.Contains(v, "bedrock") || !strings.Contains(v, "> Reviewer") {
+	if v := m.view(); !strings.Contains(v, "Slot config · Model: configured-model") || strings.Contains(v, "bedrock") || !strings.Contains(v, "> Reviewer") {
 		t.Fatal(v)
 	}
 	m.key("down", epoch)
-	if v := m.View(); !strings.Contains(v, "Provider settings not reported") || strings.Contains(v, "Slot config") {
+	if v := m.view(); !strings.Contains(v, "Provider settings not reported") || strings.Contains(v, "Slot config") {
 		t.Fatal(v)
 	}
 }

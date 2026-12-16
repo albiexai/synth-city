@@ -108,11 +108,11 @@ func TestSignInFlowPollsAtTheControllersPaceThenShowsTheUser(t *testing.T) {
 	}
 	cmd = m.receiveSignInTick(signInTick{p}, epoch.Add(13*time.Second))
 	cmd = m.receiveSignInPolled(cmd().(signInPolled), epoch.Add(13*time.Second))
-	if p.phase != "confirming" || !strings.Contains(m.View(), "Checking factory") {
+	if p.phase != "confirming" || !strings.Contains(m.view(), "Checking factory") {
 		t.Fatalf("not confirming: %s", p.phase)
 	}
 	refresh := m.receiveSignInFinished(cmd().(signInFinished), epoch.Add(14*time.Second))
-	if m.signIn != nil || m.account != "Ada (member)" || refresh == nil || !strings.Contains(m.View(), "Ada (member)") {
+	if m.signIn != nil || m.account != "Ada (member)" || refresh == nil || !strings.Contains(m.view(), "Ada (member)") {
 		t.Fatalf("not signed in: panel %v account %q", m.signIn, m.account)
 	}
 	if strings.Join(api.calls, " ") != "begin poll poll finish" || api.pollIn[1] != 8*time.Second {
@@ -144,7 +144,7 @@ func TestSignInStopsWithTheReasonAndOffersARetry(t *testing.T) {
 	p := start(t, m, epoch)
 	cmd := m.receiveSignInTick(signInTick{p}, epoch.Add(5*time.Second))
 	m.receiveSignInPolled(cmd().(signInPolled), epoch.Add(5*time.Second))
-	if v := m.View(); p.phase != "failed" || !strings.Contains(v, "Sign-in was denied on GitHub.") || !strings.Contains(v, "I try again") {
+	if v := m.view(); p.phase != "failed" || !strings.Contains(v, "Sign-in was denied on GitHub.") || !strings.Contains(v, "I try again") {
 		t.Fatalf("failed view:\n%s", v)
 	}
 	m.key("I", epoch)
@@ -169,7 +169,7 @@ func TestSignInWordsEachWayToFailToStart(t *testing.T) {
 			m := signingModel(t, api)
 			cmd := m.key("I", epoch)
 			m.receiveSignInStarted(cmd().(signInStarted), epoch)
-			if v := m.View(); m.signIn.phase != "failed" || !strings.Contains(v, tc.want) || strings.Contains(v, "secret detail") {
+			if v := m.view(); m.signIn.phase != "failed" || !strings.Contains(v, tc.want) || strings.Contains(v, "secret detail") {
 				t.Errorf("view:\n%s", v)
 			}
 		})
@@ -232,7 +232,7 @@ func TestSignInRefusesAFactoryThatIsNotTheOneDescribed(t *testing.T) {
 			cmd := m.receiveSignInTick(signInTick{p}, epoch.Add(5*time.Second))
 			cmd = m.receiveSignInPolled(cmd().(signInPolled), epoch.Add(5*time.Second))
 			m.receiveSignInFinished(cmd().(signInFinished), epoch)
-			if v := m.View(); m.account != "" || !strings.Contains(v, tc.want) || strings.Contains(v, "private detail") {
+			if v := m.view(); m.account != "" || !strings.Contains(v, tc.want) || strings.Contains(v, "private detail") {
 				t.Errorf("account %q, view:\n%s", m.account, v)
 			}
 		})
@@ -267,7 +267,7 @@ func TestHeaderShowsTheUserOnlyWithAStoredSession(t *testing.T) {
 		m.width = 110 // the host, the user and the status need room
 		msg := m.readAccount()().(account)
 		m.Update(msg)
-		if got := strings.Contains(m.View(), "Ada (member)"); got != signedIn {
+		if got := strings.Contains(m.view(), "Ada (member)"); got != signedIn {
 			t.Errorf("stored session %v: header shows user %v", signedIn, got)
 		}
 	}
@@ -276,11 +276,11 @@ func TestHeaderShowsTheUserOnlyWithAStoredSession(t *testing.T) {
 func TestSignInNeededLineAndMissingSigner(t *testing.T) {
 	api := &signing{needed: true, begin: challenge()}
 	m := signingModel(t, api)
-	if !strings.Contains(m.View(), signInNeededText) {
+	if !strings.Contains(m.view(), signInNeededText) {
 		t.Error("no Sign in needed line")
 	}
 	m.key("I", epoch)
-	if strings.Contains(m.View(), signInNeededText) {
+	if strings.Contains(m.view(), signInNeededText) {
 		t.Error("the line stayed under the sign-in panel")
 	}
 	plain, _ := testModel(t, 0)
@@ -288,7 +288,7 @@ func TestSignInNeededLineAndMissingSigner(t *testing.T) {
 	if cmd := plain.key("I", epoch); cmd != nil || plain.signIn != nil || plain.note != "Sign-in is not available" {
 		t.Errorf("a client that cannot sign in: %q", plain.note)
 	}
-	if strings.Contains(plain.View(), "Sign in needed") {
+	if strings.Contains(plain.view(), "Sign in needed") {
 		t.Error("Sign in needed without a signer")
 	}
 }

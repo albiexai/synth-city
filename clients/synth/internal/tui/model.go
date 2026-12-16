@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"synth.local/client/internal/agentterm"
 	"synth.local/client/internal/factory"
@@ -206,7 +206,10 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 	return m
 }
 
-func (m *model) Init() tea.Cmd {
+func (m *model) Init() tea.Cmd { return tea.Batch(m.begin(), tea.RequestBackgroundColor) }
+
+// begin starts the first reads. Init adds the question about the terminal's background.
+func (m *model) begin() tea.Cmd {
 	return tea.Batch(m.refresh(), m.checkVersions, m.readAccount(), m.checkToken())
 }
 
@@ -737,12 +740,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.issue != nil {
 			m.issue.layout(m.width, m.height)
 		}
-	case tea.KeyMsg:
-		if msg.Type == tea.KeyRunes && msg.Paste && m.search != nil && m.inspect == nil {
-			m.search.typeText(string(msg.Runes))
-			break
+	case tea.BackgroundColorMsg:
+		setBackground(msg.IsDark())
+	case tea.PasteMsg:
+		if m.search != nil && m.inspect == nil {
+			m.search.typeText(msg.Content)
 		}
+	case tea.KeyPressMsg:
 		k := msg.String()
+		if k == "space" {
+			k = " " // v2 names the space bar; the board's keys and tests use the character
+		}
 		cmd = m.key(k, now)
 		if k == "q" || k == "ctrl+c" || m.switchFactory {
 			return m, cmd
@@ -965,4 +973,11 @@ func (m *model) screen(now time.Time) screen {
 	return s
 }
 
-func (m *model) View() string { return render(m.screen(time.Now())) }
+// View is the board on the alternate screen. Tests read view.
+func (m *model) View() tea.View {
+	v := tea.NewView(m.view())
+	v.AltScreen = true
+	return v
+}
+
+func (m *model) view() string { return render(m.screen(time.Now())) }

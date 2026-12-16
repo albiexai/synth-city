@@ -12,7 +12,7 @@ func TestBoardSortRestartsAtFirstPageAndKeepsFilters(t *testing.T) {
 	m.query.Category = "open"
 	c.page = page(row(91, "queued"))
 	c.page.NextCursor = "updated-page-2"
-	m.apply(m.Init()().(result), epoch)
+	m.apply(m.begin()().(result), epoch)
 	obsolete := m.key("]", epoch)().(result)
 	for _, want := range []string{"status", "priority", ""} {
 		c.page = page(row(21, "attention"))

@@ -15,7 +15,7 @@ Both clients are actively developed previews. They talk to the existing Synth Ci
 
 ### Prerequisites and build
 
-- **Go 1.24+** (`clients/synth/go.mod` targets `go 1.24.0`)
+- **Go 1.26+** (`clients/synth/go.mod` targets `go 1.26.0`)
 - A running Synth City controller (default `http://127.0.0.1:8000`)
 
 ```bash

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
@@ -65,7 +65,7 @@ func NewFactoryPicker(ctx context.Context, rows []factory.KnownFactory) *Factory
 	return &FactoryPicker{ctx: ctx, rows: rows, width: 80, height: 24}
 }
 
-func (p *FactoryPicker) Init() tea.Cmd { return nil }
+func (p *FactoryPicker) Init() tea.Cmd { return tea.RequestBackgroundColor }
 
 type factoryRemoved struct {
 	signOutFailed bool
@@ -112,6 +112,12 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		p.width, p.height = m.Width, m.Height
+	case tea.BackgroundColorMsg:
+		setBackground(m.IsDark())
+	case tea.PasteMsg:
+		if p.mode == "input" {
+			p.typeText(m.Content)
+		}
 	case factoryRemoved:
 		p.reload(m.err)
 		if m.signOutFailed {
@@ -136,7 +142,7 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			p.previous = m.entry.PreviousAddress(p.rows)
 			p.mode = "add"
 		}
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		key := m.String()
 		if p.mode == "removing" {
 			// Finish the confirmed removal before accepting another command.
@@ -159,20 +165,15 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch p.mode {
 		case "input":
-			switch m.Type {
-			case tea.KeyEnter:
+			switch {
+			case key == "enter":
 				return p, p.check(false)
-			case tea.KeyBackspace:
+			case key == "backspace":
 				if r := []rune(p.input); len(r) > 0 {
 					p.input = string(r[:len(r)-1])
 				}
-			case tea.KeyRunes, tea.KeySpace:
-				if len(p.input)+len(string(m.Runes)) > 512 {
-					p.mode, p.input = "", ""
-					p.note = "Address too long. Enter it again."
-				} else {
-					p.input += string(m.Runes)
-				}
+			case m.Text != "": // a printable key, including space
+				p.typeText(m.Text)
 			}
 		case "add", "remove", "old":
 			if key == "n" {
@@ -222,6 +223,16 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return p, nil
 }
 
+// typeText adds typed or pasted text to the address.
+func (p *FactoryPicker) typeText(text string) {
+	if len(p.input)+len(text) > 512 {
+		p.mode, p.input = "", ""
+		p.note = "Address too long. Enter it again."
+		return
+	}
+	p.input += text
+}
+
 func (p *FactoryPicker) prompt() []string {
 	lines := []string{"Add this factory?"}
 	if p.mode == "remove" {
@@ -255,7 +266,14 @@ func (p *FactoryPicker) fits() bool {
 	return p.width >= 20 && p.height >= 6 && len(p.prompt())+2 <= p.height
 }
 
-func (p *FactoryPicker) View() string {
+// View is the picker on the alternate screen. Tests read view.
+func (p *FactoryPicker) View() tea.View {
+	v := tea.NewView(p.view())
+	v.AltScreen = true
+	return v
+}
+
+func (p *FactoryPicker) view() string {
 	if p.width < 20 || p.height < 6 {
 		return "Enlarge terminal"
 	}

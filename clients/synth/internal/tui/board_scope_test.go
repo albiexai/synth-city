@@ -27,7 +27,7 @@ func TestBoardCampaignScope(t *testing.T) {
 	api.page.CampaignSelector = "milestone:April"
 	api.page.NextCursor = "next"
 	api.page.Total, api.page.Counts["total"], api.page.Counts["active"] = 2, 2, 2
-	first := m.Init()
+	first := m.begin()
 	assertGolden(t, "board_scope_loading", render(m.screen(epoch)))
 	m.apply(first().(result), epoch)
 	want := factory.Query{Team: 42, Campaign: 12, Category: "all", Sort: "priority"}
@@ -39,7 +39,7 @@ func TestBoardCampaignScope(t *testing.T) {
 	m.key("/", epoch)
 	m.key("1", epoch)
 	m.key("enter", epoch)()
-	if api.searchQuery != want || !strings.Contains(m.View(), "April") {
+	if api.searchQuery != want || !strings.Contains(m.view(), "April") {
 		t.Fatalf("issue search left the campaign: %+v", api.searchQuery)
 	}
 	m.key("esc", epoch)
@@ -84,9 +84,9 @@ func TestBoardWithoutCampaignTracksChanges(t *testing.T) {
 	api.page = page(row(1, "finished"))
 	api.page.NextCursor = "past"
 	api.page.Total, api.page.Counts["total"], api.page.Counts["finished"] = 3, 3, 3
-	m.apply(m.Init()().(result), epoch)
-	if api.queries[0].Campaign != 0 || m.page.Total != 3 || !strings.Contains(m.View(), "No active campaign") {
-		t.Fatal(m.View())
+	m.apply(m.begin()().(result), epoch)
+	if api.queries[0].Campaign != 0 || m.page.Total != 3 || !strings.Contains(m.view(), "No active campaign") {
+		t.Fatal(m.view())
 	}
 	assertGolden(t, "board_no_campaign", render(m.screen(epoch)))
 	for i, id := range []int64{7, 8} {
@@ -100,14 +100,14 @@ func TestBoardWithoutCampaignTracksChanges(t *testing.T) {
 	}
 	api.listErr = errors.New("offline")
 	m.apply(m.key("r", epoch)().(result), epoch)
-	if len(api.queries) != 3 || !strings.Contains(m.View(), "Disconnected") || !strings.Contains(m.View(), "April") {
+	if len(api.queries) != 3 || !strings.Contains(m.view(), "Disconnected") || !strings.Contains(m.view(), "April") {
 		t.Fatal("the last confirmed page must stay labelled during an outage")
 	}
 }
 
 func TestFreezeDuringCampaignDiscovery(t *testing.T) {
 	m, api := testModel(t, 0)
-	pending := m.Init()
+	pending := m.begin()
 	m.key(" ", epoch)
 	m.key("/", epoch)
 	m.apply(pending().(result), epoch)

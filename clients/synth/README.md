@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-- **Go 1.24+** (`go.mod` targets `go 1.24.0`)
+- **Go 1.26+** (`go.mod` targets `go 1.26.0`)
 - A running Albiex Synth City controller (defaults to `http://127.0.0.1:8000`)
 - Optional: local GitHub credentials (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`) if you want `i` to read private GitHub issues
 

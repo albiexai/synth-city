@@ -86,8 +86,8 @@ func TestBrowserUnavailableAndInvalidReference(t *testing.T) {
 		}
 		msg := m.key("o", epoch)()
 		m.Update(msg)
-		if !strings.Contains(m.View(), "Browser unavailable: https://github.com/owner/notes/issues/7") {
-			t.Fatal(m.View())
+		if !strings.Contains(m.view(), "Browser unavailable: https://github.com/owner/notes/issues/7") {
+			t.Fatal(m.view())
 		}
 	}
 	m.key("esc", epoch)

@@ -12,7 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"synth.local/client/internal/factory"
 )
@@ -223,9 +223,9 @@ func TestHiddenFeedReclaimsRowsAndRetainsChanges(t *testing.T) {
 		work[i] = factory.Work{ID: int64(i + 1), Title: "Visible task", Category: "queued"}
 	}
 	sendPage(m, epoch, work...)
-	before := m.View()
+	before := m.view()
 	m.key("v", epoch)
-	hidden := m.View()
+	hidden := m.view()
 	if !strings.Contains(before, "Observed changes") || strings.Contains(hidden, "Observed changes") ||
 		strings.Count(hidden, "Visible task") <= strings.Count(before, "Visible task") {
 		t.Fatal("hiding the feed did not give its rows back to the workboard")
@@ -234,11 +234,11 @@ func TestHiddenFeedReclaimsRowsAndRetainsChanges(t *testing.T) {
 	updated[0].Category = "active"
 	sendPage(m, epoch, updated...)
 	m.key("enter", epoch)
-	if strings.Contains(m.View(), "Observed changes") {
+	if strings.Contains(m.view(), "Observed changes") {
 		t.Fatal("opening details reset the hidden preference")
 	}
 	m.key("v", epoch)
-	if v := m.View(); !strings.Contains(v, "Observed changes") || !strings.Contains(v, "queued → active") {
+	if v := m.view(); !strings.Contains(v, "Observed changes") || !strings.Contains(v, "queued → active") {
 		t.Fatalf("showing the feed lost the transition observed while hidden:\n%s", v)
 	}
 }

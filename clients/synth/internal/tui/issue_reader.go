@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
@@ -265,7 +265,7 @@ func (p *readerPane) add(text string, tone issueTone) {
 }
 
 func (p *readerPane) markdown(text string) {
-	body, err := renderMarkdown(text, p.width, markdownProfile())
+	body, err := renderMarkdown(text, p.width, !noColor(), darkBackground)
 	if err != nil {
 		p.add("Could not format Markdown.", errorTone)
 		p.add(text, prose) // Source text is sanitized by githubissue.

@@ -36,7 +36,7 @@ func TestSupervisorNavigationScopesAndReturns(t *testing.T) {
 		if all {
 			c.teams = []factory.Team{{ID: 6, Name: "Alpha"}, {ID: 8, Name: "Beta"}}
 			m.receiveTeams(cmd().(teamResult))
-			if v := m.View(); strings.Contains(v, "All teams") || !strings.Contains(v, "Choose a team") {
+			if v := m.view(); strings.Contains(v, "All teams") || !strings.Contains(v, "Choose a team") {
 				t.Fatal(v)
 			}
 			m.key("down", epoch)
@@ -73,7 +73,7 @@ func TestOverdueSupervisorInboxRoute(t *testing.T) {
 	m.width, m.height = 68, 14
 	p := &inboxPanel{row: 1, Inbox: factory.Inbox{Rows: []factory.InboxRow{{WorkID: 5}, {Supervisor: true, TeamID: 9, Team: "Ops", Title: "Supervisor check-in overdue"}}}}
 	m.inbox = p
-	if !strings.Contains(m.View(), "Enter Supervisor") {
+	if !strings.Contains(m.view(), "Enter Supervisor") {
 		t.Fatal("overdue row has no drill-down")
 	}
 	m.Update(m.key("enter", epoch)())

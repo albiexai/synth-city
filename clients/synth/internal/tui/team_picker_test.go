@@ -21,8 +21,8 @@ func TestTeamFilterScopesBoardAndResetsHistory(t *testing.T) {
 	m.events.Add("old team's change")
 	obsolete := m.start(board)().(result)
 	m.receiveTeams(m.key("t", epoch)().(teamResult))
-	if !strings.Contains(m.View(), "> Alpha (#42)") {
-		t.Fatalf("initial team not selected:\n%s", m.View())
+	if !strings.Contains(m.view(), "> Alpha (#42)") {
+		t.Fatalf("initial team not selected:\n%s", m.view())
 	}
 	m.key("j", epoch)
 	request := m.key("enter", epoch)
@@ -39,7 +39,7 @@ func TestTeamFilterScopesBoardAndResetsHistory(t *testing.T) {
 	if q := api.queries[len(api.queries)-1]; q.Team != 99 || q.Campaign != 11 || q.Cursor != "" || q.Category != "active" {
 		t.Fatalf("incorrect scoped request: %+v", q)
 	}
-	if v := m.View(); !strings.Contains(v, "Team: Beta (#99)") || !strings.Contains(v, "No work matches") {
+	if v := m.view(); !strings.Contains(v, "Team: Beta (#99)") || !strings.Contains(v, "No work matches") {
 		t.Fatalf("empty team not identified:\n%s", v)
 	}
 	m.receiveTeams(m.key("t", epoch)().(teamResult))
@@ -65,7 +65,7 @@ func TestTeamPickerCancelAndRosterFailure(t *testing.T) {
 	}
 	current.err = errors.New("unavailable")
 	m.receiveTeams(current)
-	if v := m.View(); !strings.Contains(v, "Could not load teams") || !strings.Contains(v, "All teams") {
+	if v := m.view(); !strings.Contains(v, "Could not load teams") || !strings.Contains(v, "All teams") {
 		t.Fatalf("no error or unfilter option:\n%s", v)
 	}
 	m.key("esc", epoch)

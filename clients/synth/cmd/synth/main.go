@@ -13,7 +13,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"golang.org/x/term"
 
 	"synth.local/client/internal/factory"
@@ -216,7 +216,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New("watch needs an interactive terminal; use synth work list --json for a snapshot")
 		}
 		return tui.Watch(ctx, c, q, o.id, o.interval, o.serverName, version, o.explicitServer,
-			tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithAltScreen())
+			tea.WithInput(os.Stdin), tea.WithOutput(out))
 	case "list":
 		page, err := c.List(ctx, q)
 		if err = checkVersion(err); err != nil {
