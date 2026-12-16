@@ -3,10 +3,10 @@
 import hmac
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, AsyncIterator, Optional
+from typing import TYPE_CHECKING, Annotated, AsyncIterator, Optional
 
 from fastapi import Depends, Header, HTTPException, Query, Request
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import HTTPConnection
@@ -188,6 +188,7 @@ async def require_operator(
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _PRESET_PATH_ID = TypeAdapter(int)
+_MEMBER_PATH_ID = TypeAdapter(Annotated[int, Field(ge=1, le=2**63 - 1)])
 
 
 async def factory_read_visibility(
@@ -472,9 +473,51 @@ async def _table_authority(request: HTTPConnection, db: AsyncSession) -> "Princi
         raise HTTPException(500, detail="Route authority is not configured")
     if authority.inline or authority.holder in {"agent", "open"}:
         return None
-    identity = await _authorize_user_route(request, db, authority)
+    try:
+        if authority.refusal_audit == "mail_wake":
+            _wake_precheck(request)
+        identity = await _authorize_user_route(request, db, authority)
+    except HTTPException as exc:
+        if authority.refusal_audit == "mail_wake":
+            await _record_wake_refusal(request, db, exc)
+        raise
     request.state.route_authority_identity = identity
     return identity
+
+
+def _wake_precheck(request: Request) -> None:
+    """Keep the wake route's own first refusals, which come before any credential is checked (#2262)."""
+    headers = request.headers
+    mail, key = "x-synth-city-session-token" in headers, "x-synth-city-operator-token" in headers
+    if mail and key:
+        raise HTTPException(status_code=400, detail="wake_principal_ambiguous")
+    if not mail and not key and not (signin_enabled() and USER_SESSION_HEADER in headers):
+        raise HTTPException(status_code=401, detail="wake_auth_required")
+
+
+async def _record_wake_refusal(request: Request, db: AsyncSession, exc: HTTPException) -> None:
+    """Keep every refused wake in mail_wake_attempts. The actor is what the request claimed, unverified."""
+    try:
+        member_id = _MEMBER_PATH_ID.validate_python(request.path_params.get("member_id"))
+    except ValidationError:
+        return
+    headers = request.headers
+    mail, key = "x-synth-city-session-token" in headers, "x-synth-city-operator-token" in headers
+    if mail and key:
+        actor_type, source = "ambiguous", "manual_ambiguous"
+    elif mail:
+        actor_type, source = "session_unverified", "manual_session"
+    elif key:
+        actor_type, source = "operator_unverified", "manual_operator"
+    elif signin_enabled() and USER_SESSION_HEADER in headers:
+        actor_type, source = "director_unverified", "manual_director"
+    else:
+        actor_type, source = "anonymous", "manual_anonymous"
+    detail = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
+    await agent_mail_service.record_wake_denial(
+        db, member_id, actor_type=actor_type, actor_session_id=None, source=source, reason_code=None,
+        failure_code=str(detail),
+    )
 
 
 async def require_route_authority(

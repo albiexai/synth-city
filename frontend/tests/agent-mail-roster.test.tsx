@@ -191,7 +191,7 @@ describe('Roster role actions', () => {
   const unbound = member(13, 'Unbound agent', null, { can_nudge: true, unread_count: 1 })
   const adminOnly = 'Only an admin can do this.'
   const mailTeam = 'You can address agents only on teams you direct.'
-  const signedInWake = 'Queue inbox check is unavailable in a signed-in browser session.'
+  const notDirector = 'You are not a Director of this team.'
   const keyRequired = 'A Director key is required to queue an inbox check.'
 
   async function signIn(role: 'member' | 'admin', directed: number[] | null, emergency = false) {
@@ -220,7 +220,7 @@ describe('Roster role actions', () => {
     expect(document.getElementById(item.getAttribute('aria-describedby') ?? '')).toBeVisible()
   }
 
-  it('lets a signed-in member Director contact their team and explains why wake is unavailable', async () => {
+  it('lets a signed-in member Director contact and wake their own team only', async () => {
     await signIn('member', [1])
     const handlers = renderTab([own, other], {}, RosterPermissions)
     const edit = openMenu(own.display_name).getByRole('menuitem', { name: 'Edit' })
@@ -228,14 +228,13 @@ describe('Roster role actions', () => {
     fireEvent.click(edit)
     expect(handlers.onEdit).not.toHaveBeenCalled()
     const menu = within(screen.getByRole('menu', { name: `Actions for ${own.display_name}` }))
-    const ownQueue = menu.getByRole('menuitem', { name: 'Queue inbox check' })
-    expectBlocked(ownQueue, signedInWake)
-    ownQueue.focus()
-    await userEvent.keyboard('{Enter}')
-    fireEvent.click(ownQueue)
-    expect(handlers.onQueueInboxCheck).not.toHaveBeenCalled()
     fireEvent.click(menu.getByRole('menuitem', { name: 'Message' }))
     expect(handlers.onCompose).toHaveBeenCalledExactlyOnceWith('message', own)
+    const ownQueue = openMenu(own.display_name).getByRole('menuitem', { name: 'Queue inbox check' })
+    expect(ownQueue).not.toHaveAttribute('aria-disabled')
+    expect(ownQueue).not.toHaveAccessibleDescription()
+    fireEvent.click(ownQueue)
+    expect(handlers.onQueueInboxCheck).toHaveBeenCalledExactlyOnceWith(own)
 
     const foreign = openMenu(other.display_name)
     const message = foreign.getByRole('menuitem', { name: 'Message' })
@@ -248,17 +247,17 @@ describe('Roster role actions', () => {
       fireEvent.click(item)
     }
     const queue = foreign.getByRole('menuitem', { name: 'Queue inbox check' })
-    expectBlocked(queue, signedInWake)
+    expectBlocked(queue, notDirector)
     fireEvent.click(queue)
     expect(screen.getAllByText(mailTeam)).toHaveLength(1)
     expect(handlers.onCompose).toHaveBeenCalledTimes(1)
-    expect(handlers.onQueueInboxCheck).not.toHaveBeenCalled()
+    expect(handlers.onQueueInboxCheck).toHaveBeenCalledTimes(1)
     await userEvent.keyboard('{Escape}')
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Actions for Other agent' })).toHaveFocus()
   })
 
-  it('keeps wake unavailable for an admin web session after they gain the team role', async () => {
+  it('lets an admin web session wake only teams they direct and agents without a team', async () => {
     setOperatorToken('synthetic-roster-key')
     const changeTeams = await signIn('admin', [])
     const handlers = renderTab([other, unbound], {}, RosterPermissions)
@@ -270,31 +269,30 @@ describe('Roster role actions', () => {
     expect(handlers.onCompose).toHaveBeenCalledExactlyOnceWith('handoff', other)
     menu = openMenu(other.display_name)
     const queue = menu.getByRole('menuitem', { name: 'Queue inbox check' })
-    expectBlocked(queue, signedInWake)
-    expect(screen.queryByRole('link', { name: 'Add yourself as a Director' })).not.toBeInTheDocument()
+    expectBlocked(queue, notDirector)
     fireEvent.click(queue)
     expect(handlers.onQueueInboxCheck).not.toHaveBeenCalled()
 
     await changeTeams([2])
-    expectBlocked(queue, signedInWake)
-    expect(screen.queryByRole('link', { name: 'Add yourself as a Director' })).not.toBeInTheDocument()
+    expect(queue).not.toHaveAttribute('aria-disabled')
     fireEvent.click(queue)
-    expect(handlers.onQueueInboxCheck).not.toHaveBeenCalled()
-    await userEvent.keyboard('{Escape}')
+    expect(handlers.onQueueInboxCheck).toHaveBeenCalledExactlyOnceWith(other)
     fireEvent.click(screen.getByRole('button', { name: 'Show', exact: true }))
-    expectBlocked(openMenu(unbound.display_name).getByRole('menuitem', { name: 'Queue inbox check' }), signedInWake)
+    const unboundQueue = openMenu(unbound.display_name).getByRole('menuitem', { name: 'Queue inbox check' })
+    expect(unboundQueue).not.toHaveAttribute('aria-disabled')
+    fireEvent.click(unboundQueue)
+    expect(handlers.onQueueInboxCheck).toHaveBeenLastCalledWith(unbound)
   })
 
   it('keeps other actions available when role information is unknown', async () => {
     await signIn('member', null)
     renderTab([other], {}, RosterPermissions)
     const menu = openMenu(other.display_name)
-    for (const name of ['Message', 'Edit', 'Request context', 'Handoff']) {
+    for (const name of ['Message', 'Edit', 'Request context', 'Handoff', 'Queue inbox check']) {
       const item = menu.getByRole('menuitem', { name })
       expect(item).toBeEnabled()
       expect(item).not.toHaveAttribute('aria-disabled')
     }
-    expectBlocked(menu.getByRole('menuitem', { name: 'Queue inbox check' }), signedInWake)
   })
 
   it('explains unavailable wake when the browser has no credential', () => {
@@ -305,7 +303,7 @@ describe('Roster role actions', () => {
     expect(handlers.onQueueInboxCheck).not.toHaveBeenCalled()
   })
 
-  it('allows the key-only wake and cancels activation if a browser session takes precedence', async () => {
+  it('allows the key wake and keeps it when a browser session takes precedence', async () => {
     await signIn('admin', [], true)
     const handlers = renderTab([other], {}, RosterPermissions)
     const queue = openMenu(other.display_name).getByRole('menuitem', { name: 'Queue inbox check' })
@@ -316,9 +314,9 @@ describe('Roster role actions', () => {
     const previouslyEnabled = openMenu(other.display_name).getByRole('menuitem', { name: 'Queue inbox check' })
     setUserSession('synthetic-incoming-roster-session')
     fireEvent.click(previouslyEnabled)
-    expect(handlers.onQueueInboxCheck).toHaveBeenCalledTimes(1)
+    expect(handlers.onQueueInboxCheck).toHaveBeenCalledTimes(2)
 
     await act(async () => { await refreshAuth() })
-    expectBlocked(openMenu(other.display_name).getByRole('menuitem', { name: 'Queue inbox check' }), signedInWake)
+    expectBlocked(openMenu(other.display_name).getByRole('menuitem', { name: 'Queue inbox check' }), notDirector)
   })
 })

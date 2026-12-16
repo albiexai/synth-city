@@ -2898,7 +2898,7 @@ class AgentMailService:
             db, member_id, datetime.utcnow(),
             actor_type=actor_type,
             actor_session_id=actor_session_id,
-            source="manual_operator" if actor_type == "operator" else "manual_session",
+            source={"operator": "manual_operator", "director": "manual_director"}.get(actor_type, "manual_session"),
             force=force,
             reason_code=reason_code,
         )

@@ -19,6 +19,7 @@ from app.config import Settings, settings
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
+    FactoryUser,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubPlanRefusal,
@@ -30,6 +31,7 @@ from app.models.database import (
     MailReceipt,
     MailTeamMember,
     MailWakeAttempt,
+    TeamDirector,
     TeamGithubScope,
 )
 from app.models.schemas import MailMessageCreate
@@ -47,6 +49,7 @@ from app.services.github_approval_service import (
 from app.services.github_client import GithubCommitSnapshot, github_client
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_plan_refusal_service import MAX_REFUSALS_PER_ATTEMPT, current_plan_refusal_id
+from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from app.utils import peer_process
 
 
@@ -478,6 +481,229 @@ async def test_wake_route_delivers_only_to_authenticated_bound_pane(client, db, 
     assert token not in audit.text
     assert "operator-wake-test" not in audit.text
     assert "Unread work for this owner" not in audit.text
+
+
+_WAKE_KEY = "operator-wake-test"
+_WAKE_MAIL = "director-wake-mail-token"
+
+
+async def _director_wake_world(db, monkeypatch, *, signin=True):
+    """#2262: one woken owner in a directed team, a second team, a teamless member and three users."""
+    monkeypatch.setattr(settings, "operator_token", _WAKE_KEY)
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin else "")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
+    monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    own, other = AgentTeamPreset(name="Woken team"), AgentTeamPreset(name="Other team")
+    db.add_all([own, other])
+    await db.flush()
+    slot = AgentTeamSlot(
+        preset_id=own.id, position=0, display_name="Owner", provider="codex-cli", repo_id="wake-director",
+        repo_path="/tmp/wake-director", repo_name="wake-director", launch_mode="plain", launch_options={},
+        enabled=True,
+    )
+    db.add(slot)
+    await db.flush()
+    member = MailTeamMember(
+        identity_key=f"slot:wake-director:{slot.id}", repo_id="wake-director", repo_path="/tmp/wake-director",
+        repo_name="wake-director", display_name="Owner", participant_kind="team_slot",
+        team_preset_id=own.id, team_slot_id=slot.id,
+    )
+    teamless = MailTeamMember(identity_key="repo:wake-teamless", repo_id="wake-teamless",
+                              repo_path="/tmp/wake-teamless", repo_name="wake-teamless", display_name="Teamless")
+    db.add_all([member, teamless])
+    await db.flush()
+    db.add_all([
+        MailAgentSession(
+            member_id=member.id, provider="codex-cli", source="mcp", session_key="mcp:director-wake",
+            cwd="/tmp/wake-director", team_preset_id=own.id, team_slot_id=slot.id, mailbox_status="connected",
+            last_seen_at=datetime.utcnow(), capability_token_hash=agent_mail_service.hash_capability_token(_WAKE_MAIL),
+            bound_pane_pid=4242, bound_pane_proc_start="bound-start", wake_enabled=True,
+        ),
+        MailAgentSession(
+            member_id=member.id, provider="codex-cli", source="observed", session_key="tmux:%7",
+            cwd="/tmp/wake-director", pane_id="%7", pid=4242, tmux_target="wake:0.0", team_preset_id=own.id,
+            team_slot_id=slot.id, mailbox_status="observed", last_seen_at=datetime.utcnow(),
+        ),
+    ])
+    for recipient in (member, teamless):
+        message = MailMessage(recipient_member_id=recipient.id, body_markdown="Unread work")
+        db.add(message)
+        await db.flush()
+        db.add(MailReceipt(message_id=message.id, member_id=recipient.id))
+    users = {}
+    for name, role, team in (("director", "member", own), ("outsider", "member", other), ("admin", "admin", None)):
+        user = FactoryUser(display_name=name, role=role)
+        db.add(user)
+        await db.flush()
+        if team is not None:
+            db.add(TeamDirector(preset_id=team.id, user_id=user.id))
+        users[name] = {USER_SESSION_HEADER: await create_session(db, user.id, "browser", None)}
+    await db.commit()
+    monkeypatch.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: [{
+        "provider": "codex-cli", "tmux_target": "wake:0.0", "pane_id": "%7", "cwd": "/tmp/wake-director",
+        "pid": "4242", "team_preset_id": own.id, "team_slot_id": slot.id,
+    }])
+    sent = []
+
+    def fake_run(command, **_kwargs):
+        if command[1] == "send-keys":
+            sent.append(command)
+        return SimpleNamespace(stdout="%7|4242" if command[1] == "display-message" else "", stderr="", returncode=0)
+
+    monkeypatch.setattr("app.services.agent_mail_service.subprocess.run", fake_run)
+    monkeypatch.setattr("app.services.agent_mail_service.time.sleep", lambda _delay: None)
+    return SimpleNamespace(member=member, teamless=teamless, users=users, sent=sent)
+
+
+async def _wake_rows(db):
+    return [(row.actor_type, row.source, row.result, row.failure_code)
+            for row in (await db.scalars(select(MailWakeAttempt).order_by(MailWakeAttempt.id))).all()]
+
+
+def _wake_refusal(response):
+    detail = None if response.is_success else response.json()["detail"]
+    return response.status_code, detail["code"] if isinstance(detail, dict) else detail
+
+
+_KEYS = {"no key": {}, "key": {"X-Synth-City-Operator-Token": _WAKE_KEY},
+         "wrong key": {"X-Synth-City-Operator-Token": "wrong-wake-key"}}
+_WEB = {"no web": None, "web": "director", "bad web": "invalid"}
+_MAILS = {"no mail": {}, "mail": {"X-Synth-City-Session-Token": _WAKE_MAIL},
+          "bad mail": {"X-Synth-City-Session-Token": "invalid-wake-mail"}}
+# With sign-in on, the app-wide read gate refuses a wrong key before any route guard runs, so no wake row is written.
+_APP_WIDE_KEY_REFUSAL = (401, "operator_token_invalid", None)
+# (key, web session, Mail) -> (status, code, recorded actor_type). Sign-in is on; the member is in the Director's team.
+_WAKE_MATRIX = {
+    ("no key", "no web", "no mail"): (401, "wake_auth_required", "anonymous"),
+    ("no key", "web", "no mail"): (200, None, "director"),
+    ("no key", "bad web", "no mail"): (401, "user_session_invalid", "director_unverified"),
+    ("key", "no web", "no mail"): (200, None, "operator"),
+    ("key", "web", "no mail"): (200, None, "operator"),
+    ("key", "bad web", "no mail"): (200, None, "operator"),
+    ("wrong key", "no web", "no mail"): _APP_WIDE_KEY_REFUSAL,
+    ("wrong key", "web", "no mail"): _APP_WIDE_KEY_REFUSAL,
+    ("wrong key", "bad web", "no mail"): _APP_WIDE_KEY_REFUSAL,
+    ("no key", "no web", "mail"): (200, None, "session"),
+    ("no key", "web", "mail"): (403, "director_action_not_via_mail", "session_unverified"),
+    ("no key", "bad web", "mail"): (403, "director_action_not_via_mail", "session_unverified"),
+    ("key", "no web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("key", "web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("key", "bad web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("wrong key", "no web", "mail"): _APP_WIDE_KEY_REFUSAL,
+    ("wrong key", "web", "mail"): _APP_WIDE_KEY_REFUSAL,
+    ("wrong key", "bad web", "mail"): _APP_WIDE_KEY_REFUSAL,
+    ("no key", "no web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
+    ("no key", "web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
+    ("no key", "bad web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
+    ("key", "no web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("key", "web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("key", "bad web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("wrong key", "no web", "bad mail"): _APP_WIDE_KEY_REFUSAL,
+    ("wrong key", "web", "bad mail"): _APP_WIDE_KEY_REFUSAL,
+    ("wrong key", "bad web", "bad mail"): _APP_WIDE_KEY_REFUSAL,
+}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cell", list(_WAKE_MATRIX), ids=" / ".join)
+async def test_wake_route_credential_matrix(client, db, monkeypatch, cell):
+    world = await _director_wake_world(db, monkeypatch)
+    key, web, mail = cell
+    headers = {**_KEYS[key], **_MAILS[mail]}
+    if web == "web":
+        headers.update(world.users["director"])
+    elif web == "bad web":
+        headers[USER_SESSION_HEADER] = "invalid-web-session"
+    response = await client.post(f"/api/v1/agent-mail/members/{world.member.id}/queue-inbox-check", headers=headers)
+    status, code, actor_type = _WAKE_MATRIX[cell]
+    assert _wake_refusal(response) == (status, code)
+    if actor_type is None:
+        assert (await _wake_rows(db), world.sent) == ([], [])
+        return
+    [(recorded_actor, source, result, failure)] = await _wake_rows(db)
+    assert (recorded_actor, result, failure) == (actor_type, "delivered" if status == 200 else "refused", code)
+    assert source == {"director": "manual_director", "director_unverified": "manual_director",
+                      "operator": "manual_operator", "operator_unverified": "manual_operator",
+                      "session": "manual_session", "session_unverified": "manual_session",
+                      "ambiguous": "manual_ambiguous", "anonymous": "manual_anonymous"}[actor_type]
+    assert len(world.sent) == (2 if status == 200 else 0)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_wake_route_admits_only_directors_of_the_members_team(client, db, monkeypatch):
+    world = await _director_wake_world(db, monkeypatch)
+    own = f"/api/v1/agent-mail/members/{world.member.id}/queue-inbox-check"
+    teamless = f"/api/v1/agent-mail/members/{world.teamless.id}/queue-inbox-check"
+    users = world.users
+
+    outsider = await client.post(own, headers=users["outsider"])
+    admin = await client.post(own, headers=users["admin"])
+    director_teamless = await client.post(teamless, headers=users["director"])
+    director_force = await client.post(own, headers=users["director"], json={"force": True, "reason": "maintenance"})
+    admin_teamless = await client.post(teamless, headers=users["admin"])
+    director = await client.post(own, headers=users["director"])
+
+    assert _wake_refusal(outsider) == (403, "not_team_director")
+    assert _wake_refusal(admin) == (403, "not_team_director")
+    assert _wake_refusal(director_teamless) == (403, "not_team_director")
+    assert _wake_refusal(director_force) == (403, "wake_force_operator_only")
+    # Past the guard: the teamless member has no wake path, which the service reports.
+    assert _wake_refusal(admin_teamless)[1] not in {"not_team_director", "admin_required"}
+    assert admin_teamless.status_code != 403
+    assert _wake_refusal(director) == (200, None)
+    rows = await _wake_rows(db)
+    assert rows[:4] == [("director_unverified", "manual_director", "refused", "not_team_director")] * 3 + [
+        ("director", "manual_director", "refused", "wake_force_operator_only"),
+    ]
+    assert rows[4][:3] == ("director", "manual_director", "refused")
+    assert rows[5] == ("director", "manual_director", "delivered", None)
+    assert len(world.sent) == 2
+
+
+# Sign-in off: every combination keeps the base outcome and wake-row attribution (V2 review 1236 B1).
+_SIGNIN_OFF_MATRIX = {
+    ("no key", "no web", "no mail"): (401, "wake_auth_required", "anonymous"),
+    ("no key", "web", "no mail"): (401, "wake_auth_required", "anonymous"),
+    ("key", "no web", "no mail"): (200, None, "operator"),
+    ("key", "web", "no mail"): (200, None, "operator"),
+    ("wrong key", "no web", "no mail"): (401, "operator_token_invalid", "operator_unverified"),
+    ("no key", "no web", "mail"): (200, None, "session"),
+    ("key", "no web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("wrong key", "no web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("no key", "no web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
+    ("key", "no web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+    ("wrong key", "no web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
+}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cell", list(_SIGNIN_OFF_MATRIX), ids=" / ".join)
+async def test_wake_route_without_signin_keeps_every_base_outcome(client, db, monkeypatch, cell):
+    world = await _director_wake_world(db, monkeypatch, signin=False)
+    key, web, mail = cell
+    headers = {**_KEYS[key], **_MAILS[mail], **(world.users["director"] if web == "web" else {})}
+    response = await client.post(f"/api/v1/agent-mail/members/{world.member.id}/queue-inbox-check", headers=headers)
+    status, code, actor_type = _SIGNIN_OFF_MATRIX[cell]
+    assert _wake_refusal(response) == (status, code)
+    source = {"operator": "manual_operator", "operator_unverified": "manual_operator", "session": "manual_session",
+              "session_unverified": "manual_session", "ambiguous": "manual_ambiguous",
+              "anonymous": "manual_anonymous"}[actor_type]
+    assert await _wake_rows(db) == [(actor_type, source, "delivered" if status == 200 else "refused", code)]
+    assert len(world.sent) == (2 if status == 200 else 0)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_wake_route_without_signin_keeps_the_key_force(client, db, monkeypatch):
+    world = await _director_wake_world(db, monkeypatch, signin=False)
+    endpoint = f"/api/v1/agent-mail/members/{world.member.id}/queue-inbox-check"
+    mail_force = await client.post(endpoint, headers=_MAILS["mail"], json={"force": True, "reason": "maintenance"})
+    key_force = await client.post(endpoint, headers=_KEYS["key"], json={"force": True, "reason": "operator_maintenance"})
+    assert (_wake_refusal(mail_force), _wake_refusal(key_force)) == ((403, "wake_force_operator_only"), (200, None))
 
 
 @pytest.mark.invariant
