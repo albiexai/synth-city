@@ -314,7 +314,7 @@ func renderIssue(s screen, p ink) string {
 		text := clip(l.text, w-len(margin))
 		switch l.tone {
 		case titleTone:
-			text = p.apply(heading, text)
+			text = p.apply(itemStyle, text) // the issue's title, an item name
 		case headingTone:
 			text = p.apply(accent, text)
 		case mutedTone:

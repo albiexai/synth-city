@@ -1,0 +1,40 @@
+[1;38;2;0;103;109mTeams[m  [38;2;69;117;130m───────────────────────────────────────────────────────────────────────────────────[m
+[38;2;81;98;116mobserved 1 min ago[m
+[1;7;38;2;0;103;109m> Clients                                                                                 [m
+[38;2;81;98;116m  Team #3[m
+[38;2;81;98;116m  Autonomy on · Dispatch not paused · 2 members[m
+[38;2;81;98;116m  Terminal and Android clients[m
+[38;2;81;98;116m    observed 3 min ago[m
+[1;38;2;23;75;131m    Why it needs you[m
+[38;2;81;98;116m    Other reasons unknown · observation is incomplete.[m
+[1;38;2;132;73;0m    Work owner stalled[m
+[38;2;81;98;116m    · PR review requested · #3[m
+[38;2;81;98;116m    · Team on hold[m
+[1;38;2;23;75;131m    Active campaign[m
+[38;2;81;98;116m    4 of 9 done[m
+[38;2;81;98;116m    1 closed without delivery[m
+[1;38;2;132;73;0m    Backlog observation is stale[m
+[1;38;2;23;75;131m    Supervisor health[m
+    [38;2;81;98;116mCheck-in        [m[1;38;2;132;73;0mLate[m
+[1;38;2;132;73;0m    Supervisor check-in overdue[m
+    [38;2;81;98;116mBound actor     [mSue · Actor #1
+    [38;2;81;98;116mLast check-in   [m3h ago (2026-12-14 09:00 UTC)
+    [38;2;81;98;116mNext check due  [m30m ago (2026-12-14 11:30 UTC)
+    [38;2;81;98;116mLast report     [mNo report provided
+[1;38;2;23;75;131m    Team members[m
+[1m    CB1[m
+    [38;2;81;98;116mRole            [mbuilder
+    [38;2;81;98;116mHarness         [mClaude Code
+    [38;2;81;98;116mModel           [msonnet
+    [38;2;81;98;116mEffort          [mhigh
+    [38;2;81;98;116mState           [mUnknown
+[1m    Unknown[m
+    [38;2;81;98;116mRole            [mUnknown
+    [38;2;81;98;116mHarness         [mUnknown
+    [38;2;81;98;116mModel           [mNot reported
+    [38;2;81;98;116mEffort          [mNot reported
+    [38;2;81;98;116mState           [mUnknown
+
+
+
+[1;38;2;0;103;109;48;2;232;233;250mEnter[m[38;2;53;53;104;48;2;232;233;250m [m[38;2;81;98;116;48;2;232;233;250mfilter board[m[38;2;53;53;104;48;2;232;233;250m  [m[1;38;2;0;103;109;48;2;232;233;250mEsc[m[38;2;53;53;104;48;2;232;233;250m [m[38;2;81;98;116;48;2;232;233;250mclose[m[38;2;53;53;104;48;2;232;233;250m  [m[1;38;2;0;103;109;48;2;232;233;250m↑/↓[m[38;2;53;53;104;48;2;232;233;250m [m[38;2;81;98;116;48;2;232;233;250mselect[m[38;2;53;53;104;48;2;232;233;250m  [m[1;38;2;0;103;109;48;2;232;233;250mPgUp/PgDn[m[38;2;53;53;104;48;2;232;233;250m [m[38;2;81;98;116;48;2;232;233;250mscroll[m[38;2;53;53;104;48;2;232;233;250m  [m[1;38;2;0;103;109;48;2;232;233;250mr[m[38;2;53;53;104;48;2;232;233;250m [m[38;2;81;98;116;48;2;232;233;250mreload[m[38;2;53;53;104;48;2;232;233;250m                     [m

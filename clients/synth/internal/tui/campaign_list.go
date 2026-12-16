@@ -10,6 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
 )
@@ -205,7 +206,7 @@ func renderCampaignList(s screen, p ink) string {
 	if l.team > 0 {
 		title += " · " + orElse(l.teamName, fmt.Sprintf("Team #%d", l.team))
 	}
-	lines := []string{section(p, title, w)}
+	lines := []string{screenTitle(p, title, w)}
 	note := func(style lipgloss.Style, text string) {
 		lines = append(lines, wrapText(p, "", text, w, style)...)
 	}
@@ -267,23 +268,37 @@ func campaignListLines(s screen, p ink) []string {
 		if i == l.row {
 			lines = append(lines, p.selection("> "+plain(head), w))
 		} else {
-			lines = append(lines, p.apply(heading, clip("  "+plain(head), w)))
+			lines = append(lines, p.apply(itemStyle, clip("  "+plain(head), w)))
 		}
-		lines = append(lines, wrapText(p, "  ", campaignStatus(c.Status)+" · "+orElse(c.TeamName, "Retired team"), w, quiet)...)
-		for _, line := range campaignProgressLines(c, w-2) {
+		status, team := campaignStatus(c.Status), " · "+plain(orElse(c.TeamName, "Retired team"))
+		if ansi.StringWidth("  "+status+team) <= w {
+			lines = append(lines, p.apply(campaignTone(c.Status), "  "+status)+p.apply(quiet, team))
+		} else {
+			lines = append(lines, wrapText(p, "  ", status+team, w, quiet)...)
+		}
+		progress, barCells := campaignProgressLines(c, w-2)
+		for i, line := range progress {
 			lines = append(lines, wrapText(p, "  ", line, w, quiet)...)
+			if i == 0 && barCells != nil { // the bar sits under "N of M merged"
+				lines = append(lines, "  "+bar(p, barCells.done, barCells.scope, barCells.cells))
+			}
 		}
 		source := "No snapshot yet"
 		if c.Source != nil {
 			source = "Counts from a " + c.Source.Kind + " snapshot · as of " + c.Source.AsOf.UTC().Format("2006-01-02 15:04 UTC")
 		}
 		lines = append(lines, wrapText(p, "  ", source, w, quiet)...)
-		lines = append(lines, wrapText(p, "  ", "Started: "+c.StartedAt.UTC().Format("2006-01-02 15:04 UTC"), w, quiet)...)
+		indented := func(label, value string, tone lipgloss.Style) {
+			for _, line := range field(p, label, value, tone, w-2) {
+				lines = append(lines, "  "+line)
+			}
+		}
+		indented("Started", c.StartedAt.UTC().Format("2006-01-02 15:04 UTC"), noTone)
 		switch {
 		case !c.FinishedAt.IsZero():
-			lines = append(lines, wrapText(p, "  ", "Finished: "+c.FinishedAt.UTC().Format("2006-01-02 15:04 UTC"), w, quiet)...)
+			indented("Finished", c.FinishedAt.UTC().Format("2006-01-02 15:04 UTC"), noTone)
 		case c.Status == "finished":
-			lines = append(lines, wrapText(p, "  ", "Finished: date not reported", w, quiet)...)
+			indented("Finished", "date not reported", quiet)
 		}
 	}
 	first := min(max(0, selected-min(selected, 3))+l.scroll, max(0, len(lines)-1))
@@ -314,14 +329,30 @@ var campaignExplanations = map[string]string{
 	"before_recording": "This campaign predates progress recording.",
 }
 
-// campaignProgressLines says how far a campaign is, or why that is unknown.
-func campaignProgressLines(c factory.Campaign, width int) []string {
+// campaignTone is the tone of a campaign's status word.
+func campaignTone(status string) lipgloss.Style {
+	switch status {
+	case "active":
+		return stateStyle(meaningRunning)
+	case "finished":
+		return stateStyle(meaningHealthy)
+	}
+	return quiet
+}
+
+// barSpec is a progress bar to draw below "N of M merged".
+type barSpec struct{ done, scope, cells int }
+
+// campaignProgressLines says how far a campaign is, or why that is unknown. The
+// bar, when there is one, goes under the first line.
+func campaignProgressLines(c factory.Campaign, width int) ([]string, *barSpec) {
 	var lines []string
+	var barCells *barSpec
 	done, scope := c.Merged.Value, c.InScope.Value
 	if done != nil && scope != nil {
 		lines = append(lines, fmt.Sprintf("%d of %d merged", *done, *scope))
 		if *scope > 0 && c.Source != nil {
-			lines = append(lines, progressBar(*done, *scope, min(20, max(4, width-6))))
+			barCells = &barSpec{*done, *scope, min(20, max(4, width-6))}
 		}
 	}
 	// The reasons are distinct codes; an absent code (no reason for an absent value) counts as unexplained.
@@ -373,10 +404,5 @@ func campaignProgressLines(c factory.Campaign, width int) []string {
 	if n := c.InScope.UnknownCount; n != nil && *n > 0 {
 		lines = append(lines, fmt.Sprintf("In scope: %d unknown", *n))
 	}
-	return lines
-}
-
-func progressBar(done, scope, cells int) string {
-	filled := min(cells, max(0, done*cells/scope))
-	return strings.Repeat("█", filled) + strings.Repeat("░", cells-filled)
+	return lines, barCells
 }

@@ -47,8 +47,14 @@ func plain(text string) string { return strings.TrimSpace(factory.Plain(text)) }
 
 func workID(id int64) string { return "#" + strconv.FormatInt(id, 10) }
 
+// section is the second heading level: a part of a screen.
 func section(p ink, label string, width int) string {
-	return panelHeading(p, heading, label, width)
+	return panelHeading(p, sectionStyle, label, width)
+}
+
+// screenTitle is the first heading level: the name of a whole screen, ruled to its width.
+func screenTitle(p ink, label string, width int) string {
+	return panelHeading(p, titleStyle, label, width)
 }
 
 func panelHeading(p ink, style lipgloss.Style, label string, width int) string {
@@ -141,7 +147,7 @@ func compose(s screen, p ink) frame {
 		for _, key := range factory.BoardCategories() {
 			if n, ok := s.Counts[key]; ok {
 				part := strconv.Itoa(n) + " " + categoryLabel(key)
-				style := stateStyle(key)
+				style := categoryStyle(key)
 				if n == 0 {
 					style = quiet
 				}
@@ -378,7 +384,7 @@ func listRows(s screen, p ink, width, height int) []string {
 		if width >= 40 {
 			cell := pad(clip(category, 9), 9)
 			if colored {
-				cell = p.apply(stateStyle(category), cell)
+				cell = p.apply(categoryStyle(category), cell)
 			}
 			line += cell + "  "
 		}
@@ -456,30 +462,7 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	}
 	var facts []string
 	add := func(key, value string, style lipgloss.Style) {
-		value = plain(value)
-		if value == "" {
-			return
-		}
-		prefix, indent := "", ""
-		if key != "" {
-			if width >= 32 {
-				prefix = pad(key, 9) + "  "
-				indent = strings.Repeat(" ", 11)
-			} else {
-				prefix = key + ": "
-			}
-		}
-		// On narrow panes the label flows with its value, rather than taking
-		// half the width as a hanging indent. Wrap breaks long identifiers too.
-		if indent == "" {
-			value = prefix + value
-			prefix = ""
-		}
-		wrapped := ansi.Wrap(value, max(1, width-len(indent)), "")
-		for line := range strings.SplitSeq(wrapped, "\n") {
-			facts = append(facts, p.apply(quiet, prefix)+p.apply(style, clip(line, width-len(prefix))))
-			prefix = indent
-		}
+		facts = append(facts, field(p, key, value, style, width)...)
 	}
 	add("", work.Title, heading)
 	if ref := work.GitHubRef(); ref != "" {
@@ -488,7 +471,7 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	if work.PR > 0 {
 		add("PR", fmt.Sprintf("#%d %s", work.PR, pullURL(*work)), link)
 	}
-	add("State", categoryLabel(work.Category), stateStyle(work.Category))
+	add("State", categoryLabel(work.Category), categoryStyle(work.Category))
 	if work.RawCategory != "" {
 		add("Category", work.RawCategory, quiet) // what a newer controller sent
 	}
@@ -566,9 +549,9 @@ func commandBar(p ink, hints string, width int) string {
 		}
 		first = false
 		key, rest, ok := strings.Cut(hint, " ")
-		b.WriteString(p.apply(keycap, key))
+		b.WriteString(p.apply(keyStyle.Background(barBackground), key))
 		if ok {
-			b.WriteString(p.apply(command, " "+rest))
+			b.WriteString(p.apply(command, " ") + p.apply(descStyle.Background(barBackground), rest))
 		}
 	}
 	b.WriteString(p.apply(command, strings.Repeat(" ", max(0, width-ansi.StringWidth(hints)))))
@@ -646,7 +629,7 @@ func helpRows(s screen, p ink) []string {
 		rows = wrapText(p, "", fmt.Sprintf("TUI %s · Controller %s · Controller support: %s", v.TUI, v.Controller, v.Supported()), s.Width, heading)
 	}
 	rows = append(rows, section(p, "Keyboard", s.Width))
-	bind := func(keys, action string) { rows = append(rows, p.apply(accent, pad(keys, 12))+action) }
+	bind := func(keys, action string) { rows = append(rows, p.apply(keyStyle, pad(keys, 12))+action) }
 	bind("i", "Read GitHub issue · c for comments")
 	bind("m", "Choose a live agent terminal to attach")
 	bind("H", "Open the Overview: counts and active campaigns (read-only)")
