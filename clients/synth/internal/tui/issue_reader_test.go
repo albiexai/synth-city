@@ -19,7 +19,6 @@ func TestIssueReaderReturnsToSelectionAndDropsLateRead(t *testing.T) {
 	work := factory.Work{ID: 91, IssueNumber: 7, GitHubOwner: "owner", GitHubRepo: "repo", Title: "Factory title"}
 	sendPage(m, epoch, work)
 	m.key("enter", epoch)
-	m.inspect.scroll = 3
 	m.key("i", epoch)
 	old := m.issue
 	if s := m.view(); !strings.Contains(s, "owner/repo#7") || strings.Contains(s, "repo#91") || !strings.Contains(s, "Reading issue") {
@@ -51,7 +50,7 @@ func TestIssueReaderReturnsToSelectionAndDropsLateRead(t *testing.T) {
 		t.Fatal("comment toggle is hidden in the narrow reader:", m.view())
 	}
 	m.key("esc", epoch)
-	if m.inspect.id != 91 || m.inspect.scroll != 3 || m.issue != nil {
+	if !m.panes.open[paneDetails] || m.selected.work.ID != 91 || m.issue != nil {
 		t.Fatal("reader displaced inspection")
 	}
 }

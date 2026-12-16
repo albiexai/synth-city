@@ -37,17 +37,19 @@ func TestBoardKeepsSelectedIDVisibleAndShowsDetailOnlyOnDemand(t *testing.T) {
 		if a, b := strings.Index(v, s.Events[0]), strings.Index(v, s.Events[1]); a < 0 || b <= a {
 			t.Fatalf("newest observation must come first:\n%s", v)
 		}
-		if strings.Contains(v, "Director decision needed") || strings.Contains(v, "┃") {
+		if strings.Contains(v, "Director decision needed") || strings.Contains(v, "Details") {
 			t.Fatalf("unrequested detail pane:\n%s", v)
 		}
 	}
 	assertBoard()
 	s.Items[0], s.Items[53] = s.Items[53], s.Items[0]
 	assertBoard()
-	s.Inspect = true
+	s.Panes = paneSet{focus: focusList}
+	s.Panes.open[paneDetails] = true
+	s.Height = 30
 	v := render(s)
-	if !strings.Contains(v, "Details #54 · focused") || !strings.Contains(v, "┃") || !strings.Contains(v, "Director decision needed") || strings.Contains(v, "> #54") {
-		t.Fatalf("expected focused details beside a passive list:\n%s", v)
+	if !strings.Contains(v, "Details · work #54") || !strings.Contains(v, "Director decision needed") || !strings.Contains(v, "> #54") {
+		t.Fatalf("expected the Details pane under the list:\n%s", v)
 	}
 }
 
@@ -238,6 +240,7 @@ func TestHiddenFeedReclaimsRowsAndRetainsChanges(t *testing.T) {
 		t.Fatal("opening details reset the hidden preference")
 	}
 	m.key("v", epoch)
+	m.height = 40 // the panes keep the strip away below 30 rows
 	if v := m.view(); !strings.Contains(v, "Observed changes") || !strings.Contains(v, "queued → active") {
 		t.Fatalf("showing the feed lost the transition observed while hidden:\n%s", v)
 	}
@@ -259,11 +262,18 @@ func TestIssueShortcutDiscoverableInBoardInspectAndFollow(t *testing.T) {
 
 var update = flag.Bool("update", false, "rewrite the golden files in testdata")
 
+// detailsOpen is a pane set with only Details open and the list focused.
+func detailsOpen() paneSet {
+	s := paneSet{focus: focusList}
+	s.open[paneDetails] = true
+	return s
+}
+
 // workDetailWithPRScreen is the input of the work_detail_with_pr golden.
 func workDetailWithPRScreen() screen {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	work := factory.Work{ID: 91, GitHubOwner: "team", GitHubRepo: "project", IssueNumber: 720, Title: "Build index", Category: "active", Status: "running", Team: "Core", Repository: "team/project", Session: "bound", PR: 731}
-	return screen{Width: 130, Height: 20, Now: now, Selected: work.ID, Items: []factory.Work{work}, Detail: &work, DetailAt: now.Add(-3 * time.Minute), Inspect: true}
+	return screen{Width: 130, Height: 20, Now: now, Selected: work.ID, Items: []factory.Work{work}, Detail: &work, DetailAt: now.Add(-3 * time.Minute), Panes: detailsOpen()}
 }
 
 func TestWorkDetailGolden(t *testing.T) {
@@ -286,7 +296,7 @@ func TestWorkDetailGolden(t *testing.T) {
 		{"work_detail_initial_path_hold", pathHold, now.Add(-3 * time.Minute)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := screen{Width: 130, Height: 20, Now: now, Selected: tc.work.ID, Items: []factory.Work{tc.work}, Detail: &tc.work, DetailAt: tc.at, Inspect: true}
+			s := screen{Width: 130, Height: 20, Now: now, Selected: tc.work.ID, Items: []factory.Work{tc.work}, Detail: &tc.work, DetailAt: tc.at, Panes: detailsOpen()}
 			assertGolden(t, tc.name, render(s))
 		})
 	}

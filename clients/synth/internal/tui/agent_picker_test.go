@@ -35,7 +35,7 @@ func TestAgentPickerScopeAndReturn(t *testing.T) {
 		t.Fatal(v)
 	}
 	m.key("esc", epoch)
-	if m.agents != nil || m.inspect == nil || m.inspect.id != 611 || m.selected.work.ID != 611 {
+	if m.agents != nil || !m.panes.open[paneDetails] || m.selected.work.ID != 611 {
 		t.Fatal("detach lost inspection")
 	}
 }

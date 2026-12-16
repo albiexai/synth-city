@@ -45,10 +45,8 @@ func TestCopyIssueURL(t *testing.T) {
 	}
 	copyAndCheck()
 	m.key("enter", epoch)
-	m.selected.work = factory.Work{}
 	copyAndCheck()
 	m.key("i", epoch)
-	m.inspect.work = factory.Work{}
 	copyAndCheck()
 	m.key("c", epoch)
 	helper("wl-copy", "exit 1")
@@ -60,6 +58,7 @@ func TestCopyIssueURL(t *testing.T) {
 		t.Fatal(m.view())
 	}
 	m.key("esc", epoch)
+	m.selected.work = factory.Work{}
 	if m.key("y", epoch) != nil || !strings.Contains(m.note, "No GitHub issue reference") {
 		t.Fatal("copied a missing reference")
 	}

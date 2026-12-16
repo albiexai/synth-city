@@ -407,12 +407,19 @@ func TestOverviewLateAnswersNeverReachAClosedOrNewPanel(t *testing.T) {
 }
 
 func TestOverviewKeyNeedsAWorkboardAndAReader(t *testing.T) {
-	t.Run("not while inspecting an item", func(t *testing.T) {
+	t.Run("not in follow mode, which has no board", func(t *testing.T) {
+		m, _ := newOverviewModel(t, 0)
+		m.follow, m.inspect = true, &inspection{id: 9}
+		if m.key("H", epoch) != nil || m.overview != nil {
+			t.Error("H opened the Overview over a followed item")
+		}
+	})
+	t.Run("with Details open, from the board", func(t *testing.T) {
 		m, _ := newOverviewModel(t, 0)
 		sendPage(m, epoch, row(9, "active"))
 		m.key("enter", epoch)
-		if m.key("H", epoch) != nil || m.overview != nil {
-			t.Error("H opened the Overview over a detail view")
+		if m.key("H", epoch) == nil || m.overview == nil {
+			t.Error("H did not open the Overview from a board with Details open")
 		}
 	})
 	t.Run("not from a client without the reads", func(t *testing.T) {
@@ -681,11 +688,11 @@ func TestEscapeInADetailViewStillReturnsToTheBoardFirst(t *testing.T) {
 	m, _ := newTwoTeams(t, 42)
 	openCount(t, m, 2)
 	m.key("enter", epoch) // inspect the selected item
-	if m.inspect == nil {
+	if !m.panes.open[paneDetails] {
 		t.Fatal("no detail view")
 	}
 	m.key("esc", epoch)
-	if m.inspect != nil || m.overview != nil {
+	if m.panes.open[paneDetails] || m.overview != nil {
 		t.Fatal("Esc in the detail view must return to the board, not to the Overview")
 	}
 	if m.key("esc", epoch); m.overview == nil {

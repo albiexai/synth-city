@@ -196,7 +196,7 @@ func TestSupervisorScrollResizeAndReadOnlyKeys(t *testing.T) {
 	}
 	m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 4, Name: "team\nname\x1b[2J"})().(supervisorResult), epoch)
 	for _, key := range []string{"enter", "w", "m", "l", "i", "o", "y", "v", "n", "t", "a", "/"} {
-		if m.key(key, epoch) != nil || m.supervisor == nil || m.agents != nil || m.inbox != nil || m.inspect != nil {
+		if m.key(key, epoch) != nil || m.supervisor == nil || m.agents != nil || m.inbox != nil || m.panes.open[paneDetails] {
 			t.Fatalf("%q escaped read-only panel", key)
 		}
 	}

@@ -46,7 +46,6 @@ func TestBrowserOpensSelectedInspectedAndPinnedIssueAndPullRequest(t *testing.T)
 	m.selected.work = b
 	open()
 	m.key("i", epoch)
-	m.inspect.work = b
 	open()
 	m.key("c", epoch)
 	open()
@@ -57,9 +56,6 @@ func TestBrowserOpensSelectedInspectedAndPinnedIssueAndPullRequest(t *testing.T)
 		t.Fatalf("P without a pull request: cmd %v, note %q", cmd != nil, m.note)
 	}
 	m.selected.work = a
-	if m.inspect != nil {
-		m.inspect.work = a
-	}
 	cmd := m.key("P", epoch)
 	if cmd == nil {
 		t.Fatal("no browser action for the pull request")
@@ -69,7 +65,7 @@ func TestBrowserOpensSelectedInspectedAndPinnedIssueAndPullRequest(t *testing.T)
 	}
 	const pull = "https://github.com/first/notes/pull/31\n"
 	got, err := os.ReadFile(log)
-	if err != nil || string(got) != strings.Repeat(first, 4)+second+pull {
+	if err != nil || string(got) != first+strings.Repeat(second, 4)+pull {
 		t.Fatalf("urls: %q, err: %v", got, err)
 	}
 }
