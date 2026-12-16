@@ -12,7 +12,7 @@ from app.api.v1 import agent_mail
 from app.config import settings
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubApprovalRequest, GithubAttemptScopeRevision,
-    GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, TeamGithubScope,
+    GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, TeamGithubScope,
     MailExternalActor,
 )
 from app.models.schemas import MailApprovalRequestCreate, MailDecisionRequest
@@ -103,6 +103,11 @@ async def monitor(db, attempt, minutes, service=github_dispatch_service):
         ('revision', 'stale_approval_context'),
     ), id="stale_context"),
     pytest.param((('hold_before', 'hold'), ('hold_after', 'hold')), id="hold_fence"),
+    # A fact that only the write fence guards changes after the fence is read and before the write.
+    pytest.param((('fence_paused', 'stale_approval_context'),), id="write_fence_owner_paused"),
+    pytest.param((('fence_waiting', 'stale_approval_context'),), id="write_fence_owner_waiting"),
+    pytest.param((('fence_launch', 'stale_approval_context'),), id="write_fence_launch_changed"),
+    pytest.param((('fence_session', 'stale_approval_context'),), id="write_fence_session_closed"),
     pytest.param((
         ('same_slot', 'invalid_handoff_target'),
         ('other_team', 'invalid_handoff_target'),
@@ -198,6 +203,24 @@ async def _check_plan_decision_reroutes_with_atomic_authority(db, timed_attempt,
 
         monkeypatch.setattr(github_coordination_service, "hold_code", lambda: hold)
         monkeypatch.setattr(github_dispatch_service, "stage_plan_reroute", stage_then_change_hold)
+    if scenario.startswith("fence_"):
+        read_fence = github_approval_service._fenced_initial_decision_conditions
+
+        async def change_after_fence_read(*args):
+            conditions = await read_fence(*args)
+            if scenario in {"fence_paused", "fence_waiting"}:
+                db.add(GithubOwnerObservationPause(work_item_id=item_id, wait_key="fixture-wait",
+                    authority_sha256="fixture-authority", deadline=datetime.utcnow(),
+                    status=scenario.removeprefix("fence_")))
+            elif scenario == "fence_launch":
+                await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
+                    .values(launch_id=987).execution_options(synchronize_session=False))
+            else:
+                session.closed_at = datetime.utcnow()
+            await db.commit()
+            return conditions
+
+        monkeypatch.setattr(github_approval_service, "_fenced_initial_decision_conditions", change_after_fence_read)
     if scenario == "changed_nonce":
         dispatch_module = importlib.import_module("app.services.github_dispatch_service")
         lock = dispatch_module._lock_dispatch_team
