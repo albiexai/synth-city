@@ -8,7 +8,7 @@ import logging
 import re
 import subprocess
 from collections.abc import Callable, Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
 import httpx
@@ -319,7 +319,8 @@ class GithubVerificationService:
             return True
         base = (pull.get("base") or {}).get("sha")
         prior = item.initial_paths_readiness or {}
-        if prior.get("head") == head and prior.get("base") == base and "comparison" in prior:
+        same_refs = prior.get("head") == head and prior.get("base") == base
+        if same_refs and prior.get("comparison") is not None:
             return True
         context = {key: getattr(item, key) for key in (
             *_MERGE_FENCE_ITEM, "ack_received_at", "handoff_state", "verification_head_sha",
@@ -360,6 +361,11 @@ class GithubVerificationService:
             await db.refresh(item)
             return False
         await db.commit()
+        if comparison is None and (not same_refs or prior.get("note") != note):
+            logger.warning(
+                "First-plan path check for work item %s (head %s, base %s) at %s recorded %s",
+                item.id, head, base, datetime.now(timezone.utc).isoformat(), note,
+            )
         await db.refresh(item, attribute_names=["initial_paths_readiness"])
         return True
 

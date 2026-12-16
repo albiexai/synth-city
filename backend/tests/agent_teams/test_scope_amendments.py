@@ -23,7 +23,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_app_auth_service import github_app_auth_service
 from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubTreeEntry, github_client
-from app.services.github_verification_service import github_verification_service
+from app.services.github_verification_service import _InitialPlanUnverifiable, github_verification_service
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.github_work_item_projection import _work_item_response
@@ -414,6 +414,66 @@ async def test_pr_registration_shows_why_linked_plan_cannot_be_verified(
     await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
     assert _work_item_response(a.item, a.scope).status_note == f"initial_paths_inconclusive: {reason}"
     client.get_merge_base.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_verification_retries_an_inconclusive_first_plan_at_the_same_head_and_base(
+    db, healthy_attempt, monkeypatch, caplog,
+):
+    a = healthy_attempt
+    client, base = await initial_path_merge_case(db, a, monkeypatch)
+    a.item.dispatch_status = "verifying"
+    client.pull["draft"] = True
+    await db.commit()
+    read_groups = github_verification_service._initial_plan_path_groups
+    failure = _InitialPlanUnverifiable("the linked Mail request could not be found.")
+    read_count = 0
+
+    async def read_groups_after_transient_failure(db, item):
+        nonlocal read_count
+        read_count += 1
+        if read_count == 1:
+            raise failure
+        return await read_groups(db, item)
+
+    monkeypatch.setattr(github_verification_service, "_initial_plan_path_groups", read_groups_after_transient_failure)
+    await github_verification_service.process_scope(db, a.scope, client=client)
+
+    assert client.merge_calls == 0
+    assert a.item.initial_paths_readiness == {"head": a.head, "base": base, "note": failure.note, "comparison": None}
+    (record,) = [entry for entry in caplog.records if failure.note in entry.getMessage()]
+    assert datetime.fromisoformat(record.args[3]).utcoffset().total_seconds() == 0
+
+    client.pull["draft"] = False
+    await github_verification_service.process_scope(db, a.scope, client=client)
+
+    readiness = a.item.initial_paths_readiness
+    assert readiness["head"] == a.head and readiness["base"] == base
+    assert readiness["note"] is None and readiness["comparison"]["in_scope"] == ["src/base.py"]
+    assert a.item.dispatch_status == "merged" and client.merge_head_shas == [a.head]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_verification_keeps_a_conclusive_first_plan_violation_blocked_on_later_polls(
+    db, healthy_attempt, monkeypatch,
+):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=True)
+    await register_initial_pull(db, a, client, monkeypatch, "pr_opened")
+    readiness = a.item.initial_paths_readiness
+    assert readiness["comparison"]["outside_scope"] == ["src/added.py"]
+    client.pull["draft"] = False
+
+    for _ in range(2):
+        await github_verification_service.process_scope(db, a.scope, client=client)
+        assert a.item.initial_paths_readiness == readiness
+        assert a.item.status_note == "initial_paths_out_of_scope: 'src/added.py'"
+        assert a.item.dispatch_status == "ready_for_review" and client.merge_calls == 0
+
+    # One readiness comparison at registration, then one fresh comparison per merge attempt.
+    assert client.get_merge_base.await_count == 3
 
 
 @pytest.mark.invariant
