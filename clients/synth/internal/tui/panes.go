@@ -1,7 +1,11 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -157,8 +161,15 @@ func boxPane(p ink, title, key string, body []string, w, h int, focused bool) []
 
 // paneTitle is the title and toggle key of a pane. A pane names the item its
 // content belongs to; "not in this list" says the item has left the current page.
-func paneTitle(s screen, k paneKind) (title, key string) {
+// In full screen, the title also says where the item is in the list: "2 of 5".
+func paneTitle(s screen, k paneKind, full bool) (title, key string) {
 	switch k {
+	case paneIssue, panePR, paneAgent:
+		// These panes get their content in later tasks. Until then each has a title.
+		title, key = [...]string{paneIssue: "Issue", panePR: "PR", paneAgent: "Agent"}[k], [...]string{paneIssue: "i", panePR: "D", paneAgent: "L"}[k]
+		if s.Selected != 0 {
+			title += " · work " + workID(s.Selected)
+		}
 	case paneDetails:
 		title, key = "Details", "d"
 		if s.Selected != 0 {
@@ -166,6 +177,13 @@ func paneTitle(s screen, k paneKind) (title, key string) {
 		}
 		if s.Pinned {
 			title += " · not in this list"
+		} else if full {
+			for i := range s.Items {
+				if s.Items[i].ID == s.Selected {
+					title += fmt.Sprintf(" · %d of %d", i+1, len(s.Items))
+					break
+				}
+			}
 		}
 	}
 	return title, key
@@ -174,7 +192,7 @@ func paneTitle(s screen, k paneKind) (title, key string) {
 // paneBody is the content of a pane in a w by h space.
 func paneBody(s screen, p ink, k paneKind, w, h int) []string {
 	if k == paneDetails {
-		rows, _ := detailFacts(s, p, w, h)
+		rows, _ := detailWindow(s, p, w, h)
 		return rows
 	}
 	return nil
@@ -193,7 +211,7 @@ func paneRows(s screen, p ink, width, height int) []string {
 	if l.tabs != nil {
 		var tabs []string
 		for _, k := range l.tabs {
-			name, _ := paneTitle(s, k)
+			name, _ := paneTitle(s, k, false)
 			name, _, _ = strings.Cut(name, " · ")
 			style := quiet
 			if k == l.panes[0].kind {
@@ -205,7 +223,7 @@ func paneRows(s screen, p ink, width, height int) []string {
 	}
 	var boxes [][]string
 	for _, r := range l.panes {
-		title, key := paneTitle(s, r.kind)
+		title, key := paneTitle(s, r.kind, l.full)
 		body := paneBody(s, p, r.kind, max(1, r.w-2), max(1, r.h-2))
 		boxes = append(boxes, boxPane(p, title, key, body, r.w, r.h, s.Panes.focus == int(r.kind)))
 	}
@@ -219,4 +237,111 @@ func paneRows(s screen, p ink, width, height int) []string {
 		rows = append(rows, line.String())
 	}
 	return rows
+}
+
+// globalKey is true for the keys that work whichever pane has focus. No pane takes them for itself.
+func globalKey(key string) bool {
+	switch key {
+	case "tab", "shift+tab", "shift+up", "shift+down", "f", "esc", "d", "enter", "i", "D", "L", "?", "q":
+		return true
+	}
+	return false
+}
+
+// listOnlyKey is true for the keys that belong to the list. With a pane focused they do nothing.
+func listOnlyKey(key string) bool {
+	switch key {
+	case "c", "s", "t", "w", "/", "[", "]", " ":
+		return true
+	}
+	return false
+}
+
+// forcedFull says the terminal is too short for panes beside the list: a pane fills the body.
+func (m *model) forcedFull() bool { return m.height > 0 && m.height < 20 }
+
+// cycleFocus moves focus through the list and then the open panes, in display order.
+func (m *model) cycleFocus(direction int) {
+	order := []int{focusList}
+	for _, k := range m.panes.visible() {
+		order = append(order, int(k))
+	}
+	at := 0
+	for i, f := range order {
+		if f == m.panes.focus {
+			at = i
+		}
+	}
+	m.panes.focus = order[(at+direction+len(order))%len(order)]
+}
+
+// paneGlobal handles the keys that act on the panes as a whole. It reports whether it used the key.
+func (m *model) paneGlobal(key string, now time.Time) (tea.Cmd, bool) {
+	switch key {
+	case "tab":
+		m.cycleFocus(1)
+	case "shift+tab":
+		m.cycleFocus(-1)
+	case "shift+up", "shift+down":
+		step := map[string]int{"shift+up": -1, "shift+down": 1}[key]
+		return m.move(step, now), true
+	case "f":
+		if !m.forcedFull() && len(m.panes.visible()) > 0 {
+			m.panes.full = !m.panes.full
+		}
+	case "D", "L":
+		// The PR and Agent panes are built in later tasks.
+	case "esc":
+		switch {
+		case m.panes.full && !m.forcedFull():
+			m.panes.full = false
+		default: // under forced full screen, Esc is the ordinary Esc: it closes the pane after any jump is undone
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	return nil, true
+}
+
+// paneKey handles a key for the focused pane. It reports whether the pane used the key.
+func (m *model) paneKey(kind paneKind, key string, now time.Time) (tea.Cmd, bool) {
+	if kind != paneDetails {
+		return nil, false
+	}
+	limit, page := m.detailsLimit(now)
+	at := &m.paneScroll[paneDetails]
+	switch key {
+	case "up", "k":
+		*at--
+	case "down", "j":
+		*at++
+	case "pgup":
+		*at -= page
+	case "pgdown":
+		*at += page
+	case "home", "g":
+		*at = 0
+	case "end", "G":
+		*at = limit
+	default:
+		return nil, false
+	}
+	*at = max(0, min(*at, limit))
+	return nil, true
+}
+
+// detailsLimit is how far the Details pane can scroll, and how many rows make a page.
+func (m *model) detailsLimit(now time.Time) (limit, page int) {
+	s := m.screen(now)
+	s.DetailScroll = 0
+	f := compose(s, false)
+	l := layoutPanes(s.Width, f.body, s.Panes, m.forcedFull())
+	for _, r := range l.panes {
+		if r.kind == paneDetails {
+			_, limit = detailWindow(s, false, max(1, r.w-2), max(1, r.h-2))
+			return limit, max(1, r.h-3)
+		}
+	}
+	return 0, 1
 }

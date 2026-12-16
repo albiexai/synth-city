@@ -130,6 +130,7 @@ type inspection struct {
 type returnPoint struct {
 	sel     sample
 	overlay bool
+	details bool // the Details pane was open before the jump
 }
 
 type bookmark struct {
@@ -181,6 +182,8 @@ type model struct {
 	pinned   *inspection // the Details pane's item while it is not on the current page, read by ID
 	panes    paneSet
 	returns  []returnPoint // where Esc goes back to after a jump
+	// paneScroll is how far each pane is scrolled. Only Details scrolls so far.
+	paneScroll [paneKinds]int
 	// overlayHidden hides Needs you or find while a jump from it shows the board.
 	overlayHidden bool
 
@@ -415,6 +418,9 @@ func (m *model) syncPin(now time.Time, start bool) tea.Cmd {
 // selectWork is the one place a selection in the list changes. It drops a pin: the
 // selection is on the page again.
 func (m *model) selectWork(s sample) tea.Cmd {
+	if s.work.ID != m.selected.work.ID {
+		m.paneScroll = [paneKinds]int{} // a new item reads from its top
+	}
 	m.selected = s
 	if m.pinned != nil {
 		m.pinned = nil
@@ -437,7 +443,7 @@ func (m *model) showWork(s sample, now time.Time) tea.Cmd {
 // jumpFromPanel shows an item chosen in Needs you or find. The panel stays open
 // underneath, out of sight, and Esc brings it back.
 func (m *model) jumpFromPanel(s sample, now time.Time) tea.Cmd {
-	m.returns = append(m.returns, returnPoint{sel: m.selected, overlay: true})
+	m.returns = append(m.returns, returnPoint{sel: m.selected, overlay: true, details: m.panes.open[paneDetails]})
 	m.overlayHidden = true
 	return m.showWork(s, now)
 }
@@ -464,11 +470,23 @@ func (m *model) closeDetails() {
 	m.panes.open[paneDetails] = false
 	if m.panes.focus == int(paneDetails) {
 		m.panes.focus = focusList
+		m.panes.full = false
 	}
+	if len(m.panes.visible()) == 0 {
+		m.panes.full = false
+	}
+	m.paneScroll[paneDetails] = 0
 	m.pinned = nil
 	m.returns = nil
 	m.overlayHidden = false
 	m.reads[item].reset()
+}
+
+// endJump forgets a jump: the return points and a panel left hidden by it. A new page
+// or filter replaces the list the jump came from, so Esc cannot return into it.
+func (m *model) endJump() {
+	m.takeOverlay()
+	m.returns = nil
 }
 
 // back undoes the last jump, or else closes the Details pane.
@@ -478,11 +496,16 @@ func (m *model) back(now time.Time) tea.Cmd {
 		m.returns[n-1] = returnPoint{}
 		m.returns = m.returns[:n-1]
 		m.selected = rp.sel
+		m.paneScroll = [paneKinds]int{}
 		if rp.overlay {
 			m.overlayHidden = false
 		}
 		m.pinned = nil
 		m.reads[item].reset()
+		if !rp.details { // Details was closed before the jump: it is closed again
+			m.closeDetails()
+			return nil
+		}
 		return m.syncPin(now, true)
 	}
 	if m.panes.open[paneDetails] {
@@ -507,7 +530,7 @@ func (m *model) jump(now time.Time) tea.Cmd {
 		m.notice("Already inspecting the latest attention item", now)
 		return nil
 	}
-	m.returns = append(m.returns, returnPoint{sel: m.selected})
+	m.returns = append(m.returns, returnPoint{sel: m.selected, details: m.panes.open[paneDetails]})
 	if i, ok := m.index[s.work.ID]; ok {
 		s = sample{m.page.Items[i], m.reads[board].lastGood}
 	}
@@ -542,6 +565,7 @@ func (m *model) changePage(cursor string, selection sample) tea.Cmd {
 	m.query.Cursor, m.selected = cursor, selection
 	m.pinned = nil // a new page has its own selection
 	m.reads[item].reset()
+	m.endJump()
 	m.page = factory.Page{}
 	clear(m.index)
 	m.note = ""
@@ -614,6 +638,19 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 			m.help = false
 		}
 		return nil
+	}
+	if !m.follow {
+		if cmd, used := m.paneGlobal(key, now); used {
+			return cmd
+		}
+		if f := m.panes.focus; f != focusList && m.panes.open[f] && !globalKey(key) {
+			if cmd, used := m.paneKey(paneKind(f), key, now); used {
+				return cmd
+			}
+			if listOnlyKey(key) {
+				return nil
+			}
+		}
 	}
 	switch key {
 	case "F":
@@ -1014,6 +1051,7 @@ func (m *model) screen(now time.Time) screen {
 	if !m.overlayHidden {
 		s.inbox = m.inbox
 	}
+	s.DetailScroll = m.paneScroll[paneDetails]
 	s.Host = m.host
 	s.Versions = m.versions
 	s.FeedHidden = m.feedHidden
