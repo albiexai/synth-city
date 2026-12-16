@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
@@ -19,6 +20,7 @@ from app.models.database import AgentTeamPreset, Campaign, FactoryContextKey
 from app.services import campaign_snapshot_service as snapshots
 from app.services.campaign_finish_service import finishing_status
 from app.services.factory_metrics_service import _naive_utc
+from app.services.retro_bottleneck_service import CampaignBottleneckResponse, build_bottlenecks
 
 
 class CampaignPageTeam(BaseModel):
@@ -72,15 +74,27 @@ class CampaignFinishingStatus(BaseModel):
     views: list[CampaignFinishingView]
 
 
+_SnapshotSource = Literal["live", "frozen", "building", "unavailable"]
+
+
+@dataclass(frozen=True)
+class _SnapshotRead:
+    source: _SnapshotSource
+    snapshot: snapshots.Snapshot | None = None
+    reason: str | None = None
+    frozen_at: datetime | None = None
+    version: int | None = None
+
+
 class CampaignPageResponse(BaseModel):
     schema_version: Literal[1] = 1
     campaign: CampaignPageHeader
     scope: CampaignPageScope = CampaignPageScope()
-    source: Literal["live", "frozen", "building", "unavailable"]
+    source: _SnapshotSource
     frozen_at: datetime | None  # when the frozen version was stored
     snapshot_version: int | None = None
     snapshot: snapshots.Snapshot | None
-    reason: str | None  # why there is no snapshot: no_snapshot, snapshot_invalid or repository_view_not_stored
+    reason: str | None  # why there is no snapshot, including a live build that is still in progress
     ready_to_finish: bool | None = None  # None when campaign-wide live readiness is unavailable
     finishing: CampaignFinishingStatus | None = None  # only for a finishing campaign's campaign-wide read
 
@@ -115,44 +129,62 @@ async def _stored(db, campaign: Campaign):
     return stored, _valid(stored, campaign), False
 
 
+async def _read_snapshot(db, campaign: Campaign, client, repository: str | None = None) -> _SnapshotRead:
+    if campaign.status != "finished":
+        snapshot = await snapshots.read_live_snapshot(db, campaign, client, repository=repository)
+        if snapshot is None:
+            return _SnapshotRead("building", reason="snapshot_building")
+        return _SnapshotRead("live", snapshot=snapshot)
+
+    stored, frozen, unreadable = await _stored(db, campaign)
+    if repository is not None:  # Frozen campaigns have only a campaign-wide version.
+        # Only a valid snapshot with a complete repository list can prove that a repository is absent.
+        if frozen is not None and frozen.repositories and all(row.complete and usable_repository(row.repo) for row in frozen.repositories) \
+                and repository.lower() not in {row.repo.lower() for row in frozen.repositories}:
+            raise snapshots.RepositoryNotInCampaign(repository)
+        return _SnapshotRead("unavailable", reason="repository_view_not_stored")
+    if unreadable or (stored is not None and frozen is None):
+        return _SnapshotRead("unavailable", reason="snapshot_invalid")
+    if stored is None:
+        return _SnapshotRead("unavailable", reason="no_snapshot")
+    return _SnapshotRead("frozen", snapshot=frozen, frozen_at=_naive_utc(stored.created_at), version=stored.version)
+
+
 async def campaign_page(db, campaign: Campaign, client, repository: str | None = None) -> CampaignPageResponse:
     header = CampaignPageHeader(
         id=campaign.id, selector=campaign.selector, status=campaign.status, started_at=_naive_utc(campaign.started_at),
         finished_at=_naive_utc(campaign.finished_at) if campaign.finished_at is not None else None,
         team=await _team(db, campaign))
+    read = await _read_snapshot(db, campaign, client, repository)
+    snapshot = read.snapshot
     scope = CampaignPageScope()
     if repository is not None:
         scope = CampaignPageScope(kind="repository", repository=repository, team_wide=TEAM_WIDE)
-    if campaign.status != "finished":
-        snapshot = await snapshots.read_live_snapshot(db, campaign, client, repository=repository)
-        if repository is not None and snapshot is not None:
+        if snapshot is not None:
             if snapshot.repositories:
                 scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
             if snapshot.size is not None and snapshot.size.harness_changes is not None:
                 scope = scope.model_copy(update={"team_wide": [*scope.team_wide, "size.harness_changes"]})
-        status = await finishing_status(db, campaign.id) if campaign.status == "finishing" and repository is None else None
-        return CampaignPageResponse(
-            campaign=header, scope=scope, source="live" if snapshot is not None else "building",
-            frozen_at=None, snapshot=snapshot, reason=None if snapshot is not None else "snapshot_building",
-            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" and snapshot is not None else None,
-            finishing=CampaignFinishingStatus.model_validate(status) if status is not None else None)
-    stored, frozen, unreadable = await _stored(db, campaign)
-    if repository is not None:  # a finished campaign has only its campaign-wide frozen version: never rebuilt or guessed
-        # The frozen version establishes the campaign's repositories only when it is valid, is this campaign's, and lists
-        # every repository with a complete read and a usable owner/name. Then a name that it does not list is refused.
-        # Otherwise (invalid, older, foreign or incomplete data) the view is just not stored.
-        if frozen is not None and frozen.repositories and all(row.complete and usable_repository(row.repo) for row in frozen.repositories) \
-                and repository.lower() not in {row.repo.lower() for row in frozen.repositories}:
-            raise snapshots.RepositoryNotInCampaign(repository)
-        return CampaignPageResponse(campaign=header, scope=scope, source="unavailable", frozen_at=None, snapshot=None,
-                                    reason="repository_view_not_stored")
-    invalid = CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
-                                   reason="snapshot_invalid")
-    if unreadable:
-        return invalid
-    if stored is None:
-        return CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None, reason="no_snapshot")
-    if frozen is None:
-        return invalid
-    return CampaignPageResponse(campaign=header, source="frozen", frozen_at=_naive_utc(stored.created_at),
-                                snapshot_version=stored.version, snapshot=frozen, reason=None)
+    status = await finishing_status(db, campaign.id) if campaign.status == "finishing" and repository is None else None
+    return CampaignPageResponse(
+        campaign=header, scope=scope, source=read.source, frozen_at=read.frozen_at,
+        snapshot_version=read.version, snapshot=snapshot, reason=read.reason,
+        ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" and snapshot is not None else None,
+        finishing=CampaignFinishingStatus.model_validate(status) if status is not None else None)
+
+
+async def read_bottlenecks(db, campaign: Campaign, client, *, previous_top: str | None) -> CampaignBottleneckResponse:
+    """Project the campaign-wide snapshot's existing ranking for an external read."""
+    read = await _read_snapshot(db, campaign, client)
+    snapshot = read.snapshot
+    rankings = snapshot.bottlenecks if snapshot is not None else None
+    if rankings is None:
+        start = snapshot.started_at if snapshot is not None else campaign.started_at
+        end = snapshot.as_of if snapshot is not None else campaign.finished_at or start
+        rankings = build_bottlenecks([], start=_naive_utc(start), as_of=_naive_utc(end),
+                                     group_coverage={"waiting": "unavailable", "process": "unavailable"},
+                                     unknown_reasons=[read.reason or "snapshot_without_bottlenecks"])
+    # The standalone response has no building source. Its unknown windows give the specific reason.
+    source = "unavailable" if read.source == "building" else read.source
+    return CampaignBottleneckResponse(campaign_id=campaign.id, source=source,
+                                      bottlenecks=rankings.with_previous_top(previous_top))
