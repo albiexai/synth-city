@@ -77,7 +77,7 @@ func TestOverdueSupervisorInboxRoute(t *testing.T) {
 		t.Fatal("overdue row has no drill-down")
 	}
 	m.Update(m.key("enter", epoch)())
-	if m.supervisor == nil || m.inspect != nil {
+	if m.supervisor == nil || m.panes.open[paneDetails] {
 		t.Fatal("opened wrong target")
 	}
 	m.key("esc", epoch)

@@ -35,9 +35,15 @@ func TestBoardSortRestartsAtFirstPageAndKeepsFilters(t *testing.T) {
 			}
 		}
 	}
+	// The list owns the board's keys while it has focus, with Details open.
 	m.key("enter", epoch)
-	if m.key("s", epoch) != nil {
-		t.Fatal("sort stole focus from inspector")
+	if m.key("s", epoch) == nil {
+		t.Fatal("sort does not work with Details open")
+	}
+	// Follow mode has no list: the sort key does nothing there.
+	follow, _ := testModel(t, 21)
+	if follow.key("s", epoch) != nil {
+		t.Fatal("sort stole focus from a followed item")
 	}
 }
 func TestOldControllerSortRecovery(t *testing.T) {

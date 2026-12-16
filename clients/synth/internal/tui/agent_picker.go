@@ -35,10 +35,7 @@ type agentDetached struct {
 }
 
 func (m *model) pickAgent() tea.Cmd {
-	work := m.selected.work
-	if m.inspect != nil {
-		work = m.inspect.work
-	}
+	work := m.shown()
 	team := m.query.Team
 	if m.follow {
 		team = work.TeamID
