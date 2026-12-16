@@ -184,7 +184,7 @@ async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_c
      "The last automatic merge attempt failed temporarily. The controller will try again."),
     ("ready_for_review", f"Auto-merge retry budget exhausted after transient merge failure: {PRIVATE}", "human",
      "auto_merge_retries_exhausted", "Automatic merge exhausted its retries. A human must review the merge failure."),
-    ("verifying", PRIVATE, "unknown", "checks_running", "Checks are being verified."),
+    ("verifying", PRIVATE, "unknown", "no_head_recorded", "No verification head is recorded yet."),
 ])
 async def test_work_projects_safe_verification_and_merge_waits(
     factory_client, factory_store, status, note, actor, code, summary,
@@ -202,10 +202,11 @@ async def test_work_projects_safe_verification_and_merge_waits(
 
     detail = await get_ok(factory_client, f"work-items/{item_id}")
     expected = {"actor": actor, "reason_code": code, "summary": summary}
-    assert detail["work_item"]["waiting"] == expected
     listing = await get_ok(factory_client, "work-items", scope_id=scope_id, issue_number=issue_number)
     row = next(row for row in listing["items"] if row["item"]["id"] == item_id)
-    assert row["waiting"] == expected
+    for shown in (detail["work_item"]["waiting"], row["waiting"]):
+        assert {key: value for key, value in shown.items() if key != "name"} == expected
+        assert (shown["name"] is not None) == (actor == "owner")  # #2140: only an owner action is named here
     assert PRIVATE not in json.dumps(detail) and PRIVATE not in json.dumps(listing)
 
 
@@ -258,13 +259,14 @@ async def test_work_projects_scope_workspace_wait_in_list_and_detail(
         await db.commit()
 
     if expected is None:
-        waiting = {"actor": "unknown", "reason_code": "work_queued", "summary": "Waiting for dispatch."}
+        waiting = {"actor": "unknown", "reason_code": "work_queued", "summary": "Waiting for dispatch.", "name": None}
     else:
         disabled, leased = expected
         waiting = {
             "actor": "unknown",
             "reason_code": "queued_no_workspace",
             "summary": f"No dispatch workspace is available. The pool has {disabled} disabled and {leased} leased.",
+            "name": None,
         }
     detail = await get_ok(factory_client, f"work-items/{item_id}")
     listing = await get_ok(factory_client, "work-items", scope_id=scope_id, issue_number=issue_number)
@@ -790,9 +792,10 @@ async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_clie
         assert len(response["items"]) == limit
         measured.append(len(factory_store.statements))
     # Only the hundred-row fixture page has pending items with owner queues (one read) and cancelled items,
-    # whose deferral is read in one query (#1937). Neither read grows with the number of rows.
-    assert measured[1] == measured[0] + 2
-    assert measured[1] <= 14
+    # whose deferral is read in one query (#1937). Neither read grows with the number of rows. A page with verifying
+    # items also reads their check watches and head reviews in one query each (#2140).
+    assert measured[1] == measured[0] + 4
+    assert measured[1] <= 16
     record_property("query_counts_one_hundred", measured)
 
 

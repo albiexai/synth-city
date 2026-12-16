@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import dataclasses
 import json
 import re
 from collections import defaultdict
@@ -23,6 +24,8 @@ from app.models import factory_schemas as wire
 from app.services import campaign_progress_service as campaign_progress
 from app.services import campaign_record_service as campaigns
 from app.services.factory_audit_service import current_context_key
+from app.services.factory_verifying_wait import SUMMARIES as VERIFYING_SUMMARIES
+from app.services.factory_verifying_wait import explain_verifying, load_verifying_facts
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.github_client import github_client
@@ -59,7 +62,7 @@ REASON_SUMMARIES = {
     "runtime_not_observed": "Runtime availability has not been observed.",
     "job_not_scheduled": "Repository intake is not scheduled.",
     "intake_eligible": "Configured intake is available; work eligibility still applies.",
-    "work_queued": "Waiting for dispatch.", "checks_running": "Checks are being verified.",
+    "work_queued": "Waiting for dispatch.",
     "pr_draft": "The pull request is a draft. The owner must mark it ready.",
     "pr_readiness_unavailable": "Pull request readiness could not be verified.",
     "independent_review_hold": "The pull request is held for independent review.",
@@ -97,6 +100,7 @@ REASON_SUMMARIES = {
     "workspace_lease_required": "Recovery requires the current workspace lease.",
     "continuation_budget_exhausted": "The existing continuation budget is exhausted.",
 }
+REASON_SUMMARIES.update(VERIFYING_SUMMARIES)
 
 # These prefixes are written by the verification poll. Return only fixed summaries,
 # since the remainder can contain check names, paths, or GitHub error details.
@@ -425,8 +429,18 @@ def _verification_wait(item, legacy, *, auto_merge):
     return "human", "human_review"
 
 
+# The note-based answers of a verifying item that the stored facts replace (#2140). Holds, merge and path states keep theirs.
+_REPLACED_BY_FACTS = frozenset({"checks_running", "pr_draft", "independent_acceptance_required", "required_check_missing",
+                                "required_check_unsuccessful", "required_checks_inconclusive"})
+
+
+_CHECK_NOTE_CODES = frozenset({"required_check_missing", "required_check_unsuccessful", "required_checks_inconclusive"})
+_MISSING_EVIDENCE = frozenset({"no_head_recorded", "checks_not_observed", "no_required_checks_recorded",
+                               "checks_observation_stale", "checks_incomplete", "checks_unreadable", "checks_not_reported"})
+
+
 def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, auto_merge=False,
-            workspace_wait_counts: tuple[int, int] | None = None):
+            workspace_wait_counts: tuple[int, int] | None = None, verifying_facts=None, now=None):
     status = item.dispatch_status
     if display_state is not None:
         if display_state.kind == "split" and display_state.ready_to_end:
@@ -459,6 +473,11 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
         actor, code = "unknown", "work_queued"
     elif status in ("verifying", "ready_for_review"):
         actor, code = _verification_wait(item, legacy, auto_merge=auto_merge)
+        if status == "verifying" and verifying_facts is not None and code in _REPLACED_BY_FACTS:
+            explained = explain_verifying(verifying_facts, now)
+            # Missing check evidence: the stored note of the poll is more specific than "no head" or "not observed".
+            if not (code in _CHECK_NOTE_CODES and explained.actor == "unknown" and explained.reason_code in _MISSING_EVIDENCE):
+                return explained
     elif status == "dispatched":
         actor, code = "owner", "owner_ack_required" if item.ack_received_at is None else "work_assigned"
     elif status == "awaiting_human_review":
@@ -583,6 +602,7 @@ async def work_projections(db, rows, now, owner_positions=None):
             if intake(scope, team, runtime).state == "eligible"
         })
     routing_time = naive_utc(utc_now())
+    verifying_facts = await load_verifying_facts(db, rows, routing_time)
     for item, scope, team in rows:
         auth = authority[item.id]
         workspace, refusal = bindings_by_item.get(item.id, (None, None))
@@ -646,7 +666,9 @@ async def work_projections(db, rows, now, owner_positions=None):
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
             waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state,
                             auto_merge=scope.merge_policy == "auto",
-                            workspace_wait_counts=workspace_waits.get(scope.id)),
+                            workspace_wait_counts=workspace_waits.get(scope.id),
+                            verifying_facts=dataclasses.replace(verifying_facts[item.id], owner_name=slot.display_name if slot else None)
+                            if item.id in verifying_facts else None, now=routing_time),
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
                                   max_approval_rounds=scope.max_approval_rounds, continuation_enabled=scope.continuation_enabled),

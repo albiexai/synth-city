@@ -3776,10 +3776,24 @@
                 "leader",
                 "operator",
                 "human",
+                "ci",
+                "verifier",
                 "unknown"
               ],
               "title": "Actor",
               "type": "string"
+            },
+            "name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Name"
             },
             "reason_code": {
               "title": "Reason Code",
@@ -5121,10 +5135,24 @@
                 "leader",
                 "operator",
                 "human",
+                "ci",
+                "verifier",
                 "unknown"
               ],
               "title": "Actor",
               "type": "string"
+            },
+            "name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Name"
             },
             "reason_code": {
               "title": "Reason Code",

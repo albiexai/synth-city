@@ -74,7 +74,7 @@ describe("compact Work list", () => { // invariant
     renderRoute(<WorkPage />, "/work");
     await settle();
     const active = first.items[0];
-    expect(screen.getByText(`Waiting for ${active.waiting!.actor === "leader" ? "Leader" : active.waiting!.actor}: ${active.waiting!.summary}`)).toBeInTheDocument();
+    expect(screen.getByText(`${active.waiting!.actor === "unknown" ? "Not determined" : `Waiting for ${active.waiting!.actor}`}: ${active.waiting!.summary}`)).toBeInTheDocument();
     const noWaiter = structuredClone(first);
     noWaiter.items[0].waiting = null;
     cleanup();
