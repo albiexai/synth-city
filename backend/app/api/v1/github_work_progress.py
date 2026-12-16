@@ -1,7 +1,9 @@
 """Safe work observations. These reads grant no execution or recovery authority."""
 import asyncio
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import require_mail_session
@@ -12,24 +14,49 @@ from app.services.github_client import github_client
 from app.services.github_coordination_service import CoordinationError, github_coordination_service
 from app.services.github_summary_publication_service import SummaryUnavailable, github_summary_publication_service
 from app.services.github_work_progress_service import (
-    _TERMINAL_REPORT_STATUSES, github_work_progress_service, read_terminal_source,
+    _TERMINAL_REPORT_STATUSES, TerminalSource, github_work_progress_service, read_terminal_source,
 )
 from mcp_shim.work_remaining_protocol import public_generation
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+_PROGRESS_TIMEOUT = 9
 
 
-async def _progress(item_id: int, response: Response, db: AsyncSession) -> GithubWorkProgressResponse:
+async def _progress(item_id: int, response: Response, db: AsyncSession, *,
+                    timeout: float = _PROGRESS_TIMEOUT) -> GithubWorkProgressResponse:
     """The full internal result, nonce included. Only an authenticated route may use it and it never returns it."""
     response.headers["Cache-Control"] = "no-store"
     try:
-        result = await asyncio.wait_for(github_work_progress_service.summary(db, item_id), timeout=9)
+        result = await asyncio.wait_for(github_work_progress_service.summary(db, item_id), timeout=timeout)
     except TimeoutError:
         await db.rollback()
         raise HTTPException(status_code=409, detail="progress_observation_unavailable") from None
     if result is None:
         raise HTTPException(status_code=404, detail="GitHub work item not found")
     return result
+
+
+def _remaining_context_reason(item_id: int, result: GithubWorkProgressResponse, row: TerminalSource) -> str | None:
+    context = result.remaining_work_context
+    if context is None:
+        return "no_context"
+    if result.dispatch_nonce != row.dispatch_nonce:
+        return "nonce_changed"
+    if result.owner_slot_id != row.owner_slot_id or context.owner_slot_id != row.owner_slot_id:
+        return "owner_changed"
+    if context.scope_revision != row.active_scope_revision:
+        return "revision_changed"
+    if context.generation != public_generation(item_id, row.dispatch_nonce or ""):
+        return "generation_changed"
+    # A terminal context also binds the selected source. Check this before an otherwise retryable status change.
+    if result.remaining_work_context_basis in {"recorded_head", "merged_head"} and (
+            row.dispatch_status not in _TERMINAL_REPORT_STATUSES or row.leased_workspace_id is not None
+            or (row.source_sha, row.basis) != (context.source_sha, result.remaining_work_context_basis)):
+        return "terminal_mismatch"
+    if result.remaining_work_context_status != row.dispatch_status:
+        return "status_changed"
+    return None
 
 
 @router.get("/github-work-items/{item_id}/progress", response_model=GithubWorkProgressResponse)
@@ -52,32 +79,34 @@ async def remaining_work_context(item_id: int, response: Response,
     scope_id = item.scope_id
     try:
         await github_coordination_service.require_leader(db, scope_id, principal)
-        result = await _progress(item_id, response, db)
-        # Progress observation ends its DB snapshot. Recheck current membership and scope after its asynchronous
-        # source reads: the FINAL awaited Leader check comes first, then ONE coherent joined projection of the item,
-        # its workspace lease and its merge facts, then only synchronous comparisons and the return. Nothing awaits
-        # after the projection, so no later change can slip between a check and the answer.
-        current = await db.get(MailAgentSession, principal_id, populate_existing=True)
-        if current is None:
-            raise HTTPException(status_code=409, detail="progress_context_changed")
-        await github_coordination_service.require_leader(db, scope_id, current)
-        row = await read_terminal_source(db, item_id)
-        context = result.remaining_work_context
-        if row is None or row.scope_id != scope_id:
-            raise HTTPException(status_code=409, detail="progress_context_changed")
-        if (context is None or result.dispatch_nonce != row.dispatch_nonce or result.owner_slot_id != row.owner_slot_id
-                or context.owner_slot_id != row.owner_slot_id or context.scope_revision != row.active_scope_revision
-                or context.generation != public_generation(item_id, row.dispatch_nonce or "")
-                or result.remaining_work_context_status != row.dispatch_status):
-            raise HTTPException(status_code=409, detail="progress_context_unavailable")
-        # A terminal context must still be the one the current facts select: a merge fact recorded after the
-        # service read can change the selected head or make it ambiguous.
-        if result.remaining_work_context_basis in {"recorded_head", "merged_head"} and (
-                row.dispatch_status not in _TERMINAL_REPORT_STATUSES or row.leased_workspace_id is not None
-                or (row.source_sha, row.basis) != (context.source_sha, result.remaining_work_context_basis)):
-            raise HTTPException(status_code=409, detail="progress_context_unavailable")
-        # The nonce binds this check privately; the response the Leader receives never carries it.
-        return result.model_copy(update={"dispatch_nonce": None})
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + _PROGRESS_TIMEOUT
+        previous = None
+        for _ in range(2):
+            result = await _progress(item_id, response, db, timeout=deadline - clock())
+            # Observation ends its DB snapshot. Recheck the Leader, then read one joined projection of the item,
+            # lease and merge facts. The final comparisons and response are synchronous after that projection.
+            current = await db.get(MailAgentSession, principal_id, populate_existing=True)
+            if current is None:
+                raise HTTPException(status_code=409, detail="progress_context_changed")
+            await github_coordination_service.require_leader(db, scope_id, current)
+            row = await read_terminal_source(db, item_id)
+            if row is None or row.scope_id != scope_id:
+                raise HTTPException(status_code=409, detail="progress_context_changed")
+            reason = _remaining_context_reason(item_id, result, row)
+            if previous is not None and reason in {None, "status_changed"}:
+                # The retry must remain bound to the first observation's dispatch, owner, revision and terminal source.
+                earlier_reason = _remaining_context_reason(item_id, previous, row)
+                if earlier_reason not in {None, "status_changed"}:
+                    reason = earlier_reason
+            if reason is None:
+                return result.model_copy(update={"dispatch_nonce": None})
+            if reason != "status_changed":
+                break
+            previous = result
+        logger.warning("Remaining work context refused for work item %s: %s", item_id, reason)
+        return JSONResponse(status_code=409, content={"detail": "progress_context_unavailable", "reason": reason},
+                            headers={"Cache-Control": "no-store"})
     except CoordinationError as error:
         raise HTTPException(status_code=error.status, detail=error.code) from error
 

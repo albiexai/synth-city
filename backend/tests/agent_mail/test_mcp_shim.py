@@ -49,9 +49,40 @@ def test_remaining_summary_uses_authenticated_context_and_makes_no_writes(monkey
     invalid = shim.synth_city_prepare_work_remaining_summary(7, "token=private", "Publish.")
     assert invalid["error"]["code"] == "invalid_remaining_summary" and "private" not in str(invalid)
     monkeypatch.setattr(shim, "_team_request", lambda *_: {"ok": True, "data": {"remaining_work_context": None}})
-    assert shim.synth_city_prepare_work_remaining_summary(7, "Corrections.", "Publish.")["error"]["code"] == "progress_context_unavailable"
+    assert shim.synth_city_prepare_work_remaining_summary(7, "Corrections.", "Publish.")["error"] == {
+        "code": "progress_context_unavailable", "reason": "no_context",
+    }
     monkeypatch.setattr(shim, "_ensure_registered", lambda: {"ok": False, "error": {"code": "session_token_stale"}})
     assert shim.synth_city_prepare_work_remaining_summary(7, "Corrections.", "Publish.")["error"]["code"] == "session_token_stale"
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("body, expected_reason", [
+    *[(
+        {"detail": "progress_context_unavailable", "reason": reason}, reason,
+    ) for reason in ("no_context", "nonce_changed", "owner_changed", "revision_changed",
+                     "generation_changed", "status_changed", "terminal_mismatch")],
+    ({"detail": "progress_context_unavailable"}, None),
+    ({"detail": "progress_context_unavailable", "reason": "private-value"}, None),
+    ({"detail": "progress_context_changed", "reason": "status_changed"}, None),
+])
+def test_remaining_summary_forwards_only_checkpoint_refusal_reasons(monkeypatch, body, expected_reason):
+    import mcp_shim.agent_mail_server as shim
+
+    monkeypatch.setattr(shim, "_ensure_registered", lambda: {"ok": True})
+    monkeypatch.setitem(shim._state, "offline_until", 0.0)
+    monkeypatch.setitem(shim._state, "last_error", None)
+
+    def request(method, url, **kwargs):
+        assert method == "GET" and url.endswith("/github-work-items/7/remaining-work-context")
+        return shim.httpx.Response(409, json=body, request=shim.httpx.Request(method, url))
+
+    monkeypatch.setattr(shim.httpx, "request", request)
+    result = shim.synth_city_prepare_work_remaining_summary(7, "Corrections.", "Publish.")
+    error = {"code": body["detail"], "status_code": 409, "message": body["detail"]}
+    if expected_reason is not None:
+        error["reason"] = expected_reason
+    assert result == {"ok": False, "error": error}
 
 
 @pytest.mark.invariant
