@@ -1400,7 +1400,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_render_pull_summary",
-    "description": "Leader-only, read-only: render the generated Human review summary and Work remaining blocks of a PR.\n\n    Facts come from recorded work, review and check facts, or from GitHub alone for a pull request that is not a\n    dispatched work item (plan, review and effort then read 'not recorded'). Estimate is always Unknown here;\n    the recorded effort limit is shown on its own line and is not an estimate of remaining work.\n    This call writes nothing and grants no approval, review or merge authority.\n    ",
+    "description": "Leader-only, read-only: render the generated Human review summary and Work remaining blocks of a PR.\n\n    Facts come from recorded work, review and check facts, or from GitHub alone for a pull request that is not a\n    dispatched work item (plan, review and effort then read 'not recorded'). Estimate is always Unknown here;\n    the recorded effort limit is shown on its own line and is not an estimate of remaining work.\n    If the tool returns github_checks_unavailable (HTTP 503), retry after a short delay.\n    This call writes nothing and grants no approval, review or merge authority.\n    ",
     "inputSchema": {
       "properties": {
         "scope_id": {

@@ -10,6 +10,7 @@ from app.api.v1.deps import require_mail_session
 from app.database import get_db
 from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.models.github_work_progress_schemas import GithubWorkProgressResponse
+from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_client import github_client
 from app.services.github_coordination_service import CoordinationError, github_coordination_service
 from app.services.github_summary_publication_service import SummaryUnavailable, github_summary_publication_service
@@ -122,6 +123,10 @@ async def _leader_scope(db: AsyncSession, scope_id: int, principal: MailAgentSes
     return scope
 
 
+def _checks_unavailable() -> HTTPException:
+    return HTTPException(status_code=503, detail="github_checks_unavailable", headers={"Retry-After": "10"})
+
+
 @router.get("/github-pull-summaries/{scope_id}/{pull_number}")
 async def render_pull_summary(scope_id: int, pull_number: int,
                               principal: MailAgentSession = Depends(require_mail_session),
@@ -130,6 +135,8 @@ async def render_pull_summary(scope_id: int, pull_number: int,
     scope = await _leader_scope(db, scope_id, principal)
     try:
         return await github_summary_publication_service.render(db, scope, pull_number, github_client)
+    except GithubCheckObservationError:
+        raise _checks_unavailable() from None
     except SummaryUnavailable as error:
         raise HTTPException(status_code=502, detail="summary_unavailable") from error
 
@@ -140,5 +147,8 @@ async def publish_pull_summary(scope_id: int, pull_number: int,
                                db: AsyncSession = Depends(get_db)):
     """The Leader's one mutation: write or refresh the system-owned summary comment. It never edits a body."""
     scope = await _leader_scope(db, scope_id, principal)
-    result = await github_summary_publication_service.publish_pull(db, scope, pull_number, github_client)
+    try:
+        result = await github_summary_publication_service.publish_pull(db, scope, pull_number, github_client)
+    except GithubCheckObservationError:
+        raise _checks_unavailable() from None
     return {"result": result, "pull_number": pull_number}

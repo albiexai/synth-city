@@ -1508,6 +1508,7 @@ def synth_city_render_pull_summary(scope_id: int, pull_number: int) -> dict:
     Facts come from recorded work, review and check facts, or from GitHub alone for a pull request that is not a
     dispatched work item (plan, review and effort then read 'not recorded'). Estimate is always Unknown here;
     the recorded effort limit is shown on its own line and is not an estimate of remaining work.
+    If the tool returns github_checks_unavailable (HTTP 503), retry after a short delay.
     This call writes nothing and grants no approval, review or merge authority.
     """
     identity = _ensure_registered()
