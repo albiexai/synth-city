@@ -24,7 +24,7 @@ from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession,
+    AgentTeamPreset, FactoryAuditEvent, FactoryUser, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession,
     MailExternalActor, MailMessage, MailTeamMember, SigninAttempt, TeamDirector,
 )
 from app.services import agent_mail_install_service, github_device_signin, github_signin
@@ -47,7 +47,7 @@ from tests.users.test_single_user_probe import _record_external_effects
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import previewed_user as previewed_user
 from tests.users.test_user_sessions import signin_config as signin_config
-from tests.users.test_users_api import OPERATOR, refusal
+from tests.users.test_users_api import OPERATOR, refusal, seed_user
 from tests.users.test_users_api import user_store as user_store
 
 pytestmark = pytest.mark.invariant
@@ -248,6 +248,103 @@ async def mail_headers(user_store):
             team_preset_id=98,
         ))
     return {"X-Synth-City-Session-Token": token}
+
+
+@pytest.mark.asyncio
+async def test_user_history_requires_admin_and_does_not_initialize_bootstrap(
+    read_client, user_store, signin_config, mail_headers,
+):
+    path = f"{API}/users/history"
+    assert refusal(await read_client.get(path)) == (401, "signin_required")
+    assert refusal(await read_client.get(path, headers=mail_headers)) == (401, "signin_required")
+    assert refusal(await read_client.get(path, headers={"X-Synth-City-Supervisor-Session": "synthetic-ticket"})) == (
+        403, "supervisor_route_not_allowed",
+    )
+    _, _, member = await issue_session(user_store, "history-member")
+    _, _, admin = await issue_session(user_store, "history-admin", role="admin")
+    assert refusal(await read_client.get(path, headers=member)) == (403, "admin_required")
+    for headers in (admin, OPERATOR):
+        response = await read_client.get(path, headers=headers)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert response.json() == {"removed": [], "next_page": None, "bootstrap_claim": None}
+
+    signin_config.github_oauth_client_id = ""
+    assert refusal(await read_client.get(path)) == (401, "operator_token_required")
+    assert (await read_client.get(path, headers=OPERATOR)).status_code == 200
+    async with user_store() as db:
+        assert (await db.scalars(select(FactoryUser.id).where(FactoryUser.is_bootstrap.is_(True)))).all() == []
+        assert (await db.scalars(select(FactoryAuditEvent.id))).all() == []
+
+
+@pytest.mark.asyncio
+async def test_removed_user_history_bounds_pages_and_uses_only_current_unambiguous_audit(read_client, user_store):
+    admin_id, _, admin = await issue_session(user_store, "recorded-remover", role="admin")
+    removal = datetime(2026, 12, 4, 12)
+    async with user_store.begin() as db:
+        older = await seed_user(db, "older")
+        ambiguous = await seed_user(db, "ambiguous")
+        recorded = await seed_user(db, "recorded", role="admin")
+        active = await seed_user(db, "still-active")
+        older.removed_at = removal - timedelta(days=1)
+        ambiguous.removed_at = recorded.removed_at = removal
+        for user, when, source, credential, reference in [
+            (recorded, removal - timedelta(days=1), "user_management", "emergency_key", "shared-operator-credential"),
+            (recorded, removal + timedelta(seconds=1), "user_management", "session", f"user:{admin_id}"),
+            (recorded, removal + timedelta(seconds=2), "different_source", "emergency_key", "shared-operator-credential"),
+            (ambiguous, removal + timedelta(seconds=1), "user_management", "session", f"user:{admin_id}"),
+            (ambiguous, removal + timedelta(seconds=2), "user_management", "emergency_key", "shared-operator-credential"),
+        ]:
+            db.add(FactoryAuditEvent(
+                occurred_at=when, event_kind="policy_change", source=source, action_outcome="applied",
+                actor_kind="operator", actor_user_id=admin_id, actor_credential=credential, actor_reference=reference,
+                sanitized_reason=f"Removed user {user.id}.",
+            ))
+
+    path = f"{API}/users/history"
+    first = await read_client.get(path, params={"limit": 1}, headers=admin)
+    assert first.status_code == 200
+    row, = first.json()["removed"]
+    assert row == {"id": recorded.id, "github_login": "recorded", "display_name": "recorded", "role": "admin",
+                   "removed_at": "2026-12-04T12:00:00Z", "removed_by": "recorded-remover"}
+    cursor = first.json()["next_page"]
+    older_page = await read_client.get(path, params={
+        "limit": 2, "before_id": cursor["id"], "before_removed_at": cursor["removed_at"],
+    }, headers=admin)
+    assert older_page.status_code == 200 and older_page.json()["next_page"] is None
+    assert [(entry["id"], entry["removed_by"]) for entry in older_page.json()["removed"]] == [
+        (ambiguous.id, None), (older.id, None),
+    ]
+    assert refusal(await read_client.get(path, params={"before_id": recorded.id}, headers=admin)) == (
+        422, "invalid_history_cursor",
+    )
+    assert (await read_client.get(path, params={"limit": 101}, headers=admin)).status_code == 422
+    directory = (await read_client.get(f"{API}/users", headers=admin)).json()
+    assert {entry["id"] for entry in directory} == {admin_id, active.id}
+
+
+@pytest.mark.asyncio
+async def test_user_history_reports_real_removal_and_current_bootstrap_claim(read_client, user_store, signin_config):
+    signin_config.github_oauth_client_id = ""
+    async with user_store.begin() as db:
+        member = await seed_user(db, "remove-me")
+        await seed_user(db, "legacy-claim", "admin", bootstrap=True)
+    path = f"{API}/users/history"
+    claim_path = f"{API}/users/bootstrap/claim"
+    history = await read_client.get(path, headers=OPERATOR)
+    assert history.json()["bootstrap_claim"] == {
+        "github_login": "legacy-claim", "github_user_id": None, "claimed_at": None,
+    }
+    assert (await read_client.delete(f"{API}/users/{member.id}", headers=OPERATOR)).status_code == 204
+    assert (await read_client.delete(claim_path, headers=OPERATOR)).status_code == 204
+    unclaimed = (await read_client.get(path, headers=OPERATOR)).json()
+    assert unclaimed["bootstrap_claim"] is None
+    assert unclaimed["removed"][0]["removed_by"] == "Emergency key"
+    assert (await read_client.post(claim_path, headers=OPERATOR, json={"github_login": "new-claim"})).status_code == 200
+    current = (await read_client.get(path, headers=OPERATOR)).json()["bootstrap_claim"]
+    assert current["github_login"] == "new-claim"
+    async with user_store() as db:
+        event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.sanitized_reason.like("Claimed bootstrap user %.")))
+    assert datetime.fromisoformat(current["claimed_at"]) == event.occurred_at.replace(tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio

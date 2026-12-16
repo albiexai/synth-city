@@ -1,17 +1,18 @@
 """User and team Director API for Step 1."""
 
 from collections.abc import Awaitable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Literal, TypeVar
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth_sessions import require_signin_configured
-from app.api.v1.deps import authorize_admin, require_admin, route_principal
+from app.api.v1.deps import authorize_admin, require_admin, require_operator, route_principal
 from app.database import get_db
 from app.models.database import FactoryUser
+from app.models.factory_schemas import Timestamp
 from app.services import team_directors_service as users
 from app.services.supervisor_sessions import service as supervisor_sessions
 from app.services.github_client import GithubUserProfile
@@ -68,6 +69,32 @@ class BootstrapClaimRead(BaseModel):
     github_login: str
     github_user_id: int | None
     avatar_url: str | None
+
+
+class RemovedUserRead(BaseModel):
+    id: int
+    github_login: str | None
+    display_name: str
+    role: Role
+    removed_at: Timestamp
+    removed_by: str | None
+
+
+class UserHistoryCursor(BaseModel):
+    removed_at: Timestamp
+    id: int
+
+
+class BootstrapClaimHistory(BaseModel):
+    github_login: str
+    github_user_id: int | None
+    claimed_at: Timestamp | None
+
+
+class UserHistoryRead(BaseModel):
+    removed: list[RemovedUserRead]
+    next_page: UserHistoryCursor | None
+    bootstrap_claim: BootstrapClaimHistory | None
 
 
 class DirectorCreate(BaseModel):
@@ -145,6 +172,36 @@ async def list_users(request: Request, response: Response, db: Database):
 @router.get("/users/github/{login}", dependencies=[Depends(require_signin_configured), Depends(require_admin())])
 async def preview_github_user(login: NonEmptyText) -> GithubUserProfile:
     return await _lookup_login(login)
+
+
+@router.get("/users/history", response_model=UserHistoryRead, dependencies=[Depends(require_operator)])
+async def list_user_history(
+    response: Response,
+    db: Database,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before_removed_at: datetime | None = None,
+    before_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+):
+    response.headers["Cache-Control"] = "no-store"
+    if (before_removed_at is None) != (before_id is None):
+        raise HTTPException(422, detail="invalid_history_cursor")
+    before = None
+    if before_removed_at is not None and before_id is not None:
+        try:
+            if before_removed_at.tzinfo is not None:
+                before_removed_at = before_removed_at.astimezone(timezone.utc).replace(tzinfo=None)
+        except (OverflowError, ValueError):
+            raise HTTPException(422, detail="invalid_history_cursor") from None
+        before = (before_removed_at, before_id)
+
+    rows = await users.removed_user_history(db, limit, before)
+    bootstrap = await users.bootstrap_claim_history(db)
+    removed = [RemovedUserRead.model_validate(row) for row in rows[:limit]]
+    next_page = UserHistoryCursor(removed_at=removed[-1].removed_at, id=removed[-1].id) if len(rows) > limit else None
+    return UserHistoryRead(
+        removed=removed, next_page=next_page,
+        bootstrap_claim=BootstrapClaimHistory.model_validate(bootstrap) if bootstrap is not None else None,
+    )
 
 
 @router.post("/users", response_model=UserProfileRead, status_code=201)
