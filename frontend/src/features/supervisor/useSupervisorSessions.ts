@@ -6,6 +6,7 @@ export const POLL_MS = 5000
 export const ACTIVE_STATES = ['starting', 'running', 'stopping']
 
 export interface SupervisorSessions {
+  rows: SupervisorSession[]
   /** The newest session you own, or null. */
   own: SupervisorSession | null
   /** Sessions you may watch but do not own. */
@@ -64,5 +65,5 @@ export function useSupervisorSessions(enabled: boolean): SupervisorSessions {
     return () => { window.clearTimeout(first); window.clearInterval(timer); document.removeEventListener('visibilitychange', visible) }
   }, [enabled, refresh])
 
-  return { ...groupSessions(rows), waiting, loaded, error, refresh }
+  return { ...groupSessions(rows), rows, waiting, loaded, error, refresh }
 }
