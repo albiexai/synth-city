@@ -339,11 +339,21 @@ export type MilestoneStatesResponse = {
   waiting_truncated: boolean;
 };
 
+export type WorkNotStartedIssue = {
+  issue_number: number;
+  title: string;
+  repository: GithubIdentity;
+  labels: string[];
+  reason: "scope_filtered" | "design_label" | "dispatch_label_missing" | "waiting_for_builder" | "ready";
+  lanes: string[];
+};
+
 export type WorkCampaign = {
   id: number;
   selector: string;
   in_scope: number | null;
   done: number;
+  not_started?: WorkNotStartedIssue[];
 };
 
 export type WorkListResponse = {

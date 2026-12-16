@@ -1,9 +1,24 @@
 import { useLayoutEffect, useRef } from "react";
-import type { WorkProjection } from "@/types/factory";
+import type { WorkNotStartedIssue, WorkProjection } from "@/types/factory";
 import { useCursorList } from "../reads";
+import { GithubLink } from "./GithubLink";
 import { Pagination } from "./Pagination";
 import { ReadStatus } from "./ReadStatus";
 import { WorkTable } from "./WorkTable";
+
+const notStartedReasons = {
+  scope_filtered: "Filtered out by the scope’s rules",
+  design_label: "Design label",
+  dispatch_label_missing: "Not ready (missing dispatch label)",
+  ready: "Ready for intake",
+};
+
+function notStartedReason(issue: WorkNotStartedIssue) {
+  if (issue.reason === "waiting_for_builder") {
+    return `Ready, waiting for a free builder (${issue.lanes.join(", ")})`;
+  }
+  return notStartedReasons[issue.reason];
+}
 
 export function WorkResults({
   query = "", showOwnerQueue = false, showCampaignTotal = false,
@@ -20,8 +35,12 @@ export function WorkResults({
   const root = useRef<HTMLDivElement>(null);
   const { getPosition, rememberPosition } = state;
   const campaign = state.data?.campaign;
-  const total = (showCampaignTotal ? campaign?.in_scope : undefined) ?? state.data?.total ?? 0;
-  const count = `${total} ${total === 1 ? "item" : "items"}${campaign ? ` in ${campaign.selector}` : ", all time"}`;
+  const notStarted = campaign?.not_started ?? [];
+  const tracked = state.data?.total ?? 0;
+  const total = (showCampaignTotal ? campaign?.in_scope : undefined) ?? tracked;
+  const count = campaign && notStarted.length > 0
+    ? `${tracked + notStarted.length} in ${campaign.selector} · ${tracked} work ${tracked === 1 ? "item" : "items"} · ${notStarted.length} not started`
+    : `${total} ${total === 1 ? "item" : "items"}${campaign ? ` in ${campaign.selector}` : ", all time"}`;
   useLayoutEffect(() => {
     const element = root.current;
     if (!element) return;
@@ -70,14 +89,43 @@ export function WorkResults({
           )}
           {state.data.rows.length ? (
             <WorkTable rows={state.data.rows} showOwnerQueue={showOwnerQueue} />
-          ) : (
+          ) : notStarted.length === 0 && (
             <p>
               No work matches these filters. Clear filters to inspect the whole
               factory.
             </p>
           )}
+          {notStarted.length > 0 && (
+            <section aria-labelledby="not-started-work" className="space-y-2">
+              <h3 id="not-started-work" className="font-semibold">Not started</h3>
+              <ul className="divide-y rounded-lg border">
+                {notStarted.map((issue) => (
+                  <li
+                    key={`${issue.repository.owner}/${issue.repository.name}#${issue.issue_number}`}
+                    className="grid gap-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]"
+                  >
+                    <div className="min-w-0 wrap-anywhere">
+                      <GithubLink identity={issue.repository} kind="issues" id={issue.issue_number}>
+                        #{issue.issue_number} {issue.title}
+                      </GithubLink>
+                      {issue.labels.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {issue.labels.map((label) => (
+                            <span key={label} className="rounded border px-1.5 text-xs text-muted-foreground">
+                              {label}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <span className="min-w-0 wrap-anywhere text-muted-foreground">{notStartedReason(issue)}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           <Pagination state={state} countLabel={count} />
-          {showCampaignTotal && campaign && (campaign.in_scope === null || state.data.total !== total) && (
+          {showCampaignTotal && campaign && notStarted.length === 0 && (campaign.in_scope === null || state.data.total !== total) && (
             <p className="text-sm text-muted-foreground">
               {campaign.in_scope === null ? "Campaign total unavailable." : `${state.data.total} tracked Work items match.`}
             </p>

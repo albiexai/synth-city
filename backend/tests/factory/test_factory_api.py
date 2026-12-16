@@ -80,25 +80,34 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
         db.add_all([campaign, scope])
         await db.flush()
         scope_id, campaign_id = scope.id, campaign.id
+        builder = AgentTeamSlot(preset_id=team_id, display_name="Data builder", provider="codex-cli",
+                                repo_id="acme/tool", repo_name="Tool", repo_path="/fake/tool",
+                                area_labels=["lane:data"])
+        db.add(builder)
+        await db.flush()
+        builder_id = builder.id
         db.add_all([
             GithubWorkItem(scope_id=scope_id, issue_number=number, issue_title=f"Work {number}",
                            issue_url=f"https://github.com/acme/tool/issues/{number}", github_updated_at=now,
-                           dispatch_status=status)
-            for number, status in enumerate(["merged", "completed", "pending", *(["cancelled"] * 10)], 901)
+                           dispatch_status=status, owner_slot_id=builder_id if number == 903 else None)
+            for number, status in enumerate(["merged", "completed", "dispatched", *(["cancelled"] * 10)], 901)
         ])
         # Another team can watch the same GitHub repository and issue.
         foreign = TeamGithubScope(preset_id=factory_store.ids.teams[1], repo_owner="acme", repo_name="tool",
                                   repo_path="/fake/foreign-tool")
         db.add(foreign)
         await db.flush()
-        db.add(GithubWorkItem(scope_id=foreign.id, issue_number=903, issue_title="Other team",
-                              issue_url="https://github.com/acme/tool/issues/903", github_updated_at=now,
-                              dispatch_status="pending"))
+        db.add_all([
+            GithubWorkItem(scope_id=foreign.id, issue_number=number, issue_title="Other team",
+                           issue_url=f"https://github.com/acme/tool/issues/{number}", github_updated_at=now,
+                           dispatch_status="pending")
+            for number in (903, 9054)
+        ])
         await db.commit()
     params = {"campaign_id": campaign_id, "limit": 1}
     page = await get_ok(factory_client, "work-items", **params)
     assert page["total"] == page["counts"]["total"] == 3
-    assert page["campaign"] == {"id": campaign_id, "selector": selector, "in_scope": 3, "done": 2}
+    assert page["campaign"] == {"id": campaign_id, "selector": selector, "in_scope": 3, "done": 2, "not_started": []}
     assert page["items"][0]["team"]["id"] == team_id
     assert (label if selector.startswith("label:") else milestone).await_count == 1
     rest = await get_ok(factory_client, "work-items", campaign_id=campaign_id, cursor=page["next_cursor"])
@@ -117,15 +126,57 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
         response = await factory_client.get("/api/v1/factory/work-items", params=filters)
         assert response.status_code == status and response.json()["detail"]["code"] == code
 
-    issues.append({"number": 9050, "title": "Not tracked", "state": "open", "labels": []})
+    for number, labels, state in [
+        (9050, [], "open"),
+        (9051, ["albiex-synth-city-design"], "open"),
+        (9052, ["albiex-synth-city-ready", "lane:data"], "open"),
+        (9053, ["albiex-synth-city-ready"], "open"),
+        (9054, ["albiex-synth-city-ready"], "open"),
+        (9055, [], "closed"),
+    ]:
+        issues.append({"number": number, "title": f"Not tracked {number}", "state": state,
+                       "labels": [{"name": label} for label in labels]})
+    scope_params = {"campaign_id": campaign_id, "team_id": team_id, "scope_id": scope_id}
+    issue_read = label if selector.startswith("label:") else milestone
+    reads_before = issue_read.await_count
+    cold = await get_ok(factory_client, "work-items", **scope_params)
+    assert issue_read.await_count == reads_before + 1
+    assert cold["total"] == 3 and cold["campaign"]["in_scope"] == 8
+    rows = cold["campaign"]["not_started"]
+    assert {row["issue_number"]: row["reason"] for row in rows} == {
+        9050: "dispatch_label_missing",
+        9051: "design_label",
+        9052: "waiting_for_builder",
+        9053: "ready",
+        9054: "scope_filtered",
+    }
+    assert rows[2] == {
+        "issue_number": 9052, "title": "Not tracked 9052", "repository": {"owner": "Acme", "name": "Tool"},
+        "labels": ["albiex-synth-city-ready", "lane:data"], "reason": "waiting_for_builder", "lanes": ["lane:data"],
+    }
     async with factory_store.maker() as db:
         await observed.refresh_scope(db, await db.get(TeamGithubScope, scope_id), projection.github_client)
         summary = await observed.summary(db, team_id)
-        assert summary.done_count == 2 and summary.not_started_count == 1
+        assert summary.done_count == 2 and summary.not_started_count == 5
+    reads_before = issue_read.await_count
     expire_shared_reads()
-    warm = await get_ok(factory_client, "work-items", campaign_id=campaign_id, team_id=team_id, scope_id=scope_id)
-    assert warm["total"] == 3 and warm["campaign"]["in_scope"] == 4
+    warm = await get_ok(factory_client, "work-items", **scope_params)
+    assert warm["total"] == 3 and warm["campaign"]["in_scope"] == 8
     assert warm["campaign"]["done"] == summary.done_count
+    assert warm["campaign"]["not_started"] == rows
+    active = await get_ok(factory_client, "work-items", **scope_params, category="open")
+    assert active["total"] == 1 and active["campaign"]["not_started"] == rows
+    issue_only = await get_ok(factory_client, "work-items", **scope_params, issue_number=9052)
+    assert issue_only["total"] == 0 and issue_only["campaign"]["not_started"] == [rows[2]]
+    for filters in [{"category": "finished"}, {"owner_slot_id": builder_id}, {"provider": "codex-cli"}]:
+        hidden = await get_ok(factory_client, "work-items", **scope_params, **filters)
+        assert "not_started" not in hidden["campaign"]
+    async with factory_store.maker() as db:
+        with pytest.raises(projection.FactoryReadError) as forbidden:
+            await projection.work_list(db, wire.WorkFilters(campaign_id=campaign_id), 50, None,
+                                       frozenset({factory_store.ids.teams[1]}))
+        assert forbidden.value.status == 404
+    assert issue_read.await_count == reads_before
     async with factory_store.maker() as db:
         await db.execute(update(FactoryContextKey).where(FactoryContextKey.context_key == key).values(retired_at=now))
         await db.commit()

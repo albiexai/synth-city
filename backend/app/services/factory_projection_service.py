@@ -27,14 +27,16 @@ from app.services.factory_audit_service import current_context_key
 from app.services.factory_verifying_wait import SUMMARIES as VERIFYING_SUMMARIES
 from app.services.factory_verifying_wait import explain_verifying, load_active_head_reviews, load_verifying_facts, observed_head
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
-from app.services.agent_team_campaign_service import agent_team_campaign_service
+from app.services.agent_team_campaign_service import BacklogIssue, agent_team_campaign_service
 from app.services.github_client import github_client
 from app.services.github_coordination_service import hold_code
+from app.services.github_dispatch_difficulty import difficulty_from_labels, tier_allows_difficulty
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
-from app.services.github_dispatch_service import ESCALATION_REASONS
+from app.services.github_dispatch_service import ESCALATION_REASONS, _eligible_owner_condition, reserved_work_condition
 from app.services.github_plan_refusal_service import current_plan_refusal_id
 from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
+from app.services.github_watcher_service import _blocked_admission_numbers, matches_milestone_route, milestone_routes
 from app.services.github_work_item_disposition_service import disposition_condition
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
@@ -754,7 +756,7 @@ async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None 
         query = query.where(AgentTeamPreset.id.in_(sorted(team_ids)))
     campaign = None
     if filters.campaign_id is not None:
-        team_id, selected, campaign = await _campaign_work_scope(db, filters)
+        team_id, selected, campaign = await _campaign_work_scope(db, filters, team_ids)
         repository = func.lower(TeamGithubScope.repo_owner + "/" + TeamGithubScope.repo_name)
         query = query.where(AgentTeamPreset.id == team_id,
                             tuple_(repository, GithubWorkItem.issue_number).in_(sorted(selected)))
@@ -803,9 +805,10 @@ async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None 
         counts=selected_counts, items=await work_projections(db, rows, now, owner_positions), campaign=campaign)
 
 
-async def _campaign_work_scope(db, filters: wire.WorkFilters):
+async def _campaign_work_scope(db, filters: wire.WorkFilters, team_ids: frozenset[int] | None):
     campaign = await db.get(Campaign, filters.campaign_id)
-    if campaign is None or await current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key:
+    if (campaign is None or (team_ids is not None and campaign.preset_id not in team_ids)
+            or await current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key):
         raise FactoryReadError("resource_not_found", 404)
     scope = await db.get(TeamGithubScope, filters.scope_id) if filters.scope_id is not None else None
     owner = await db.get(AgentTeamSlot, filters.owner_slot_id) if filters.owner_slot_id is not None else None
@@ -814,12 +817,13 @@ async def _campaign_work_scope(db, filters: wire.WorkFilters):
             or (owner is not None and owner.preset_id != team)):
         raise FactoryReadError("invalid_filter", 422)
 
-    repositories = {f"{owner}/{name}".lower() for owner, name in (await db.execute(
+    scopes = (await db.scalars(
         repository_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id))
-        .with_only_columns(TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()}
+        .order_by(TeamGithubScope.id)
+    )).all()
+    repositories = {f"{scope.repo_owner}/{scope.repo_name}".lower(): scope for scope in reversed(scopes)}
     backlog = await agent_team_campaign_service.campaign_backlog(db, campaign, filters.scope_id)
     if backlog is not None:
-        states = {key: issue.state for key, issue in backlog.items()}
         state_reasons = {key: issue.state_reason for key, issue in backlog.items()}
     else:
         # A cold read or a historical link may have no live observation. Use the existing selector reader.
@@ -829,9 +833,13 @@ async def _campaign_work_scope(db, filters: wire.WorkFilters):
         if membership.unavailable or any(not row.complete and row.repo.lower() in repositories
                                          for row in membership.repositories):
             raise FactoryReadError("projection_failed", 500)
-        states = {(member.repo.lower(), member.issue_number): member.state for member in membership.members
-                  if member.repo.lower() in repositories}
+        backlog = {}
+        for member in membership.members:
+            key = (member.repo.lower(), member.issue_number)
+            details = membership.issue_details.get(key, campaigns.CampaignIssueDetails())
+            backlog[key] = BacklogIssue(member.state, member.title, details.labels, milestone=details.milestone)
         state_reasons = membership.state_reasons
+    states = {key: issue.state for key, issue in backlog.items() if key[0] in repositories}
     if filters.provider is not None:
         owned = work_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id, provider=filters.provider))
         keys = {(f"{owner}/{name}".lower(), issue) for owner, name, issue in (await db.execute(
@@ -845,9 +853,78 @@ async def _campaign_work_scope(db, filters: wire.WorkFilters):
     selected = progress.in_scope
     if filters.category == "finished":
         selected |= progress.closed_without_delivery
+    not_started = None
+    if filters.category in ("all", "open") and filters.owner_slot_id is None and filters.provider is None:
+        not_started = await _not_started_issues(db, filters, team, repositories, backlog)
     return team, selected, wire.WorkCampaign(
         id=campaign.id, selector=campaign.selector,
-        in_scope=None if progress.uncertain else len(progress.in_scope), done=len(progress.done))
+        in_scope=None if progress.uncertain else len(progress.in_scope), done=len(progress.done), not_started=not_started)
+
+
+async def _not_started_issues(
+    db: AsyncSession, filters: wire.WorkFilters, team: int,
+    repositories: dict[str, TeamGithubScope], backlog: dict[campaign_progress.IssueKey, BacklogIssue],
+) -> list[wire.WorkNotStartedIssue]:
+    candidates = {key: issue for key, issue in backlog.items()
+                  if key[0] in repositories and issue.state == "open" and filters.issue_number in (None, key[1])}
+    if not candidates:
+        return []
+    repo_key = func.lower(TeamGithubScope.repo_owner + "/" + TeamGithubScope.repo_name)
+    tracked = await db.execute(
+        select(repo_key, GithubWorkItem.issue_number).join(TeamGithubScope)
+        .where(TeamGithubScope.preset_id == team,
+               tuple_(repo_key, GithubWorkItem.issue_number).in_(sorted(candidates)))
+    )
+    tracked_keys = {(repo, number) for repo, number in tracked}
+    untracked = defaultdict(list)
+    for repo, number in sorted(candidates.keys() - tracked_keys):
+        untracked[repo].append((number, candidates[repo, number]))
+    if not untracked:
+        return []
+
+    builders = (await db.scalars(select(AgentTeamSlot).where(
+        AgentTeamSlot.preset_id == team, AgentTeamSlot.enabled.is_(True), _eligible_owner_condition(team)))).all()
+    slot_ids = [slot.id for slot in builders]
+    reserved = await db.execute(select(
+        GithubWorkItem.owner_slot_id, GithubWorkItem.handoff_target_slot_id, GithubWorkItem.handoff_state,
+    ).where(reserved_work_condition(), or_(
+        GithubWorkItem.owner_slot_id.in_(slot_ids), GithubWorkItem.handoff_target_slot_id.in_(slot_ids),
+    )))
+    busy = set()
+    for owner_slot_id, target_slot_id, handoff_state in reserved:
+        busy.add(owner_slot_id)
+        if handoff_state == "pending":
+            busy.add(target_slot_id)
+
+    rows = []
+    for repo, issues in untracked.items():
+        scope = repositories[repo]
+        routes = await milestone_routes(db, scope)
+        blocked = await _blocked_admission_numbers(db, scope, [number for number, _ in issues])
+        for number, issue in issues:
+            reason, lanes = _not_started_reason(issue, scope, routes, number in blocked, builders, busy)
+            rows.append(wire.WorkNotStartedIssue(
+                issue_number=number, title=issue.title, labels=list(issue.labels), reason=reason, lanes=lanes,
+                repository=wire.GithubIdentity(owner=scope.repo_owner, name=scope.repo_name),
+            ))
+    return rows
+
+
+def _not_started_reason(issue, scope, routes, blocked, builders, busy):
+    if not scope.enabled or blocked or not matches_milestone_route(routes, scope.preset_id, issue.milestone):
+        return "scope_filtered", []
+    if scope.design_label in issue.labels:
+        return "design_label", []
+    if scope.dispatch_label not in issue.labels:
+        return "dispatch_label_missing", []
+    labels = set(issue.labels)
+    difficulty = difficulty_from_labels(labels)
+    routed = {slot.id: labels.intersection(slot.area_labels or ()) for slot in builders
+              if tier_allows_difficulty(slot.capability_tier, difficulty)}
+    matched = {slot_id: lanes for slot_id, lanes in routed.items() if lanes}
+    if matched and matched.keys() <= busy:
+        return "waiting_for_builder", sorted(set().union(*matched.values()))
+    return "ready", []
 
 
 async def work_detail(db, item_id):

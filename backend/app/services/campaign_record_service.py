@@ -46,6 +46,18 @@ class CampaignMember:
 
 
 @dataclass(frozen=True)
+class CampaignIssueDetails:
+    labels: tuple[str, ...] = ()
+    milestone: str | None = None
+
+
+def milestone_title(issue: dict) -> str | None:
+    milestone = issue.get("milestone")
+    title = milestone.get("title") if isinstance(milestone, dict) else None
+    return title if isinstance(title, str) else None
+
+
+@dataclass(frozen=True)
 class CampaignDeparture:
     repo: str
     issue_number: int
@@ -72,6 +84,7 @@ class CampaignMembership:
     unavailable: str | None = None
     state_reasons: dict[tuple[str, int], str] = field(default_factory=dict)
     departures_matching_selector: dict[tuple[str, int], CampaignMember] = field(default_factory=dict)
+    issue_details: dict[tuple[str, int], CampaignIssueDetails] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -358,13 +371,16 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
         for issue in sorted(issues, key=lambda issue: issue["number"]):
             number = issue["number"]
             key = (normalized_repo, number)
-            if "pull_request" in issue or number == parent_number or selector.excludes(issue.get("labels", [])):
+            labels = issue.get("labels", [])
+            if "pull_request" in issue or number == parent_number or selector.excludes(labels):
                 continue
             member = CampaignMember(repo, number, issue["title"], issue["state"])
             if key in departed:
                 membership.departures_matching_selector[key] = member
             else:
                 membership.members.append(member)
+                membership.issue_details[key] = CampaignIssueDetails(
+                    tuple(sorted({label["name"] for label in labels})), milestone_title(issue))
             if isinstance(reason := issue.get("state_reason"), str):
                 membership.state_reasons.setdefault(key, reason)
     return membership

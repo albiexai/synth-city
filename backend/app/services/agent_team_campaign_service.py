@@ -53,6 +53,7 @@ class BacklogIssue:
     title: str
     labels: tuple[str, ...]
     state_reason: str | None = None
+    milestone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -161,7 +162,8 @@ class AgentTeamCampaignService:
             state_reason = issue.get("state_reason")
             value = BacklogIssue(state, title if isinstance(title, str) else f"#{number}",
                                  tuple(sorted({label["name"] for label in labels})),
-                                 state_reason if isinstance(state_reason, str) else None)
+                                 state_reason if isinstance(state_reason, str) else None,
+                                 campaigns.milestone_title(issue))
             if number in observed and observed[number] != value:
                 return None
             observed[number] = value

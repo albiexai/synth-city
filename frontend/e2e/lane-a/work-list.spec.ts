@@ -1,4 +1,4 @@
-import type { WorkListResponse } from '../../src/types/factory'
+import type { WorkListResponse, WorkNotStartedIssue } from '../../src/types/factory'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
@@ -91,6 +91,70 @@ test('@active no finished row shows a waiting message', async ({ page }) => {
   const finished = page.locator(ROW).filter({ hasText: 'Rename the sync command' })
   await expect(finished).toHaveCount(1)
   await expect(finished).not.toContainText(/waiting/i)
+})
+
+test('@active scoped Work shows untracked issues and counts in All and Active', async ({ page }) => {
+  const response = await page.request.get('/api/v1/factory/work-items?category=all')
+  expect(response.ok()).toBe(true)
+  const baseline: WorkListResponse = await response.json()
+  const { team, repository } = baseline.items[0]
+  const camp = { id: 51, team, status: 'active', selector: 'label:release-demo' }
+  const notStarted: WorkNotStartedIssue[] = [
+    { issue_number: 309, title: 'Needs a dispatch label', reason: 'dispatch_label_missing',
+      labels: ['release-demo'], lanes: [], repository: repository.github },
+    { issue_number: 310, title: 'Waiting on a data builder', reason: 'waiting_for_builder',
+      labels: ['lane:data', 'synth-city-ready'], lanes: ['lane:data'], repository: repository.github },
+    { issue_number: 311, title: 'Design work', reason: 'design_label',
+      labels: ['synth-city-design'], lanes: [], repository: repository.github },
+    { issue_number: 312, title: 'Ready issue', reason: 'ready',
+      labels: ['synth-city-ready'], lanes: [], repository: repository.github },
+    { issue_number: 313, title: 'Routed to another scope', reason: 'scope_filtered',
+      labels: ['synth-city-ready'], lanes: [], repository: repository.github },
+  ]
+  await page.route(url => url.pathname.endsWith('/factory/campaigns') &&
+    url.searchParams.get('team_id') === String(team.id), route => route.fulfill({ json: { campaigns: [camp] } }))
+  await page.route(url => url.pathname.endsWith('/factory/work-items') &&
+    url.searchParams.get('team_id') === String(team.id), route => {
+    const params = new URL(route.request().url()).searchParams
+    const scoped = params.get('campaign_id') === String(camp.id)
+    const category = params.get('category')
+    const total = category === 'all' ? 2 : 1
+    return route.fulfill({ json: {
+      ...baseline, total, has_more: false, next_cursor: null, items: baseline.items.slice(0, total),
+      campaign: scoped ? {
+        id: camp.id, selector: camp.selector, in_scope: 7, done: 1,
+        not_started: category === 'finished' ? undefined : notStarted,
+      } : undefined,
+    } })
+  })
+
+  await page.goto('/work?team_id=' + team.id)
+  const group = page.getByRole('region', { name: 'Not started' })
+  await expect(group.getByRole('listitem')).toHaveCount(5)
+  const builder = group.getByRole('listitem').filter({ hasText: 'Waiting on a data builder' })
+  await expect(builder.getByRole('link', { name: '#310 Waiting on a data builder' })).toHaveAttribute(
+    'href', `https://github.com/${repository.github.owner}/${repository.github.name}/issues/310`,
+  )
+  await expect(builder.getByText('lane:data', { exact: true })).toBeVisible()
+  for (const reason of [
+    'Ready, waiting for a free builder (lane:data)', 'Not ready (missing dispatch label)',
+    'Design label', 'Ready for intake', 'Filtered out by the scope’s rules',
+  ]) {
+    await expect(group.getByText(reason, { exact: true })).toBeVisible()
+  }
+  await expect(page.getByText('7 in label:release-demo · 2 work items · 5 not started')).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('button', { name: 'Active', exact: true }).click()
+  await expect(group.getByRole('listitem')).toHaveCount(5)
+  await expect(page.getByText('6 in label:release-demo · 1 work item · 5 not started')).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await page.getByRole('button', { name: 'Finished', exact: true }).click()
+  await expect(group).toHaveCount(0)
+  await page.getByRole('button', { name: 'All', exact: true }).click()
+  await expect(group).toBeVisible()
+  await page.getByRole('combobox', { name: 'Work scope' }).selectOption('all')
+  await expect(page.getByText('2 items, all time')).toBeVisible()
+  await expect(group).toHaveCount(0)
 })
 
 for (const theme of ['light', 'dark'] as Theme[]) {
