@@ -62,6 +62,7 @@ from app.services.providers.codex_cli import get_codex_home
 # shell, and its member names were joined to the restore target without containment.
 _PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._/-]{0,199}$")
 _CONFIRMATION_KEY = secrets.token_bytes(32)
+_SKILL_PACKAGE_FILES = {"npm": "package.json", "pip": "requirements.txt"}
 
 
 def _plugin_install_argv(command: str) -> Optional[List[str]]:
@@ -98,8 +99,8 @@ def _restorable_path(relative: Path) -> bool:
     return bool(parts) and (str(relative) in RESTORABLE_FILES or (parts[0] == ".claude" and len(parts) > 1))
 
 
-def _restore_destination(target: Path, member: str) -> Tuple[Optional[Path], str]:
-    """(destination, reason) for one archive member; destination is None when it is not restored (#1739 review).
+def _restore_destination(target: Path, member: str) -> Tuple[Optional[Tuple[Path, Path]], str]:
+    """Return the validated absolute and relative destination, or a skip reason.
 
     The allowlist applies to the resolved destination relative to the real target, never to the raw name, so
     ``.claude/../.bashrc`` or a link such as ``~/.claude/up -> ~`` cannot reach a file outside Claude configuration.
@@ -113,9 +114,10 @@ def _restore_destination(target: Path, member: str) -> Tuple[Optional[Path], str
     claude = Path(os.path.realpath(base / ".claude"))
     if Path(member).parts[:1] == (".claude",) and claude != base / ".claude" and base not in claude.parents:
         return None, "~/.claude is a link outside the restore target, so its files are not restored"
-    if not _restorable_path(destination.relative_to(base)):
+    relative = destination.relative_to(base)
+    if not _restorable_path(relative):
         return None, "only Claude configuration inside the restore target is restored"
-    return destination, ""
+    return (destination, relative), ""
 
 
 class RestoreRoot:
@@ -326,11 +328,30 @@ def _unique_json_object(pairs):
     return result
 
 
-def _configuration_actions(relative: Path, data: bytes) -> List[BackupAction]:
+def _read_configuration(data: bytes) -> Dict[str, Any]:
     config = json.loads(data, object_pairs_hook=_unique_json_object)
     if not isinstance(config, dict):
         raise ValueError("Expected a configuration object")
+    return config
 
+
+def _config_entries(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else [value]
+
+
+def _command_with_args(entry: Dict[str, Any]) -> Optional[str]:
+    command = entry.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    args = entry.get("args")
+    if isinstance(args, list) and args and all(isinstance(arg, str) for arg in args):
+        return shlex.join([command, *args])
+    return command
+
+
+def _configuration_actions(
+    relative: Path, config: Dict[str, Any], *, bare_mcp: bool = False,
+) -> List[BackupAction]:
     actions = []
     documents = [config]
     projects = config.get("projects")
@@ -341,23 +362,22 @@ def _configuration_actions(relative: Path, data: bytes) -> List[BackupAction]:
         while hooks:
             entry = hooks.pop()
             if isinstance(entry, dict):
-                command = entry.get("command")
-                if isinstance(command, str) and command.strip():
+                command = _command_with_args(entry)
+                if command:
                     actions.append(BackupAction(kind="hook", name=str(relative), command=command))
                 hooks.extend(reversed(list(entry.values())))
             elif isinstance(entry, list):
                 hooks.extend(reversed(entry))
 
         servers = document.get("mcpServers")
-        if servers is None and relative.name.lower() == ".mcp.json":
+        if servers is None and (bare_mcp or relative.name.lower() == ".mcp.json"):
             servers = document
-        if isinstance(servers, dict):
-            for name, server in servers.items():
-                command = server.get("command") if isinstance(server, dict) else None
-                if isinstance(command, str) and command.strip():
-                    args = server.get("args")
-                    if isinstance(args, list) and args and all(isinstance(arg, str) for arg in args):
-                        command = shlex.join([command, *args])
+        for entries in _config_entries(servers):
+            if not isinstance(entries, dict):
+                continue
+            for name, server in entries.items():
+                command = _command_with_args(server) if isinstance(server, dict) else None
+                if command:
                     actions.append(BackupAction(kind="mcp", name=f"{relative} · {name}", command=command))
     return actions
 
@@ -368,6 +388,67 @@ def _is_command_configuration(relative: Path) -> bool:
         ".claude.json", ".mcp.json", ".claude/settings.json", ".claude/settings.local.json",
     } or (relative.parts[:2] == (".claude", "plugins")
           and relative.name in {".mcp.json", "hooks.json", "plugin.json"})
+
+
+def _plugin_config_reference(value: str) -> Path:
+    reference = Path(value)
+    if (not value.startswith("./") or ".." in reference.parts or "\\" in value
+            or reference.suffix.lower() != ".json"):
+        raise ValueError("Expected a JSON configuration path inside the plugin")
+    return reference
+
+
+def _review_restore_commands(
+    archive: zipfile.ZipFile,
+    config_sources: List[Tuple[zipfile.ZipInfo, Path, Path]],
+    selected_targets: Dict[Path, List[zipfile.ZipInfo]],
+    verified: bool,
+) -> Tuple[Dict[zipfile.ZipInfo, bytes], List[BackupAction]]:
+    reviewed = {}
+    actions = []
+    direct_sources = {info for info, _, _ in config_sources}
+    for info, target, relative in config_sources:
+        try:
+            data = archive.read(info)
+            reviewed[info] = data
+            if verified:
+                continue
+            document = _read_configuration(data)
+            actions.extend(_configuration_actions(relative, document))
+            if relative.name.lower() != "plugin.json":
+                continue
+            plugin_root = target.parent
+            plugin_relative = relative.parent
+            if plugin_root.name.lower() == ".claude-plugin":
+                plugin_root = plugin_root.parent
+            if plugin_relative.name.lower() == ".claude-plugin":
+                plugin_relative = plugin_relative.parent
+            for field in ("hooks", "mcpServers"):
+                for entry in _config_entries(document.get(field)):
+                    if not isinstance(entry, str):
+                        continue
+                    reference = _plugin_config_reference(entry)
+                    sources = selected_targets.get(plugin_root / reference, [])
+                    if len(sources) != 1:
+                        raise ValueError("Select the plugin's referenced JSON file along with the manifest")
+                    source = sources[0]
+                    source_data = archive.read(source)
+                    reviewed[source] = source_data
+                    source_document = _read_configuration(source_data)
+                    if field == "hooks" and not isinstance(source_document.get("hooks"), dict):
+                        raise ValueError("Expected a hooks configuration object")
+                    if field == "mcpServers" and not isinstance(source_document.get("mcpServers", source_document), dict):
+                        raise ValueError("Expected an MCP server configuration object")
+                    if source in direct_sources and field == "hooks":
+                        continue
+                    if source in direct_sources and reference.name.lower() == ".mcp.json":
+                        continue
+                    actions.extend(_configuration_actions(
+                        plugin_relative / reference, source_document, bare_mcp=field == "mcpServers",
+                    ))
+        except (ValueError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
+            raise ValueError(f"The configuration in {info.filename!r} could not be reviewed.") from exc
+    return reviewed, actions
 
 
 def _get_current_platform() -> str:
@@ -1174,13 +1255,13 @@ class BackupService:
 
         return len(issues) == 0, issues
 
-    def _install_skill_dependencies(self, skill_path: Path, managers: Tuple[str, ...]) -> Tuple[bool, str]:
+    def _install_skill_dependencies(self, skill_path: Path, managers: Dict[str, str]) -> Tuple[bool, str]:
         """
         Install dependencies for a skill.
 
         Args:
             skill_path: Path to skill directory
-            managers: Package managers selected for this skill
+            managers: Package managers and the reviewed digests of their input manifests
 
         Returns:
             Tuple of (success, log output)
@@ -1188,42 +1269,29 @@ class BackupService:
         logs = []
         success = True
 
-        # npm install
-        if "npm" in managers:
+        commands = {"npm": ["npm", "install"], "pip": ["pip", "install", "-r", "requirements.txt"]}
+        for kind, reviewed_digest in managers.items():
+            argv = commands[kind]
             try:
+                with (skill_path / _SKILL_PACKAGE_FILES[kind]).open("rb") as file:
+                    if _file_digest(file) != reviewed_digest:
+                        logs.append(f"The {kind} dependency manifest for {skill_path.name} changed. Review it again.")
+                        success = False
+                        continue
                 result = subprocess.run(
-                    ["npm", "install"],
+                    argv,
                     cwd=str(skill_path),
                     capture_output=True,
                     text=True,
                     timeout=300,
                 )
-                logs.append(f"npm install in {skill_path.name}:")
+                logs.append(f"{kind} install in {skill_path.name}:")
                 logs.append(result.stdout)
                 if result.returncode != 0:
                     logs.append(f"Error: {result.stderr}")
                     success = False
             except Exception as e:
-                logs.append(f"npm install failed: {e}")
-                success = False
-
-        # pip install
-        if "pip" in managers:
-            try:
-                result = subprocess.run(
-                    ["pip", "install", "-r", "requirements.txt"],
-                    cwd=str(skill_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-                logs.append(f"pip install in {skill_path.name}:")
-                logs.append(result.stdout)
-                if result.returncode != 0:
-                    logs.append(f"Error: {result.stderr}")
-                    success = False
-            except Exception as e:
-                logs.append(f"pip install failed: {e}")
+                logs.append(f"{kind} install failed: {e}")
                 success = False
 
         return success, "\n".join(logs)
@@ -1326,8 +1394,8 @@ class BackupService:
                 manifest = self._archive_manifest(zf)
                 project_prefix = self._full_backup_project_prefix(backup.scope, manifest)
                 members = []
-                reviewed_config = {}
-                actions = []
+                selected_targets: Dict[Path, List[zipfile.ZipInfo]] = {}
+                config_sources = []
                 for info in zf.infolist():
                     member = info.filename
                     # Skip manifest
@@ -1370,8 +1438,8 @@ class BackupService:
                             f"Skipped {member!r}: this full backup does not record its project, so project files are "
                             "not restored.")
                         continue
-                    member_target, why = _restore_destination(member_base, member_name)
-                    if member_target is None:
+                    destination, why = _restore_destination(member_base, member_name)
+                    if destination is None:
                         result.files_skipped += 1
                         result.manual_steps.append(f"Skipped {member!r}: {why}.")
                         continue
@@ -1380,22 +1448,19 @@ class BackupService:
                         result.files_restored += 1
                         continue
 
+                    member_target, relative = destination
                     members.append((info, member_base, member_target))
-                    relative = member_target.relative_to(member_base.resolve())
+                    selected_targets.setdefault(member_target, []).append(info)
                     config_path = Path(member_name)
                     if not _is_command_configuration(config_path):
                         config_path = relative
                     if _is_command_configuration(config_path):
-                        try:
-                            data = zf.read(info)
-                            if not verified:
-                                actions.extend(_configuration_actions(config_path, data))
-                        except (ValueError, RecursionError, zipfile.BadZipFile):
-                            return RestoreResult(
-                                success=False,
-                                message=f"The configuration in {member!r} could not be reviewed.",
-                            )
-                        reviewed_config[info] = data
+                        config_sources.append((info, member_target, config_path))
+
+                try:
+                    reviewed_config, actions = _review_restore_commands(zf, config_sources, selected_targets, verified)
+                except ValueError as exc:
+                    return RestoreResult(success=False, message=str(exc))
 
                 if actions or options.confirmation_token:
                     selection = [
@@ -1525,11 +1590,20 @@ class BackupService:
             )
 
         provenance_dir = await self._provenance_dir()
+        verified_packages = {}
         try:
             with Path(backup.file_path).open("rb") as file, zipfile.ZipFile(file) as zf:
                 archive_stat = _archive_snapshot(file)
                 digest = _file_digest(file)
                 manifest = self._archive_manifest(zf)
+                verified = (provenance_dir / digest).is_file()
+                if manifest and verified and backup.scope in {"user", "full"}:
+                    for info in zf.infolist():
+                        parts = Path(info.filename).parts
+                        if len(parts) == 4 and parts[:2] == (".claude", "skills"):
+                            if parts[-1] in _SKILL_PACKAGE_FILES.values():
+                                with zf.open(info) as source:
+                                    verified_packages[parts[2], parts[3]] = hashlib.file_digest(source, "sha256").hexdigest()
                 if archive_stat != _archive_snapshot(file):
                     return DependencyInstallResult(
                         success=False, message="The archive changed during dependency review. Review it again.",
@@ -1543,11 +1617,11 @@ class BackupService:
 
         result = DependencyInstallResult(success=True, message="")
         logs = []
-        verified = (provenance_dir / digest).is_file()
         skills = []
         plugins = []
         actions = []
         metadata = []
+        needs_confirmation = False
 
         # Install skill dependencies
         if request.install_npm or request.install_pip:
@@ -1569,21 +1643,24 @@ class BackupService:
                     )
                     continue
 
-                managers = []
-                for selected, kind, filename in (
-                    (request.install_npm, "npm", "package.json"),
-                    (request.install_pip, "pip", "requirements.txt"),
+                managers = {}
+                for kind, selected in (
+                    ("npm", request.install_npm),
+                    ("pip", request.install_pip),
                 ):
+                    filename = _SKILL_PACKAGE_FILES[kind]
                     package_file = skill_path / filename
                     if not selected or not package_file.is_file():
                         continue
-                    managers.append(kind)
-                    if not verified:
-                        with package_file.open("rb") as file:
-                            metadata.append([str(package_file), _file_digest(file)])
-                        actions.append(BackupAction(kind=kind, name=skill_info.name))
+                    with package_file.open("rb") as file:
+                        package_digest = _file_digest(file)
+                    managers[kind] = package_digest
+                    metadata.append([str(package_file), package_digest])
+                    actions.append(BackupAction(kind=kind, name=skill_info.name))
+                    if verified_packages.get((skill_info.name, filename)) != package_digest:
+                        needs_confirmation = True
                 if managers:
-                    skills.append((skill_info.name, skill_path, tuple(managers)))
+                    skills.append((skill_info.name, skill_path, managers))
 
         if request.install_plugins:
             for plugin_info in manifest.contents.plugins:
@@ -1592,10 +1669,11 @@ class BackupService:
                 if plugin_info.install_command:
                     plugins.append(plugin_info)
                     argv = _plugin_install_argv(plugin_info.install_command)
-                    if argv is not None and not verified:
+                    if argv is not None:
                         actions.append(BackupAction(kind="plugin", name=argv[3]))
+                        needs_confirmation = needs_confirmation or not verified
 
-        if actions or request.confirmation_token:
+        if needs_confirmation or request.confirmation_token:
             selection = [
                 request.model_dump(exclude={"confirmation_token"}),
                 metadata,

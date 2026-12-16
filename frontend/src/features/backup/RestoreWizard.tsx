@@ -859,7 +859,7 @@ export function RestoreWizard({
             {confirmation
               ? confirmation.kind === "restore"
                 ? "This archive could not be verified as created here. Claude Code can run the commands below after restore."
-                : "This archive could not be verified as created here. Review the skills, package managers and plugins before installing."
+                : "Review the skills, package managers and plugins before installing. The archive or selected dependency files could not be verified."
               : `Step ${step + 1} of ${STEPS.length}: ${STEPS[step].description}`}
           </DialogDescription>
         </DialogHeader>
