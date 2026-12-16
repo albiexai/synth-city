@@ -80,7 +80,12 @@ async function signIn(page: Page, account: typeof admin) {
 }
 
 async function signOut(page: Page) {
-  await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+  const button = page.getByRole('button', { name: 'Sign out', exact: true })
+  await expect(button).toBeVisible()
+  // Hovering over Sonner notifications pauses their dismissal timer.
+  await page.mouse.move(0, 0)
+  await expect(page.locator('[data-sonner-toast][data-type="success"]:visible')).toHaveCount(0)
+  await button.click()
   await expect(page).toHaveURL(/\/sign-in$/)
 }
 
