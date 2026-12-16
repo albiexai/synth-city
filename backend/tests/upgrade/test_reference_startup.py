@@ -92,8 +92,17 @@ async def check():
         assert contents.status_code==200 and contents.json()['files']
         file=Path.home()/'.claude/settings.json'
         original=file.read_bytes()
-        file.write_text('{"env":{"UPGRADE_FIXTURE_SETTING":"changed by C6 test"}}')
-        restored=await client.post(base+'/restore',json={'install_dependencies':False})
+        changed=b'{"env":{"UPGRADE_FIXTURE_SETTING":"changed by C6 test"}}'
+        file.write_bytes(changed)
+        options={'install_dependencies':False}
+        preview=await client.post(base+'/restore',json=options)
+        assert preview.status_code==200,preview.text
+        review=preview.json()
+        assert not review['success']
+        confirmation=review['confirmation_required']
+        assert confirmation and {'hook','mcp'} <= {action['kind'] for action in confirmation['actions']}
+        assert file.read_bytes()==changed,'restore wrote settings before command confirmation'
+        restored=await client.post(base+'/restore',json={**options,'confirmation_token':confirmation['token']})
         assert restored.status_code==200 and restored.json()['success'],restored.text
         assert file.read_bytes()==original,'restore did not restore actual settings bytes'
     service=AgentBridgeAttachmentService()
