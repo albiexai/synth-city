@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from app.api.v1 import supervisor_sessions as routes
 from app.api.v1.mobile_session_authority import MobileSessionAuthority
@@ -17,10 +17,12 @@ from app.api.v1.read_authority import require_read_authority
 from app.api.v1.router import router
 from app.models.database import FactoryAuditEvent, SupervisorSession, SupervisorWriterReservation
 from app.services.bridge_terminal_tokens import TERMINAL_PROTOCOL_PREFIX, TerminalTokenStore
+from app.services.principal import Principal
 from app.services.supervisor_caller import supervisor_header_gate
 from app.services.supervisor_sessions import pane_hub, writer
+from app.services.team_directors_service import remove_director
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
-from tests.supervisor_sessions.test_terminal_authority import ADMIN, ONE, OWNER, env, signin_config
+from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, ONE, OWNER, env, signin_config
 from tests.users.test_mobile_sessions import mobile_config
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
@@ -168,6 +170,7 @@ async def test_writer_heartbeat_and_real_signout_send_closed_and_release(env, te
     client, hub = terminal_client
     held = Event()
     hold = writer.hold
+    heartbeat_seconds = writer.WRITER_HEARTBEAT_SECONDS
     renewals = 0
 
     async def observe_hold(*args, **kwargs):
@@ -175,7 +178,8 @@ async def test_writer_heartbeat_and_real_signout_send_closed_and_release(env, te
         result = await hold(*args, **kwargs)
         if result:
             renewals += 1
-        if renewals >= 2:
+        if renewals == 2:
+            monkeypatch.setattr(writer, "WRITER_HEARTBEAT_SECONDS", heartbeat_seconds)
             held.set()
         return result
 
@@ -190,6 +194,69 @@ async def test_writer_heartbeat_and_real_signout_send_closed_and_release(env, te
         assert_closed(socket, 4401, "access_ended")
     assert await current_writers(env) == []
     assert hub.watchers == {}
+
+
+@pytest.mark.parametrize("reason", ["sign_out", "director_removed"])
+async def test_idle_watcher_is_revoked_without_terminal_input(env, terminal_client, reason):
+    client, hub = terminal_client
+    identity = headers(env, ADMIN if reason == "sign_out" else BOTH)
+
+    async def remove_one_directorship():
+        async with env.sessions() as db:
+            await remove_director(db, Principal(OWNER, "member", "session", "api"), 2, BOTH)
+            await db.commit()
+
+    with connect(client, issue(client, identity)) as socket:
+        assert socket.receive_bytes() == b"fixture snapshot"
+        if reason == "sign_out":
+            assert client.post("/api/v1/auth/sign-out", headers=identity).status_code == 204
+        else:
+            client.portal.call(remove_one_directorship)
+        await asyncio.wait_for(asyncio.to_thread(assert_closed, socket, 4401, "access_ended"), timeout=10)
+        assert hub.watchers == {}
+
+
+@pytest.mark.parametrize("stalled_operation", ["send_json", "close"])
+async def test_stalled_final_delivery_cannot_delay_cleanup(env, terminal_client, monkeypatch, stalled_operation):
+    client, hub = terminal_client
+    entered, ended = Event(), Event()
+    unblock = asyncio.Event()
+    send_json = WebSocket.send_json
+
+    async def stall():
+        entered.set()
+        try:
+            await unblock.wait()
+        finally:
+            ended.set()
+
+    async def block_send(socket, data, *args, **kwargs):
+        if data.get("type") == "closed":
+            await stall()
+        else:
+            await send_json(socket, data, *args, **kwargs)
+
+    async def block_close(socket, *args, **kwargs):
+        await stall()
+
+    monkeypatch.setattr(routes, "_TERMINAL_CLOSE_SECONDS", 0.1)
+    monkeypatch.setattr(WebSocket, stalled_operation, block_send if stalled_operation == "send_json" else block_close)
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        assert socket.receive_bytes() == b"fixture snapshot"
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        subscriber = next(iter(hub.watchers.values()))
+        try:
+            client.portal.call(subscriber.close, pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert await current_writers(env) == [] and hub.watchers == {}
+            async with env.sessions() as db:
+                detach = await db.scalar(select(FactoryAuditEvent).where(
+                    FactoryAuditEvent.event_kind == "supervisor_terminal.detach",
+                ))
+            assert detach is not None
+            assert await asyncio.to_thread(ended.wait, 3)
+        finally:
+            client.portal.call(unblock.set)
 
 
 @pytest.mark.parametrize("case", ["wrong_purpose", "wrong_session", "expired", "replay", "origin", "revoked"])

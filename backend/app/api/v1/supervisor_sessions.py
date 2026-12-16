@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import uuid4
 
-from anyio import CancelScope
+from anyio import CancelScope, move_on_after
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
@@ -41,6 +41,7 @@ router = APIRouter()
 _terminal_tickets = TerminalTokenStore(digest_keys=True)
 _terminal_purposes: dict[str, SupervisorTerminalPurpose] = {"watch": "supervisor_watch", "type": "supervisor_type"}
 _terminal_connections: dict[str, "_TerminalConnection"] = {}
+_TERMINAL_CLOSE_SECONDS = 5
 
 
 class SupervisorSessionView(BaseModel):
@@ -168,8 +169,9 @@ async def terminal_ticket(
 
 async def _close_terminal(websocket: WebSocket, code: int, reason: str) -> None:
     try:
-        await websocket.send_json({"type": "closed", "code": code, "reason": reason})
-        await websocket.close(code=code, reason=reason)
+        with move_on_after(_TERMINAL_CLOSE_SECONDS):
+            await websocket.send_json({"type": "closed", "code": code, "reason": reason})
+            await websocket.close(code=code, reason=reason)
     except (WebSocketDisconnect, OSError, RuntimeError):
         pass  # The peer may have already disconnected.
 
@@ -365,9 +367,6 @@ class _TerminalConnection:
             _terminal_connections.pop(self.id, None)
             with CancelScope(shield=True):
                 try:
-                    if not self.peer_closed:
-                        await _close_terminal(self.socket, code, reason)
-                finally:
                     try:
                         if self.purpose == "type":
                             await self.release("revoked" if code == access_revocation.AUTHORITY_ENDED else "disconnect")
@@ -381,6 +380,9 @@ class _TerminalConnection:
                                     await writer.audit_detach(db, self.session, self.actor, user_id=self.principal.user_id,
                                                               duration_seconds=clock() - started, reason=reason)
                                     await db.commit()
+                finally:
+                    if not self.peer_closed:
+                        await _close_terminal(self.socket, code, reason)
 
 
 @router.websocket("/{session_id}/terminal")
