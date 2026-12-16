@@ -48,6 +48,7 @@ class TerminalGrant:
     target: str
     purpose: TerminalPurpose
     principal: TerminalPrincipal | None = None
+    supervisor_session_id: int | None = None
 
 
 class TerminalTokenStore:
