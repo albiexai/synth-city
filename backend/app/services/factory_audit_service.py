@@ -73,6 +73,8 @@ SAFE_VALUE_FIELDS = {
     # #1238: the facts of a merged pull request, as GitHub reports them, and how it is known to have merged.
     "additions", "deletions", "changed_files", "commit_count", "merged_by", "merged_by_type", "merge_path",
     "size_all_lines", "size_counted_lines", "size_excluded_lines", "size_filtered", "size_filter_reason",
+    # #2374: Supervisor terminal access and its writer reservation, never console contents.
+    "supervisor_session_id", "holder_kind", "user_id", "terminal_mode", "break_glass", "duration_seconds",
 }
 
 # C10: typed, named fields for event-time snapshots. Values are primitive
