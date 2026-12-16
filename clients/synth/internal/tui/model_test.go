@@ -371,12 +371,17 @@ func TestBoardShowsDeferredAndUnknownCategories(t *testing.T) {
 	later.Title, newer.Title, newer.RawCategory = "Moved to the next milestone", "Added by a newer controller", "later"
 	sendPage(m, epoch, later, newer)
 	view := render(m.screen(epoch))
-	for _, want := range []string{"1 deferred", "1 unknown", "deferred", "Moved to the next milestone"} {
+	for _, want := range []string{"1 Deferred", "1 unknown", "Deferred   Moved to the next milestone", "unknown    Added by a newer controller"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q:\n%s", want, view)
 		}
 	}
 	assertGolden(t, "board_deferred", view)
+	m.query.Category = "deferred"
+	if filtered := render(m.screen(epoch)); !strings.Contains(filtered, "Work · Deferred") {
+		t.Fatalf("the category filter does not name Deferred:\n%s", filtered)
+	}
+	m.query.Category = "all"
 	m.key("down", epoch)
 	m.key("enter", epoch)
 	reply(m, item, factory.Page{}, newer, nil, epoch)
@@ -387,7 +392,7 @@ func TestBoardShowsDeferredAndUnknownCategories(t *testing.T) {
 	m.key("up", epoch)
 	m.key("enter", epoch)
 	reply(m, item, factory.Page{}, later, nil, epoch)
-	if detail := render(m.screen(epoch)); strings.Contains(detail, "Category") {
-		t.Fatalf("a known category shows a raw line:\n%s", detail)
+	if detail := render(m.screen(epoch)); strings.Contains(detail, "Category") || !strings.Contains(detail, "State      Deferred") {
+		t.Fatalf("a known category shows a raw line, or the state is not Deferred:\n%s", detail)
 	}
 }

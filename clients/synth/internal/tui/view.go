@@ -140,7 +140,7 @@ func compose(s screen, p ink) frame {
 		parts := []string{p.apply(heading, strconv.Itoa(s.Total)+" total")}
 		for _, key := range factory.BoardCategories() {
 			if n, ok := s.Counts[key]; ok {
-				part := strconv.Itoa(n) + " " + key
+				part := strconv.Itoa(n) + " " + categoryLabel(key)
 				style := stateStyle(key)
 				if n == 0 {
 					style = quiet
@@ -296,7 +296,7 @@ func listRows(s screen, p ink, width, height int) []string {
 	}
 	label := "All work"
 	if c := plain(s.Category); c != "" && c != "all" {
-		label = "Work · " + c
+		label = "Work · " + categoryLabel(c)
 	}
 	order := s.Sort
 	if order == "" {
@@ -408,7 +408,7 @@ func listRows(s screen, p ink, width, height int) []string {
 		if s.Sort == "priority" && work.Priority != 0 {
 			priority = strconv.Itoa(work.Priority)
 		}
-		text := row(mark, workID(work.ID), issue, plain(work.Category), priority, plain(work.Title), !selected)
+		text := row(mark, workID(work.ID), issue, categoryLabel(plain(work.Category)), priority, plain(work.Title), !selected)
 		if selected && !s.Inspect {
 			text = p.selection(text, width)
 		}
@@ -488,7 +488,7 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	if work.PR > 0 {
 		add("PR", fmt.Sprintf("#%d %s", work.PR, pullURL(*work)), link)
 	}
-	add("State", work.Category, stateStyle(work.Category))
+	add("State", categoryLabel(work.Category), stateStyle(work.Category))
 	if work.RawCategory != "" {
 		add("Category", work.RawCategory, quiet) // what a newer controller sent
 	}
@@ -544,6 +544,15 @@ func maxDetailScroll(s screen) int {
 
 // Keep the shortcuts on one continuous surface, even where individual keys are bold.
 // Monochrome retains the group spacing and doesn't emit padding or style escapes.
+// categoryLabel is how the board names a category. Deferred is "Deferred", as the
+// issue asks. The other categories keep the wire name the board has always shown.
+func categoryLabel(category string) string {
+	if category == "deferred" {
+		return "Deferred"
+	}
+	return category
+}
+
 func commandBar(p ink, hints string, width int) string {
 	hints = clip(hints, width)
 	if !p {
