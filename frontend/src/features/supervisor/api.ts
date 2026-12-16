@@ -1,4 +1,4 @@
-import { apiClient } from '@/lib/api'
+import { apiClient, buildEndpoint } from '@/lib/api'
 import type { RestartMode, SupervisorLaunchRequest, SupervisorSession, SupervisorSessionDetail } from './types'
 
 const ROOT = 'supervisor-sessions'
@@ -23,4 +23,15 @@ export function stopSupervisor(id: number): Promise<SupervisorSession> {
 
 export function restartSupervisor(id: number, mode: RestartMode): Promise<SupervisorSession> {
   return apiClient<SupervisorSession>(`${ROOT}/${id}/restart`, post({ mode }))
+}
+
+export type SupervisorTerminalPurpose = 'watch' | 'type'
+
+export function fetchSupervisorTicket(id: number, purpose: SupervisorTerminalPurpose): Promise<{ token: string }> {
+  return apiClient(buildEndpoint(`${ROOT}/${id}/terminal-ticket`, { purpose }))
+}
+
+export function supervisorTerminalUrl(id: number, purpose: SupervisorTerminalPurpose = 'watch'): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}/api/v1/${buildEndpoint(`${ROOT}/${id}/terminal`, { purpose })}`
 }

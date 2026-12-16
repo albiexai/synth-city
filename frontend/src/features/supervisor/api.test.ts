@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getSupervisorSession, launchSupervisor, listSupervisorSessions, restartSupervisor, stopSupervisor } from './api'
+import { fetchSupervisorTicket, getSupervisorSession, launchSupervisor, listSupervisorSessions, restartSupervisor, stopSupervisor, supervisorTerminalUrl } from './api'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -32,4 +32,16 @@ it('sends each call to its route with the fields of the S4 schema', async () => 
     { method: 'POST', path: 'supervisor-sessions/5/stop', body: undefined },
     { method: 'POST', path: 'supervisor-sessions/5/restart', body: { mode: 'plain' } },
   ])
+})
+
+it('requests the selected purpose and uses the same purpose on the same-origin WebSocket', async () => {
+  const calls = serve()
+  await fetchSupervisorTicket(5, 'type')
+  expect(calls).toEqual([{ method: 'GET', path: 'supervisor-sessions/5/terminal-ticket', body: undefined }])
+  const request = new URL(String(vi.mocked(fetch).mock.calls[0]?.[0]), window.location.href)
+  expect(request.searchParams.get('purpose')).toBe('type')
+  const socket = new URL(supervisorTerminalUrl(5, 'type'))
+  expect(socket.host).toBe(window.location.host)
+  expect(socket.pathname).toBe('/api/v1/supervisor-sessions/5/terminal')
+  expect(socket.searchParams.get('purpose')).toBe('type')
 })
