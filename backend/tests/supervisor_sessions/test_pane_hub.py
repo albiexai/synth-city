@@ -11,14 +11,15 @@ import pwd
 import shlex
 import stat
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
 
 from app.models.database import SupervisorSession
+from app.services.installation import layout as installation_layout
 from app.services.installation.checks import layout_checks
-from app.services.installation.layout import InstallationLayout
+from app.services.installation.layout import InstallationLayout, LayoutResult
 from app.services.supervisor_sessions import pane_hub, reconcile, writer
 from tests.supervisor_sessions.test_launch import _launch, env as env
 from tests.supervisor_sessions.test_pane_tmux import FakePane, allows_write
@@ -41,14 +42,16 @@ class FakeProbe:
 
 
 class FakeTmux:
-    def __init__(self):
-        self.pane = FakePane()
+    def __init__(self, pane=FakePane()):
+        self.pane = pane
+        self.target = pane.pane_id
         self.piped = False
         self.calls = []
         self.output_pipe = None
         self.screen = b"fixture screen\n"
         self.attachments = 0
         self.refuse = False
+        self.exit_code = 0
 
     async def run(self, *args, stdin=None):
         self.calls.append((args, stdin))
@@ -58,25 +61,27 @@ class FakeTmux:
         if args[0] == "delete-buffer":
             assert args[1] == "-b" and stdin is None
             return 0, b""
-        assert args[:4] == ("if-shell", "-F", "-t", "%4")
+        assert args[:4] == ("if-shell", "-F", "-t", self.target)
         assert args[6] == "display-message -p S5_BOUND_PANE_REFUSED"
+        if self.exit_code:
+            return self.exit_code, b""
         if self.refuse or not allows_write(args[4], self.pane):
             return 0, b"S5_BOUND_PANE_REFUSED\n"
         cmd = shlex.split(args[5])
-        if cmd[:3] == ["pipe-pane", "-t", "%4"]:
+        if cmd[:3] == ["pipe-pane", "-t", self.target]:
             self.piped = False
             self.output_pipe = None
             if len(cmd) > 3:
-                assert cmd[3:8] == [";", "pipe-pane", "-O", "-t", "%4"]
+                assert cmd[3:8] == [";", "pipe-pane", "-O", "-t", self.target]
                 shell = shlex.split(cmd[8])
                 assert shell[:3] == ["exec", "/bin/cat", ">"]
                 self.output_pipe = Path(shell[3])
                 self.piped = True
                 self.attachments += 1
         elif cmd[0] == "capture-pane":
-            assert cmd == ["capture-pane", "-p", "-e", "-N", "-t", "%4"]
+            assert cmd == ["capture-pane", "-p", "-e", "-N", "-t", self.target]
             return 0, self.screen
-        elif cmd[:4] == ["display-message", "-p", "-t", "%4"]:
+        elif cmd[:4] == ["display-message", "-p", "-t", self.target]:
             result = {
                 "#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}": "0 1 2 1",
                 "#{pane_in_mode}": str(self.pane.pane_in_mode),
@@ -85,7 +90,7 @@ class FakeTmux:
             return 0, result.encode() + b"\n"
         else:
             assert cmd[0] in {"paste-buffer", "send-keys"}
-            assert cmd[cmd.index("-t") + 1] == "%4"
+            assert cmd[cmd.index("-t") + 1] == self.target
         return 0, b""
 
     def emit(self, data):
@@ -217,6 +222,41 @@ async def test_startup_removes_stale_directories_and_turns_off_matching_pipes(ha
     assert harness.tmux.calls[0][0][5] == "pipe-pane -t %4"
 
 
+async def test_supervisor_layout_lookups_are_pinned_to_tmp_path(tmp_path, isolated_supervisor_stream_layout):
+    assert reconcile.load_layout is isolated_supervisor_stream_layout
+    assert pane_hub.load_layout is isolated_supervisor_stream_layout
+    result = isolated_supervisor_stream_layout()
+    assert result.path.resolve().is_relative_to(tmp_path.resolve())
+    assert result.layout.supervisor_stream_dir.resolve().is_relative_to(tmp_path.resolve())
+
+
+async def test_supervisor_fixture_refuses_layout_with_state_outside_tmp_path(
+    tmp_path, layout, monkeypatch, isolated_supervisor_stream_layout,
+):
+    unrelated = layout.model_copy(update={"state_dir": tmp_path.parent / "other-test-state"})
+    monkeypatch.setattr(installation_layout, "load_layout", lambda path: LayoutResult(unrelated, "file", path, []))
+    with pytest.raises(pytest.fail.Exception, match="outside tmp_path"):
+        isolated_supervisor_stream_layout()
+
+
+async def test_reconciler_runs_stream_cleanup_at_startup(env, isolated_supervisor_stream_layout, monkeypatch):
+    record = await _launch(env)
+    probe = ReconcileProbe(record)
+    tmux = FakeTmux(FakePane(pane_id=record.pane_id, pane_pid=record.pane_pid))
+    tmux.piped = True
+    monkeypatch.setattr(reconcile, "PaneProbe", lambda: probe)
+    monkeypatch.setattr(pane_hub, "SupervisorTmux", lambda: tmux)
+    root = isolated_supervisor_stream_layout().layout.supervisor_stream_dir
+    root.mkdir(mode=0o700)
+    stale = root / "session-old"
+    stale.mkdir(mode=0o700)
+    os.mkfifo(stale / "output")
+    async with reconcile.reconcile_supervisor_sessions(env.sessions):
+        assert not stale.exists()
+        assert not tmux.piped
+        assert [args[5] for args, _ in tmux.calls] == [f"pipe-pane -t {record.pane_id}"]
+
+
 @pytest.mark.parametrize("kind", ["symlink", "regular", "wrong-owner"])
 async def test_open_refuses_bad_fifo_before_any_read(tmp_path, monkeypatch, kind):
     name = tmp_path / "output"
@@ -233,7 +273,7 @@ async def test_open_refuses_bad_fifo_before_any_read(tmp_path, monkeypatch, kind
         pane_hub._open_fifo(name)
 
 
-@pytest.mark.parametrize("mismatch", ["boot", "start", "id", "pid", "dead", "refusal"])
+@pytest.mark.parametrize("mismatch", ["boot", "start", "id", "pid", "dead", "refusal", "exit-code"])
 async def test_lost_identity_closes_every_subscriber_before_delivering_output(harness, mismatch):
     first = await harness.hub.subscribe("first")
     second = await harness.hub.subscribe("second")
@@ -243,6 +283,8 @@ async def test_lost_identity_closes_every_subscriber_before_delivering_output(ha
         setattr(harness.probe, mismatch, "changed")
     elif mismatch == "refusal":
         harness.tmux.refuse = True
+    elif mismatch == "exit-code":
+        harness.tmux.exit_code = 1
     else:
         field, value = {"id": ("pane_id", "%8"), "pid": ("pane_pid", 43), "dead": ("pane_dead", 1)}[mismatch]
         harness.tmux.pane = replace(harness.tmux.pane, **{field: value})
@@ -250,6 +292,19 @@ async def test_lost_identity_closes_every_subscriber_before_delivering_output(ha
     for watcher in (first, second):
         assert await receive(watcher) == {"type": "closed", "code": 4404, "reason": "supervisor_pane_gone"}
     harness.release.assert_awaited_once()
+
+
+@pytest.mark.parametrize("state", ["stopping", "lost"])
+async def test_nonrunning_record_cannot_bind_a_hub(harness, layout, monkeypatch, state):
+    record = harness.record
+    record.state = state
+    assert record.ended_at is None
+    with pytest.raises(pane_hub.PaneGone):
+        pane_hub.PaneHub(record, layout, tmux=harness.tmux, probe=harness.probe)
+    monkeypatch.setitem(pane_hub._hubs, record.id, harness.hub)
+    with pytest.raises(pane_hub.PaneGone):
+        pane_hub.get_pane_hub(record)
+    assert harness.tmux.calls == []
 
 
 async def test_overflow_resnapshots_only_the_slow_subscriber(harness, monkeypatch):
@@ -330,6 +385,27 @@ async def test_paste_discards_its_buffer_if_writer_is_lost_during_the_send(harne
     assert [args[0] for args, _ in harness.tmux.calls] == ["if-shell", "load-buffer", "delete-buffer"]
 
 
+async def test_process_change_during_paste_refuses_input_and_closes_the_hub(harness, reservation, monkeypatch):
+    watcher = await harness.hub.subscribe("watcher")
+    await receive(watcher)
+    run = harness.tmux.run
+
+    async def observe_process_change(*args, stdin=None):
+        result = await run(*args, stdin=stdin)
+        if args[0] == "load-buffer":
+            harness.probe.start = "replaced"
+        return result
+
+    monkeypatch.setattr(harness.tmux, "run", observe_process_change)
+    with pytest.raises(pane_hub.PaneGone):
+        await harness.hub.paste_text(reservation, "fixture", submit=True)
+    calls = [args for args, _ in harness.tmux.calls]
+    assert not any(args[0] == "if-shell" and args[5].startswith(("paste-buffer", "send-keys")) for args in calls)
+    assert calls[-1][0] == "delete-buffer"
+    assert await receive(watcher) == {"type": "closed", "code": 4404, "reason": "supervisor_pane_gone"}
+    harness.release.assert_awaited_once()
+
+
 async def test_reconciler_closes_a_lost_hub_after_releasing_writer(env, layout, monkeypatch):
     record = await _launch(env)
     probe = ReconcileProbe(record)
@@ -356,3 +432,30 @@ async def test_dedicated_layout_checks_controller_owned_stream_root(layout, monk
     assert (await layout_checks._work_root(ctx)).state == "fail"
     stream_root.chmod(0o2750)
     assert (await layout_checks._work_root(ctx)).state == "pass"
+
+
+@pytest.mark.parametrize("field", ["st_mode", "st_uid", "st_gid"])
+async def test_existing_stream_root_requires_each_layout_property(layout, monkeypatch, field):
+    layout = layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
+    layout.work_root.chmod(0o2750)
+    root = layout.supervisor_stream_dir
+    root.mkdir(mode=0o750)
+    root.chmod(0o2750)
+    lstat = Path.lstat
+
+    def fixture_lstat(path):
+        info = lstat(path)
+        if path != root:
+            return info
+        values = {name: getattr(info, name) for name in ("st_mode", "st_uid", "st_gid")}
+        values[field] = (stat.S_IFDIR | 0o2770) if field == "st_mode" else values[field] + 1
+        return SimpleNamespace(**values)
+
+    monkeypatch.setattr(Path, "lstat", fixture_lstat)
+    mkdtemp = Mock(side_effect=AssertionError("Untrusted stream root was used"))
+    monkeypatch.setattr(pane_hub.tempfile, "mkdtemp", mkdtemp)
+    with pytest.raises(OSError, match="permissions"):
+        pane_hub._Stream.open(layout, 17)
+    mkdtemp.assert_not_called()
+    ctx = SimpleNamespace(layout=SimpleNamespace(layout=layout))
+    assert (await layout_checks._work_root(ctx)).state == "fail"
