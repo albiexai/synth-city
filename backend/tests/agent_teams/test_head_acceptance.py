@@ -138,6 +138,27 @@ async def test_exact_head_reviews_coexist_and_replay_within_their_kind(db, monke
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("security_last", [True, False], ids=["security-last", "general-last"])
+async def test_latest_head_verdict_governs_auto_merge_across_review_kinds(db, monkeypatch, security_last):
+    case = await make_case(db, monkeypatch)
+    general = ("general", "accepted")
+    security = ("security", "changes_required")
+    for kind, verdict in ((general, security) if security_last else (security, general)):
+        await case.record(HEAD_A, verdict=verdict, review_kind=kind)
+
+    active_kinds = await db.scalars(select(GithubHeadReview.review_kind).where(
+        GithubHeadReview.work_item_id == case.item.id, GithubHeadReview.head_sha == HEAD_A,
+        GithubHeadReview.status == "active",
+    ))
+    assert set(active_kinds) == {"general", "security"}
+    expected_note = f"Reviewer requires changes at head {HEAD_A[:7]}." if security_last else None
+    assert await acceptance.gate_note(db, case.scope, case.item, HEAD_A) == expected_note
+    await case.tick()
+    assert case.client.merge_calls == (0 if security_last else 1)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_blocking_head_review_keeps_its_causes_and_links_the_confirmed_correction(db, monkeypatch):
     from app.models.schemas import GithubHeadReviewResponse, GithubReviewCorrection
     from app.services.github_review_causes import blocking_reviews

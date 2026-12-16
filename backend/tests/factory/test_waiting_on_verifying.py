@@ -501,6 +501,27 @@ async def test_work_views_list_only_the_active_review_facts_of_the_current_head(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("security_last", [True, False], ids=["security-last", "general-last"])
+async def test_work_waiting_uses_the_latest_verdict_across_review_kinds(factory_client, factory_store, security_last):
+    async with factory_store.maker() as db:
+        world = await _world(factory_store, db)
+        world.watch.observed_at = projection.utc_now().replace(tzinfo=None)
+        general = _review(world)
+        security = _review(world, "changes_required", member=world.v2.member.id, kind="security")
+        db.add_all((general, security) if security_last else (security, general))
+        item_id = world.item.id
+        await db.commit()
+
+    response = await factory_client.get(f"/api/v1/factory/work-items/{item_id}")
+    assert response.status_code == 200
+    work = response.json()["work_item"]
+    assert len(work["review_facts"]) == 2
+    assert {fact["review_kind"] for fact in work["review_facts"]} == {"general", "security"}
+    expected = ("owner", "changes_requested") if security_last else ("unknown", "acceptance_recorded")
+    assert (work["waiting"]["actor"], work["waiting"]["reason_code"]) == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("checks", [
     [GREEN[0], {**GREEN[1], "result": ["success"]}], {"backend": "success"}, "success", [GREEN[0], {"name": ["e2e"], "app_slug": 1, "result": None}],
 ], ids=["a result that is an array", "checks that are an object", "checks that are a string", "a row with values of the wrong types"])
