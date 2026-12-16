@@ -274,7 +274,7 @@ func overviewLines(o *overviewPanel, now time.Time, p ink, w int) (lines []strin
 			lines = append(lines, p.apply(focus, clip(label, w)))
 			return
 		}
-		lines = append(lines, p.apply(stateStyle(category), clip(label, w)))
+		lines = append(lines, p.apply(categoryStyle(category), clip(label, w)))
 	}
 	add(heading, "Needs you")
 	for i := 0; i < 2; i++ {

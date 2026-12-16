@@ -2,8 +2,10 @@ package tui
 
 import (
 	"image/color"
+	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // Leave the canvas and body text to the terminal. The selected row reverses
@@ -11,9 +13,16 @@ import (
 // The styles hold the light or the dark value of each tone, by darkBackground.
 var (
 	accent, heading, quiet, alert, danger, review lipgloss.Style
-	ready, link, changes, rail, command, keycap   lipgloss.Style
+	ready, link, changes, rail, command           lipgloss.Style
 	focus                                         lipgloss.Style
+	// Keys and their descriptions, labels, and three heading levels (screen
+	// title, section heading, item name). A key never shares its description's style.
+	keyStyle, descStyle, labelStyle     lipgloss.Style
+	titleStyle, sectionStyle, itemStyle lipgloss.Style
 )
+
+// barBackground is the footer bar's background; keys and descriptions sit on it.
+var barBackground color.Color
 
 // darkBackground is whether the terminal canvas is dark. Until the terminal
 // answers the background query, the board assumes it is.
@@ -34,9 +43,15 @@ func setBackground(dark bool) {
 	link = tone("#81296D", "#F5ABEB")
 	changes = tone("#884622", "#F3B38D")
 	rail = tone("#457582", "#557F90")
-	command = tone("#353568", "#D5DCFF").Background(lightDark("#E8E9FA", "#272C49"))
-	keycap = command.Bold(true)
+	barBackground = lightDark("#E8E9FA", "#272C49")
+	command = tone("#353568", "#D5DCFF").Background(barBackground)
 	focus = accent.Reverse(true)
+	keyStyle = accent
+	descStyle = quiet.Bold(false)
+	labelStyle = quiet
+	titleStyle = accent
+	sectionStyle = heading
+	itemStyle = lipgloss.NewStyle().Bold(true)
 }
 
 func lightDark(light, dark string) color.Color {
@@ -47,7 +62,77 @@ func tone(light, dark string) lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(lightDark(light, dark))
 }
 
-func stateStyle(category string) lipgloss.Style {
+// meaning is what a state asks of the reader. One mapping, shared by every screen.
+type meaning int
+
+const (
+	meaningAction  meaning = iota // needs action: late, overdue, stalled, stale, not bound
+	meaningFailed                 // failed or refused
+	meaningHealthy                // healthy or done
+	meaningRunning                // running
+	meaningReview                 // in review
+)
+
+// stateStyle is the tone of a meaning. The words stay, so colour never carries the meaning alone.
+func stateStyle(m meaning) lipgloss.Style {
+	switch m {
+	case meaningAction:
+		return alert
+	case meaningFailed:
+		return danger
+	case meaningHealthy:
+		return ready
+	case meaningRunning:
+		return accent
+	default:
+		return review
+	}
+}
+
+// labelWidth is the label column of a field: the label, then at least one space.
+const labelWidth = 12
+
+// field is one labelled line of a screen: a quiet label in a fixed column, no
+// colon, and the value in its tone. A long value wraps with a hanging indent at
+// the label column. Below 30 columns, the label and value share one line.
+func field(p ink, label, value string, tone lipgloss.Style, width int) []string {
+	value = plain(value)
+	if value == "" || width < 1 {
+		return nil
+	}
+	var out []string
+	switch {
+	case label == "":
+		for line := range strings.SplitSeq(ansi.Wrap(value, width, ""), "\n") {
+			out = append(out, p.apply(tone, clip(line, width)))
+		}
+	case width < 30:
+		text := label + " " + value
+		for i, line := range strings.Split(ansi.Wrap(text, width, ""), "\n") {
+			if rest, ok := strings.CutPrefix(line, label+" "); ok && i == 0 {
+				out = append(out, p.apply(labelStyle, label+" ")+p.apply(tone, rest))
+			} else {
+				out = append(out, p.apply(tone, line))
+			}
+		}
+	default:
+		label = clip(label, labelWidth-1)
+		prefix := pad(label, labelWidth)
+		for _, line := range strings.Split(ansi.Wrap(value, width-labelWidth, ""), "\n") {
+			out = append(out, p.apply(labelStyle, prefix)+p.apply(tone, clip(line, width-labelWidth)))
+			prefix = strings.Repeat(" ", labelWidth)
+		}
+	}
+	return out
+}
+
+// bar is the one progress bar: a ready fill and a quiet rest. Callers pass scope > 0.
+func bar(p ink, done, scope, cells int) string {
+	filled := min(cells, max(0, done*cells/scope))
+	return p.apply(ready, strings.Repeat("█", filled)) + p.apply(quiet, strings.Repeat("░", cells-filled))
+}
+
+func categoryStyle(category string) lipgloss.Style {
 	switch category {
 	case "attention":
 		return alert

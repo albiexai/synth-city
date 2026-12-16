@@ -392,7 +392,7 @@ func TestBoardShowsDeferredAndUnknownCategories(t *testing.T) {
 	m.key("up", epoch)
 	m.key("enter", epoch)
 	reply(m, item, factory.Page{}, later, nil, epoch)
-	if detail := render(m.screen(epoch)); strings.Contains(detail, "Category") || !strings.Contains(detail, "State      Deferred") {
+	if detail := render(m.screen(epoch)); strings.Contains(detail, "Category") || !strings.Contains(detail, "State       Deferred") {
 		t.Fatalf("a known category shows a raw line, or the state is not Deferred:\n%s", detail)
 	}
 }
