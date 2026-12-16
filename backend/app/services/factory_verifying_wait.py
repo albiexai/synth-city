@@ -241,7 +241,7 @@ async def load_verifying_facts(db, rows, now: datetime, *, head_reviews=None) ->
                                 *(r.reviewer_member_id for r in head_reviews.get(item.id, ())),
                                 *(r.reviewer_member_id for r in revision_rows.get(item.id, ())))
                   if value is not None}
-    members, latest, candidates = {}, {}, defaultdict(list)
+    members, latest, candidates, team_rows = {}, {}, defaultdict(list), defaultdict(int)
     if member_ids or preset_ids:
         for row in (await db.execute(select(MailTeamMember.id, MailTeamMember.team_preset_id, AgentTeamSlot.id.label("slot_id"),
                 AgentTeamSlot.preset_id, AgentTeamSlot.enabled, AgentTeamSlot.role, AgentTeamSlot.display_name)
@@ -251,10 +251,12 @@ async def load_verifying_facts(db, rows, now: datetime, *, head_reviews=None) ->
             if row.team_preset_id in preset_ids:
                 candidates[row.team_preset_id].append(row.id)
         slot_ids = {row.slot_id for row in members.values()}
-        for row in (await db.execute(select(MailTeamMember.team_slot_id, MailTeamMember.id, MailTeamMember.updated_at)
+        for row in (await db.execute(select(MailTeamMember.team_slot_id, MailTeamMember.id, MailTeamMember.updated_at,
+                                            MailTeamMember.team_preset_id)
                 .where(MailTeamMember.team_slot_id.in_(slot_ids)))).all() if slot_ids else ():
             if row.team_slot_id not in latest or (row.updated_at, row.id) > latest[row.team_slot_id][0]:
                 latest[row.team_slot_id] = ((row.updated_at, row.id), row.id)
+            team_rows[(row.team_slot_id, row.team_preset_id)] += 1
 
     def eligible(member_id, item, scope, team) -> bool:
         """The acceptance gate's rule for a verifier (github_head_acceptance_service.current_reviewer)."""
@@ -263,6 +265,12 @@ async def load_verifying_facts(db, rows, now: datetime, *, head_reviews=None) ->
         return bool(member is not None and member.team_preset_id == scope.preset_id and member.preset_id == scope.preset_id
                     and member.enabled and _role(member.role) in roles and member.slot_id != item.owner_slot_id
                     and member.slot_id != team.leader_slot_id and latest.get(member.slot_id, (None, None))[1] == member_id)
+
+    def bindable(member_id, item, scope, team) -> bool:
+        """#2153: the check watch can bind this reviewer (GithubCiWatchService._member): one member row in the slot."""
+        member = members.get(member_id)
+        return (eligible(member_id, item, scope, team) and member is not None
+                and team_rows.get((member.slot_id, scope.preset_id)) == 1)
 
     def head_reading(item, scope, team, head) -> str:
         mine = [r for r in head_reviews.get(item.id, ()) if r.dispatch_nonce == item.dispatch_nonce and r.pr_number == item.pr_number]
@@ -298,13 +306,15 @@ async def load_verifying_facts(db, rows, now: datetime, *, head_reviews=None) ->
             elif r.review_status == "active" and r.review_verdict == "changes_required" and r.rev_status == "submitted":
                 # Only the reviewer the watch binds can dispose of it; any other reviewer's negative is not the owner's step.
                 # #2153: the row matches the current head and policy, so a reassignment is a real route. The author can
-                # withdraw once the watch binds them again, or an eligible replacement's own review supersedes it.
+                # withdraw once the watch binds them again, or an eligible replacement's own review supersedes it. Both
+                # routes need a reviewer the watch can bind; an ambiguous slot keeps the neutral reading.
                 if bound is not None and r.reviewer_member_id == bound and eligible(bound, item, scope, team):
                     readings.add("negative")
-                elif eligible(r.reviewer_member_id, item, scope, team):
+                elif bindable(r.reviewer_member_id, item, scope, team):
                     readings.add("reviewer_changed")
-                elif any(eligible(member_id, item, scope, team) for member_id in candidates.get(scope.preset_id, ())
-                         if member_id != r.reviewer_member_id):
+                elif not eligible(r.reviewer_member_id, item, scope, team) and any(
+                        bindable(member_id, item, scope, team) for member_id in candidates.get(scope.preset_id, ())
+                        if member_id != r.reviewer_member_id):
                     readings.add("replaceable")
                 else:
                     readings.add("unclear")

@@ -6,9 +6,11 @@ supersedes every active review of the revision (record_revision_review). A chang
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 import pytest
 
-from app.models.database import GithubRequiredCheckWatch
+from app.models.database import GithubRequiredCheckWatch, MailTeamMember
 from app.services.factory_verifying_wait import SUMMARIES, explain_verifying, load_verifying_facts
 from tests.factory.test_waiting_on_verifying import GREEN, NEGATIVE, NOW, _disable, _revise, _set, _world
 
@@ -56,6 +58,30 @@ async def _unchanged(db, w):
     return None
 
 
+def _second_row(w, verifier, *, newer):
+    """Another Mail member row in the verifier's slot. The check watch binds no member of such a slot."""
+    return MailTeamMember(identity_key=f"second-{verifier.slot.id}", repo_id="fixture", repo_name="shared", repo_path="/x",
+                          display_name="Second", participant_kind="team_slot", team_preset_id=w.team.id,
+                          team_slot_id=verifier.slot.id,
+                          updated_at=datetime.utcnow() + (timedelta(days=1) if newer else -timedelta(days=1)))
+
+
+async def _author_disabled_replacement_slot_ambiguous(db, w):
+    _disable(w)
+    db.add(_second_row(w, w.v2, newer=False))
+
+
+async def _assignment_changed_author_slot_ambiguous(db, w):
+    # The author is still the slot's newest member, so the newest-row rule alone would call them restorable.
+    _set(w.watch, reviewer_member_id=w.v2.member.id)
+    db.add(_second_row(w, w.v1, newer=False))
+
+
+async def _author_disabled_replacement_unambiguous(db, w):
+    _disable(w)
+    db.add(_second_row(w, w.v1, newer=False))  # an ambiguous author slot does not hide a bindable replacement
+
+
 CASES = [
     ("assignment only: the Leader restores the reviewer", _assignment_changed,
      ("leader", "negative_review_reviewer_changed")),
@@ -65,6 +91,12 @@ CASES = [
     ("a disabled author with no eligible replacement stays neutral", _author_and_replacement_disabled,
      ("unknown", "review_state_unclear")),
     ("the bound reviewer's own negative is still the owner's", _unchanged, ("owner", "changes_requested")),
+    ("a replacement whose slot has two member rows cannot be bound", _author_disabled_replacement_slot_ambiguous,
+     ("unknown", "review_state_unclear")),
+    ("an author whose slot has two member rows cannot be restored", _assignment_changed_author_slot_ambiguous,
+     ("unknown", "review_state_unclear")),
+    ("a single-member replacement is still named", _author_disabled_replacement_unambiguous,
+     ("leader", "negative_review_replacement_available")),
 ]
 
 
