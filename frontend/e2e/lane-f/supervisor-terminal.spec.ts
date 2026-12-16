@@ -34,6 +34,7 @@ for (const width of [1440, 390]) {
       await page.route('**/api/v1/supervisor-sessions/21', (route) => route.fulfill({ json: {
         ...supervisor, state, waiting_input: waiting ? { reason: 'needs_reply', since: '2026-12-16T08:17:00Z' } : null,
       } }))
+      await page.route('**/api/v1/supervisor-sessions/21/attachments', (route) => route.fulfill({ json: { attachments: [] } }))
       await page.route('**/api/v1/supervisor-sessions/21/terminal-ticket?purpose=type', (route) =>
         route.fulfill({ json: { token: 'synthetic-supervisor-terminal-ticket' } }))
       await page.routeWebSocket('**/api/v1/supervisor-sessions/21/terminal?purpose=type', (route) => {
@@ -94,6 +95,122 @@ for (const width of [1440, 390]) {
       await expect(page.getByText('The pane was lost; launch again.')).toBeVisible()
       await expect(terminal).toHaveCount(0)
       await capture('lost')
+    })
+
+    test(`@active Supervisor screenshots and admin ownership at ${width}px in ${theme}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 960 })
+      await useTheme(page, theme)
+      await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-s6d-browser-session'))
+      const ownerSession = { ...supervisor, state: 'running' }
+      const otherSession = { ...ownerSession, id: 22, owner_user_id: 2, preset_id: 6, my_role: 'watch' }
+      const attachment = { id: 8, original_filename: 'release-board.png' }
+      const connectionId = 'a'.repeat(64)
+      let screenshots: typeof attachment[] = []
+      let admin = false
+      let assigned = false
+      const ticketPurposes: (string | null)[] = []
+
+      await page.route('**/api/v1/auth/status', (route) =>
+        route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
+      await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
+        user_id: 1, github_login: 'fixture-director', display_name: 'Mina Patel', role: admin ? 'admin' : 'member',
+        is_bootstrap: false, credential: 'session', directed_preset_ids: [5],
+      } }))
+      await page.route('**/api/v1/agent-teams/presets', (route) =>
+        route.fulfill({ json: { presets: [{ id: 5, name: 'Release' }, { id: 6, name: 'Clients' }] } }))
+      await page.route('**/api/v1/supervisor-sessions', (route) =>
+        route.fulfill({ json: admin ? [ownerSession, otherSession] : [ownerSession] }))
+      await page.route(/\/api\/v1\/supervisor-sessions\/2[12]$/, (route) =>
+        route.fulfill({ json: {
+          ...(route.request().url().endsWith('/22') ? otherSession : ownerSession), waiting_input: null,
+        } }))
+      await page.route('**/supervisor-sessions/*/terminal-ticket?purpose=*', (route) => {
+        const purpose = new URL(route.request().url()).searchParams.get('purpose')
+        ticketPurposes.push(purpose)
+        return route.fulfill({ json: { token: 'synthetic-s6d-terminal', ...(purpose === 'type' ? { connection_id: connectionId } : {}) } })
+      })
+      await page.routeWebSocket('**/supervisor-sessions/*/terminal?purpose=*', (route) => {
+        route.send(transcript)
+        route.onMessage((data) => {
+          if (typeof data !== 'string' || !data.startsWith('{')) return
+          const message = JSON.parse(data)
+          if (message.type === 'mode') route.send(JSON.stringify({ type: 'mode', readOnly: message.readOnly }))
+        })
+      })
+      await page.route('**/supervisor-sessions/21/attachments', (route) => {
+        if (route.request().method() === 'GET') return route.fulfill({ json: { attachments: screenshots } })
+        expect(route.request().headers()['content-type']).toMatch(/^multipart\/form-data; boundary=/)
+        screenshots = [attachment]
+        return route.fulfill({ json: attachment })
+      })
+      await page.route('**/supervisor-sessions/21/attachments/8/paste', (route) => {
+        expect(route.request().postDataJSON()).toEqual({ connection_id: connectionId, submit: true })
+        return route.fulfill({ json: { pasted: true, submitted: true } })
+      })
+      await page.route('**/supervisor-sessions/21/attachments/8', (route) => {
+        expect(route.request().method()).toBe('DELETE')
+        screenshots = []
+        return route.fulfill({ json: { deleted: true } })
+      })
+      await page.route('**/api/v1/users', (route) => route.fulfill({ json: [
+        { id: 1, display_name: 'Mina Patel' }, { id: 2, display_name: 'Kai Chen' },
+      ] }))
+      await page.route('**/external/agent-mail/actors/unowned-supervisors', (route) =>
+        route.fulfill({ json: assigned ? [] : [{ id: 34, display_name: 'Release helper', last_used_at: '2026-12-16T07:42:00Z' }] }))
+      await page.route('**/external/agent-mail/actors/34/owner', (route) => {
+        expect(route.request().method()).toBe('PUT')
+        expect(route.request().postDataJSON()).toEqual({ user_id: 2 })
+        assigned = true
+        return route.fulfill({ status: 204 })
+      })
+
+      async function capture(name: string) {
+        await expect.poll(() => page.evaluate(() =>
+          document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true)
+        const path = testInfo.outputPath(`supervisor-${name}-${theme}-${width}.png`)
+        await page.screenshot({ path, fullPage: true, animations: 'disabled', caret: 'hide' })
+      }
+
+      await page.goto('/supervisor')
+      const terminal = page.getByRole('region', { name: 'Supervisor terminal' })
+      const pasteButton = terminal.getByRole('button', { name: 'Paste screenshot' })
+      const card = page.getByRole('region', { name: 'Screenshots' })
+      await expect(card.getByText('No screenshots attached.')).toBeVisible()
+      await expect(pasteButton).toBeDisabled()
+      await card.getByLabel('Add an image').setInputFiles({
+        name: attachment.original_filename, mimeType: 'image/png',
+        buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==', 'base64'),
+      })
+      await expect(card.getByText(attachment.original_filename)).toBeVisible()
+      await terminal.getByRole('button', { name: 'Type', exact: true }).click()
+      await expect(pasteButton).toBeEnabled()
+      await card.scrollIntoViewIfNeeded()
+      await capture('screenshots')
+      await pasteButton.click()
+      const dialog = page.getByRole('dialog', { name: 'Paste screenshot' })
+      await dialog.getByRole('button', { name: 'Paste and submit' }).click()
+      await expect(dialog).toHaveCount(0)
+      await card.getByRole('button', { name: 'Delete release-board.png' }).click()
+      await expect(card.getByText('No screenshots attached.')).toBeVisible()
+
+      admin = true
+      await page.reload()
+      const inventory = page.getByRole('region', { name: 'Every Supervisor' })
+      await expect(inventory.getByText(/Kai Chen/)).toBeVisible()
+      expect(ticketPurposes).toEqual(['type'])
+      await inventory.getByRole('button', { name: 'Watch Clients Supervisor' }).click()
+      await expect(terminal.getByText('Watch only', { exact: true })).toBeVisible()
+      await expect(terminal.getByText('Connected', { exact: true })).toBeVisible()
+      await expect(card).toHaveCount(0)
+      expect(ticketPurposes).toEqual(['type', 'watch'])
+      const unowned = page.getByRole('region', { name: 'Supervisors with no owner' })
+      await terminal.getByText('Watch only', { exact: true }).scrollIntoViewIfNeeded()
+      await capture('admin')
+      await unowned.getByRole('combobox', { name: 'Owner for Release helper' }).selectOption('2')
+      await unowned.scrollIntoViewIfNeeded()
+      await capture('unowned')
+      await unowned.getByRole('button', { name: 'Assign' }).click()
+      await expect(unowned.getByText('Every Supervisor has an owner.')).toBeVisible()
     })
   }
 }

@@ -4,12 +4,15 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from '@/components/ui/button'
 import { usePermissions } from '@/features/auth/usePermissions'
 import { useObservation } from '@/features/factory/reads'
+import { UserAvatar } from '@/features/users/AccountPreview'
+import type { FactoryUser } from '@/features/users/api'
 import type { AgentTeamPresetListResponse } from '@/types/agentTeams'
 import { launchSupervisor, restartSupervisor, stopSupervisor } from './api'
 import { errorCode, SUPERVISOR_ERRORS, supervisorErrorText, type ErrorText } from './errors'
 import { LaunchDialog } from './LaunchDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
 import { SupervisorTerminal } from './SupervisorTerminal'
+import { UnownedSupervisors } from './UnownedSupervisors'
 import { providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
 import { useSupervisorSessions } from './useSupervisorSessions'
 
@@ -34,11 +37,15 @@ export function SupervisorPage() {
   const permissions = usePermissions()
   const signinOff = permissions.mode === 'signin_off'
   const session = permissions.mode === 'session'
-  const { own, watchable, waiting, loaded, error, refresh } = useSupervisorSessions(session)
+  const isAdmin = session && permissions.role === 'admin'
+  const { own, watchable, rows, waiting, loaded, error, refresh } = useSupervisorSessions(session)
   const [watchId, setWatchId] = useState<number | null>(null)
-  const watched = watchable.find((row) => row.id === watchId && row.state === 'running')
+  const [personalTerminal, setPersonalTerminal] = useState(false)
+  const visible = isAdmin ? rows.filter((row) => row.state === 'running') : watchable
+  const watched = visible.find((row) => row.id === watchId && row.state === 'running')
   const watchedDetail = useObservation<SupervisorSessionDetail>(session && watched ? `supervisor-sessions/${watched.id}` : null)
   const presets = useObservation<AgentTeamPresetListResponse>(session ? 'agent-teams/presets' : null)
+  const users = useObservation<FactoryUser[]>(isAdmin ? 'users' : null, false)
   const [dialog, setDialog] = useState(false)
   const [external, setExternal] = useState<SupervisorLaunchRequest | null>(null)
   const [notice, setNotice] = useState<ErrorText | null>(null)
@@ -49,6 +56,7 @@ export function SupervisorPage() {
   const inFlight = useRef(false)
 
   const teamNames = useMemo(() => new Map((presets.data?.presets ?? []).map((team) => [team.id, team.name])), [presets.data])
+  const ownerNames = useMemo(() => new Map((users.data ?? []).map((user) => [user.id, user.display_name || user.github_login])), [users.data])
   const directed = (presets.data?.presets ?? []).filter((team) => permissions.canAct('team_director', team.id))
 
   async function guarded<T>(work: () => Promise<T>): Promise<T | undefined> {
@@ -118,12 +126,15 @@ export function SupervisorPage() {
     <section className="space-y-4">
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold">Supervisor</h1>
-        <p className="max-w-prose text-muted-foreground">{LEDE}</p>
+        <p className="max-w-prose text-muted-foreground">{isAdmin
+          ? 'As an admin you can watch every Supervisor on this factory. Only each owner can type.'
+          : LEDE}</p>
       </header>
       {notice && <Refusal text={notice} action={resumeRefused && own?.my_role === 'type' && (
         <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => lifecycle?.restart('plain')}>Start fresh</Button>
       )} />}
       {error !== null && <Refusal text={supervisorErrorText(error)} />}
+      {isAdmin && users.error && <Refusal text={supervisorErrorText(users.error)} />}
       {!loaded ? <p className="text-muted-foreground">Reading your Supervisor…</p> : own === null ? (
         <section aria-label="No Supervisor yet" className="flex flex-col items-start gap-3 rounded-lg border bg-card p-6">
           <h2 className="text-lg font-semibold">You have no Supervisor yet</h2>
@@ -135,34 +146,59 @@ export function SupervisorPage() {
       ) : (
         <SupervisorStatusCard session={own} teamName={teamNames.get(own.preset_id) ?? null} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle} />
       )}
-      {!watched && own?.state === 'running' && <SupervisorTerminal key={own.id} session={own} waiting={waiting} />}
+      {isAdmin && !personalTerminal && own?.state === 'running' && (
+        <Button type="button" size="sm" variant="outline" onClick={() => {
+          setWatchId(null)
+          setPersonalTerminal(true)
+        }}>Open your terminal</Button>
+      )}
+      {!watched && own?.state === 'running' && (!isAdmin || personalTerminal) &&
+        <SupervisorTerminal key={own.id} session={own} waiting={waiting} />}
       {own !== null && (own.state === 'lost' || own.state === 'failed') && (
         <Button type="button" variant="outline" disabled={busy} onClick={() => setDialog(true)}>Launch with other settings</Button>
       )}
-      {watchable.length > 0 && (
-        <section aria-label="Supervisors you can watch" className="rounded-lg border bg-card">
+      {(isAdmin || visible.length > 0) && (
+        <section aria-label={isAdmin ? 'Every Supervisor' : 'Supervisors you can watch'} className="rounded-lg border bg-card">
           <div className="flex flex-wrap items-baseline justify-between gap-2 px-4 pb-2 pt-3.5">
-            <h2 className="text-base font-semibold">Supervisors you can watch</h2>
-            <span className="text-sm text-muted-foreground">You direct every team they serve.</span>
+            <h2 className="text-base font-semibold">{isAdmin ? 'Every Supervisor' : 'Supervisors you can watch'}</h2>
+            <span className="text-sm text-muted-foreground">{isAdmin ? 'Watch only' : 'You direct every team they serve.'}</span>
           </div>
+          {isAdmin && loaded && visible.length === 0 && <p className="px-4 pb-3 text-sm text-muted-foreground">No Supervisors are running.</p>}
           <ul>
-            {watchable.map((row) => (
+            {visible.map((row) => (
               <li key={row.id} className="flex flex-wrap items-center gap-x-3.5 gap-y-2 border-t px-4 py-3">
+                {isAdmin && ownerNames.has(row.owner_user_id) &&
+                  <UserAvatar name={ownerNames.get(row.owner_user_id) ?? ''} src={null} />}
                 <div className="min-w-0 flex-1 basis-56">
                   <p className="font-semibold">{nameOf(row)}</p>
-                  <p className="text-sm text-muted-foreground">{providerLabel(row.provider)} · serves {teamNames.get(row.preset_id) ?? 'a team'}</p>
+                  <p className="break-words text-sm text-muted-foreground">
+                    {isAdmin && `${ownerNames.get(row.owner_user_id) ?? (users.data ? 'Owner unavailable' : 'Reading owner…')} · `}
+                    {providerLabel(row.provider)} · serves {teamNames.get(row.preset_id) ?? 'a team'}
+                  </p>
                 </div>
                 <StateBadge session={row} waiting={false} />
                 {row.state === 'running' && (
                   <Button type="button" variant="outline" size="sm" aria-pressed={watched?.id === row.id}
-                    onClick={() => setWatchId(watched?.id === row.id ? null : row.id)}><Eye />Watch</Button>
+                    aria-label={isAdmin ? `Watch ${nameOf(row)}` : undefined}
+                    onClick={() => {
+                      setPersonalTerminal(false)
+                      setWatchId(watched?.id === row.id ? null : row.id)
+                    }}><Eye />Watch</Button>
                 )}
               </li>
             ))}
           </ul>
         </section>
       )}
-      {watched && <SupervisorTerminal key={watched.id} session={watched} waiting={watchedDetail.data?.id === watched.id && watchedDetail.data.waiting_input != null} />}
+      {watched && <>
+        <p className="text-sm font-medium text-muted-foreground">
+          Watching {nameOf(watched)}
+          {isAdmin && ownerNames.has(watched.owner_user_id) && ` (${ownerNames.get(watched.owner_user_id)})`}
+        </p>
+        <SupervisorTerminal key={watched.id} session={{ ...watched, my_role: 'watch' }}
+          waiting={watchedDetail.data?.id === watched.id && watchedDetail.data.waiting_input != null} />
+      </>}
+      {isAdmin && <UnownedSupervisors users={users.data ?? []} onAssigned={refresh} />}
       {dialog && <LaunchDialog teams={directed} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(false)} />}
       <AlertDialog open={external !== null}>
         <AlertDialogContent>
