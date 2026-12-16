@@ -57,6 +57,12 @@ async def env(tmp_path_factory, tmp_path):
             tmux_session=f"synth-supervisor-{actor.id}-1", pane_id="%7", pane_pid=4242, pane_proc_start="1234",
             boot_id="boot",
         ))
+        second = await external_agent_mail_service.stage_owned_actor(db, owner_user_id=1)
+        db.add(SupervisorSession(
+            id=2, actor_id=second.id, owner_user_id=1, preset_id=1, scope_id=1, provider="codex-cli", state="running",
+            tmux_session=f"synth-supervisor-{second.id}-2", pane_id="%8", pane_pid=4343, pane_proc_start="5678",
+            boot_id="boot",
+        ))
         await db.commit()
     sent: list[bytes] = []
 
@@ -67,9 +73,10 @@ async def env(tmp_path_factory, tmp_path):
     await engine.dispose()
 
 
-async def take(env, ref, *, kind="terminal", at=T0):
+async def take(env, ref, *, kind="terminal", at=T0, session_id=1):
     async with env.sessions() as db:
-        return await writer.acquire(db, session_id=1, holder_kind=kind, holder_ref=ref, user_id=1, now=at, actor=ACTOR)
+        return await writer.acquire(db, session_id=session_id, holder_kind=kind, holder_ref=ref, user_id=1, now=at,
+                                    actor=ACTOR)
 
 
 async def write(env, acquired, data, *, at, ref=None):
@@ -123,6 +130,42 @@ async def test_another_holder_cannot_release_the_writer(env):
         await writer.release(db, first.reservation.id, holder_ref="tab-b", reason="detach", now=T0, actor=ACTOR)
     await write(env, first, b"still mine", at=T0 + timedelta(seconds=1))
     assert env.sent == [b"still mine"] and await rows(env) == {"tab-a": (True, None)}
+
+
+async def test_a_stale_handle_with_a_reused_ref_cannot_renew_another_sessions_writer(env):
+    stale = await take(env, "conn-1")
+    async with env.sessions() as db:
+        await writer.release(db, stale.reservation.id, holder_ref="conn-1", reason="detach", now=T0, actor=ACTOR)
+    current = await take(env, "conn-1", session_id=2, at=T0 + timedelta(seconds=1))
+    async with env.sessions() as db:
+        assert await writer.hold(db, stale.reservation.id, holder_ref="conn-1", now=T0 + timedelta(seconds=2)) is False
+    with pytest.raises(writer.WriterLost):
+        await write(env, stale, b"into session 1", at=T0 + timedelta(seconds=2))
+    await write(env, current, b"into session 2", at=T0 + timedelta(seconds=2))
+    assert env.sent == [b"into session 2"]
+
+
+async def test_a_stale_release_with_a_reused_ref_leaves_another_sessions_writer(env):
+    stale = await take(env, "conn-1")
+    async with env.sessions() as db:
+        await writer.release(db, stale.reservation.id, holder_ref="conn-1", reason="detach", now=T0, actor=ACTOR)
+    current = await take(env, "conn-1", session_id=2, at=T0 + timedelta(seconds=1))
+    async with env.sessions() as db:
+        await writer.release(db, stale.reservation.id, holder_ref="conn-1", reason="disconnect", now=T0, actor=ACTOR)
+        live = await db.get(Reservation, current.reservation.id)
+        assert (live.released_at, live.release_reason) == (None, None)
+
+
+async def test_a_displaced_holders_release_keeps_the_break_glass_record(env):
+    first = await take(env, "tab-a")
+    await take(env, "break-glass-1", kind="emergency", at=T0 + timedelta(seconds=1))
+    async with env.sessions() as db:
+        await writer.release(db, first.reservation.id, holder_ref="tab-a", reason="detach",
+                             now=T0 + timedelta(seconds=2), actor=ACTOR)
+        reasons = (await db.scalars(select(FactoryAuditEvent.sanitized_reason).where(
+            FactoryAuditEvent.event_kind == "supervisor_writer.release"))).all()
+    assert (await rows(env))["tab-a"] == (False, "break_glass")
+    assert reasons == ["break_glass"]
 
 
 async def test_heartbeat_by_another_holder_fails(env):
