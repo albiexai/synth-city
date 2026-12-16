@@ -1,18 +1,28 @@
 """Supervisor attachment routes with isolated storage, identities, and panes."""
 
+from datetime import datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from app.config import settings
 from app.database import _run_sqlite_compat_migrations
-from app.models.database import SupervisorSession
+from app.models.database import (
+    MailAgentSession, MailExternalActor, MailTeamMember, SupervisorSession, SupervisorWriterReservation, UserSession,
+)
 from app.services.agent_bridge import terminal_access
 from app.services.agent_bridge.attachments import AttachmentNotFound, agent_bridge_attachment_service
+from app.services.agent_mail_service import agent_mail_service
 from app.services.bridge_terminal_tokens import TicketPrincipal
-from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, env, signin_config
-from tests.supervisor_sessions.test_terminal_route import PATH, headers, mobile_config, terminal_client
+from app.services.external_agent_mail_service import external_agent_mail_service
+from app.services.supervisor_sessions import pane_hub
+from app.services.user_sessions import USER_SESSION_HEADER, create_session
+from tests.supervisor_sessions.test_pane_hub import FakeProbe, FakeTmux, layout
+from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, OWNER, PID, START, env, signin_config
+from tests.supervisor_sessions.test_terminal_route import (
+    PATH, connect, current_writers, headers, mobile_config, mode, terminal_client,
+)
 from tests.test_agent_bridge_attachments import PNG_BYTES
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
@@ -137,3 +147,140 @@ async def test_sqlite_upgrade_preserves_legacy_attachment(env):
         assert [(key[2], key[3], key[4]) for key in foreign_keys] == [
             ("supervisor_sessions", "supervisor_session_id", "id"),
         ]
+
+
+@pytest.mark.parametrize("emergency", [False, True])
+async def test_paste_is_literal_and_releases_writer(env, terminal_client, attachment_root, monkeypatch, layout, emergency):
+    client, _ = terminal_client
+    identity = {"X-Synth-City-Operator-Token": env.signin.operator_token} if emergency else headers(env)
+    item = upload(client, identity).json()
+    async with env.sessions() as db:
+        record = await db.get(SupervisorSession, 1)
+        record.pane_id, record.pane_pid, record.boot_id = "%4", 42, FakeProbe.boot
+        await db.commit()
+    transport = FakeTmux()
+    hub = pane_hub.PaneHub(record, layout, session_factory=env.sessions, tmux=transport, probe=FakeProbe())
+    monkeypatch.setattr(pane_hub, "get_pane_hub", lambda _: hub)
+    marker = "fixture \x1b; #{literal}"
+    path = f"{ATTACHMENTS}/{item['id']}/paste"
+    response = client.post(path, headers=identity, json={"prefix": marker + " ", "submit": True})
+    assert response.status_code == 200
+    assert response.json() == {"pasted": True, "submitted": True, "target": item["target"]}
+    assert [data for _, data in transport.calls if data is not None] == [
+        f"{marker} {item['prompt_text']}".encode()
+    ]
+    assert all(marker not in arg for argv, _ in transport.calls for arg in argv)
+    assert [argv[5] for argv, _ in transport.calls if argv[0] == "if-shell" and "send-keys" in argv[5]] == [
+        "send-keys -t %4 Enter",
+    ]
+    async with env.sessions() as db:
+        reservations = (await db.scalars(select(SupervisorWriterReservation))).all()
+    assert [(row.holder_kind, row.release_reason) for row in reservations] == [("paste", "done")]
+
+
+async def test_paste_requires_the_callers_live_connection(env, terminal_client, attachment_root):
+    client, hub = terminal_client
+    identity = headers(env)
+    item = upload(client, identity).json()
+    path = f"{ATTACHMENTS}/{item['id']}/paste"
+    ticket_path = f"{PATH}/1/terminal-ticket"
+    first = client.get(ticket_path, params={"purpose": "type"}, headers=identity).json()
+    second = client.get(ticket_path, params={"purpose": "type"}, headers=identity).json()
+    assert first["connection_id"] not in (first["token"], second["connection_id"])
+    async with env.sessions() as db:
+        other_session = await create_session(db, OWNER, "browser", None)
+        await db.commit()
+    with connect(client, first["token"], "type") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        [before] = await current_writers(env)
+        for caller, payload in (
+            (identity, {}),
+            (identity, {"connection_id": second["connection_id"]}),
+            ({USER_SESSION_HEADER: other_session}, {"connection_id": first["connection_id"]}),
+            ({"X-Synth-City-Operator-Token": env.signin.operator_token}, {}),
+        ):
+            response = client.post(path, headers=caller, json=payload)
+            assert response.status_code == 409
+            assert response.json() == {"detail": "supervisor_writer_busy"}
+        assert hub.writes == []
+        assert client.post(path, headers=identity, json={"connection_id": first["connection_id"]}).status_code == 200
+        assert hub.writes == [("text", item["prompt_text"])]
+        [after] = await current_writers(env)
+        assert (after.id, after.holder_ref) == (before.id, first["connection_id"])
+    assert await current_writers(env) == []
+    assert client.post(path, headers=identity, json={"connection_id": first["connection_id"]}).status_code == 409
+
+
+async def test_agent_identities_cannot_paste(env, terminal_client, attachment_root, monkeypatch):
+    client, hub = terminal_client
+    item = upload(client, headers(env)).json()
+    mail_token = "fixture-supervisor-attachment-mail"
+    actor_token = "fixture-supervisor-attachment-actor"
+    async with env.sessions() as db:
+        member = MailTeamMember(
+            identity_key="fixture", repo_id="fixture", repo_path="/fixture", repo_name="fixture", display_name="Fixture",
+        )
+        db.add(member)
+        await db.flush()
+        db.add(MailAgentSession(
+            member_id=member.id, source="mcp", session_key="fixture",
+            capability_token_hash=agent_mail_service.hash_capability_token(mail_token),
+            pid=PID, bound_pane_pid=PID, bound_pane_proc_start=START,
+        ))
+        actor = await db.get(MailExternalActor, env.actor_id)
+        actor.token_hash = external_agent_mail_service._hash_token(actor_token)
+        await db.commit()
+    monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)
+    path = f"{ATTACHMENTS}/{item['id']}/paste"
+    for identity, status in (
+        ({"x-synth-city-session-token": mail_token}, 403),
+        ({"Authorization": f"Bearer {actor_token}"}, 401),
+        (headers(env, BOTH), 403),
+    ):
+        assert client.post(path, headers=identity, json={}).status_code == status
+    assert hub.writes == []
+    assert await current_writers(env) == []
+
+
+async def test_paste_rechecks_signin_before_using_buffer(env, terminal_client, attachment_root, monkeypatch, layout):
+    client, _ = terminal_client
+    identity = headers(env)
+    item = upload(client, identity).json()
+    async with env.sessions() as db:
+        record = await db.get(SupervisorSession, 1)
+        record.pane_id, record.pane_pid, record.boot_id = "%4", 42, FakeProbe.boot
+        await db.commit()
+
+    class RevokingTransport(FakeTmux):
+        async def run(self, *args, stdin=None):
+            if args[0] == "load-buffer":
+                async with env.sessions() as db:
+                    signed_in = await db.get(UserSession, env.session_ids[OWNER])
+                    signed_in.revoked_at = datetime.utcnow()
+                    await db.commit()
+            return await super().run(*args, stdin=stdin)
+
+    transport = RevokingTransport()
+    hub = pane_hub.PaneHub(record, layout, session_factory=env.sessions, tmux=transport, probe=FakeProbe())
+    monkeypatch.setattr(pane_hub, "get_pane_hub", lambda _: hub)
+    path = f"{ATTACHMENTS}/{item['id']}/paste"
+    assert client.post(path, headers=identity, json={"submit": True}).status_code == 409
+    assert any(argv[0] == "delete-buffer" for argv, _ in transport.calls)
+    assert all("paste-buffer" not in arg and "send-keys" not in arg for argv, _ in transport.calls for arg in argv)
+    assert await current_writers(env) == []
+
+
+async def test_attachment_routes_require_signin_mode(env, terminal_client, attachment_root, monkeypatch):
+    client, _ = terminal_client
+    identity = {"X-Synth-City-Operator-Token": env.signin.operator_token}
+    path = f"{ATTACHMENTS}/1"
+    monkeypatch.setattr(env.signin, "github_oauth_client_id", "")
+    for response in (
+        upload(client, identity),
+        client.get(ATTACHMENTS, headers=identity),
+        client.delete(path, headers=identity),
+        client.post(f"{path}/paste", headers=identity, json={}),
+    ):
+        assert response.status_code == 409
+        assert response.json() == {"detail": "supervisor_sessions_require_signin"}

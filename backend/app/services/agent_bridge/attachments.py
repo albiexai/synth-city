@@ -150,9 +150,8 @@ class AgentBridgeAttachmentService:
         send_target: str | None = None,
     ) -> BridgeAttachmentPasteResponse:
         self._require_live_session(target)
-        attachment = await self._require_attachment(db, target, attachment_id)
-        prompt_text = self._clean_prompt_text(
-            f"{request.prefix or ''}{attachment.prompt_text}{request.suffix or ''}"
+        prompt_text = await self.attachment_prompt(
+            db, target=target, attachment_id=attachment_id, prefix=request.prefix, suffix=request.suffix,
         )
         self._send_tmux_prompt(send_target or target, prompt_text, submit=request.submit)
         return BridgeAttachmentPasteResponse(
@@ -160,6 +159,13 @@ class AgentBridgeAttachmentService:
             submitted=request.submit,
             target=target,
         )
+
+    async def attachment_prompt(
+        self, db: AsyncSession, *, target: str, attachment_id: int,
+        prefix: str, suffix: str, supervisor_session_id: int | None = None,
+    ) -> str:
+        attachment = await self._require_attachment(db, target, attachment_id, supervisor_session_id)
+        return self._clean_prompt_text(f"{prefix or ''}{attachment.prompt_text}{suffix or ''}")
 
     async def delete_attachment(
         self,

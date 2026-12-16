@@ -48,6 +48,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/supervisor-sessions/{session_id}/restart"): Authority("any_user"),
     ("POST", "/supervisor-sessions/{session_id}/attachments"): Authority("any_user"),
     ("DELETE", "/supervisor-sessions/{session_id}/attachments/{attachment_id}"): Authority("any_user"),
+    ("POST", "/supervisor-sessions/{session_id}/attachments/{attachment_id}/paste"): Authority("any_user"),
     ("WEBSOCKET", "/supervisor-sessions/{session_id}/terminal"): Authority("any_user", inline=True),
 
     # user sessions
