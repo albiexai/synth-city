@@ -10,7 +10,7 @@ import (
 	"synth.local/client/internal/githubissue"
 )
 
-var categories = [...]string{"attention", "review", "active", "queued", "waiting", "split", "finished", "unknown"}
+var categories = [...]string{"attention", "review", "active", "queued", "waiting", "split", "deferred", "finished", "unknown"}
 
 // BoardCategories lists row categories in the controller's status sort order. Treat as read-only.
 func BoardCategories() []string { return categories[:] }
@@ -56,10 +56,14 @@ func (w Work) GitHubRef() string {
 }
 
 func (p projection) work() (Work, error) {
-	if p.Item.ID <= 0 || p.Item.Title == nil || p.Item.Status == nil || !slices.Contains(BoardCategories(), p.Category) || p.Team.Name == nil || p.Repository.Name == nil || p.Session.State == nil {
+	if p.Item.ID <= 0 || p.Item.Title == nil || p.Item.Status == nil || p.Category == "" || p.Team.Name == nil || p.Repository.Name == nil || p.Session.State == nil {
 		return Work{}, fmt.Errorf("%w: invalid work projection", ErrSchema)
 	}
 	w := Work{ID: p.Item.ID, Title: Plain(*p.Item.Title), Category: p.Category, Team: Plain(*p.Team.Name), TeamID: p.Team.ID, Repository: Plain(*p.Repository.Name), Status: Plain(*p.Item.Status), Session: Plain(*p.Session.State)}
+	// A category added by a newer controller must not fail the page. It shows as unknown; the raw value stays.
+	if !slices.Contains(BoardCategories(), p.Category) {
+		w.Category, w.RawCategory = "unknown", Plain(p.Category)
+	}
 	if p.Item.Priority > 0 && p.Item.Priority <= 9999 {
 		w.Priority = p.Item.Priority
 	}
@@ -147,8 +151,8 @@ func decodePage(raw json.RawMessage, params url.Values) (Page, error) {
 		return Page{}, fmt.Errorf("%w: missing total count", ErrSchema)
 	}
 	for _, key := range categories {
-		// The v1 wire omits zero counts for the two disposition categories.
-		if _, ok := page.Counts[key]; !ok && key != "split" && key != "waiting" {
+		// The v1 wire omits zero counts for the disposition categories.
+		if _, ok := page.Counts[key]; !ok && key != "split" && key != "waiting" && key != "deferred" {
 			return Page{}, fmt.Errorf("%w: missing category count", ErrSchema)
 		}
 	}

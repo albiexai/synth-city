@@ -58,7 +58,7 @@ Private issues use your local GitHub credentials, not the controller's Director 
 
   --server URL   controller origin (default: http://127.0.0.1:8000)
   --server-name  machine name to show in watch (use for SSH-forwarded ports)
-  --category     all, open, attention, review, active, queued, waiting, split, finished, unknown
+  --category     all, open, attention, review, active, queued, waiting, split, deferred, finished, unknown
   --json         original versioned Factory response on stdout; errors on stderr
   --version      print the TUI version and last known controller version offline
   --help         show this help
