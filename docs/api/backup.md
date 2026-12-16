@@ -92,6 +92,7 @@ Claude Code backups are restored only to allowlisted Claude configuration paths 
 When this installation has no matching record of creating the archive, restoring configuration that contains hook or MCP commands requires confirmation before any files are written. The response has `success: false` and `confirmation_required` containing the commands to review and a `token`. After the operator confirms, repeat the same request with that value in `confirmation_token`. Changes to the archive, target, or selection require a fresh review. Dry runs leave files untouched and require no confirmation.
 
 When a selected plugin manifest references hook or MCP configuration, include its referenced JSON files in the restore selection. The service refuses the restore if a referenced source in an unverified archive cannot be reviewed.
+The same review applies when a plugin manifest already installed in the destination references a JSON file in the restore selection.
 
 ### Install Dependencies
 
@@ -113,7 +114,7 @@ POST /api/v1/backup/{backup_id}/install-dependencies
 
 Restore files from unverified archives with `install_dependencies: false` and call this endpoint separately. If confirmation is required, the response has `success: false` and `confirmation_required` listing each selected skill and package manager or plugin. After the operator confirms, send the same installation request with `confirmation_token` from that response. Each confirmation applies only to its own restore or install operation.
 
-The install endpoint also requires confirmation when a selected local `package.json` or `requirements.txt` differs from the corresponding file in a verified archive.
+The install endpoint also requires confirmation when the selected skill folder's regular files differ from those in the verified archive. The service rechecks the reviewed file inventory before launching each selected package manager.
 
 ### Delete
 

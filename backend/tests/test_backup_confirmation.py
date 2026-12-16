@@ -132,17 +132,22 @@ async def test_foreign_backup_requires_separate_confirmations_for_the_reviewed_b
     run.assert_not_called()
 
 
+@pytest.mark.parametrize("changed_input", ["package.json", "support/setup.txt", "support/added.txt"])
 @pytest.mark.asyncio
-async def test_install_reviews_changed_live_manifest_with_a_verified_archive(restore_workspace):
+async def test_install_reviews_changed_skill_files_with_a_verified_archive(restore_workspace, changed_input):
     home, service, run, _ = restore_workspace
     skill = home / ".claude/skills/example-skill"
     skill.mkdir(parents=True)
     package = skill / "package.json"
     package.write_text('{"name": "example-skill", "version": "1.0.0"}')
     (skill / "requirements.txt").write_text("# fixture\n")
+    (skill / "support").mkdir()
+    (skill / "support/setup.txt").write_text("fixture before backup")
     backup, _ = await service.create_backup("fixture", "user")
     service.get_backup = AsyncMock(return_value=backup)
-    package.write_text('{"name": "example-skill", "version": "2.0.0"}')
+    updated = skill / changed_input
+    content = '{"name": "example-skill", "version": "2.0.0"}' if updated == package else "changed fixture"
+    updated.write_text(content)
 
     request = DependencyInstallRequest(install_pip=False)
     preview = await service.install_dependencies(1, request)
@@ -153,32 +158,57 @@ async def test_install_reviews_changed_live_manifest_with_a_verified_archive(res
     run.assert_not_called()
 
     request.confirmation_token = preview.confirmation_required.token
+    if updated != package:
+        updated.write_text("changed again after review")
+        stale = await service.install_dependencies(1, request)
+        assert not stale.success and stale.confirmation_required
+        assert stale.confirmation_required.token != request.confirmation_token
+        run.assert_not_called()
+        request.confirmation_token = stale.confirmation_required.token
     result = await service.install_dependencies(1, request)
     assert result.success
     assert [call.args[0] for call in run.call_args_list] == [["npm", "install"]]
 
 
 @pytest.mark.asyncio
-async def test_install_rechecks_the_next_manifest_before_launch(restore_workspace, tmp_path):
+async def test_install_rechecks_skill_files_before_each_launch(restore_workspace, tmp_path):
     home, service, run, _ = restore_workspace
     skill = home / ".claude/skills/example-skill"
     skill.mkdir(parents=True)
     (skill / "package.json").write_text("{}")
-    requirements = skill / "requirements.txt"
-    requirements.write_text("# fixture\n")
+    (skill / "requirements.txt").write_text("# fixture\n")
+    helper = skill / "setup.txt"
+    helper.write_text("fixture")
     register_backup(service, tmp_path / "copied.zip", {}, {"skills": [{"name": "example-skill", "path": str(skill)}]})
     request = DependencyInstallRequest()
     preview = await service.install_dependencies(1, request)
     request.confirmation_token = preview.confirmation_required.token
 
     def install(*args, **kwargs):
-        requirements.write_text("# changed fixture\n")
+        helper.write_text("changed fixture")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     run.side_effect = install
     result = await service.install_dependencies(1, request)
     assert not result.success and "changed" in result.logs
     assert [call.args[0] for call in run.call_args_list] == [["npm", "install"]]
+
+
+@pytest.mark.asyncio
+async def test_install_refuses_unreviewable_linked_skill_inputs(restore_workspace, tmp_path):
+    home, service, run, _ = restore_workspace
+    skill = home / ".claude/skills/example-skill"
+    skill.mkdir(parents=True)
+    (skill / "package.json").write_text("{}")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("fixture")
+    (skill / "linked.txt").symlink_to(outside)
+    register_backup(service, tmp_path / "copied.zip", {}, {"skills": [{"name": "example-skill", "path": str(skill)}]})
+
+    result = await service.install_dependencies(1, DependencyInstallRequest())
+    assert not result.success and not result.confirmation_required
+    assert "could not be reviewed" in result.failed[0].message
+    run.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -259,6 +289,67 @@ async def test_plugin_references_use_reviewed_archive_members(restore_workspace,
     ))).success
     assert json.loads((home / hooks_path).read_text()) == HOOKS
     assert json.loads((home / mcp_path).read_text()) == SERVERS
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(("manifest_name", "replace_manifest"), [
+    (".claude-plugin/plugin.json", False),
+    ("plugin.json", False),
+    (".claude-plugin/plugin.json", True),
+])
+@pytest.mark.asyncio
+async def test_restore_reviews_files_referenced_by_an_installed_plugin(
+    restore_workspace, tmp_path, manifest_name, replace_manifest,
+):
+    home, service, run, _ = restore_workspace
+    plugin = ".claude/plugins/cache/market/example/1.0.0"
+    manifest_path = home / plugin / manifest_name
+    manifest_path.parent.mkdir(parents=True)
+    manifest = {"hooks": "./config/extra.json", "mcpServers": "./config/servers.json"}
+    manifest_path.write_text(json.dumps(manifest))
+    hooks_path = f"{plugin}/config/extra.json"
+    mcp_path = f"{plugin}/config/servers.json"
+    members = {hooks_path: HOOKS, mcp_path: SERVERS}
+    replacement = {"description": "archive fixture"}
+    if replace_manifest:
+        members[f"{plugin}/{manifest_name}"] = replacement
+    register_backup(service, tmp_path / "copied.zip", members)
+
+    preview = await service.restore_backup(1)
+    assert not preview.success
+    assert [(action.kind, action.command) for action in preview.confirmation_required.actions] == [
+        ("hook", "fixture hook"), ("mcp", "fixture-mcp"),
+    ]
+    assert not (home / hooks_path).exists() and not (home / mcp_path).exists()
+
+    manifest["description"] = "changed after review"
+    manifest_path.write_text(json.dumps(manifest))
+    options = RestoreOptions(confirmation_token=preview.confirmation_required.token)
+    stale = await service.restore_backup(1, options=options)
+    assert not stale.success and stale.confirmation_required.token != options.confirmation_token
+    assert not (home / hooks_path).exists() and not (home / mcp_path).exists()
+
+    options.confirmation_token = stale.confirmation_required.token
+    assert (await service.restore_backup(1, options=options)).success
+    assert json.loads((home / hooks_path).read_text()) == HOOKS
+    assert json.loads((home / mcp_path).read_text()) == SERVERS
+    assert json.loads(manifest_path.read_text()) == (replacement if replace_manifest else manifest)
+    run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_restore_refuses_unreviewable_installed_plugin_reference(restore_workspace, tmp_path):
+    home, service, run, _ = restore_workspace
+    plugin = ".claude/plugins/example"
+    manifest = home / plugin / ".claude-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"hooks": "./config/extra.json"}))
+    hooks_path = f"{plugin}/config/extra.json"
+    register_backup(service, tmp_path / "copied.zip", {"CLAUDE.md": "fixture", hooks_path: "[]"})
+
+    refused = await service.restore_backup(1)
+    assert not refused.success and "could not be reviewed" in refused.message
+    assert not (home / "CLAUDE.md").exists() and not (home / hooks_path).exists()
     run.assert_not_called()
 
 

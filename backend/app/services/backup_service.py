@@ -150,6 +150,21 @@ class RestoreRoot:
     def close(self) -> None:
         os.close(self.fd)
 
+    def open_regular(self, relative: Path) -> BinaryIO:
+        """Open an existing file without following links below this root."""
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+            raise ValueError("Expected a file path inside the restore root")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.dup(self.fd)
+        try:
+            for part in relative.parts[:-1]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            return _open_regular_file(fd, relative.name)
+        finally:
+            os.close(fd)
+
 
 _ACCESS_ACL = "system.posix_acl_access"
 
@@ -311,6 +326,55 @@ def _archive_snapshot(file: BinaryIO) -> Tuple[int, int, int]:
     return stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns
 
 
+def _open_regular_file(parent_fd: int, name: str) -> BinaryIO:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Expected a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _skill_inventory(skill_path: Path) -> Dict[str, str]:
+    """Hash the files in the exact directory the installer will use."""
+    inventory = {}
+    pending = {Path(".")}
+    root = RestoreRoot(skill_path, from_request=True)
+
+    def reject_walk_error(error: OSError) -> None:
+        raise error
+
+    try:
+        for directory, children, names, fd in os.fwalk(
+            ".", dir_fd=root.fd, follow_symlinks=False, onerror=reject_walk_error,
+        ):
+            relative = Path(directory)
+            pending.remove(relative)
+            current = os.fstat(fd)
+            pending.update(relative / child for child in children)
+            for name in names:
+                with _open_regular_file(fd, name) as file:
+                    before = _archive_snapshot(file)
+                    digest = _file_digest(file)
+                    if before != _archive_snapshot(file):
+                        raise ValueError("A dependency file changed during review")
+                inventory[(relative / name).as_posix()] = digest
+            if current.st_mtime_ns != os.fstat(fd).st_mtime_ns:
+                raise ValueError("The skill directory changed during review")
+        # fwalk can skip a directory that is a link or that was replaced after listing.
+        if pending:
+            raise ValueError("A skill directory could not be reviewed")
+    finally:
+        root.close()
+    return inventory
+
+
+def _inventory_digest(inventory: Dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+
+
 def _confirmation(
     action: str, backup_id: int, digest: str, selection: List[Any], actions: List[BackupAction],
 ) -> BackupConfirmation:
@@ -398,11 +462,80 @@ def _plugin_config_reference(value: str) -> Path:
     return reference
 
 
+def _read_installed_manifest(root: RestoreRoot, relative: Path) -> Optional[bytes]:
+    try:
+        with root.open_regular(relative) as file:
+            before = _archive_snapshot(file)
+            data = file.read()
+            if before != _archive_snapshot(file):
+                raise ValueError("The installed plugin manifest changed during review")
+            return data
+    except FileNotFoundError:
+        return None
+
+
+def _review_plugin_references(
+    archive: zipfile.ZipFile,
+    document: Dict[str, Any],
+    relative: Path,
+    target: Path,
+    selected_targets: Dict[Path, List[zipfile.ZipInfo]],
+    reviewed: Dict[zipfile.ZipInfo, bytes],
+    direct_sources: set[zipfile.ZipInfo],
+    installed_root: Optional[RestoreRoot] = None,
+) -> List[BackupAction]:
+    actions = []
+    plugin_root = target.parent
+    plugin_relative = relative.parent
+    if plugin_root.name.lower() == ".claude-plugin":
+        plugin_root = plugin_root.parent
+    if plugin_relative.name.lower() == ".claude-plugin":
+        plugin_relative = plugin_relative.parent
+    for field in ("hooks", "mcpServers"):
+        for entry in _config_entries(document.get(field)):
+            if not isinstance(entry, str):
+                continue
+            # An installed plugin may also reference an unchanged remote bundle.
+            if installed_root is not None and field == "mcpServers" and entry.startswith("https://"):
+                continue
+            source_target = plugin_root / Path(entry)
+            sources = selected_targets.get(source_target, [])
+            if installed_root is not None and not sources:
+                # Check that an apparently unchanged reference cannot alias a selected destination.
+                reference = Path(entry)
+                if not entry.startswith("./") or ".." in reference.parts or "\\" in entry:
+                    raise ValueError("The installed plugin configuration path could not be verified")
+                try:
+                    with installed_root.open_regular(source_target.relative_to(installed_root.path)):
+                        pass
+                except FileNotFoundError:
+                    pass
+                continue
+            reference = _plugin_config_reference(entry)
+            if len(sources) != 1:
+                raise ValueError("Select the plugin's referenced JSON file along with the manifest")
+            source = sources[0]
+            source_data = archive.read(source)
+            reviewed[source] = source_data
+            source_document = _read_configuration(source_data)
+            if field == "hooks" and not isinstance(source_document.get("hooks"), dict):
+                raise ValueError("Expected a hooks configuration object")
+            if field == "mcpServers" and not isinstance(source_document.get("mcpServers", source_document), dict):
+                raise ValueError("Expected an MCP server configuration object")
+            if source in direct_sources and (field == "hooks" or reference.name.lower() == ".mcp.json"):
+                continue
+            actions.extend(_configuration_actions(
+                plugin_relative / reference, source_document, bare_mcp=field == "mcpServers",
+            ))
+    return actions
+
+
 def _review_restore_commands(
     archive: zipfile.ZipFile,
     config_sources: List[Tuple[zipfile.ZipInfo, Path, Path]],
     selected_targets: Dict[Path, List[zipfile.ZipInfo]],
     verified: bool,
+    installed_manifests: Dict[Tuple[RestoreRoot, Path], Optional[bytes]],
 ) -> Tuple[Dict[zipfile.ZipInfo, bytes], List[BackupAction]]:
     reviewed = {}
     actions = []
@@ -415,40 +548,24 @@ def _review_restore_commands(
                 continue
             document = _read_configuration(data)
             actions.extend(_configuration_actions(relative, document))
-            if relative.name.lower() != "plugin.json":
-                continue
-            plugin_root = target.parent
-            plugin_relative = relative.parent
-            if plugin_root.name.lower() == ".claude-plugin":
-                plugin_root = plugin_root.parent
-            if plugin_relative.name.lower() == ".claude-plugin":
-                plugin_relative = plugin_relative.parent
-            for field in ("hooks", "mcpServers"):
-                for entry in _config_entries(document.get(field)):
-                    if not isinstance(entry, str):
-                        continue
-                    reference = _plugin_config_reference(entry)
-                    sources = selected_targets.get(plugin_root / reference, [])
-                    if len(sources) != 1:
-                        raise ValueError("Select the plugin's referenced JSON file along with the manifest")
-                    source = sources[0]
-                    source_data = archive.read(source)
-                    reviewed[source] = source_data
-                    source_document = _read_configuration(source_data)
-                    if field == "hooks" and not isinstance(source_document.get("hooks"), dict):
-                        raise ValueError("Expected a hooks configuration object")
-                    if field == "mcpServers" and not isinstance(source_document.get("mcpServers", source_document), dict):
-                        raise ValueError("Expected an MCP server configuration object")
-                    if source in direct_sources and field == "hooks":
-                        continue
-                    if source in direct_sources and reference.name.lower() == ".mcp.json":
-                        continue
-                    actions.extend(_configuration_actions(
-                        plugin_relative / reference, source_document, bare_mcp=field == "mcpServers",
-                    ))
+            if relative.name.lower() == "plugin.json":
+                actions.extend(_review_plugin_references(
+                    archive, document, relative, target, selected_targets, reviewed, direct_sources,
+                ))
         except (ValueError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
             raise ValueError(f"The configuration in {info.filename!r} could not be reviewed.") from exc
-    return reviewed, actions
+    for (root, relative), data in installed_manifests.items():
+        if data is None:
+            continue
+        try:
+            actions.extend(_review_plugin_references(
+                archive, _read_configuration(data), relative, root.path / relative,
+                selected_targets, reviewed, direct_sources, installed_root=root,
+            ))
+        except (OSError, ValueError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
+            raise ValueError(f"The configuration referenced by {str(relative)!r} could not be reviewed.") from exc
+    unique_actions = {(action.kind, action.name, action.command): action for action in actions}
+    return reviewed, list(unique_actions.values())
 
 
 def _get_current_platform() -> str:
@@ -1261,7 +1378,7 @@ class BackupService:
 
         Args:
             skill_path: Path to skill directory
-            managers: Package managers and the reviewed digests of their input manifests
+            managers: Package managers and the reviewed digest of the skill inventory
 
         Returns:
             Tuple of (success, log output)
@@ -1273,11 +1390,10 @@ class BackupService:
         for kind, reviewed_digest in managers.items():
             argv = commands[kind]
             try:
-                with (skill_path / _SKILL_PACKAGE_FILES[kind]).open("rb") as file:
-                    if _file_digest(file) != reviewed_digest:
-                        logs.append(f"The {kind} dependency manifest for {skill_path.name} changed. Review it again.")
-                        success = False
-                        continue
+                if _inventory_digest(_skill_inventory(skill_path)) != reviewed_digest:
+                    logs.append(f"The dependency inputs for {skill_path.name} changed. Review them again.")
+                    success = False
+                    continue
                 result = subprocess.run(
                     argv,
                     cwd=str(skill_path),
@@ -1380,6 +1496,12 @@ class BackupService:
         roots: Dict[str, RestoreRoot] = {}  # one verified handle per restore folder, kept for the restore
         provenance_dir = await self._provenance_dir() if not options.dry_run else None
 
+        def root_for(base: Path) -> RestoreRoot:
+            key = os.path.abspath(os.fspath(base))
+            if key not in roots:
+                roots[key] = RestoreRoot(base, from_request=base == Path(project_path or "/nonexistent"))
+            return roots[key]
+
         try:
             with archive_path.open("rb") as file, zipfile.ZipFile(file) as zf:
                 archive_stat = _archive_snapshot(file)
@@ -1396,6 +1518,7 @@ class BackupService:
                 members = []
                 selected_targets: Dict[Path, List[zipfile.ZipInfo]] = {}
                 config_sources = []
+                plugin_directories: Dict[Path, set[Path]] = {}
                 for info in zf.infolist():
                     member = info.filename
                     # Skip manifest
@@ -1456,9 +1579,31 @@ class BackupService:
                         config_path = relative
                     if _is_command_configuration(config_path):
                         config_sources.append((info, member_target, config_path))
+                    if not verified:
+                        for location in {relative, Path(member_name)}:
+                            if location.parts[:2] == (".claude", "plugins"):
+                                plugin_directories.setdefault(member_base, set()).update(
+                                    parent for parent in location.parents if len(parent.parts) >= 2
+                                )
 
+                installed_manifests: Dict[Tuple[RestoreRoot, Path], Optional[bytes]] = {}
                 try:
-                    reviewed_config, actions = _review_restore_commands(zf, config_sources, selected_targets, verified)
+                    for base, directories in plugin_directories.items():
+                        root = root_for(base)
+                        for directory in sorted(directories):
+                            for name in (".claude-plugin/plugin.json", "plugin.json"):
+                                relative = directory / name
+                                # An archived replacement can be skipped if its destination cannot be written.
+                                # Review the effective installed manifest as well, since it can remain active.
+                                data = _read_installed_manifest(root, relative)
+                                installed_manifests[root, relative] = data
+                                if data is not None:
+                                    break
+                    reviewed_config, actions = _review_restore_commands(
+                        zf, config_sources, selected_targets, verified, installed_manifests,
+                    )
+                except (OSError, RecursionError):
+                    return RestoreResult(success=False, message="The installed plugin configuration could not be reviewed.")
                 except ValueError as exc:
                     return RestoreResult(success=False, message=str(exc))
 
@@ -1467,6 +1612,10 @@ class BackupService:
                         options.model_dump(exclude={"confirmation_token"}),
                         [[info.filename, str(target)] for info, _, target in members],
                         [hashlib.sha256(data).hexdigest() for data in reviewed_config.values()],
+                        [
+                            [str(root.path / relative), hashlib.sha256(data).hexdigest() if data is not None else None]
+                            for (root, relative), data in installed_manifests.items()
+                        ],
                     ]
                     confirmation = _confirmation("restore", backup_id, digest, selection, actions)
                     if not hmac.compare_digest((options.confirmation_token or "").encode(), confirmation.token.encode()):
@@ -1481,17 +1630,22 @@ class BackupService:
 
                 if not options.dry_run and archive_stat != _archive_snapshot(file):
                     return RestoreResult(success=False, message="The archive changed during restore. Review it again.")
+                try:
+                    if any(_read_installed_manifest(root, relative) != data
+                           for (root, relative), data in installed_manifests.items()):
+                        return RestoreResult(success=False, message="The installed plugin configuration changed. Review it again.")
+                except (OSError, ValueError):
+                    return RestoreResult(success=False, message="The installed plugin configuration could not be verified.")
 
                 for info, member_base, member_target in members:
                     # Write the same configuration bytes examined for the confirmation.
                     data = reviewed_config[info] if info in reviewed_config else zf.read(info)
                     try:
                         key = os.path.abspath(os.fspath(member_base))
-                        if key not in roots:
-                            roots[key] = RestoreRoot(Path(member_base), from_request=member_base == Path(project_path or "/nonexistent"))
-                        if Path(os.path.realpath(key)) != roots[key].path:
+                        root = root_for(member_base)
+                        if Path(os.path.realpath(key)) != root.path:
                             raise OSError(errno.ELOOP, "the restore folder's path contains a link")
-                        _write_member(roots[key], member_target, data)
+                        _write_member(root, member_target, data)
                     except OSError as exc:
                         result.files_skipped += 1
                         result.manual_steps.append(
@@ -1590,20 +1744,32 @@ class BackupService:
             )
 
         provenance_dir = await self._provenance_dir()
-        verified_packages = {}
+        verified_skills: Dict[str, Dict[str, str]] = {}
         try:
             with Path(backup.file_path).open("rb") as file, zipfile.ZipFile(file) as zf:
                 archive_stat = _archive_snapshot(file)
                 digest = _file_digest(file)
                 manifest = self._archive_manifest(zf)
                 verified = (provenance_dir / digest).is_file()
-                if manifest and verified and backup.scope in {"user", "full"}:
+                if manifest and verified and backup.scope in {"user", "full"} and (request.install_npm or request.install_pip):
+                    selected_skills = set(request.skill_names or [skill.name for skill in manifest.contents.skills])
+                    ambiguous_skills = set()
                     for info in zf.infolist():
                         parts = Path(info.filename).parts
-                        if len(parts) == 4 and parts[:2] == (".claude", "skills"):
-                            if parts[-1] in _SKILL_PACKAGE_FILES.values():
-                                with zf.open(info) as source:
-                                    verified_packages[parts[2], parts[3]] = hashlib.file_digest(source, "sha256").hexdigest()
+                        if (len(parts) < 4 or parts[:2] != (".claude", "skills")
+                                or parts[2] not in selected_skills or info.is_dir()):
+                            continue
+                        name = parts[2]
+                        relative = Path(*parts[3:]).as_posix()
+                        inventory = verified_skills.setdefault(name, {})
+                        if (relative in inventory or ".." in parts or "\\" in info.filename
+                                or not stat.S_ISREG(info.external_attr >> 16)):
+                            ambiguous_skills.add(name)
+                            continue
+                        with zf.open(info) as source:
+                            inventory[relative] = hashlib.file_digest(source, "sha256").hexdigest()
+                    for name in ambiguous_skills:
+                        verified_skills.pop(name, None)
                 if archive_stat != _archive_snapshot(file):
                     return DependencyInstallResult(
                         success=False, message="The archive changed during dependency review. Review it again.",
@@ -1643,23 +1809,25 @@ class BackupService:
                     )
                     continue
 
-                managers = {}
-                for kind, selected in (
-                    ("npm", request.install_npm),
-                    ("pip", request.install_pip),
-                ):
-                    filename = _SKILL_PACKAGE_FILES[kind]
-                    package_file = skill_path / filename
-                    if not selected or not package_file.is_file():
-                        continue
-                    with package_file.open("rb") as file:
-                        package_digest = _file_digest(file)
-                    managers[kind] = package_digest
-                    metadata.append([str(package_file), package_digest])
+                try:
+                    inventory = _skill_inventory(skill_path)
+                except (OSError, ValueError, RecursionError):
+                    result.failed.append(DependencyInstallStatus(
+                        name=skill_info.name, kind="skill", success=False,
+                        message="The skill folder's dependency inputs could not be reviewed",
+                    ))
+                    continue
+                reviewed_digest = _inventory_digest(inventory)
+                managers = {
+                    kind: reviewed_digest
+                    for kind, selected in (("npm", request.install_npm), ("pip", request.install_pip))
+                    if selected and _SKILL_PACKAGE_FILES[kind] in inventory
+                }
+                for kind in managers:
                     actions.append(BackupAction(kind=kind, name=skill_info.name))
-                    if verified_packages.get((skill_info.name, filename)) != package_digest:
-                        needs_confirmation = True
                 if managers:
+                    metadata.append([str(skill_path), reviewed_digest])
+                    needs_confirmation = needs_confirmation or verified_skills.get(skill_info.name) != inventory
                     skills.append((skill_info.name, skill_path, managers))
 
         if request.install_plugins:
