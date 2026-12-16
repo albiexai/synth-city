@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -36,6 +36,7 @@ import {
 import { apiClient } from "@/lib/api";
 import {
   type Backup,
+  type BackupConfirmation,
   type RestorePlan,
   type RestoreOptions,
   type RestoreResult,
@@ -64,6 +65,14 @@ const STEPS = [
   { title: "Complete", description: "Restore results" },
 ];
 
+const ACTION_LABELS = {
+  hook: "Hook",
+  mcp: "MCP server",
+  npm: "npm",
+  pip: "pip",
+  plugin: "Claude plugin",
+};
+
 export function RestoreWizard({
   open,
   onOpenChange,
@@ -79,6 +88,11 @@ export function RestoreWizard({
   const [error, setError] = useState<string | null>(null);
   const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(null);
   const [depResult, setDepResult] = useState<DependencyInstallResult | null>(null);
+  const [confirmation, setConfirmation] = useState<{
+    kind: "restore" | "install";
+    details: BackupConfirmation;
+  } | null>(null);
+  const session = useRef(0);
 
   // Restore options
   const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
@@ -113,6 +127,13 @@ export function RestoreWizard({
   }, [open, backup, fetchRestorePlan]);
 
   useEffect(() => {
+    setConfirmation(null);
+    setRestoring(false);
+    setInstallingDeps(false);
+    return () => { session.current += 1; };
+  }, [open, backup?.id, projectPath]);
+
+  useEffect(() => {
     // Initialize selected files when plan loads
     if (plan) {
       setSelectedFiles(new Set(plan.files_to_restore));
@@ -126,6 +147,7 @@ export function RestoreWizard({
     setError(null);
     setRestoreResult(null);
     setDepResult(null);
+    setConfirmation(null);
     setSelectedFiles(new Set());
     setSelectAll(true);
     setInstallDependencies(true);
@@ -136,6 +158,7 @@ export function RestoreWizard({
 
   const handleOpenChange = (newOpen: boolean) => {
     if (!newOpen) {
+      session.current += 1;
       resetForm();
     }
     onOpenChange(newOpen);
@@ -173,9 +196,10 @@ export function RestoreWizard({
     setSelectAll(plan ? newSelected.size === plan.files_to_restore.length : false);
   };
 
-  const handleRestore = async () => {
+  const handleRestore = async (confirmationToken?: string) => {
     if (!backup) return;
 
+    const requestSession = session.current;
     setRestoring(true);
     setError(null);
     try {
@@ -185,6 +209,7 @@ export function RestoreWizard({
         dry_run: dryRun,
         skip_plugins: skipPlugins,
         skip_skills: skipSkills,
+        confirmation_token: confirmationToken,
       };
 
       // #1739 review: the restore goes to the same registered project the plan was read for.
@@ -196,6 +221,13 @@ export function RestoreWizard({
         body: JSON.stringify(options),
       });
 
+      if (requestSession !== session.current) return;
+      if (result.confirmation_required) {
+        setConfirmation({ kind: "restore", details: result.confirmation_required });
+        return;
+      }
+
+      setConfirmation(null);
       setRestoreResult(result);
       setStep(5); // Go to results step
 
@@ -209,23 +241,28 @@ export function RestoreWizard({
         await handleInstallDependencies();
       }
 
-      onRestoreComplete?.();
+      if (requestSession === session.current) onRestoreComplete?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to restore backup");
+      if (requestSession === session.current) {
+        setError(err instanceof Error ? err.message : "Failed to restore backup");
+      }
     } finally {
-      setRestoring(false);
+      if (requestSession === session.current) setRestoring(false);
     }
   };
 
-  const handleInstallDependencies = async () => {
+  const handleInstallDependencies = async (confirmationToken?: string) => {
     if (!backup) return;
 
+    const requestSession = session.current;
     setInstallingDeps(true);
+    setError(null);
     try {
       const request: DependencyInstallRequest = {
-        install_npm: true,
-        install_pip: true,
+        install_npm: !skipSkills,
+        install_pip: !skipSkills,
         install_plugins: !skipPlugins,
+        confirmation_token: confirmationToken,
       };
 
       const result = await apiClient<DependencyInstallResult>(
@@ -236,11 +273,19 @@ export function RestoreWizard({
         }
       );
 
+      if (requestSession !== session.current) return;
+      if (result.confirmation_required) {
+        setConfirmation({ kind: "install", details: result.confirmation_required });
+        return;
+      }
+      setConfirmation(null);
       setDepResult(result);
     } catch (err) {
-      console.error("Dependency installation failed:", err);
+      if (requestSession === session.current) {
+        setError(err instanceof Error ? err.message : "Dependency installation failed");
+      }
     } finally {
-      setInstallingDeps(false);
+      if (requestSession === session.current) setInstallingDeps(false);
     }
   };
 
@@ -738,6 +783,7 @@ export function RestoreWizard({
             {depResult && (
               <div className="space-y-2">
                 <h4 className="font-medium">Dependency Installation</h4>
+                <p className="text-sm">{depResult.message}</p>
                 <div className="space-y-1">
                   {depResult.installed.map((dep, i) => (
                     <div key={i} className="flex items-center gap-2 text-sm">
@@ -802,13 +848,23 @@ export function RestoreWizard({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-[550px]">
         <DialogHeader>
-          <DialogTitle>Restore Backup</DialogTitle>
+          <DialogTitle>
+            {confirmation?.kind === "restore"
+              ? "Confirm command restore"
+              : confirmation?.kind === "install"
+                ? "Confirm dependency installation"
+                : "Restore Backup"}
+          </DialogTitle>
           <DialogDescription>
-            Step {step + 1} of {STEPS.length}: {STEPS[step].description}
+            {confirmation
+              ? confirmation.kind === "restore"
+                ? "This archive could not be verified as created here. Claude Code can run the commands below after restore."
+                : "This archive could not be verified as created here. Review the skills, package managers and plugins before installing."
+              : `Step ${step + 1} of ${STEPS.length}: ${STEPS[step].description}`}
           </DialogDescription>
         </DialogHeader>
 
-        {!isResultsStep && (
+        {!isResultsStep && !confirmation && (
           <div className="space-y-2">
             <Progress value={((step + 1) / STEPS.length) * 100} />
             <div className="flex justify-between text-xs text-muted-foreground">
@@ -831,10 +887,45 @@ export function RestoreWizard({
           </div>
         )}
 
-        <div className="py-4 min-h-[300px]">{renderStepContent()}</div>
+        {confirmation ? (
+          <ul className="max-h-64 space-y-3 overflow-y-auto rounded-md border p-3 text-sm">
+            {confirmation.details.actions.map((action, index) => (
+              <li key={index} className="space-y-1 break-words">
+                <Badge variant="outline">{ACTION_LABELS[action.kind]}</Badge>{" "}
+                {action.name}
+                {action.command && (
+                  <code className="block whitespace-pre-wrap rounded bg-muted p-2 text-xs">
+                    {action.command}
+                  </code>
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <div className="py-4 min-h-[300px]">{renderStepContent()}</div>
+        )}
 
         <DialogFooter className="flex justify-between">
-          {!isResultsStep ? (
+          {confirmation ? (
+            <>
+              <Button variant="outline" disabled={restoring || installingDeps} onClick={() => setConfirmation(null)}>
+                {confirmation.kind === "restore" ? "Back to restore settings" : "Skip dependency installation"}
+              </Button>
+              <Button
+                variant="destructive"
+                disabled={restoring || installingDeps}
+                onClick={() => {
+                  if (confirmation.kind === "restore") {
+                    void handleRestore(confirmation.details.token);
+                  } else {
+                    void handleInstallDependencies(confirmation.details.token);
+                  }
+                }}
+              >
+                {confirmation.kind === "restore" ? "Restore files and commands" : "Install listed dependencies"}
+              </Button>
+            </>
+          ) : !isResultsStep ? (
             <>
               <Button variant="outline" onClick={handleBack} disabled={step === 0}>
                 <ChevronLeft className="h-4 w-4 mr-2" />
@@ -847,7 +938,7 @@ export function RestoreWizard({
                 {isLastStep ? (
                   <Button
                     variant={dryRun ? "secondary" : "destructive"}
-                    onClick={handleRestore}
+                    onClick={() => void handleRestore()}
                     disabled={restoring || !canProceed()}
                   >
                     {restoring ? (

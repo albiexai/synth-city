@@ -1,22 +1,28 @@
 """Service for managing configuration backups."""
 import errno
+import hashlib
+import hmac
 import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import stat
 import subprocess
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import Backup
 from app.models.schemas import (
+    BackupAction,
+    BackupConfirmation,
     BackupManifest,
     BackupManifestContents,
     BackupMCPServerInfo,
@@ -47,6 +53,7 @@ from app.utils.path_utils import (
     get_project_claude_md_file,
 )
 from app.services.cli_executor import ProviderCLIExecutor
+from app.services.instance_identity import read_factory_instance_id
 from app.services.providers import get_provider
 from app.services.providers.codex_cli import get_codex_home
 
@@ -54,6 +61,7 @@ from app.services.providers.codex_cli import get_codex_home
 # Codebase audit 2026-11-30 (WS-3 CRIT-2): a backup is untrusted input. Its plugin install command used to run through a
 # shell, and its member names were joined to the restore target without containment.
 _PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._/-]{0,199}$")
+_CONFIRMATION_KEY = secrets.token_bytes(32)
 
 
 def _plugin_install_argv(command: str) -> Optional[List[str]]:
@@ -289,6 +297,79 @@ def get_backup_storage_dir() -> Path:
     return backup_dir
 
 
+def _file_digest(file: BinaryIO) -> str:
+    file.seek(0)
+    digest = hashlib.file_digest(file, "sha256").hexdigest()
+    file.seek(0)
+    return digest
+
+
+def _archive_snapshot(file: BinaryIO) -> Tuple[int, int, int]:
+    stat_result = os.fstat(file.fileno())
+    return stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns
+
+
+def _confirmation(
+    action: str, backup_id: int, digest: str, selection: List[Any], actions: List[BackupAction],
+) -> BackupConfirmation:
+    data = json.dumps([action, backup_id, digest, selection], sort_keys=True).encode()
+    token = hmac.new(_CONFIRMATION_KEY, data, hashlib.sha256).hexdigest()
+    return BackupConfirmation(token=token, actions=actions)
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key in configuration")
+        result[key] = value
+    return result
+
+
+def _configuration_actions(relative: Path, data: bytes) -> List[BackupAction]:
+    config = json.loads(data, object_pairs_hook=_unique_json_object)
+    if not isinstance(config, dict):
+        raise ValueError("Expected a configuration object")
+
+    actions = []
+    documents = [config]
+    projects = config.get("projects")
+    if relative.name.lower() == ".claude.json" and isinstance(projects, dict):
+        documents.extend(project for project in projects.values() if isinstance(project, dict))
+    for document in documents:
+        hooks = [document.get("hooks")]
+        while hooks:
+            entry = hooks.pop()
+            if isinstance(entry, dict):
+                command = entry.get("command")
+                if isinstance(command, str) and command.strip():
+                    actions.append(BackupAction(kind="hook", name=str(relative), command=command))
+                hooks.extend(reversed(list(entry.values())))
+            elif isinstance(entry, list):
+                hooks.extend(reversed(entry))
+
+        servers = document.get("mcpServers")
+        if servers is None and relative.name.lower() == ".mcp.json":
+            servers = document
+        if isinstance(servers, dict):
+            for name, server in servers.items():
+                command = server.get("command") if isinstance(server, dict) else None
+                if isinstance(command, str) and command.strip():
+                    args = server.get("args")
+                    if isinstance(args, list) and args and all(isinstance(arg, str) for arg in args):
+                        command = shlex.join([command, *args])
+                    actions.append(BackupAction(kind="mcp", name=f"{relative} · {name}", command=command))
+    return actions
+
+
+def _is_command_configuration(relative: Path) -> bool:
+    relative = Path(relative.as_posix().lower())
+    return relative.as_posix() in {
+        ".claude.json", ".mcp.json", ".claude/settings.json", ".claude/settings.local.json",
+    } or (relative.parts[:2] == (".claude", "plugins")
+          and relative.name in {".mcp.json", "hooks.json", "plugin.json"})
+
+
 def _get_current_platform() -> str:
     """Get current platform identifier."""
     system = platform.system().lower()
@@ -321,6 +402,11 @@ class BackupService:
     def __init__(self, db: AsyncSession, codex_home: Optional[Path] = None):
         self.db = db
         self.codex_home = codex_home or get_codex_home()
+
+    async def _provenance_dir(self) -> Path:
+        # Two factory instances can share a home. Keep their proofs separate and outside the archives.
+        instance_id = await read_factory_instance_id(self.db)
+        return get_backup_storage_dir().parent / "backup-provenance" / instance_id.hex
 
     def _get_user_config_paths(self) -> List[Path]:
         """Get all user-level configuration paths."""
@@ -706,6 +792,7 @@ class BackupService:
         file_overrides: Optional[Dict[Path, str]] = None,
         provider_inventory: Optional[Dict[str, Any]] = None,
         project_home_relative: Optional[str] = None,
+        provenance_dir: Optional[Path] = None,
     ) -> Tuple[Path, int, BackupManifest]:
         """
         Create a zip archive from the given paths.
@@ -720,7 +807,8 @@ class BackupService:
             Tuple of (archive_path, size_bytes, manifest)
         """
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        archive_name = f"{name}_{timestamp}.zip"
+        filename = name.replace("/", "_").replace("\\", "_")
+        archive_name = f"{filename}_{timestamp}_{uuid4().hex}.zip"
         archive_path = get_backup_storage_dir() / archive_name
 
         # Generate manifest
@@ -729,7 +817,28 @@ class BackupService:
             # #1739 review: a full backup records where its project files sit, so restore can route them.
             manifest.contents.backup_policy["full_project_home_relative"] = project_home_relative
 
-        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        with archive_path.open("x+b") as file:
+            self._write_archive(file, paths, base_path, manifest, extra_files, file_overrides)
+            size_bytes = file.tell()
+            if provenance_dir is not None:
+                proof = provenance_dir / _file_digest(file)
+                proof.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                try:
+                    proof.touch(mode=0o600, exist_ok=False)
+                except FileExistsError:
+                    pass
+        return archive_path, size_bytes, manifest
+
+    @staticmethod
+    def _write_archive(
+        file: BinaryIO,
+        paths: List[Path],
+        base_path: Optional[Path],
+        manifest: BackupManifest,
+        extra_files: Optional[Dict[str, str]],
+        file_overrides: Optional[Dict[Path, str]],
+    ) -> None:
+        with zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED) as zf:
             # Add manifest.json first
             zf.writestr("manifest.json", manifest.model_dump_json(indent=2))
             for arcname, content in (extra_files or {}).items():
@@ -752,9 +861,6 @@ class BackupService:
                     zf.writestr(arcname, file_overrides[file_path])
                 else:
                     zf.write(file_path, arcname)
-
-        size_bytes = archive_path.stat().st_size
-        return archive_path, size_bytes, manifest
 
     async def create_backup(
         self,
@@ -814,6 +920,7 @@ class BackupService:
         elif scope == "codex":
             base_path = self.codex_home.parent
 
+        provenance_dir = await self._provenance_dir() if scope in {"user", "project", "full"} else None
         archive_path, size_bytes, manifest = self._create_archive(
             name,
             paths,
@@ -823,6 +930,7 @@ class BackupService:
             file_overrides=file_overrides,
             provider_inventory=provider_inventory,
             project_home_relative=self._project_home_relative(scope, project_path),
+            provenance_dir=provenance_dir,
         )
 
         backup = Backup(
@@ -885,13 +993,16 @@ class BackupService:
 
         try:
             with zipfile.ZipFile(archive_path, "r") as zf:
-                if "manifest.json" in zf.namelist():
-                    manifest_data = zf.read("manifest.json")
-                    return BackupManifest.model_validate_json(manifest_data)
+                return self._archive_manifest(zf)
         except Exception:
-            pass
+            return None
 
-        return None
+    @staticmethod
+    def _archive_manifest(archive: zipfile.ZipFile) -> Optional[BackupManifest]:
+        try:
+            return BackupManifest.model_validate_json(archive.read("manifest.json"))
+        except (KeyError, ValueError, zipfile.BadZipFile):
+            return None
 
     async def get_restore_plan(
         self, backup_id: int, project_path: Optional[str] = None
@@ -951,7 +1062,7 @@ class BackupService:
                 type="project_required", severity="warning",
                 message="Choose a registered project to restore this backup's project files; "
                         "without one, only the user configuration is restored."))
-        elif backup.scope == "full" and not self._full_backup_project_prefix(backup):
+        elif backup.scope == "full" and not self._full_backup_project_prefix(backup.scope, manifest):
             plan.warnings.append(RestorePlanWarning(
                 type="project_unknown", severity="warning",
                 message="This full backup does not record its project, so its project files are not restored."))
@@ -1063,12 +1174,13 @@ class BackupService:
 
         return len(issues) == 0, issues
 
-    def _install_skill_dependencies(self, skill_path: Path) -> Tuple[bool, str]:
+    def _install_skill_dependencies(self, skill_path: Path, managers: Tuple[str, ...]) -> Tuple[bool, str]:
         """
         Install dependencies for a skill.
 
         Args:
             skill_path: Path to skill directory
+            managers: Package managers selected for this skill
 
         Returns:
             Tuple of (success, log output)
@@ -1077,7 +1189,7 @@ class BackupService:
         success = True
 
         # npm install
-        if (skill_path / "package.json").exists():
+        if "npm" in managers:
             try:
                 result = subprocess.run(
                     ["npm", "install"],
@@ -1096,7 +1208,7 @@ class BackupService:
                 success = False
 
         # pip install
-        if (skill_path / "requirements.txt").exists():
+        if "pip" in managers:
             try:
                 result = subprocess.run(
                     ["pip", "install", "-r", "requirements.txt"],
@@ -1197,14 +1309,27 @@ class BackupService:
             target_path = get_user_home()
 
         result = RestoreResult(success=True, message="", dry_run=options.dry_run)
-        manifest = self.get_manifest_from_backup(backup.file_path)
-        project_prefix = self._full_backup_project_prefix(backup)
         roots: Dict[str, RestoreRoot] = {}  # one verified handle per restore folder, kept for the restore
+        provenance_dir = await self._provenance_dir() if not options.dry_run else None
 
         try:
-            # Extract the archive
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                for member in zf.namelist():
+            with archive_path.open("rb") as file, zipfile.ZipFile(file) as zf:
+                archive_stat = _archive_snapshot(file)
+                digest = _file_digest(file) if not options.dry_run else ""
+                verified = provenance_dir is not None and (provenance_dir / digest).is_file()
+                if options.install_dependencies and not options.dry_run and not verified:
+                    return RestoreResult(
+                        success=False,
+                        message="Restore the files first, then review and confirm dependency installation separately.",
+                    )
+
+                manifest = self._archive_manifest(zf)
+                project_prefix = self._full_backup_project_prefix(backup.scope, manifest)
+                members = []
+                reviewed_config = {}
+                actions = []
+                for info in zf.infolist():
+                    member = info.filename
                     # Skip manifest
                     if member == "manifest.json":
                         continue
@@ -1255,9 +1380,46 @@ class BackupService:
                         result.files_restored += 1
                         continue
 
-                    # Extract the file through verified directory handles, atomically (#1739 review).
-                    with zf.open(member) as source:
-                        data = source.read()
+                    members.append((info, member_base, member_target))
+                    relative = member_target.relative_to(member_base.resolve())
+                    config_path = Path(member_name)
+                    if not _is_command_configuration(config_path):
+                        config_path = relative
+                    if _is_command_configuration(config_path):
+                        try:
+                            data = zf.read(info)
+                            if not verified:
+                                actions.extend(_configuration_actions(config_path, data))
+                        except (ValueError, RecursionError, zipfile.BadZipFile):
+                            return RestoreResult(
+                                success=False,
+                                message=f"The configuration in {member!r} could not be reviewed.",
+                            )
+                        reviewed_config[info] = data
+
+                if actions or options.confirmation_token:
+                    selection = [
+                        options.model_dump(exclude={"confirmation_token"}),
+                        [[info.filename, str(target)] for info, _, target in members],
+                        [hashlib.sha256(data).hexdigest() for data in reviewed_config.values()],
+                    ]
+                    confirmation = _confirmation("restore", backup_id, digest, selection, actions)
+                    if not hmac.compare_digest((options.confirmation_token or "").encode(), confirmation.token.encode()):
+                        return RestoreResult(
+                            success=False,
+                            message=(
+                                "Review the commands this backup would restore."
+                                if actions else "The restore selection changed. Review the restore again."
+                            ),
+                            confirmation_required=confirmation if actions else None,
+                        )
+
+                if not options.dry_run and archive_stat != _archive_snapshot(file):
+                    return RestoreResult(success=False, message="The archive changed during restore. Review it again.")
+
+                for info, member_base, member_target in members:
+                    # Write the same configuration bytes examined for the confirmation.
+                    data = reviewed_config[info] if info in reviewed_config else zf.read(info)
                     try:
                         key = os.path.abspath(os.fspath(member_base))
                         if key not in roots:
@@ -1267,7 +1429,9 @@ class BackupService:
                         _write_member(roots[key], member_target, data)
                     except OSError as exc:
                         result.files_skipped += 1
-                        result.manual_steps.append(f"Skipped {member!r}: it could not be written safely ({exc.strerror}).")
+                        result.manual_steps.append(
+                            f"Skipped {info.filename!r}: it could not be written safely ({exc.strerror})."
+                        )
                         continue
 
                     result.files_restored += 1
@@ -1287,6 +1451,8 @@ class BackupService:
                 ),
             )
             result.dependency_results = dep_result.installed + dep_result.failed
+            if not dep_result.success and not result.dependency_results:
+                result.manual_steps.append(dep_result.message)
 
         # Add manual steps from manifest
         if manifest:
@@ -1317,11 +1483,11 @@ class BackupService:
         except ValueError:
             return None
 
-    def _full_backup_project_prefix(self, backup) -> Tuple[str, ...]:
+    @staticmethod
+    def _full_backup_project_prefix(scope: str, manifest: Optional[BackupManifest]) -> Tuple[str, ...]:
         """The archive prefix of a full backup's project files, from its manifest, or () when it is not recorded."""
-        if backup.scope != "full":
+        if scope != "full":
             return ()
-        manifest = self.get_manifest_from_backup(backup.file_path)
         recorded = (manifest.contents.backup_policy or {}).get("full_project_home_relative") if manifest else None
         parts = Path(recorded).parts if isinstance(recorded, str) and recorded else ()
         return () if (not parts or ".." in parts or Path(recorded).is_absolute()) else parts
@@ -1358,7 +1524,18 @@ class BackupService:
                 success=False, message="Backup not found"
             )
 
-        manifest = self.get_manifest_from_backup(backup.file_path)
+        provenance_dir = await self._provenance_dir()
+        try:
+            with Path(backup.file_path).open("rb") as file, zipfile.ZipFile(file) as zf:
+                archive_stat = _archive_snapshot(file)
+                digest = _file_digest(file)
+                manifest = self._archive_manifest(zf)
+                if archive_stat != _archive_snapshot(file):
+                    return DependencyInstallResult(
+                        success=False, message="The archive changed during dependency review. Review it again.",
+                    )
+        except (FileNotFoundError, zipfile.BadZipFile):
+            manifest = None
         if not manifest:
             return DependencyInstallResult(
                 success=False, message="No manifest in backup"
@@ -1366,6 +1543,11 @@ class BackupService:
 
         result = DependencyInstallResult(success=True, message="")
         logs = []
+        verified = (provenance_dir / digest).is_file()
+        skills = []
+        plugins = []
+        actions = []
+        metadata = []
 
         # Install skill dependencies
         if request.install_npm or request.install_pip:
@@ -1387,43 +1569,70 @@ class BackupService:
                     )
                     continue
 
-                success, log = self._install_skill_dependencies(skill_path)
-                logs.append(log)
+                managers = []
+                for selected, kind, filename in (
+                    (request.install_npm, "npm", "package.json"),
+                    (request.install_pip, "pip", "requirements.txt"),
+                ):
+                    package_file = skill_path / filename
+                    if not selected or not package_file.is_file():
+                        continue
+                    managers.append(kind)
+                    if not verified:
+                        with package_file.open("rb") as file:
+                            metadata.append([str(package_file), _file_digest(file)])
+                        actions.append(BackupAction(kind=kind, name=skill_info.name))
+                if managers:
+                    skills.append((skill_info.name, skill_path, tuple(managers)))
 
-                status = DependencyInstallStatus(
-                    name=skill_info.name,
-                    kind="skill",
-                    success=success,
-                    message="Dependencies installed" if success else "Installation failed",
-                )
-
-                if success:
-                    result.installed.append(status)
-                else:
-                    result.failed.append(status)
-
-        # Reinstall plugins
         if request.install_plugins:
             for plugin_info in manifest.contents.plugins:
-                # Filter by name if specified
                 if request.plugin_names and plugin_info.name not in request.plugin_names:
                     continue
-
                 if plugin_info.install_command:
-                    success, log = self._reinstall_plugin(plugin_info)
-                    logs.append(log)
+                    plugins.append(plugin_info)
+                    argv = _plugin_install_argv(plugin_info.install_command)
+                    if argv is not None and not verified:
+                        actions.append(BackupAction(kind="plugin", name=argv[3]))
 
-                    status = DependencyInstallStatus(
-                        name=plugin_info.name,
-                        kind="plugin",
-                        success=success,
-                        message="Plugin reinstalled" if success else "Reinstall failed",
-                    )
+        if actions or request.confirmation_token:
+            selection = [
+                request.model_dump(exclude={"confirmation_token"}),
+                metadata,
+                [action.model_dump() for action in actions],
+            ]
+            confirmation = _confirmation("install", backup_id, digest, selection, actions)
+            if not hmac.compare_digest((request.confirmation_token or "").encode(), confirmation.token.encode()):
+                return DependencyInstallResult(
+                    success=False,
+                    message=(
+                        "Review the dependency installs requested for this backup."
+                        if actions else "The dependency selection changed. Review it again."
+                    ),
+                    confirmation_required=confirmation if actions else None,
+                )
 
-                    if success:
-                        result.installed.append(status)
-                    else:
-                        result.failed.append(status)
+        for name, skill_path, managers in skills:
+            success, log = self._install_skill_dependencies(skill_path, managers)
+            logs.append(log)
+            status = DependencyInstallStatus(
+                name=name,
+                kind="skill",
+                success=success,
+                message="Dependencies installed" if success else "Installation failed",
+            )
+            (result.installed if success else result.failed).append(status)
+
+        for plugin_info in plugins:
+            success, log = self._reinstall_plugin(plugin_info)
+            logs.append(log)
+            status = DependencyInstallStatus(
+                name=plugin_info.name,
+                kind="plugin",
+                success=success,
+                message="Plugin reinstalled" if success else "Reinstall failed",
+            )
+            (result.installed if success else result.failed).append(status)
 
         result.logs = "\n".join(logs)
         result.message = (

@@ -89,6 +89,8 @@ POST /api/v1/backup/{backup_id}/restore?project_path={path}
 
 Claude Code backups are restored only to allowlisted Claude configuration paths inside the target directory (`.claude.json`, `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, and files inside `.claude/`). `project_path`, if provided, must be a registered project (`403 project_not_registered` otherwise). Codex backups refuse automatic restore and return an explicit failure because the archive excludes auth, history, cache, SQLite state, raw prompt text, and raw cache payloads.
 
+When this installation has no matching record of creating the archive, restoring configuration that contains hook or MCP commands requires confirmation before any files are written. The response has `success: false` and `confirmation_required` containing the commands to review and a `token`. After the operator confirms, repeat the same request with that value in `confirmation_token`. Changes to the archive, target, or selection require a fresh review. Dry runs leave files untouched and require no confirmation.
+
 ### Install Dependencies
 
 ```http
@@ -106,6 +108,8 @@ POST /api/v1/backup/{backup_id}/install-dependencies
 ```
 
 `install_npm`, `install_pip`, and `install_plugins` each default to `true`. Pass optional `skill_names` or `plugin_names` lists to restrict installation to specific skills or plugins.
+
+Restore files from unverified archives with `install_dependencies: false` and call this endpoint separately. If confirmation is required, the response has `success: false` and `confirmation_required` listing each selected skill and package manager or plugin. After the operator confirms, send the same installation request with `confirmation_token` from that response. Each confirmation applies only to its own restore or install operation.
 
 ### Delete
 

@@ -1468,6 +1468,19 @@ class BackupManifest(PydanticBaseModel):
     contents: BackupManifestContents
 
 
+class BackupAction(BaseModel):
+    """An action the operator needs to review before confirming."""
+
+    kind: Literal["hook", "mcp", "npm", "pip", "plugin"]
+    name: str
+    command: Optional[str] = None
+
+
+class BackupConfirmation(BaseModel):
+    token: str
+    actions: List[BackupAction]
+
+
 class RestoreOptions(BaseModel):
     """Options for restore operation."""
 
@@ -1477,6 +1490,7 @@ class RestoreOptions(BaseModel):
     skip_plugins: bool = False
     skip_skills: bool = False
     skip_mcp_servers: bool = False
+    confirmation_token: Optional[str] = None
 
 
 class DependencyInstallStatus(BaseModel):
@@ -1544,6 +1558,7 @@ class RestoreResult(BaseModel):
     dry_run: bool = False
     dependency_results: List[DependencyInstallStatus] = []
     manual_steps: List[str] = []
+    confirmation_required: Optional[BackupConfirmation] = None
 
 
 class DependencyInstallRequest(BaseModel):
@@ -1554,6 +1569,7 @@ class DependencyInstallRequest(BaseModel):
     install_plugins: bool = True
     skill_names: Optional[List[str]] = None  # Specific skills to install deps for
     plugin_names: Optional[List[str]] = None  # Specific plugins to reinstall
+    confirmation_token: Optional[str] = None
 
 
 class DependencyInstallResult(BaseModel):
@@ -1564,6 +1580,7 @@ class DependencyInstallResult(BaseModel):
     installed: List[DependencyInstallStatus] = []
     failed: List[DependencyInstallStatus] = []
     logs: str = ""
+    confirmation_required: Optional[BackupConfirmation] = None
 
 
 # Context Window Analysis Schemas
