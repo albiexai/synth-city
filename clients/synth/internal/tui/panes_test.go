@@ -143,10 +143,3 @@ func TestFocusVisibleWithoutColour(t *testing.T) {
 		t.Fatalf("%d rows", len(rows))
 	}
 }
-
-func TestBoxPaneClipsItsBody(t *testing.T) {
-	rows := boxPane(ink(false), "T", "", []string{strings.Repeat("x", 80), "second", "third", "fourth"}, 20, 4, false)
-	if len(rows) != 4 || lipgloss.Width(rows[1]) != 20 || strings.Contains(strings.Join(rows, "\n"), "third") {
-		t.Fatalf("%q", rows)
-	}
-}

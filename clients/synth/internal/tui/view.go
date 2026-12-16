@@ -437,7 +437,7 @@ func detailFacts(s screen, p ink, width, height int) ([]string, int) {
 	if s.DetailNote != "" { // a pinned item that has not been read: say so, and show no empty facts
 		style := quiet
 		if s.DetailFail {
-			style = danger
+			style = stateStyle(meaningFailed)
 		}
 		return field(p, "", s.DetailNote, style, width), 0
 	}
@@ -466,7 +466,7 @@ func detailFacts(s screen, p ink, width, height int) ([]string, int) {
 		facts = append(facts, field(p, key, value, style, width)...)
 	}
 	if s.DetailErr != "" {
-		add("", s.DetailErr, danger)
+		add("", s.DetailErr, stateStyle(meaningFailed))
 	}
 	add("", work.Title, heading)
 	if ref := work.GitHubRef(); ref != "" {

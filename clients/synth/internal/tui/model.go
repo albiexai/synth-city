@@ -442,6 +442,24 @@ func (m *model) jumpFromPanel(s sample, now time.Time) tea.Cmd {
 	return m.showWork(s, now)
 }
 
+// takeOverlay is called before n or / opens a panel. After a jump from Needs you or
+// find, that panel is open but out of sight. The new panel replaces it, so the new
+// one is drawn and gets the keys, and the jump no longer returns to the old one. Esc
+// from the new panel lands on the board, with the jumped item still shown.
+func (m *model) takeOverlay() {
+	m.overlayHidden = false
+	m.closeInbox()
+	m.closeSearch()
+	kept := m.returns[:0]
+	for _, rp := range m.returns {
+		if !rp.overlay {
+			kept = append(kept, rp)
+		}
+	}
+	clear(m.returns[len(kept):])
+	m.returns = kept
+}
+
 func (m *model) closeDetails() {
 	m.panes.open[paneDetails] = false
 	if m.panes.focus == int(paneDetails) {
@@ -616,6 +634,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		}
 	case "n":
 		if !m.follow {
+			m.takeOverlay()
 			m.inbox = &inboxPanel{team: m.query.Team}
 			return m.readInbox()
 		}
@@ -628,6 +647,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 				m.notice("Wait for campaign scope or press w for all time", now)
 				return nil
 			}
+			m.takeOverlay()
 			m.search = &issueSearch{}
 		}
 	case "v":

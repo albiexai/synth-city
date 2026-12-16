@@ -584,6 +584,10 @@ func TestPinnedItemSaysReadingThenShowsAFailedRead(t *testing.T) {
 	if !strings.Contains(view, "Details unavailable · controller said 404") || strings.Contains(view, "Reading details…") || strings.Contains(view, "observed unknown") {
 		t.Fatalf("a failed read is not shown:\n%s", view)
 	}
+	withColour(t, true) // a failure is in the failed tone
+	if got := runFor(t, render(m.screen(epoch)), "Details unavailable · controller said 404"); !strings.Contains(got.sgr, fgOf(stateStyle(meaningFailed))) {
+		t.Fatalf("a failed read is not in the failed tone: %q", got.sgr)
+	}
 	s.detail = row(5, "attention")
 	reply(m, item, factory.Page{}, row(5, "attention"), nil, epoch.Add(time.Second))
 	view = m.view()
@@ -608,5 +612,79 @@ func TestPinnedItemKeepsItsFactsWhenARefreshFails(t *testing.T) {
 	v := m.view()
 	if !strings.Contains(v, "Detail read failed · offline") || !strings.Contains(v, "Off the page") {
 		t.Fatalf("a failed refresh hides its error or the last good facts:\n%s", v)
+	}
+}
+
+// After a jump from Needs you or find, that panel stays open out of sight. n and /
+// open a panel of their own: it must be drawn and get the keys, and it replaces the
+// hidden one. Esc from it lands on the board, with the jumped item still shown.
+func TestPanelKeysAfterAJump(t *testing.T) {
+	hit := factory.Work{ID: 91, IssueNumber: 37, GitHubOwner: "A", GitHubRepo: "docs", Title: "Found it"}
+	jumps := map[string]func(t *testing.T) (*model, *script){
+		"needs you": func(t *testing.T) (*model, *script) {
+			m, s := testModel(t, 0)
+			m.width, m.height = 160, 40
+			sendPage(m, epoch, row(1, "active"))
+			m.inbox = &inboxPanel{Inbox: factory.Inbox{Rows: []factory.InboxRow{{WorkID: 5, Title: "Needs a decision"}}}}
+			s.detail = row(5, "attention")
+			m.key("enter", epoch)
+			return m, s
+		},
+		"find": func(t *testing.T) (*model, *script) {
+			m, s := testModel(t, 0)
+			m.width, m.height = 160, 40
+			sendPage(m, epoch, row(1, "active"))
+			m.key("/", epoch)
+			m.Update(tea.PasteMsg{Content: "37"})
+			s.searchMatches = []factory.Work{hit}
+			m.receiveSearch(m.key("enter", epoch)().(searchResult), epoch)
+			m.key("enter", epoch)
+			return m, s
+		},
+	}
+	for name, jump := range jumps {
+		t.Run(name+" then /", func(t *testing.T) {
+			m, _ := jump(t)
+			if !m.overlayHidden || m.pinned == nil {
+				t.Fatal("the jump did not pin the item and hide its panel")
+			}
+			m.key("/", epoch)
+			if m.search == nil || m.inbox != nil || m.overlayHidden {
+				t.Fatalf("/ did not open a visible find: search %v, inbox %v, hidden %v", m.search != nil, m.inbox != nil, m.overlayHidden)
+			}
+			if v := m.view(); !strings.Contains(v, "Find GitHub issue") {
+				t.Fatalf("find is not drawn:\n%s", v)
+			}
+			m.Update(tea.PasteMsg{Content: "2511"})
+			if m.search.input != "2511" {
+				t.Fatalf("find did not get the keys: %q", m.search.input)
+			}
+			if cmd := m.key("enter", epoch); cmd == nil {
+				t.Fatal("Enter did not run the search")
+			}
+			m.key("esc", epoch)
+			if m.search != nil || m.inbox != nil || m.overlayHidden || m.pinned == nil {
+				t.Fatalf("Esc did not land on the board with the item still shown: search %v, inbox %v, pinned %v", m.search != nil, m.inbox != nil, m.pinned != nil)
+			}
+			if v := m.view(); !strings.Contains(v, "not in this list") {
+				t.Fatalf("the board does not show the jumped item:\n%s", v)
+			}
+		})
+		t.Run(name+" then n", func(t *testing.T) {
+			m, _ := jump(t)
+			if m.key("n", epoch) == nil {
+				t.Fatal("n did not start reading Needs you")
+			}
+			if m.inbox == nil || m.search != nil || m.overlayHidden {
+				t.Fatalf("n did not open a visible Needs you: inbox %v, search %v, hidden %v", m.inbox != nil, m.search != nil, m.overlayHidden)
+			}
+			if v := m.view(); !strings.Contains(v, "Needs you") || strings.Contains(v, "Details · work") {
+				t.Fatalf("Needs you is not drawn:\n%s", v)
+			}
+			m.key("esc", epoch)
+			if m.inbox != nil || m.overlayHidden || m.pinned == nil {
+				t.Fatal("Esc did not land on the board with the item still shown")
+			}
+		})
 	}
 }
