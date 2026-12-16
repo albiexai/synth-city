@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,16 @@ import (
 )
 
 const supervisorTicket = "ticket-123_abc"
+
+// signedIn gives the client a fake stored session in its own directory, never the real home.
+func signedIn(t *testing.T, c *Client) {
+	t.Helper()
+	c.sessions = FileSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err := c.sessions.Save(c.origin, "fake-session"); err != nil {
+		t.Fatal(err)
+	}
+	c.credential = fixedCredential(sessionHeader, "fake-session")
+}
 
 type received struct {
 	kind byte
@@ -55,7 +66,7 @@ func supervisorTerminal(t *testing.T, wantPurpose string, handler func(ws *webso
 			http.NotFound(w, r)
 		}
 	})
-	c.credential = fixedCredential(sessionHeader, "fake-session")
+	signedIn(t, c)
 	return c
 }
 
@@ -179,7 +190,7 @@ func TestSupervisorTerminalTicketRefusals(t *testing.T) {
 				w.WriteHeader(tc.status)
 				io.WriteString(w, tc.body)
 			})
-			c.credential = fixedCredential(sessionHeader, "fake-session")
+			signedIn(t, c)
 			if _, err := c.OpenSupervisorTerminal(t.Context(), 7, true); !errors.Is(err, tc.want) {
 				t.Errorf("got %v; want %v", err, tc.want)
 			}

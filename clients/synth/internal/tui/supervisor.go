@@ -158,8 +158,7 @@ func (m *model) attachSupervisor(typing bool) tea.Cmd {
 	open, ok := m.client.(supervisorTerminals)
 	switch {
 	case !ok || len(a.sessions) == 0:
-		a.notice = "No managed console to " + map[bool]string{false: "watch", true: "type into"}[typing]
-		return nil
+		return nil // the screen already says "No managed console"
 	case typing && a.sessions[0].Role != "type":
 		a.notice = "Watch only · only the Supervisor's owner can type · press w to watch"
 		return nil

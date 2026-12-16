@@ -333,16 +333,35 @@ func TestSupervisorWatcherCannotType(t *testing.T) {
 
 func TestSupervisorKeysWithoutAConsoleOpenNothing(t *testing.T) {
 	m, _ := consoleModel(t)
-	for key, want := range map[string]string{"w": "No managed console to watch", "t": "No managed console to type into"} {
-		if m.supervisorKey(key) != nil || m.supervisor.dial != nil || m.supervisor.notice != want {
-			t.Fatalf("%s: %q", key, m.supervisor.notice)
+	for _, key := range []string{"w", "t"} {
+		if m.supervisorKey(key) != nil || m.supervisor.dial != nil || m.supervisor.notice != "" {
+			t.Fatalf("%s did something without a console: %q", key, m.supervisor.notice)
 		}
 	}
-	// A client that cannot read consoles keeps the old screen and keys.
-	m, _ = supervisorModel(t)
-	m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 3})().(supervisorResult), epoch)
-	if m.supervisorKey("w") != nil || !strings.Contains(render(m.screen(epoch)), "No managed console") {
-		t.Fatal("old client offered a terminal")
+}
+
+// Without sign-in the controller lists no consoles. The screen and its keys are then what they were before consoles.
+func TestSupervisorWithoutConsolesIsUnchanged(t *testing.T) {
+	local := time.Local
+	time.Local = time.UTC
+	t.Cleanup(func() { time.Local = local })
+	screens := make([]string, 2)
+	for i, withConsoles := range []bool{false, true} {
+		m, base := supervisorModel(t)
+		base.observation = factory.SupervisorObservation{Status: "healthy", ActorID: 8, ActorName: "Observer", CheckedAt: epoch.Add(-time.Minute), NextCheckAt: epoch.Add(time.Minute), GraceSeconds: 30, Note: "Reviewed"}
+		if withConsoles { // the real client: it implements the console reads and returns none
+			m.client = &consoleScript{supervisorScript: base}
+		}
+		m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 3, Name: "Core"})().(supervisorResult), epoch)
+		for _, key := range []string{"w", "t"} {
+			if m.supervisorKey(key) != nil {
+				t.Fatalf("%s opened a terminal", key)
+			}
+		}
+		screens[i] = render(m.screen(epoch))
+	}
+	if screens[0] != screens[1] || !strings.Contains(screens[0], "No managed console") || strings.Contains(screens[0], "w watch") {
+		t.Fatalf("the screen changed:\n%s\n---\n%s", screens[0], screens[1])
 	}
 }
 

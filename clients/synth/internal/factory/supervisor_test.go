@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -130,7 +131,7 @@ func TestSupervisorSessionsCarryTheCallersRole(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	c.credential = fixedCredential(sessionHeader, "fake-session")
+	signedIn(t, c)
 	rows, err := c.SupervisorSessions(t.Context())
 	if err != nil || len(rows) != 2 || rows[0].Role != "type" || rows[1].Role != "watch" || rows[0].PresetID != 3 || strings.ContainsRune(rows[0].Model, 0x1b) || rows[1].WaitingReason != "" {
 		t.Fatalf("list: %+v %v", rows, err)
@@ -155,10 +156,35 @@ func TestSupervisorSessionsRefuseInvalidRows(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := serve(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, wire) })
-			c.credential = fixedCredential(sessionHeader, "fake-session")
+			signedIn(t, c)
 			if _, err := c.SupervisorSessions(t.Context()); !errors.Is(err, ErrSchema) {
 				t.Errorf("got %v; want a schema error", err)
 			}
 		})
+	}
+}
+
+func TestSupervisorSessionsStayQuietWithoutSignIn(t *testing.T) {
+	// No stored session: the read sends nothing, and the screen stays as it is without sign-in.
+	c := serve(t, func(http.ResponseWriter, *http.Request) { t.Error("sent a request without a user session") })
+	c.sessions = FileSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if rows, err := c.SupervisorSessions(t.Context()); rows != nil || err != nil {
+		t.Fatalf("no session: %v, %v", rows, err)
+	}
+	// Sign-in off: the controller answers 409. That is no consoles, not a failure.
+	c = serve(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		io.WriteString(w, `{"detail":"supervisor_sessions_require_signin"}`)
+	})
+	signedIn(t, c)
+	if rows, err := c.SupervisorSessions(t.Context()); rows != nil || err != nil {
+		t.Fatalf("409: %v, %v", rows, err)
+	}
+	// Any other refusal still reaches the screen.
+	c = serve(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+	signedIn(t, c)
+	var he *HTTPError
+	if _, err := c.SupervisorSessions(t.Context()); !errors.As(err, &he) || he.Status != 500 {
+		t.Fatalf("500: %v", err)
 	}
 }

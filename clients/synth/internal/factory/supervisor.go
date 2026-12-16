@@ -131,9 +131,19 @@ func (r sessionRow) session() (SupervisorSession, error) {
 const supervisorSessionsPath = "/api/v1/supervisor-sessions"
 
 // SupervisorSessions reads the sessions the user may see, each with the user's role.
+// Consoles belong to signed-in users. With no stored session for this origin, or when
+// the controller answers 409 because sign-in is off, there are none and the screen
+// stays as it is without sign-in.
 func (c *Client) SupervisorSessions(ctx context.Context) ([]SupervisorSession, error) {
+	if _, found, err := c.sessions.Load(c.origin); err != nil || !found {
+		return nil, nil // no request goes out; a session file error shows on the observation read
+	}
 	raw, err := c.getJSON(ctx, supervisorSessionsPath, nil, true)
 	if err != nil {
+		var he *HTTPError
+		if errors.As(err, &he) && he.Status == http.StatusConflict {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var rows []sessionRow
