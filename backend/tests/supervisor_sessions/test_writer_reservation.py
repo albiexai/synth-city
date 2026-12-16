@@ -1,0 +1,201 @@
+"""#2374 (S5a-2): one writer at a time per Supervisor pane. Synthetic sessions and a fake pane hub; no tmux."""
+
+import asyncio
+from datetime import datetime, timedelta
+import shutil
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app import database
+from app.models.database import (
+    AgentTeamPreset, FactoryAuditEvent, FactoryUser, SupervisorSession, SupervisorWriterReservation as Reservation,
+    TeamGithubScope,
+)
+from app.services import factory_audit_service as audit
+from app.services.external_agent_mail_service import external_agent_mail_service
+from app.services.supervisor_sessions import service, writer
+
+pytestmark = pytest.mark.asyncio
+
+T0 = datetime(2026, 12, 16, 1, 0, 0)
+ACTOR = audit.derive_actor(actor_kind="operator")
+_SCHEMA: list = []
+
+
+async def _schema_copy(tmp_path_factory, tmp_path):
+    """One schema build per run; every test gets its own copy of the empty database."""
+    if not _SCHEMA:
+        template = tmp_path_factory.mktemp("schema") / "writer.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{template}")
+        async with engine.begin() as conn:
+            await conn.run_sync(database.Base.metadata.create_all)
+        await engine.dispose()
+        _SCHEMA.append(template)
+    target = tmp_path / "writer.db"
+    shutil.copyfile(_SCHEMA[0], target)
+    return target
+
+
+@pytest_asyncio.fixture
+async def env(tmp_path_factory, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{await _schema_copy(tmp_path_factory, tmp_path)}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessions() as db:
+        db.add_all([
+            FactoryUser(id=1, display_name="Owner", role="member"),
+            AgentTeamPreset(id=1, name="Served team"),
+            TeamGithubScope(id=1, preset_id=1, repo_owner="example", repo_name="test", repo_path=str(tmp_path)),
+        ])
+        await db.flush()
+        actor = await external_agent_mail_service.stage_owned_actor(db, owner_user_id=1)
+        db.add(SupervisorSession(
+            id=1, actor_id=actor.id, owner_user_id=1, preset_id=1, scope_id=1, provider="codex-cli", state="running",
+            tmux_session=f"synth-supervisor-{actor.id}-1", pane_id="%7", pane_pid=4242, pane_proc_start="1234",
+            boot_id="boot",
+        ))
+        await db.commit()
+    sent: list[bytes] = []
+
+    async def send(data: bytes) -> None:
+        sent.append(data)
+
+    yield SimpleNamespace(sessions=sessions, sent=sent, send=send)
+    await engine.dispose()
+
+
+async def take(env, ref, *, kind="terminal", at=T0):
+    async with env.sessions() as db:
+        return await writer.acquire(db, session_id=1, holder_kind=kind, holder_ref=ref, user_id=1, now=at, actor=ACTOR)
+
+
+async def write(env, acquired, data, *, at, ref=None):
+    async with env.sessions() as db:
+        await writer.send_as_writer(db, acquired.reservation.id, holder_ref=ref or acquired.reservation.holder_ref,
+                                    data=data, send=env.send, now=at)
+
+
+async def rows(env):
+    async with env.sessions() as db:
+        return {row.holder_ref: (row.released_at is None, row.release_reason)
+                for row in (await db.scalars(select(Reservation).order_by(Reservation.id))).all()}
+
+
+async def test_one_live_writer_per_session(env):
+    await take(env, "tab-a")
+    with pytest.raises(writer.WriterBusy) as busy:
+        await take(env, "paste-b", kind="paste", at=T0 + timedelta(seconds=5))
+    assert (busy.value.status, busy.value.code, busy.value.holder) == (409, "supervisor_writer_busy", "the owner's terminal")
+    assert await rows(env) == {"tab-a": (True, None)}
+
+
+async def test_an_expired_writer_is_taken_over(env):
+    await take(env, "tab-a")
+    later = await take(env, "tab-b", at=T0 + timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS + 1))
+    assert later.displaced == ("tab-a",)
+    assert await rows(env) == {"tab-a": (False, "timeout"), "tab-b": (True, None)}
+
+
+async def test_old_holder_cannot_write_after_takeover(env):
+    first = await take(env, "tab-a")
+    second = await take(env, "tab-b", at=T0 + timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS + 1))
+    with pytest.raises(writer.WriterLost):
+        await write(env, first, b"from a", at=T0 + timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS + 2))
+    await write(env, second, b"from b", at=T0 + timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS + 2))
+    assert env.sent == [b"from b"]
+
+
+async def test_old_holder_cannot_write_after_release(env):
+    first = await take(env, "tab-a")
+    async with env.sessions() as db:
+        await writer.release(db, first.reservation.id, holder_ref="tab-a", reason="detach", now=T0, actor=ACTOR)
+    with pytest.raises(writer.WriterLost):
+        await write(env, first, b"late", at=T0 + timedelta(seconds=1))
+    assert env.sent == [] and await rows(env) == {"tab-a": (False, "detach")}
+
+
+async def test_another_holder_cannot_release_the_writer(env):
+    first = await take(env, "tab-a")
+    async with env.sessions() as db:
+        await writer.release(db, first.reservation.id, holder_ref="tab-b", reason="detach", now=T0, actor=ACTOR)
+    await write(env, first, b"still mine", at=T0 + timedelta(seconds=1))
+    assert env.sent == [b"still mine"] and await rows(env) == {"tab-a": (True, None)}
+
+
+async def test_heartbeat_by_another_holder_fails(env):
+    first = await take(env, "tab-a")
+    with pytest.raises(writer.WriterLost):
+        await write(env, first, b"spoofed", at=T0 + timedelta(seconds=1), ref="tab-b")
+    assert env.sent == []
+
+
+async def test_heartbeats_keep_the_writer_and_silence_ends_it(env):
+    first = await take(env, "tab-a")
+    for second in (30, 80):  # each send renews the reservation
+        await write(env, first, b"x", at=T0 + timedelta(seconds=second))
+    with pytest.raises(writer.WriterLost):
+        await write(env, first, b"y", at=T0 + timedelta(seconds=80 + writer.WRITER_TIMEOUT_SECONDS + 1))
+    assert env.sent == [b"x", b"x"]
+
+
+async def test_concurrent_acquire_one_wins(env):
+    results = await asyncio.gather(take(env, "tab-a"), take(env, "tab-b"), return_exceptions=True)
+    assert sorted(type(result).__name__ for result in results) == ["Acquired", "WriterBusy"]
+    assert sum(live for live, _reason in (await rows(env)).values()) == 1
+
+
+async def test_the_emergency_key_takes_over_a_live_holder(env):
+    first = await take(env, "tab-a")
+    emergency = await take(env, "break-glass-1", kind="emergency", at=T0 + timedelta(seconds=1))
+    assert emergency.displaced == ("tab-a",)
+    assert await rows(env) == {"tab-a": (False, "break_glass"), "break-glass-1": (True, None)}
+    with pytest.raises(writer.WriterLost):
+        await write(env, first, b"from a", at=T0 + timedelta(seconds=2))
+    async with env.sessions() as db:
+        events = [(row.event_kind, row.sanitized_reason, row.after_values["holder_kind"]) for row in (await db.scalars(
+            select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind.like("supervisor_writer.%"))
+            .order_by(FactoryAuditEvent.id))).all()]
+    assert events[-2:] == [("supervisor_writer.release", "break_glass", "terminal"),
+                           ("supervisor_writer.acquire", "break_glass", "emergency")]
+
+
+class FakePanes:
+    def __init__(self, record):
+        self.rows = {record.tmux_session: [(record.pane_id, record.pane_pid)]}
+
+    def panes(self):
+        return self.rows
+
+    def boot_id(self):
+        return "boot"
+
+    def process_matches(self, pid, start_time):
+        return (pid, start_time) == (4242, "1234")
+
+
+class KeepsRunning:
+    def kill_session(self, name, *, supervisor):
+        return {"killed": False}
+
+
+@pytest.mark.parametrize("ending", ["stop_requested", "stopped", "lost"])
+async def test_the_session_ending_releases_its_writer(env, ending):
+    await take(env, "tab-a")
+    async with env.sessions() as db:
+        record = await db.get(SupervisorSession, 1)
+        if ending == "stop_requested":  # running -> stopping, before the pane is killed
+            await service.stop_record(db, record, ACTOR, probe=FakePanes(record), spawner=KeepsRunning())
+        elif ending == "stopped":
+            await service._finish_stop(db, record, ACTOR, "owner_stop")
+        else:
+            await service.mark_lost(db, record, T0, "pane_gone", ACTOR)
+            await db.commit()
+    assert await rows(env) == {"tab-a": (False, "session_ended")}
+    async with env.sessions() as db:
+        released = (await db.scalars(select(FactoryAuditEvent.sanitized_reason).where(
+            FactoryAuditEvent.event_kind == "supervisor_writer.release"))).all()
+    assert released == ["session_ended"]
+

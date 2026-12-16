@@ -1184,6 +1184,29 @@ class SupervisorSession(Base):
     end_reason: Mapped[str | None] = mapped_column(String)
 
 
+class SupervisorWriterReservation(Base):
+    """Who may type into a Supervisor's pane right now. One live row per session; never a token or console text."""
+
+    __tablename__ = "supervisor_writer_reservations"
+    __table_args__ = (
+        Index(
+            "uix_supervisor_writer_live", "supervisor_session_id", unique=True,
+            sqlite_where=text("released_at IS NULL"), postgresql_where=text("released_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    supervisor_session_id: Mapped[int] = mapped_column(ForeignKey("supervisor_sessions.id"), index=True)
+    holder_kind: Mapped[str] = mapped_column(String)
+    # A connection or request id chosen by the controller.
+    holder_ref: Mapped[str] = mapped_column(String)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id"))
+    acquired_at: Mapped[datetime] = mapped_column(DateTime)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime)
+    release_reason: Mapped[str | None] = mapped_column(String)
+
+
 class ManagedSupervisorRun(Base):
     """Reservation survives process loss. Only a proven exit clears ended_at's unique slot."""
 

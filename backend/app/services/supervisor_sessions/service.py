@@ -28,6 +28,7 @@ from app.services.github_workspace_service import GithubWorkspaceError, github_w
 from app.services.principal import Principal
 from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_ownership import is_active_team_director
+from app.services.supervisor_sessions import writer
 from app.services.team_directors_service import serialize_policy_write
 from app.services.user_sessions import signin_enabled
 from app.utils.path_utils import resolve_scope_user
@@ -408,6 +409,7 @@ async def stop_record(
     if record.state == "running":
         record.state = "stopping"
         record.end_reason = None
+        await writer.release_for_session(db, record, now=datetime.utcnow(), actor=actor)
         access_revocation.recheck_after_commit(db)
         await audit_lifecycle(db, record, "stop_requested", actor, reason)
         await db.commit()
@@ -436,6 +438,7 @@ async def _finish_stop(
     record.state = "stopped"
     record.ended_at = datetime.utcnow()
     record.end_reason = "stopped"
+    await writer.release_for_session(db, record, now=record.ended_at, actor=actor)
     access_revocation.recheck_after_commit(db)
     await audit_lifecycle(db, record, "stop", actor, reason)
     await db.commit()
@@ -498,6 +501,7 @@ async def mark_lost(
     record.ended_at = None if hold_reservation else now
     record.end_reason = reason
     record.verified_at = None
+    await writer.release_for_session(db, record, now=now, actor=actor)
     access_revocation.recheck_after_commit(db)
     await audit_lifecycle(db, record, "lost", actor, reason)
 

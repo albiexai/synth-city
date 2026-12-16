@@ -2606,3 +2606,27 @@ async def test_upgrade_every_team_has_a_director_guard_removal(monkeypatch):
             assert 7 not in eligible
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_writer_reservations_arrive_with_their_live_writer_index():
+    """#2374: a database from before S5a-2 gains the reservation table and its one-live-writer index at startup."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("DROP TABLE supervisor_writer_reservations"))
+            for _ in range(2):  # startup: create missing tables, then the compat migrations; twice is a no-op
+                await conn.run_sync(Base.metadata.create_all)
+                await _run_sqlite_compat_migrations(conn)
+            ddl = await conn.scalar(text("SELECT sql FROM sqlite_master WHERE name='uix_supervisor_writer_live'"))
+            assert "UNIQUE" in ddl and "WHERE released_at IS NULL" in ddl
+            row = ("INSERT INTO supervisor_writer_reservations (supervisor_session_id, holder_kind, holder_ref, "
+                   "acquired_at, heartbeat_at, released_at) VALUES (7, 'terminal', :ref, CURRENT_TIMESTAMP, "
+                   "CURRENT_TIMESTAMP, :released)")
+            await conn.execute(text(row), {"ref": "old", "released": datetime(2026, 12, 16)})
+            await conn.execute(text(row), {"ref": "live", "released": None})
+            with pytest.raises(IntegrityError):
+                await conn.execute(text(row), {"ref": "second-live", "released": None})
+    finally:
+        await engine.dispose()
