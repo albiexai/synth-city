@@ -10,6 +10,7 @@ import re
 import secrets
 import shlex
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
@@ -169,6 +170,11 @@ class GithubWorkspaceService:
             await process.wait()
             command = _redact_git_diagnostic(shlex.join(args))
             return 124, f"git {command} timed out after {GIT_TIMEOUT_SECONDS}s"
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            raise
         return process.returncode, stdout.decode("utf-8", "replace")
 
     def _parse_proc_start(self, raw: str) -> str | None:

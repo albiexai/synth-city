@@ -146,7 +146,7 @@ for (const width of [1440, 390]) {
         await page.goto('/repositories/1#workspaces')
         const workspaceStatus = page.getByRole('button', { name: 'Load workspace status' })
         await expect(workspaceStatus).toHaveAttribute('aria-disabled', 'true')
-        await expect(workspaceStatus).toHaveAccessibleDescription('Only an admin can do this.')
+        await expect(workspaceStatus).toHaveAccessibleDescription('You are not a Director of this team.')
         await workspaceStatus.press('Enter')
         await workspaceStatus.dispatchEvent('click')
 

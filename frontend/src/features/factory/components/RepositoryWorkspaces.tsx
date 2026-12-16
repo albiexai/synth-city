@@ -6,12 +6,14 @@ import { isOperatorTokenRequired } from "@/features/agent-teams/operatorAuth";
 import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
 import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
-import { apiClient } from "@/lib/api";
+import { usePermissions } from "@/features/auth/usePermissions";
+import { apiClient, ApiHttpError } from "@/lib/api";
+import type { DirectorCredential } from "@/lib/authHeaders";
 import { anchor } from "./styles";
 
 type Workspace = {
   workspace_id: number;
-  path: string;
+  path: string | null;
   state: "free" | "leased" | "blocked" | "missing";
   reason: string | null;
   leased_issue_number: number | null;
@@ -21,6 +23,13 @@ type WorkspaceReadiness = {
   scope_id: number;
   workspaces: Workspace[];
   waiting_items: { work_item_id: number; issue_number: number; reason: string }[];
+};
+
+type Observation = {
+  result: WorkspaceReadiness;
+  credential: DirectorCredential;
+  fullView: boolean;
+  legacyKey: boolean;
 };
 
 const workspaceStates = { free: "Free", leased: "Leased", blocked: "Blocked", missing: "Missing" };
@@ -34,14 +43,26 @@ const waitingReasons: Record<string, string> = {
   no_free_workspace: "No workspace is free.",
 };
 
-export function RepositoryWorkspaces({ scopeId }: { scopeId: number }) {
+export function RepositoryWorkspaces({ scopeId, presetId }: { scopeId: number; presetId: number }) {
   const { hash } = useLocation();
   const card = useRef<HTMLElement>(null);
-  const access = useTeamAction("admin");
-  const { withOperatorToken, tokenDialog } = useOperatorTokenFlow("to read workspace status");
-  const [data, setData] = useState<WorkspaceReadiness | null>(null);
+  const { mode, role } = usePermissions();
+  const access = useTeamAction(role === "admin" ? "admin" : "team_director", presetId);
+  const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow("to read workspace status");
+  const [observation, setObservation] = useState<Observation | null>(null);
   const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // With sign-in off, the key authorizes the fetch. Later changes to the saved key leave its result visible.
+  const legacyView = mode === "signin_off" && observation?.legacyKey === true;
+  const fullView = role === "admin" || directorCredential?.kind === "key" || legacyView;
+  const matchesCredential = legacyView || (observation?.legacyKey === false
+    && observation.credential.kind === directorCredential?.kind && observation.credential.token === directorCredential.token);
+  const data = access.allowed && observation?.result.scope_id === scopeId && observation.fullView === fullView
+    && matchesCredential ? observation.result : null;
+
+  useEffect(() => {
+    if (!data && observation) setObservation(null);
+  }, [data, observation]);
 
   useEffect(() => {
     if (hash === "#workspaces") {
@@ -53,20 +74,26 @@ export function RepositoryWorkspaces({ scopeId }: { scopeId: number }) {
   async function load() {
     if (!access.isAllowed()) return;
     setLoading(true);
-    setData(null);
-    setFailed(false);
+    setObservation(null);
+    setErrorMessage(null);
     try {
-      const result = await withOperatorToken((token) => {
+      const read = await withOperatorToken(async (credential) => {
         access.assertAllowed();
-        return apiClient<WorkspaceReadiness>(`agent-teams/github-scopes/${scopeId}/workspaces/readiness`, {
-          headers: operatorHeaders(token),
+        const legacyKey = mode === "signin_off" && credential.kind === "key";
+        const result = await apiClient<WorkspaceReadiness>(`agent-teams/github-scopes/${scopeId}/workspaces/readiness`, {
+          headers: operatorHeaders(credential),
         });
+        return { result, credential, legacyKey, fullView: role === "admin" || credential.kind === "key" };
       });
-      if (result.scope_id !== scopeId) throw new Error("Workspace status scope changed");
-      setData(result);
+      if (read.result.scope_id !== scopeId) throw new Error("Workspace status scope changed");
+      if (access.isAllowed()) setObservation(read);
     } catch (error) {
       if (!isOperatorTokenRequired(error)) {
-        setFailed(true);
+        if (error instanceof ApiHttpError && error.code === "workspace_readiness_limit") {
+          setErrorMessage("This scope exceeds the workspace status view limit. An admin can load the full view.");
+        } else {
+          setErrorMessage("Workspace status could not be loaded.");
+        }
       }
     } finally {
       setLoading(false);
@@ -90,14 +117,16 @@ export function RepositoryWorkspaces({ scopeId }: { scopeId: number }) {
       </div>
       <ReadOnlyNotice id={access.id} reason={access.reason} />
       {access.allowed && loading && <p role="status" className="text-sm text-muted-foreground">Loading workspace status…</p>}
-      {access.allowed && failed && <p role="alert" className="text-sm text-destructive">Workspace status could not be loaded.</p>}
+      {access.allowed && errorMessage && <p role="alert" className="text-sm text-destructive">{errorMessage}</p>}
       {access.allowed && data && (
         <div className="space-y-3 text-sm">
           {data.workspaces.length ? (
             <ul aria-label="Dispatch workspaces" className="divide-y">
               {data.workspaces.map((workspace) => (
                 <li key={workspace.workspace_id} className="grid min-w-0 gap-1 py-2 sm:grid-cols-[minmax(0,1fr)_14rem] sm:gap-4">
-                  <code className="break-all text-xs text-muted-foreground">{workspace.path}</code>
+                  <code className="break-all text-xs text-muted-foreground">
+                    {fullView && workspace.path ? workspace.path : `Workspace #${workspace.workspace_id}`}
+                  </code>
                   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
                     <span className="font-medium">
                       {workspaceStates[workspace.state]}

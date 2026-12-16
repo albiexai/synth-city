@@ -1,4 +1,5 @@
 """Workspace readiness distinguishes capacity from operator-repairable blockers."""
+import asyncio
 from datetime import datetime
 
 import pytest
@@ -7,7 +8,9 @@ from sqlalchemy import text
 
 from app.database import _run_sqlite_compat_migrations
 from app.models.database import AgentTeamPreset, GithubWorkItem, GithubWorkspace, TeamGithubScope
-from app.services.github_workspace_readiness import explain_workspace_wait, read_workspace_readiness
+from app.services.github_workspace_readiness import (
+    WorkspaceReadinessLimitExceeded, explain_workspace_wait, read_workspace_readiness,
+)
 from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.test_github_workspace_service import _workspace_database
 
@@ -27,6 +30,61 @@ async def _seed_workspace_scope(db, tmp_path):
 @pytest_asyncio.fixture
 async def workspace_scope(db, tmp_path):
     return await _seed_workspace_scope(db, tmp_path)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overflow", ["workspaces", "waiting_items"])
+async def test_director_workspace_readiness_detects_overflow_before_probing(db, workspace_scope, tmp_path, monkeypatch, overflow):
+    if overflow == "workspaces":
+        db.add_all([
+            GithubWorkspace(scope_id=workspace_scope.id, path=str(tmp_path / f"workspace-{number}"))
+            for number in range(65)
+        ])
+    else:
+        db.add(GithubWorkspace(scope_id=workspace_scope.id, path=str(tmp_path / "workspace")))
+        db.add_all([
+            GithubWorkItem(scope_id=workspace_scope.id, issue_number=number + 1, issue_title="Waiting",
+                           issue_url="https://example.test/issues", github_updated_at=datetime.utcnow(),
+                           dispatch_status="pending", pending_reason="queued_no_workspace")
+            for number in range(65)
+        ])
+    await db.flush()
+
+    def unexpected_probe(_workspace):
+        pytest.fail("Overflow must be detected before reading any workspace path")
+
+    monkeypatch.setattr("app.services.github_workspace_readiness._workspace_path_blocker", unexpected_probe)
+    with pytest.raises(WorkspaceReadinessLimitExceeded):
+        await read_workspace_readiness(db, workspace_scope, director_view=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_workspace_probe_reaps_the_git_child(monkeypatch):
+    started = asyncio.Event()
+    actions = []
+
+    class Process:
+        async def communicate(self):
+            started.set()
+            await asyncio.Future()
+
+        def kill(self):
+            actions.append("kill")
+
+        async def wait(self):
+            actions.append("wait")
+
+    async def create_process(*args, **kwargs):
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+    probe = asyncio.create_task(github_workspace_service._run_git(["rev-parse", "--show-toplevel"]))
+    await started.wait()
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    assert actions == ["kill", "wait"]
 
 
 @pytest.mark.invariant

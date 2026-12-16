@@ -54,6 +54,7 @@ _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
 }
 
 _DIRECTOR_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
+    "/agent-teams/github-scopes/{scope_id}/workspaces/readiness": (("scope", "scope_id"),),
     "/agent-teams/presets/{preset_id}/supervisor": (("preset", "preset_id"),),
     # S3c part B: the two redacted projections a Supervisor reads (#2442).
     "/agent-teams/presets/{preset_id}/supervisor-view/workspaces": (("preset", "preset_id"),),
@@ -151,7 +152,6 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/agent-teams/github-scopes/{scope_id}/activation-readiness",
         "/agent-teams/github-scopes/{scope_id}/delivery-policy/history",
         "/agent-teams/github-scopes/{scope_id}/workspaces",
-        "/agent-teams/github-scopes/{scope_id}/workspaces/readiness",
         "/agent-teams/presets/{preset_id}/work-items/{item_id}/accepted-source-imports",
         "/agent-teams/presets/{preset_id}/work-items/{item_id}/observation-pauses",
         "/agent-teams/presets/{preset_id}/work-settings",

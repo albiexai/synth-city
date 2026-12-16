@@ -9,7 +9,7 @@ import { ExternalActorsPage } from '@/features/agent-mail/ExternalActorsPage'
 import { ThreadDialog } from '@/features/agent-mail/ThreadDialog'
 import { HarnessMailSetup } from '@/features/agent-mail/HarnessMailSetup'
 import { useAgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
-import { setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { PermissionsProvider } from '@/features/auth/usePermissions'
 import { refreshAuth, resetAuthState } from '@/features/auth/useSession'
@@ -127,26 +127,96 @@ function SnapshotActions() {
 }
 
 describe('S3-b3 role actions', () => {
-  it('keeps workspace readiness admin-only and uses a keyless session after promotion', async () => {
-    const { fetch, requests, changeRole } = await authenticate('member', [1], (path) =>
-      path === WORKSPACE ? jsonResponse({ scope_id: 3, workspaces: [], waiting_items: [] }) : jsonResponse({}, 404))
+  it('uses a keyless session for the team Director and discards an earlier admin view', async () => {
+    let workspacePath: string | null = null
+    const { fetch, requests, changeRole } = await authenticate('member', [2], (path) =>
+      path === WORKSPACE ? jsonResponse({ scope_id: 3, workspaces: [{
+        workspace_id: 8, path: workspacePath, state: 'free', reason: null, leased_issue_number: null,
+      }], waiting_items: [] }) : jsonResponse({}, 404))
     setOperatorToken('synthetic-stored-key')
-    renderPage(<RepositoryWorkspaces scopeId={3} />)
+    renderPage(<RepositoryWorkspaces scopeId={3} presetId={1} />)
 
     const load = screen.getByRole('button', { name: 'Load workspace status' })
     expect(load).toHaveAttribute('aria-disabled', 'true')
-    expect(load).toHaveAccessibleDescription(ADMIN_NOTICE)
+    expect(load).toHaveAccessibleDescription(TEAM_NOTICE)
     await activate(load)
     expect(requests.some(request => request.path === WORKSPACE)).toBe(false)
     expect(screen.queryByRole('dialog')).toBeNull()
 
-    await changeRole('admin', [1])
+    await changeRole('member', [1])
     fireEvent.click(load)
-    expect(await screen.findByText('No workspaces are configured.')).toBeVisible()
+    expect(await screen.findByText('Workspace #8')).toBeVisible()
     const request = fetch.mock.calls.find(([url]) => String(url).endsWith(WORKSPACE))
     const headers = new Headers(request?.[1]?.headers)
     expect(headers.get('X-Synth-City-User-Session')).toBe(SESSION)
     expect(headers.has('X-Synth-City-Operator-Token')).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await changeRole('admin', [])
+    workspacePath = '/fixture/private-workspace'
+    fireEvent.click(screen.getByRole('button', { name: 'Load workspace status' }))
+    expect(await screen.findByText(workspacePath)).toBeVisible()
+    await changeRole('member', [1])
+    expect(screen.queryByText(workspacePath)).toBeNull()
+    expect(screen.getByRole('button', { name: 'Load workspace status' })).not.toHaveAttribute('aria-disabled')
+  })
+
+  it('shows legacy workspace status when the browser cannot store the prompted key', async () => {
+    const workspacePath = '/fixture/key-only-workspace'
+    const { fetch } = fixtureFetch((path) => {
+      if (path === 'auth/status') return jsonResponse({ signin_enabled: false, device_flow_enabled: false })
+      if (path === WORKSPACE) return jsonResponse({ scope_id: 3, workspaces: [{
+        workspace_id: 8, path: workspacePath, state: 'free', reason: null, leased_issue_number: null,
+      }], waiting_items: [] })
+      return jsonResponse({}, 404)
+    })
+    await refreshAuth()
+    const setItem = Storage.prototype.setItem
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === PRODUCT_STORAGE_KEYS.operator) throw new DOMException('Storage is unavailable', 'SecurityError')
+      setItem.call(this, key, value)
+    })
+    try {
+      renderPage(<RepositoryWorkspaces scopeId={3} presetId={1} />)
+      await userEvent.click(screen.getByRole('button', { name: 'Load workspace status' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Director key' })
+      await userEvent.type(within(dialog).getByLabelText(/^Director key/), 'synthetic-entered-key')
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Use key' }))
+      expect(await screen.findByText(workspacePath)).toBeVisible()
+      expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.operator)).toBeNull()
+      const request = fetch.mock.calls.find(([url]) => String(url).endsWith(WORKSPACE))
+      expect(new Headers(request?.[1]?.headers).get('X-Synth-City-Operator-Token')).toBe('synthetic-entered-key')
+    } finally {
+      storage.mockRestore()
+    }
+  })
+
+  it('keeps already-loaded legacy workspace status after the saved key changes', async () => {
+    const workspacePath = '/fixture/legacy-workspace'
+    const { requests } = fixtureFetch((path) => {
+      if (path === 'auth/status') return jsonResponse({ signin_enabled: false, device_flow_enabled: false })
+      if (path === WORKSPACE) return jsonResponse({ scope_id: 3, workspaces: [{
+        workspace_id: 8, path: workspacePath, state: 'free', reason: null, leased_issue_number: null,
+      }], waiting_items: [] })
+      return jsonResponse({}, 404)
+    })
+    setOperatorToken('synthetic-first-key')
+    await refreshAuth()
+    renderPage(<RepositoryWorkspaces scopeId={3} presetId={1} />)
+    await userEvent.click(screen.getByRole('button', { name: 'Load workspace status' }))
+    expect(await screen.findByText(workspacePath)).toBeVisible()
+
+    await act(async () => {
+      setOperatorToken('synthetic-replacement-key')
+      await refreshAuth()
+    })
+    expect(screen.getByText(workspacePath)).toBeVisible()
+    await act(async () => {
+      clearOperatorToken()
+      await refreshAuth()
+    })
+    expect(screen.getByText(workspacePath)).toBeVisible()
+    expect(requests.filter(({ path }) => path === WORKSPACE)).toHaveLength(1)
   })
 
   it('guards campaign start previews across teams and enables an admin after self-add refresh', async () => {

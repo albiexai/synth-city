@@ -3391,7 +3391,7 @@ class GithubWorkspaceListResponse(BaseModel):
 
 class GithubWorkspaceReadiness(BaseModel):
     workspace_id: int
-    path: str
+    path: str | None
     kind: str
     state: Literal["free", "leased", "blocked", "missing"]
     reason: str | None = None
