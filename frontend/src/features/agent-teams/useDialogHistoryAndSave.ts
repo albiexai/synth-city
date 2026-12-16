@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 export type HistoryState = 'loading' | 'ready' | 'failed'
+type DialogError = { source: 'history' | 'save'; message: string }
 
 export function mergeHistoryEntries<Entry>(
   current: Entry[],
@@ -41,7 +42,10 @@ export function useDialogHistoryAndSave<Entry, Page extends { entries: Entry[]; 
 }) {
   const [history, setHistory] = useState<{ page: Page; entries: Entry[] }>()
   const [historyState, setHistoryState] = useState<HistoryState>('loading')
-  const [error, setError] = useState<string | null>(null)
+  const [error, setDialogError] = useState<DialogError | null>(null)
+  const setError = useCallback((message: string | null) => {
+    setDialogError(message === null ? null : { source: 'save', message })
+  }, [])
   const [saving, setSaving] = useState(false)
   const lifetime = useRef<symbol | null>(null)
   const savePending = useRef(false)
@@ -76,11 +80,12 @@ export function useDialogHistoryAndSave<Entry, Page extends { entries: Entry[]; 
         entries: mergeHistoryEntries(cursor === undefined ? [] : previous?.entries ?? [], page.entries, entryId),
       }))
       setHistoryState('ready')
-      if (clearErrorOnRead) setError(null)
+      setDialogError((current) => clearErrorOnRead || current?.source === 'history' ? null : current)
     } catch (failure) {
       if (!isCurrent()) return
       if (cursor === undefined) setHistoryState('failed')
-      setError(`${readErrorTitle}: ${describeError(failure)}`)
+      const message = `${readErrorTitle}: ${describeError(failure)}`
+      setDialogError((current) => current?.source === 'save' ? current : { source: 'history', message })
     } finally {
       if (requests.get(cursor) === request) requests.delete(cursor)
     }
@@ -108,5 +113,5 @@ export function useDialogHistoryAndSave<Entry, Page extends { entries: Entry[]; 
     }
   }
 
-  return { history, historyState, error, setError, saving, loadHistory, runSave }
+  return { history, historyState, error: error?.message ?? null, setError, saving, loadHistory, runSave }
 }
