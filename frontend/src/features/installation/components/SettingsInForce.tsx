@@ -1,6 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { toast } from 'sonner'
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import type { InstallationSettings, SettingRow } from '../types'
 
@@ -22,6 +25,50 @@ function Note({ row }: { row: SettingRow }) {
     )
   }
   return row.secret ? <span className="text-xs text-muted-foreground">Secret: only whether it is set</span> : null
+}
+
+function CopyEnvLine({ row }: { row: SettingRow }) {
+  const [showLine, setShowLine] = useState(false)
+  const field = useRef<HTMLTextAreaElement>(null)
+  const line = row.secret ? `${row.env_name}=` : row.env_line
+
+  useEffect(() => {
+    if (showLine) {
+      field.current?.focus()
+      field.current?.select()
+    }
+  }, [showLine])
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(line)
+      setShowLine(false)
+      toast.success('Copied the .env line.')
+    } catch {
+      setShowLine(true)
+      toast.error('Clipboard unavailable. Select the .env line to copy it.')
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="max-w-full whitespace-normal text-left"
+        aria-label={`Copy .env line for ${row.env_name}${row.secret ? ' (secret value omitted)' : ''}`}
+        title={row.secret ? 'The secret value is left out.' : undefined}
+        onClick={copy}
+      >
+        Copy .env line
+      </Button>
+      {showLine && (
+        <Textarea ref={field} readOnly rows={2} value={line} aria-label={`${row.env_name} .env line`}
+          className="min-h-0 wrap-anywhere font-mono text-xs" />
+      )}
+    </div>
+  )
 }
 
 export function SettingsInForce({ settings }: { settings: InstallationSettings }) {
@@ -52,15 +99,16 @@ export function SettingsInForce({ settings }: { settings: InstallationSettings }
         )}
       </div>
       <div role="table" aria-label="Settings in force" className="rounded-lg border bg-card">
-        <div role="row" className="hidden grid-cols-[minmax(0,2fr)_minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,2fr)] gap-3 border-b p-3 text-xs font-semibold md:grid">
-          <span role="columnheader">Setting</span><span role="columnheader">Value</span><span role="columnheader">Source</span><span role="columnheader">Note</span>
+        <div role="row" className="hidden grid-cols-[minmax(0,2fr)_minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,2fr)_minmax(0,1.5fr)] gap-3 border-b p-3 text-xs font-semibold md:grid">
+          <span role="columnheader">Setting</span><span role="columnheader">Value</span><span role="columnheader">Source</span><span role="columnheader">Note</span><span role="columnheader">Action</span>
         </div>
         {rows.map(row => (
-          <div key={row.name} role="row" className="grid gap-1 border-t p-3 first:border-t-0 md:grid-cols-[minmax(0,2fr)_minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,2fr)] md:items-start md:gap-3 md:[&:nth-child(2)]:border-t-0">
+          <div key={row.name} role="row" className="grid gap-1 border-t p-3 first:border-t-0 md:grid-cols-[minmax(0,2fr)_minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,2fr)_minmax(0,1.5fr)] md:items-start md:gap-3 md:[&:nth-child(2)]:border-t-0">
             <span role="cell" className="break-all font-mono text-xs">{row.name}</span>
             <span role="cell"><ValueCell row={row} /></span>
             <span role="cell" className="text-sm text-muted-foreground">{SOURCES[row.source]}</span>
             <span role="cell"><Note row={row} /></span>
+            <div role="cell" className="min-w-0"><CopyEnvLine row={row} /></div>
           </div>
         ))}
         {rows.length === 0 && <p className="p-3 text-sm text-muted-foreground">No setting matches that name.</p>}

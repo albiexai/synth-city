@@ -71,10 +71,10 @@ const checks = (over: Partial<InstallationChecks> = {}): InstallationChecks => (
 });
 const SETTINGS: InstallationSettings = {
   dotenv: "ok", invalid_fields: [], restart_needed: 2, rows: [
-    { name: "operator_token", secret: true, value: null, is_set: true, source: "dotenv", restart_needed: true, pending_value: null, pending_change: true },
-    { name: "github_token", secret: true, value: null, is_set: false, source: "default", restart_needed: false, pending_value: null, pending_change: false },
-    { name: "port", secret: false, value: "8000", source: "dotenv", is_set: true, restart_needed: true, pending_value: "9001", pending_change: false },
-    { name: "host", secret: false, value: "127.0.0.1", source: "default", is_set: true, restart_needed: false, pending_value: null, pending_change: false },
+    { name: "operator_token", env_name: "OPERATOR_TOKEN", env_line: "OPERATOR_TOKEN=", secret: true, value: null, is_set: true, source: "dotenv", restart_needed: true, pending_value: null, pending_change: true },
+    { name: "github_token", env_name: "GITHUB_TOKEN", env_line: "GITHUB_TOKEN=", secret: true, value: null, is_set: false, source: "default", restart_needed: false, pending_value: null, pending_change: false },
+    { name: "port", env_name: "PORT", env_line: "PORT=8000", secret: false, value: "8000", source: "dotenv", is_set: true, restart_needed: true, pending_value: "9001", pending_change: false },
+    { name: "host", env_name: "HOST", env_line: "HOST=127.0.0.1", secret: false, value: "127.0.0.1", source: "default", is_set: true, restart_needed: false, pending_value: null, pending_change: false },
   ],
 };
 
@@ -195,6 +195,43 @@ describe("the Installation checks", () => { // invariant
 });
 
 describe("Settings in force", () => { // invariant
+  const fakeSecret = "synthetic-copy-test-secret";
+  const malformedSecret = {
+    ...SETTINGS.rows[0], value: fakeSecret, pending_value: fakeSecret, env_line: `OPERATOR_TOKEN=${fakeSecret}`,
+  };
+
+  it("copies current and quoted assignments, and omits the secret even on a malformed row", async () => {
+    const quoted = 'RenamedHost="Local # development"';
+    const { clipboard } = open({ settings: { ...SETTINGS, rows: [
+      malformedSecret,
+      SETTINGS.rows[2],
+      { ...SETTINGS.rows[3], env_name: "RenamedHost", value: "Local # development", env_line: quoted },
+    ] } }, "/installation?tab=settings");
+    const table = await screen.findByRole("table", { name: "Settings in force" });
+    expect(within(table).getAllByRole("button", { name: /^Copy \.env line/ })).toHaveLength(3);
+    fireEvent.click(within(table).getByRole("button", { name: "Copy .env line for PORT" }));
+    fireEvent.click(within(table).getByRole("button", { name: "Copy .env line for RenamedHost" }));
+    fireEvent.click(within(table).getByRole("button", { name: "Copy .env line for OPERATOR_TOKEN (secret value omitted)" }));
+    await waitFor(() => expect(clipboard.mock.calls).toEqual([["PORT=8000"], [quoted], ["OPERATOR_TOKEN="]]));
+    expect(table).not.toHaveTextContent(fakeSecret);
+  });
+
+  it.each(["missing", "rejected"])("offers a selected redacted line when clipboard access is %s", async (failure) => {
+    const { clipboard } = open({ settings: { ...SETTINGS, rows: [malformedSecret] } }, "/installation?tab=settings");
+    if (failure === "missing") {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    } else {
+      clipboard.mockRejectedValueOnce(new Error("denied"));
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "Copy .env line for OPERATOR_TOKEN (secret value omitted)" }));
+    const fallback = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "OPERATOR_TOKEN .env line" });
+    expect(fallback).toHaveValue("OPERATOR_TOKEN=");
+    expect(fallback).toHaveFocus();
+    expect(fallback.selectionStart).toBe(0);
+    expect(fallback.selectionEnd).toBe("OPERATOR_TOKEN=".length);
+    expect(fallback).toHaveAttribute("readonly");
+  });
+
   it("shows secrets as set or not set only, notes a restart, and filters by name", async () => {
     open({}, "/installation?tab=settings");
     await screen.findByText("operator_token");

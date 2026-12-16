@@ -40,6 +40,8 @@ export interface FixPreview {
 
 export interface SettingRow {
   name: string
+  env_name: string
+  env_line: string
   secret: boolean
   value: string | null
   is_set: boolean
