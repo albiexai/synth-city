@@ -2259,8 +2259,12 @@ describe("guided repository setup", () => {
       fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
       if (options.baseRef) fireEvent.change(screen.getByLabelText(/^Base branch/), { target: { value: options.baseRef } });
       fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
-      fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Synthetic team" } });
+      // #2536: the button exists while the access check runs, but it stays disabled until the check settles. A click
+      // on the disabled button is dropped, so wait for it to be enabled, then for the configuration form to render.
+      const toConfiguration = await screen.findByRole("button", { name: "Continue to configuration" });
+      await waitFor(() => expect(toConfiguration).toBeEnabled());
+      fireEvent.click(toConfiguration);
+      fireEvent.change(await screen.findByLabelText("Team name"), { target: { value: "Synthetic team" } });
       fireEvent.change(screen.getByLabelText("Worker slots, one name per line"), { target: { value: options.workers ?? "Worker A" } });
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     }
