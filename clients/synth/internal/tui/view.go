@@ -489,6 +489,9 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 		add("PR", fmt.Sprintf("#%d %s", work.PR, pullURL(*work)), link)
 	}
 	add("State", work.Category, stateStyle(work.Category))
+	if work.RawCategory != "" {
+		add("Category", work.RawCategory, quiet) // what a newer controller sent
+	}
 	if work.Priority != 0 {
 		add("Priority", strconv.Itoa(work.Priority), heading)
 	}

@@ -363,3 +363,31 @@ func TestOffPageDetailDoesNotReplayBoardTransitions(t *testing.T) {
 		t.Fatalf("off-page item no longer monitored: %+v", s)
 	}
 }
+
+func TestBoardShowsDeferredAndUnknownCategories(t *testing.T) {
+	m, _ := testModel(t, 0)
+	m.width, m.height = 80, 12
+	later, newer := row(1, "deferred"), row(2, "unknown")
+	later.Title, newer.Title, newer.RawCategory = "Moved to the next milestone", "Added by a newer controller", "later"
+	sendPage(m, epoch, later, newer)
+	view := render(m.screen(epoch))
+	for _, want := range []string{"1 deferred", "1 unknown", "deferred", "Moved to the next milestone"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q:\n%s", want, view)
+		}
+	}
+	assertGolden(t, "board_deferred", view)
+	m.key("down", epoch)
+	m.key("enter", epoch)
+	reply(m, item, factory.Page{}, newer, nil, epoch)
+	if detail := render(m.screen(epoch)); !strings.Contains(detail, "unknown") || !strings.Contains(detail, "Category") || !strings.Contains(detail, "later") {
+		t.Fatalf("the detail does not keep the raw category:\n%s", detail)
+	}
+	m.key("esc", epoch)
+	m.key("up", epoch)
+	m.key("enter", epoch)
+	reply(m, item, factory.Page{}, later, nil, epoch)
+	if detail := render(m.screen(epoch)); strings.Contains(detail, "Category") {
+		t.Fatalf("a known category shows a raw line:\n%s", detail)
+	}
+}

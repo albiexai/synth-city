@@ -36,6 +36,8 @@ func stateStyle(category string) lipgloss.Style {
 		return changes
 	case "split":
 		return link
+	case "deferred":
+		return quiet.Italic(true)
 	case "finished":
 		return ready
 	default: // Queued or unknown.

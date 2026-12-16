@@ -285,7 +285,7 @@ func TestBackendFixtureParity(t *testing.T) {
 	} else if err != nil {
 		t.Fatal(err)
 	}
-	for _, pair := range [][2]string{{"work-items", "active"}, {"work-item", "pending"}} {
+	for _, pair := range [][2]string{{"work-items", "active"}, {"work-items", "deferred"}, {"work-item", "pending"}} {
 		b, err := os.ReadFile(filepath.Join(dir, pair[0]+".json"))
 		if err != nil {
 			t.Fatal(err)
@@ -440,6 +440,62 @@ func TestPostJSONErrorsKeepStatusAndHideBody(t *testing.T) {
 		var he *HTTPError
 		if !errors.As(err, &he) || he.Status != status || got != status || raw != nil || strings.Contains(err.Error(), "private") {
 			t.Errorf("%d: got %q %d %v", status, raw, got, err)
+		}
+	}
+}
+
+// pageWith decodes the deferred example after an edit to its top-level object.
+func pageWith(t *testing.T, edit func(page map[string]any)) (Page, error) {
+	t.Helper()
+	var page map[string]any
+	if err := json.Unmarshal(fixture(t, "deferred"), &page); err != nil {
+		t.Fatal(err)
+	}
+	edit(page)
+	raw, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decodePage(raw, nil)
+}
+
+func firstRow(page map[string]any) map[string]any { return page["items"].([]any)[0].(map[string]any) }
+
+func TestDeferredWorkDecodes(t *testing.T) {
+	page, err := decodePage(fixture(t, "deferred"), nil)
+	if err != nil || len(page.Items) != 1 || page.Items[0].Category != "deferred" || page.Items[0].RawCategory != "" || page.Counts["deferred"] != 1 {
+		t.Fatalf("%+v %v", page, err)
+	}
+	if !ValidCategoryFilter("deferred") {
+		t.Error("deferred is not a category filter")
+	}
+	// Older controllers leave a zero count out, as they do for split and waiting.
+	page, err = pageWith(t, func(p map[string]any) { delete(p["counts"].(map[string]any), "deferred") })
+	if err != nil || page.Counts["deferred"] != 0 {
+		t.Fatalf("a missing deferred count: %+v %v", page.Counts, err)
+	}
+	// The other counts are still required.
+	if _, err = pageWith(t, func(p map[string]any) { delete(p["counts"].(map[string]any), "finished") }); !errors.Is(err, ErrSchema) {
+		t.Errorf("a missing finished count: %v", err)
+	}
+}
+
+func TestUnknownFutureCategoryShowsAsUnknownAndKeepsItsValue(t *testing.T) {
+	page, err := pageWith(t, func(p map[string]any) { firstRow(p)["category"] = "later" })
+	if err != nil || page.Items[0].Category != "unknown" || page.Items[0].RawCategory != "later" {
+		t.Fatalf("%+v %v", page.Items, err)
+	}
+	if !bytes.Contains(page.Raw, []byte(`"later"`)) {
+		t.Error("the raw value is not kept in the raw JSON")
+	}
+	page, err = pageWith(t, func(p map[string]any) { firstRow(p)["category"] = "la\x1b[31mter" })
+	if err != nil || strings.ContainsRune(page.Items[0].RawCategory, 0x1b) {
+		t.Errorf("control characters stay in the raw category: %q %v", page.Items[0].RawCategory, err)
+	}
+	// A row with no category at all is still not a valid row.
+	for _, bad := range []any{"", nil} {
+		if _, err = pageWith(t, func(p map[string]any) { firstRow(p)["category"] = bad }); !errors.Is(err, ErrSchema) {
+			t.Errorf("category %v: %v", bad, err)
 		}
 	}
 }
