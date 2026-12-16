@@ -100,3 +100,21 @@ func TestPasteReachesThePickerAddress(t *testing.T) {
 		t.Fatal("an over-long paste was kept")
 	}
 }
+
+// tea.WithAltScreen() is gone from main, so View is what keeps the board and
+// the picker on the alternate screen, off the normal screen and its scrollback.
+func TestViewsAskForTheAlternateScreenAndCarryTheRender(t *testing.T) {
+	m, _ := testModel(t, 0)
+	m.width, m.height = 80, 12
+	sendPage(m, epoch, row(1, "active"))
+	board := m.View()
+	if !board.AltScreen || board.Content != m.view() || board.Content == "" {
+		t.Errorf("board view: alternate screen %v, content matches %v", board.AltScreen, board.Content == m.view())
+	}
+	p := NewFactoryPicker(t.Context(), nil)
+	p.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	picker := p.View()
+	if !picker.AltScreen || picker.Content != p.view() || picker.Content == "" {
+		t.Errorf("picker view: alternate screen %v, content matches %v", picker.AltScreen, picker.Content == p.view())
+	}
+}
