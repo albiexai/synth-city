@@ -195,21 +195,38 @@ async def test_install_rechecks_skill_files_before_each_launch(restore_workspace
     assert [call.args[0] for call in run.call_args_list] == [["npm", "install"]]
 
 
-@pytest.mark.parametrize("npm_output", ["ordinary", "local-pip-input", "unsafe-output", "failed-install"])
+@pytest.mark.parametrize("npm_output", [
+    "ordinary", "local-pip-input", "direct-file-reference", "environment-interpolation",
+    "escaped-requirement", "changed-requirements", "unsafe-output", "failed-install",
+])
 @pytest.mark.asyncio
-async def test_combined_install_only_allows_safe_npm_outputs(restore_workspace, tmp_path, npm_output):
+async def test_combined_install_only_allows_safe_npm_outputs(restore_workspace, tmp_path, monkeypatch, npm_output):
     home, service, run, _ = restore_workspace
     skill = home / ".claude/skills/example-skill"
     skill.mkdir(parents=True)
     (skill / "package.json").write_text("{}")
     (skill / "sources.txt").write_text("fixture-index>=1\n")
-    requirements = "-r sources.txt\n" if npm_output == "local-pip-input" else "fixture-index>=1\n"
+    requirements = {
+        "local-pip-input": "-r sources.txt\n",
+        "direct-file-reference": "fixture-index @ file:///fixture/not-installed\n",
+        "environment-interpolation": 'fixture-index; os_name == "${FIXTURE}"\n',
+        "escaped-requirement": r'fixture-index; os_name == "fixture\\path"' + "\n",
+    }.get(npm_output, "fixture-index>=1\n")
     (skill / "requirements.txt").write_text(requirements)
     register_backup(service, tmp_path / "copied.zip", {}, {"skills": [{"name": "example-skill", "path": str(skill)}]})
     request = DependencyInstallRequest()
     preview = await service.install_dependencies(1, request)
     request.confirmation_token = preview.confirmation_required.token
     pip_working_directories = []
+
+    if npm_output == "changed-requirements":
+        read_requirements = backup_service._standalone_pip_requirements
+
+        def change_before_read(skill_path, digest):
+            (skill_path / "requirements.txt").write_text("another-fixture>=2\n")
+            return read_requirements(skill_path, digest)
+
+        monkeypatch.setattr(backup_service, "_standalone_pip_requirements", change_before_read)
 
     def install(argv, **kwargs):
         cwd = Path(kwargs["cwd"])
@@ -241,6 +258,10 @@ async def test_combined_install_only_allows_safe_npm_outputs(restore_workspace, 
     else:
         assert not result.success and not pip_working_directories
         assert [call.args[0][0] for call in run.call_args_list] == ["npm"]
+        if npm_output in {"direct-file-reference", "environment-interpolation", "escaped-requirement"}:
+            assert "Expected index requirements" in result.logs
+        if npm_output == "changed-requirements":
+            assert "The pip requirements changed during review" in result.logs
 
 
 @pytest.mark.asyncio
@@ -266,7 +287,7 @@ async def test_install_refuses_skill_changes_before_the_first_launch(restore_wor
     run.assert_not_called()
 
 
-@pytest.mark.parametrize("kind", ["file-link", "directory-link", "fifo"])
+@pytest.mark.parametrize("kind", ["file-link", "directory-link", "fifo", "installed-bin-link"])
 @pytest.mark.asyncio
 async def test_install_refuses_unreviewable_skill_inputs(restore_workspace, tmp_path, kind):
     home, service, run, _ = restore_workspace
@@ -279,6 +300,10 @@ async def test_install_refuses_unreviewable_skill_inputs(restore_workspace, tmp_
         outside = tmp_path / "other-directory"
         outside.mkdir()
         (skill / "fixture").symlink_to(outside, target_is_directory=True)
+    elif kind == "installed-bin-link":
+        (skill / "node_modules/.bin").mkdir(parents=True)
+        (skill / "node_modules/fixture.txt").write_text("existing package-manager output")
+        (skill / "node_modules/.bin/fixture").symlink_to("../fixture.txt")
     else:
         outside = tmp_path / "other-file.txt"
         outside.write_text("fixture")
