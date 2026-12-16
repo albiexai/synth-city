@@ -193,7 +193,7 @@ SYNTH CITY · main factory · v4.6                        2 active · observed 4
   - **Always active:** `Tab`, `Shift+Tab`, `Shift+↑/↓`, `f`, `Esc`, the pane toggles (`d`, `i`, `D`, `L`), `?` and `q`.
   - The footer shows the focused pane's keys, then these global keys.
 - **Branch and order:**
-  - The work goes to the clients factory, on the branch of the release after v4.6. Five steps, in order, each as one or more pull requests: upgrade, emphasis, panes, PR pane, agent pane.
+  - The work goes to the clients factory, on `release/v4.6` (the Director moved it into v4.6 on 2026-12-16). Five steps, in order, each as one or more pull requests: upgrade, emphasis, panes, PR pane, agent pane.
   - Step 1 is dispatched only when no other `clients/synth` item is in flight, and nothing touching `clients/synth` starts until it merges.
   - It raises `go.mod`'s Go version to whatever Bubble Tea 2.4.1 requires, along with the CI setup and release build.
 
@@ -220,6 +220,6 @@ SYNTH CITY · main factory · v4.6                        2 active · observed 4
   - `Shift+↑/↓` to change the item from any pane;
   - the 250 ms settle delay;
   - the narrow-terminal tab strip;
-  - the release: the clients factory, after v4.6;
+  - the release: the clients factory, in v4.6 (Director, 2026-12-16);
   - the emphasis rules and the state-to-tone mapping in Step 2;
   - the builder-question answers above: inspect mode, refresh and caching, key ownership, the 100-file limit, the Agent pane's snapshot, and the branch and order.
