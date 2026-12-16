@@ -161,6 +161,36 @@ describe('S3-b3 role actions', () => {
     expect(screen.getByRole('button', { name: 'Load workspace status' })).not.toHaveAttribute('aria-disabled')
   })
 
+  it('shows legacy workspace status when the browser cannot store the prompted key', async () => {
+    const workspacePath = '/fixture/key-only-workspace'
+    const { fetch } = fixtureFetch((path) => {
+      if (path === 'auth/status') return jsonResponse({ signin_enabled: false, device_flow_enabled: false })
+      if (path === WORKSPACE) return jsonResponse({ scope_id: 3, workspaces: [{
+        workspace_id: 8, path: workspacePath, state: 'free', reason: null, leased_issue_number: null,
+      }], waiting_items: [] })
+      return jsonResponse({}, 404)
+    })
+    await refreshAuth()
+    const setItem = Storage.prototype.setItem
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === PRODUCT_STORAGE_KEYS.operator) throw new DOMException('Storage is unavailable', 'SecurityError')
+      setItem.call(this, key, value)
+    })
+    try {
+      renderPage(<RepositoryWorkspaces scopeId={3} presetId={1} />)
+      await userEvent.click(screen.getByRole('button', { name: 'Load workspace status' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Director key' })
+      await userEvent.type(within(dialog).getByLabelText(/^Director key/), 'synthetic-entered-key')
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Use key' }))
+      expect(await screen.findByText(workspacePath)).toBeVisible()
+      expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.operator)).toBeNull()
+      const request = fetch.mock.calls.find(([url]) => String(url).endsWith(WORKSPACE))
+      expect(new Headers(request?.[1]?.headers).get('X-Synth-City-Operator-Token')).toBe('synthetic-entered-key')
+    } finally {
+      storage.mockRestore()
+    }
+  })
+
   it('guards campaign start previews across teams and enables an admin after self-add refresh', async () => {
     const { requests, changeRole } = await authenticate('admin', [], (path) =>
       path === START ? jsonResponse({ selectors: ['milestone:Fixture'] }) : jsonResponse({}, 404))

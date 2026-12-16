@@ -8,7 +8,7 @@ import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { usePermissions } from "@/features/auth/usePermissions";
 import { apiClient, ApiHttpError } from "@/lib/api";
-import type { DirectorCredential } from "@/lib/authHeaders";
+import { type DirectorCredential, storedCredential } from "@/lib/authHeaders";
 import { anchor } from "./styles";
 
 type Workspace = {
@@ -29,6 +29,7 @@ type Observation = {
   result: WorkspaceReadiness;
   credential: DirectorCredential;
   fullView: boolean;
+  transientKey: boolean;
 };
 
 const workspaceStates = { free: "Free", leased: "Leased", blocked: "Blocked", missing: "Missing" };
@@ -45,16 +46,18 @@ const waitingReasons: Record<string, string> = {
 export function RepositoryWorkspaces({ scopeId, presetId }: { scopeId: number; presetId: number }) {
   const { hash } = useLocation();
   const card = useRef<HTMLElement>(null);
-  const { role } = usePermissions();
+  const { mode, role } = usePermissions();
   const access = useTeamAction(role === "admin" ? "admin" : "team_director", presetId);
   const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow("to read workspace status");
   const [observation, setObservation] = useState<Observation | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const fullView = role === "admin" || directorCredential?.kind === "key";
+  const usingTransientKey = mode === "signin_off" && observation?.transientKey === true && !directorCredential;
+  const fullView = role === "admin" || directorCredential?.kind === "key" || usingTransientKey;
+  const matchesCredential = usingTransientKey || (observation?.credential.kind === directorCredential?.kind
+    && observation?.credential.token === directorCredential?.token);
   const data = access.allowed && observation?.result.scope_id === scopeId && observation.fullView === fullView
-    && observation.credential.kind === directorCredential?.kind && observation.credential.token === directorCredential.token
-    ? observation.result : null;
+    && matchesCredential ? observation.result : null;
 
   useEffect(() => {
     if (!data && observation) setObservation(null);
@@ -75,10 +78,12 @@ export function RepositoryWorkspaces({ scopeId, presetId }: { scopeId: number; p
     try {
       const read = await withOperatorToken(async (credential) => {
         access.assertAllowed();
+        // The legacy prompt can supply a key for this read even when the browser will not store it.
+        const transientKey = mode === "signin_off" && credential.kind === "key" && !storedCredential();
         const result = await apiClient<WorkspaceReadiness>(`agent-teams/github-scopes/${scopeId}/workspaces/readiness`, {
           headers: operatorHeaders(credential),
         });
-        return { result, credential, fullView: role === "admin" || credential.kind === "key" };
+        return { result, credential, transientKey, fullView: role === "admin" || credential.kind === "key" };
       });
       if (read.result.scope_id !== scopeId) throw new Error("Workspace status scope changed");
       if (access.isAllowed()) setObservation(read);

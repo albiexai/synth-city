@@ -3330,6 +3330,9 @@ async def list_github_workspaces(
     )
 
 
+_DIRECTOR_WORKSPACE_READ_TIMEOUT_SECONDS = 8
+
+
 @router.get(
     "/github-scopes/{scope_id}/workspaces/readiness",
     response_model=GithubWorkspaceReadinessResponse,
@@ -3342,7 +3345,8 @@ async def get_github_workspace_readiness(
 ):
     from app.services.supervisor_ownership import is_active_team_director
 
-    response.headers["Cache-Control"] = "no-store"
+    if signin_enabled():
+        response.headers["Cache-Control"] = "no-store"
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
         raise HTTPException(status_code=404, detail="GitHub scope not found")
@@ -3353,7 +3357,7 @@ async def get_github_workspace_readiness(
     if not await is_active_team_director(db, team_id, identity.user_id):
         raise HTTPException(status_code=403, detail={"code": "not_team_director"})
     try:
-        async with asyncio.timeout(8):
+        async with asyncio.timeout(_DIRECTOR_WORKSPACE_READ_TIMEOUT_SECONDS):
             result = await read_workspace_readiness(db, scope, director_view=True)
     except WorkspaceReadinessLimitExceeded:
         raise HTTPException(status_code=409, detail={"code": "workspace_readiness_limit"}) from None

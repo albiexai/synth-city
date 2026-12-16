@@ -1,5 +1,6 @@
 """Check the mounted read policy with synthetic credentials and isolated data."""
 
+import asyncio
 import re
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -957,6 +958,60 @@ async def test_workspace_readiness_rechecks_grant_after_observation(read_client,
 
     monkeypatch.setattr(agent_teams, "read_workspace_readiness", revoke_during_read)
     assert refusal(await read_client.get(workspace_readiness(11), headers=director)) == (403, "not_team_director")
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_legacy_response_has_original_headers(read_client, user_store, signin_config):
+    signin_config.github_oauth_client_secret = ""
+    await add_team(user_store, 1, "Legacy team", scope=(11, "fixture", "legacy"))
+    response = await read_client.get(workspace_readiness(11), headers=OPERATOR)
+    assert response.status_code == 200
+    assert "Cache-Control" not in response.headers
+    assert response.json() == {"scope_id": 11, "workspaces": [], "waiting_items": []}
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_director_route_reports_overflow(read_client, user_store):
+    await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
+    director_id, _, director = await issue_session(user_store, "workspace-overflow-director")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+        db.add_all([
+            GithubWorkItem(scope_id=11, issue_number=number, issue_title="Waiting",
+                           issue_url="https://example.test/issues", github_updated_at=datetime.utcnow(),
+                           dispatch_status="pending", pending_reason="queued_no_workspace")
+            for number in range(1, 66)
+        ])
+    assert refusal(await read_client.get(workspace_readiness(11), headers=director)) == (
+        409, "workspace_readiness_limit",
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_director_route_times_out_and_reaps_probe(read_client, user_store, monkeypatch, tmp_path):
+    await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
+    director_id, _, director = await issue_session(user_store, "workspace-timeout-director")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+        db.add(GithubWorkspace(scope_id=11, path=str(tmp_path.resolve()), enabled=True, dispatchable=True))
+
+    actions = []
+
+    async def communicate():
+        actions.append("observe")
+        await asyncio.Future()
+
+    async def wait():
+        actions.append("wait")
+
+    async def create_process(*args, **kwargs):
+        return SimpleNamespace(communicate=communicate, kill=lambda: actions.append("kill"), wait=wait)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+    monkeypatch.setattr(agent_teams, "_DIRECTOR_WORKSPACE_READ_TIMEOUT_SECONDS", 0.3)
+    result = await asyncio.wait_for(read_client.get(workspace_readiness(11), headers=director), timeout=3)
+    assert refusal(result) == (503, "workspace_readiness_timeout")
+    assert actions == ["observe", "kill", "wait"]
 
 
 @pytest.mark.asyncio
