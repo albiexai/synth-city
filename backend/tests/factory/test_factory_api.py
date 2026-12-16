@@ -18,6 +18,7 @@ from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_audit_service import context_key_for
 from app.services.github_dispatch_priority import dispatch_order_key
 from app.services.github_plan_refusal_service import record_plan_refusal
+from app.services.initial_path_wait import InitialPathReason
 
 NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
 PRIVATE = "synthetic-private-forbidden"
@@ -227,8 +228,10 @@ async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_c
      "ci_observation_deferred", "The required check observation could not be completed. The controller will check again."),
     ("ready_for_review", f"PR #42 is held for independent review. Hold label: {PRIVATE}.", "human",
      "independent_review_hold", "The pull request is held for independent review."),
-    ("ready_for_review", "initial_paths_inconclusive: the PR base changed during the comparison.", "unknown",
-     "merge_base_changed", "The pull request base changed during the approved-path comparison."),
+    ("ready_for_review", f"initial_paths_inconclusive: {PRIVATE}", "controller", "initial_paths_inconclusive",
+     "The path comparison is inconclusive. The controller will recheck. "
+     "If it persists, the Leader should ask the Supervisor to investigate."),
+    *(("ready_for_review", reason.note, reason.actor, reason.code, reason.summary) for reason in InitialPathReason),
     ("ready_for_review", "PR #42 is ready for review.", "unknown", "auto_merge_pending",
      "Waiting for the controller to evaluate automatic merge."),
     ("ready_for_review", f"Transient merge failure: {PRIVATE}", "unknown", "auto_merge_retry_pending",
@@ -259,6 +262,31 @@ async def test_work_projects_safe_verification_and_merge_waits(
         assert {key: value for key, value in shown.items() if key != "name"} == expected
         assert (shown["name"] is not None) == (actor == "owner")  # #2140: only an owner action is named here
     assert PRIVATE not in json.dumps(detail) and PRIVATE not in json.dumps(listing)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("current_head", [True, False])
+async def test_work_uses_an_inconclusive_registration_note_only_for_the_current_head(
+    factory_client, factory_store, current_head,
+):
+    item_id = factory_store.ids.by_status["verifying"]
+    async with factory_store.maker() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        item.pr_number = 42
+        item.verification_head_sha = "a" * 40
+        item.status_note = "GitHub checks are still running."
+        item.initial_paths_readiness = {
+            "head": item.verification_head_sha if current_head else "b" * 40,
+            "note": InitialPathReason.INITIAL_PATHS_PR_CHANGED.note,
+            "comparison": None,
+        }
+        await db.commit()
+    waiting = (await get_ok(factory_client, f"work-items/{item_id}"))["work_item"]["waiting"]
+    if current_head:
+        assert waiting == {"actor": "controller", "reason_code": "initial_paths_pr_changed", "name": None,
+                           "summary": "The PR changed during the comparison. The controller will recheck on its next poll."}
+    else:
+        assert waiting["reason_code"] != "initial_paths_pr_changed"
 
 
 @pytest.mark.invariant

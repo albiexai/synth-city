@@ -40,6 +40,7 @@ from app.services.github_watcher_service import _blocked_admission_numbers, matc
 from app.services.github_work_item_disposition_service import disposition_condition
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
+from app.services.initial_path_wait import InitialPathReason, initial_path_reason
 from app.services.providers import get_providers
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
@@ -75,8 +76,8 @@ REASON_SUMMARIES = {
     "required_checks_inconclusive": "A required check was inconclusive and still needs a successful result.",
     "required_ci_unreadable": "Required GitHub check evidence could not be read.",
     "ci_observation_deferred": "The required check observation could not be completed. The controller will check again.",
-    "merge_base_changed": "The pull request base changed during the approved-path comparison.",
-    "initial_paths_inconclusive": "The comparison against the approved paths could not be verified.",
+    "initial_paths_inconclusive": "The path comparison is inconclusive. The controller will recheck. "
+                                  "If it persists, the Leader should ask the Supervisor to investigate.",
     "initial_paths_out_of_scope": "The candidate changes paths outside the approved plan.",
     "merge_checks_pending": "GitHub checks or commit statuses are still pending for this merge.",
     "merge_checks_stalled": "GitHub checks exceeded the configured automatic merge wait.",
@@ -103,6 +104,7 @@ REASON_SUMMARIES = {
     "continuation_budget_exhausted": "The existing continuation budget is exhausted.",
 }
 REASON_SUMMARIES.update(VERIFYING_SUMMARIES)
+REASON_SUMMARIES.update({reason.code: reason.summary for reason in InitialPathReason})
 
 # These prefixes are written by the verification poll. Return only fixed summaries,
 # since the remainder can contain check names, paths, or GitHub error details.
@@ -114,8 +116,7 @@ _VERIFICATION_WAIT_PREFIXES = (
     (("GitHub checks inconclusive:",), "unknown", "required_checks_inconclusive"),
     (("GitHub checks are unavailable",), "unknown", "required_ci_unreadable"),
     (("Required CI observation was deferred.",), "unknown", "ci_observation_deferred"),
-    (("initial_paths_inconclusive: the PR base changed",), "unknown", "merge_base_changed"),
-    (("initial_paths_inconclusive:",), "unknown", "initial_paths_inconclusive"),
+    (("initial_paths_inconclusive:",), "controller", "initial_paths_inconclusive"),
     (("initial_paths_out_of_scope:",), "leader", "initial_paths_out_of_scope"),
     (("Auto-merge waiting for checks",), "unknown", "merge_checks_pending"),
     (("Auto-merge blocked: GitHub checks stalled",), "human", "merge_checks_stalled"),
@@ -421,10 +422,17 @@ def _verification_wait(item, legacy, *, auto_merge):
         blockers = blockers.partition(" Non-blocking GitHub check failures (")[0]
         missing = any(check.endswith(": missing") for check in blockers.split("; "))
         return "unknown", "required_check_missing" if missing else "required_check_unsuccessful"
+    path_reason = initial_path_reason(note)
+    if path_reason is not None:
+        return path_reason.actor, path_reason.code
     for prefixes, actor, code in _VERIFICATION_WAIT_PREFIXES:
         if note.startswith(prefixes):
             return actor, code
     if item.dispatch_status == "verifying":
+        # The legacy projection prepends only a current-head readiness note.
+        path_reason = initial_path_reason((legacy.status_note or "").partition("\n")[0])
+        if path_reason is not None:
+            return path_reason.actor, path_reason.code
         return "unknown", "checks_running"
     if auto_merge and note.startswith(f"PR #{item.pr_number} is ready for review."):
         return "unknown", "auto_merge_pending"

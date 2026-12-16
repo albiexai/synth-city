@@ -33,6 +33,7 @@ from app.models.database import (
 )
 from app.models.schemas import CONTINUABLE_ESCALATIONS, ROLE_TRIM, MailMessageCreate, TeamGithubScopeSafetyBounds
 from app.services import companion_paths, request_preflight
+from app.services.initial_path_wait import InitialPathReason
 from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
@@ -1406,7 +1407,7 @@ class GithubApprovalService:
         message: MailMessage,
         *,
         delivery_key: str,
-    ) -> str | None:
+    ) -> InitialPathReason | None:
         """Return a fixed diagnostic that can be shown without exposing Mail fields."""
         # The normal lifecycle moves an answered root to "acknowledged" once the owner acknowledges the answer.
         valid_request_statuses = (
@@ -1415,20 +1416,20 @@ class GithubApprovalService:
             else {"pending", "answered", "acknowledged"}
         )
         if message.kind != "context_request" or message.thread_root_id is not None:
-            return "the linked Mail message is not a context request root."
+            return InitialPathReason.INITIAL_PATHS_MAIL_NOT_REQUEST
         if message.request_status not in valid_request_statuses:
-            return "the linked Mail request status does not match the approval."
+            return InitialPathReason.INITIAL_PATHS_MAIL_STATUS_MISMATCH
         if message.sender_member_id != request.owner_member_id or message.recipient_member_id != request.leader_member_id:
-            return "the linked Mail participants do not match the approval."
+            return InitialPathReason.INITIAL_PATHS_MAIL_PARTICIPANTS_MISMATCH
         if message.delivery_key not in {None, delivery_key}:
-            return "the linked Mail delivery key does not match the approval."
+            return InitialPathReason.INITIAL_PATHS_MAIL_DELIVERY_MISMATCH
         payload = message.payload if isinstance(message.payload, dict) else {}
         if payload.get("work_item_id") != request.work_item_id:
-            return "the linked Mail request names a different work item."
+            return InitialPathReason.INITIAL_PATHS_MAIL_ITEM_MISMATCH
         if payload.get("dispatch_nonce") != request.dispatch_nonce:
-            return "the linked Mail request does not match the dispatch identity."
+            return InitialPathReason.INITIAL_PATHS_MAIL_DISPATCH_MISMATCH
         if payload.get("approval_round") != request.approval_round:
-            return "the linked Mail request names a different approval round."
+            return InitialPathReason.INITIAL_PATHS_MAIL_ROUND_MISMATCH
         summary = payload.get("summary")
         if not isinstance(summary, str):
             summary = message.body_markdown
@@ -1439,7 +1440,7 @@ class GithubApprovalService:
             summary=summary,
             plan_metadata=plan_metadata,
         ):
-            return "the linked Mail request fingerprint does not match the approval."
+            return InitialPathReason.INITIAL_PATHS_MAIL_FINGERPRINT_MISMATCH
         return None
 
     @classmethod

@@ -6,6 +6,7 @@ export function waitingActorLabel(actor: string): string {
   if (actor === "leader") return "Leader";
   if (actor === "operator") return "Director";
   if (actor === "ci") return "CI";
+  if (actor === "controller") return "the controller";
   return actor;
 }
 

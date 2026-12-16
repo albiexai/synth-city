@@ -272,6 +272,10 @@ func TestWorkDetailGolden(t *testing.T) {
 	base := factory.Work{ID: 91, GitHubOwner: "team", GitHubRepo: "project", IssueNumber: 720, Title: "Build index", Category: "active", Status: "running", Team: "Core", Repository: "team/project", Session: "bound"}
 	withPR := base
 	withPR.PR = 731
+	pathHold := withPR
+	pathHold.Category = "review"
+	pathHold.Actor = "controller"
+	pathHold.Waiting = "The PR base SHA could not be read. The controller will recheck on its next poll."
 	for _, tc := range []struct {
 		name string
 		work factory.Work
@@ -279,6 +283,7 @@ func TestWorkDetailGolden(t *testing.T) {
 	}{
 		{"work_detail_with_pr", withPR, now.Add(-3 * time.Minute)},
 		{"work_detail_without_pr", base, time.Time{}},
+		{"work_detail_initial_path_hold", pathHold, now.Add(-3 * time.Minute)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := screen{Width: 130, Height: 20, Now: now, Selected: tc.work.ID, Items: []factory.Work{tc.work}, Detail: &tc.work, DetailAt: tc.at, Inspect: true}

@@ -1,7 +1,7 @@
 """Healthy amendments and submitted-revision exits use disposable authority."""
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,6 +24,7 @@ from app.services.github_approval_service import GithubApprovalError, github_app
 from app.services.github_app_auth_service import github_app_auth_service
 from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubTreeEntry, github_client
 from app.services.github_verification_service import _InitialPlanUnverifiable, github_verification_service
+from app.services.initial_path_wait import InitialPathReason
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.github_work_item_projection import _work_item_response
@@ -427,7 +428,7 @@ async def test_verification_retries_an_inconclusive_first_plan_at_the_same_head_
     client.pull["draft"] = True
     await db.commit()
     read_groups = github_verification_service._initial_plan_path_groups
-    failure = _InitialPlanUnverifiable("the linked Mail request could not be found.")
+    failure = _InitialPlanUnverifiable(InitialPathReason.INITIAL_PATHS_MAIL_MISSING)
     read_count = 0
 
     async def read_groups_after_transient_failure(db, item):
@@ -698,6 +699,106 @@ async def _assert_initial_path_gate_holds_when_the_comparison_cannot_be_proved(d
         )
     if missing == "plan":
         assert client.pull_calls == 1
+
+
+def freeze_verification_clock(monkeypatch):
+    from app.services import github_verification_service as verification_module
+
+    class Clock(datetime):
+        value = datetime.utcnow()
+
+        @classmethod
+        def utcnow(cls):
+            return cls.value
+
+    monkeypatch.setattr(verification_module, "datetime", Clock)
+    return Clock
+
+
+async def path_hold_mail(db):
+    return (await db.scalars(select(MailMessage).where(
+        MailMessage.delivery_key.startswith("initial-path-hold:"),
+    ))).all()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_initial_path_refusal_notifies_the_leader_once_after_a_poll_interval(db, healthy_attempt, monkeypatch):
+    clock = freeze_verification_clock(monkeypatch)
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    client.get_recursive_tree.side_effect = GithubClientResponseError("private tree read error")
+    poll_interval = timedelta(seconds=settings.github_dispatch_interval_seconds)
+
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    assert a.item.status_note == InitialPathReason.INITIAL_PATHS_TREE_UNVERIFIABLE.note
+    assert not await path_hold_mail(db)
+    clock.value += poll_interval
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    assert not await path_hold_mail(db)
+    clock.value += poll_interval
+    # An issue metadata refresh must not reset how long this path reason has blocked the PR.
+    a.item.updated_at = clock.value
+    await db.commit()
+    for _ in range(2):
+        await github_verification_service.process_scope(db, a.scope, client=client)
+    (notice,) = await path_hold_mail(db)
+    assert notice.recipient_member_id == a.leader.id
+    assert notice.payload["head_sha"] == a.head
+    assert notice.payload["reason_code"] == "initial_paths_tree_unverifiable"
+    assert "The controller will recheck on its next poll." in notice.body_markdown
+    assert "private tree read error" not in notice.body_markdown
+    assert a.item.dispatch_status == "ready_for_review" and client.merge_calls == 0
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["head", "base", "hold", "acceptance", "ci", "attempt"])
+async def test_stale_path_refusal_does_not_notify_the_leader(db, healthy_attempt, monkeypatch, changed):
+    clock = freeze_verification_clock(monkeypatch)
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    client.get_recursive_tree.side_effect = GithubClientResponseError("tree unavailable")
+    a.scope.review_hold_label = "review-hold"
+    client.pull["labels"] = []
+    client.get_issue = AsyncMock(return_value={"number": a.item.issue_number, "labels": []})
+    await db.commit()
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    assert a.item.status_note == InitialPathReason.INITIAL_PATHS_TREE_UNVERIFIABLE.note
+
+    clock.value += timedelta(seconds=settings.github_dispatch_interval_seconds + 1)
+    original_pull = client.get_pull
+    first_read = client.pull_calls + 1
+
+    async def read_then_change(*args):
+        fresh = await original_pull(*args)
+        if client.pull_calls == first_read:
+            return fresh
+        if changed == "head":
+            return {**fresh, "head": {**fresh["head"], "sha": "1" * 40}}
+        if changed == "base":
+            return {**fresh, "base": {**fresh["base"], "sha": "1" * 40}}
+        if changed == "hold":
+            return {**fresh, "labels": [{"name": "review-hold"}]}
+        if changed == "acceptance":
+            from app.services import github_head_acceptance_service
+
+            github_head_acceptance_service.gate_note.return_value = "The review was withdrawn."
+            return fresh
+        if changed == "ci":
+            client.check_runs = green_runs(a.head, conclusion="failure")
+            return fresh
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == a.item.id).values(
+            status_note="A new attempt replaced this work.", dispatch_nonce="next-attempt",
+        ).execution_options(synchronize_session=False))
+        await db.commit()
+        return fresh
+
+    client.get_pull = read_then_change
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    assert client.pull_calls == first_read + 1
+    assert not await path_hold_mail(db)
+    assert client.merge_calls == 0
 
 
 @pytest.mark.invariant
