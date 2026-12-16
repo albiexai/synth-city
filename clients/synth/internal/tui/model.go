@@ -35,20 +35,25 @@ type screen struct {
 	HasNext, HasPrev                       bool
 	Panes                                  paneSet
 	Pinned                                 bool // the pane shows an item that is not on this page, read by ID
-	TeamLabel, BoardScope                  string
-	Host                                   string
-	Versions                               factory.Versions
-	picker                                 *teamPicker
-	issue                                  *issueReader
-	campaigns                              *campaignPanel
-	overview                               *overviewPanel
-	teams                                  *teamsPanel
-	campaignList                           *campaignListPanel
-	search                                 *issueSearch
-	agents                                 *agentPicker
-	signIn                                 *signInPanel
-	Account                                string // who is signed in, for the header
-	SignInNeeded                           bool
+	// DetailNote replaces the pinned item's facts while nothing is known about it:
+	// the by-ID read is still running (DetailFail false) or it failed. DetailErr is a
+	// failed refresh, shown above the facts that the last good read gave.
+	DetailNote, DetailErr string
+	DetailFail            bool
+	TeamLabel, BoardScope string
+	Host                  string
+	Versions              factory.Versions
+	picker                *teamPicker
+	issue                 *issueReader
+	campaigns             *campaignPanel
+	overview              *overviewPanel
+	teams                 *teamsPanel
+	campaignList          *campaignListPanel
+	search                *issueSearch
+	agents                *agentPicker
+	signIn                *signInPanel
+	Account               string // who is signed in, for the header
+	SignInNeeded          bool
 }
 
 type reader interface {
@@ -1019,6 +1024,17 @@ func (m *model) screen(now time.Time) screen {
 		}
 	} else if m.selected.work.ID != 0 {
 		s.Detail, s.DetailAt = &m.selected.work, m.selected.at
+	}
+	if p := m.pinned; p != nil && !m.follow {
+		r := &m.reads[item]
+		switch {
+		case p.at.IsZero() && r.err != nil:
+			s.DetailNote, s.DetailFail = "Details unavailable · "+plain(r.err.Error()), true
+		case p.at.IsZero():
+			s.DetailNote = "Reading details…"
+		case r.err != nil:
+			s.DetailErr = "Detail read failed · " + plain(r.err.Error()) + " · " + age(p.at, now).String()
+		}
 	}
 	if !m.follow && s.Note == "" && s.Selected != 0 && !m.reads[board].lastGood.IsZero() {
 		if _, ok := m.index[s.Selected]; !ok {

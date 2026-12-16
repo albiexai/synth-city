@@ -564,3 +564,49 @@ func TestEscFromFindReturnsToResults(t *testing.T) {
 		t.Fatalf("Esc did not return to the results:\n%s", v)
 	}
 }
+
+// A pinned item is read by ID. Until that read gives something, the pane says it
+// is reading, and a failed read shows its error: never an empty item, never "Live".
+func TestPinnedItemSaysReadingThenShowsAFailedRead(t *testing.T) {
+	m, s := testModel(t, 0)
+	m.width, m.height = 160, 40
+	sendPage(m, epoch, row(1, "active"))
+	m.inbox = &inboxPanel{Inbox: factory.Inbox{Rows: []factory.InboxRow{{WorkID: 5, Title: "Needs a decision"}}}}
+	if m.key("enter", epoch) == nil || !m.screen(epoch).Pinned {
+		t.Fatal("Enter did not pin the item")
+	}
+	view := m.view()
+	if !strings.Contains(view, "Details · work #5 · not in this list") || !strings.Contains(view, "Reading details…") || strings.Contains(view, "observed unknown") {
+		t.Fatalf("before the read returns, the pane must say it is reading:\n%s", view)
+	}
+	reply(m, item, factory.Page{}, factory.Work{}, errors.New("controller said 404"), epoch)
+	view = m.view()
+	if !strings.Contains(view, "Details unavailable · controller said 404") || strings.Contains(view, "Reading details…") || strings.Contains(view, "observed unknown") {
+		t.Fatalf("a failed read is not shown:\n%s", view)
+	}
+	s.detail = row(5, "attention")
+	reply(m, item, factory.Page{}, row(5, "attention"), nil, epoch.Add(time.Second))
+	view = m.view()
+	if strings.Contains(view, "Details unavailable") || strings.Contains(view, "Reading details…") || !strings.Contains(view, "attention") {
+		t.Fatalf("a good read does not replace the note:\n%s", view)
+	}
+}
+
+func TestPinnedItemKeepsItsFactsWhenARefreshFails(t *testing.T) {
+	m, _ := testModel(t, 0)
+	m.width, m.height = 160, 40
+	sendPage(m, epoch, row(1, "active"))
+	off := row(9, "attention")
+	off.Title = "Off the page"
+	m.attention = sample{off, epoch}
+	m.key("a", epoch)
+	reply(m, item, factory.Page{}, off, nil, epoch.Add(time.Second))
+	if v := m.view(); strings.Contains(v, "Detail read failed") || !strings.Contains(v, "Off the page") {
+		t.Fatalf("a good read shows a failure or no facts:\n%s", v)
+	}
+	reply(m, item, factory.Page{}, factory.Work{}, errors.New("offline"), epoch.Add(5*time.Second))
+	v := m.view()
+	if !strings.Contains(v, "Detail read failed · offline") || !strings.Contains(v, "Off the page") {
+		t.Fatalf("a failed refresh hides its error or the last good facts:\n%s", v)
+	}
+}

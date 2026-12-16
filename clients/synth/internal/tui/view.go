@@ -434,6 +434,13 @@ func detailFacts(s screen, p ink, width, height int) ([]string, int) {
 	if height < 1 || width < 1 {
 		return nil, 0
 	}
+	if s.DetailNote != "" { // a pinned item that has not been read: say so, and show no empty facts
+		style := quiet
+		if s.DetailFail {
+			style = danger
+		}
+		return field(p, "", s.DetailNote, style, width), 0
+	}
 	work := s.Detail
 	if work == nil || work.ID != s.Selected {
 		work = nil
@@ -457,6 +464,9 @@ func detailFacts(s screen, p ink, width, height int) ([]string, int) {
 	var facts []string
 	add := func(key, value string, style lipgloss.Style) {
 		facts = append(facts, field(p, key, value, style, width)...)
+	}
+	if s.DetailErr != "" {
+		add("", s.DetailErr, danger)
 	}
 	add("", work.Title, heading)
 	if ref := work.GitHubRef(); ref != "" {
