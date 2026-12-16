@@ -1,6 +1,7 @@
 """Agent Team Preset endpoints."""
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import ipaddress
@@ -340,7 +341,7 @@ from app.services.github_app_auth_service import (
     GithubAppUnconfigured,
     github_app_auth_service,
 )
-from app.services.github_workspace_readiness import read_workspace_readiness
+from app.services.github_workspace_readiness import WorkspaceReadinessLimitExceeded, read_workspace_readiness
 from app.services.github_workspace_service import (
     _RELEASABLE_STATUSES,
     GithubWorkspaceCredentialRevokeError,
@@ -3335,13 +3336,36 @@ async def list_github_workspaces(
 )
 async def get_github_workspace_readiness(
     scope_id: int,
-    _operator: None = Depends(require_operator),
+    response: Response,
+    identity: ReadIdentity | None = Depends(require_user_or_legacy_operator),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.services.supervisor_ownership import is_active_team_director
+
+    response.headers["Cache-Control"] = "no-store"
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
         raise HTTPException(status_code=404, detail="GitHub scope not found")
-    return await read_workspace_readiness(db, scope)
+    if not isinstance(identity, Principal) or identity.role == "admin":
+        return await read_workspace_readiness(db, scope)
+
+    team_id = scope.preset_id
+    if not await is_active_team_director(db, team_id, identity.user_id):
+        raise HTTPException(status_code=403, detail={"code": "not_team_director"})
+    try:
+        async with asyncio.timeout(8):
+            result = await read_workspace_readiness(db, scope, director_view=True)
+    except WorkspaceReadinessLimitExceeded:
+        raise HTTPException(status_code=409, detail={"code": "workspace_readiness_limit"}) from None
+    except TimeoutError:
+        raise HTTPException(status_code=503, detail={"code": "workspace_readiness_timeout"}) from None
+
+    # The filesystem observation can outlast the grant. Read the current binding before returning it.
+    await db.rollback()
+    current_team = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
+    if current_team != team_id or not await is_active_team_director(db, team_id, identity.user_id):
+        raise HTTPException(status_code=403, detail={"code": "not_team_director"})
+    return result
 
 
 @router.post(

@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient, MockTransport
 from starlette.routing import Route
 
 from app import database
-from app.api.v1 import agent_mail, auth_github, factory, read_authority
+from app.api.v1 import agent_mail, agent_teams, auth_github, factory, read_authority
 from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.config import config_service
 from app.api.v1.mcp import oauth_service
@@ -23,8 +23,8 @@ from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, MailAgentSession, MailExternalActor,
-    MailMessage, MailTeamMember, SigninAttempt, TeamDirector,
+    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession,
+    MailExternalActor, MailMessage, MailTeamMember, SigninAttempt, TeamDirector,
 )
 from app.services import agent_mail_install_service, github_device_signin, github_signin
 from app.services.agent_mail_service import agent_mail_service
@@ -34,7 +34,7 @@ from app.services.codex_config_service import CodexConfigService
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.github_client import GithubUserProfile, github_client
 from app.services.providers import launch_options
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.factory.test_factory_context_keys import add_team, record
 from tests.test_bridge_terminal_authority import discovered as discovered
@@ -876,6 +876,87 @@ async def test_mail_install_reads_accept_only_admin_or_key(
     assert refusal(await read_client.get(url, headers=admin)) == (401, "operator_token_required")
     assert refusal(await read_client.get(url, headers=WRONG_KEY)) == (401, "operator_token_invalid")
     assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
+
+
+WORKSPACE_READINESS_PATH = "/agent-teams/github-scopes/{scope_id}/workspaces/readiness"
+
+
+def _assert_workspace_readiness_scope_rule(targets):
+    assert READ_AUTHORITY[("GET", API + WORKSPACE_READINESS_PATH)] == "admin_or_team_director"
+    assert targets.get(WORKSPACE_READINESS_PATH) == (("scope", "scope_id"),)
+
+
+def test_workspace_readiness_is_bound_to_the_route_scope():
+    _assert_workspace_readiness_scope_rule(read_authority._DIRECTOR_READ_TARGETS)
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The readiness policy must name its scope target.")
+def test_workspace_readiness_team_target_removal():
+    targets = dict(read_authority._DIRECTOR_READ_TARGETS)
+    targets.pop(WORKSPACE_READINESS_PATH)
+    _assert_workspace_readiness_scope_rule(targets)
+
+
+def workspace_readiness(scope_id):
+    return API + WORKSPACE_READINESS_PATH.format(scope_id=scope_id)
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_director_admission_and_redaction(read_client, user_store, mail_headers):
+    await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
+    await add_team(user_store, 2, "Other team", scope=(22, "fixture", "other"))
+    director_id, _, director = await issue_session(user_store, "workspace-director")
+    _, _, member = await issue_session(user_store, "workspace-member")
+    _, _, admin = await issue_session(user_store, "workspace-admin", role="admin")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+        db.add_all([
+            GithubWorkspace(id=101, scope_id=11, path="/fixture/private-checkout", enabled=False),
+            GithubWorkspace(id=202, scope_id=22, path="/fixture/other-checkout", enabled=False),
+        ])
+
+    response = await read_client.get(workspace_readiness(11), headers=director)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {"scope_id": 11, "workspaces": [{
+        "workspace_id": 101, "path": None, "kind": "worktree", "state": "blocked",
+        "reason": "workspace_disabled", "leased_issue_number": None,
+    }], "waiting_items": []}
+    for scope_id in (22, 33):
+        assert refusal(await read_client.get(workspace_readiness(scope_id), headers=director)) == (
+            403, "not_team_director",
+        )
+    assert refusal(await read_client.get(workspace_readiness(11), headers=member)) == (403, "not_team_director")
+    for headers in ({}, mail_headers):
+        assert (await read_client.get(workspace_readiness(11), headers=headers)).status_code == 401
+    for path in ("activation-readiness", "workspaces"):
+        assert refusal(await read_client.get(f"{API}/agent-teams/github-scopes/11/{path}", headers=director)) == (
+            403, "admin_required",
+        )
+    for headers in (admin, OPERATOR):
+        result = await read_client.get(workspace_readiness(22), headers=headers)
+        assert result.status_code == 200
+        assert result.json()["workspaces"][0]["path"] == "/fixture/other-checkout"
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_rechecks_grant_after_observation(read_client, user_store, monkeypatch):
+    await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
+    director_id, _, director = await issue_session(user_store, "workspace-revoked-director")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+
+    observe = agent_teams.read_workspace_readiness
+
+    async def revoke_during_read(db, scope, *, director_view):
+        result = await observe(db, scope, director_view=director_view)
+        async with user_store.begin() as other:
+            await other.execute(delete(TeamDirector).where(TeamDirector.preset_id == 1, TeamDirector.user_id == director_id))
+        return result
+
+    monkeypatch.setattr(agent_teams, "read_workspace_readiness", revoke_during_read)
+    assert refusal(await read_client.get(workspace_readiness(11), headers=director)) == (403, "not_team_director")
 
 
 @pytest.mark.asyncio
