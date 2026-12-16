@@ -134,7 +134,7 @@ class LinkHints(FactoryModel):
 
 
 class WaitingActor(FactoryModel):
-    actor: Literal["owner", "leader", "operator", "human", "ci", "verifier", "unknown"]
+    actor: Literal["owner", "leader", "operator", "human", "ci", "controller", "verifier", "unknown"]
     reason_code: str
     summary: str
     name: str | None = None
