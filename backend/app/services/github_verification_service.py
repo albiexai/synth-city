@@ -3910,7 +3910,8 @@ class GithubVerificationService:
                         payload={"kind": "initial_path_hold", "work_item_id": item.id,
                                  "pr_number": item.pr_number, "head_sha": head, "reason_code": reason.code},
                     ), delivery_key=key, commit=False, auto_nudge=False)
-        except Exception:
+        except Exception as exc:
+            await recover_session(db, exc)
             # A Mail failure must not discard the persisted gate reason or affect merge decisions.
             logger.warning("Could not send first-plan path notice for work item %s", began["id"])
         await db.commit()
