@@ -1,42 +1,61 @@
+import { createContext, useContext, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 
 import { anchor } from '@/features/factory/components/styles'
-import { useObservation, type ReadState } from '@/features/factory/reads'
-import type { WorkListResponse } from '@/types/factory'
+import { useObservation } from '@/features/factory/reads'
+import type { WorkListResponse, WorkProjection } from '@/types/factory'
 
 const NEXT_SHOWN = 3
 const STATE_WORD: Record<string, string> = { dispatched: 'working', verifying: 'verifying' }
+/**
+ * The server sorts a status-ordered list by this rank (BOARD_STATUS_ORDER in factory_projection_service.py) and keeps
+ * "open" to everything not finished. A page that ends inside one of these categories can miss rows of that category.
+ */
+const RUNNING_OR_EARLIER = new Set(['attention', 'review', 'active'])
 
 /** The same note as in Work: the order is a forecast, not a promise. */
 export const QUEUE_NOTE = 'Expected order, recomputed on each poll. Relabelling, priority changes and a free builder can change it.'
 
-const workUrl = (teamId: number, slotId: number, category: 'queued' | 'active') =>
-  `factory/work-items?team_id=${teamId}&owner_slot_id=${slotId}&category=${category}&limit=${category === 'queued' ? NEXT_SHOWN : 2}`
-// The link goes to the Work page with the same filters as the read, so its order is the card's order. Without
+// The link goes to the Work page with the same filters as the card, so its order is the card's order. Without
 // campaign_id=all, Work adds the team's live campaign and can hide items that the card counted (review 1265).
 const workLink = (teamId: number, slotId: number, category: 'queued' | 'active') =>
   `/work?team_id=${teamId}&owner_slot_id=${slotId}&category=${category}&campaign_id=all`
 
-type Read = ReadState<WorkListResponse>
+type TeamRead = { data: WorkListResponse | null; failed: boolean }
+const QueueContext = createContext<TeamRead | null>(null)
 
-/** A read that has not answered is not an empty one: only a successful read with no items may say "nothing". */
-function Waiting({ read }: { read: Read }) {
-  if (read.data) return null
-  return <span className="text-muted-foreground">{read.error ? 'Queue unavailable' : 'Reading the queue…'}</span>
+/**
+ * #1413: the whole team page reads its work in ONE request: the open items, in status order, first page. The server
+ * admits few factory reads at a time, so a request for each member overran it (HTTP 429). Every card reads its lines
+ * from this one answer.
+ */
+export function MemberQueues({ teamId, children }: { teamId: number; children: ReactNode }) {
+  const read = useObservation<WorkListResponse>(`factory/work-items?team_id=${teamId}&category=open&sort=status&limit=100`)
+  return <QueueContext.Provider value={{ data: read.data, failed: read.error !== null }}>{children}</QueueContext.Provider>
 }
 
-function Stale({ read }: { read: Read }) {
-  return read.data && read.error ? <span className="text-muted-foreground"> (may be out of date)</span> : null
+/** What one answer proves. A page that has more rows proves only the categories that sort before its last row. */
+function readAnswer(data: WorkListResponse) {
+  const last = data.items[data.items.length - 1]
+  const complete = !data.has_more
+  return { complete, runningComplete: complete || (last !== undefined && !RUNNING_OR_EARLIER.has(last.category)) }
 }
 
-function Now({ read, teamId, slotId }: { read: Read; teamId: number; slotId: number }) {
-  const first = read.data?.items[0]
-  const more = read.data ? read.data.total - 1 : 0
+// The server's order for one owner's queue: per repository, by position (_owner_queue_positions).
+const queueOrder = (a: WorkProjection, b: WorkProjection) =>
+  a.repository.scope_id - b.repository.scope_id || (a.owner_queue_position ?? 0) - (b.owner_queue_position ?? 0)
+
+const Incomplete = ({ to }: { to: string }) => <Link className={anchor} to={to}>Queue incomplete: open in Work ›</Link>
+
+function Now({ read, teamId, slotId }: { read: TeamRead; teamId: number; slotId: number }) {
+  const label = <span className="text-muted-foreground">Now:</span>
+  if (!read.data) return <span className="flex flex-wrap gap-x-1">{label}<span className="text-muted-foreground">{read.failed ? 'Queue unavailable' : 'Reading the queue…'}</span></span>
+  const { runningComplete } = readAnswer(read.data)
+  const mine = read.data.items.filter((work) => work.category === 'active' && work.owner?.slot_id === slotId)
+  const first = mine[0]
   return (
-    <p className="flex min-w-0 flex-wrap items-baseline gap-x-1">
-      <span className="w-12 shrink-0 text-muted-foreground">Now:</span>
-      <Waiting read={read} />
-      {read.data && !first && <span className="text-muted-foreground">Nothing running</span>}
+    <span className="flex min-w-0 flex-wrap items-baseline gap-x-1">
+      {label}
       {first && (
         <>
           <Link className={anchor} to={`/work/${first.item.id}`}>#{first.item.issue_number}</Link>
@@ -44,46 +63,52 @@ function Now({ read, teamId, slotId }: { read: Read; teamId: number; slotId: num
           <span className="text-muted-foreground">({STATE_WORD[first.item.dispatch_status] ?? first.item.dispatch_status})</span>
         </>
       )}
-      {more > 0 && (
-        <Link className={anchor} to={workLink(teamId, slotId, 'active')}>and {more} more running ›</Link>
-      )}
-      <Stale read={read} />
-    </p>
+      {!first && runningComplete && <span className="text-muted-foreground">Nothing running</span>}
+      {runningComplete && mine.length > 1 && <Link className={anchor} to={workLink(teamId, slotId, 'active')}>and {mine.length - 1} more running ›</Link>}
+      {!runningComplete && <Incomplete to={workLink(teamId, slotId, 'active')} />}
+      {read.failed && <span className="text-muted-foreground"> (may be out of date)</span>}
+    </span>
   )
 }
 
-function Next({ read, teamId, slotId }: { read: Read; teamId: number; slotId: number }) {
-  const items = read.data?.items ?? []
-  const more = read.data ? read.data.total - items.length : 0
+function Next({ read, teamId, slotId }: { read: TeamRead; teamId: number; slotId: number }) {
+  const label = <span className="text-muted-foreground">Next:</span>
+  if (!read.data) return <span className="flex flex-wrap gap-x-1">{label}<span className="text-muted-foreground">{read.failed ? 'Queue unavailable' : 'Reading the queue…'}</span></span>
+  if (!readAnswer(read.data).complete) {
+    // The page ended before the list did: what is visible of this queue may not be its first items.
+    return <span className="flex flex-wrap gap-x-1">{label}<Incomplete to={workLink(teamId, slotId, 'queued')} /></span>
+  }
+  const queued = read.data.items
+    .filter((work) => work.category === 'queued' && work.owner?.slot_id === slotId)
+    .sort(queueOrder)
+  const shown = queued.slice(0, NEXT_SHOWN)
   return (
-    <p className="flex min-w-0 flex-wrap items-baseline gap-x-1">
-      <span className="w-12 shrink-0 text-muted-foreground">Next:</span>
-      <Waiting read={read} />
-      {read.data && items.length === 0 && <span className="text-muted-foreground">Nothing queued</span>}
-      {items.map((work, index) => (
+    <span className="flex min-w-0 flex-wrap items-baseline gap-x-1">
+      {label}
+      {shown.length === 0 && <span className="text-muted-foreground">Nothing queued</span>}
+      {shown.map((work, index) => (
         <span key={work.item.id} className="inline-flex items-baseline gap-1">
           {index > 0 && <span aria-hidden="true" className="text-muted-foreground">·</span>}
           <Link className={anchor} to={`/work/${work.item.id}`} title={work.item.issue_title}>#{work.item.issue_number}</Link>
         </span>
       ))}
-      {more > 0 && <Link className={anchor} to={workLink(teamId, slotId, 'queued')}>and {more} more ›</Link>}
-      <Stale read={read} />
-    </p>
+      {queued.length > shown.length && <Link className={anchor} to={workLink(teamId, slotId, 'queued')}>and {queued.length - shown.length} more ›</Link>}
+      {read.failed && <span className="text-muted-foreground"> (may be out of date)</span>}
+    </span>
   )
 }
 
 /**
- * #1413: the item a member runs now and the first queued items, on the member's card. Both lines use the same read as
- * Work's Owner filter, so the order on the card is the order in Work. A disabled member reads nothing.
+ * The item a member runs now and the first queued items, on one line under the member's name. The order is the order
+ * of Work's Owner filter. A disabled member shows nothing, and a line that the answer cannot prove says so.
  */
 export function MemberQueue({ teamId, slotId, name, enabled }: { teamId: number; slotId: number; name: string; enabled: boolean }) {
-  const active = useObservation<WorkListResponse>(enabled ? workUrl(teamId, slotId, 'active') : null)
-  const queued = useObservation<WorkListResponse>(enabled ? workUrl(teamId, slotId, 'queued') : null)
-  if (!enabled) return null
+  const read = useContext(QueueContext)
+  if (!enabled || !read) return null
   return (
-    <div role="group" aria-label={`Queue of ${name}`} className="space-y-0.5 border-t px-3 py-1.5 text-sm">
-      <Now read={active} teamId={teamId} slotId={slotId} />
-      <Next read={queued} teamId={teamId} slotId={slotId} />
+    <div role="group" aria-label={`Queue of ${name}`} className="flex flex-wrap items-baseline gap-x-4 pl-6 text-xs">
+      <Now read={read} teamId={teamId} slotId={slotId} />
+      <Next read={read} teamId={teamId} slotId={slotId} />
     </div>
   )
 }

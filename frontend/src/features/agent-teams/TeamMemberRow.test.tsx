@@ -1,11 +1,12 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import type { AgentTeamSlot } from '@/types/agentTeams'
 import { resetFactoryReads } from '@/features/factory/reads'
-import { fixtureFetch, jsonResponse, settle } from '../../../tests/helpers/factory'
+import { fixtureFetch, jsonResponse } from '../../../tests/helpers/factory'
+import { MemberQueues } from './MemberQueue'
 import { TeamMemberRow } from './TeamMemberRow'
 
 const slot: AgentTeamSlot = {
@@ -23,7 +24,7 @@ const slot: AgentTeamSlot = {
   created_at: '',
   updated_at: '',
 }
-const noWork = () => fixtureFetch(() => jsonResponse({ items: [], total: 0 }))
+const noWork = () => fixtureFetch(() => jsonResponse({ items: [], total: 0, has_more: false, next_cursor: null }))
 const inRouter = (node: React.ReactNode) => <MemoryRouter>{node}</MemoryRouter>
 
 afterEach(() => {
@@ -53,11 +54,14 @@ test('shows folder trust pending or failed until a launch prepares it, and clear
 test('shows the member queue inside the card of an enabled member only', async () => {
   noWork()
   const props = { teamId: 1, isLeader: false, first: true, last: true, status: null, actions }
-  const { rerender } = render(inRouter(<TeamMemberRow {...props} slot={slot} />))
-  await settle()
-  await settle()
+  const queues = (member: AgentTeamSlot) => inRouter(
+    <MemberQueues teamId={1}>
+      <TeamMemberRow {...props} slot={member} />
+    </MemberQueues>,
+  )
+  const { rerender } = render(queues(slot))
+  await waitFor(() => expect(screen.getByText('Nothing queued')).toBeVisible())
   expect(screen.getByRole('group', { name: 'Queue of Builder' })).toBeVisible()
-  expect(screen.getByText('Nothing queued')).toBeVisible()
-  rerender(inRouter(<TeamMemberRow {...props} slot={{ ...slot, enabled: false }} />))
+  rerender(queues({ ...slot, enabled: false }))
   expect(screen.queryByRole('group', { name: 'Queue of Builder' })).not.toBeInTheDocument()
 })

@@ -58,9 +58,10 @@ export function TeamMemberRow({
   return (
     <li className={cn('rounded-lg border', colors.card)}>
       <div className="flex flex-wrap items-center gap-3 px-3 py-2">
+        <div className="flex min-w-40 flex-1 flex-col">
         <button
           type="button"
-          className="flex min-w-40 flex-1 items-center gap-2 text-left"
+          className="flex items-center gap-2 text-left"
           aria-expanded={expanded}
           aria-controls={detailsId}
           aria-label={`Details for ${slot.display_name}`}
@@ -71,6 +72,8 @@ export function TeamMemberRow({
           {isLeader && <Badge variant="outline" title="This slot has the explicit Leader assignment.">Leader</Badge>}
           {!slot.enabled && <Badge variant="secondary">Disabled</Badge>}
         </button>
+        <MemberQueue teamId={teamId} slotId={slot.id} name={slot.display_name} enabled={slot.enabled} />
+        </div>
         <span className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{harness}{model ? ` · ${model}` : ''}{effort ? ` · ${effort} effort` : ''}</span>
         <span className="min-w-24 text-sm">{slot.role || 'Unassigned'}</span>
         <AgentStatusBadges status={status} compact showToolCatalog />
@@ -104,7 +107,6 @@ export function TeamMemberRow({
           )}
         </div>
       </div>
-      <MemberQueue teamId={teamId} slotId={slot.id} name={slot.display_name} enabled={slot.enabled} />
       {(trustPending || trustFailed) && (
         <div className="border-t px-3 py-1.5" role="status">
           <Badge

@@ -48,7 +48,7 @@ import { TeamHeader } from './TeamHeader'
 import { TeamDirectorsPanel } from './TeamDirectorsPanel'
 import { useTeamDirectors } from './useTeamDirectors'
 import { EditTeamPanel, TeamWorkSettingsEditor } from './EditTeamPanel'
-import { QUEUE_NOTE } from './MemberQueue'
+import { MemberQueues, QUEUE_NOTE } from './MemberQueue'
 import { TeamMemberRow } from './TeamMemberRow'
 import { TeamProgress } from './TeamProgress'
 import { PROVIDER_IDS, isHiddenByDefault, memberItems, sessionItems, sessionKey, sessionsToSlots, usableSessions } from './teamSources'
@@ -1576,10 +1576,10 @@ export function AgentTeamsPage() {
                   <p className="text-xs text-muted-foreground">
                     For a planner and a reviewer in the same repository, add separate members with different names. Each gets its own Agent Mail inbox.
                   </p>
-                  <p className="text-xs text-muted-foreground">{QUEUE_NOTE}</p>
                   {selectedPreset.slots.length === 0 && (
                     <div className="rounded-lg border p-5 text-sm text-muted-foreground">No members in this team.</div>
                   )}
+                  <MemberQueues teamId={selectedPreset.id}>
                   <ul className="space-y-2">
                     {selectedPreset.slots.map((slot, index) => {
                       const isLeader = slot.id === autonomousLeaderSlotId(selectedPreset.leader_slot_id ?? null, selectedPreset.slots)
@@ -1604,6 +1604,8 @@ export function AgentTeamsPage() {
                       )
                     })}
                   </ul>
+                  </MemberQueues>
+                  <p className="text-xs text-muted-foreground">{QUEUE_NOTE}</p>
                     <TeamProgress key={`progress-${selectedPreset.id}`} preset={selectedPreset} />
                     <details className="rounded-lg border">
                       <summary className="cursor-pointer px-4 py-2 text-sm font-medium">Team status</summary>
