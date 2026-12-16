@@ -1,4 +1,5 @@
 """The ranked window contract exposed by the read-only campaign route."""
+import asyncio
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -14,7 +15,7 @@ from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services.retro_bottleneck_service import RankingAttempt, build_bottlenecks
 from app.services.retro_stage_engine import AttemptWindow, StageInterval
-from tests.agent_teams.test_campaign_record import db, world  # noqa: F401  (fixtures)
+from tests.agent_teams.test_campaign_record import db, isolated_snapshot_state, world  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.asyncio
 PATH = "/api/v1/factory/campaigns"
@@ -31,11 +32,11 @@ def _rankings(cutoff):
                              group_coverage={"waiting": "full", "process": "full"}, unknown_reasons=[])
 
 
-@pytest.fixture(autouse=True)
-def fresh_cache():
-    snapshots.clear_cache()
-    yield
-    snapshots.clear_cache()
+@pytest_asyncio.fixture(autouse=True)
+async def fresh_cache(db, monkeypatch):
+    monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 5)
+    async with isolated_snapshot_state():
+        yield
 
 
 @pytest_asyncio.fixture
@@ -56,8 +57,12 @@ async def _campaign(db, world):
                                  actor={"actor_kind": "operator"})
 
 
-async def test_live_route_labels_both_windows_and_compares_only_for_the_caller(db, world, client, monkeypatch):
+@pytest.mark.parametrize("status", ["active", "finishing"])
+async def test_live_route_labels_both_windows_and_compares_only_for_the_caller(db, world, client, monkeypatch, status):
     campaign = await _campaign(db, world)
+    if status == "finishing":
+        campaign.status = status
+        await db.commit()
 
     async def build(db, campaign, github, cutoff, observed):
         return snapshots.Snapshot(campaign_id=campaign.id, selector=campaign.selector, started_at=START,
@@ -72,6 +77,9 @@ async def test_live_route_labels_both_windows_and_compares_only_for_the_caller(d
     payload = result.json()
     assert (payload["campaign_id"], payload["source"]) == (campaign.id, "live")
     data = payload["bottlenecks"]
+    snapshot_url = f"{PATH}/{campaign.id}/snapshot"
+    snapshot = (await client.get(snapshot_url)).json()["snapshot"]
+    assert data == snapshot["bottlenecks"]
     assert (data["whole_campaign"]["label"], data["last_four_hours"]["label"]) == ("Whole campaign", "Last 4 hours")
     assert data["whole_campaign"]["stages"][0]["actor"] == "leader"
     assert data["last_four_hours"]["stages"][0]["actor"] == "e2e"
@@ -80,6 +88,7 @@ async def test_live_route_labels_both_windows_and_compares_only_for_the_caller(d
     assert (await client.get(path, params={"previous_top": top})).json()["bottlenecks"]["new_since_last_visit"] is False
     assert (await client.get(path, params={"previous_top": ""})).json()["bottlenecks"]["new_since_last_visit"] is True
     assert (await client.get(path)).json()["bottlenecks"]["new_since_last_visit"] is None
+    assert (await client.get(snapshot_url)).json()["snapshot"]["bottlenecks"] == data
     builder.assert_awaited_once()
     campaign.selector = "label:renamed"
     await db.commit()
@@ -92,14 +101,61 @@ async def test_live_route_labels_both_windows_and_compares_only_for_the_caller(d
     assert await db.scalar(select(func.count(CampaignSnapshot.id))) == 0
 
 
-@pytest.mark.parametrize("recorded", [False, True])
-async def test_finished_route_uses_stored_cutoff_and_handles_old_payloads(db, world, client, monkeypatch, recorded):
+async def test_first_bottlenecks_read_shares_the_pending_snapshot_build(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def build(db, campaign, github, cutoff, observed):
+        started.set()
+        await release.wait()
+        return snapshots.Snapshot(campaign_id=campaign.id, selector=campaign.selector, started_at=START,
+                                  as_of=cutoff, calculation_version=snapshots.CALCULATION_VERSION,
+                                  metrics=[], recorded_coverage=[], bottlenecks=_rankings(cutoff))
+
+    builder = AsyncMock(side_effect=build)
+    monkeypatch.setattr(snapshots, "_build", builder)
+    root = f"{PATH}/{campaign.id}"
+    try:
+        with monkeypatch.context() as budget:
+            budget.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
+            pending = await asyncio.wait_for(client.get(root + "/bottlenecks"), timeout=2)
+            assert pending.status_code == 200
+            await asyncio.wait_for(started.wait(), timeout=5)
+            pending = pending.json()
+            assert pending["source"] == "unavailable"
+            assert pending["bottlenecks"]["new_since_last_visit"] is None
+            for window in ("whole_campaign", "last_four_hours"):
+                unknown = pending["bottlenecks"][window]
+                assert unknown["coverage"] == "unavailable"
+                assert unknown["credited_seconds"] is None
+                assert "snapshot_building" in unknown["unknown_reasons"]
+
+            page = await client.get(root + "/snapshot")
+            assert page.json()["reason"] == "snapshot_building"
+            builder.assert_awaited_once()
+
+        release.set()
+        page = (await client.get(root + "/snapshot")).json()
+        ranking = (await client.get(root + "/bottlenecks")).json()
+        assert ranking["source"] == "live"
+        assert ranking["bottlenecks"] == page["snapshot"]["bottlenecks"]
+        builder.assert_awaited_once()
+        assert await db.scalar(select(func.count(CampaignSnapshot.id))) == 0
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("payload_kind", ["current", "older", "invalid"])
+async def test_finished_route_uses_the_same_validated_snapshot(db, world, client, monkeypatch, payload_kind):
     campaign = await _campaign(db, world)
     campaign.status, campaign.finished_at = "finished", END
     payload = {"campaign_id": campaign.id, "selector": campaign.selector, "started_at": START.isoformat(),
                "as_of": END.isoformat(), "calculation_version": "fixture", "metrics": [], "recorded_coverage": []}
-    if recorded:
+    if payload_kind != "older":
         payload["bottlenecks"] = _rankings(END).model_dump(mode="json")
+    if payload_kind == "invalid":
+        payload["campaign_id"] = campaign.id + 1
     db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="fixture",
                             payload=payload, created_by="operator"))
     await db.commit()
@@ -108,15 +164,23 @@ async def test_finished_route_uses_stored_cutoff_and_handles_old_payloads(db, wo
     response = await client.get(f"{PATH}/{campaign.id}/bottlenecks")
     assert response.status_code == 200
     value = response.json()
-    assert value["source"] == "frozen"
     data = value["bottlenecks"]
     assert data["last_four_hours"]["as_of"] == "2026-11-26T18:00:00Z"
-    if recorded:
+    page = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
+    assert value["source"] == page["source"] == ("unavailable" if payload_kind == "invalid" else "frozen")
+    if payload_kind == "current":
+        assert data == page["snapshot"]["bottlenecks"]
         assert data["last_four_hours"]["stages"][0]["actor"] == "e2e"
     else:
+        if payload_kind == "older":
+            assert page["snapshot"]["bottlenecks"] is None
+            reason = "snapshot_without_bottlenecks"
+        else:
+            assert page["snapshot"] is None and page["reason"] == "snapshot_invalid"
+            reason = "snapshot_invalid"
         assert data["whole_campaign"]["coverage"] == "unavailable"
         assert data["whole_campaign"]["credited_seconds"] is None
-        assert "snapshot_without_bottlenecks" in data["whole_campaign"]["unknown_reasons"]
+        assert reason in data["whole_campaign"]["unknown_reasons"]
     builder.assert_not_awaited()
     assert await db.scalar(select(func.count(CampaignSnapshot.id))) == 1
 

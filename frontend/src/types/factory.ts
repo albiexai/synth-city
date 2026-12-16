@@ -680,15 +680,15 @@ export type SnapshotSize = {
     reason: string | null;
   }[] | null;
   team_size: number | null;
-  team_size_basis: string;
+  team_size_basis?: string;
   model_changes: number | null;
   harness_changes?: number | null;
   member_changes: number | null;
   changes_reason: string | null;
   mail_messages: number | null;
   mail_by_role: { role: string; messages: number }[];
-  mail_scope: string;
-  mail_excludes: string;
+  mail_scope?: string;
+  mail_excludes?: string;
   coverage: string;
   unknown_reasons: string[];
 };
@@ -699,12 +699,12 @@ export type SnapshotRepositoryBottleneck = {
   stage: HealthBottleneckStage | null;
   unknown_reasons: string[];
 };
-// Older snapshots have the picker count without the measurements added in #1519.
+// Older snapshots may provide only the legacy count and completeness fields.
 export type SnapshotRepositoryRow = {
   repo: string;
-  issues: number | null;
-  complete: boolean;
-  reason: string | null;
+  issues?: number | null;
+  complete?: boolean;
+  reason?: string | null;
   issue_count?: SnapshotMetric | null;
   merged?: SnapshotMetric | null;
   item_time?: SnapshotMetric | null;

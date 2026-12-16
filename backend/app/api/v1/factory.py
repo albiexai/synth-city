@@ -515,7 +515,7 @@ async def campaign_bottlenecks(
     campaign = await db.get(Campaign, campaign_id)
     if campaign is None:
         raise projections.FactoryReadError("resource_not_found", 404)
-    return await campaign_snapshots.read_bottlenecks(db, campaign, github_client, previous_top=previous_top)
+    return await campaign_page_service.read_bottlenecks(db, campaign, github_client, previous_top=previous_top)
 
 
 @router.get("/campaigns/{campaign_id}/health", response_model=campaign_health_service.CampaignHealthResponse)
