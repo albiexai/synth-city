@@ -93,7 +93,7 @@ from app.services.github_client import GithubClientResponseError
 from app.services.github_pr_size import PullLineSize, observe_pull_size, unfiltered_size
 from app.services.github_rate_limit_history import campaign_rate_limit_time
 from app.services.retro_bottleneck_service import (
-    BottleneckStage, CampaignBottleneckResponse, CampaignBottlenecks, RankingAttempt, build_bottlenecks,
+    BottleneckStage, CampaignBottlenecks, RankingAttempt, build_bottlenecks,
 )
 from app.services.retro_ci_status import RequiredRunKey, STATUS_SOURCE, StatusRun, status_runs
 
@@ -3168,27 +3168,6 @@ async def latest(db, campaign_id: int) -> CampaignSnapshot | None:
     return await db.scalar(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign_id,
                                                           CampaignSnapshot.purpose == FINAL)
                            .order_by(CampaignSnapshot.version.desc()).limit(1))
-
-
-async def read_bottlenecks(db, campaign: Campaign, client, *, previous_top: str | None) -> CampaignBottleneckResponse:
-    if campaign.status == "finished":
-        stored = await latest(db, campaign.id)
-        snapshot = Snapshot.model_validate(stored.payload) if stored is not None else None
-        source = "frozen" if stored is not None else "unavailable"
-    else:
-        snapshot = await build_snapshot(db, campaign, client)
-        source = "live"
-
-    rankings = snapshot.bottlenecks if snapshot is not None else None
-    if rankings is None:
-        start = snapshot.started_at if snapshot is not None else campaign.started_at
-        end = snapshot.as_of if snapshot is not None else campaign.finished_at or start
-        reason = "snapshot_without_bottlenecks" if snapshot is not None else "no_snapshot"
-        rankings = build_bottlenecks([], start=_naive_utc(start), as_of=_naive_utc(end),
-                                     group_coverage={"waiting": "unavailable", "process": "unavailable"},
-                                     unknown_reasons=[reason])
-    return CampaignBottleneckResponse(campaign_id=campaign.id, source=source,
-                                      bottlenecks=rankings.with_previous_top(previous_top))
 
 
 async def _first(db, campaign_id: int) -> CampaignSnapshot | None:

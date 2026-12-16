@@ -198,9 +198,20 @@ Each row has the team (`null` after the team was retired), the selector, the sta
 - **Before recording.** A campaign gets `before_recording` instead of `no_snapshot` only when the recording marker exists and the campaign began before it. A missing snapshot alone never says it. `finished_before_recording` counts only finished campaigns that ended before the marker. `recording_began_at` is the marker itself, the date this factory began recording (per factory, from its first start of v4.4), or `null` when there is none. The list line shows it.
 - **Repository filter.** A campaign whose repositories are unknown is not kept by a `scope_id` filter. `hidden_unknown_repositories` counts the ones that the `status` filter would show. A live campaign covers exactly the repositories its team watches now, never an older snapshot's list: it stays under a repository that was added after its last snapshot, with an unknown count, and it lists none when the team watches none.
 
-`GET /api/v1/factory/campaigns/{campaign_id}/bottlenecks` returns the same read-only ranking input for
-the campaign page and Overview panel. It reads the latest frozen snapshot for a finished campaign. For a live
-campaign it uses the campaign snapshot service and its short cache.
+The response also has `total`, `counts` (`live` and `finished`, before the `status` filter), `has_more` and `next_cursor`.
+
+### Campaign bottlenecks
+
+`GET /api/v1/factory/campaigns/{campaign_id}/bottlenecks` lets external operator clients and automation read
+the campaign-wide ranking without downloading the full snapshot. This read-only endpoint projects the
+`bottlenecks` section from the same snapshot used by the campaign page. It uses the shared bounded read
+for live and finishing campaigns and the latest validated frozen snapshot for finished campaigns.
+
+The response contains `campaign_id`, `source` (`live`, `frozen` or `unavailable`), and `bottlenecks`.
+When there is no section, both windows describe unavailable evidence with an explicit reason. A first live
+build that is still running returns `source: unavailable` and reason `snapshot_building` in both windows.
+Clients can poll for the completed build. Older frozen snapshots may have `snapshot_without_bottlenecks`.
+A missing or invalid frozen snapshot gives `no_snapshot` or `snapshot_invalid`.
 
 - `bottlenecks.whole_campaign` is labelled **Whole campaign**. `bottlenecks.last_four_hours` is labelled
   **Last 4 hours**, with a start no earlier than the campaign start. Each includes the actual start and cutoff.
@@ -221,8 +232,6 @@ campaign it uses the campaign snapshot service and its short cache.
   whole-campaign view. Use an empty string when that view had no qualifying stage. Omit it on the first visit.
   `new_since_last_visit` is `null` without a comparison or when current coverage is incomplete. The client
   owns visit persistence and should keep it scoped to the campaign.
-
-The response also has `total`, `counts` (`live` and `finished`, before the `status` filter), `has_more` and `next_cursor`.
 
 ### Campaign health
 
