@@ -602,8 +602,13 @@ async def work_projections(db, rows, now, owner_positions=None):
             if intake(scope, team, runtime).state == "eligible"
         })
     routing_time = naive_utc(utc_now())
+    observed_heads = {item.id: observed_head(item) for item, _, _ in rows}
     head_reviews = await load_active_head_reviews(db, [
-        item.id for item, _, _ in rows if item.pr_number is not None and item.dispatch_nonce
+        item.id for item, _, _ in rows
+        if item.dispatch_status == "verifying" or (
+            item.pr_number is not None and item.dispatch_nonce and observed_heads[item.id]
+            and item.attempt_phase != "diagnostic"
+        )
     ])
     verifying_facts = await load_verifying_facts(db, rows, routing_time, head_reviews=head_reviews)
     for item, scope, team in rows:
@@ -657,7 +662,7 @@ async def work_projections(db, rows, now, owner_positions=None):
         queue_order = owner_positions.get(item.id)
         identity = github_identity(scope)
         review_facts = []
-        head = observed_head(item)
+        head = observed_heads[item.id]
         if head and item.attempt_phase != "diagnostic":
             for review in head_reviews.get(item.id, ()):
                 if (review.dispatch_nonce, review.pr_number, review.head_sha) != (item.dispatch_nonce, item.pr_number, head):
