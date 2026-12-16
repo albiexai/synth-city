@@ -1,0 +1,83 @@
+import type { ReactNode } from 'react'
+import { Play, RotateCcw, Square } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { cn } from '@/lib/utils'
+import { lookOf, providerLabel, type RestartMode, type SupervisorSession } from './types'
+
+
+const TONES = {
+  ok: 'text-success', info: 'text-info', warn: 'text-[hsl(36_92%_32%)] dark:text-warning', mute: 'text-muted-foreground', bad: 'text-destructive',
+} as const
+
+export function StateBadge({ session, waiting }: { session: SupervisorSession; waiting: boolean }) {
+  const { label, tone } = lookOf(session, waiting)
+  return (
+    <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-current px-2.5 py-0.5 text-xs font-semibold', TONES[tone])}>
+      <span aria-hidden="true" className="size-[7px] rounded-full bg-current" />{label}
+    </span>
+  )
+}
+
+const when = (iso: string | null) => {
+  const time = iso === null ? NaN : Date.parse(iso)
+  return Number.isNaN(time) ? 'Not started' : new Date(time).toLocaleString()
+}
+
+const SENTENCES: Record<string, string> = {
+  stopped: 'This Supervisor is stopped. Resume it, or start a fresh conversation.',
+  lost: 'The pane was lost; launch again.',
+  failed: 'The launch did not finish. Nothing is running.',
+}
+
+export interface StatusActions {
+  stop: () => void
+  restart: (mode: RestartMode) => void
+  /** Launch again with the same team, repository, harness and model. */
+  relaunch: () => void
+}
+
+/** The status of one Supervisor: its badge, its facts and, for its owner, the lifecycle controls. */
+export function SupervisorStatusCard({ session, teamName, waiting, name, mine, busy, actions }: {
+  session: SupervisorSession; teamName: string | null; waiting: boolean; name: string; mine: boolean; busy: boolean
+  actions?: StatusActions
+}) {
+  const owner = mine && session.my_role === 'type'
+  const button = (label: string, icon: ReactNode, onClick: () => void, primary = false) => (
+    <Button type="button" variant={primary ? 'default' : 'outline'} disabled={busy} onClick={onClick}>{icon}{label}</Button>
+  )
+  const running = session.state === 'running'
+  const controls = !owner || !actions ? null
+    : running ? <>{button('Restart', <RotateCcw className="mr-2 size-4" />, () => actions.restart('resume'))}{button('Stop', <Square className="mr-2 size-4" />, actions.stop)}</>
+      : session.state === 'stopped' ? <>{button('Resume', <RotateCcw className="mr-2 size-4" />, () => actions.restart('resume'), true)}{button('Start fresh', <Play className="mr-2 size-4" />, () => actions.restart('plain'))}</>
+        : session.state === 'lost' || session.state === 'failed' ? button(session.state === 'lost' ? 'Launch again' : 'Try again', <Play className="mr-2 size-4" />, actions.relaunch, true)
+          : null
+  const facts: [string, ReactNode][] = [
+    ['Harness', providerLabel(session.provider)],
+    ['Model', session.model ?? 'Harness default'],
+    [session.state === 'failed' ? 'Tried' : 'Started', when(session.started_at ?? session.created_at)],
+    ['Owner', owner ? 'You' : 'Another user'],
+    ['Serves', teamName ? <span className="rounded-md border bg-muted/60 px-2 text-sm">{teamName}</span> : 'A team'],
+  ]
+  return (
+    <section aria-label={`Supervisor status: ${name}`} className="space-y-3 rounded-lg border bg-card p-4 md:p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-lg font-semibold">{name}</h2>
+            <StateBadge session={session} waiting={waiting} />
+          </div>
+          {SENTENCES[session.state] && <p className="text-sm text-muted-foreground">{SENTENCES[session.state]}</p>}
+        </div>
+        {controls && <div className="flex flex-wrap gap-2">{controls}</div>}
+      </div>
+      <dl className="grid grid-cols-2 gap-x-8 gap-y-2.5 md:grid-cols-[repeat(auto-fit,minmax(150px,max-content))]">
+        {facts.map(([term, value]) => (
+          <div key={term} className="flex min-w-0 flex-col gap-0.5">
+            <dt className="text-xs text-muted-foreground">{term}</dt>
+            <dd className="break-words font-medium">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  )
+}

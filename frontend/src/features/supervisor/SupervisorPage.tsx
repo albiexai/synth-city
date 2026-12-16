@@ -1,0 +1,174 @@
+import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { Play } from 'lucide-react'
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
+import { Button } from '@/components/ui/button'
+import { usePermissions } from '@/features/auth/usePermissions'
+import { useObservation } from '@/features/factory/reads'
+import type { AgentTeamPresetListResponse } from '@/types/agentTeams'
+import { launchSupervisor, restartSupervisor, stopSupervisor } from './api'
+import { errorCode, SUPERVISOR_ERRORS, supervisorErrorText, type ErrorText } from './errors'
+import { LaunchDialog } from './LaunchDialog'
+import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
+import { providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession } from './types'
+import { useSupervisorSessions } from './useSupervisorSessions'
+
+const LEDE = 'Your Supervisor works on the teams you direct. Watch it, type to it when it needs you, and stop or restart it here.'
+
+function Refusal({ text, action }: { text: ErrorText; action?: ReactNode }) {
+  return (
+    <div role="alert" className="space-y-2 rounded-md border border-destructive/60 bg-destructive/10 p-3 text-sm">
+      <p className="font-semibold text-destructive">{text.title}</p>
+      {text.detail && <p>{text.detail}</p>}
+      {action}
+    </div>
+  )
+}
+
+const launchRequestOf = (session: SupervisorSession): SupervisorLaunchRequest => ({
+  preset_id: session.preset_id, scope_id: session.scope_id, provider: session.provider as SupervisorLaunchRequest['provider'],
+  model: session.model, effort: session.effort,
+})
+
+export function SupervisorPage() {
+  const permissions = usePermissions()
+  const signinOff = permissions.mode === 'signin_off'
+  const session = permissions.mode === 'session'
+  const { own, watchable, waiting, loaded, error, refresh } = useSupervisorSessions(session)
+  const presets = useObservation<AgentTeamPresetListResponse>(session ? 'agent-teams/presets' : null)
+  const [dialog, setDialog] = useState(false)
+  const [external, setExternal] = useState<SupervisorLaunchRequest | null>(null)
+  const [notice, setNotice] = useState<ErrorText | null>(null)
+  // Only a refused resume has a next step on the page: start a fresh conversation.
+  const [resumeRefused, setResumeRefused] = useState(false)
+  const [busy, setBusy] = useState(false)
+  // A ref, not state: a second click lands before the next render, and it must send nothing.
+  const inFlight = useRef(false)
+
+  const teamNames = useMemo(() => new Map((presets.data?.presets ?? []).map((team) => [team.id, team.name])), [presets.data])
+  const directed = (presets.data?.presets ?? []).filter((team) => permissions.canAct('team_director', team.id))
+
+  async function guarded<T>(work: () => Promise<T>): Promise<T | undefined> {
+    if (inFlight.current) return undefined
+    inFlight.current = true
+    setBusy(true)
+    try { return await work() } finally { inFlight.current = false; setBusy(false) }
+  }
+
+  /** Launch. Answers null when it is settled, or the fixed text to show in the form that asked. */
+  async function launch(request: SupervisorLaunchRequest): Promise<ErrorText | null> {
+    const failure = await guarded(async () => {
+      setNotice(null)
+      setResumeRefused(false)
+      try {
+        await launchSupervisor(request)
+        setExternal(null)
+        return null
+      } catch (problem) {
+        const code = errorCode(problem)
+        if (code === 'external_supervisor_recent' && !request.confirm_external_stopped) { setExternal(request); return null }
+        setExternal(null)
+        // The own Supervisor already runs: say so, and the refreshed page shows it.
+        if (code === 'supervisor_session_active') { setNotice(SUPERVISOR_ERRORS.supervisor_session_active); return null }
+        return supervisorErrorText(problem)
+      } finally { await refresh() }
+    })
+    // undefined: another request was still running, so this one sent nothing and the form stays as it is.
+    if (failure === undefined) return null
+    if (failure === null) setDialog(false)
+    return failure
+  }
+
+  async function act(work: () => Promise<unknown>) {
+    await guarded(async () => {
+      setNotice(null)
+      setResumeRefused(false)
+      try { await work() } catch (problem) {
+        setNotice(supervisorErrorText(problem))
+        setResumeRefused(errorCode(problem) === 'supervisor_resume_unverified')
+      } finally { await refresh() }
+    })
+  }
+
+  const lifecycle = own === null ? undefined : {
+    stop: () => void act(() => stopSupervisor(own.id)),
+    restart: (mode: RestartMode) => void act(() => restartSupervisor(own.id, mode)),
+    relaunch: () => { void launch(launchRequestOf(own)).then((failure) => { if (failure) setNotice(failure) }) },
+  }
+
+  if (signinOff || !session) {
+    return (
+      <section className="space-y-4">
+        <h1 className="text-2xl font-semibold">Supervisor</h1>
+        <div className="space-y-2 rounded-lg border bg-card p-6">
+          <h2 className="text-lg font-semibold">{SUPERVISOR_ERRORS.supervisor_sessions_require_signin.title}</h2>
+          <p className="max-w-prose text-muted-foreground">
+            {signinOff ? SUPERVISOR_ERRORS.supervisor_sessions_require_signin.detail : 'Sign in with your own account. The Director key cannot own a Supervisor.'}
+          </p>
+        </div>
+      </section>
+    )
+  }
+
+  const nameOf = (row: SupervisorSession) => `${teamNames.get(row.preset_id) ?? 'Team'} Supervisor`
+  return (
+    <section className="space-y-4">
+      <header className="space-y-1">
+        <h1 className="text-2xl font-semibold">Supervisor</h1>
+        <p className="max-w-prose text-muted-foreground">{LEDE}</p>
+      </header>
+      {notice && <Refusal text={notice} action={resumeRefused && own?.my_role === 'type' && (
+        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => lifecycle?.restart('plain')}>Start fresh</Button>
+      )} />}
+      {error !== null && <Refusal text={supervisorErrorText(error)} />}
+      {!loaded ? <p className="text-muted-foreground">Reading your Supervisor…</p> : own === null ? (
+        <section aria-label="No Supervisor yet" className="flex flex-col items-start gap-3 rounded-lg border bg-card p-6">
+          <h2 className="text-lg font-semibold">You have no Supervisor yet</h2>
+          <p className="max-w-prose text-muted-foreground">
+            A Supervisor checks your teams, answers their Mail and asks you when a decision is yours. It runs on this factory with the harness and model you choose, and it stays yours until you stop it.
+          </p>
+          <Button type="button" disabled={busy} onClick={() => setDialog(true)}><Play className="mr-2 size-4" />Launch</Button>
+        </section>
+      ) : (
+        <SupervisorStatusCard session={own} teamName={teamNames.get(own.preset_id) ?? null} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle} />
+      )}
+      {own !== null && (own.state === 'lost' || own.state === 'failed') && (
+        <Button type="button" variant="outline" disabled={busy} onClick={() => setDialog(true)}>Launch with other settings</Button>
+      )}
+      {watchable.length > 0 && (
+        <section aria-label="Supervisors you can watch" className="rounded-lg border bg-card">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 px-4 pb-2 pt-3.5">
+            <h2 className="text-base font-semibold">Supervisors you can watch</h2>
+            <span className="text-sm text-muted-foreground">You direct every team they serve.</span>
+          </div>
+          <ul>
+            {watchable.map((row) => (
+              <li key={row.id} className="flex flex-wrap items-center gap-x-3.5 gap-y-2 border-t px-4 py-3">
+                <div className="min-w-0 flex-1 basis-56">
+                  <p className="font-semibold">{nameOf(row)}</p>
+                  <p className="text-sm text-muted-foreground">{providerLabel(row.provider)} · serves {teamNames.get(row.preset_id) ?? 'a team'}</p>
+                </div>
+                <StateBadge session={row} waiting={false} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {dialog && <LaunchDialog teams={directed} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(false)} />}
+      <AlertDialog open={external !== null}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{SUPERVISOR_ERRORS.external_supervisor_recent.title}</AlertDialogTitle>
+            <AlertDialogDescription>Two Supervisors acting for the same teams would conflict. {SUPERVISOR_ERRORS.external_supervisor_recent.detail}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy} onClick={() => setExternal(null)}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={busy} onClick={(event) => {
+              event.preventDefault()
+              if (external) void launch({ ...external, confirm_external_stopped: true }).then((failure) => { if (failure) { setExternal(null); setNotice(failure) } })
+            }}>I stopped it</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </section>
+  )
+}

@@ -619,6 +619,67 @@ async def test_the_routes_split_reading_from_publishing_and_publishing_is_leader
     assert methods["/github-pull-summaries/{scope_id}/{pull_number}/publish"] == {"POST"}
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "number", "suffix"), [
+    pytest.param("GET", 12, "", id="render"),
+    pytest.param("POST", 12, "/publish", id="publish-tracked"),
+    pytest.param("POST", 77, "/publish", id="publish-standalone"),
+])
+async def test_summary_routes_retry_when_github_check_runs_are_unavailable(fx, monkeypatch, method, number, suffix):
+    import httpx
+    from fastapi import FastAPI
+
+    from app.api.v1 import github_work_progress as routes
+    from app.services.github_approval_service import github_approval_service
+
+    async def get_db():
+        async with fx.maker() as db:
+            yield db
+
+    async def leader():
+        return SimpleNamespace(id=1)
+
+    async def require_leader(db, scope_id, principal):
+        assert scope_id == fx.scope_id
+        assert principal.id == 1
+
+    async def mint(scope):
+        return "fixture-token"
+
+    checks_path = f"/repos/o/r/commits/{HEAD}/check-runs"
+    seen = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.url.path == f"/repos/o/r/pulls/{number}":
+            return httpx.Response(200, json=FakeGithub(number=number).pull)
+        assert request.url.path == checks_path
+        return httpx.Response(502, json={"message": "Upstream failure detail"})
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[routes.get_db] = get_db
+    app.dependency_overrides[routes.require_mail_session] = leader
+    monkeypatch.setattr(routes.github_coordination_service, "require_leader", require_leader)
+    monkeypatch.setattr(github_approval_service, "github_read_token", mint)
+
+    async with httpx.AsyncClient(base_url="https://api.github.com", transport=httpx.MockTransport(upstream)) as github:
+        monkeypatch.setattr(routes, "github_client", GithubClient(http=github))
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(base_url="http://test", transport=transport) as client:
+            response = await client.request(method, f"/github-pull-summaries/{fx.scope_id}/{number}{suffix}")
+
+        assert response.status_code == 503
+        assert response.json() == {"detail": "github_checks_unavailable"}
+        assert response.headers["Retry-After"] == "10"
+        assert seen == [("GET", f"/repos/o/r/pulls/{number}"), ("GET", checks_path)]
+
+        if method == "POST" and number == 12:
+            assert await _publish(fx, routes.github_client) == "unavailable"
+            assert (await _item(fx)).summary_comment_id is None
+
+
 # --- migration and defaults ---------------------------------------------------------------------------------------
 
 

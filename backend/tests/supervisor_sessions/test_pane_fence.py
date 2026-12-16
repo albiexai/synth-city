@@ -19,6 +19,9 @@ from app.services.cc_bridge import spawn as cc_spawn
 from app.services.principal import Principal
 
 
+FENCED = {"detail": {"code": "supervisor_pane_fenced", "message": "Use the Supervisor terminal"}}
+
+
 @pytest.fixture
 def bridge(monkeypatch):
     app = FastAPI()
@@ -38,14 +41,20 @@ def bridge(monkeypatch):
     async def unused(*args, **kwargs):
         raise AssertionError("The fenced route reached a side effect")
 
+    def unused_discovery(*args, **kwargs):
+        raise AssertionError("The fenced route reached pane discovery")
+
     monkeypatch.setattr(read_authority, "read_identity", identity)
     monkeypatch.setattr(read_authority, "_authenticate_read", authenticate)
     monkeypatch.setattr(terminal_access, "signin_enabled", lambda: True)
+    monkeypatch.setattr(terminal_access, "discovered_pane", unused_discovery)
+    monkeypatch.setattr(terminal_access.discovery, "discovered_pane_id", unused_discovery)
     for module in (cc, agent):
         monkeypatch.setattr(module, "signin_enabled", lambda: True)
         monkeypatch.setattr(module, "_terminal_tokens", TerminalTokenStore())
         monkeypatch.setattr(module, "authorize_admin", authenticate)
         monkeypatch.setattr(module, "capture_pane_preview", unused)
+        monkeypatch.setattr(module, "discovered_pane", unused_discovery)
         monkeypatch.setattr(module.PtyRelay, "run", unused)
     monkeypatch.setattr(agent, "authorize_attachment_ticket", authenticate)
     monkeypatch.setattr(agent, "kill_session", unused)
@@ -76,11 +85,11 @@ def test_legacy_routes_refuse_supervisor_and_missing_targets(bridge, target, key
             response = bridge.get(f"/{namespace}/token", params={"target": target, "purpose": purpose},
                                   headers=headers)
             assert response.status_code == 403
-            assert response.json() == {"detail": "supervisor_pane_fenced"}
+            assert response.json() == FENCED
         for method, url in (("GET", base + "/preview"), ("DELETE", base)):
             response = bridge.request(method, url, headers=headers)
             assert response.status_code == 403
-            assert response.json() == {"detail": "supervisor_pane_fenced"}
+            assert response.json() == FENCED
         principal = TicketPrincipal(1, None if key else 1, key)
         ticket = module._terminal_tokens.issue(target, "interactive", principal=principal)
         with pytest.raises(WebSocketDisconnect) as error, bridge.websocket_connect(
@@ -92,7 +101,7 @@ def test_legacy_routes_refuse_supervisor_and_missing_targets(bridge, target, key
 
     response = bridge.get("/agent/token", params={"target": target, "purpose": "attachment"}, headers=headers)
     assert response.status_code == 403
-    assert response.json() == {"detail": "supervisor_pane_fenced"}
+    assert response.json() == FENCED
     attachments = f"/agent/sessions/{quote(target, safe='')}/attachments"
     for method, suffix, kwargs in (
         ("GET", "", {}),
@@ -104,7 +113,7 @@ def test_legacy_routes_refuse_supervisor_and_missing_targets(bridge, target, key
         response = bridge.request(method, attachments + suffix, **kwargs,
                                   headers={**headers, "X-Synth-City-Terminal-Token": ticket})
         assert response.status_code == 403
-        assert response.json() == {"detail": "supervisor_pane_fenced"}
+        assert response.json() == FENCED
 
 
 def test_signin_off_issues_the_existing_ticket_without_a_resolver_call(bridge, monkeypatch):

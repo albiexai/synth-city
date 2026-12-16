@@ -10,6 +10,7 @@ import stat
 import sys
 
 from app.services.installation.engine import CheckContext, Fix
+from app.services.installation.layout import supervisor_stream_directory_matches
 
 from . import RECOMMENDED, MachineCheck, Reading, effective_agent_user, read_command, read_tmux
 
@@ -58,6 +59,16 @@ def _inspect_work_root(ctx: CheckContext) -> Reading:
     evidence = {"owner_uid": str(info.st_uid), "group_gid": str(info.st_gid), "mode": oct(stat.S_IMODE(info.st_mode))}
     if not usable or not os.access(layout.work_root, os.R_OK | os.W_OK | os.X_OK):
         return Reading("fail", "Workspace root permissions do not match the layout", evidence)
+    if dedicated:
+        try:
+            stream = layout.supervisor_stream_dir.lstat()
+        except FileNotFoundError:
+            return Reading("fail", "The Supervisor stream directory does not exist")
+        except OSError:
+            return Reading("unknown", "Supervisor stream directory permissions could not be read")
+        assert group is not None
+        if not supervisor_stream_directory_matches(stream, owner.pw_uid, group.gr_gid):
+            return Reading("fail", "Supervisor stream directory permissions do not match the layout")
     return Reading("pass", "Workspace root is usable", evidence)
 
 
@@ -101,7 +112,8 @@ async def _agent_user(ctx: CheckContext) -> Reading:
 CHECKS = (
     MachineCheck("layout.mode", _mode, frozenset({"mode"})),
     MachineCheck("layout.users", _users, frozenset({"mode", "agent_user", "controller_user", "shared_group"})),
-    MachineCheck("layout.work_root", _work_root, frozenset({"mode", "controller_user", "shared_group", "work_root"})),
+    MachineCheck("layout.work_root", _work_root,
+                 frozenset({"mode", "controller_user", "shared_group", "work_root", "state_dir"})),
     MachineCheck("layout.tool_versions", _versions, frozenset({"mode", "install_root"})),
     MachineCheck("layout.agent_user_consistent", _agent_user, frozenset({"agent_user"}), required_modes=RECOMMENDED),
 )

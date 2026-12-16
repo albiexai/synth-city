@@ -1,5 +1,6 @@
 """Short-lived, single-use grants for one bridge target and purpose."""
 
+import hashlib
 import secrets
 import time
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from typing import Literal
 
 
 TerminalPurpose = Literal["readonly", "interactive", "attachment"]
+SupervisorTerminalPurpose = Literal["supervisor_watch", "supervisor_type"]
 TERMINAL_PROTOCOL_PREFIX = "deck-terminal."
 
 
@@ -46,17 +48,24 @@ TerminalPrincipal = TicketPrincipal | MailTicketPrincipal | ActorTicketPrincipal
 class TerminalGrant:
     issued_at: float
     target: str
-    purpose: TerminalPurpose
+    purpose: TerminalPurpose | SupervisorTerminalPurpose
     principal: TerminalPrincipal | None = None
     supervisor_session_id: int | None = None
 
 
 class TerminalTokenStore:
-    def __init__(self, ttl_seconds: int = 30):
+    def __init__(self, ttl_seconds: int = 30, *, digest_keys: bool = False):
         self._ttl_seconds = ttl_seconds
+        self._digest_keys = digest_keys
         self._tokens: dict[str, TerminalGrant] = {}
 
-    def issue(self, target: str, purpose: TerminalPurpose, *, principal: TerminalPrincipal | None = None) -> str:
+    def _key(self, token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest() if self._digest_keys else token
+
+    def issue(
+        self, target: str, purpose: TerminalPurpose | SupervisorTerminalPurpose, *,
+        principal: TerminalPrincipal | None = None, supervisor_session_id: int | None = None,
+    ) -> str:
         now = time.monotonic()
         self._tokens = {
             token: grant
@@ -64,16 +73,20 @@ class TerminalTokenStore:
             if now - grant.issued_at <= self._ttl_seconds
         }
         token = secrets.token_urlsafe(32)
-        self._tokens[token] = TerminalGrant(now, target, purpose, principal)
+        self._tokens[self._key(token)] = TerminalGrant(now, target, purpose, principal, supervisor_session_id)
         return token
 
-    def consume_grant(self, token: str, target: str, purpose: TerminalPurpose) -> TerminalGrant | None:
-        grant = self._tokens.pop(token, None)
+    def consume_grant(
+        self, token: str, target: str, purpose: TerminalPurpose | SupervisorTerminalPurpose, *,
+        supervisor_session_id: int | None = None,
+    ) -> TerminalGrant | None:
+        grant = self._tokens.pop(self._key(token), None)
         if (
             grant is not None
             and time.monotonic() - grant.issued_at <= self._ttl_seconds
             and grant.target == target
             and grant.purpose == purpose
+            and grant.supervisor_session_id == supervisor_session_id
         ):
             return grant
         return None

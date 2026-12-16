@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.database import AgentTeamPreset, GithubApprovalRequest, GithubHeadReview, GithubWorkItem, TeamGithubScope
 from app.services.factory_delivery_policy import effective_policy, scope_policy
+from app.services.github_check_observation import GithubCheckObservationError
 
 logger = logging.getLogger(__name__)
 
@@ -320,7 +321,8 @@ class GithubSummaryPublicationService:
         again = await client.get_pull(scope.repo_owner, scope.repo_name, number, token=token)
         return (str((again.get("head") or {}).get("sha") or ""), _state(again), bool(again.get("draft"))) == rendered
 
-    async def publish_item(self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, client) -> str:
+    async def publish_item(self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, client,
+                           *, propagate_check_error: bool = False) -> str:
         """Publish for a tracked pull request. Returns created, updated, unchanged, skipped or unavailable."""
         item_id, number = item.id, int(item.pr_number)
         try:
@@ -372,15 +374,17 @@ class GithubSummaryPublicationService:
                 await db.commit()
         except Exception as exc:  # publication never blocks or changes any gate
             await db.rollback()
+            if propagate_check_error and isinstance(exc, GithubCheckObservationError):
+                raise
             logger.warning("summary_publication_unavailable work_item_id=%s error_type=%s", item_id,
                            type(exc).__name__)
             return "unavailable"
 
     async def publish_pull(self, db: AsyncSession, scope: TeamGithubScope, pull_number: int, client) -> str:
-        """Publish for any pull request: tracked ones through the item, standalone ones by marker and author."""
+        """Publish on demand, leaving check observation failures for the API route to report."""
         item = await self._tracked_item(db, scope, pull_number)
         if item is not None:
-            return await self.publish_item(db, scope, item, client)
+            return await self.publish_item(db, scope, item, client, propagate_check_error=True)
         if not settings.github_app_bot_login:
             return "unavailable"  # without the author login an owned comment cannot be told from a forged one
         lock = _locks.setdefault((f"{scope.repo_owner}/{scope.repo_name}", pull_number), asyncio.Lock())
@@ -399,6 +403,8 @@ class GithubSummaryPublicationService:
                 if not await self._still_current(scope, client, pull_number, (head, facts.state, facts.draft), token):
                     return "skipped"
                 return (await self._write(scope, client, pull_number, existing, text, token))[0]
+            except GithubCheckObservationError:
+                raise
             except Exception as exc:
                 logger.warning("summary_publication_unavailable pull=%s error_type=%s", pull_number,
                                type(exc).__name__)

@@ -1,19 +1,33 @@
-"""Owner lifecycle and status for managed Supervisor sessions."""
+"""Owner lifecycle, status and confined terminal for managed Supervisor sessions."""
 
+import asyncio
 from datetime import datetime
 from typing import Literal
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from anyio import CancelScope, move_on_after
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import database
+from app.api.v1.agent_bridge.router import _is_same_origin
 from app.api.v1.deps import route_principal
-from app.api.v1.read_authority import read_identity
+from app.api.v1.read_authority import _authenticate_read, read_identity
 from app.database import get_db
-from app.models.database import SupervisorSession
-from app.services.supervisor_sessions import service
-from app.services.supervisor_sessions.terminal_authority import visible_roles
+from app.models.database import SupervisorSession, SupervisorWriterReservation
+from app.services import access_revocation, factory_audit_service as audit
+from app.services.agent_bridge.terminal_access import user_ticket_principal
+from app.services.bridge_terminal_tokens import (
+    TERMINAL_PROTOCOL_PREFIX, SupervisorTerminalPurpose, TerminalTokenStore, TicketPrincipal, token_from_protocol_header,
+)
+from app.services.cc_bridge.pty_relay import parse_control_message
+from app.services.principal import Principal
+from app.services.supervisor_sessions import pane_hub, service, writer
+from app.services.supervisor_sessions.pane_input import InputBatch, InputItem
+from app.services.supervisor_sessions.terminal_authority import supervisor_terminal_role, visible_roles
 
 
 def require_signin() -> None:
@@ -24,6 +38,10 @@ def require_signin() -> None:
 
 
 router = APIRouter()
+_terminal_tickets = TerminalTokenStore(digest_keys=True)
+_terminal_purposes: dict[str, SupervisorTerminalPurpose] = {"watch": "supervisor_watch", "type": "supervisor_type"}
+_terminal_connections: dict[str, "_TerminalConnection"] = {}
+_TERMINAL_CLOSE_SECONDS = 5
 
 
 class SupervisorSessionView(BaseModel):
@@ -125,3 +143,272 @@ async def restart(
         return await service.restart(db, principal, session_id, payload)
     except service.SupervisorSessionError as exc:
         raise HTTPException(exc.status, detail=exc.code) from exc
+
+
+@router.get("/{session_id}/terminal-ticket")
+async def terminal_ticket(
+    session_id: int, request: Request, response: Response, purpose: Literal["watch", "type"] = "watch",
+    db: AsyncSession = Depends(get_db),
+):
+    require_signin()
+    session = await db.get(SupervisorSession, session_id)
+    identity = await _authenticate_read(request, allow_mail=False)
+    if session is None or session.state != "running" or not session.pane_id or (
+        not isinstance(identity, Principal) and identity != "emergency_key"
+    ):
+        raise HTTPException(403, detail="supervisor_terminal_not_allowed")
+    principal = await user_ticket_principal(db, identity)
+    role = await supervisor_terminal_role(db, principal, session)
+    if role is None or (purpose == "type" and role != "type"):
+        raise HTTPException(403, detail="supervisor_terminal_not_allowed")
+    response.headers["Cache-Control"] = "no-store"
+    return {"token": _terminal_tickets.issue(
+        session.pane_id, _terminal_purposes[purpose], principal=principal, supervisor_session_id=session.id,
+    )}
+
+
+async def _close_terminal(websocket: WebSocket, code: int, reason: str) -> None:
+    try:
+        with move_on_after(_TERMINAL_CLOSE_SECONDS):
+            await websocket.send_json({"type": "closed", "code": code, "reason": reason})
+            await websocket.close(code=code, reason=reason)
+    except (WebSocketDisconnect, OSError, RuntimeError):
+        pass  # The peer may have already disconnected.
+
+
+class _TerminalConnection:
+    def __init__(
+        self, socket: WebSocket, session: SupervisorSession, principal: TicketPrincipal, purpose: writer.TerminalMode,
+    ) -> None:
+        self.socket = socket
+        self.session = session
+        self.principal = principal
+        self.purpose = purpose
+        self.id = uuid4().hex
+        self.actor = audit.derive_actor(actor_kind="operator")
+        self.ended: asyncio.Future[tuple[int, str]] = asyncio.get_running_loop().create_future()
+        self.peer_closed = False
+        self.reservation: SupervisorWriterReservation | None = None
+        self.batch = InputBatch()
+        self.heartbeat_at: float | None = None
+        self.access = access_revocation.LiveConnection(
+            self.id, principal, session.pane_id, session.pane_pid, session.pane_proc_start,
+            purpose == "type", self.revoke, supervisor_session_id=session.id,
+        )
+
+    def end(self, code: int, reason: str) -> None:
+        if not self.ended.done():
+            self.ended.set_result((code, reason))
+
+    async def revoke(self, reason: str) -> None:
+        self.end(access_revocation.AUTHORITY_ENDED, reason)
+
+    def offer(self, frame: dict) -> None:
+        if not self.ended.done() and not self.subscriber.offer(frame):
+            self.end(1001, "output_backlog")
+
+    def clear_writer(self) -> None:
+        self.reservation = None
+        self.heartbeat_at = None
+        self.batch = InputBatch()
+
+    def writer_lost(self) -> None:
+        if self.reservation is not None:
+            self.clear_writer()
+            self.offer(writer.WRITER_LOST)
+
+    async def release(self, reason: writer.ReleaseReason) -> None:
+        self.clear_writer()
+        async with database.AsyncSessionLocal() as db:
+            # Find by connection identity too if a disconnect interrupted acquisition after its commit.
+            reservation_id = await db.scalar(select(SupervisorWriterReservation.id).where(
+                SupervisorWriterReservation.supervisor_session_id == self.session.id,
+                SupervisorWriterReservation.holder_ref == self.id,
+                SupervisorWriterReservation.released_at.is_(None),
+            ))
+            if reservation_id is not None:
+                await writer.release(db, reservation_id, holder_ref=self.id, reason=reason,
+                                     now=datetime.utcnow(), actor=self.actor)
+
+    async def check_access(self) -> bool:
+        if self.ended.done():
+            return False
+        if not await access_revocation.connection_allowed(self.access):
+            await self.revoke("access_ended")
+        return not self.ended.done()
+
+    async def hold(self) -> bool:
+        reservation = self.reservation
+        if reservation is None or not await self.check_access():
+            return False
+        async with database.AsyncSessionLocal() as db:
+            live = await writer.hold(db, reservation.id, holder_ref=self.id, now=datetime.utcnow())
+        if not live:
+            self.writer_lost()
+        return live and not self.ended.done() and self.reservation is reservation
+
+    async def set_mode(self, read_only: bool) -> None:
+        if read_only:
+            if self.reservation is not None:
+                await self.release("detach")
+        elif self.purpose == "type" and self.reservation is None and await self.check_access():
+            try:
+                async with database.AsyncSessionLocal() as db:
+                    acquired = await writer.acquire(
+                        db, session_id=self.session.id, holder_kind="emergency" if self.principal.emergency_key else "terminal",
+                        holder_ref=self.id, user_id=self.principal.user_id, now=datetime.utcnow(), actor=self.actor,
+                    )
+            except writer.WriterBusy as error:
+                self.offer({"type": "writer_busy", "holder": error.holder})
+                return
+            self.reservation = acquired.reservation
+            self.heartbeat_at = asyncio.get_running_loop().time() + writer.WRITER_HEARTBEAT_SECONDS
+            for holder in acquired.displaced:
+                other = _terminal_connections.get(holder)
+                if other is not None:
+                    other.writer_lost()
+            # A second acquisition can displace this writer while the first commit returns.
+            if not await self.hold():
+                return
+        self.offer({"type": "mode", "readOnly": self.reservation is None})
+
+    async def write(self, items: list[InputItem]) -> None:
+        reservation = self.reservation
+        if not items or reservation is None or not await self.check_access():
+            return
+        try:
+            await self.hub.write(reservation, items)
+        except writer.WriterLost:
+            self.writer_lost()
+        except pane_hub.PaneBusy:
+            self.offer({"type": "pane_busy"})
+
+    async def receive(self) -> None:
+        clock = asyncio.get_running_loop().time
+        incoming = asyncio.create_task(self.socket.receive())
+        try:
+            while not self.ended.done():
+                deadlines = [due for due in (self.heartbeat_at, self.batch.next_flush_at) if due is not None]
+                timeout = max(0, min(deadlines) - clock()) if deadlines else None
+                done, _ = await asyncio.wait((incoming,), timeout=timeout)
+                if done:
+                    message = incoming.result()
+                    if message["type"] == "websocket.disconnect":
+                        self.peer_closed = True
+                        return
+                    incoming = asyncio.create_task(self.socket.receive())
+                    text = message.get("text") or ""
+                    control = parse_control_message(text) if text else None
+                    if control is not None:
+                        if control["type"] == "pong":
+                            self.subscriber.pong()
+                        elif control["type"] == "mode" and isinstance(control.get("readOnly"), bool):
+                            await self.set_mode(control["readOnly"])
+                    elif await self.hold():
+                        data = message.get("bytes") or text.encode()
+                        items, notice = self.batch.feed(data, now=clock())
+                        if notice is not None:
+                            self.offer(notice)
+                        await self.write(items)
+                if self.heartbeat_at is not None and clock() >= self.heartbeat_at and await self.hold():
+                    self.heartbeat_at = clock() + writer.WRITER_HEARTBEAT_SECONDS
+                await self.write(self.batch.flush(now=clock()))
+        finally:
+            incoming.cancel()
+            await asyncio.gather(incoming, return_exceptions=True)
+
+    async def send(self) -> None:
+        while not self.ended.done():
+            frame = await self.subscriber.receive()
+            if self.ended.done():
+                return
+            if isinstance(frame, bytes):
+                await self.socket.send_bytes(frame)
+            elif frame["type"] == "closed":
+                self.end(frame["code"], frame["reason"])
+            else:
+                await self.socket.send_json(frame)
+
+    async def run(self) -> None:
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        access_revocation.register(self.access)
+        _terminal_connections[self.id] = self
+        subscribed = attached = False
+        try:
+            async with database.AsyncSessionLocal() as db:
+                await writer.audit_attach(db, self.session, self.actor, user_id=self.principal.user_id,
+                                          mode=self.purpose, break_glass=self.principal.emergency_key)
+                await db.commit()
+            attached = True
+            self.hub = pane_hub.get_pane_hub(self.session)
+            self.subscriber = await self.hub.subscribe(self.id)
+            subscribed = True
+            if await self.check_access():
+                tasks = (asyncio.create_task(self.receive()), asyncio.create_task(self.send()))
+                try:
+                    done, _ = await asyncio.wait((*tasks, self.ended), return_when=asyncio.FIRST_COMPLETED)
+                    for task in done.intersection(tasks):
+                        task.result()
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        except pane_hub.PaneGone:
+            self.end(pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
+        except WebSocketDisconnect:
+            self.peer_closed = True
+        except (OSError, RuntimeError, SQLAlchemyError):
+            self.end(1011, "terminal_error")
+        finally:
+            self.end(1000, "terminal_ended")
+            code, reason = self.ended.result()
+            access_revocation.unregister(self.id)
+            _terminal_connections.pop(self.id, None)
+            with CancelScope(shield=True):
+                try:
+                    try:
+                        if self.purpose == "type":
+                            await self.release("revoked" if code == access_revocation.AUTHORITY_ENDED else "disconnect")
+                    finally:
+                        try:
+                            if subscribed:
+                                await self.hub.unsubscribe(self.id)
+                        finally:
+                            if attached:
+                                async with database.AsyncSessionLocal() as db:
+                                    await writer.audit_detach(db, self.session, self.actor, user_id=self.principal.user_id,
+                                                              duration_seconds=clock() - started, reason=reason)
+                                    await db.commit()
+                finally:
+                    if not self.peer_closed:
+                        await _close_terminal(self.socket, code, reason)
+
+
+@router.websocket("/{session_id}/terminal")
+async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"):
+    origin = websocket.headers.get("origin", "")
+    if origin and not _is_same_origin(origin, websocket):
+        await websocket.accept()
+        await _close_terminal(websocket, 4403, "invalid_origin")
+        return
+    token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
+    async with database.AsyncSessionLocal() as db:
+        session = await db.get(SupervisorSession, session_id)
+        grant = _terminal_tickets.consume_grant(
+            token, session.pane_id, _terminal_purposes[purpose], supervisor_session_id=session_id,
+        ) if token and session is not None and session.pane_id and purpose in _terminal_purposes else None
+        principal = grant.principal if grant is not None else None
+        if isinstance(principal, TicketPrincipal) and await access_revocation.still_allowed(
+            db, principal, supervisor_session_id=session_id, target=session.pane_id, pane_pid=session.pane_pid,
+            pane_proc_start=session.pane_proc_start, interactive=purpose == "type", require_recorded_start=True,
+        ):
+            connection = _TerminalConnection(websocket, session, principal, "type" if purpose == "type" else "watch")
+        else:
+            connection = None
+    if connection is None:
+        await websocket.accept()
+        await _close_terminal(websocket, access_revocation.AUTHORITY_ENDED, "access_ended")
+        return
+    await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
+    await connection.run()
