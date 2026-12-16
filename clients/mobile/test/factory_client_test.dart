@@ -58,6 +58,7 @@ void main() {
         ...fixture['counts'] as Map<String, dynamic>,
         'split': 0,
         'waiting': 0,
+        'deferred': 0,
       });
     });
   }

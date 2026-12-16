@@ -258,7 +258,7 @@ class OverviewDashboard extends StatelessWidget {
       if (counts != null)
         _CountGrid(
           categories: [
-            'active', 'queued', 'split', 'waiting', 'finished',
+            'active', 'queued', 'split', 'waiting', 'deferred', 'finished',
             if (counts['unknown']! > 0) 'unknown',
           ],
           counts: counts,

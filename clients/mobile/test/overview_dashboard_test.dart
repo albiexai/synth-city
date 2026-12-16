@@ -23,7 +23,7 @@ const _counts = {
   'queued': 1,
   'finished': 6,
   'unknown': 2,
-  // The v1 schema may omit waiting and split at zero.
+  // Older controllers can omit waiting, split and deferred.
 };
 
 const _tiles = [
@@ -33,6 +33,7 @@ const _tiles = [
   ('queued', 'Queued', 1),
   ('split', 'Split', 0),
   ('waiting', 'Waiting', 0),
+  ('deferred', 'Deferred', 0),
   ('finished', 'Finished', 6),
   ('unknown', 'Unknown', 2),
 ];

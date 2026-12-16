@@ -118,6 +118,35 @@ void main() {
   setUp(mockRecentControllerHistory);
   const scope = {'id': 42, 'selector': 'milestone:release', 'in_scope': 7, 'done': 2};
 
+  testWidgets('Deferred count opens only deferred work', (t) async {
+    final overview = fixture('overview', 'normal');
+    overview['counts']['deferred'] = 1;
+    overview['counts']['total'] += 1;
+    final deferred = fixture('work-items', 'deferred');
+    final wire = _Queue()
+      ..replies.addAll([(_) => ok(overview), (_) => ok(deferred)]);
+    await t.pumpWidget(
+      SynthMobile(
+        client: FactoryClient(transport: wire, now: t.binding.clock.now),
+      ),
+    );
+    await t.pumpAndSettle();
+    final tile = key('tile-deferred');
+    await t.ensureVisible(tile);
+    await t.pumpAndSettle();
+    expect(
+      find.descendant(of: tile, matching: find.text('Deferred')),
+      findsOneWidget,
+    );
+    expect(t.widget<Text>(key('count-deferred')).data, '1');
+    await t.tap(tile.hitTestable());
+    await t.pumpAndSettle();
+    expect(wire.visits.last.path, '/api/v1/factory/work-items');
+    expect(wire.visits.last.queryParameters, {'category': 'deferred'});
+    final id = deferred['items'].single['item']['id'];
+    expect(key('work-item-$id'), findsOneWidget);
+  });
+
   testWidgets('Work names its actual count scope and retains an explicit All time choice', (t) async {
     final wire = _Queue()
       ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42, status: 'finishing')]))

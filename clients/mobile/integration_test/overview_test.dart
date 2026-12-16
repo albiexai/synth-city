@@ -70,6 +70,7 @@ void main() {
       'queued',
       'split',
       'waiting',
+      'deferred',
       'finished',
       if ((counts['unknown'] ?? 0) > 0) 'unknown',
     ]) {
@@ -92,6 +93,19 @@ void main() {
     expect(find.text('Controller version $version'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
+
+    final deferred = find.byKey(const ValueKey('tile-deferred'));
+    await tester.ensureVisible(deferred);
+    await tester.pumpAndSettle();
+    await tester.tap(deferred.hitTestable());
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('work-category')),
+        matching: find.text('Deferred'),
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('open a counted category, read its live item and return to it', (
