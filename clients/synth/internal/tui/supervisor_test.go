@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
+	"synth.local/client/internal/agentterm"
 	"synth.local/client/internal/factory"
 )
 
@@ -226,4 +228,199 @@ func TestSupervisorScrollResizeAndReadOnlyKeys(t *testing.T) {
 	m.supervisorKey("home")
 	m.width, m.height = 1, 1
 	frame()
+}
+
+type openedTerminal struct {
+	id     int64
+	typing bool
+}
+
+// consoleScript adds the managed consoles to a Supervisor script. Its terminals open nowhere.
+type consoleScript struct {
+	*supervisorScript
+	sessions   []factory.SupervisorSession
+	waiting    map[int64]factory.SupervisorSession
+	listErr    error
+	detailErr  error
+	opened     []openedTerminal
+	detailRead int
+}
+
+func (r *consoleScript) SupervisorSessions(context.Context) ([]factory.SupervisorSession, error) {
+	return r.sessions, r.listErr
+}
+
+func (r *consoleScript) SupervisorSession(_ context.Context, id int64) (factory.SupervisorSession, error) {
+	r.detailRead++
+	if w, ok := r.waiting[id]; ok {
+		return w, r.detailErr
+	}
+	return factory.SupervisorSession{ID: id}, r.detailErr
+}
+
+func (r *consoleScript) OpenSupervisorTerminal(_ context.Context, id int64, typing bool) (agentterm.Stream, error) {
+	r.opened = append(r.opened, openedTerminal{id, typing})
+	return nil, errors.New("no terminal in this test")
+}
+
+func consoleModel(t *testing.T, sessions ...factory.SupervisorSession) (*model, *consoleScript) {
+	t.Helper()
+	local := time.Local
+	time.Local = time.UTC // goldens hold local times
+	t.Cleanup(func() { time.Local = local })
+	m, base := supervisorModel(t)
+	r := &consoleScript{supervisorScript: base, sessions: sessions, waiting: map[int64]factory.SupervisorSession{}}
+	r.observation = factory.SupervisorObservation{Status: "none"}
+	m.client = r
+	m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 3, Name: "Core"})().(supervisorResult), epoch)
+	return m, r
+}
+
+func console(id int64, role string) factory.SupervisorSession {
+	return factory.SupervisorSession{ID: id, PresetID: 3, State: "running", Role: role, Provider: "claude-code", Model: "sonnet"}
+}
+
+func TestSupervisorConsolesListOwnFirstForThisTeamOnly(t *testing.T) {
+	other, ended := console(9, "type"), console(10, "type")
+	other.PresetID, ended.State = 4, "stopped"
+	m, r := consoleModel(t, console(8, "watch"), other, ended, console(7, "type"))
+	if got := m.supervisor.sessions; len(got) != 2 || got[0].ID != 7 || got[1].ID != 8 {
+		t.Fatalf("consoles: %+v", got)
+	}
+	view := render(m.screen(epoch))
+	if strings.Contains(view, "No managed console") || strings.Index(view, "Console #7") > strings.Index(view, "Console #8") || strings.Contains(view, "#9") || strings.Contains(view, "#10") {
+		t.Fatal(view)
+	}
+	assertGolden(t, "supervisor_own_running", view)
+	if r.detailRead != 2 {
+		t.Fatalf("detail reads: %d", r.detailRead)
+	}
+}
+
+func TestSupervisorWatchAndTypeDialTheOwnConsole(t *testing.T) {
+	m, r := consoleModel(t, console(8, "watch"), console(7, "type"))
+	for key, want := range map[string]bool{"w": false, "t": true} {
+		if m.supervisorKey(key) == nil {
+			t.Fatalf("%s opened nothing", key)
+		}
+		if _, err := m.supervisor.dial(t.Context()); err == nil || len(r.opened) == 0 {
+			t.Fatal("the terminal did not dial the controller")
+		}
+		if got := r.opened[len(r.opened)-1]; got != (openedTerminal{7, want}) {
+			t.Fatalf("%s dialled %+v", key, got)
+		}
+	}
+	if !strings.Contains(render(m.screen(epoch)), "w watch  t type") {
+		t.Fatal("help line lacks the new keys")
+	}
+}
+
+func TestSupervisorWatcherCannotType(t *testing.T) {
+	m, r := consoleModel(t, console(8, "watch"))
+	m.supervisor.dial = nil
+	if m.supervisorKey("t") != nil || m.supervisor.dial != nil || len(r.opened) != 0 {
+		t.Fatal("a watcher's t opened a terminal")
+	}
+	view := render(m.screen(epoch))
+	if !strings.Contains(view, "Watch only · only the Supervisor's owner can type") || strings.Contains(view, "t type") || !strings.Contains(view, "w watch") {
+		t.Fatal(view)
+	}
+	assertGolden(t, "supervisor_watch_only", view)
+	if m.supervisorKey("w") == nil || m.supervisor.notice != "" {
+		t.Fatal("a watcher cannot watch")
+	}
+}
+
+func TestSupervisorKeysWithoutAConsoleOpenNothing(t *testing.T) {
+	m, _ := consoleModel(t)
+	for key, want := range map[string]string{"w": "No managed console to watch", "t": "No managed console to type into"} {
+		if m.supervisorKey(key) != nil || m.supervisor.dial != nil || m.supervisor.notice != want {
+			t.Fatalf("%s: %q", key, m.supervisor.notice)
+		}
+	}
+	// A client that cannot read consoles keeps the old screen and keys.
+	m, _ = supervisorModel(t)
+	m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 3})().(supervisorResult), epoch)
+	if m.supervisorKey("w") != nil || !strings.Contains(render(m.screen(epoch)), "No managed console") {
+		t.Fatal("old client offered a terminal")
+	}
+}
+
+func TestSupervisorShowsWaitingForInput(t *testing.T) {
+	m, r := consoleModel(t, console(7, "type"))
+	r.waiting[7] = factory.SupervisorSession{ID: 7, WaitingReason: "approval needed", WaitingSince: epoch.Add(-4 * time.Minute)}
+	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
+	view := render(m.screen(epoch))
+	if !strings.Contains(view, "Waiting for input · approval needed · since 4 min ago") {
+		t.Fatal(view)
+	}
+	assertGolden(t, "supervisor_waiting_input", view)
+	r.detailErr = errors.New("detail failed")
+	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
+	if view = render(m.screen(epoch)); !strings.Contains(view, "Console #7") || strings.Contains(view, "Waiting for input") {
+		t.Fatal("a failed detail read changed the console row:\n" + view)
+	}
+}
+
+func TestSupervisorTerminalEndingsSayWhy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string // empty: the screen says nothing
+	}{
+		{"detached with Ctrl-]", nil, ""},
+		{"ended normally", io.EOF, ""},
+		{"writer busy", factory.ErrWriterBusy, "Someone else is typing (another window or a paste)"},
+		{"writer lost", factory.ErrWriterLost, "Someone else took over typing"},
+		{"signed out while typing", factory.ErrSignInNeeded, "Sign in needed"},
+		{"console gone", factory.ErrPaneGone, "The Supervisor terminal has ended"},
+		{"not allowed", factory.ErrNotAllowed, "Not allowed"},
+		{"connection lost", factory.ErrDisconnected, "Disconnected from the Supervisor terminal"},
+		{"unknown failure", errors.New("boom\x1b[31m"), "Terminal ended · boom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := consoleModel(t, console(7, "type"))
+			panel := m.supervisor
+			m.receiveSupervisor(supervisorResult{panel: panel, detached: true, err: tc.err}, epoch)
+			view := render(m.screen(epoch))
+			if tc.want == "" && panel.notice != "" || !strings.Contains(view, tc.want) || strings.ContainsRune(view, 0x1b) {
+				t.Fatalf("notice %q:\n%s", panel.notice, view)
+			}
+			if !panel.due.Equal(epoch) {
+				t.Fatal("the screen did not schedule a read after the terminal ended")
+			}
+			if tc.name == "writer busy" {
+				assertGolden(t, "supervisor_writer_busy", view)
+			}
+			if m.supervisorKey("down"); panel.notice != "" {
+				t.Fatal("the notice stayed after the next key")
+			}
+		})
+	}
+	m, _ := consoleModel(t, console(7, "type"))
+	old := m.supervisor
+	m.closeSupervisor()
+	m.supervisor = &supervisorPanel{team: factory.Team{ID: 3}}
+	m.receiveSupervisor(supervisorResult{panel: old, detached: true, err: factory.ErrWriterLost}, epoch)
+	if m.supervisor.notice != "" {
+		t.Fatal("a closed screen's terminal changed the new screen")
+	}
+}
+
+func TestSupervisorConsolesAreClearedWhenTheReadFails(t *testing.T) {
+	m, r := consoleModel(t, console(7, "type"))
+	r.listErr = fmt.Errorf("%w: expired", factory.ErrSignInNeeded)
+	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
+	view := render(m.screen(epoch))
+	if len(m.supervisor.sessions) != 0 || !strings.Contains(view, "Sign in needed") || strings.Contains(view, "Console #7") || strings.Contains(view, "t type") {
+		t.Fatal("a stale role stayed:\n" + view)
+	}
+	if m.supervisorKey("t") != nil || len(r.opened) != 0 {
+		t.Fatal("typing opened without a current role")
+	}
+	r.listErr = factory.ErrUnavailable
+	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
+	if view = render(m.screen(epoch)); !strings.Contains(view, "Managed console unavailable") || strings.Contains(view, "Sign in needed") {
+		t.Fatal(view)
+	}
 }

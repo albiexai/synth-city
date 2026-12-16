@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,14 +14,30 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"synth.local/client/internal/agentterm"
 	"synth.local/client/internal/factory"
 )
+
+// A client that can read managed Supervisor consoles and open their terminals.
+// The Supervisor screen offers Watch and Type only when the client does both.
+type supervisorConsoles interface {
+	SupervisorSessions(context.Context) ([]factory.SupervisorSession, error)
+	SupervisorSession(context.Context, int64) (factory.SupervisorSession, error)
+}
+
+type supervisorTerminals interface {
+	OpenSupervisorTerminal(context.Context, int64, bool) (agentterm.Stream, error)
+}
 
 type supervisorPanel struct {
 	team factory.Team
 	readState
 	observation factory.SupervisorObservation
 	offset      int
+	sessions    []factory.SupervisorSession // running consoles of this team: the user's own first
+	sessionsErr error
+	notice      string                                          // why the last key or terminal did nothing, until the next key
+	dial        func(context.Context) (agentterm.Stream, error) // the terminal opened last
 }
 
 type supervisorResult struct {
@@ -27,6 +45,9 @@ type supervisorResult struct {
 	ticket      uint64
 	observation factory.SupervisorObservation
 	err         error
+	sessions    []factory.SupervisorSession
+	sessionsErr error
+	detached    bool // a terminal ended; err is how
 }
 
 func (m *model) openSupervisor(team factory.Team) tea.Cmd {
@@ -47,19 +68,55 @@ func (m *model) readSupervisor() tea.Cmd {
 	a.cancel, a.due = cancel, time.Time{}
 	a.ticket++
 	client, team, ticket := m.client, a.team.ID, a.ticket
+	consoles, _ := m.client.(supervisorConsoles)
 	return func() tea.Msg {
 		o, err := client.Supervisor(ctx, team)
-		return supervisorResult{a, ticket, o, err}
+		msg := supervisorResult{panel: a, ticket: ticket, observation: o, err: err}
+		if consoles != nil {
+			msg.sessions, msg.sessionsErr = readConsoles(ctx, consoles, team)
+		}
+		return msg
 	}
+}
+
+// readConsoles lists the team's running consoles, the user's own first, each
+// with whether it waits for input. A failed detail read leaves that fact out.
+func readConsoles(ctx context.Context, c supervisorConsoles, team int64) ([]factory.SupervisorSession, error) {
+	all, err := c.SupervisorSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var own, watched []factory.SupervisorSession
+	for _, s := range all {
+		if s.PresetID != team || s.State != "running" {
+			continue
+		}
+		if detail, err := c.SupervisorSession(ctx, s.ID); err == nil && detail.ID == s.ID {
+			s.WaitingReason, s.WaitingSince = detail.WaitingReason, detail.WaitingSince
+		}
+		if s.Role == "type" {
+			own = append(own, s)
+		} else {
+			watched = append(watched, s)
+		}
+	}
+	return slices.Concat(own, watched), nil
 }
 
 func (m *model) receiveSupervisor(msg supervisorResult, now time.Time) {
 	a := m.supervisor
+	if msg.detached {
+		if a != nil && a == msg.panel {
+			m.supervisorDetached(msg.err, now)
+		}
+		return
+	}
 	if a == nil || a != msg.panel || a.ticket != msg.ticket || a.cancel == nil {
 		return
 	}
 	a.stop()
 	a.err = msg.err
+	a.sessions, a.sessionsErr = msg.sessions, msg.sessionsErr // a stale role is never kept
 	if msg.err == nil {
 		a.observation, a.lastGood = msg.observation, now
 	}
@@ -75,9 +132,52 @@ func (m *model) closeSupervisor() {
 	}
 }
 
+// supervisorDetached says why a terminal ended and reads the screen again,
+// so a lost role or a stopped console shows at once. Ctrl-] and a normal end say nothing.
+func (m *model) supervisorDetached(err error, now time.Time) {
+	a := m.supervisor
+	switch {
+	case err == nil || errors.Is(err, io.EOF):
+	case refusal(err) != "":
+		a.notice = refusal(err)
+	case errors.Is(err, factory.ErrNotAllowed), errors.Is(err, factory.ErrPaneGone), errors.Is(err, factory.ErrDisconnected),
+		errors.Is(err, factory.ErrWriterBusy), errors.Is(err, factory.ErrWriterLost):
+		a.notice = err.Error()
+	default:
+		a.notice = "Terminal ended · " + plain(err.Error())
+	}
+	if a.cancel == nil && !m.frozen {
+		a.due = now
+	}
+}
+
+// attachSupervisor opens the first console's terminal. A watcher never asks
+// for a typing ticket: the screen says why and nothing is sent.
+func (m *model) attachSupervisor(typing bool) tea.Cmd {
+	a := m.supervisor
+	open, ok := m.client.(supervisorTerminals)
+	switch {
+	case !ok || len(a.sessions) == 0:
+		a.notice = "No managed console to " + map[bool]string{false: "watch", true: "type into"}[typing]
+		return nil
+	case typing && a.sessions[0].Role != "type":
+		a.notice = "Watch only · only the Supervisor's owner can type · press w to watch"
+		return nil
+	}
+	id := a.sessions[0].ID
+	a.dial = func(ctx context.Context) (agentterm.Stream, error) {
+		return open.OpenSupervisorTerminal(ctx, id, typing)
+	}
+	terminal := agentterm.New(m.ctx, a.dial, typing)
+	return tea.Exec(terminal, func(err error) tea.Msg { return supervisorResult{panel: a, detached: true, err: err} })
+}
+
 func (m *model) supervisorKey(key string) tea.Cmd {
 	a := m.supervisor
+	a.notice = ""
 	switch key {
+	case "w", "t":
+		return m.attachSupervisor(key == "t")
 	case "esc", "S":
 		m.closeSupervisor()
 	case "r":
@@ -158,6 +258,9 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 	case a.cancel != nil:
 		add(quiet, "Reading Supervisor observation…")
 	}
+	if a.notice != "" {
+		add(alert, a.notice)
+	}
 	if frozen {
 		add(quiet, "Polling frozen · r to refresh once")
 	}
@@ -217,7 +320,28 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 		add(heading, "Next check due: "+supervisorTime(o.NextCheckAt, now))
 	}
 	add(quiet, fmt.Sprintf("Grace period: %d s", o.GraceSeconds))
-	add(quiet, "No managed console")
+	switch {
+	case refusal(a.sessionsErr) != "":
+		add(danger, refusal(a.sessionsErr))
+	case a.sessionsErr != nil:
+		add(quiet, "Managed console unavailable")
+	case len(a.sessions) == 0:
+		add(quiet, "No managed console")
+	}
+	for _, c := range a.sessions {
+		access := "watch only"
+		if c.Role == "type" {
+			access = "yours · you may type"
+		}
+		console := "Console #" + strconv.FormatInt(c.ID, 10) + " · " + plain(c.Provider)
+		if c.Model != "" {
+			console += " (" + plain(c.Model) + ")"
+		}
+		add(heading, console+" · "+access)
+		if c.WaitingReason != "" {
+			add(alert, "Waiting for input · "+metadataValue(plain(c.WaitingReason))+" · since "+supervisorRelative(c.WaitingSince.Sub(now)))
+		}
+	}
 	if o.Status != "none" {
 		add(accent, "Last report")
 		add(heading, metadataValue(plain(o.Note)))
@@ -246,6 +370,12 @@ func renderSupervisor(s screen, p ink) string {
 		lines = append(lines, "")
 	}
 	hints := "Esc back  r refresh"
+	if len(a.sessions) > 0 {
+		hints += "  w watch"
+		if a.sessions[0].Role == "type" {
+			hints += "  t type"
+		}
+	}
 	if len(rows) > page {
 		hints += "  ↑/↓ scroll  PgUp/PgDn page"
 	}
