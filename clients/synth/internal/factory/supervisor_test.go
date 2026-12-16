@@ -113,3 +113,52 @@ func TestSupervisorKeepsTheUsersRefusals(t *testing.T) {
 		}
 	})
 }
+
+func TestSupervisorSessionsCarryTheCallersRole(t *testing.T) {
+	const list = `[{"id":7,"preset_id":3,"state":"running","provider":"claude-code","model":"m\u001b[1","my_role":"type"},{"id":8,"preset_id":3,"state":"running","provider":"codex-cli","model":null,"my_role":"watch"}]`
+	const detail = `{"id":7,"preset_id":3,"state":"running","provider":"claude-code","model":"m","my_role":"type","waiting_input":{"reason":"approval","since":"2026-12-16T09:30:00"}}`
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.Header.Get("X-Synth-City-User-Session") != "fake-session" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/api/v1/supervisor-sessions":
+			io.WriteString(w, list)
+		case "/api/v1/supervisor-sessions/7":
+			io.WriteString(w, detail)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	c.credential = fixedCredential(sessionHeader, "fake-session")
+	rows, err := c.SupervisorSessions(t.Context())
+	if err != nil || len(rows) != 2 || rows[0].Role != "type" || rows[1].Role != "watch" || rows[0].PresetID != 3 || strings.ContainsRune(rows[0].Model, 0x1b) || rows[1].WaitingReason != "" {
+		t.Fatalf("list: %+v %v", rows, err)
+	}
+	one, err := c.SupervisorSession(t.Context(), 7)
+	if err != nil || one.WaitingReason != "approval" || one.WaitingSince.Hour() != 9 {
+		t.Fatalf("detail: %+v %v", one, err)
+	}
+	var he *HTTPError
+	if _, err := c.SupervisorSession(t.Context(), 8); !errors.As(err, &he) || he.Status != 404 {
+		t.Errorf("a missing session: %v", err)
+	}
+}
+
+func TestSupervisorSessionsRefuseInvalidRows(t *testing.T) {
+	for name, wire := range map[string]string{
+		"unknown role": `[{"id":1,"preset_id":3,"state":"running","my_role":"admin"}]`,
+		"no id":        `[{"id":0,"preset_id":3,"state":"running","my_role":"watch"}]`,
+		"no team":      `[{"id":1,"state":"running","my_role":"watch"}]`,
+		"not a list":   `{"id":1}`,
+		"null":         `null`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := serve(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, wire) })
+			c.credential = fixedCredential(sessionHeader, "fake-session")
+			if _, err := c.SupervisorSessions(t.Context()); !errors.Is(err, ErrSchema) {
+				t.Errorf("got %v; want a schema error", err)
+			}
+		})
+	}
+}

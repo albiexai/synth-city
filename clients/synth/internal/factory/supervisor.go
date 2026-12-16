@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -86,4 +87,102 @@ func (c *Client) Supervisor(ctx context.Context, teamID int64) (SupervisorObserv
 	}
 	o.Status, o.Note, o.GraceSeconds, o.BindingVersion, o.Overdue = s.Status, Plain(s.Note), s.Grace, s.Version, s.Attention == "Supervisor check-in overdue"
 	return o, nil
+}
+
+var ErrSupervisorSessions = fmt.Errorf("%w: invalid Supervisor session", ErrSchema)
+
+// SupervisorSession is one managed Supervisor console. Role is what the caller
+// may do in its terminal: its owner types, a watcher only watches.
+type SupervisorSession struct {
+	ID, PresetID    int64
+	State, Role     string
+	Provider, Model string
+	WaitingReason   string // set only while the session waits for input
+	WaitingSince    time.Time
+}
+
+type sessionRow struct {
+	ID       int64  `json:"id"`
+	PresetID int64  `json:"preset_id"`
+	State    string `json:"state"`
+	Role     string `json:"my_role"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Waiting  *struct {
+		Reason string `json:"reason"`
+		Since  string `json:"since"`
+	} `json:"waiting_input"`
+}
+
+func (r sessionRow) session() (SupervisorSession, error) {
+	if r.ID <= 0 || r.PresetID <= 0 || r.State == "" || r.Role != "type" && r.Role != "watch" {
+		return SupervisorSession{}, ErrSupervisorSessions
+	}
+	s := SupervisorSession{ID: r.ID, PresetID: r.PresetID, State: Plain(r.State), Role: r.Role, Provider: Plain(r.Provider), Model: Plain(r.Model)}
+	if r.Waiting != nil {
+		if s.WaitingSince = controllerUTC(r.Waiting.Since); s.WaitingSince.IsZero() {
+			return SupervisorSession{}, ErrSupervisorSessions
+		}
+		s.WaitingReason = Plain(r.Waiting.Reason)
+	}
+	return s, nil
+}
+
+const supervisorSessionsPath = "/api/v1/supervisor-sessions"
+
+// SupervisorSessions reads the sessions the user may see, each with the user's role.
+func (c *Client) SupervisorSessions(ctx context.Context) ([]SupervisorSession, error) {
+	raw, err := c.getJSON(ctx, supervisorSessionsPath, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	var rows []sessionRow
+	if json.Unmarshal(raw, &rows) != nil || rows == nil {
+		return nil, ErrSupervisorSessions
+	}
+	sessions := make([]SupervisorSession, 0, len(rows))
+	for _, row := range rows {
+		s, err := row.session()
+		if err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, s)
+	}
+	return sessions, nil
+}
+
+// SupervisorSession reads one session, including whether it waits for input.
+func (c *Client) SupervisorSession(ctx context.Context, id int64) (SupervisorSession, error) {
+	if id <= 0 {
+		return SupervisorSession{}, errors.New("Supervisor session ID must be positive")
+	}
+	raw, err := c.getJSON(ctx, fmt.Sprintf("%s/%d", supervisorSessionsPath, id), nil, true)
+	if err != nil {
+		return SupervisorSession{}, err
+	}
+	var row sessionRow
+	if json.Unmarshal(raw, &row) != nil || row.ID != id {
+		return SupervisorSession{}, ErrSupervisorSessions
+	}
+	return row.session()
+}
+
+// SupervisorTicket asks for a one-use terminal ticket. Purpose is watch or type.
+func (c *Client) SupervisorTicket(ctx context.Context, id int64, purpose string) (string, error) {
+	if id <= 0 || purpose != "watch" && purpose != "type" {
+		return "", errors.New("invalid Supervisor terminal request")
+	}
+	raw, err := c.getJSON(ctx, fmt.Sprintf("%s/%d/terminal-ticket", supervisorSessionsPath, id), url.Values{"purpose": {purpose}}, true)
+	if err != nil {
+		var he *HTTPError
+		if errors.As(err, &he) && he.Status == http.StatusForbidden {
+			return "", ErrNotAllowed
+		}
+		return "", err
+	}
+	var grant struct{ Token string }
+	if json.Unmarshal(raw, &grant) != nil || len(grant.Token) > 256 || !grantToken.MatchString(grant.Token) {
+		return "", fmt.Errorf("%w: invalid terminal ticket", ErrSchema)
+	}
+	return grant.Token, nil
 }
