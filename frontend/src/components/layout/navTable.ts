@@ -1,4 +1,4 @@
-import { LayoutDashboard, ClipboardList, FolderGit2, Users, UsersRound, MonitorPlay, Settings, Mail, ScrollText, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { LayoutDashboard, ClipboardList, FolderGit2, Users, UsersRound, MonitorPlay, Bot, Settings, Mail, ScrollText, ShieldCheck, type LucideIcon } from 'lucide-react'
 import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import { cn } from '@/lib/utils'
 import type { AgentTeamPreset } from '@/types/agentTeams'
@@ -32,6 +32,8 @@ export const navTable: NavEntry[] = [
   { label: 'Repositories', href: '/repositories', icon: FolderGit2 },
   { label: 'Teams', href: '/teams', icon: UsersRound, children: 'teams' },
   { label: 'Live sessions', href: '/agent-bridge', icon: MonitorPlay },
+  // S6b: a Supervisor belongs to a signed-in user, so with sign-in off (no role) the page is not in the navigation.
+  { label: 'Supervisor', href: '/supervisor', icon: Bot, visible: (viewer) => viewer.role !== null },
   { label: 'Harnesses', href: '/harnesses', icon: Settings, children: 'harnesses' },
   { label: 'Agent Mail', href: '/agent-mail', icon: Mail, children: [
     { label: 'Team', href: '/agent-mail?tab=team', match: (search: URLSearchParams) => mailTab(search) === 'team' },

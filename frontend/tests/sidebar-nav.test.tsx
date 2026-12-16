@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
-import { LayoutDashboard, ClipboardList, FolderGit2, Users, UsersRound, MonitorPlay, Settings, Mail, ScrollText, ShieldCheck } from 'lucide-react'
+import { LayoutDashboard, ClipboardList, FolderGit2, Users, UsersRound, MonitorPlay, Bot, Settings, Mail, ScrollText, ShieldCheck } from 'lucide-react'
 import { Sidebar } from '../src/components/layout/Sidebar'
 import { flattenNav, navTable } from '../src/components/layout/navTable'
 import { SidebarContext } from '../src/contexts/SidebarContext'
@@ -85,7 +85,7 @@ describe('the sidebar navigation table', () => {
   it("nav table matches today's top level", () => {
     expect(navTable.filter((entry) => !entry.switcherOnly).map(({ label, href, icon }) => [label, href, icon])).toEqual([
       ['Overview', '/', LayoutDashboard], ['Work', '/work', ClipboardList], ['Repositories', '/repositories', FolderGit2],
-      ['Teams', '/teams', UsersRound], ['Live sessions', '/agent-bridge', MonitorPlay], ['Harnesses', '/harnesses', Settings],
+      ['Teams', '/teams', UsersRound], ['Live sessions', '/agent-bridge', MonitorPlay], ['Supervisor', '/supervisor', Bot], ['Harnesses', '/harnesses', Settings],
       ['Agent Mail', '/agent-mail', Mail], ['Insights', '/insights', ScrollText], ['Installation', '/installation', ShieldCheck],
       ['Users', '/users', Users],
     ])
@@ -97,6 +97,12 @@ describe('the sidebar navigation table', () => {
     const installation = navTable.find((entry) => entry.href === '/installation')!
     expect(installation.visible?.({ role }) ?? true).toBe(shown)
     expect(flattenNav({ role }).some((item) => item.href === '/installation')).toBe(shown)
+  })
+
+  it.each([
+    [null, false], ['admin', true], ['member', true],
+  ] as const)('the Supervisor entry shows for role %s: %s (S6b, #2380)', (role, shown) => {
+    expect(flattenNav({ role }).some((item) => item.href === '/supervisor')).toBe(shown)
   })
 
   it('flattenNav filters by visible', async () => {
