@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react'
-import { Play } from 'lucide-react'
+import { Eye, Play } from 'lucide-react'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { usePermissions } from '@/features/auth/usePermissions'
@@ -9,7 +9,8 @@ import { launchSupervisor, restartSupervisor, stopSupervisor } from './api'
 import { errorCode, SUPERVISOR_ERRORS, supervisorErrorText, type ErrorText } from './errors'
 import { LaunchDialog } from './LaunchDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
-import { providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession } from './types'
+import { SupervisorTerminal } from './SupervisorTerminal'
+import { providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
 import { useSupervisorSessions } from './useSupervisorSessions'
 
 const LEDE = 'Your Supervisor works on the teams you direct. Watch it, type to it when it needs you, and stop or restart it here.'
@@ -34,6 +35,9 @@ export function SupervisorPage() {
   const signinOff = permissions.mode === 'signin_off'
   const session = permissions.mode === 'session'
   const { own, watchable, waiting, loaded, error, refresh } = useSupervisorSessions(session)
+  const [watchId, setWatchId] = useState<number | null>(null)
+  const watched = watchable.find((row) => row.id === watchId && row.state === 'running')
+  const watchedDetail = useObservation<SupervisorSessionDetail>(session && watched ? `supervisor-sessions/${watched.id}` : null)
   const presets = useObservation<AgentTeamPresetListResponse>(session ? 'agent-teams/presets' : null)
   const [dialog, setDialog] = useState(false)
   const [external, setExternal] = useState<SupervisorLaunchRequest | null>(null)
@@ -131,6 +135,7 @@ export function SupervisorPage() {
       ) : (
         <SupervisorStatusCard session={own} teamName={teamNames.get(own.preset_id) ?? null} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle} />
       )}
+      {!watched && own?.state === 'running' && <SupervisorTerminal key={own.id} session={own} waiting={waiting} />}
       {own !== null && (own.state === 'lost' || own.state === 'failed') && (
         <Button type="button" variant="outline" disabled={busy} onClick={() => setDialog(true)}>Launch with other settings</Button>
       )}
@@ -148,11 +153,16 @@ export function SupervisorPage() {
                   <p className="text-sm text-muted-foreground">{providerLabel(row.provider)} · serves {teamNames.get(row.preset_id) ?? 'a team'}</p>
                 </div>
                 <StateBadge session={row} waiting={false} />
+                {row.state === 'running' && (
+                  <Button type="button" variant="outline" size="sm" aria-pressed={watched?.id === row.id}
+                    onClick={() => setWatchId(watched?.id === row.id ? null : row.id)}><Eye />Watch</Button>
+                )}
               </li>
             ))}
           </ul>
         </section>
       )}
+      {watched && <SupervisorTerminal key={watched.id} session={watched} waiting={watchedDetail.data?.id === watched.id && watchedDetail.data.waiting_input != null} />}
       {dialog && <LaunchDialog teams={directed} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(false)} />}
       <AlertDialog open={external !== null}>
         <AlertDialogContent>

@@ -13,6 +13,9 @@ const auth = vi.hoisted(() => ({
   mode: 'session' as Permissions['mode'], role: 'member' as Permissions['role'], canAct: (() => true) as Permissions['canAct'], whyNot: () => null, refresh: async () => undefined,
 }))
 vi.mock('@/features/auth/usePermissions', () => ({ usePermissions: () => auth }))
+vi.mock('./SupervisorTerminal', () => ({
+  SupervisorTerminal: ({ session }: { session: SupervisorSession }) => <div data-testid="supervisor-terminal">{session.my_role}</div>,
+}))
 
 const TEAMS = [{ id: 7, name: 'Core team' }, { id: 11, name: 'Docs team' }]
 const SCOPES: Record<number, { id: number; preset_id: number; repo_owner: string; repo_name: string }[]> = {
@@ -142,13 +145,13 @@ it.each(STATES)('renders the %s state with its text and controls', async (_name,
   if (over.state === 'lost') expect(within(card).getByText('The pane was lost; launch again.')).toBeInTheDocument()
 })
 
-it('shows the own Supervisor first, then the ones you may watch, without terminal controls', async () => {
+it('shows the own Supervisor first and lets the user switch to a watch-only terminal', async () => {
   serve({ rows: [
     session({ id: 9, owner_user_id: 2, preset_id: 11, provider: 'codex-cli', my_role: 'watch' }),
     session({ id: 4, state: 'stopped' }),
     session({ id: 6 }),
   ] })
-  show()
+  const actor = show()
 
   const card = await screen.findByRole('region', { name: 'Supervisor status: Your Supervisor' })
   expect(within(card).getByText('Running')).toBeInTheDocument()
@@ -156,7 +159,14 @@ it('shows the own Supervisor first, then the ones you may watch, without termina
   expect(within(list).getAllByRole('listitem')).toHaveLength(1)
   expect(within(list).getByText('Docs team Supervisor')).toBeInTheDocument()
   expect(within(list).getByText('Codex CLI · serves Docs team')).toBeInTheDocument()
-  expect(within(list).queryByRole('button')).toBeNull()
+  expect(screen.getByTestId('supervisor-terminal')).toHaveTextContent('type')
+  const watch = within(list).getByRole('button', { name: 'Watch' })
+  expect(watch).toHaveAttribute('aria-pressed', 'false')
+  await actor.click(watch)
+  expect(watch).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByTestId('supervisor-terminal')).toHaveTextContent('watch')
+  await actor.click(watch)
+  expect(screen.getByTestId('supervisor-terminal')).toHaveTextContent('type')
   expect(screen.queryByText('Another user')).toBeNull()
 })
 
