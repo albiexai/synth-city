@@ -25,8 +25,8 @@ const checks = () => ({
 })
 const settings = () => ({
   dotenv: 'ok', restart_needed: 1, rows: [
-    { name: 'operator_token', secret: true, value: null, is_set: true, source: 'dotenv', restart_needed: false, pending_value: null, pending_change: false },
-    { name: 'installation_check_interval_seconds', secret: false, value: '600', is_set: true, source: 'default', restart_needed: true, pending_value: '1200', pending_change: false },
+    { name: 'operator_token', env_name: 'OPERATOR_TOKEN', env_line: 'OPERATOR_TOKEN=', secret: true, value: null, is_set: true, source: 'dotenv', restart_needed: false, pending_value: null, pending_change: false },
+    { name: 'installation_check_interval_seconds', env_name: 'INSTALLATION_CHECK_INTERVAL_SECONDS', env_line: 'INSTALLATION_CHECK_INTERVAL_SECONDS=600', secret: false, value: '600', is_set: true, source: 'default', restart_needed: true, pending_value: '1200', pending_change: false },
   ],
 })
 
@@ -52,15 +52,38 @@ for (const theme of ['light', 'dark'] as Theme[]) {
     expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
   })
 
-  test(`@active the Settings in force tab fits 390 px and meets AA contrast in the ${theme} theme`, async ({ page }) => {
+  test(`@active Settings in force copies with keyboard access at desktop and 390 px in the ${theme} theme`, async ({ page, context }) => {
     await useTheme(page, theme)
     await serve(page)
-    await page.goto('/installation?tab=settings')
-    await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
-    await expect(page.getByText('Restart needed: backend/.env now says 1200')).toBeVisible()
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto('/installation?tab=settings')
+      await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+      await expect(page.getByText('Restart needed: backend/.env now says 1200')).toBeVisible()
+
+      const secret = page.getByRole('button', { name: 'Copy .env line for OPERATOR_TOKEN (secret value omitted)' })
+      await page.getByLabel('Filter').focus()
+      await page.keyboard.press('Tab')
+      await expect(secret).toBeFocused()
+      await page.keyboard.press('Enter')
+      await expect(page.getByText('Copied the .env line.')).toBeVisible()
+      await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('OPERATOR_TOKEN=')
+
+      const interval = page.getByRole('button', { name: 'Copy .env line for INSTALLATION_CHECK_INTERVAL_SECONDS' })
+      await interval.click()
+      await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('INSTALLATION_CHECK_INTERVAL_SECONDS=600')
+      await expectNoSidewaysScroll(page)
+      const failures = await contrastFailures(page.locator('main'))
+      expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
+    }
+
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }))
+    await page.getByRole('button', { name: 'Copy .env line for INSTALLATION_CHECK_INTERVAL_SECONDS' }).click()
+    const fallback = page.getByRole('textbox', { name: 'INSTALLATION_CHECK_INTERVAL_SECONDS .env line' })
+    await expect(fallback).toHaveValue('INSTALLATION_CHECK_INTERVAL_SECONDS=600')
+    await expect(fallback).toBeFocused()
     await expectNoSidewaysScroll(page)
-    const failures = await contrastFailures(page.locator('main'))
-    expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
   })
 }
 
