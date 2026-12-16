@@ -964,7 +964,21 @@ async def _backfill_supervisor_binding_source(conn) -> None:
         ))
 
 
+_SUPERVISOR_ATTACHMENT_INDEX = (
+    "CREATE INDEX IF NOT EXISTS ix_bridge_session_attachments_supervisor_session_id "
+    "ON bridge_session_attachments (supervisor_session_id)"
+)
+
+
 async def _run_sqlite_compat_migrations(conn) -> None:
+    attachment_columns = await _sqlite_columns(conn, "bridge_session_attachments")
+    if attachment_columns:
+        if "supervisor_session_id" not in attachment_columns:
+            await conn.execute(text(
+                "ALTER TABLE bridge_session_attachments ADD COLUMN supervisor_session_id "
+                "INTEGER REFERENCES supervisor_sessions (id)"
+            ))
+        await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
     )
@@ -1707,6 +1721,11 @@ async def init_db() -> None:
             await conn.run_sync(Base.metadata.create_all)
             await install_factory_instance(conn)
             if conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE bridge_session_attachments ADD COLUMN IF NOT EXISTS supervisor_session_id "
+                    "INTEGER REFERENCES supervisor_sessions (id)"
+                ))
+                await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"
                 ))

@@ -882,12 +882,15 @@ class AgentPaneBinding(Base):
 
 
 class BridgeSessionAttachment(Base):
-    """Image attachment uploaded for an Agent Bridge tmux session."""
+    """Image attachment uploaded for an Agent Bridge or managed Supervisor session."""
 
     __tablename__ = "bridge_session_attachments"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     target: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    supervisor_session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("supervisor_sessions.id"), index=True, nullable=True,
+    )
     session_name: Mapped[str | None] = mapped_column(String, nullable=True)
     provider: Mapped[str | None] = mapped_column(String, nullable=True)
     original_filename: Mapped[str | None] = mapped_column(String, nullable=True)

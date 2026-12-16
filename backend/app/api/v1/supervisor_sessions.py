@@ -6,7 +6,7 @@ from typing import Literal
 from uuid import uuid4
 
 from anyio import CancelScope, move_on_after
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,9 +16,12 @@ from app import database
 from app.api.v1.agent_bridge.router import _is_same_origin
 from app.api.v1.deps import route_principal
 from app.api.v1.read_authority import _authenticate_read, read_identity
+from app.config import settings
 from app.database import get_db
 from app.models.database import SupervisorSession, SupervisorWriterReservation
+from app.models.schemas import BridgeAttachmentDeleteResponse, BridgeAttachmentListResponse, BridgeAttachmentResponse
 from app.services import access_revocation, factory_audit_service as audit
+from app.services.agent_bridge.attachments import AttachmentNotFound, agent_bridge_attachment_service as attachments
 from app.services.agent_bridge.terminal_access import user_ticket_principal
 from app.services.bridge_terminal_tokens import (
     TERMINAL_PROTOCOL_PREFIX, SupervisorTerminalPurpose, TerminalTokenStore, TicketPrincipal, token_from_protocol_header,
@@ -28,6 +31,7 @@ from app.services.principal import Principal
 from app.services.supervisor_sessions import pane_hub, service, writer
 from app.services.supervisor_sessions.pane_input import InputBatch, InputItem
 from app.services.supervisor_sessions.terminal_authority import supervisor_terminal_role, visible_roles
+from app.services.team_directors_service import serialize_policy_write
 
 
 def require_signin() -> None:
@@ -143,6 +147,75 @@ async def restart(
         return await service.restart(db, principal, session_id, payload)
     except service.SupervisorSessionError as exc:
         raise HTTPException(exc.status, detail=exc.code) from exc
+
+
+async def _attachment_session(
+    db: AsyncSession, session_id: int, identity: Principal | str | None,
+) -> tuple[SupervisorSession, TicketPrincipal]:
+    require_signin()
+    if identity != "emergency_key" and (
+        not isinstance(identity, Principal) or identity.credential not in {"session", "emergency_key"}
+    ):
+        raise HTTPException(403, detail="supervisor_session_not_owner")
+    session = await db.get(SupervisorSession, session_id)
+    if session is None:
+        raise HTTPException(403, detail="supervisor_session_not_owner")
+    principal = await user_ticket_principal(db, identity)
+    if not principal.emergency_key and (
+        principal.user_id != session.owner_user_id or await supervisor_terminal_role(db, principal, session) != "type"
+    ):
+        raise HTTPException(403, detail="supervisor_session_not_owner")
+    return session, principal
+
+
+def _attachment_target(session_id: int) -> str:
+    return f"supervisor-session:{session_id}"
+
+
+@router.post("/{session_id}/attachments", response_model=BridgeAttachmentResponse)
+async def upload_attachment(
+    session_id: int, request: Request, file: UploadFile = File(...),
+    template: str | None = Form(default=None), prompt: str | None = Form(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    require_signin()
+    identity = route_principal(request)
+    content = await file.read(settings.bridge_attachment_max_bytes + 1)
+    # Serialize the quota decision and creation with other policy writes.
+    await db.commit()
+    await serialize_policy_write(db)
+    _, principal = await _attachment_session(db, session_id, identity)
+    try:
+        return await attachments.create_attachment(
+            db, target=_attachment_target(session_id), supervisor_session_id=session_id,
+            content=content, original_filename=file.filename, template=template, prompt=prompt,
+            created_by="emergency_key" if principal.emergency_key else f"user:{principal.user_id}",
+        )
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@router.get("/{session_id}/attachments", response_model=BridgeAttachmentListResponse)
+async def list_attachments(session_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    await _attachment_session(db, session_id, read_identity(request))
+    return BridgeAttachmentListResponse(attachments=await attachments.list_attachments(
+        db, target=_attachment_target(session_id), supervisor_session_id=session_id,
+    ))
+
+
+@router.delete("/{session_id}/attachments/{attachment_id}", response_model=BridgeAttachmentDeleteResponse)
+async def delete_attachment(session_id: int, attachment_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    require_signin()
+    identity = route_principal(request)
+    await db.commit()
+    await serialize_policy_write(db)
+    await _attachment_session(db, session_id, identity)
+    try:
+        return await attachments.delete_attachment(
+            db, target=_attachment_target(session_id), attachment_id=attachment_id, supervisor_session_id=session_id,
+        )
+    except AttachmentNotFound as exc:
+        raise HTTPException(404, detail="supervisor_attachment_missing") from exc
 
 
 @router.get("/{session_id}/terminal-ticket")

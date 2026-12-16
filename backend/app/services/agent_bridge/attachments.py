@@ -1,4 +1,4 @@
-"""Image attachment handling for Agent Bridge tmux sessions."""
+"""Image attachment storage for Agent Bridge and Supervisor sessions."""
 from __future__ import annotations
 
 import hashlib
@@ -9,12 +9,14 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.database import BridgeSessionAttachment
+from app.models.database import BridgeSessionAttachment, SupervisorSession
 from app.models.schemas import (
     BridgeAttachmentDeleteResponse,
     BridgeAttachmentPasteRequest,
@@ -40,6 +42,17 @@ def _utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def _attachment_scope(target: str, supervisor_session_id: int | None):
+    session_column = BridgeSessionAttachment.supervisor_session_id
+    if supervisor_session_id is not None:
+        return session_column == supervisor_session_id
+    return and_(session_column.is_(None), BridgeSessionAttachment.target == target)
+
+
+class AttachmentNotFound(ValueError):
+    pass
+
+
 class AgentBridgeAttachmentService:
     """Stores images where the tmux agent can read them and injects references."""
 
@@ -53,23 +66,26 @@ class AgentBridgeAttachmentService:
         prompt: str | None = None,
         template: str | None = None,
         created_by: str | None = None,
+        supervisor_session_id: int | None = None,
     ) -> BridgeAttachmentResponse:
-        session = self._require_live_session(target)
+        if supervisor_session_id is None:
+            session = self._require_live_session(target)
+        else:
+            supervisor = await db.get(SupervisorSession, supervisor_session_id)
+            if supervisor is None:
+                raise ValueError("Supervisor session not found")
+            session = {"session_name": target, "provider": supervisor.provider}
         mime_type, extension = self._detect_image(content)
         sha256 = hashlib.sha256(content).hexdigest()
-        await self._enforce_daily_limit(db, target)
+        await self._enforce_daily_limit(db, target, supervisor_session_id)
 
         now = _utcnow()
-        storage_path = self._storage_path(
-            session=session,
-            created_at=now,
-            sha256=sha256,
-            extension=extension,
-        )
-        storage_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = storage_path.with_suffix(storage_path.suffix + ".tmp")
-        temp_path.write_bytes(content)
-        os.replace(temp_path, storage_path)
+        if supervisor_session_id is None:
+            storage_path = self._storage_path(session=session, created_at=now, sha256=sha256, extension=extension)
+        else:
+            storage_path = self._storage_root() / "supervisor-sessions" / str(supervisor_session_id) / (
+                f"{uuid4().hex}.{extension}"
+            )
 
         agent_path = self._agent_path(storage_path)
         prompt_text = self._build_prompt(
@@ -80,6 +96,7 @@ class AgentBridgeAttachmentService:
         )
         attachment = BridgeSessionAttachment(
             target=target,
+            supervisor_session_id=supervisor_session_id,
             session_name=self._clean_optional(session.get("session_name")),
             provider=self._clean_optional(session.get("provider")),
             original_filename=self._clean_optional(original_filename),
@@ -93,8 +110,18 @@ class AgentBridgeAttachmentService:
             created_at=now,
             expires_at=now + timedelta(days=max(settings.bridge_attachment_retention_days, 1)),
         )
-        db.add(attachment)
-        await db.commit()
+        storage_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = storage_path.with_suffix(storage_path.suffix + ".tmp")
+        try:
+            temp_path.write_bytes(content)
+            os.replace(temp_path, storage_path)
+            db.add(attachment)
+            await db.commit()
+        except (OSError, SQLAlchemyError):
+            if supervisor_session_id is not None:
+                self._unlink_attachment_file(str(temp_path))
+                self._unlink_attachment_file(str(storage_path))
+            raise
         await db.refresh(attachment)
         return self._response(attachment)
 
@@ -103,10 +130,11 @@ class AgentBridgeAttachmentService:
         db: AsyncSession,
         *,
         target: str,
+        supervisor_session_id: int | None = None,
     ) -> list[BridgeAttachmentResponse]:
         statement = (
             select(BridgeSessionAttachment)
-            .where(BridgeSessionAttachment.target == target)
+            .where(_attachment_scope(target, supervisor_session_id))
             .order_by(BridgeSessionAttachment.created_at.desc())
         )
         attachments = (await db.execute(statement)).scalars().all()
@@ -139,11 +167,16 @@ class AgentBridgeAttachmentService:
         *,
         target: str,
         attachment_id: int,
+        supervisor_session_id: int | None = None,
     ) -> BridgeAttachmentDeleteResponse:
-        attachment = await self._require_attachment(db, target, attachment_id)
-        self._unlink_attachment_file(attachment.storage_path)
+        attachment = await self._require_attachment(db, target, attachment_id, supervisor_session_id)
+        storage_path = attachment.storage_path
+        if supervisor_session_id is None:
+            self._unlink_attachment_file(storage_path)
         await db.delete(attachment)
         await db.commit()
+        if supervisor_session_id is not None:
+            self._unlink_attachment_file(storage_path)
         return BridgeAttachmentDeleteResponse(
             deleted=True,
             target=target,
@@ -179,13 +212,16 @@ class AgentBridgeAttachmentService:
         db: AsyncSession,
         target: str,
         attachment_id: int,
+        supervisor_session_id: int | None = None,
     ) -> BridgeSessionAttachment:
-        attachment = await db.get(BridgeSessionAttachment, attachment_id)
-        if attachment is None or attachment.target != target:
-            raise ValueError("Attachment not found for target")
+        attachment = await db.scalar(select(BridgeSessionAttachment).where(
+            BridgeSessionAttachment.id == attachment_id, _attachment_scope(target, supervisor_session_id),
+        ))
+        if attachment is None:
+            raise AttachmentNotFound("Attachment not found for target")
         return attachment
 
-    async def _enforce_daily_limit(self, db: AsyncSession, target: str) -> None:
+    async def _enforce_daily_limit(self, db: AsyncSession, target: str, supervisor_session_id: int | None) -> None:
         limit = settings.bridge_attachment_max_per_session_per_day
         if limit <= 0:
             return
@@ -193,7 +229,7 @@ class AgentBridgeAttachmentService:
         count = (
             await db.execute(
                 select(func.count(BridgeSessionAttachment.id)).where(
-                    BridgeSessionAttachment.target == target,
+                    _attachment_scope(target, supervisor_session_id),
                     BridgeSessionAttachment.created_at >= today,
                 )
             )
