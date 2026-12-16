@@ -188,3 +188,103 @@ func TestSupervisorSessionsStayQuietWithoutSignIn(t *testing.T) {
 		t.Fatalf("500: %v", err)
 	}
 }
+
+func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
+	var calls []string
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Header.Get("X-Synth-City-User-Session") != "fake-session" || r.Header.Get("X-Synth-City-Operator-Token") != "" {
+			t.Errorf("credentials on %s: %v", r.URL.Path, r.Header)
+		}
+		calls = append(calls, r.Method+" "+r.URL.Path+" "+string(body))
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, `{"id":12,"state":"running"}`)
+	})
+	signedIn(t, c)
+	id, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "codex-cli", Model: "m1", ConfirmExternalStopped: true})
+	if err != nil || id != 12 {
+		t.Fatalf("launch: %d %v", id, err)
+	}
+	if err := c.StopSupervisor(t.Context(), 12); err != nil {
+		t.Fatal(err)
+	}
+	if id, err = c.RestartSupervisor(t.Context(), 12, "resume"); err != nil || id != 12 {
+		t.Fatalf("restart: %d %v", id, err)
+	}
+	want := []string{
+		`POST /api/v1/supervisor-sessions {"preset_id":3,"scope_id":5,"provider":"codex-cli","model":"m1","confirm_external_stopped":true}`,
+		`POST /api/v1/supervisor-sessions/12/stop {}`,
+		`POST /api/v1/supervisor-sessions/12/restart {"mode":"resume"}`,
+	}
+	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+		t.Errorf("calls:\n%s", strings.Join(calls, "\n"))
+	}
+	for _, bad := range []func() error{
+		func() error { _, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3}); return err },
+		func() error { return c.StopSupervisor(t.Context(), 0) },
+		func() error { _, err := c.RestartSupervisor(t.Context(), 12, "now"); return err },
+	} {
+		if bad() == nil {
+			t.Error("an invalid request was sent")
+		}
+	}
+	if len(calls) != 3 {
+		t.Errorf("an invalid request reached the controller: %d calls", len(calls))
+	}
+}
+
+func TestSupervisorRefusalsKeepOnlyTheirCode(t *testing.T) {
+	for code, text := range supervisorRefusals {
+		if text == "" {
+			t.Errorf("%s has no text", code)
+		}
+	}
+	for _, code := range []string{"external_supervisor_recent", "supervisor_resume_unverified", "supervisor_stop_pending", "supervisor_session_active"} {
+		c2 := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			io.WriteString(w, `{"detail":"`+code+`"}`)
+		})
+		signedIn(t, c2)
+		err := c2.StopSupervisor(t.Context(), 4)
+		text, ok := SupervisorRefusalText(err)
+		if !ok || text != supervisorRefusals[code] {
+			t.Errorf("%s: %q %v", code, text, err)
+		}
+	}
+	// Text the controller sends for a code this client does not know is never kept.
+	c3 := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		io.WriteString(w, `{"detail":"secret internal text"}`)
+	})
+	signedIn(t, c3)
+	err := c3.StopSupervisor(t.Context(), 4)
+	var he *HTTPError
+	if _, ok := SupervisorRefusalText(err); ok || !errors.As(err, &he) || he.Code != "" || strings.Contains(err.Error(), "secret") {
+		t.Errorf("unknown code: %v", err)
+	}
+}
+
+func TestSupervisorChoicesComeFromTheTeamAndTheHarness(t *testing.T) {
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/agent-teams/presets/3/github-scopes":
+			io.WriteString(w, `{"scopes":[{"id":5,"preset_id":3,"repo_owner":"acme","repo_name":"app"},{"id":6,"preset_id":9,"repo_owner":"x","repo_name":"other"}]}`)
+		case "/api/v1/providers/claude-code/launch-options":
+			io.WriteString(w, `{"model_options":[{"value":"m1","label":"Model \u001b[31mOne"},{"value":"","label":"none"}],"reasoning_effort_options":[{"value":"high","label":"High"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	signedIn(t, c)
+	repos, err := c.SupervisorRepositories(t.Context(), 3)
+	if err != nil || len(repos) != 1 || repos[0].ID != 5 || repos[0].Name != "acme/app" {
+		t.Fatalf("repositories: %+v %v", repos, err)
+	}
+	o, err := c.SupervisorLaunchOptions(t.Context(), "claude-code")
+	if err != nil || len(o.Models) != 1 || strings.ContainsRune(o.Models[0].Label, 0x1b) || len(o.Efforts) != 1 || o.Efforts[0].Value != "high" {
+		t.Fatalf("options: %+v %v", o, err)
+	}
+	if _, err := c.SupervisorLaunchOptions(t.Context(), "../x"); err == nil {
+		t.Error("an unknown harness was read")
+	}
+}

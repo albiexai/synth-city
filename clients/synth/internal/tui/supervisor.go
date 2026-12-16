@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -29,6 +30,44 @@ type supervisorTerminals interface {
 	OpenSupervisorTerminal(context.Context, int64, bool) (agentterm.Stream, error)
 }
 
+// A client that can launch, stop and restart the user's own Supervisor. The
+// screen offers those keys only when the client does all of it.
+type supervisorActions interface {
+	LaunchSupervisor(context.Context, factory.SupervisorLaunch) (int64, error)
+	StopSupervisor(context.Context, int64) error
+	RestartSupervisor(context.Context, int64, string) (int64, error)
+	SupervisorRepositories(context.Context, int64) ([]factory.SupervisorRepository, error)
+	SupervisorLaunchOptions(context.Context, string) (factory.SupervisorOptions, error)
+}
+
+var harnesses = [...]string{"claude-code", "codex-cli"}
+
+// launchForm holds the choices of the Launch form. Model and effort 0 mean the harness default.
+type launchForm struct {
+	repos                        []factory.SupervisorRepository
+	options                      map[string]factory.SupervisorOptions
+	reading                      bool
+	err                          error
+	field                        int // 0 repository, 1 harness, 2 model, 3 effort
+	repo, harness, model, effort int
+}
+
+type launchChoices struct {
+	repos   []factory.SupervisorRepository
+	options map[string]factory.SupervisorOptions
+	err     error
+}
+
+// supervisorOutcome is how one launch, stop or restart ended. Target is the session it acted on.
+type supervisorOutcome struct {
+	kind   string // launch, stop or restart
+	id     int64  // the session a launch or restart made
+	target int64
+	mode   string // resume or plain, for a restart
+	req    factory.SupervisorLaunch
+	err    error
+}
+
 type supervisorPanel struct {
 	team factory.Team
 	readState
@@ -38,6 +77,18 @@ type supervisorPanel struct {
 	sessionsErr error
 	notice      string                                          // why the last key or terminal did nothing, until the next key
 	dial        func(context.Context) (agentterm.Stream, error) // the terminal opened last
+	dialID      int64
+	dialTyping  bool
+
+	actions bool                       // the client can launch, stop and restart
+	listed  bool                       // the console list answered: sign-in is on
+	last    *factory.SupervisorSession // the user's newest console that no longer runs
+	busy    bool                       // a launch, stop or restart is in flight; no second one starts
+	done    string                     // what the last action did, until the next key
+	prompt  string                     // stop, restart, external or fresh: a question the next key answers
+	target  int64                      // the console the prompt is about
+	retry   factory.SupervisorLaunch   // the launch the external question would send again
+	form    *launchForm
 }
 
 type supervisorResult struct {
@@ -48,6 +99,10 @@ type supervisorResult struct {
 	sessions    []factory.SupervisorSession
 	sessionsErr error
 	detached    bool // a terminal ended; err is how
+	listed      bool
+	last        *factory.SupervisorSession
+	outcome     *supervisorOutcome
+	choices     *launchChoices
 }
 
 func (m *model) openSupervisor(team factory.Team) tea.Cmd {
@@ -56,6 +111,7 @@ func (m *model) openSupervisor(team factory.Team) tea.Cmd {
 	}
 	m.closeSupervisor()
 	m.supervisor = &supervisorPanel{team: team}
+	_, m.supervisor.actions = m.client.(supervisorActions)
 	return m.readSupervisor()
 }
 
@@ -73,7 +129,7 @@ func (m *model) readSupervisor() tea.Cmd {
 		o, err := client.Supervisor(ctx, team)
 		msg := supervisorResult{panel: a, ticket: ticket, observation: o, err: err}
 		if consoles != nil {
-			msg.sessions, msg.sessionsErr = readConsoles(ctx, consoles, team)
+			msg.sessions, msg.last, msg.listed, msg.sessionsErr = readConsoles(ctx, consoles, team)
 		}
 		return msg
 	}
@@ -81,14 +137,23 @@ func (m *model) readSupervisor() tea.Cmd {
 
 // readConsoles lists the team's running consoles, the user's own first, each
 // with whether it waits for input. A failed detail read leaves that fact out.
-func readConsoles(ctx context.Context, c supervisorConsoles, team int64) ([]factory.SupervisorSession, error) {
+// last is the user's newest console that no longer runs. listed is false when
+// the controller has no console list for this user, as without sign-in.
+func readConsoles(ctx context.Context, c supervisorConsoles, team int64) (running []factory.SupervisorSession, last *factory.SupervisorSession, listed bool, err error) {
 	all, err := c.SupervisorSessions(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	var own, watched []factory.SupervisorSession
 	for _, s := range all {
-		if s.PresetID != team || s.State != "running" {
+		if s.PresetID != team {
+			continue
+		}
+		if s.State != "running" {
+			if s.Role == "type" && (last == nil || s.ID > last.ID) {
+				ended := s
+				last = &ended
+			}
 			continue
 		}
 		if detail, err := c.SupervisorSession(ctx, s.ID); err == nil && detail.ID == s.ID {
@@ -100,14 +165,25 @@ func readConsoles(ctx context.Context, c supervisorConsoles, team int64) ([]fact
 			watched = append(watched, s)
 		}
 	}
-	return slices.Concat(own, watched), nil
+	return slices.Concat(own, watched), last, all != nil, nil
 }
 
 func (m *model) receiveSupervisor(msg supervisorResult, now time.Time) {
 	a := m.supervisor
-	if msg.detached {
+	switch {
+	case msg.detached:
 		if a != nil && a == msg.panel {
 			m.supervisorDetached(msg.err, now)
+		}
+		return
+	case msg.outcome != nil:
+		if a != nil && a == msg.panel {
+			m.supervisorActed(*msg.outcome, now)
+		}
+		return
+	case msg.choices != nil:
+		if a != nil && a == msg.panel && a.form != nil && a.form.reading {
+			a.form.reading, a.form.repos, a.form.options, a.form.err = false, msg.choices.repos, msg.choices.options, msg.choices.err
 		}
 		return
 	}
@@ -117,6 +193,7 @@ func (m *model) receiveSupervisor(msg supervisorResult, now time.Time) {
 	a.stop()
 	a.err = msg.err
 	a.sessions, a.sessionsErr = msg.sessions, msg.sessionsErr // a stale role is never kept
+	a.last, a.listed = msg.last, msg.listed
 	if msg.err == nil {
 		a.observation, a.lastGood = msg.observation, now
 	}
@@ -151,32 +228,48 @@ func (m *model) supervisorDetached(err error, now time.Time) {
 	}
 }
 
-// attachSupervisor opens the first console's terminal. A watcher never asks
-// for a typing ticket: the screen says why and nothing is sent.
+// attachSupervisor opens the first console's terminal.
 func (m *model) attachSupervisor(typing bool) tea.Cmd {
+	if a := m.supervisor; len(a.sessions) > 0 {
+		return m.openConsole(a.sessions[0], typing)
+	}
+	return nil // the screen already says "No managed console"
+}
+
+// openConsole opens one console's terminal. A watcher never asks for a typing
+// ticket: the screen says why and nothing is sent.
+func (m *model) openConsole(c factory.SupervisorSession, typing bool) tea.Cmd {
 	a := m.supervisor
 	open, ok := m.client.(supervisorTerminals)
 	switch {
-	case !ok || len(a.sessions) == 0:
-		return nil // the screen already says "No managed console"
-	case typing && a.sessions[0].Role != "type":
+	case !ok:
+		return nil
+	case typing && c.Role != "type":
 		a.notice = "Watch only · only the Supervisor's owner can type · press w to watch"
 		return nil
 	}
-	id := a.sessions[0].ID
-	a.dial = func(ctx context.Context) (agentterm.Stream, error) {
+	id := c.ID
+	a.dial, a.dialID, a.dialTyping = func(ctx context.Context) (agentterm.Stream, error) {
 		return open.OpenSupervisorTerminal(ctx, id, typing)
-	}
+	}, id, typing
 	terminal := agentterm.New(m.ctx, a.dial, typing)
 	return tea.Exec(terminal, func(err error) tea.Msg { return supervisorResult{panel: a, detached: true, err: err} })
 }
 
 func (m *model) supervisorKey(key string) tea.Cmd {
 	a := m.supervisor
-	a.notice = ""
+	a.notice, a.done = "", ""
+	switch {
+	case a.form != nil:
+		return m.launchFormKey(key)
+	case a.prompt != "":
+		return m.supervisorPromptKey(key)
+	}
 	switch key {
 	case "w", "t":
 		return m.attachSupervisor(key == "t")
+	case "L", "X", "R", "c":
+		return m.supervisorActionKey(key)
 	case "esc", "S":
 		m.closeSupervisor()
 	case "r":
@@ -199,6 +292,230 @@ func (m *model) supervisorKey(key string) tea.Cmd {
 		default:
 			a.offset = last
 		}
+	}
+	return nil
+}
+
+// supervisorDo returns the client when the screen may act: the console list
+// answered, so sign-in is on, and the user is not refused on this team. Without
+// that, the action keys do nothing and send nothing.
+func (m *model) supervisorDo() (supervisorActions, bool) {
+	a := m.supervisor
+	do, ok := m.client.(supervisorActions)
+	return do, ok && a.listed && a.sessionsErr == nil && refusal(a.err) == ""
+}
+
+// ownConsole is the user's running console. Otherwise the screen says why not.
+func (m *model) ownConsole(verb string) *factory.SupervisorSession {
+	a := m.supervisor
+	switch {
+	case len(a.sessions) == 0:
+		a.notice = "You have no running Supervisor · press L to launch"
+	case a.sessions[0].Role != "type":
+		a.notice = "Watch only · only the Supervisor's owner can " + verb
+	default:
+		return &a.sessions[0]
+	}
+	return nil
+}
+
+func (m *model) supervisorActionKey(key string) tea.Cmd {
+	a := m.supervisor
+	if _, ok := m.supervisorDo(); !ok || a.busy {
+		return nil
+	}
+	switch key {
+	case "L":
+		switch {
+		case len(a.sessions) > 0 && a.sessions[0].Role == "type":
+			a.notice = "Your Supervisor is already running · X stop · R restart"
+		case len(a.sessions) > 0:
+			a.notice = "Watch only · this team's Supervisor belongs to someone else"
+		default:
+			return m.openLaunchForm()
+		}
+		return nil
+	case "X", "R":
+		own := m.ownConsole(map[string]string{"X": "stop it", "R": "restart it"}[key])
+		if own == nil {
+			return nil
+		}
+		a.prompt, a.target = map[string]string{"X": "stop", "R": "restart"}[key], own.ID
+	case "c":
+		if a.dial == nil {
+			return nil
+		}
+		for _, c := range a.sessions {
+			if c.ID == a.dialID {
+				return m.openConsole(c, a.dialTyping)
+			}
+		}
+		a.notice = "That console has ended · press L to launch again"
+	}
+	return nil
+}
+
+func (m *model) supervisorPromptKey(key string) tea.Cmd {
+	a := m.supervisor
+	kind, target := a.prompt, a.target
+	a.prompt = ""
+	if _, ok := m.supervisorDo(); !ok {
+		return nil
+	}
+	switch {
+	case kind == "stop" && key == "y":
+		return m.supervisorAct(supervisorOutcome{kind: "stop", target: target})
+	case kind == "restart" && (key == "r" || key == "p"):
+		return m.supervisorAct(supervisorOutcome{kind: "restart", target: target, mode: map[string]string{"r": "resume", "p": "plain"}[key]})
+	case kind == "fresh" && key == "y":
+		return m.supervisorAct(supervisorOutcome{kind: "restart", target: target, mode: "plain"})
+	case kind == "external" && key == "y":
+		a.retry.ConfirmExternalStopped = true
+		return m.supervisorAct(supervisorOutcome{kind: "launch", req: a.retry})
+	}
+	return nil
+}
+
+// supervisorAct sends one launch, stop or restart. While it runs, no second one starts.
+func (m *model) supervisorAct(o supervisorOutcome) tea.Cmd {
+	a := m.supervisor
+	do, ok := m.supervisorDo()
+	if !ok || a.busy {
+		return nil
+	}
+	a.busy = true
+	ctx := m.ctx
+	return func() tea.Msg {
+		switch o.kind {
+		case "launch":
+			o.id, o.err = do.LaunchSupervisor(ctx, o.req)
+		case "stop":
+			o.err = do.StopSupervisor(ctx, o.target)
+		default:
+			o.id, o.err = do.RestartSupervisor(ctx, o.target, o.mode)
+		}
+		return supervisorResult{panel: a, outcome: &o}
+	}
+}
+
+// supervisorActed says what an action did and reads the screen again. A refusal
+// is worded from its code only. Two refusals ask one more question.
+func (m *model) supervisorActed(o supervisorOutcome, now time.Time) {
+	a := m.supervisor
+	a.busy = false
+	var he *factory.HTTPError
+	code := ""
+	if errors.As(o.err, &he) {
+		code = he.Code
+	}
+	switch {
+	case o.err == nil:
+		a.done = map[string]string{"launch": "Supervisor launched", "stop": "Supervisor stopped", "restart": "Supervisor restarted"}[o.kind]
+		if o.id > 0 {
+			a.done += " · console #" + strconv.FormatInt(o.id, 10)
+		}
+	case o.kind == "launch" && code == "external_supervisor_recent" && !o.req.ConfirmExternalStopped:
+		a.prompt, a.retry = "external", o.req
+	case o.kind == "restart" && code == "supervisor_resume_unverified" && o.mode == "resume":
+		a.prompt, a.target = "fresh", o.target
+		a.notice = supervisorFailure(o.err)
+	default:
+		a.notice = supervisorFailure(o.err)
+	}
+	a.stop() // a read that started before the action shows the old state
+	if !m.frozen {
+		a.due = now
+	}
+}
+
+// supervisorFailure words a failed action. The controller's own text is never shown.
+func supervisorFailure(err error) string {
+	if text, ok := factory.SupervisorRefusalText(err); ok {
+		return text
+	}
+	switch {
+	case refusal(err) != "":
+		return refusal(err)
+	case errors.Is(err, factory.ErrUnavailable):
+		return "Cannot reach the controller · Press r to read again before you try again."
+	}
+	return "The request was refused · Press r to read again, then try again."
+}
+
+func (m *model) openLaunchForm() tea.Cmd {
+	a := m.supervisor
+	do, _ := m.supervisorDo()
+	a.form = &launchForm{reading: true}
+	ctx, team := m.ctx, a.team.ID
+	return func() tea.Msg {
+		repos, err := do.SupervisorRepositories(ctx, team)
+		options := map[string]factory.SupervisorOptions{}
+		for _, h := range harnesses {
+			if err != nil {
+				break
+			}
+			if o, e := do.SupervisorLaunchOptions(ctx, h); e == nil { // a failed read leaves the harness default
+				options[h] = o
+			}
+		}
+		return supervisorResult{panel: a, choices: &launchChoices{repos: repos, options: options, err: err}}
+	}
+}
+
+func (f *launchForm) choices() factory.SupervisorOptions { return f.options[harnesses[f.harness]] }
+
+// count is how many values a field has. Model and effort also have the default.
+func (f *launchForm) count(field int) int {
+	switch field {
+	case 0:
+		return len(f.repos)
+	case 1:
+		return len(harnesses)
+	case 2:
+		return 1 + len(f.choices().Models)
+	}
+	return 1 + len(f.choices().Efforts)
+}
+
+func (f *launchForm) step(delta int) {
+	n := f.count(f.field)
+	if n == 0 {
+		return
+	}
+	at := map[int]*int{0: &f.repo, 1: &f.harness, 2: &f.model, 3: &f.effort}[f.field]
+	*at = (*at + delta + n) % n
+	if f.field == 1 {
+		f.model, f.effort = 0, 0 // the new harness has its own choices
+	}
+}
+
+func (m *model) launchFormKey(key string) tea.Cmd {
+	a := m.supervisor
+	f := a.form
+	switch key {
+	case "esc":
+		a.form = nil
+	case "up", "k", "shift+tab":
+		f.field = (f.field + 3) % 4
+	case "down", "j", "tab":
+		f.field = (f.field + 1) % 4
+	case "left", "h":
+		f.step(-1)
+	case "right", "l":
+		f.step(1)
+	case "enter":
+		if f.reading || f.err != nil || len(f.repos) == 0 || a.busy {
+			return nil
+		}
+		req := factory.SupervisorLaunch{PresetID: a.team.ID, ScopeID: f.repos[f.repo].ID, Provider: harnesses[f.harness]}
+		if f.model > 0 {
+			req.Model = f.choices().Models[f.model-1].Value
+		}
+		if f.effort > 0 {
+			req.Effort = f.choices().Efforts[f.effort-1].Value
+		}
+		a.form = nil
+		return m.supervisorAct(supervisorOutcome{kind: "launch", req: req})
 	}
 	return nil
 }
@@ -243,6 +560,10 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 			rows = append(rows, p.apply(style, clip(line, width)))
 		}
 	}
+	if a.form != nil {
+		a.form.rows(a, add)
+		return rows
+	}
 	switch {
 	case refusal(a.err) != "":
 		add(danger, refusal(a.err))
@@ -259,6 +580,15 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 	}
 	if a.notice != "" {
 		add(alert, a.notice)
+	}
+	if a.done != "" {
+		add(ready, a.done)
+	}
+	if a.busy {
+		add(quiet, "Working…")
+	}
+	if a.prompt != "" {
+		add(alert, promptText[a.prompt]+" ("+a.promptTarget()+")")
 	}
 	if frozen {
 		add(quiet, "Polling frozen · r to refresh once")
@@ -327,6 +657,9 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 	case len(a.sessions) == 0:
 		add(quiet, "No managed console")
 	}
+	if a.last != nil && (len(a.sessions) == 0 || a.sessions[0].Role != "type") {
+		add(heading, "Your last console #"+strconv.FormatInt(a.last.ID, 10)+" · "+plain(a.last.Provider)+" · "+plain(a.last.State))
+	}
 	for _, c := range a.sessions {
 		access := "watch only"
 		if c.Role == "type" {
@@ -346,6 +679,55 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 		add(heading, metadataValue(plain(o.Note)))
 	}
 	return rows
+}
+
+var promptText = map[string]string{
+	"stop":     "Stop your Supervisor?",
+	"restart":  "Restart your Supervisor?",
+	"external": "Did you stop the other Supervisor?",
+	"fresh":    "Start a fresh conversation instead?",
+}
+
+// promptTarget is how the open question is answered.
+func (a *supervisorPanel) promptTarget() string {
+	if a.prompt == "restart" {
+		return "r resume the last conversation · p start fresh · other key cancels"
+	}
+	return "y/N"
+}
+
+func (f *launchForm) rows(a *supervisorPanel, add func(lipgloss.Style, string)) {
+	add(accent, "Launch your Supervisor · "+plain(teamLabel(a.team)))
+	switch {
+	case f.reading:
+		add(quiet, "Reading the repositories…")
+		return
+	case f.err != nil:
+		add(danger, "Cannot read the repositories · press Esc, then r")
+		return
+	case len(f.repos) == 0:
+		add(alert, "This team has no repository")
+		return
+	}
+	value := func(c factory.SupervisorChoice) string { return plain(cmp.Or(c.Label, c.Value)) }
+	pick := func(choices []factory.SupervisorChoice, at int) string {
+		if at == 0 {
+			return "Harness default"
+		}
+		return value(choices[at-1])
+	}
+	for i, v := range [4][2]string{
+		{"Repository", plain(f.repos[f.repo].Name)},
+		{"Harness", harnesses[f.harness]},
+		{"Model", pick(f.choices().Models, f.model)},
+		{"Effort", pick(f.choices().Efforts, f.effort)},
+	} {
+		mark, style := "  ", heading
+		if i == f.field {
+			mark, style = "> ", accent
+		}
+		add(style, fmt.Sprintf("%s%-11s ‹ %s ›", mark, v[0], v[1]))
+	}
 }
 
 func renderSupervisor(s screen, p ink) string {
@@ -369,10 +751,31 @@ func renderSupervisor(s screen, p ink) string {
 		lines = append(lines, "")
 	}
 	hints := "Esc back  r refresh"
-	if len(a.sessions) > 0 {
-		hints += "  w watch"
-		if a.sessions[0].Role == "type" {
-			hints += "  t type"
+	switch {
+	case a.form != nil:
+		hints = "Esc cancel  ↑/↓ field  ←/→ change  Enter launch"
+	case a.prompt == "restart":
+		hints = "r resume  p fresh  Esc cancel"
+	case a.prompt != "":
+		hints = "y yes  Esc cancel"
+	}
+	if a.form == nil && a.prompt == "" {
+		if len(a.sessions) > 0 {
+			hints += "  w watch"
+			if a.sessions[0].Role == "type" {
+				hints += "  t type"
+			}
+		}
+		if a.actions && a.listed && a.sessionsErr == nil && refusal(a.err) == "" {
+			switch {
+			case len(a.sessions) == 0:
+				hints += "  L launch"
+			case a.sessions[0].Role == "type":
+				hints += "  X stop  R restart"
+			}
+		}
+		if a.actions && a.listed && slices.ContainsFunc(a.sessions, func(c factory.SupervisorSession) bool { return c.ID == a.dialID }) {
+			hints += "  c reconnect" // only while the console it opened still runs
 		}
 	}
 	if len(rows) > page {

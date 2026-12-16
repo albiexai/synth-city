@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/agentterm"
@@ -441,5 +442,337 @@ func TestSupervisorConsolesAreClearedWhenTheReadFails(t *testing.T) {
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
 	if view = render(m.screen(epoch)); !strings.Contains(view, "Managed console unavailable") || strings.Contains(view, "Sign in needed") {
 		t.Fatal(view)
+	}
+}
+
+type restartCall struct {
+	id   int64
+	mode string
+}
+
+// actionScript adds the Supervisor actions to a console script. Each failure it holds answers one action.
+type actionScript struct {
+	*consoleScript
+	launches []factory.SupervisorLaunch
+	stops    []int64
+	restarts []restartCall
+	failures []error
+	repos    []factory.SupervisorRepository
+	reposErr error
+}
+
+func (r *actionScript) fail() error {
+	if len(r.failures) == 0 {
+		return nil
+	}
+	err := r.failures[0]
+	r.failures = r.failures[1:]
+	return err
+}
+
+func (r *actionScript) LaunchSupervisor(_ context.Context, req factory.SupervisorLaunch) (int64, error) {
+	r.launches = append(r.launches, req)
+	return 12, r.fail()
+}
+
+func (r *actionScript) StopSupervisor(_ context.Context, id int64) error {
+	r.stops = append(r.stops, id)
+	return r.fail()
+}
+
+func (r *actionScript) RestartSupervisor(_ context.Context, id int64, mode string) (int64, error) {
+	r.restarts = append(r.restarts, restartCall{id, mode})
+	return 13, r.fail()
+}
+
+func (r *actionScript) SupervisorRepositories(context.Context, int64) ([]factory.SupervisorRepository, error) {
+	return r.repos, r.reposErr
+}
+
+func (r *actionScript) SupervisorLaunchOptions(_ context.Context, harness string) (factory.SupervisorOptions, error) {
+	if harness == "codex-cli" {
+		return factory.SupervisorOptions{
+			Models:  []factory.SupervisorChoice{{Value: "gpt-x", Label: "GPT X"}},
+			Efforts: []factory.SupervisorChoice{{Value: "high", Label: "High"}},
+		}, nil
+	}
+	return factory.SupervisorOptions{Models: []factory.SupervisorChoice{{Value: "sonnet", Label: "Sonnet"}}}, nil
+}
+
+// actionModel opens the Supervisor screen of team 3 for a signed-in user. The console list is empty, not absent.
+func actionModel(t *testing.T, sessions ...factory.SupervisorSession) (*model, *actionScript) {
+	t.Helper()
+	local := time.Local
+	time.Local = time.UTC
+	t.Cleanup(func() { time.Local = local })
+	m, base := supervisorModel(t)
+	base.observation = factory.SupervisorObservation{Status: "none"}
+	r := &actionScript{
+		consoleScript: &consoleScript{supervisorScript: base, sessions: append([]factory.SupervisorSession{}, sessions...), waiting: map[int64]factory.SupervisorSession{}},
+		repos:         []factory.SupervisorRepository{{ID: 5, Name: "acme/app"}, {ID: 6, Name: "acme/site"}},
+	}
+	m.client = r
+	m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 3, Name: "Core"})().(supervisorResult), epoch)
+	return m, r
+}
+
+// press sends a key and runs the command it returns, as the program would.
+func press(m *model, key string) {
+	if cmd := m.supervisorKey(key); cmd != nil {
+		if msg, ok := cmd().(supervisorResult); ok {
+			m.receiveSupervisor(msg, epoch)
+		}
+	}
+}
+
+func ended(id int64, state string) factory.SupervisorSession {
+	s := console(id, "type")
+	s.State = state
+	return s
+}
+
+func TestSupervisorLaunchFormSendsOneLaunch(t *testing.T) {
+	m, r := actionModel(t)
+	press(m, "L")
+	view := render(m.screen(epoch))
+	for _, want := range []string{"Launch your Supervisor", "> Repository", "acme/app", "claude-code", "Harness default", "Enter launch", "Esc cancel"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q:\n%s", want, view)
+		}
+	}
+	assertGolden(t, "supervisor_launch_form", view)
+	// Repository, then harness, then model, each with its own choices.
+	press(m, "right")
+	press(m, "down")
+	press(m, "right")
+	press(m, "down")
+	press(m, "right")
+	press(m, "down")
+	press(m, "right")
+	if got := render(m.screen(epoch)); !strings.Contains(got, "acme/site") || !strings.Contains(got, "codex-cli") || !strings.Contains(got, "GPT X") || !strings.Contains(got, "High") {
+		t.Fatalf("choices:\n%s", got)
+	}
+	// A second launch key and a second Enter, before the first request ends, send nothing more.
+	cmd := m.supervisorKey("enter")
+	if cmd == nil || m.supervisorKey("L") != nil || m.supervisorKey("enter") != nil {
+		t.Fatal("the launch did not start once")
+	}
+	m.receiveSupervisor(cmd().(supervisorResult), epoch)
+	want := factory.SupervisorLaunch{PresetID: 3, ScopeID: 6, Provider: "codex-cli", Model: "gpt-x", Effort: "high"}
+	if len(r.launches) != 1 || r.launches[0] != want {
+		t.Fatalf("launches: %+v", r.launches)
+	}
+	if view := render(m.screen(epoch)); !strings.Contains(view, "Supervisor launched · console #12") || m.supervisor.busy || !m.supervisor.due.Equal(epoch) {
+		t.Fatalf("after the launch (busy %v, due %v):\n%s", m.supervisor.busy, m.supervisor.due, view)
+	}
+	m.supervisorKey("x")
+	if strings.Contains(render(m.screen(epoch)), "launched") {
+		t.Fatal("the result stayed after a key")
+	}
+}
+
+func TestSupervisorLaunchFormNeedsARepository(t *testing.T) {
+	m, r := actionModel(t)
+	r.repos = nil
+	press(m, "L")
+	if press(m, "enter"); len(r.launches) != 0 || !strings.Contains(render(m.screen(epoch)), "This team has no repository") {
+		t.Fatal("a launch started without a repository")
+	}
+	press(m, "esc")
+	r.reposErr = factory.ErrUnavailable
+	press(m, "L")
+	if press(m, "enter"); len(r.launches) != 0 || !strings.Contains(render(m.screen(epoch)), "Cannot read the repositories") {
+		t.Fatal("a launch started after a failed read")
+	}
+	if press(m, "esc"); m.supervisor.form != nil || m.supervisor == nil {
+		t.Fatal("Esc did not close the form")
+	}
+}
+
+func TestSupervisorExternalRefusalAsksOnceThenResends(t *testing.T) {
+	m, r := actionModel(t)
+	r.failures = []error{&factory.HTTPError{Status: 409, Code: "external_supervisor_recent"}}
+	press(m, "L")
+	press(m, "enter")
+	view := render(m.screen(epoch))
+	if !strings.Contains(view, "Did you stop the other Supervisor? (y/N)") || m.supervisor.busy {
+		t.Fatal(view)
+	}
+	assertGolden(t, "supervisor_external_recent", view)
+	// Any other key is no, and nothing is sent again.
+	if press(m, "n"); len(r.launches) != 1 || m.supervisor.prompt != "" {
+		t.Fatal("no did not cancel")
+	}
+	r.failures = []error{&factory.HTTPError{Status: 409, Code: "external_supervisor_recent"}}
+	press(m, "L")
+	press(m, "enter")
+	press(m, "y")
+	if len(r.launches) != 3 || r.launches[1].ConfirmExternalStopped || !r.launches[2].ConfirmExternalStopped || r.launches[2].ScopeID != r.launches[1].ScopeID {
+		t.Fatalf("launches: %+v", r.launches)
+	}
+	if !strings.Contains(render(m.screen(epoch)), "Supervisor launched") {
+		t.Fatal("the confirmed launch did not end")
+	}
+	// A second refusal after the confirmation is shown, not asked again.
+	r.failures = []error{&factory.HTTPError{Status: 409, Code: "external_supervisor_recent"}, &factory.HTTPError{Status: 409, Code: "external_supervisor_recent"}}
+	press(m, "L")
+	press(m, "enter")
+	press(m, "y")
+	if m.supervisor.prompt != "" || !strings.Contains(render(m.screen(epoch)), "Another Supervisor checked in recently") {
+		t.Fatal("the refusal asked again")
+	}
+}
+
+func TestSupervisorStopAndRestartAskFirstAndSendOnce(t *testing.T) {
+	m, r := actionModel(t, console(7, "type"))
+	press(m, "X")
+	if !strings.Contains(render(m.screen(epoch)), "Stop your Supervisor? (y/N)") || len(r.stops) != 0 {
+		t.Fatal("stop did not ask")
+	}
+	press(m, "n")
+	cmd := func() tea.Cmd { m.supervisorKey("X"); return m.supervisorKey("y") }()
+	if cmd == nil || m.supervisorKey("y") != nil || m.supervisorKey("X") != nil {
+		t.Fatal("stop did not start once")
+	}
+	m.receiveSupervisor(cmd().(supervisorResult), epoch)
+	if len(r.stops) != 1 || r.stops[0] != 7 || !strings.Contains(render(m.screen(epoch)), "Supervisor stopped") {
+		t.Fatalf("stops: %v", r.stops)
+	}
+	press(m, "R")
+	press(m, "r")
+	press(m, "R")
+	press(m, "p")
+	press(m, "R")
+	press(m, "x") // any other key cancels
+	if want := []restartCall{{7, "resume"}, {7, "plain"}}; len(r.restarts) != 2 || r.restarts[0] != want[0] || r.restarts[1] != want[1] {
+		t.Fatalf("restarts: %+v", r.restarts)
+	}
+}
+
+func TestSupervisorRefusedResumeOffersAFreshStart(t *testing.T) {
+	m, r := actionModel(t, console(7, "type"))
+	r.failures = []error{&factory.HTTPError{Status: 409, Code: "supervisor_resume_unverified"}}
+	press(m, "R")
+	press(m, "r")
+	view := render(m.screen(epoch))
+	if !strings.Contains(view, "The last conversation cannot be resumed") || !strings.Contains(view, "Start a fresh conversation instead? (y/N)") {
+		t.Fatal(view)
+	}
+	press(m, "y")
+	if want := []restartCall{{7, "resume"}, {7, "plain"}}; len(r.restarts) != 2 || r.restarts[1] != want[1] {
+		t.Fatalf("restarts: %+v", r.restarts)
+	}
+}
+
+func TestSupervisorOnlyTheOwnerStopsRestartsOrLaunches(t *testing.T) {
+	m, r := actionModel(t, console(8, "watch"))
+	for _, key := range []string{"X", "R", "L"} {
+		press(m, key)
+		if m.supervisor.prompt != "" || m.supervisor.form != nil || !strings.Contains(render(m.screen(epoch)), "Watch only") {
+			t.Fatalf("%s: %s", key, render(m.screen(epoch)))
+		}
+	}
+	if view := render(m.screen(epoch)); strings.Contains(view, "X stop") || strings.Contains(view, "L launch") {
+		t.Fatal(view)
+	}
+	if len(r.stops)+len(r.restarts)+len(r.launches) != 0 {
+		t.Fatal("a watcher sent an action")
+	}
+	press(m, "t") // the S7b rule is unchanged
+	if !strings.Contains(render(m.screen(epoch)), "Watch only") {
+		t.Fatal("typing was not refused")
+	}
+}
+
+func TestSupervisorFailuresUseFixedText(t *testing.T) {
+	codes := []string{"supervisor_session_active", "external_supervisor_recent", "team_has_other_supervisor", "supervisor_identity_unproven",
+		"supervisor_resume_unverified", "supervisor_stop_pending", "supervisor_launch_failed", "supervisor_launch_unconfirmed",
+		"supervisor_launch_context_changed", "supervisor_scope_mismatch", "supervisor_session_missing", "supervisor_session_not_owner",
+		"supervisor_sessions_require_signin", "signin_required"}
+	seen := map[string]bool{}
+	for _, code := range codes {
+		m, r := actionModel(t, console(7, "type"))
+		r.failures = []error{&factory.HTTPError{Status: 409, Code: code}}
+		press(m, "X")
+		press(m, "y")
+		text, ok := factory.SupervisorRefusalText(&factory.HTTPError{Code: code})
+		if !ok || text == "" || seen[text] || !strings.Contains(m.supervisor.notice, text) && m.supervisor.prompt == "" {
+			t.Errorf("%s: %q %q", code, text, m.supervisor.notice)
+		}
+		seen[text] = true
+	}
+	for err, want := range map[error]string{
+		&factory.HTTPError{Status: 409}:                            "The request was refused",
+		&factory.HTTPError{Status: 403, Code: "not_team_director"}: "Read only: you do not direct this team",
+		factory.ErrSignInNeeded:                                    "Sign in needed",
+		factory.ErrUnavailable:                                     "Cannot reach the controller",
+	} {
+		m, r := actionModel(t, console(7, "type"))
+		r.failures = []error{err}
+		press(m, "X")
+		press(m, "y")
+		if !strings.Contains(m.supervisor.notice, want) {
+			t.Errorf("%v: %q", err, m.supervisor.notice)
+		}
+	}
+}
+
+func TestSupervisorActionKeysDoNothingWithoutSignIn(t *testing.T) {
+	// No console list: the client has no session or the controller runs without sign-in.
+	m, r := actionModel(t)
+	r.sessions = nil
+	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
+	before := render(m.screen(epoch))
+	for _, key := range []string{"L", "X", "R", "c", "y"} {
+		if cmd := m.supervisorKey(key); cmd != nil {
+			t.Fatalf("%s sent something", key)
+		}
+	}
+	if after := render(m.screen(epoch)); after != before || strings.Contains(before, "launch") {
+		t.Fatalf("the screen changed:\n%s\n%s", before, after)
+	}
+	// A user the controller refuses on this team gets no action keys either.
+	m, r = actionModel(t, console(7, "type"))
+	r.err = &factory.HTTPError{Status: 403, Code: "not_team_director"}
+	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
+	if m.supervisorKey("X") != nil || m.supervisor.prompt != "" || strings.Contains(render(m.screen(epoch)), "X stop") {
+		t.Fatal("a refused user was offered an action")
+	}
+}
+
+func TestSupervisorShowsAStoppedOrLostConsoleAndOffersLaunch(t *testing.T) {
+	for _, state := range []string{"stopped", "lost"} {
+		other := ended(9, "stopped")
+		other.PresetID = 4
+		m, _ := actionModel(t, ended(4, "stopped"), ended(5, state), other)
+		view := render(m.screen(epoch))
+		if !strings.Contains(view, "Your last console #5 · claude-code · "+state) || strings.Contains(view, "#4") || strings.Contains(view, "#9") || !strings.Contains(view, "L launch") || strings.Contains(view, "X stop") {
+			t.Fatalf("%s:\n%s", state, view)
+		}
+		assertGolden(t, "supervisor_"+state, view)
+	}
+}
+
+func TestSupervisorReconnectOpensTheSameConsoleInTheSameMode(t *testing.T) {
+	m, r := actionModel(t, console(7, "type"))
+	if m.supervisorKey("c") != nil {
+		t.Fatal("reconnect had nothing to open")
+	}
+	m.supervisorKey("t")
+	m.supervisor.dial(t.Context())
+	if m.supervisorKey("c") == nil {
+		t.Fatal("reconnect opened nothing")
+	}
+	m.supervisor.dial(t.Context())
+	if len(r.opened) != 2 || r.opened[0] != (openedTerminal{7, true}) || r.opened[1] != r.opened[0] {
+		t.Fatalf("opened: %+v", r.opened)
+	}
+	if !strings.Contains(render(m.screen(epoch)), "c reconnect") {
+		t.Fatal("no reconnect hint")
+	}
+	r.sessions = []factory.SupervisorSession{} // the list answers, and the console is gone
+	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
+	if m.supervisorKey("c") != nil || !strings.Contains(render(m.screen(epoch)), "That console has ended") || strings.Contains(render(m.screen(epoch)), "c reconnect") {
+		t.Fatal("reconnect went to an ended console")
 	}
 }
