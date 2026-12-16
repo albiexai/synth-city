@@ -1,0 +1,35 @@
+import { ApiHttpError } from '@/lib/api'
+
+export interface ErrorText { title: string; detail: string }
+
+/** One fixed text for each refusal code. The server's own text is never shown (S6 global constraint). */
+export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
+  supervisor_session_active: { title: 'Your Supervisor is already running', detail: 'It was launched from another tab or device. It is shown here. Nothing was changed.' },
+  external_supervisor_recent: { title: 'Another Supervisor checked in recently', detail: 'Stop the other one, then confirm that you stopped it.' },
+  team_has_other_supervisor: { title: 'A team you chose has another Supervisor', detail: 'Choose a team that has no Supervisor of its own, then launch again. Nothing was changed.' },
+  supervisor_identity_unproven: { title: 'The factory could not confirm this Supervisor', detail: 'Its terminal no longer matches the one that was launched. Stop it and launch again.' },
+  supervisor_resume_unverified: { title: 'The last conversation cannot be resumed', detail: 'The factory could not confirm which conversation it was. Start fresh instead.' },
+  supervisor_writer_busy: { title: 'Someone else is typing', detail: 'Wait until they stop, then try again. Nothing was sent.' },
+  supervisor_terminal_not_allowed: { title: 'You can watch this Supervisor but not type', detail: '' },
+  supervisor_sessions_require_signin: { title: 'Supervisor sessions need sign-in', detail: 'This factory runs without sign-in. An admin can turn it on from the Installation page.' },
+  supervisor_pane_fenced: { title: "The Supervisor's terminal is closed to input", detail: 'The factory is checking it again after a restart. Watch it, and try again in a minute.' },
+  supervisor_stop_pending: { title: 'The Supervisor is still stopping', detail: 'Wait a minute, then try again.' },
+  supervisor_launch_failed: { title: 'The Supervisor did not start', detail: 'Try again. If it fails again, ask an admin to look at the factory.' },
+  supervisor_launch_unconfirmed: { title: 'The factory could not confirm the launch', detail: 'Wait a minute and reload this page before you launch again.' },
+  supervisor_launch_context_changed: { title: 'Your teams changed during the launch', detail: 'Nothing was started. Launch again.' },
+  supervisor_scope_mismatch: { title: 'That repository does not belong to the team', detail: 'Choose a repository of the team, then launch again.' },
+  supervisor_session_missing: { title: 'That Supervisor no longer exists', detail: 'Reload the page.' },
+  supervisor_session_not_owner: { title: 'Only the owner can do this', detail: 'This Supervisor belongs to another user.' },
+  not_team_director: { title: 'You are not a Director of this team', detail: 'Ask a Director of the team to add you, or choose another team.' },
+  signin_required: { title: 'Sign in needed', detail: 'Your sign-in ended. Sign in again to use your Supervisor.' },
+}
+const FALLBACK: ErrorText = { title: 'The request was refused', detail: 'Reload the page and try again.' }
+
+export const errorCode = (error: unknown): string | null =>
+  error instanceof ApiHttpError ? error.detailCode ?? error.blockCode ?? error.code ?? null : null
+
+/** The fixed text for any failure. A code the page does not know gets the fallback, never the server's text. */
+export function supervisorErrorText(error: unknown): ErrorText {
+  const code = errorCode(error)
+  return code !== null && Object.hasOwn(SUPERVISOR_ERRORS, code) ? SUPERVISOR_ERRORS[code] : FALLBACK
+}
