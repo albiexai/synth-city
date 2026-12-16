@@ -20,9 +20,11 @@ class HookService:
 
     def _parse_hook_from_data(self, hook_data: dict, event: str, scope: str) -> Hook:
         """Parse a hook from JSON data."""
-        hook_id = hook_data.get("id", str(uuid.uuid4()))
+        hook_id = hook_data.get("id")
+        editable = isinstance(hook_id, str) and bool(hook_id.strip())
         return Hook(
-            id=hook_id,
+            id=hook_id if editable else str(uuid.uuid4()),
+            editable=editable,
             event=event,
             matcher=hook_data.get("matcher"),
             type=hook_data.get("type", "command"),

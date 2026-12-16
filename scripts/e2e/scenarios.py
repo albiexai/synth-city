@@ -680,6 +680,9 @@ def seed_native_settings(root: Path) -> None:
                     "id": "0d2a5dee-0fc6-4df8-9114-edc47cc705fa",
                     "type": "command",
                     "command": "printf 'Check generated docs\\n'",
+                }, {
+                    "type": "command",
+                    "command": "printf 'Review handwritten docs\\n'",
                 }],
             }],
         },

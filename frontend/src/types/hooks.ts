@@ -32,6 +32,7 @@ export type HookType = "command" | "prompt" | "agent" | "http";
 
 export interface Hook {
   id: string;
+  editable?: boolean;
   event: HookEvent;
   matcher?: string;
   if?: string;  // Permission rule filter
@@ -86,6 +87,9 @@ export interface HookUpdate {
 export interface HookListResponse {
   hooks: Hook[];
 }
+
+export const HOOK_READ_ONLY_MESSAGE =
+  "Read-only here because this hook has no saved ID. Edit or remove it in settings.json.";
 
 // UI-specific types
 export interface HookCardProps {

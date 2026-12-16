@@ -603,6 +603,7 @@ class Hook(BaseModel):
     """Hook configuration."""
 
     id: str
+    editable: bool = True
     event: str  # PreToolUse, PostToolUse, PostToolUseFailure, Stop, SessionStart, SessionEnd, UserPromptSubmit, PermissionRequest, Notification, SubagentStart, SubagentStop, PreCompact
     matcher: Optional[str] = None  # Tool matcher pattern (e.g., "Write(*.py)")
     type: str = "command"  # "command", "prompt", "agent", or "http"
