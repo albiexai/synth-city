@@ -48,6 +48,7 @@ import { TeamHeader } from './TeamHeader'
 import { TeamDirectorsPanel } from './TeamDirectorsPanel'
 import { useTeamDirectors } from './useTeamDirectors'
 import { EditTeamPanel, TeamWorkSettingsEditor } from './EditTeamPanel'
+import { QUEUE_NOTE } from './MemberQueue'
 import { TeamMemberRow } from './TeamMemberRow'
 import { TeamProgress } from './TeamProgress'
 import { PROVIDER_IDS, isHiddenByDefault, memberItems, sessionItems, sessionKey, sessionsToSlots, usableSessions } from './teamSources'
@@ -1575,6 +1576,7 @@ export function AgentTeamsPage() {
                   <p className="text-xs text-muted-foreground">
                     For a planner and a reviewer in the same repository, add separate members with different names. Each gets its own Agent Mail inbox.
                   </p>
+                  <p className="text-xs text-muted-foreground">{QUEUE_NOTE}</p>
                   {selectedPreset.slots.length === 0 && (
                     <div className="rounded-lg border p-5 text-sm text-muted-foreground">No members in this team.</div>
                   )}
@@ -1584,6 +1586,7 @@ export function AgentTeamsPage() {
                       return (
                         <TeamMemberRow
                           key={slot.id}
+                          teamId={selectedPreset.id}
                           slot={slot}
                           isLeader={isLeader}
                           first={index === 0}

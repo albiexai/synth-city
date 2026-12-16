@@ -1,8 +1,11 @@
 import '@testing-library/jest-dom/vitest'
-import { render, screen } from '@testing-library/react'
-import { expect, test } from 'vitest'
+import { cleanup, render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, expect, test, vi } from 'vitest'
 
 import type { AgentTeamSlot } from '@/types/agentTeams'
+import { resetFactoryReads } from '@/features/factory/reads'
+import { fixtureFetch, jsonResponse, settle } from '../../../tests/helpers/factory'
 import { TeamMemberRow } from './TeamMemberRow'
 
 const slot: AgentTeamSlot = {
@@ -20,19 +23,41 @@ const slot: AgentTeamSlot = {
   created_at: '',
   updated_at: '',
 }
+const noWork = () => fixtureFetch(() => jsonResponse({ items: [], total: 0 }))
+const inRouter = (node: React.ReactNode) => <MemoryRouter>{node}</MemoryRouter>
+
+afterEach(() => {
+  cleanup()
+  resetFactoryReads()
+  vi.unstubAllGlobals()
+})
+
 const noop = () => undefined
 const actions = { onLaunch: noop, onEdit: noop, onSetLeader: null, onMove: noop, onDelete: noop }
 
 test('shows folder trust pending or failed until a launch prepares it, and clears it when ready', () => { // invariant
-  const props = { isLeader: true, first: true, last: true, status: null, actions }
+  noWork()
+  const props = { teamId: 1, isLeader: true, first: true, last: true, status: null, actions }
   const { rerender } = render(
-    <TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'pending' }} />,
+    inRouter(<TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'pending' }} />),
   )
   expect(screen.getByText('Folder trust pending')).toBeVisible()
-  rerender(<TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'failed' }} />)
+  rerender(inRouter(<TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'failed' }} />))
   expect(screen.getByText('Folder trust failed')).toBeVisible()
   expect(screen.queryByText('Folder trust pending')).not.toBeInTheDocument()
-  rerender(<TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'ready' }} />)
+  rerender(inRouter(<TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'ready' }} />))
   expect(screen.queryByText('Folder trust pending')).not.toBeInTheDocument()
   expect(screen.queryByText('Folder trust failed')).not.toBeInTheDocument()
+})
+
+test('shows the member queue inside the card of an enabled member only', async () => {
+  noWork()
+  const props = { teamId: 1, isLeader: false, first: true, last: true, status: null, actions }
+  const { rerender } = render(inRouter(<TeamMemberRow {...props} slot={slot} />))
+  await settle()
+  await settle()
+  expect(screen.getByRole('group', { name: 'Queue of Builder' })).toBeVisible()
+  expect(screen.getByText('Nothing queued')).toBeVisible()
+  rerender(inRouter(<TeamMemberRow {...props} slot={{ ...slot, enabled: false }} />))
+  expect(screen.queryByRole('group', { name: 'Queue of Builder' })).not.toBeInTheDocument()
 })

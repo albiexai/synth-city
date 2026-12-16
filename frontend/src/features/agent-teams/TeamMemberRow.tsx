@@ -9,6 +9,7 @@ import { getTeamSlotColorClasses } from '@/lib/agentTeamColors'
 import { cn } from '@/lib/utils'
 import type { AgentStatus } from '@/types/agentStatus'
 import type { AgentTeamSlot } from '@/types/agentTeams'
+import { MemberQueue } from './MemberQueue'
 import type { useTeamAction } from './teamActionPermissions'
 
 export interface MemberActions {
@@ -21,6 +22,7 @@ export interface MemberActions {
 
 /** One compact row. The charter and the technical fields show only when the row is expanded. */
 export function TeamMemberRow({
+  teamId,
   slot,
   isLeader,
   first,
@@ -29,6 +31,7 @@ export function TeamMemberRow({
   actions,
   permission,
 }: {
+  teamId: number
   slot: AgentTeamSlot
   isLeader: boolean
   first: boolean
@@ -101,6 +104,7 @@ export function TeamMemberRow({
           )}
         </div>
       </div>
+      <MemberQueue teamId={teamId} slotId={slot.id} name={slot.display_name} enabled={slot.enabled} />
       {(trustPending || trustFailed) && (
         <div className="border-t px-3 py-1.5" role="status">
           <Badge
