@@ -3,10 +3,13 @@
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import String, and_, case, cast, delete, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import aliased
 
-from app.models.database import AgentTeamPreset, FactorySupervisorBinding, FactoryUser, MailExternalActor, TeamDirector
+from app.models.database import (
+    AgentTeamPreset, FactoryAuditEvent, FactorySupervisorBinding, FactoryUser, MailExternalActor, TeamDirector,
+)
 from app.services import access_revocation
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
@@ -155,6 +158,66 @@ async def list_users(db: AsyncSession):
     return (await db.scalars(
         select(FactoryUser).where(FactoryUser.removed_at.is_(None)).order_by(FactoryUser.id)
     )).all()
+
+
+def _applied_user_events(event):
+    return and_(event.event_kind == "policy_change", event.source == "user_management",
+                event.record_kind == "observed", event.action_outcome == "applied", event.actor_kind == "operator")
+
+
+async def removed_user_history(db: AsyncSession, limit: int, before: tuple[datetime, int] | None):
+    users = select(FactoryUser.id, FactoryUser.github_login, FactoryUser.display_name,
+                   FactoryUser.role, FactoryUser.removed_at).where(FactoryUser.removed_at.is_not(None))
+    if before is not None:
+        removed_at, user_id = before
+        users = users.where(or_(FactoryUser.removed_at < removed_at,
+                               (FactoryUser.removed_at == removed_at) & (FactoryUser.id < user_id)))
+    page = users.order_by(FactoryUser.removed_at.desc(), FactoryUser.id.desc()).limit(limit + 1).subquery()
+
+    # The audit reason is produced by _record_change. A former removal of the
+    # same user predates the timestamp of this soft deletion.
+    event = FactoryAuditEvent
+    reason = literal("Removed user ") + cast(page.c.id, String) + "."
+    latest = select(event.id).where(
+        _applied_user_events(event), event.sanitized_reason == reason, event.occurred_at >= page.c.removed_at,
+    ).order_by(event.id.desc()).limit(1).correlate(page).scalar_subquery()
+    other = aliased(FactoryAuditEvent)
+    conflicting = select(other.id).where(
+        _applied_user_events(other), other.sanitized_reason == reason, other.occurred_at >= page.c.removed_at,
+        or_(other.actor_user_id.is_distinct_from(event.actor_user_id),
+            other.actor_credential.is_distinct_from(event.actor_credential),
+            other.actor_reference.is_distinct_from(event.actor_reference)),
+    ).correlate(page, event).exists()
+    actor = aliased(FactoryUser)
+    remover = case(
+        (conflicting, None),
+        ((event.actor_credential == "emergency_key") & (event.actor_reference == "shared-operator-credential"),
+         "Emergency key"),
+        ((event.actor_credential == "session") &
+         (event.actor_reference == literal("user:") + cast(actor.id, String)),
+         func.coalesce(actor.github_login, actor.display_name)),
+    ).label("removed_by")
+    return (await db.execute(
+        select(page, remover).outerjoin(event, event.id == latest).outerjoin(actor, actor.id == event.actor_user_id)
+        .order_by(page.c.removed_at.desc(), page.c.id.desc())
+    )).mappings().all()
+
+
+async def bootstrap_claim_history(db: AsyncSession):
+    event = FactoryAuditEvent
+    subject = cast(FactoryUser.id, String) + "."
+    claim = literal("Claimed bootstrap user ") + subject
+    unclaim = literal("Unclaimed bootstrap user ") + subject
+    latest = select(event.id).where(
+        _applied_user_events(event), event.sanitized_reason.in_((claim, unclaim)),
+        event.occurred_at >= FactoryUser.created_at,
+    ).order_by(event.id.desc()).limit(1).correlate(FactoryUser).scalar_subquery()
+    return (await db.execute(
+        select(FactoryUser.github_login, FactoryUser.github_user_id, event.occurred_at.label("claimed_at"))
+        .outerjoin(event, (event.id == latest) & (event.sanitized_reason == claim))
+        .where(FactoryUser.is_bootstrap.is_(True), FactoryUser.removed_at.is_(None),
+               FactoryUser.github_login.is_not(None))
+    )).mappings().one_or_none()
 
 
 async def list_directed_preset_ids(db: AsyncSession, user_id: int) -> list[int]:

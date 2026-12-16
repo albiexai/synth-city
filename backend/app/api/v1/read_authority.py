@@ -250,6 +250,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/usage/sessions",
         "/usage/summary",
         "/users/github/{login}",
+        "/users/history",
     ),
     "admin_or_team_director": tuple(_DIRECTOR_READ_TARGETS),
     "agent_or_user": (

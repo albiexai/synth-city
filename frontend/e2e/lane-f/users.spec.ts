@@ -18,6 +18,13 @@ for (const width of [1440, 390]) {
       await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
       await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: { ...admin, user_id: admin.id, credential: 'session' } }))
       await page.route('**/api/v1/users/github/kchen-dev', (route) => route.fulfill({ json: candidate }))
+      await page.route('**/api/v1/users/history', (route) => route.fulfill({ json: {
+        removed: [{ id: 18, github_login: 'former-user', display_name: 'Former User', role: 'member',
+          removed_at: '2026-12-03T10:00:00Z', removed_by: 'fixture-admin' }],
+        next_page: null,
+        bootstrap_claim: { github_login: admin.github_login, github_user_id: admin.github_user_id,
+          claimed_at: '2026-12-01T10:00:00Z' },
+      } }))
       const users = [admin]
       const writes: unknown[] = []
       guard.expectStatus('POST', /\/api\/v1\/users$/, 409)
@@ -44,6 +51,13 @@ for (const width of [1440, 390]) {
       const directory = width === 390 ? page.getByRole('list', { name: 'Users' }) : page.getByRole('table')
       await expect(directory.getByText('fixture-admin', { exact: true })).toBeVisible()
       if (width !== 390) await expect(directory.getByRole('columnheader', { name: 'Last sign-in (admins only)' })).toBeVisible()
+      const history = page.getByRole('region', { name: 'Removed users' })
+      await expect(history.getByText('former-user')).toBeVisible()
+      await expect(history.getByText(/by fixture-admin/)).toBeVisible()
+      const claim = page.getByRole('region', { name: 'Bootstrap claim' })
+      await expect(claim.locator('time')).toHaveAttribute('datetime', '2026-12-01T10:00:00Z')
+      await expect(claim.getByRole('button', { name: 'Undo claim' })).toHaveCount(0)
+      expect(await contrastFailures(history)).toEqual([])
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
 
       await page.getByRole('button', { name: 'Add user' }).click()

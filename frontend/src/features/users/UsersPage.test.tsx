@@ -7,7 +7,7 @@ import { flattenNav } from '@/components/layout/navTable'
 import { SidebarContext } from '@/contexts/SidebarContext'
 import type { Permissions } from '@/features/auth/usePermissions'
 import { UsersPage } from './UsersPage'
-import type { FactoryUser, GithubAccount } from './api'
+import type { FactoryUser, GithubAccount, UserHistory } from './api'
 
 const auth = vi.hoisted(() => ({ mode: 'session' as Permissions['mode'], role: 'admin' as Permissions['role'] }))
 vi.mock('@/features/auth/usePermissions', () => ({ usePermissions: () => auth }))
@@ -44,6 +44,7 @@ function serve(handler: (call: Call) => Response | undefined = () => undefined) 
     }
     calls.push(call)
     return handler(call) ?? json(call.path === 'users' ? [bootstrap, member]
+      : call.path === 'users/history' ? { removed: [], next_page: null, bootstrap_claim: null }
       : call.path === 'agent-teams/presets' ? { presets: teams } : {})
   }))
   return calls
@@ -98,6 +99,63 @@ it('test_unknown_login_message', async () => {
   await actor.click(dialog.getByRole('button', { name: 'Check account' }))
   expect(await dialog.findByRole('alert')).toHaveTextContent('GitHub account “unknown” was not found.')
   expect(calls.some(({ method }) => method === 'POST')).toBe(false)
+})
+
+it('shows admin history and the current claim date, and loads older entries', async () => {
+  const claimed = { ...bootstrap, github_login: 'first-admin', github_user_id: 17 }
+  const current: UserHistory = {
+    removed: [{ id: 8, github_login: 'departed', display_name: 'Departed User', role: 'member',
+      removed_at: '2026-12-04T12:00:00Z', removed_by: 'first-admin' }],
+    next_page: { id: 8, removed_at: '2026-12-04T12:00:00Z' },
+    bootstrap_claim: { github_login: 'first-admin', github_user_id: 17, claimed_at: '2026-12-01T10:00:00Z' },
+  }
+  let historyReads = 0
+  const calls = serve((call) => {
+    if (call.path === 'users') return json([claimed, member])
+    if (call.path === 'users/history') {
+      if (++historyReads === 1) return json(current)
+      return json({ ...current, next_page: null, removed: [
+        { id: 6, github_login: null, display_name: 'Legacy User', role: 'admin',
+          removed_at: '2026-12-02T12:00:00Z', removed_by: null },
+      ] })
+    }
+  })
+
+  const actor = show()
+  const claim = within(await screen.findByRole('region', { name: 'Bootstrap claim' }))
+  expect(claim.getByText('Claimed first-admin')).toBeVisible()
+  expect(await claim.findByText('Dec 1, 2026')).toHaveAttribute('datetime', '2026-12-01T10:00:00Z')
+  expect(claim.queryByRole('button', { name: 'Undo claim' })).not.toBeInTheDocument()
+  const history = within(screen.getByRole('region', { name: 'Removed users' }))
+  expect(history.getByText('departed', { exact: true })).toBeVisible()
+  expect(history.getByText('Removed', { exact: true })).toBeVisible()
+  expect(history.getByText(/by first-admin/)).toBeVisible()
+  await actor.click(history.getByRole('button', { name: 'Load older entries' }))
+  expect(await history.findByText('Legacy User')).toBeVisible()
+  expect(history.getByText(/Remover unavailable/)).toBeVisible()
+  expect(history.getByText('departed', { exact: true })).toBeVisible()
+  expect(history.queryByRole('button', { name: 'Load older entries' })).not.toBeInTheDocument()
+  expect(calls.filter(({ path }) => path === 'users/history')).toHaveLength(2)
+})
+
+it('drops previously loaded history when the next page is refused', async () => {
+  let historyReads = 0
+  serve((call) => {
+    if (call.path !== 'users/history') return
+    if (++historyReads > 1) return json({ detail: { code: 'admin_required' } }, 403)
+    const removed = { id: 8, github_login: 'departed', display_name: 'Departed User', role: 'member',
+      removed_at: '2026-12-04T12:00:00Z', removed_by: 'first-admin' }
+    return json({
+      removed: [removed], next_page: { id: removed.id, removed_at: removed.removed_at }, bootstrap_claim: null,
+    })
+  })
+
+  const actor = show()
+  const history = within(screen.getByRole('region', { name: 'Removed users' }))
+  expect(await history.findByText('departed')).toBeVisible()
+  await actor.click(history.getByRole('button', { name: 'Load older entries' }))
+  await history.findByRole('alert')
+  expect(history.queryByText('departed')).not.toBeInTheDocument()
 })
 
 it.each([
@@ -205,6 +263,12 @@ it('test_claim_shows_account_before_confirm and can undo the completed claim', a
   const calls = serve((call) => {
     if (call.path === 'users') return json([first, member])
     if (call.path === 'users/github/kchen-dev') return json(account)
+    if (call.path === 'users/history') return json({
+      removed: [], next_page: null,
+      bootstrap_claim: first.github_login ? {
+        github_login: first.github_login, github_user_id: first.github_user_id, claimed_at: '2026-12-04T12:00:00Z',
+      } : null,
+    })
     if (call.path === 'users/bootstrap/claim') {
       first = call.method === 'POST' ? { ...bootstrap, github_login: account.login, github_user_id: account.github_user_id } : bootstrap
       return json({})
@@ -220,11 +284,13 @@ it('test_claim_shows_account_before_confirm and can undo the completed claim', a
   const completed = within(await screen.findByRole('region', { name: 'Bootstrap claim' }))
   expect(completed.getByText('Claimed kchen-dev')).toBeVisible()
   expect(completed.getByText('(account 48213907)')).toBeVisible()
+  expect(await completed.findByText('Dec 4, 2026')).toHaveAttribute('datetime', '2026-12-04T12:00:00Z')
   expect(calls.find(({ method }) => method === 'POST')).toMatchObject({
     path: 'users/bootstrap/claim', body: { github_login: 'kchen-dev', github_user_id: 48213907 },
   })
   await actor.click(completed.getByRole('button', { name: 'Undo claim' }))
   await screen.findByRole('region', { name: 'Claim your GitHub login' })
+  expect(screen.queryByText('Dec 4, 2026')).not.toBeInTheDocument()
   expect(calls.some(({ method, path }) => method === 'DELETE' && path === 'users/bootstrap/claim')).toBe(true)
 })
 
@@ -241,6 +307,7 @@ it.each([
   expect(flattenNav({ role: permissions.role }).some(({ href }) => href === '/users')).toBe(false)
   expect(screen.queryByRole('button', { name: 'Add user' })).not.toBeInTheDocument()
   expect(calls.some(({ path }) => path === 'users')).toBe(false)
+  expect(calls.some(({ path }) => path === 'users/history')).toBe(false)
 })
 
 it.each(['add', 'claim'] as const)('requires a new preview after an identity change (%s)', async (flow) => {
