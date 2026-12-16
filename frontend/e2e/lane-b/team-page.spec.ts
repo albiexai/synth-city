@@ -205,6 +205,70 @@ test('@active the header and all 4 members are visible without scrolling', async
   expect(await page.evaluate(() => window.scrollY)).toBe(0)
 })
 
+// #1413 (review 388): the member queue lines are part of the page. The names journey above needs one pixel of each name
+// in view, so it could not see a queue line that fell below the pane once the queue data had arrived.
+test('@active the queue lines of all 4 members are visible without scrolling once the data has settled', async ({ page }) => {
+  await page.goto(TEAM)
+  const queues = page.locator('main').getByRole('group', { name: /^Queue of / })
+  await expect(queues).toHaveCount(MEMBERS.length)
+  // The read has answered when each line shows its settled text instead of "Reading the queue…".
+  for (let index = 0; index < MEMBERS.length; index += 1) {
+    await expect(queues.nth(index)).toHaveText(/Nothing queued/)
+  }
+  expect(await page.evaluate(() => window.scrollY)).toBe(0)
+  for (let index = 0; index < MEMBERS.length; index += 1) {
+    // ratio 1: the whole line is inside the viewport and inside every scrolling pane around it.
+    await expect(queues.nth(index), `queue line ${index + 1}`).toBeInViewport({ ratio: 1 })
+  }
+})
+
+// #1413 (review 389): a busy queue line (a running item with a long title and four queued items) has to wrap inside the
+// member card on a phone. The journeys above use idle members, whose line is one short phrase.
+for (const theme of ['light', 'dark'] as const) {
+  test(`@active a busy member queue stays inside its card at 390px in ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await useTheme(page, theme)
+    const presets = await (await page.request.get('/api/v1/agent-teams/presets')).json() as { presets: { id: number; slots: { id: number; display_name: string }[] }[] }
+    const member = presets.presets.find(preset => preset.id === 5)!.slots[0]
+    const row = (id: number, issue: number, title: string, category: 'active' | 'queued', position?: number) => ({
+      category,
+      item: { id, issue_number: issue, issue_title: title, dispatch_status: category === 'active' ? 'verifying' : 'pending' },
+      owner: { slot_id: member.id },
+      repository: { scope_id: 1 },
+      owner_queue_position: position,
+    })
+    const longTitle = 'Show the plan-size limit in Work and keep the title long enough to wrap on a phone screen twice over'
+    await page.route(/\/api\/v1\/factory\/work-items\?.*category=open/, route => route.fulfill({
+      json: {
+        items: [
+          row(9001, 2001, longTitle, 'active'),
+          ...[1, 2, 3, 4].map(position => row(9100 + position, 2100 + position, `Queued ${position}`, 'queued', position)),
+        ],
+        total: 5, has_more: false, next_cursor: null,
+      },
+    }))
+    await page.goto(TEAM)
+    const queue = page.locator('main').getByRole('group', { name: `Queue of ${member.display_name}` })
+    // Settled: the busy line shows its running item, not "Reading the queue…".
+    await expect(queue.getByRole('link', { name: '#2001' })).toBeVisible()
+    await expect(queue.getByRole('link', { name: 'and 1 more ›' })).toBeVisible()
+    const card = queue.locator('xpath=ancestor::li[1]')
+    const [queueBox, cardBox] = [await queue.boundingBox(), await card.boundingBox()]
+    expect(queueBox && cardBox, 'both boxes exist').toBeTruthy()
+    expect(queueBox!.x + queueBox!.width, 'the queue line ends inside its member card').toBeLessThanOrEqual(cardBox!.x + cardBox!.width + 0.5)
+    const overflow = await page.evaluate(() => {
+      const main = document.querySelector('main')!
+      return { page: document.documentElement.scrollWidth - document.documentElement.clientWidth, main: main.scrollWidth - main.clientWidth }
+    })
+    expect(overflow.page, 'horizontal page overflow in px').toBeLessThanOrEqual(0)
+    expect(overflow.main, 'horizontal overflow inside main in px').toBeLessThanOrEqual(0)
+    // The card sits below the fold on a phone, so reach the link by scrolling, then it must be wholly in view.
+    const first = queue.getByRole('link').first()
+    await first.scrollIntoViewIfNeeded()
+    await expect(first).toBeInViewport({ ratio: 1 })
+  })
+}
+
 test('@active no editable field shows until Edit team', async ({ page }) => {
   await page.goto(TEAM)
   const main = page.locator('main')

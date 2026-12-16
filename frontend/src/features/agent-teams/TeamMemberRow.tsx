@@ -9,6 +9,7 @@ import { getTeamSlotColorClasses } from '@/lib/agentTeamColors'
 import { cn } from '@/lib/utils'
 import type { AgentStatus } from '@/types/agentStatus'
 import type { AgentTeamSlot } from '@/types/agentTeams'
+import { MemberQueue } from './MemberQueue'
 import type { useTeamAction } from './teamActionPermissions'
 
 export interface MemberActions {
@@ -21,6 +22,7 @@ export interface MemberActions {
 
 /** One compact row. The charter and the technical fields show only when the row is expanded. */
 export function TeamMemberRow({
+  teamId,
   slot,
   isLeader,
   first,
@@ -29,6 +31,7 @@ export function TeamMemberRow({
   actions,
   permission,
 }: {
+  teamId: number
   slot: AgentTeamSlot
   isLeader: boolean
   first: boolean
@@ -54,10 +57,11 @@ export function TeamMemberRow({
   }
   return (
     <li className={cn('rounded-lg border', colors.card)}>
-      <div className="flex flex-wrap items-center gap-3 px-3 py-2">
+      <div className="flex flex-wrap items-center gap-3 px-3 py-1">
+        <div className="flex min-w-40 max-w-full flex-1 flex-wrap items-center gap-x-3">
         <button
           type="button"
-          className="flex min-w-40 flex-1 items-center gap-2 text-left"
+          className="flex min-w-0 max-w-full items-center gap-2 text-left"
           aria-expanded={expanded}
           aria-controls={detailsId}
           aria-label={`Details for ${slot.display_name}`}
@@ -68,6 +72,8 @@ export function TeamMemberRow({
           {isLeader && <Badge variant="outline" title="This slot has the explicit Leader assignment.">Leader</Badge>}
           {!slot.enabled && <Badge variant="secondary">Disabled</Badge>}
         </button>
+        <MemberQueue teamId={teamId} slotId={slot.id} name={slot.display_name} enabled={slot.enabled} />
+        </div>
         <span className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{harness}{model ? ` · ${model}` : ''}{effort ? ` · ${effort} effort` : ''}</span>
         <span className="min-w-24 text-sm">{slot.role || 'Unassigned'}</span>
         <AgentStatusBadges status={status} compact showToolCatalog />
