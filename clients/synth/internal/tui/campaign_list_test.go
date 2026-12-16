@@ -18,6 +18,12 @@ func listed(id int64, status string) factory.Campaign {
 		Source: &factory.CampaignSource{Kind: "live", AsOf: time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)}}
 }
 
+// campaignsRunningScreen is the input of the campaigns_running golden.
+func campaignsRunningScreen() screen {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	return screen{Width: 90, Height: 44, Now: now, campaignList: &campaignListPanel{readAt: now.Add(-time.Minute), total: 1, items: []factory.Campaign{listed(7, "active")}}}
+}
+
 func TestCampaignListGolden(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -33,7 +39,7 @@ func TestCampaignListGolden(t *testing.T) {
 		panel *campaignListPanel
 	}{
 		{"campaigns_empty", &campaignListPanel{readAt: now.Add(-time.Minute)}},
-		{"campaigns_running", &campaignListPanel{readAt: now.Add(-time.Minute), total: 1, items: []factory.Campaign{running}}},
+		{"campaigns_running", campaignsRunningScreen().campaignList},
 		{"campaigns_finished", &campaignListPanel{readAt: now.Add(-3 * time.Minute), total: 3, next: &campaignPos{finished: true, cursor: "older"}, items: []factory.Campaign{running, finished, unknown}}},
 		{"campaigns_error", &campaignListPanel{failed: "first", err: errors.New("Factory HTTP 503")}},
 	} {

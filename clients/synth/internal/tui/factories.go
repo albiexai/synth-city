@@ -248,7 +248,7 @@ func (p *FactoryPicker) prompt() []string {
 	if (p.mode == "remove" || p.mode == "old") && p.target.SignedIn {
 		lines = append(lines, "The client will try to sign out before local removal.")
 	}
-	lines = append(lines, "y yes   n no")
+	lines = append(lines, "y yes  n no") // view draws this last line as the footer bar
 	var out []string
 	for _, line := range lines {
 		// All prompt text, including both canonical origins, is ASCII.
@@ -279,7 +279,7 @@ func (p *FactoryPicker) view() string {
 	}
 	_, noColor := os.LookupEnv("NO_COLOR")
 	paint := ink(!noColor)
-	lines := []string{section(paint, "Factories", p.width), ""}
+	lines := []string{screenTitle(paint, "Factories", p.width), ""}
 	switch p.mode {
 	case "removing":
 		lines = append(lines, "Removing factory…")
@@ -290,18 +290,20 @@ func (p *FactoryPicker) view() string {
 		}
 		lines = append(lines, strings.Split(warning, "\n")...)
 	case "checking":
-		lines = append(lines, "Checking factory…", "Esc cancel")
+		lines = append(lines, "Checking factory…", commandBar(paint, "Esc cancel", p.width))
 	case "input":
 		text := plain(p.input)
 		if strings.ContainsAny(text, "@?#") {
 			text = "Invalid address"
 		}
-		lines = append(lines, "Enter an HTTPS origin or a loopback HTTP origin.", "> "+text, "Enter check   Esc cancel")
+		lines = append(lines, "Enter an HTTPS origin or a loopback HTTP origin.", "> "+text, commandBar(paint, "Enter check  Esc cancel", p.width))
 	case "add", "old", "remove":
 		if !p.fits() {
 			return "Enlarge terminal to confirm"
 		}
-		lines = append(lines, p.prompt()...)
+		prompt := p.prompt()
+		prompt[len(prompt)-1] = commandBar(paint, prompt[len(prompt)-1], p.width)
+		lines = append(lines, prompt...)
 	default:
 		if len(p.rows) == 0 {
 			lines = append(lines, "No saved factories.")
@@ -318,11 +320,11 @@ func (p *FactoryPicker) view() string {
 			if i == p.index {
 				title = paint.selection("> "+title, p.width)
 			} else {
-				title = "  " + title
+				title = paint.apply(itemStyle, clip("  "+title, p.width))
 			}
 			lines = append(lines, title, "  "+row.Origin)
 		}
-		lines = append(lines, "↑/↓ select   Enter open   a add   r remove   q quit")
+		lines = append(lines, commandBar(paint, "↑/↓ select  Enter open  a add  r remove  q quit", p.width))
 	}
 	if p.note != "" {
 		lines = append(lines, p.note)

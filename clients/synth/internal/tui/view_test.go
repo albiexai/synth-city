@@ -259,6 +259,13 @@ func TestIssueShortcutDiscoverableInBoardInspectAndFollow(t *testing.T) {
 
 var update = flag.Bool("update", false, "rewrite the golden files in testdata")
 
+// workDetailWithPRScreen is the input of the work_detail_with_pr golden.
+func workDetailWithPRScreen() screen {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	work := factory.Work{ID: 91, GitHubOwner: "team", GitHubRepo: "project", IssueNumber: 720, Title: "Build index", Category: "active", Status: "running", Team: "Core", Repository: "team/project", Session: "bound", PR: 731}
+	return screen{Width: 130, Height: 20, Now: now, Selected: work.ID, Items: []factory.Work{work}, Detail: &work, DetailAt: now.Add(-3 * time.Minute), Inspect: true}
+}
+
 func TestWorkDetailGolden(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)

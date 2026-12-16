@@ -47,8 +47,14 @@ func plain(text string) string { return strings.TrimSpace(factory.Plain(text)) }
 
 func workID(id int64) string { return "#" + strconv.FormatInt(id, 10) }
 
+// section is the second heading level: a part of a screen.
 func section(p ink, label string, width int) string {
-	return panelHeading(p, heading, label, width)
+	return panelHeading(p, sectionStyle, label, width)
+}
+
+// screenTitle is the first heading level: the name of a whole screen, ruled to its width.
+func screenTitle(p ink, label string, width int) string {
+	return panelHeading(p, titleStyle, label, width)
 }
 
 func panelHeading(p ink, style lipgloss.Style, label string, width int) string {

@@ -102,7 +102,7 @@ func (m *model) campaignRetroKey(key string) tea.Cmd {
 func renderCampaignRetro(s screen, p ink) string {
 	w, h := s.Width, s.Height
 	r := s.campaignList.retro
-	lines := append([]string{section(p, "Retrospective", w)}, retroLines(s, p)[min(r.scroll, 1<<20):]...)
+	lines := append([]string{screenTitle(p, "Retrospective", w)}, retroLines(s, p)[min(r.scroll, 1<<20):]...)
 	hints := []string{"Esc back", "↑/↓ scroll", "r reload"}
 	for len(lines) < h-1 {
 		lines = append(lines, "")
@@ -114,11 +114,14 @@ func retroLines(s screen, p ink) []string {
 	r, w := s.campaignList.retro, s.Width
 	var lines []string
 	add := func(style lipgloss.Style, text string) { lines = append(lines, wrapText(p, "", text, w, style)...) }
+	addField := func(label, value string, tone lipgloss.Style) {
+		lines = append(lines, fieldIn(p, wideLabelWidth, label, value, tone, w)...)
+	}
 	name, tag := campaignTitle(r.campaign.Selector)
 	if tag != "" {
 		name += "  [" + tag + "]"
 	}
-	add(heading, name)
+	add(itemStyle, name)
 	add(quiet, orElse(r.campaign.TeamName, "Retired team")+" · Campaign #"+strconv.FormatInt(r.campaign.ID, 10))
 	switch {
 	case r.blocked != "":
@@ -139,7 +142,7 @@ func retroLines(s screen, p ink) []string {
 		add(quiet, "Not recorded · No final snapshot or pace summary was stored for this campaign.")
 		return lines
 	}
-	add(heading, "Final snapshot")
+	add(sectionStyle, "Final snapshot")
 	switch {
 	case noSnapshot:
 		add(quiet, "Not recorded")
@@ -153,15 +156,15 @@ func retroLines(s screen, p ink) []string {
 		case h.Timed != nil && h.Items != nil:
 			add(quiet, fmt.Sprintf("%d of %d items timed", *h.Timed, *h.Items))
 			if *h.Items > 0 {
-				add(quiet, progressBar(*h.Timed, *h.Items, min(20, max(4, w-4))))
+				lines = append(lines, bar(p, *h.Timed, *h.Items, min(20, max(4, w-4))))
 			}
 		case h.ItemTimeReason == "snapshot_without_item_time" || h.ItemTimeReason == "no_snapshot":
-			add(quiet, "Item timing: not recorded")
+			addField("Item timing", "not recorded", quiet)
 		default: // item_time_invalid, a reason this client does not know, or none.
-			add(quiet, "Item timing: unavailable")
+			addField("Item timing", "unavailable", quiet)
 		}
 		if h.ValueUSD == nil {
-			add(quiet, "Cost: unavailable")
+			addField("Cost", "unavailable", quiet)
 		} else {
 			amount := fmt.Sprintf("$%.2f", *h.ValueUSD)
 			if *h.ValueUSD > 0 && *h.ValueUSD < 0.01 {
@@ -170,10 +173,10 @@ func retroLines(s screen, p ink) []string {
 			if h.CostCoverage == "partial" {
 				amount += " (partial coverage)"
 			}
-			add(quiet, "Recorded cost: "+amount)
+			addField("Recorded cost", amount, noTone)
 		}
 	}
-	add(heading, "Pace summary")
+	add(sectionStyle, "Pace summary")
 	if r.pace == nil {
 		add(quiet, "Not recorded")
 		return lines
@@ -185,7 +188,7 @@ func retroLines(s screen, p ink) []string {
 	}
 	add(quiet, version)
 	for _, f := range r.pace.Findings {
-		add(heading, f.Title)
+		add(itemStyle, f.Title)
 		add(quiet, f.Reading)
 		for _, fig := range f.Figures {
 			text := fmt.Sprintf("%s: %s %s", fig.Label, fig.Value, fig.Unit)

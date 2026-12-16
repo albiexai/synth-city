@@ -487,6 +487,15 @@ func TestOverviewNeverPrintsUntrustedControlsOrOverflows(t *testing.T) {
 	}
 }
 
+// overviewCurrentScreen is the input of the overview_current golden.
+func overviewCurrentScreen(t *testing.T) screen {
+	t.Helper()
+	m, _ := newOverviewModel(t, 12*time.Second)
+	openOverview(t, m, epoch)
+	m.width, m.height = 80, 24
+	return m.screen(epoch)
+}
+
 func TestOverviewGoldens(t *testing.T) {
 	frame := func(t *testing.T, m *model, width, height int) string {
 		t.Helper()

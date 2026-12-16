@@ -300,7 +300,7 @@ func renderSignIn(s screen, p ink) string {
 	if s.Host != "" {
 		title += " · " + plain(s.Host)
 	}
-	lines := []string{section(p, title, w)}
+	lines := []string{screenTitle(p, title, w)}
 	note := func(style lipgloss.Style, text string) {
 		lines = append(lines, wrapText(p, "", text, w, style)...)
 	}

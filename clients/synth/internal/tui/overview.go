@@ -10,6 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
 )
@@ -276,16 +277,16 @@ func overviewLines(o *overviewPanel, now time.Time, p ink, w int) (lines []strin
 		}
 		lines = append(lines, p.apply(categoryStyle(category), clip(label, w)))
 	}
-	add(heading, "Needs you")
+	add(sectionStyle, "Needs you")
 	for i := 0; i < 2; i++ {
 		count(overviewRows[i], i)
 	}
-	add(heading, "Work")
+	add(sectionStyle, "Work")
 	for i := 2; i < len(overviewRows); i++ {
 		count(overviewRows[i], i)
 	}
 	if len(o.campaigns) > 0 || o.campRefusal != "" || o.campErr != nil || o.incomplete {
-		add(heading, "Active campaigns")
+		add(sectionStyle, "Active campaigns")
 	}
 	if o.campRefusal != "" {
 		add(danger, o.campRefusal)
@@ -307,7 +308,7 @@ func overviewLines(o *overviewPanel, now time.Time, p ink, w int) (lines []strin
 
 func campaignRowLines(c overviewCampaign, listStale bool, p ink, w int) []string {
 	name := plain(c.Selector) + " · " + plain(c.Team)
-	out := wrapText(p, "  ", name, w, heading)
+	out := wrapText(p, "  ", name, w, itemStyle)
 	pr := c.Progress
 	if pr == nil || pr.Done == nil {
 		return append(out, p.apply(quiet, clip("  Campaign progress unavailable", w)))
@@ -316,11 +317,13 @@ func campaignRowLines(c overviewCampaign, listStale bool, p ink, w int) []string
 	if pr.InScope != nil {
 		text = fmt.Sprintf("%d of %d done", *pr.Done, *pr.InScope)
 	}
+	line := p.apply(stateStyle(meaningRunning), clip("  "+text, w))
 	if pr.InScope != nil && *pr.InScope > 0 {
-		text += " " + progressBar(min(*pr.Done, *pr.InScope), *pr.InScope, min(20, max(4, w-len(text)-6)))
+		line += " " + bar(p, min(*pr.Done, *pr.InScope), *pr.InScope, min(20, max(4, w-len(text)-6)))
 	}
-	out = append(out, p.apply(accent, clip("  "+text, w)))
+	out = append(out, line)
 	var notes []string
+	staleFrom := -1 // the notes from here on are about staleness
 	if pr.InScope == nil {
 		notes = append(notes, "scope unknown")
 	}
@@ -328,13 +331,17 @@ func campaignRowLines(c overviewCampaign, listStale bool, p ink, w int) []string
 		notes = append(notes, strconv.Itoa(*pr.Closed)+" closed without delivery")
 	}
 	if c.stale || listStale {
+		staleFrom = len(notes)
 		notes = append(notes, "Campaign progress is stale · refresh failed")
 	}
 	if pr.BacklogStale {
+		if staleFrom < 0 {
+			staleFrom = len(notes)
+		}
 		notes = append(notes, "Backlog observation is stale")
 	}
 	if len(notes) > 0 {
-		out = append(out, wrapText(p, "  ", strings.Join(notes, " · "), w, quiet)...)
+		out = append(out, noteLines(p, "  ", notes, staleFrom, w)...)
 	}
 	return out
 }
@@ -393,4 +400,29 @@ func renderOverview(s screen, p ink) string {
 		out = append(out, commandBar(p, hint, w))
 	}
 	return strings.Join(out, "\n")
+}
+
+// noteLines lists notes on one line, as before. Notes from staleFrom on say that
+// something is stale, so they are in the action tone. When the line does not fit,
+// it wraps in one tone: the action tone if any note is stale.
+func noteLines(p ink, indent string, notes []string, staleFrom, w int) []string {
+	joined := strings.Join(notes, " · ")
+	if staleFrom < 0 {
+		return wrapText(p, indent, joined, w, quiet)
+	}
+	if ansi.StringWidth(indent+joined) > w {
+		return wrapText(p, indent, joined, w, stateStyle(meaningAction))
+	}
+	line := p.apply(quiet, indent)
+	for i, note := range notes {
+		tone := quiet
+		if i >= staleFrom {
+			tone = stateStyle(meaningAction)
+		}
+		if i > 0 {
+			line += p.apply(quiet, " · ")
+		}
+		line += p.apply(tone, plain(note))
+	}
+	return []string{line}
 }

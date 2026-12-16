@@ -92,10 +92,19 @@ func stateStyle(m meaning) lipgloss.Style {
 // labelWidth is the label column of a field: the label, then at least one space.
 const labelWidth = 12
 
+// wideLabelWidth is the label column of a screen whose labels are longer than 11 characters.
+const wideLabelWidth = 16
+
 // field is one labelled line of a screen: a quiet label in a fixed column, no
 // colon, and the value in its tone. A long value wraps with a hanging indent at
 // the label column. Below 30 columns, the label and value share one line.
 func field(p ink, label, value string, tone lipgloss.Style, width int) []string {
+	return fieldIn(p, labelWidth, label, value, tone, width)
+}
+
+// fieldIn is field with a label column of col columns. A screen whose labels are
+// longer than 11 characters uses one wider column for all its fields.
+func fieldIn(p ink, col int, label, value string, tone lipgloss.Style, width int) []string {
 	value = plain(value)
 	if value == "" || width < 1 {
 		return nil
@@ -106,7 +115,7 @@ func field(p ink, label, value string, tone lipgloss.Style, width int) []string 
 		for line := range strings.SplitSeq(ansi.Wrap(value, width, ""), "\n") {
 			out = append(out, p.apply(tone, clip(line, width)))
 		}
-	case width < 30:
+	case width < 30 || width < col+8:
 		text := label + " " + value
 		for i, line := range strings.Split(ansi.Wrap(text, width, ""), "\n") {
 			if rest, ok := strings.CutPrefix(line, label+" "); ok && i == 0 {
@@ -116,11 +125,11 @@ func field(p ink, label, value string, tone lipgloss.Style, width int) []string 
 			}
 		}
 	default:
-		label = clip(label, labelWidth-1)
-		prefix := pad(label, labelWidth)
-		for _, line := range strings.Split(ansi.Wrap(value, width-labelWidth, ""), "\n") {
-			out = append(out, p.apply(labelStyle, prefix)+p.apply(tone, clip(line, width-labelWidth)))
-			prefix = strings.Repeat(" ", labelWidth)
+		label = clip(label, col-1)
+		prefix := pad(label, col)
+		for _, line := range strings.Split(ansi.Wrap(value, max(1, width-col), ""), "\n") {
+			out = append(out, p.apply(labelStyle, prefix)+p.apply(tone, clip(line, max(1, width-col))))
+			prefix = strings.Repeat(" ", col)
 		}
 	}
 	return out

@@ -9,8 +9,9 @@ import (
 	"synth.local/client/internal/factory"
 )
 
-func TestTeamsViewGolden(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
+// teamsOneTeamScreen is the input of the teams_one_team golden: one team with
+// a late Supervisor, a stalled owner and a stale backlog.
+func teamsOneTeamScreen() screen {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	yes, no, two, done, scope, closed := true, false, 2, 4, 9, 1
 	team := factory.TeamPreset{ID: 3, Name: "Clients", Description: "Terminal and Android clients", Autonomy: &yes, Paused: &no, Members: &two}
@@ -30,12 +31,19 @@ func TestTeamsViewGolden(t *testing.T) {
 			Supervisor: &factory.TeamSupervisor{Status: "late", ActorID: 1, ActorName: "Sue", CheckedAt: now.Add(-3 * time.Hour), NextCheckAt: now.Add(-30 * time.Minute), Overdue: true},
 		},
 	}
+	return screen{Width: 90, Height: 40, Now: now, teams: &teamsPanel{readAt: now.Add(-time.Minute), roster: []factory.TeamPreset{team}, details: map[int64]*teamDetail{3: detail}}}
+}
+
+func TestTeamsViewGolden(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	one := teamsOneTeamScreen()
+	now := one.Now
 	for _, tc := range []struct {
 		name  string
 		panel *teamsPanel
 	}{
 		{"teams_empty", &teamsPanel{readAt: now.Add(-time.Minute)}},
-		{"teams_one_team", &teamsPanel{readAt: now.Add(-time.Minute), roster: []factory.TeamPreset{team}, details: map[int64]*teamDetail{3: detail}}},
+		{"teams_one_team", one.teams},
 		{"teams_error", &teamsPanel{err: errors.New("Factory HTTP 503")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

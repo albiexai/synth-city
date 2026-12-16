@@ -47,7 +47,7 @@ func TestSupervisorDeadlineAndControllerFinding(t *testing.T) {
 	}
 	m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 9, Name: "Infra"})().(supervisorResult), epoch)
 	view := render(m.screen(epoch))
-	for _, want := range []string{"Infra (#9)", "Healthy", "Actor: Observer #8 · Binding version: not reported", "Last check-in: 7 min ago", "Next check due: in 13 min", due.Local().Format("2006-01-02 15:04:05 -0700"), "Grace period: 30 s", "Last report", "Reviewed the queue", "No managed console"} {
+	for _, want := range []string{"Infra (#9)", "Healthy", aligned("Actor", "Observer #8"), aligned("Binding version", "not reported"), aligned("Last check-in", "7 min ago"), aligned("Next check due", "in 13 min"), due.Local().Format("2006-01-02 15:04:05 -0700"), aligned("Grace period", "30 s"), "Last report", "Reviewed the queue", "No managed console"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q:\n%s", want, view)
 		}
@@ -57,7 +57,7 @@ func TestSupervisorDeadlineAndControllerFinding(t *testing.T) {
 	}
 	// Crossing the promise changes the clock label, not a received healthy status.
 	view = render(m.screen(due))
-	if !strings.Contains(view, "Next check due: now") || !strings.Contains(view, "Healthy") || strings.Contains(view, "overdue") {
+	if !strings.Contains(view, aligned("Next check due", "now")) || !strings.Contains(view, "Healthy") || strings.Contains(view, "overdue") {
 		t.Fatal(view)
 	}
 	// The controller can suppress attention while the team is quiet. Even past
@@ -66,13 +66,13 @@ func TestSupervisorDeadlineAndControllerFinding(t *testing.T) {
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), due)
 	boundary := due.Add(30 * time.Second)
 	view = render(m.screen(boundary))
-	if !strings.Contains(view, "Check-in: Late") || !strings.Contains(view, "Next check due: 30 s ago") || strings.Contains(view, "overdue") || strings.Contains(view, "Missed check-in") {
+	if !strings.Contains(view, aligned("Check-in", "Late")) || !strings.Contains(view, aligned("Next check due", "30 s ago")) || strings.Contains(view, "overdue") || strings.Contains(view, "Missed check-in") {
 		t.Fatal(view)
 	}
 	r.observation.Status, r.observation.Overdue = "absent", true
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), boundary)
 	view = render(m.screen(boundary))
-	if !strings.Contains(view, "Missed check-in · grace expired now") || !strings.Contains(view, "Supervisor check-in overdue") || !strings.Contains(view, "Reviewed the queue") || !strings.Contains(view, "Last check-in: 20 min ago") {
+	if !strings.Contains(view, "Missed check-in · grace expired now") || !strings.Contains(view, "Supervisor check-in overdue") || !strings.Contains(view, "Reviewed the queue") || !strings.Contains(view, aligned("Last check-in", "20 min ago")) {
 		t.Fatal(view)
 	}
 	view = render(m.screen(boundary.Add(45*time.Minute + 51*time.Second)))
@@ -91,13 +91,13 @@ func TestSupervisorUnboundIsNotMissingCheckIn(t *testing.T) {
 	r.observation = factory.SupervisorObservation{Status: "none", BindingVersion: &zero}
 	m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 9})().(supervisorResult), epoch)
 	view := render(m.screen(epoch))
-	if !strings.Contains(view, "No binding") || !strings.Contains(view, "Actor: not bound · Binding version: 0") || strings.Contains(view, "No check-in recorded") {
+	if !strings.Contains(view, "No binding") || !strings.Contains(view, aligned("Actor", "not bound")) || !strings.Contains(view, aligned("Binding version", "0")) || strings.Contains(view, "No check-in recorded") {
 		t.Fatal(view)
 	}
 	r.observation = factory.SupervisorObservation{Status: "absent", ActorID: 7, GraceSeconds: 120}
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
 	view = render(m.screen(epoch))
-	for _, want := range []string{"No check-in recorded", "Actor: #7", "Binding version: not reported", "Last check-in: not reported", "Next check due: not reported"} {
+	for _, want := range []string{"No check-in recorded", aligned("Actor", "#7"), aligned("Binding version", "not reported"), aligned("Last check-in", "not reported"), aligned("Next check due", "not reported")} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q:\n%s", want, view)
 		}
@@ -231,6 +231,9 @@ func TestSupervisorScrollResizeAndReadOnlyKeys(t *testing.T) {
 	frame()
 }
 
+// aligned is a field of the Supervisor screen: the label in its 16-column label column, then the value.
+func aligned(label, value string) string { return fmt.Sprintf("%-16s%s", label, value) }
+
 type openedTerminal struct {
 	id     int64
 	typing bool
@@ -279,6 +282,15 @@ func consoleModel(t *testing.T, sessions ...factory.SupervisorSession) (*model, 
 
 func console(id int64, role string) factory.SupervisorSession {
 	return factory.SupervisorSession{ID: id, PresetID: 3, State: "running", Role: role, Provider: "claude-code", Model: "sonnet"}
+}
+
+// supervisorOwnRunningScreen is the input of the supervisor_own_running golden.
+func supervisorOwnRunningScreen(t *testing.T) screen {
+	t.Helper()
+	other, ended := console(9, "type"), console(10, "type")
+	other.PresetID, ended.State = 4, "stopped"
+	m, _ := consoleModel(t, console(8, "watch"), other, ended, console(7, "type"))
+	return m.screen(epoch)
 }
 
 func TestSupervisorConsolesListOwnFirstForThisTeamOnly(t *testing.T) {

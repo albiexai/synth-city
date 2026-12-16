@@ -560,6 +560,10 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 			rows = append(rows, p.apply(style, clip(line, width)))
 		}
 	}
+	// Labels of this screen are at most 15 characters, so its fields share one 16-column label column.
+	addField := func(label, value string, tone lipgloss.Style) {
+		rows = append(rows, fieldIn(p, wideLabelWidth, label, value, tone, width)...)
+	}
 	if a.form != nil {
 		a.form.rows(a, add)
 		return rows
@@ -599,9 +603,9 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 	o := a.observation
 	switch o.Status {
 	case "healthy":
-		add(ready, "Check-in: Healthy")
+		addField("Check-in", "Healthy", stateStyle(meaningHealthy))
 	case "late":
-		add(alert, "Check-in: Late")
+		addField("Check-in", "Late", stateStyle(meaningAction))
 	case "absent":
 		switch {
 		case o.CheckedAt.IsZero():
@@ -626,29 +630,30 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 		add(quiet, "No binding · this team has no bound Supervisor")
 	}
 	if o.Overdue {
-		add(danger, "Supervisor check-in overdue")
+		add(stateStyle(meaningAction), "Supervisor check-in overdue")
 	}
 	if a.err != nil {
 		add(alert, "Stale · last successful read: "+supervisorTime(a.lastGood, now))
 	} else {
 		add(quiet, "Last successful read: "+supervisorTime(a.lastGood, now))
 	}
-	actor := plain(o.ActorName)
+	actor, actorTone := plain(o.ActorName), noTone
 	if o.ActorID > 0 {
 		actor = strings.TrimSpace(actor + " #" + strconv.FormatInt(o.ActorID, 10))
 	} else if o.Status == "none" {
-		actor = "not bound"
+		actor, actorTone = "not bound", stateStyle(meaningAction) // nobody observes this team
 	}
 	version := "not reported"
 	if o.BindingVersion != nil {
 		version = strconv.FormatInt(*o.BindingVersion, 10)
 	}
-	add(heading, "Actor: "+metadataValue(actor)+" · Binding version: "+version)
+	addField("Actor", metadataValue(actor), actorTone)
+	addField("Binding version", version, noTone)
 	if o.Status != "none" {
-		add(heading, "Last check-in: "+supervisorTime(o.CheckedAt, now))
-		add(heading, "Next check due: "+supervisorTime(o.NextCheckAt, now))
+		addField("Last check-in", supervisorTime(o.CheckedAt, now), noTone)
+		addField("Next check due", supervisorTime(o.NextCheckAt, now), noTone)
 	}
-	add(quiet, fmt.Sprintf("Grace period: %d s", o.GraceSeconds))
+	addField("Grace period", fmt.Sprintf("%d s", o.GraceSeconds), noTone)
 	switch {
 	case refusal(a.sessionsErr) != "":
 		add(danger, refusal(a.sessionsErr))
@@ -658,7 +663,7 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 		add(quiet, "No managed console")
 	}
 	if a.last != nil && (len(a.sessions) == 0 || a.sessions[0].Role != "type") {
-		add(heading, "Your last console #"+strconv.FormatInt(a.last.ID, 10)+" · "+plain(a.last.Provider)+" · "+plain(a.last.State))
+		add(itemStyle, "Your last console #"+strconv.FormatInt(a.last.ID, 10)+" · "+plain(a.last.Provider)+" · "+plain(a.last.State))
 	}
 	for _, c := range a.sessions {
 		access := "watch only"
@@ -669,14 +674,14 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 		if c.Model != "" {
 			console += " (" + plain(c.Model) + ")"
 		}
-		add(heading, console+" · "+access)
+		add(itemStyle, console+" · "+access)
 		if c.WaitingReason != "" {
 			add(alert, "Waiting for input · "+metadataValue(plain(c.WaitingReason))+" · since "+supervisorRelative(c.WaitingSince.Sub(now)))
 		}
 	}
 	if o.Status != "none" {
-		add(accent, "Last report")
-		add(heading, metadataValue(plain(o.Note)))
+		add(sectionStyle, "Last report")
+		add(noTone, metadataValue(plain(o.Note)))
 	}
 	return rows
 }

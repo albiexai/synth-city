@@ -165,3 +165,111 @@ func TestBarUsesReadyFillAndQuietRest(t *testing.T) {
 		t.Fatalf("plain bar: %q", plainBar)
 	}
 }
+
+// The five screens and the picker that the colour goldens cover. Each fixture
+// returns exactly the input of its plain golden.
+type colourScreen struct {
+	name   string
+	screen screen
+}
+
+func colourScreens(t *testing.T) []colourScreen {
+	t.Helper()
+	return []colourScreen{
+		{"teams_one_team", teamsOneTeamScreen()},
+		{"supervisor_own_running", supervisorOwnRunningScreen(t)},
+		{"overview_current", overviewCurrentScreen(t)},
+		{"campaigns_running", campaignsRunningScreen()},
+		{"work_detail_with_pr", workDetailWithPRScreen()},
+	}
+}
+
+func TestFixturesMatchTheirPlainGoldens(t *testing.T) {
+	for _, c := range colourScreens(t) {
+		assertGolden(t, c.name, render(c.screen))
+	}
+	assertGolden(t, "factories_view", factoriesViewPicker().view())
+}
+
+func TestColourGoldens(t *testing.T) {
+	screens := colourScreens(t)
+	for _, dark := range []bool{true, false} {
+		suffix := map[bool]string{true: "dark", false: "light"}[dark]
+		t.Run(suffix, func(t *testing.T) {
+			withColour(t, dark)
+			for _, c := range screens {
+				assertColourGolden(t, c.name+"_"+suffix, render(c.screen))
+			}
+			assertColourGolden(t, "factories_view_"+suffix, factoriesViewPicker().view())
+		})
+	}
+}
+
+func TestTeamsWarningsUseActionTone(t *testing.T) {
+	one := teamsOneTeamScreen()
+	withColour(t, true)
+	out := render(one)
+	for _, warn := range []string{"Late", "Supervisor check-in overdue", "Work owner stalled", "Backlog observation is stale"} {
+		if !strings.Contains(runFor(t, out, warn).sgr, fgOf(stateStyle(meaningAction))) {
+			t.Fatalf("%q is not in the action tone", warn)
+		}
+	}
+	// A healthy, quiet line is not in the action tone.
+	if strings.Contains(runFor(t, out, "Terminal and Android clients").sgr, fgOf(stateStyle(meaningAction))) {
+		t.Fatal("a plain description is in the action tone")
+	}
+}
+
+func TestSupervisorNotBoundIsAction(t *testing.T) {
+	m, _ := consoleModel(t) // a team with no bound Supervisor
+	s := m.screen(epoch)
+	withColour(t, true)
+	got := runFor(t, render(s), "not bound")
+	if !strings.Contains(got.sgr, fgOf(stateStyle(meaningAction))) || strings.Contains(got.sgr, fgOf(sectionStyle)) {
+		t.Fatalf("not bound: %q", got.sgr)
+	}
+}
+
+func TestFactoriesFooterUsesKeyStyle(t *testing.T) {
+	p := factoriesViewPicker()
+	withColour(t, true)
+	out := p.view()
+	for _, h := range []struct{ key, desc string }{{"a", "add"}, {"Enter", "open"}, {"q", "quit"}} {
+		if !strings.Contains(runFor(t, out, h.key).sgr, fgOf(keyStyle)) {
+			t.Fatalf("key %q is not in the key style", h.key)
+		}
+		if !strings.Contains(runFor(t, out, h.desc).sgr, fgOf(descStyle)) {
+			t.Fatalf("description %q is not quiet", h.desc)
+		}
+	}
+}
+
+// fillOf is the style of the first run made only of bar fill.
+func fillOf(t *testing.T, out string) string {
+	t.Helper()
+	for _, r := range runs(out) {
+		if text := strings.TrimSpace(r.text); text != "" && strings.Trim(text, "█") == "" {
+			return r.sgr
+		}
+	}
+	t.Fatalf("no progress bar fill in %q", out)
+	return ""
+}
+
+func TestOneProgressBarStyle(t *testing.T) {
+	overview, campaigns := overviewCurrentScreen(t), campaignsRunningScreen()
+	withColour(t, true)
+	for name, s := range map[string]screen{"overview": overview, "campaigns": campaigns} {
+		if got := fillOf(t, render(s)); !strings.Contains(got, fgOf(ready)) {
+			t.Errorf("the %s bar fill is not in the ready tone: %q", name, got)
+		}
+	}
+}
+
+func TestHeadingLevelsDiffer(t *testing.T) {
+	withColour(t, true)
+	title, section, item := titleStyle.Render("x"), sectionStyle.Render("x"), itemStyle.Render("x")
+	if title == section || section == item || title == item {
+		t.Fatalf("two heading levels render the same: %q %q %q", title, section, item)
+	}
+}

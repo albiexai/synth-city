@@ -172,7 +172,7 @@ func (m *model) teamsKey(key string) tea.Cmd {
 func renderTeams(s screen, p ink) string {
 	w, h := s.Width, s.Height
 	t := s.teams
-	lines := []string{section(p, "Teams", w)}
+	lines := []string{screenTitle(p, "Teams", w)}
 	if t.cancel != nil {
 		lines = append(lines, p.apply(quiet, clip("Reading teams…", w)))
 	} else {
@@ -210,7 +210,7 @@ func teamLines(s screen, p ink) []string {
 		if i == t.row {
 			lines = append(lines, p.selection("> "+title, w))
 		} else {
-			lines = append(lines, p.apply(heading, clip("  "+title, w)))
+			lines = append(lines, p.apply(itemStyle, clip("  "+title, w)))
 		}
 		lines = append(lines, p.apply(quiet, clip("  Team #"+strconv.FormatInt(team.ID, 10), w)))
 		lines = append(lines, wrapText(p, "  ", teamFacts(team), w, quiet)...)
@@ -262,18 +262,27 @@ func teamDetailLines(s screen, p ink, d *teamDetail) []string {
 	add := func(style lipgloss.Style, text string) {
 		lines = append(lines, wrapText(p, indent, text, w, style)...)
 	}
+	// Labels are at most 14 characters, so every field of this screen shares one 16-column label column.
+	field := func(label, value string, tone lipgloss.Style) {
+		for _, line := range fieldIn(p, wideLabelWidth, label, value, tone, w-len(indent)) {
+			lines = append(lines, indent+line)
+		}
+	}
 	add(quiet, observedLabel(d.readAt, s.Now))
-	field := func(label, value string) { add(quiet, label+": "+value) }
 	if d.summaryErr != nil {
 		add(danger, teamReadFailure("Team summary unavailable", d.summaryErr))
 	} else {
 		sum := d.summary
-		add(heading, "Why it needs you")
+		add(sectionStyle, "Why it needs you")
 		for _, line := range attentionText(sum.Attention, s.Now) {
-			add(quiet, line)
+			if line == sum.Attention.ContextNote {
+				add(stateStyle(meaningAction), line) // the controller's note on why this team needs you
+			} else {
+				add(quiet, line)
+			}
 		}
 		if c := sum.Campaign; c != nil {
-			add(heading, "Active campaign")
+			add(sectionStyle, "Active campaign")
 			switch {
 			case c.Done == nil:
 				add(quiet, "Campaign progress unavailable")
@@ -287,14 +296,12 @@ func teamDetailLines(s screen, p ink, d *teamDetail) []string {
 				add(quiet, fmt.Sprintf("%d closed without delivery", *c.Closed))
 			}
 			if c.BacklogStale {
-				add(quiet, "Backlog observation is stale")
+				add(stateStyle(meaningAction), "Backlog observation is stale")
 			}
 		}
-		for _, line := range supervisorText(sum.Supervisor, s.Now) {
-			add(quiet, line)
-		}
+		supervisorLines(sum.Supervisor, s.Now, add, field)
 	}
-	add(heading, "Team members")
+	add(sectionStyle, "Team members")
 	switch {
 	case d.membersErr != nil:
 		add(danger, teamReadFailure("Team members unavailable", d.membersErr))
@@ -302,13 +309,13 @@ func teamDetailLines(s screen, p ink, d *teamDetail) []string {
 		add(quiet, "No team members · This team has no members.")
 	}
 	for _, mem := range d.members {
-		add(heading, orElse(mem.Name, "Unknown"))
-		field("Role", orElse(mem.Role, "Unknown"))
-		field("Harness", orElse(mem.Harness, "Unknown"))
-		field("Model", orElse(mem.Model, "Not reported"))
-		field("Effort", orElse(mem.Effort, "Not reported"))
+		add(itemStyle, orElse(mem.Name, "Unknown"))
+		field("Role", orElse(mem.Role, "Unknown"), noTone)
+		field("Harness", orElse(mem.Harness, "Unknown"), noTone)
+		field("Model", orElse(mem.Model, "Not reported"), noTone)
+		field("Effort", orElse(mem.Effort, "Not reported"), noTone)
 		// No permitted read reports a member's live state.
-		field("State", "Unknown")
+		field("State", "Unknown", noTone)
 	}
 	return lines
 }
@@ -354,36 +361,48 @@ func attentionText(a factory.AttentionPreview, now time.Time) []string {
 	return lines
 }
 
-func supervisorText(o *factory.TeamSupervisor, now time.Time) []string {
+// noTone is the body text: the terminal's own colour.
+var noTone = lipgloss.NewStyle()
+
+// supervisorLines is the Supervisor health block of a team. Late, overdue and
+// missed check-ins are in the action tone, healthy in the healthy tone.
+func supervisorLines(o *factory.TeamSupervisor, now time.Time, add func(lipgloss.Style, string), field func(label, value string, tone lipgloss.Style)) {
 	if o == nil {
-		return []string{"No Supervisor observation reported", "The controller did not report this team’s Supervisor state."}
+		add(quiet, "No Supervisor observation reported")
+		add(quiet, "The controller did not report this team’s Supervisor state.")
+		return
 	}
-	status := map[string]string{"none": "No Supervisor bound", "healthy": "Check-in: Healthy", "late": "Check-in: Late"}[o.Status]
-	if o.Status == "absent" {
+	add(sectionStyle, "Supervisor health")
+	switch o.Status {
+	case "none":
+		add(quiet, "No Supervisor bound")
+	case "healthy":
+		field("Check-in", "Healthy", stateStyle(meaningHealthy))
+	case "late":
+		field("Check-in", "Late", stateStyle(meaningAction))
+	case "absent":
 		switch {
 		case o.CheckedAt.IsZero():
-			status = "No check-in recorded"
+			add(stateStyle(meaningAction), "No check-in recorded")
 		case o.NextCheckAt.IsZero():
-			status = "No next check-in reported"
+			add(stateStyle(meaningAction), "No next check-in reported")
 		default:
-			status = "Missed check-in"
+			add(stateStyle(meaningAction), "Missed check-in")
 		}
-	}
-	lines := []string{"Supervisor health", status}
-	if status == "" {
-		lines[1] = "Unknown Supervisor state"
+	default:
+		add(quiet, "Unknown Supervisor state")
 	}
 	if o.Overdue {
-		lines = append(lines, "Supervisor check-in overdue")
+		add(stateStyle(meaningAction), "Supervisor check-in overdue")
 	}
 	if o.ActorID != 0 {
-		lines = append(lines, "Bound actor: "+orElse(o.ActorName, "Name not reported")+" · Actor #"+strconv.FormatInt(o.ActorID, 10),
-			"Last check-in: "+eventTime(o.CheckedAt, now), "Next check due: "+eventTime(o.NextCheckAt, now))
+		field("Bound actor", orElse(o.ActorName, "Name not reported")+" · Actor #"+strconv.FormatInt(o.ActorID, 10), noTone)
+		field("Last check-in", eventTime(o.CheckedAt, now), noTone)
+		field("Next check due", eventTime(o.NextCheckAt, now), noTone)
 	}
 	if o.Status != "none" {
-		lines = append(lines, "Last report: "+orElse(o.Note, "No report provided"))
+		field("Last report", orElse(o.Note, "No report provided"), noTone)
 	}
-	return lines
 }
 
 // eventTime is relative to now and may be in the future; it implies no health.

@@ -126,7 +126,7 @@ func renderPicker(s screen, p ink) string {
 	if picker.forSupervisor {
 		title = "Supervisor · Choose a team"
 	}
-	lines := []string{section(p, title, w)}
+	lines := []string{screenTitle(p, title, w)}
 	if h == 1 {
 		return lines[0]
 	}

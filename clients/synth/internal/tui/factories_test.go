@@ -13,6 +13,19 @@ import (
 	"synth.local/client/internal/factory"
 )
 
+// factoriesViewPicker is the input of the factories_view golden: two factories, the second selected.
+func factoriesViewPicker() *FactoryPicker {
+	north := factory.KnownFactory{Origin: "https://north.example:443", Name: "Workshop", SignedIn: true}
+	south := factory.KnownFactory{Origin: "http://127.0.0.1:8080", Name: "127.0.0.1"}
+	p := NewFactoryPicker(context.Background(), nil)
+	p.width = 64
+	p.rows = []factory.KnownFactory{north, south}
+	p.index = 1
+	p.input = south.Origin
+	p.target = south
+	return p
+}
+
 func TestFactoriesGolden(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	north := factory.KnownFactory{Origin: "https://north.example:443", Name: "Workshop", SignedIn: true}
