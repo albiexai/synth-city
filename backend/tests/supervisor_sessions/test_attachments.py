@@ -1,11 +1,18 @@
 """Supervisor attachment routes with isolated storage, identities, and panes."""
 
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import select, text
 
+from app.api.v1 import supervisor_sessions as routes
+from app.api.v1.read_authority import ActorReadIdentity
 from app.config import settings
 from app.database import _run_sqlite_compat_migrations
 from app.models.database import (
@@ -16,7 +23,8 @@ from app.services.agent_bridge.attachments import AttachmentNotFound, agent_brid
 from app.services.agent_mail_service import agent_mail_service
 from app.services.bridge_terminal_tokens import TicketPrincipal
 from app.services.external_agent_mail_service import external_agent_mail_service
-from app.services.supervisor_sessions import pane_hub
+from app.services.principal import Principal
+from app.services.supervisor_sessions import pane_hub, writer
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from tests.supervisor_sessions.test_pane_hub import FakeProbe, FakeTmux, layout
 from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, OWNER, PID, START, env, signin_config
@@ -42,6 +50,33 @@ def attachment_root(tmp_path, monkeypatch):
 
     monkeypatch.setattr("app.services.agent_bridge.attachments.discover_agent_sessions", unexpected_discovery)
     return root
+
+
+@pytest_asyncio.fixture
+async def bound_pane(env, terminal_client, layout, monkeypatch):
+    async with env.sessions() as db:
+        record = await db.get(SupervisorSession, 1)
+        record.pane_id, record.pane_pid, record.boot_id = "%4", 42, FakeProbe.boot
+        await db.commit()
+    transport, probe = FakeTmux(), FakeProbe()
+    hub = pane_hub.PaneHub(record, layout, session_factory=env.sessions, tmux=transport, probe=probe)
+    monkeypatch.setattr(pane_hub, "get_pane_hub", lambda _: hub)
+    return SimpleNamespace(transport=transport, probe=probe, hub=hub)
+
+
+def revoke_signin_after_buffer_load(env, transport, monkeypatch):
+    run = transport.run
+
+    async def revoke_after_buffer_load(*args, stdin=None):
+        result = await run(*args, stdin=stdin)
+        if args[0] == "load-buffer":
+            async with env.sessions() as db:
+                signed_in = await db.get(UserSession, env.session_ids[OWNER])
+                signed_in.revoked_at = datetime.utcnow()
+                await db.commit()
+        return result
+
+    monkeypatch.setattr(transport, "run", revoke_after_buffer_load)
 
 
 def upload(client, identity, path=ATTACHMENTS, **form):
@@ -81,12 +116,76 @@ async def test_watchers_cannot_manage_attachments(env, terminal_client, attachme
     assert client.get(ATTACHMENTS, headers=headers(env)).json() == {"attachments": [item]}
 
 
+@pytest.mark.parametrize("kind", ["mail", "external", "supervisor_pane", "none"])
+async def test_attachment_handler_refuses_non_user_identity(env, kind):
+    identity = {
+        "mail": MailAgentSession(source="mcp"),
+        "external": ActorReadIdentity(env.actor_id, frozenset({1})),
+        "supervisor_pane": Principal(OWNER, "member", "supervisor_pane", "supervisor_pane",
+                                     supervisor_actor_id=env.actor_id),
+        "none": None,
+    }[kind]
+    async with env.sessions() as db:
+        with pytest.raises(HTTPException) as error:
+            await routes._attachment_session(db, 1, identity)
+    assert (error.value.status_code, error.value.detail) == (403, "supervisor_session_not_owner")
+    assert await current_writers(env) == []
+
+
+async def test_attachment_handler_requires_live_owner_type_authority(env):
+    session_id = env.session_ids[OWNER]
+    identity = Principal(OWNER, "member", "session", "api", session_id=session_id)
+    async with env.sessions() as db:
+        await routes._attachment_session(db, 1, identity)
+        signed_in = await db.get(UserSession, session_id)
+        signed_in.revoked_at = datetime.utcnow()
+        await db.commit()
+        with pytest.raises(HTTPException) as error:
+            await routes._attachment_session(db, 1, identity)
+    assert (error.value.status_code, error.value.detail) == (403, "supervisor_session_not_owner")
+
+
+async def test_attachment_handler_requires_signin_mode_even_for_emergency_key(env, monkeypatch):
+    monkeypatch.setattr(env.signin, "github_oauth_client_id", "")
+    async with env.sessions() as db:
+        with pytest.raises(HTTPException) as error:
+            await routes._attachment_session(db, 1, "emergency_key")
+    assert (error.value.status_code, error.value.detail) == (409, "supervisor_sessions_require_signin")
+
+
+async def test_attachment_routes_refuse_a_missing_session(env, terminal_client, attachment_root):
+    client, _ = terminal_client
+    identity = headers(env)
+    missing = f"{PATH}/999/attachments"
+    for response in (
+        upload(client, identity, missing),
+        client.get(missing, headers=identity),
+        client.delete(f"{missing}/1", headers=identity),
+        client.post(f"{missing}/1/paste", headers=identity, json={}),
+    ):
+        assert response.status_code == 403
+        assert response.json() == {"detail": "supervisor_session_not_owner"}
+    assert await current_writers(env) == []
+    assert not attachment_root.exists()
+
+
+async def test_attachment_service_refuses_a_missing_supervisor_session(env, attachment_root):
+    async with env.sessions() as db:
+        with pytest.raises(ValueError, match="^Supervisor session not found$"):
+            await agent_bridge_attachment_service.create_attachment(
+                db, target="supervisor-session:999", supervisor_session_id=999, content=PNG_BYTES,
+            )
+    assert not attachment_root.exists()
+
+
 async def test_restart_has_separate_attachments_and_daily_limit(env, terminal_client, attachment_root, monkeypatch):
     client, _ = terminal_client
     identity = headers(env)
     monkeypatch.setattr(settings, "bridge_attachment_max_per_session_per_day", 1)
     item = upload(client, identity).json()
-    assert upload(client, identity).status_code == 400
+    quota = upload(client, identity)
+    assert quota.status_code == 400
+    assert quota.json() == {"detail": "Daily attachment limit reached for this session"}
     async with env.sessions() as db:
         old = await db.get(SupervisorSession, 1)
         old.ended_at = old.created_at
@@ -96,9 +195,17 @@ async def test_restart_has_separate_attachments_and_daily_limit(env, terminal_cl
         await db.commit()
     new_path = f"{PATH}/2/attachments"
     assert client.get(new_path, headers=identity).json() == {"attachments": []}
-    assert client.delete(f"{new_path}/{item['id']}", headers=identity).status_code == 404
+    for refusal in (
+        client.delete(f"{new_path}/{item['id']}", headers=identity),
+        client.post(f"{new_path}/{item['id']}/paste", headers=identity, json={}),
+    ):
+        assert refusal.status_code == 404
+        assert refusal.json() == {"detail": "supervisor_attachment_missing"}
+    assert await current_writers(env) == []
     assert upload(client, identity, new_path).status_code == 200
-    assert upload(client, identity, new_path).status_code == 400
+    new_quota = upload(client, identity, new_path)
+    assert new_quota.status_code == 400
+    assert new_quota.json() == quota.json()
     assert client.get(ATTACHMENTS, headers=identity).json() == {"attachments": [item]}
 
 
@@ -150,17 +257,11 @@ async def test_sqlite_upgrade_preserves_legacy_attachment(env):
 
 
 @pytest.mark.parametrize("emergency", [False, True])
-async def test_paste_is_literal_and_releases_writer(env, terminal_client, attachment_root, monkeypatch, layout, emergency):
+async def test_paste_is_literal_and_releases_writer(env, terminal_client, attachment_root, bound_pane, emergency):
     client, _ = terminal_client
     identity = {"X-Synth-City-Operator-Token": env.signin.operator_token} if emergency else headers(env)
     item = upload(client, identity).json()
-    async with env.sessions() as db:
-        record = await db.get(SupervisorSession, 1)
-        record.pane_id, record.pane_pid, record.boot_id = "%4", 42, FakeProbe.boot
-        await db.commit()
-    transport = FakeTmux()
-    hub = pane_hub.PaneHub(record, layout, session_factory=env.sessions, tmux=transport, probe=FakeProbe())
-    monkeypatch.setattr(pane_hub, "get_pane_hub", lambda _: hub)
+    transport = bound_pane.transport
     marker = "fixture \x1b; #{literal}"
     path = f"{ATTACHMENTS}/{item['id']}/paste"
     response = client.post(path, headers=identity, json={"prefix": marker + " ", "submit": True})
@@ -178,6 +279,55 @@ async def test_paste_is_literal_and_releases_writer(env, terminal_client, attach
     assert [(row.holder_kind, row.release_reason) for row in reservations] == [("paste", "done")]
 
 
+async def test_invalid_paste_prompt_does_not_acquire_writer(env, terminal_client, attachment_root):
+    client, hub = terminal_client
+    identity = headers(env)
+    item = upload(client, identity).json()
+    path = f"{ATTACHMENTS}/{item['id']}/paste"
+    response = client.post(path, headers=identity, json={"prefix": "x" * 4000})
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Attachment prompt is too long"}
+    assert hub.writes == []
+    async with env.sessions() as db:
+        assert (await db.scalars(select(SupervisorWriterReservation))).all() == []
+
+
+@pytest.mark.parametrize(("pane_state", "detail", "release_reason"), [
+    ("copy_mode", "pane_busy", "done"),
+    ("gone", "supervisor_pane_gone", "session_ended"),
+])
+async def test_paste_pane_refusal_releases_writer(
+    env, terminal_client, attachment_root, bound_pane, pane_state, detail, release_reason,
+):
+    client, _ = terminal_client
+    identity = headers(env)
+    item = upload(client, identity).json()
+    transport = bound_pane.transport
+    if pane_state == "copy_mode":
+        transport.pane = replace(transport.pane, pane_in_mode=1)
+    else:
+        bound_pane.probe.start = "different-start"
+    response = client.post(f"{ATTACHMENTS}/{item['id']}/paste", headers=identity, json={"submit": True})
+    assert response.status_code == 409
+    assert response.json() == {"detail": detail}
+    assert all(data is None for _, data in transport.calls)
+    async with env.sessions() as db:
+        reservations = (await db.scalars(select(SupervisorWriterReservation))).all()
+    assert [(row.holder_kind, row.release_reason) for row in reservations] == [("paste", release_reason)]
+
+
+@pytest.mark.parametrize(("requested_session", "purpose"), [(2, "type"), (1, "watch")])
+async def test_paste_connection_checks_scope_and_purpose_before_holding(env, monkeypatch, requested_session, purpose):
+    principal = TicketPrincipal(OWNER, env.session_ids[OWNER], False)
+    connection_id = "a" * 64
+    connection = SimpleNamespace(session=SimpleNamespace(id=1), principal=principal, purpose=purpose, hold=AsyncMock())
+    monkeypatch.setitem(routes._terminal_connections, connection_id, connection)
+    with pytest.raises(writer.WriterLost):
+        async with routes._paste_reservation(requested_session, principal, connection_id):
+            pytest.fail("A connection with the wrong session or purpose became a writer")
+    connection.hold.assert_not_awaited()
+
+
 async def test_paste_requires_the_callers_live_connection(env, terminal_client, attachment_root):
     client, hub = terminal_client
     identity = headers(env)
@@ -192,6 +342,10 @@ async def test_paste_requires_the_callers_live_connection(env, terminal_client, 
         await db.commit()
     with connect(client, first["token"], "type") as socket:
         socket.receive_bytes()
+        read_only = client.post(path, headers=identity, json={"connection_id": first["connection_id"]})
+        assert read_only.status_code == 409
+        assert read_only.json() == {"detail": "supervisor_writer_busy"}
+        assert await current_writers(env) == []
         assert mode(socket, False) == {"type": "mode", "readOnly": False}
         [before] = await current_writers(env)
         for caller, payload in (
@@ -209,7 +363,9 @@ async def test_paste_requires_the_callers_live_connection(env, terminal_client, 
         [after] = await current_writers(env)
         assert (after.id, after.holder_ref) == (before.id, first["connection_id"])
     assert await current_writers(env) == []
-    assert client.post(path, headers=identity, json={"connection_id": first["connection_id"]}).status_code == 409
+    closed = client.post(path, headers=identity, json={"connection_id": first["connection_id"]})
+    assert closed.status_code == 409
+    assert closed.json() == {"detail": "supervisor_writer_busy"}
 
 
 async def test_agent_identities_cannot_paste(env, terminal_client, attachment_root, monkeypatch):
@@ -233,39 +389,53 @@ async def test_agent_identities_cannot_paste(env, terminal_client, attachment_ro
         await db.commit()
     monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)
     path = f"{ATTACHMENTS}/{item['id']}/paste"
-    for identity, status in (
-        ({"x-synth-city-session-token": mail_token}, 403),
-        ({"Authorization": f"Bearer {actor_token}"}, 401),
-        (headers(env, BOTH), 403),
+    for identity, status, code in (
+        ({"x-synth-city-session-token": mail_token}, 403, "director_action_not_via_mail"),
+        ({"Authorization": f"Bearer {actor_token}"}, 401, "signin_required"),
+        (headers(env, BOTH), 403, "supervisor_session_not_owner"),
     ):
-        assert client.post(path, headers=identity, json={}).status_code == status
+        response = client.post(path, headers=identity, json={})
+        assert response.status_code == status
+        detail = response.json()["detail"]
+        assert (detail["code"] if isinstance(detail, dict) else detail) == code
     assert hub.writes == []
     assert await current_writers(env) == []
 
 
-async def test_paste_rechecks_signin_before_using_buffer(env, terminal_client, attachment_root, monkeypatch, layout):
+async def test_paste_rechecks_signin_before_using_buffer(env, terminal_client, attachment_root, bound_pane, monkeypatch):
     client, _ = terminal_client
     identity = headers(env)
     item = upload(client, identity).json()
-    async with env.sessions() as db:
-        record = await db.get(SupervisorSession, 1)
-        record.pane_id, record.pane_pid, record.boot_id = "%4", 42, FakeProbe.boot
-        await db.commit()
-
-    class RevokingTransport(FakeTmux):
-        async def run(self, *args, stdin=None):
-            if args[0] == "load-buffer":
-                async with env.sessions() as db:
-                    signed_in = await db.get(UserSession, env.session_ids[OWNER])
-                    signed_in.revoked_at = datetime.utcnow()
-                    await db.commit()
-            return await super().run(*args, stdin=stdin)
-
-    transport = RevokingTransport()
-    hub = pane_hub.PaneHub(record, layout, session_factory=env.sessions, tmux=transport, probe=FakeProbe())
-    monkeypatch.setattr(pane_hub, "get_pane_hub", lambda _: hub)
+    transport = bound_pane.transport
+    revoke_signin_after_buffer_load(env, transport, monkeypatch)
     path = f"{ATTACHMENTS}/{item['id']}/paste"
-    assert client.post(path, headers=identity, json={"submit": True}).status_code == 409
+    response = client.post(path, headers=identity, json={"submit": True})
+    assert response.status_code == 409
+    assert response.json() == {"detail": "supervisor_writer_busy"}
+    assert any(argv[0] == "delete-buffer" for argv, _ in transport.calls)
+    assert all("paste-buffer" not in arg and "send-keys" not in arg for argv, _ in transport.calls for arg in argv)
+    assert await current_writers(env) == []
+
+
+async def test_paste_rechecks_own_connection_before_using_buffer(
+    env, terminal_client, attachment_root, bound_pane, monkeypatch,
+):
+    client, terminal = terminal_client
+    identity = headers(env)
+    item = upload(client, identity).json()
+    transport = bound_pane.transport
+    revoke_signin_after_buffer_load(env, transport, monkeypatch)
+    monkeypatch.setattr(terminal, "paste_text", bound_pane.hub.paste_text)
+    monkeypatch.setattr(pane_hub, "get_pane_hub", lambda _: terminal)
+    ticket = client.get(f"{PATH}/1/terminal-ticket", params={"purpose": "type"}, headers=identity).json()
+    with connect(client, ticket["token"], "type") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        response = client.post(f"{ATTACHMENTS}/{item['id']}/paste", headers=identity,
+                               json={"connection_id": ticket["connection_id"], "submit": True})
+        assert response.status_code == 409
+        assert response.json() == {"detail": "supervisor_writer_busy"}
+    assert any(argv[0] == "load-buffer" for argv, _ in transport.calls)
     assert any(argv[0] == "delete-buffer" for argv, _ in transport.calls)
     assert all("paste-buffer" not in arg and "send-keys" not in arg for argv, _ in transport.calls for arg in argv)
     assert await current_writers(env) == []

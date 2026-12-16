@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import database
 from app.api.v1.agent_bridge.router import _is_same_origin
 from app.api.v1.deps import route_principal
-from app.api.v1.read_authority import _authenticate_read, read_identity
+from app.api.v1.read_authority import ReadIdentity, _authenticate_read, read_identity
 from app.config import settings
 from app.database import get_db
 from app.models.database import SupervisorSession, SupervisorWriterReservation
@@ -164,7 +164,7 @@ async def restart(
 
 
 async def _attachment_session(
-    db: AsyncSession, session_id: int, identity: Principal | str | None,
+    db: AsyncSession, session_id: int, identity: ReadIdentity | None,
 ) -> tuple[SupervisorSession, TicketPrincipal]:
     require_signin()
     if identity != "emergency_key" and (
@@ -175,6 +175,7 @@ async def _attachment_session(
     if session is None:
         raise HTTPException(403, detail="supervisor_session_not_owner")
     principal = await user_ticket_principal(db, identity)
+    # Attachment access depends on ownership even if terminal typing roles expand.
     if not principal.emergency_key and (
         principal.user_id != session.owner_user_id or await supervisor_terminal_role(db, principal, session) != "type"
     ):
@@ -333,15 +334,17 @@ class _TerminalConnection:
             await self.revoke("access_ended")
         return not self.ended.done()
 
-    async def hold(self) -> bool:
+    async def hold(self) -> SupervisorWriterReservation | None:
         reservation = self.reservation
         if reservation is None or not await self.check_access():
-            return False
+            return None
         async with database.AsyncSessionLocal() as db:
             live = await writer.hold(db, reservation.id, holder_ref=self.id, now=datetime.utcnow())
         if not live:
             self.writer_lost()
-        return live and not self.ended.done() and self.reservation is reservation
+        if live and not self.ended.done() and self.reservation is reservation:
+            return reservation
+        return None
 
     async def set_mode(self, read_only: bool) -> None:
         if read_only:
@@ -492,9 +495,9 @@ async def _paste_reservation(
     if connection_id is not None:
         connection = _terminal_connections.get(connection_id)
         if (connection is None or connection.session.id != session_id or connection.principal != principal
-                or connection.purpose != "type" or not await connection.hold()):
+                or connection.purpose != "type"):
             raise writer.WriterLost()
-        reservation = connection.reservation
+        reservation = await connection.hold()
         if reservation is None:
             raise writer.WriterLost()
         yield reservation, connection
