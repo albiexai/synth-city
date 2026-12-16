@@ -85,11 +85,18 @@ def _unreachable_result(message: str) -> dict:
     }
 
 
+_PROGRESS_CONTEXT_REASONS = frozenset({
+    "no_context", "nonce_changed", "owner_changed", "revision_changed",
+    "generation_changed", "status_changed", "terminal_mismatch",
+})
+
+
 def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
     response = exc.response
     message = response.text
     block_code = None
     detail_code = None
+    reason = None
     try:
         body = response.json()
         detail = body.get("detail") if isinstance(body, dict) else body
@@ -97,6 +104,8 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
             message = detail
             if detail.replace("_", "").isalnum():
                 detail_code = detail
+            if detail == "progress_context_unavailable" and response.status_code == 409 and isinstance(body, dict):
+                reason = body.get("reason")
         elif isinstance(detail, dict):
             message = str(detail.get("message") or detail)
             block_code = detail.get("block_code")
@@ -112,6 +121,8 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
     }
     if block_code:
         error["block_code"] = block_code
+    if isinstance(reason, str) and reason in _PROGRESS_CONTEXT_REASONS:
+        error["reason"] = reason
     if detail_code in {"campaign_summary_path_unknown", "campaign_summary_figure_unknown",
                        "campaign_summary_figure_mismatch"} and isinstance(detail, dict):
         error["figures"] = detail.get("figures", [])
@@ -1454,6 +1465,8 @@ def synth_city_prepare_work_remaining_summary(
     Publish after a safe checkpoint and refresh after source, scope or phase changes.
     Reports grant no approval and do not satisfy review, CI or milestone gates.
     Do not include private values, raw output, prompts or an inferred percentage.
+    A progress_context_unavailable error can include a reason. The status_changed
+    reason is retryable after the server's one automatic retry.
     """
     identity = _ensure_registered()
     if not identity.get("ok"):
@@ -1463,7 +1476,7 @@ def synth_city_prepare_work_remaining_summary(
         return result
     context = result["data"].get("remaining_work_context")
     if context is None:
-        return {"ok": False, "error": {"code": "progress_context_unavailable"},
+        return {"ok": False, "error": {"code": "progress_context_unavailable", "reason": "no_context"},
                 "suggestion": "Reconcile the current item and its published checkpoint first."}
     try:
         from datetime import datetime, timezone

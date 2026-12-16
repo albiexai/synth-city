@@ -22,6 +22,7 @@ import { RetrospectivesList } from './features/factory/RetrospectivesList'
 import { CampaignPage } from './features/factory/pages/CampaignPage'
 import { CampaignCIPage } from './features/factory/pages/CampaignCIPage'
 import { InstallationPage } from './features/installation/InstallationPage'
+import { SupervisorPage } from './features/supervisor/SupervisorPage'
 import { NotFoundPage } from './components/shared/NotFoundPage'
 import { SignInPage } from './features/auth/SignInPage'
 import { AuthCallbackPage } from './features/auth/AuthCallbackPage'
@@ -60,6 +61,7 @@ function App() {
                   <Route path="audit" element={<AuditMetricsPage />} />
                 </Route>
                 <Route path="installation" element={<InstallationPage />} />
+                <Route path="supervisor" element={<SupervisorPage />} />
                 <Route path="users" element={<UsersPage />} />
                 <Route path="work/:workItemId" element={<WorkDetailPage />} />
                 <Route path="repositories" element={<RepositoriesPage />} />

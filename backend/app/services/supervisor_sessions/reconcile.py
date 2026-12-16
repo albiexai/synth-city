@@ -13,10 +13,11 @@ from app.services import factory_audit_service as audit
 from app.services.agent_activity_service import _new_codex_rollout, recognize_native_input_wait
 from app.services.agent_bridge import spawn
 from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+from app.services.installation.layout import load_layout
 from app.services.operations_health_service import operations_health_service
 from app.services.team_directors_service import serialize_policy_write
 
-from . import service
+from . import pane_hub, service
 from .tmux import PaneProbe
 
 
@@ -133,6 +134,7 @@ async def reconcile_all(
     await db.commit()
     actor = audit.derive_actor(actor_kind="system")
     for session_id in ids:
+        status = None
         await serialize_policy_write(db)
         record = await db.get(SupervisorSession, session_id, populate_existing=True)
         if record is not None and record.ended_at is None and record.state in active:
@@ -143,12 +145,33 @@ async def reconcile_all(
             if status is not None:
                 counts[status] += 1
         await db.commit()
+        if status in {"lost", "stopped"}:
+            try:
+                await pane_hub.close_lost_hub(session_id)
+            except OSError as exc:
+                logger.warning("Supervisor pane hub cleanup failed (%s)", type(exc).__name__)
     return counts
 
 
 @asynccontextmanager
 async def reconcile_supervisor_sessions(session_factory):
     probe = PaneProbe()
+
+    try:
+        result = load_layout()
+        if not result.errors:
+            async with session_factory() as db:
+                running = (await db.scalars(select(SupervisorSession).where(
+                    SupervisorSession.state == "running", SupervisorSession.ended_at.is_(None),
+                ))).all()
+                await db.commit()
+            if running:
+                panes = await asyncio.to_thread(probe.panes)
+                running = [record for record in running if (record.pane_id, record.pane_pid)
+                           in panes.get(service.session_name(record), ())]
+            await pane_hub.cleanup_startup(result.layout, running, probe=probe)
+    except Exception as exc:
+        logger.warning("Supervisor pane stream startup cleanup failed (%s)", type(exc).__name__)
 
     async def tick() -> None:
         try:

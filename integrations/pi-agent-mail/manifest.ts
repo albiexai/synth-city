@@ -1065,7 +1065,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_prepare_work_remaining_summary",
-    "description": "Leader-only: prepare three short public lines for the main GitHub issue and PR.\n\n    This tool does not publish to GitHub. Use existing authorized GitHub access.\n    State what remains and who acts next. An effort range covers active work only;\n    name its scope and confidence. Omit both bounds when the estimate is unknown.\n    Publish after a safe checkpoint and refresh after source, scope or phase changes.\n    Reports grant no approval and do not satisfy review, CI or milestone gates.\n    Do not include private values, raw output, prompts or an inferred percentage.\n    ",
+    "description": "Leader-only: prepare three short public lines for the main GitHub issue and PR.\n\n    This tool does not publish to GitHub. Use existing authorized GitHub access.\n    State what remains and who acts next. An effort range covers active work only;\n    name its scope and confidence. Omit both bounds when the estimate is unknown.\n    Publish after a safe checkpoint and refresh after source, scope or phase changes.\n    Reports grant no approval and do not satisfy review, CI or milestone gates.\n    Do not include private values, raw output, prompts or an inferred percentage.\n    A progress_context_unavailable error can include a reason. The status_changed\n    reason is retryable after the server's one automatic retry.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
