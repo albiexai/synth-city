@@ -46,6 +46,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/supervisor-sessions"): Authority("any_user"),
     ("POST", "/supervisor-sessions/{session_id}/stop"): Authority("any_user"),
     ("POST", "/supervisor-sessions/{session_id}/restart"): Authority("any_user"),
+    ("WEBSOCKET", "/supervisor-sessions/{session_id}/terminal"): Authority("any_user", inline=True),
 
     # user sessions
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),

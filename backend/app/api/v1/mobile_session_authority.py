@@ -1,5 +1,6 @@
 """Apply mobile HTTP restrictions before request validation and route authority."""
 
+import re
 from contextlib import asynccontextmanager, nullcontext
 
 from starlette._utils import get_route_path
@@ -14,6 +15,7 @@ from app.services.user_sessions import USER_SESSION_HEADER, resolve_mobile_sessi
 MOBILE_WRITE_EXEMPTIONS = frozenset({("POST", "/auth/sign-out")})
 _READ_METHODS = frozenset({"GET", "HEAD"})
 _TICKET_PATHS = frozenset({"/agent-bridge/token", "/cc-bridge/token"})
+_SUPERVISOR_TICKET = re.compile(r"/supervisor-sessions/[^/]+/terminal-ticket")
 
 
 async def _has_current_mobile_session(scope: Scope, token: str) -> bool:
@@ -39,7 +41,10 @@ class MobileSessionAuthority:
         method = scope["method"]
         if method not in _READ_METHODS:
             return (method, relative) not in MOBILE_WRITE_EXEMPTIONS
-        return relative in _TICKET_PATHS and QueryParams(scope["query_string"]).get("purpose", "readonly") != "readonly"
+        purpose = QueryParams(scope["query_string"]).get("purpose")
+        if relative is not None and _SUPERVISOR_TICKET.fullmatch(relative):
+            return purpose not in (None, "watch")
+        return relative in _TICKET_PATHS and purpose not in (None, "readonly")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and signin_enabled():

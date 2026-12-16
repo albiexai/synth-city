@@ -23,6 +23,9 @@ from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 
 
+_SUPERVISOR_FENCE = "supervisor_pane_fenced"
+
+
 def _resolve_legacy_session(target: str) -> str | None:
     try:
         result = subprocess.run(
@@ -39,14 +42,14 @@ async def refuse_supervisor_pane(target: str) -> None:
     if signin_enabled():
         name = await asyncio.to_thread(_resolve_legacy_session, target)
         if name is None or name.startswith(SUPERVISOR_SESSION_PREFIX):
-            raise HTTPException(403, detail="supervisor_pane_fenced")
+            raise HTTPException(403, detail={"code": _SUPERVISOR_FENCE, "message": "Use the Supervisor terminal"})
 
 
 async def allow_legacy_terminal(websocket: WebSocket, target: str) -> bool:
     try:
         await refuse_supervisor_pane(target)
-    except HTTPException as error:
-        await websocket.close(code=4403, reason=error.detail)
+    except HTTPException:
+        await websocket.close(code=4403, reason=_SUPERVISOR_FENCE)
         return False
     return True
 

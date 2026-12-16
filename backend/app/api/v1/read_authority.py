@@ -265,6 +265,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
     ),
     "ticket": (
         "/agent-bridge/sessions/{target}/attachments",
+        "/supervisor-sessions/{session_id}/terminal-ticket",
     ),
 }
 
