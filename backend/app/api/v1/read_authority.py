@@ -141,6 +141,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/status",
         "/supervisor-sessions",
         "/supervisor-sessions/{session_id}",
+        "/supervisor-sessions/{session_id}/attachments",
         "/users",
     ),
     "admin": (

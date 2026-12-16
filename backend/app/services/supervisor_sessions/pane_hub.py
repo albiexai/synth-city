@@ -381,13 +381,18 @@ class PaneHub:
             if asyncio.current_task() not in self._tasks:
                 return
 
-    async def write(self, reservation: SupervisorWriterReservation, items: Iterable[InputItem]) -> None:
+    async def write(
+        self, reservation: SupervisorWriterReservation, items: Iterable[InputItem], *,
+        authorize: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         async with self._lock:
             if self._closed:
                 raise PaneGone(PANE_GONE_REASON)
 
             async def hold() -> None:
                 if reservation.supervisor_session_id != self._pane.bound.session_id:
+                    raise writer.WriterLost()
+                if authorize is not None and not await authorize():
                     raise writer.WriterLost()
                 async with self._session_factory() as db:
                     if not await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow()):
@@ -409,11 +414,14 @@ class PaneHub:
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
                 raise PaneGone(PANE_GONE_REASON) from None
 
-    async def paste_text(self, reservation: SupervisorWriterReservation, text: str, *, submit: bool) -> None:
+    async def paste_text(
+        self, reservation: SupervisorWriterReservation, text: str, *, submit: bool,
+        authorize: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         items: list[InputItem] = [("text", text)]
         if submit:
             items.append(("key", "Enter"))
-        await self.write(reservation, items)
+        await self.write(reservation, items, authorize=authorize)
 
     async def _close_locked(self, code: int, reason: str, *, release_writer: bool) -> None:
         if self._closed:

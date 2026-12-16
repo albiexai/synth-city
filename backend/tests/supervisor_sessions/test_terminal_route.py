@@ -48,6 +48,12 @@ class FixtureHub:
         self.writes.extend(items)
         self.watchers[reservation.holder_ref].offer({"type": "fixture_written"})
 
+    async def paste_text(self, reservation, text, *, submit, authorize):
+        assert await authorize()
+        self.writes.append(("text", text))
+        if submit:
+            self.writes.append(("key", "Enter"))
+
 
 @pytest_asyncio.fixture
 async def terminal_client(env, mobile_config, monkeypatch):

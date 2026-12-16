@@ -1,13 +1,16 @@
 """Owner lifecycle, status and confined terminal for managed Supervisor sessions."""
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
+from hashlib import sha256
 from typing import Literal
 from uuid import uuid4
 
 from anyio import CancelScope, move_on_after
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,10 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import database
 from app.api.v1.agent_bridge.router import _is_same_origin
 from app.api.v1.deps import route_principal
-from app.api.v1.read_authority import _authenticate_read, read_identity
+from app.api.v1.read_authority import ReadIdentity, _authenticate_read, read_identity
+from app.config import settings
 from app.database import get_db
 from app.models.database import SupervisorSession, SupervisorWriterReservation
+from app.models.schemas import (
+    BridgeAttachmentDeleteResponse, BridgeAttachmentListResponse, BridgeAttachmentPasteResponse, BridgeAttachmentResponse,
+)
 from app.services import access_revocation, factory_audit_service as audit
+from app.services.agent_bridge.attachments import AttachmentNotFound, agent_bridge_attachment_service as attachments
 from app.services.agent_bridge.terminal_access import user_ticket_principal
 from app.services.bridge_terminal_tokens import (
     TERMINAL_PROTOCOL_PREFIX, SupervisorTerminalPurpose, TerminalTokenStore, TicketPrincipal, token_from_protocol_header,
@@ -28,6 +36,7 @@ from app.services.principal import Principal
 from app.services.supervisor_sessions import pane_hub, service, writer
 from app.services.supervisor_sessions.pane_input import InputBatch, InputItem
 from app.services.supervisor_sessions.terminal_authority import supervisor_terminal_role, visible_roles
+from app.services.team_directors_service import serialize_policy_write
 
 
 def require_signin() -> None:
@@ -81,6 +90,15 @@ class SupervisorSessionDetail(SupervisorSessionRead):
         if session.state == "running" and session.waiting_input_reason and session.waiting_input_since:
             detail.waiting_input = SupervisorInputWait(reason=session.waiting_input_reason, since=session.waiting_input_since)
         return detail
+
+
+class SupervisorAttachmentPaste(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    submit: bool = False
+    prefix: str = Field(default="", max_length=4000)
+    suffix: str = Field(default="", max_length=4000)
+    connection_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 @router.post("", response_model=SupervisorSessionView, status_code=201)
@@ -145,6 +163,81 @@ async def restart(
         raise HTTPException(exc.status, detail=exc.code) from exc
 
 
+async def _attachment_session(
+    db: AsyncSession, session_id: int, identity: ReadIdentity | None,
+) -> tuple[SupervisorSession, TicketPrincipal]:
+    require_signin()
+    if identity != "emergency_key" and (
+        not isinstance(identity, Principal) or identity.credential not in {"session", "emergency_key"}
+    ):
+        raise HTTPException(403, detail="supervisor_session_not_owner")
+    session = await db.get(SupervisorSession, session_id)
+    if session is None:
+        raise HTTPException(403, detail="supervisor_session_not_owner")
+    principal = await user_ticket_principal(db, identity)
+    # Attachment access depends on ownership even if terminal typing roles expand.
+    if not principal.emergency_key and (
+        principal.user_id != session.owner_user_id or await supervisor_terminal_role(db, principal, session) != "type"
+    ):
+        raise HTTPException(403, detail="supervisor_session_not_owner")
+    return session, principal
+
+
+def _attachment_target(session_id: int) -> str:
+    return f"supervisor-session:{session_id}"
+
+
+@router.post("/{session_id}/attachments", response_model=BridgeAttachmentResponse)
+async def upload_attachment(
+    session_id: int, request: Request, file: UploadFile = File(...),
+    template: str | None = Form(default=None), prompt: str | None = Form(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    require_signin()
+    identity = route_principal(request)
+    content = await file.read(settings.bridge_attachment_max_bytes + 1)
+    # Serialize the quota decision and creation with other policy writes.
+    await db.commit()
+    await serialize_policy_write(db)
+    _, principal = await _attachment_session(db, session_id, identity)
+    try:
+        return await attachments.create_attachment(
+            db, target=_attachment_target(session_id), supervisor_session_id=session_id,
+            content=content, original_filename=file.filename, template=template, prompt=prompt,
+            created_by="emergency_key" if principal.emergency_key else f"user:{principal.user_id}",
+        )
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@router.get("/{session_id}/attachments", response_model=BridgeAttachmentListResponse)
+async def list_attachments(session_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    await _attachment_session(db, session_id, read_identity(request))
+    return BridgeAttachmentListResponse(attachments=await attachments.list_attachments(
+        db, target=_attachment_target(session_id), supervisor_session_id=session_id,
+    ))
+
+
+@router.delete("/{session_id}/attachments/{attachment_id}", response_model=BridgeAttachmentDeleteResponse)
+async def delete_attachment(session_id: int, attachment_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    require_signin()
+    identity = route_principal(request)
+    await db.commit()
+    await serialize_policy_write(db)
+    await _attachment_session(db, session_id, identity)
+    try:
+        return await attachments.delete_attachment(
+            db, target=_attachment_target(session_id), attachment_id=attachment_id, supervisor_session_id=session_id,
+        )
+    except AttachmentNotFound as exc:
+        raise HTTPException(404, detail="supervisor_attachment_missing") from exc
+
+
+def _connection_ref(token: str) -> str:
+    # Keep the reference distinct from both the ticket and its storage digest.
+    return sha256(f"supervisor-connection:{token}".encode()).hexdigest()
+
+
 @router.get("/{session_id}/terminal-ticket")
 async def terminal_ticket(
     session_id: int, request: Request, response: Response, purpose: Literal["watch", "type"] = "watch",
@@ -162,9 +255,12 @@ async def terminal_ticket(
     if role is None or (purpose == "type" and role != "type"):
         raise HTTPException(403, detail="supervisor_terminal_not_allowed")
     response.headers["Cache-Control"] = "no-store"
-    return {"token": _terminal_tickets.issue(
+    token = _terminal_tickets.issue(
         session.pane_id, _terminal_purposes[purpose], principal=principal, supervisor_session_id=session.id,
-    )}
+    )
+    if purpose == "type":
+        return {"token": token, "connection_id": _connection_ref(token)}
+    return {"token": token}
 
 
 async def _close_terminal(websocket: WebSocket, code: int, reason: str) -> None:
@@ -179,12 +275,13 @@ async def _close_terminal(websocket: WebSocket, code: int, reason: str) -> None:
 class _TerminalConnection:
     def __init__(
         self, socket: WebSocket, session: SupervisorSession, principal: TicketPrincipal, purpose: writer.TerminalMode,
+        connection_id: str,
     ) -> None:
         self.socket = socket
         self.session = session
         self.principal = principal
         self.purpose = purpose
-        self.id = uuid4().hex
+        self.id = connection_id
         self.actor = audit.derive_actor(actor_kind="operator")
         self.ended: asyncio.Future[tuple[int, str]] = asyncio.get_running_loop().create_future()
         self.peer_closed = False
@@ -237,15 +334,17 @@ class _TerminalConnection:
             await self.revoke("access_ended")
         return not self.ended.done()
 
-    async def hold(self) -> bool:
+    async def hold(self) -> SupervisorWriterReservation | None:
         reservation = self.reservation
         if reservation is None or not await self.check_access():
-            return False
+            return None
         async with database.AsyncSessionLocal() as db:
             live = await writer.hold(db, reservation.id, holder_ref=self.id, now=datetime.utcnow())
         if not live:
             self.writer_lost()
-        return live and not self.ended.done() and self.reservation is reservation
+        if live and not self.ended.done() and self.reservation is reservation:
+            return reservation
+        return None
 
     async def set_mode(self, read_only: bool) -> None:
         if read_only:
@@ -263,10 +362,7 @@ class _TerminalConnection:
                 return
             self.reservation = acquired.reservation
             self.heartbeat_at = asyncio.get_running_loop().time() + writer.WRITER_HEARTBEAT_SECONDS
-            for holder in acquired.displaced:
-                other = _terminal_connections.get(holder)
-                if other is not None:
-                    other.writer_lost()
+            _notify_displaced(acquired.displaced)
             # A second acquisition can displace this writer while the first commit returns.
             if not await self.hold():
                 return
@@ -385,6 +481,87 @@ class _TerminalConnection:
                         await _close_terminal(self.socket, code, reason)
 
 
+def _notify_displaced(holders: tuple[str, ...]) -> None:
+    for holder in holders:
+        connection = _terminal_connections.get(holder)
+        if connection is not None:
+            connection.writer_lost()
+
+
+@asynccontextmanager
+async def _paste_reservation(
+    session_id: int, principal: TicketPrincipal, connection_id: str | None,
+) -> AsyncIterator[tuple[SupervisorWriterReservation, _TerminalConnection | None]]:
+    if connection_id is not None:
+        connection = _terminal_connections.get(connection_id)
+        if (connection is None or connection.session.id != session_id or connection.principal != principal
+                or connection.purpose != "type"):
+            raise writer.WriterLost()
+        reservation = await connection.hold()
+        if reservation is None:
+            raise writer.WriterLost()
+        yield reservation, connection
+        return
+
+    actor = audit.derive_actor(actor_kind="operator")
+    holder_ref = uuid4().hex
+    async with database.AsyncSessionLocal() as db:
+        with CancelScope(shield=True):
+            acquired = await writer.acquire(
+                db, session_id=session_id, holder_kind="paste", holder_ref=holder_ref, user_id=principal.user_id,
+                now=datetime.utcnow(), actor=actor,
+            )
+        try:
+            _notify_displaced(acquired.displaced)
+            yield acquired.reservation, None
+        finally:
+            with CancelScope(shield=True):
+                await writer.release(
+                    db, acquired.reservation.id, holder_ref=holder_ref, reason="done", now=datetime.utcnow(), actor=actor,
+                )
+
+
+@router.post("/{session_id}/attachments/{attachment_id}/paste", response_model=BridgeAttachmentPasteResponse)
+async def paste_attachment(
+    session_id: int, attachment_id: int, payload: SupervisorAttachmentPaste, request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    session, principal = await _attachment_session(db, session_id, route_principal(request))
+    target = _attachment_target(session_id)
+    try:
+        prompt = await attachments.attachment_prompt(
+            db, target=target, attachment_id=attachment_id, supervisor_session_id=session_id,
+            prefix=payload.prefix, suffix=payload.suffix,
+        )
+    except AttachmentNotFound as exc:
+        raise HTTPException(404, detail="supervisor_attachment_missing") from exc
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    # The writer uses its own transaction. Release any session touch before acquiring it.
+    await db.commit()
+    try:
+        async with _paste_reservation(session_id, principal, payload.connection_id) as (reservation, connection):
+            async def authorize() -> bool:
+                if connection is not None:
+                    return await connection.check_access() and connection.reservation is reservation
+                async with database.AsyncSessionLocal() as auth_db:
+                    return await access_revocation.still_allowed(
+                        auth_db, principal, supervisor_session_id=session_id, target=session.pane_id,
+                        pane_pid=session.pane_pid, pane_proc_start=session.pane_proc_start, interactive=True,
+                        require_recorded_start=True,
+                    )
+
+            hub = pane_hub.get_pane_hub(session)
+            await hub.paste_text(reservation, prompt, submit=payload.submit, authorize=authorize)
+    except (writer.WriterBusy, writer.WriterLost) as exc:
+        raise HTTPException(409, detail=writer.WriterBusy.code) from exc
+    except pane_hub.PaneBusy as exc:
+        raise HTTPException(409, detail="pane_busy") from exc
+    except OSError as exc:
+        raise HTTPException(409, detail=pane_hub.PANE_GONE_REASON) from exc
+    return BridgeAttachmentPasteResponse(pasted=True, submitted=payload.submit, target=target)
+
+
 @router.websocket("/{session_id}/terminal")
 async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"):
     origin = websocket.headers.get("origin", "")
@@ -403,7 +580,9 @@ async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"
             db, principal, supervisor_session_id=session_id, target=session.pane_id, pane_pid=session.pane_pid,
             pane_proc_start=session.pane_proc_start, interactive=purpose == "type", require_recorded_start=True,
         ):
-            connection = _TerminalConnection(websocket, session, principal, "type" if purpose == "type" else "watch")
+            connection = _TerminalConnection(
+                websocket, session, principal, "type" if purpose == "type" else "watch", _connection_ref(token),
+            )
         else:
             connection = None
     if connection is None:
