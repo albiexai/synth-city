@@ -1089,38 +1089,31 @@ async def set_session_wake_participation(
 @router.post("/members/{member_id}/queue-inbox-check")
 async def queue_inbox_check(
     member_id: int,
+    request: Request,
     body: MailWakeRequest = Body(default_factory=MailWakeRequest),
-    x_synth_city_session_token: str | None = Header(default=None),
     x_synth_city_operator_token: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
-    actor_type = "anonymous"
+    # The table guard admits the member's own Mail session, a Director of the member's team, or the key (#2262).
+    identity = route_authority_identity(request)
     actor_session_id = None
-    source = "manual_anonymous"
+    if isinstance(identity, MailAgentSession):
+        actor_type, source = "session", "manual_session"
+        actor_session_id = identity.id
+    elif isinstance(identity, Principal) and identity.credential == "emergency_key":
+        actor_type, source = "operator", "manual_operator"
+    elif isinstance(identity, Principal):
+        actor_type, source = "director", "manual_director"
+    else:
+        raise HTTPException(status_code=500, detail="Route authority is not configured")
     try:
-        if x_synth_city_session_token and x_synth_city_operator_token:
-            actor_type = "ambiguous"
-            source = "manual_ambiguous"
-            raise HTTPException(status_code=400, detail="wake_principal_ambiguous")
-        if x_synth_city_session_token:
-            actor_type = "session_unverified"
-            source = "manual_session"
-            session = await mail_session(x_synth_city_session_token, db)
-            if session is None:
-                raise HTTPException(status_code=401, detail="session_token_required")
-            actor_type = "session"
-            actor_session_id = session.id
-            if session.member_id != member_id:
+        if actor_type == "session":
+            if x_synth_city_operator_token is not None:
+                raise HTTPException(status_code=400, detail="wake_principal_ambiguous")
+            if identity.member_id != member_id:
                 raise HTTPException(status_code=403, detail="wake_member_forbidden")
-            if body.force:
-                raise HTTPException(status_code=403, detail="wake_force_operator_only")
-        elif x_synth_city_operator_token:
-            actor_type = "operator_unverified"
-            source = "manual_operator"
-            await require_operator(x_synth_city_operator_token)
-            actor_type = "operator"
-        else:
-            raise HTTPException(status_code=401, detail="wake_auth_required")
+        if body.force and actor_type != "operator":
+            raise HTTPException(status_code=403, detail="wake_force_operator_only")
         if body.force and not body.reason:
             raise HTTPException(status_code=400, detail="wake_force_reason_required")
         result = await agent_mail_service.queue_inbox_check(

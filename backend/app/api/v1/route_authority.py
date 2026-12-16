@@ -20,7 +20,7 @@ except ImportError:
     iter_route_contexts = iter
 
 
-TargetKind = Literal["preset", "scope", "work_item", "campaign", "design_finding", "workspace", "slot", "pane"]
+TargetKind = Literal["preset", "scope", "work_item", "campaign", "design_finding", "workspace", "slot", "pane", "member"]
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,8 @@ class Authority:
     allow_admin_without_directorship: bool = False
     allow_user_session: bool = False
     allow_mail_session: bool = False
+    # Also record a refusal by the table guard in the route's own ledger ("mail_wake": mail_wake_attempts).
+    refusal_audit: Literal["mail_wake"] | None = None
 
 
 _SETTINGS = Authority("settings")
@@ -175,7 +177,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("PATCH", "/agent-mail/sessions/{session_id}/wake-participation"): Authority(
         "admin", reason="The route identifies a Mail session, not a supported team target.",
     ),
-    ("POST", "/agent-mail/members/{member_id}/queue-inbox-check"): Authority("agent_or_team_director", inline=True),
+    ("POST", "/agent-mail/members/{member_id}/queue-inbox-check"): Authority(
+        "agent_or_team_director", (("member", "member_id"),), refusal_audit="mail_wake",
+    ),
     ("POST", "/agent-mail/agent/register"): Authority(
         "open", reason="Initial agent registration precedes credential issuance; rebind and pane checks remain in the handler.",
     ),

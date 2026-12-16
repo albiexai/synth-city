@@ -101,3 +101,13 @@ def test_route_guard_matches_table():
         assert not any(dependency.call in LEGACY_USER_GUARDS for dependency in dependencies), (key, module)
         assert not _director_action_dependencies(dependant), (key, module)
     assert pending == PENDING_SWITCH
+
+
+def test_queue_inbox_check_uses_the_table_guard_with_its_member_team():
+    """#2262: the wake route is no longer inline; the guard resolves the member's team and keeps refusals."""
+    key = ("POST", f"{settings.api_v1_prefix}/agent-mail/members/{{member_id}}/queue-inbox-check")
+    authority = ROUTE_AUTHORITY[key]
+    assert (authority.holder, authority.targets, authority.inline, authority.refusal_audit) == (
+        "agent_or_team_director", (("member", "member_id"),), False, "mail_wake",
+    )
+    assert [route for route, entry in ROUTE_AUTHORITY.items() if entry.refusal_audit] == [key]

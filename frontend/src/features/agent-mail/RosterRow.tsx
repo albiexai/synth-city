@@ -117,13 +117,12 @@ export function RosterRow({ member, onEdit, onCompose, onQueueInboxCheck, nudgin
     { label: 'Handoff', onSelect: () => onCompose('handoff', member), reason: composeReason },
   ]
   if (canQueue) {
-    const credentialReason = credential?.kind === 'session'
-      ? 'Queue inbox check is unavailable in a signed-in browser session.'
-      : credential ? null : 'A Director key is required to queue an inbox check.'
+    // #2262: a signed-in Director of the member's team may wake it, as may the key.
+    const credentialReason = credential ? null : 'A Director key is required to queue an inbox check.'
     items.push({
       label: nudging ? 'Queueing…' : 'Queue inbox check',
       onSelect: () => {
-        if (storedCredential()?.kind === 'key') onQueueInboxCheck(member)
+        if (storedCredential()) onQueueInboxCheck(member)
       },
       disabled: nudging,
       reason: credentialReason ?? permissions.whyNot('team_director', presetId),
