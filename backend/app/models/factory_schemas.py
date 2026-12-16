@@ -283,11 +283,21 @@ class OverviewResponse(FactoryEnvelope):
     reminder_attention_complete: bool = True
 
 
+class WorkNotStartedIssue(FactoryModel):
+    issue_number: PositiveId
+    title: str
+    repository: GithubIdentity
+    labels: list[str]
+    reason: Literal["scope_filtered", "design_label", "dispatch_label_missing", "waiting_for_builder", "ready"]
+    lanes: list[str] = Field(default_factory=list)
+
+
 class WorkCampaign(FactoryModel):
     id: PositiveId
     selector: str
     in_scope: int | None
     done: int
+    not_started: list[WorkNotStartedIssue] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkListResponse(FactoryEnvelope):

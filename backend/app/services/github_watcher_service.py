@@ -24,6 +24,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.models.schemas import GithubDesignReviewSettings
+from app.services.campaign_record_service import milestone_title
 from app.services.github_client import GithubClient, GithubClientResponseError, github_client
 from app.services.github_design_reference import observe_design_references
 from app.services.github_dispatch_difficulty import difficulty_from_labels, observe_issue_difficulty
@@ -203,10 +204,9 @@ async def milestone_routes(db, scope):
                                  .where(*_repository_scope(scope)))).all())
 
 
-def milestone_title(issue):
-    milestone = issue.get("milestone")
-    title = milestone.get("title") if isinstance(milestone, dict) else None
-    return title if isinstance(title, str) else None
+def matches_milestone_route(routes: dict[int, str | None], team_id: int, title: str | None) -> bool:
+    matches = {candidate for candidate, configured in routes.items() if configured and configured == title}
+    return matches == {team_id} if routes.get(team_id) else not matches
 
 
 async def _wait_issue_observations(db, scope, client, labeled):
@@ -495,8 +495,7 @@ class GithubWatcherService:
         deferrals = await _load_milestone_deferrals(db, scope, open_labeled.keys())
         for number, issue in open_labeled.items():
             title = milestone_title(issue)
-            matches = {team_id for team_id, configured in routes.items() if configured and configured == title}
-            if (matches != {scope.preset_id} if milestone else bool(matches)):
+            if not matches_milestone_route(routes, scope.preset_id, title):
                 continue
             if number in blocked:
                 continue
