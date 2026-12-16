@@ -6,6 +6,9 @@ import subprocess
 
 SUPERVISOR_SESSION_PREFIX = "synth-supervisor-"
 SUPERVISOR_SOCKET_OPTION = "--supervisor-server"
+# tmux prints this only when the socket file refuses connections: the server exited with its last
+# session and left the file behind (#2509). A missing file or any other error takes the probe path.
+_NO_SERVER = "no server running on "
 
 
 def supervisor_tmux_command() -> tuple[str, str]:
@@ -34,6 +37,8 @@ class PaneProbe:
     def panes(self) -> dict[str, list[tuple[str, int]]]:
         result = self._run("list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}")
         if result.returncode:
+            if result.stderr.startswith(_NO_SERVER):
+                return {}
             socket = self._run("--probe-socket-state")
             if socket.returncode == 0 and socket.stdout.strip() == "absent":
                 return {}

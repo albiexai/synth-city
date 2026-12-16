@@ -5,7 +5,9 @@ executed and no tmux server is started.
 """
 import importlib.machinery
 import importlib.util
+import errno
 import os
+import socket
 import stat
 import subprocess
 from pathlib import Path
@@ -384,10 +386,9 @@ def test_supervisor_selector_refuses_a_path_resolving_to_the_ordinary_socket(mon
     [
         pytest.param(stat.S_IFREG, False, 1, id="ordinary-file"),
         pytest.param(stat.S_IFSOCK, True, 1, id="foreign-owner"),
-        pytest.param(stat.S_IFSOCK, False, 0, id="owned-socket"),
     ],
 )
-def test_supervisor_socket_probe_reports_only_an_owned_socket(
+def test_supervisor_socket_probe_refuses_anything_but_an_owned_socket(
     monkeypatch, tmp_path, capsys, mode, foreign_owner, expected_code,
 ):
     module, calls = _load(monkeypatch)
@@ -405,3 +406,47 @@ def test_supervisor_socket_probe_reports_only_an_owned_socket(
     assert module.main(["--supervisor-server", "--probe-socket-state"]) == expected_code
     assert calls == []
     assert capsys.readouterr().out == ("present\n" if expected_code == 0 else "")
+
+
+def _probe_socket(monkeypatch, tmp_path):
+    module, calls = _load(monkeypatch)
+    # A short directory keeps the AF_UNIX path within its length limit.
+    supervisor = str(tmp_path / "s.sock")
+    monkeypatch.setattr(module, "LIVE_SOCKET", str(tmp_path / "ordinary.sock"))
+    monkeypatch.setattr(module, "SUPERVISOR_SOCKET", supervisor)
+    return module, calls, supervisor
+
+
+def test_supervisor_socket_probe_reports_a_listening_server_as_present(monkeypatch, tmp_path, capsys):
+    module, calls, supervisor = _probe_socket(monkeypatch, tmp_path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(supervisor)
+        server.listen(1)
+        assert module.main(["--supervisor-server", "--probe-socket-state"]) == 0
+    assert calls == []
+    assert capsys.readouterr().out == "present\n"
+
+
+def test_supervisor_socket_probe_reports_a_stale_socket_file_as_absent(monkeypatch, tmp_path, capsys):
+    """#2509: tmux exits with its last session and leaves the socket file. Nothing answers on it."""
+    module, calls, supervisor = _probe_socket(monkeypatch, tmp_path)
+    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stale.bind(supervisor)
+    stale.close()
+    assert stat.S_ISSOCK(os.stat(supervisor).st_mode)
+
+    assert module.main(["--supervisor-server", "--probe-socket-state"]) == 0
+    assert calls == []
+    assert capsys.readouterr().out == "absent\n"
+    assert os.path.exists(supervisor), "the probe never removes the socket file"
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ETIMEDOUT])
+def test_supervisor_socket_probe_fails_closed_on_any_other_connect_error(monkeypatch, tmp_path, capsys, error):
+    module, calls, supervisor = _probe_socket(monkeypatch, tmp_path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(supervisor)
+        monkeypatch.setattr(module.socketlib.socket, "connect_ex", lambda _self, _path: error)
+        assert module.main(["--supervisor-server", "--probe-socket-state"]) == 1
+    assert calls == []
+    assert capsys.readouterr().out == ""

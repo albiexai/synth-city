@@ -8,8 +8,10 @@ reaches the live server, however the socket is spelled, gets the sanitized
 environment. kill-server aimed at the live server is refused: a test
 teardown once killed every agent session that way.
 """
+import errno
 import os
 import pwd
+import socket as socketlib
 import stat
 import sys
 
@@ -150,6 +152,19 @@ def main(argv=None):
             except OSError:
                 return 1
             if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+                return 1
+            # A server that exits with its last session leaves the socket file behind (#2509).
+            # Only a refused connection proves there is no server; any other error stays unknown.
+            probe = socketlib.socket(socketlib.AF_UNIX, socketlib.SOCK_STREAM)
+            probe.setblocking(False)
+            try:
+                code = probe.connect_ex(SUPERVISOR_SOCKET)
+            finally:
+                probe.close()
+            if code in (errno.ECONNREFUSED, errno.ENOENT):
+                print("absent")
+                return 0
+            if code not in (0, errno.EAGAIN, errno.EINPROGRESS):
                 return 1
             print("present")
             return 0
