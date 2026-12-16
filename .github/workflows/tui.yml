@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'clients/synth/**'
+      - 'backend/tests/factory/fixtures/**'
       - '.github/workflows/tui.yml'
   push:
     paths:
