@@ -49,17 +49,17 @@ const Incomplete = ({ to }: { to: string }) => <Link className={anchor} to={to}>
 
 function Now({ read, teamId, slotId }: { read: TeamRead; teamId: number; slotId: number }) {
   const label = <span className="text-muted-foreground">Now:</span>
-  if (!read.data) return <span className="flex flex-wrap gap-x-1">{label}<span className="text-muted-foreground">{read.failed ? 'Queue unavailable' : 'Reading the queue…'}</span></span>
+  if (!read.data) return <span className="flex min-w-0 max-w-full flex-wrap gap-x-1">{label}<span className="text-muted-foreground">{read.failed ? 'Queue unavailable' : 'Reading the queue…'}</span></span>
   const { runningComplete } = readAnswer(read.data)
   const mine = read.data.items.filter((work) => work.category === 'active' && work.owner?.slot_id === slotId)
   const first = mine[0]
   return (
-    <span className="flex min-w-0 flex-wrap items-baseline gap-x-1">
+    <span className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1">
       {label}
       {first && (
         <>
           <Link className={anchor} to={`/work/${first.item.id}`}>#{first.item.issue_number}</Link>
-          <span className="min-w-0 truncate" title={first.item.issue_title}>{first.item.issue_title}</span>
+          <span className="min-w-0 max-w-full truncate" title={first.item.issue_title}>{first.item.issue_title}</span>
           <span className="text-muted-foreground">({STATE_WORD[first.item.dispatch_status] ?? first.item.dispatch_status})</span>
         </>
       )}
@@ -73,17 +73,17 @@ function Now({ read, teamId, slotId }: { read: TeamRead; teamId: number; slotId:
 
 function Next({ read, teamId, slotId }: { read: TeamRead; teamId: number; slotId: number }) {
   const label = <span className="text-muted-foreground">Next:</span>
-  if (!read.data) return <span className="flex flex-wrap gap-x-1">{label}<span className="text-muted-foreground">{read.failed ? 'Queue unavailable' : 'Reading the queue…'}</span></span>
+  if (!read.data) return <span className="flex min-w-0 max-w-full flex-wrap gap-x-1">{label}<span className="text-muted-foreground">{read.failed ? 'Queue unavailable' : 'Reading the queue…'}</span></span>
   if (!readAnswer(read.data).complete) {
     // The page ended before the list did: what is visible of this queue may not be its first items.
-    return <span className="flex flex-wrap gap-x-1">{label}<Incomplete to={workLink(teamId, slotId, 'queued')} /></span>
+    return <span className="flex min-w-0 max-w-full flex-wrap gap-x-1">{label}<Incomplete to={workLink(teamId, slotId, 'queued')} /></span>
   }
   const queued = read.data.items
     .filter((work) => work.category === 'queued' && work.owner?.slot_id === slotId)
     .sort(queueOrder)
   const shown = queued.slice(0, NEXT_SHOWN)
   return (
-    <span className="flex min-w-0 flex-wrap items-baseline gap-x-1">
+    <span className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1">
       {label}
       {shown.length === 0 && <span className="text-muted-foreground">Nothing queued</span>}
       {shown.map((work, index) => (
@@ -109,7 +109,7 @@ export function MemberQueue({ teamId, slotId, name, enabled }: { teamId: number;
   const idle = read.data !== null && !read.failed && readAnswer(read.data).complete &&
     !read.data.items.some((work) => (work.category === 'active' || work.category === 'queued') && work.owner?.slot_id === slotId)
   return (
-    <div role="group" aria-label={`Queue of ${name}`} className="flex flex-wrap items-baseline gap-x-4 text-xs">
+    <div role="group" aria-label={`Queue of ${name}`} className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-4 text-xs">
       {idle ? <span className="text-muted-foreground">Idle · Nothing queued</span> : (
         <>
           <Now read={read} teamId={teamId} slotId={slotId} />
