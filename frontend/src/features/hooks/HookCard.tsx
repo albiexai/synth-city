@@ -9,7 +9,7 @@ import {
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import type { Hook } from "@/types/hooks";
-import { AGENT_MODELS } from "@/types/hooks";
+import { AGENT_MODELS, HOOK_READ_ONLY_MESSAGE } from "@/types/hooks";
 import { CLICKABLE_CARD } from "@/lib/constants";
 
 interface HookCardProps {
@@ -157,26 +157,30 @@ export function HookCard({ hook, onEdit, onDelete, onViewDetail }: HookCardProps
             </div>
           )}
 
-          <div className="flex gap-2 pt-2" onClick={(e) => e.stopPropagation()}>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => onEdit(hook)}
-              className="flex-1"
-            >
-              <Pencil className="h-4 w-4 mr-2" />
-              Edit
-            </Button>
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={handleDelete}
-              className="flex-1"
-            >
-              <Trash2 className="h-4 w-4 mr-2" />
-              Delete
-            </Button>
-          </div>
+          {hook.editable === false ? (
+            <p className="text-sm text-muted-foreground">{HOOK_READ_ONLY_MESSAGE}</p>
+          ) : (
+            <div className="flex gap-2 pt-2" onClick={(e) => e.stopPropagation()}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => onEdit(hook)}
+                className="flex-1"
+              >
+                <Pencil className="h-4 w-4 mr-2" />
+                Edit
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={handleDelete}
+                className="flex-1"
+              >
+                <Trash2 className="h-4 w-4 mr-2" />
+                Delete
+              </Button>
+            </div>
+          )}
         </div>
       </CardContent>
     </Card>
