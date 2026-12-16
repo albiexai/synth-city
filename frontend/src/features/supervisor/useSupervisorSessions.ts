@@ -31,19 +31,25 @@ export function useSupervisorSessions(enabled: boolean): SupervisorSessions {
   const [error, setError] = useState<unknown>(null)
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  // Reads can finish out of order. Each one gets a number, and an answer older than one already shown is dropped, so a
+  // slow poll never puts back what a later read (for example after Stop) already replaced.
+  const started = useRef(0)
+  const shown = useRef(0)
 
   const refresh = useCallback(async () => {
+    const mine = ++started.current
     try {
       const next = await listSupervisorSessions()
       const own = groupSessions(next).own
       // The list has no waiting-for-input fact. Only the detail route of a running session has it.
       const detail = own?.state === 'running' ? await getSupervisorSession(own.id).catch(() => null) : null
-      if (!alive.current) return
+      if (!alive.current || mine < shown.current) return
+      shown.current = mine
       setRows(next)
       setWaiting(detail?.waiting_input != null)
       setError(null)
     } catch (failure) {
-      if (alive.current) setError(failure)
+      if (alive.current && mine > shown.current) { shown.current = mine; setError(failure) }
     } finally {
       if (alive.current) setLoaded(true)
     }

@@ -31,13 +31,18 @@ function useModels(provider: SupervisorProvider): { value: string; label: string
  * Launch your Supervisor: one team, one of its repositories, a harness and a model. `onSubmit` answers null when the
  * launch went through, or the fixed text of the refusal, which shows here.
  */
-export function LaunchDialog({ teams, busy, onSubmit, onClose }: {
+export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
   teams: { id: number; name: string }[]
+  /** The teams read has not answered yet. */
+  loading: boolean
   busy: boolean
   onSubmit: (request: SupervisorLaunchRequest) => Promise<ErrorText | null>
   onClose: () => void
 }) {
-  const [presetId, setPresetId] = useState<number | null>(teams[0]?.id ?? null)
+  const [chosenTeam, setChosenTeam] = useState<number | null>(null)
+  // The teams can arrive after the dialog opens or change while it is open. The team in use is the chosen one while it
+  // is still listed, and the first listed one otherwise.
+  const presetId = teams.find((team) => team.id === chosenTeam)?.id ?? teams[0]?.id ?? null
   const [scopeId, setScopeId] = useState<number | null>(null)
   const [provider, setProvider] = useState<SupervisorProvider>('claude-code')
   const [model, setModel] = useState('')
@@ -62,10 +67,10 @@ export function LaunchDialog({ teams, busy, onSubmit, onClose }: {
           <DialogTitle>Launch your Supervisor</DialogTitle>
           <DialogDescription>It runs on this factory with the harness and model you choose.</DialogDescription>
         </DialogHeader>
-        {teams.length === 0 ? <p role="status" className="text-sm text-muted-foreground">You are not a Director of any team yet, so there is nothing to launch for.</p> : (
+        {teams.length === 0 ? <p role="status" className="text-sm text-muted-foreground">{loading ? 'Reading your teams…' : 'You are not a Director of any team yet, so there is nothing to launch for.'}</p> : (
           <div className="space-y-3 text-sm font-medium">
             <label className="block">Team
-              <select className={FIELD} value={presetId ?? ''} onChange={(event) => { setPresetId(Number(event.target.value)); setScopeId(null) }}>
+              <select className={FIELD} value={presetId ?? ''} onChange={(event) => { setChosenTeam(Number(event.target.value)); setScopeId(null) }}>
                 {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
               </select>
             </label>

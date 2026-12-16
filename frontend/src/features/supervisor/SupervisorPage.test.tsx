@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { resetFactoryReads } from '@/features/factory/reads'
 import type { Permissions } from '@/features/auth/usePermissions'
 import { SUPERVISOR_ERRORS } from './errors'
+import { LaunchDialog } from './LaunchDialog'
 import { SupervisorPage } from './SupervisorPage'
 import type { SupervisorSession, SupervisorSessionDetail } from './types'
 
@@ -298,6 +299,74 @@ it('offers only the teams you direct, and says so when there is none', async () 
   expect(dialog).toHaveTextContent('You are not a Director of any team yet')
   expect(within(dialog).queryByLabelText('Team')).toBeNull()
   expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+})
+
+const LATE: [string, () => Response][] = [['the state from before the Stop', () => json([session()])], ['an error', () => json({ detail: 'late' }, 500)]]
+it.each(LATE)('keeps the newer answer when a slower earlier read finishes after a Stop with %s', async (_name, late) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const world = { rows: [session()] }
+  let reads = 0
+  let release: (answer: Response) => void = () => undefined
+  const calls = serve(world, (call) => {
+    if (call.method === 'GET' && call.path === 'supervisor-sessions' && ++reads === 2) return new Promise<Response>((done) => { release = done })
+    if (call.method === 'POST') { world.rows = [session({ state: 'stopped' })]; return json(session({ state: 'stopped' })) }
+    return undefined
+  })
+  const actor = userEvent.setup()
+  render(<MemoryRouter initialEntries={['/supervisor']}><SupervisorPage /></MemoryRouter>)
+  await screen.findByRole('button', { name: 'Stop' })
+  // The second read, the 5 s poll, starts and waits.
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+  await waitFor(() => expect(reads).toBe(2))
+
+  await actor.click(screen.getByRole('button', { name: 'Stop' }))
+  expect(await screen.findByRole('button', { name: 'Resume' })).toBeInTheDocument()
+  // The old poll now answers with the state from before the Stop.
+  await act(async () => { release(late()) })
+
+  expect(writes(calls)).toHaveLength(1)
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
+  expect(screen.getByText('Stopped')).toBeInTheDocument()
+})
+
+it('lets you launch when the dialog opens before the only team has arrived', async () => {
+  let release: (answer: Response) => void = () => undefined
+  const calls = serve({ rows: [] }, (call) => {
+    if (call.path === 'agent-teams/presets') return new Promise<Response>((done) => { release = done })
+    return call.method === 'POST' ? json(session()) : undefined
+  })
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  const dialog = await screen.findByRole('dialog')
+  expect(dialog).toHaveTextContent('Reading your teams…')
+  expect(dialog).not.toHaveTextContent('You are not a Director')
+  await act(async () => { release(json({ presets: [TEAMS[0]] })) })
+
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(writes(calls)).toHaveLength(1))
+  expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
+})
+
+it('moves to the first listed team when the chosen one leaves the list', async () => {
+  serve({ rows: [] })
+  const onSubmit = vi.fn(async () => null)
+  const props = { loading: false, busy: false, onSubmit, onClose: () => undefined }
+  const actor = userEvent.setup()
+  const { rerender } = render(<LaunchDialog teams={TEAMS} {...props} />)
+  const dialog = await screen.findByRole('dialog')
+  await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
+
+  rerender(<LaunchDialog teams={[TEAMS[0]]} {...props} />)
+
+  expect(within(dialog).getByLabelText('Team')).toHaveValue('7')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
 })
 
 it('shows no token, ticket, pane id, process id, checkout path or harness session id', async () => {

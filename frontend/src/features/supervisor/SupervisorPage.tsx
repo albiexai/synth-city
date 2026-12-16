@@ -153,7 +153,7 @@ export function SupervisorPage() {
           </ul>
         </section>
       )}
-      {dialog && <LaunchDialog teams={directed} busy={busy} onSubmit={launch} onClose={() => setDialog(false)} />}
+      {dialog && <LaunchDialog teams={directed} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(false)} />}
       <AlertDialog open={external !== null}>
         <AlertDialogContent>
           <AlertDialogHeader>
