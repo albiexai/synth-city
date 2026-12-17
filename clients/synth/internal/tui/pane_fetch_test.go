@@ -339,8 +339,8 @@ func TestEscClosesTheFocusedIssuePane(t *testing.T) {
 	m.key("tab", epoch)
 	m.key("tab", epoch) // Details, then the Issue pane
 	m.key("esc", epoch)
-	if m.panes.open[paneIssue] || !m.panes.open[paneDetails] || m.panes.focus != int(paneDetails) {
-		t.Fatal("Esc did not close the pane that had focus, or it closed Details too, or focus did not go to the previous open pane")
+	if m.panes.open[paneIssue] || !m.panes.open[paneDetails] || m.panes.focus != focusList {
+		t.Fatal("Esc did not close the pane that had focus, or it closed Details too, or focus did not go to the list")
 	}
 }
 
@@ -537,14 +537,8 @@ func TestOpeningAndClosingSweep(t *testing.T) {
 				if f := m.panes.focus; f != focusList && !m.panes.open[f] {
 					t.Fatalf("%s: focus is on a closed pane", name)
 				}
-				if focus == int(target) { // the focused pane closed: the previous open pane, or the list, gets focus
-					want := focusList
-					if len(rest) > 0 {
-						want = int(rest[0])
-					}
-					if m.panes.focus != want {
-						t.Fatalf("%s: focus is %d after closing the focused pane, want %d", name, m.panes.focus, want)
-					}
+				if focus == int(target) && (m.panes.focus != focusList || m.panes.full) { // the focused pane closed
+					t.Fatalf("%s: closing the focused pane left focus %d, full %v; want the list, not full screen", name, m.panes.focus, m.panes.full)
 				}
 				return
 			}
@@ -583,5 +577,31 @@ func TestJumpSweep(t *testing.T) {
 				t.Fatalf("%s: focus is %d, want %d", name, m.panes.focus, want)
 			}
 		})
+	}
+}
+
+// Two Esc keys close two panes, one at a time: the pane that has focus, then the other one.
+func TestTwoEscClosePanesOneAtATime(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		m, _, _ := plainBoard(t, 3)
+		m.key("d", epoch)
+		m.key("i", epoch)
+		m.key("tab", epoch)
+		m.key("tab", epoch) // Details, then the Issue pane
+		m.panes.full = full
+		if full {
+			m.key("esc", epoch) // the first Esc leaves full screen
+			if m.panes.full || !m.panes.open[paneIssue] || m.panes.focus != int(paneIssue) {
+				t.Fatalf("full %v: Esc did not only leave full screen", full)
+			}
+		}
+		m.key("esc", epoch)
+		if m.panes.open[paneIssue] || !m.panes.open[paneDetails] || m.panes.focus != focusList || m.panes.full {
+			t.Fatalf("full %v: the first Esc left Issue %v, Details %v, focus %d", full, m.panes.open[paneIssue], m.panes.open[paneDetails], m.panes.focus)
+		}
+		m.key("esc", epoch)
+		if len(m.panes.visible()) != 0 || m.panes.focus != focusList {
+			t.Fatalf("full %v: the second Esc left panes open: %v", full, m.panes.visible())
+		}
 	}
 }

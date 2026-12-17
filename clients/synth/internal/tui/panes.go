@@ -60,24 +60,11 @@ func (s paneSet) visible() []paneKind {
 	return out
 }
 
-// hide closes a pane. When it had focus, focus goes to the previous open pane in display
-// order, else the next one, else the list, and a full screen ends.
+// hide closes a pane. When it had focus, the list gets focus and a full screen ends.
 func (s *paneSet) hide(k paneKind) {
 	s.open[k] = false
 	if s.focus == int(k) {
 		s.focus, s.full = focusList, false
-		for j := int(k) - 1; j >= 0; j-- {
-			if s.open[j] {
-				s.focus = j
-				return
-			}
-		}
-		for j := int(k) + 1; j < paneKinds; j++ {
-			if s.open[j] {
-				s.focus = j
-				return
-			}
-		}
 	}
 	if len(s.visible()) == 0 {
 		s.full = false
