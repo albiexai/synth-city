@@ -21,11 +21,13 @@ type PullFile struct {
 }
 
 // PullFiles is the first page of a pull request's files. More says that there are more files than
-// the page holds, and then Total is the number of files in the pull request.
+// the page holds. Total, TotalAdditions and TotalDeletions are for the whole pull request. When
+// there is no more, they are the numbers of the files read.
 type PullFiles struct {
-	Files []PullFile
-	Total int
-	More  bool
+	Files                          []PullFile
+	Total                          int
+	TotalAdditions, TotalDeletions int
+	More                           bool
 }
 
 // ErrTooLarge says GitHub's answer was over 1 MiB, so the files are not shown.
@@ -65,10 +67,17 @@ func readPullFiles(ctx context.Context, owner, repo string, pr int64, transport 
 		if path == "" || f.Additions < 0 || f.Deletions < 0 {
 			return PullFiles{}, invalid
 		}
+		// A patch that is blank once cleaned is no patch: the caller shows "no diff", not an empty area.
+		patch := termtext.Markdown(f.Patch)
+		if strings.TrimSpace(patch) == "" {
+			patch = ""
+		}
+		result.TotalAdditions += f.Additions
+		result.TotalDeletions += f.Deletions
 		result.Files = append(result.Files, PullFile{
 			Path: path, Status: strings.TrimSpace(termtext.Line(f.Status)),
 			Additions: f.Additions, Deletions: f.Deletions,
-			Patch: termtext.Markdown(f.Patch), HasPatch: f.Patch != "",
+			Patch: patch, HasPatch: patch != "",
 		})
 	}
 	for _, link := range header.Values("Link") {
@@ -90,10 +99,12 @@ func readPullFiles(ctx context.Context, owner, repo string, pr int64, transport 
 	}
 	var info struct {
 		ChangedFiles int `json:"changed_files"`
+		Additions    int
+		Deletions    int
 	}
-	if json.Unmarshal(raw, &info) != nil || info.ChangedFiles < len(result.Files) {
+	if json.Unmarshal(raw, &info) != nil || info.ChangedFiles < len(result.Files) || info.Additions < result.TotalAdditions || info.Deletions < result.TotalDeletions {
 		return PullFiles{}, invalid
 	}
-	result.Total = info.ChangedFiles
+	result.Total, result.TotalAdditions, result.TotalDeletions = info.ChangedFiles, info.Additions, info.Deletions
 	return result, nil
 }

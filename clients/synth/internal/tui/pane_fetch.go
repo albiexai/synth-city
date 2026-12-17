@@ -23,6 +23,7 @@ const (
 type githubReader interface {
 	Issue(ctx context.Context, owner, repo string, n int64) (githubissue.Issue, error)
 	Comments(ctx context.Context, owner, repo string, n int64, page int) (githubissue.CommentPage, error)
+	PullFiles(ctx context.Context, owner, repo string, pr int64) (githubissue.PullFiles, error)
 }
 
 type liveGitHub struct{}
@@ -35,6 +36,10 @@ func (liveGitHub) Comments(ctx context.Context, owner, repo string, n int64, pag
 	return githubissue.ReadComments(ctx, owner, repo, n, page)
 }
 
+func (liveGitHub) PullFiles(ctx context.Context, owner, repo string, pr int64) (githubissue.PullFiles, error) {
+	return githubissue.ReadPullFiles(ctx, owner, repo, pr)
+}
+
 type cached[T any] struct {
 	at  time.Time
 	val T
@@ -44,7 +49,16 @@ type cached[T any] struct {
 // paneCache holds what the panes read, by work ID.
 type paneCache struct {
 	issues map[int64]cached[githubissue.Issue]
+	pulls  map[pullKey]cached[githubissue.PullFiles]
 }
+
+// pullKey names one pull request. The work ID is not enough: an item can get a new pull request.
+type pullKey struct {
+	owner, repo string
+	pr          int64
+}
+
+func pullKeyOf(w factory.Work) pullKey { return pullKey{w.GitHubOwner, w.GitHubRepo, w.PR} }
 
 // settleMsg says the selection has stayed on one item for settleDelay. A message
 // with an old ticket is for an item the selection has already left.
@@ -64,42 +78,54 @@ func (m *model) timeNow() time.Time {
 	return m.clock()
 }
 
-// followIssue makes the Issue pane show the item that the selection is on. It reads
-// nothing at once: a fresh cache entry is shown in place, and a read waits for the
-// settle. It does nothing while the pane already shows this item.
+// followIssue makes the GitHub panes (Issue and PR) show the item that the selection is on.
+// It reads nothing at once: a fresh cache entry is shown in place, and a read waits for the
+// settle. A pane that already shows this item is left alone. One ticket covers both panes.
 func (m *model) followIssue() tea.Cmd {
+	issueNew, issueWait := m.followIssuePane()
+	prNew, prWait := m.followPR()
+	if issueNew || prNew {
+		m.ticket++
+	}
+	if issueWait || prWait {
+		return m.settle()
+	}
+	return nil
+}
+
+// followIssuePane is followIssue for the Issue pane. It says whether the pane is new, and whether it waits for a read.
+func (m *model) followIssuePane() (changed, settle bool) {
 	if !m.panes.open[paneIssue] || m.follow {
 		m.dropIssuePane()
-		return nil
+		return false, false
 	}
 	work := m.shown()
 	unread := m.pinned != nil && m.pinned.at.IsZero() // a jump from Needs you knows only the ID, until its read arrives
 	if v := m.ipane; v != nil && v.unread == unread && sameIssue(v.work, work) {
-		return nil
+		return false, false
 	}
 	m.dropIssuePane()
-	m.ticket++
 	v := &issueReader{work: work, pending: true}
 	m.ipane = v
 	if unread {
 		v.pending, v.unread = false, true // when the read arrives, the reference changes and the pane follows it
-		return nil
+		return true, false
 	}
 	if !githubissue.ValidRef(work.GitHubOwner, work.GitHubRepo, work.IssueNumber) {
 		v.pending, v.noRef = false, true
-		return nil
+		return true, false
 	}
 	if c, ok := m.cache.issues[work.ID]; ok {
 		age := m.timeNow().Sub(c.at)
 		switch {
 		case age < ghTTL:
 			v.doc, v.err, v.pending = c.val, c.err, false
-			return nil
+			return true, false
 		case c.err == nil:
 			v.doc, v.refreshing = c.val, true // the old text stays until the new read arrives
 		}
 	}
-	return m.settle()
+	return true, true
 }
 
 // sameIssue says two samples of an item name the same GitHub issue.
@@ -115,11 +141,23 @@ func (m *model) settle() tea.Cmd {
 // settled starts the read for the item the selection stopped on. While the board is
 // frozen it starts nothing. Space starts it again.
 func (m *model) settled(msg settleMsg) tea.Cmd {
-	v := m.ipane
-	if v == nil || msg.ticket != m.ticket || m.frozen || v.cancel != nil || !v.pending {
+	if msg.ticket != m.ticket || m.frozen {
 		return nil
 	}
-	return m.fetchIssue(v)
+	var cmds []tea.Cmd
+	if v := m.ipane; v != nil && v.cancel == nil && v.pending {
+		cmds = append(cmds, m.fetchIssue(v))
+	}
+	if v := m.ppane; v != nil && v.cancel == nil && v.pending {
+		cmds = append(cmds, m.fetchPR(v))
+	}
+	switch len(cmds) {
+	case 0:
+		return nil
+	case 1:
+		return cmds[0]
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *model) fetchIssue(v *issueReader) tea.Cmd {
@@ -182,14 +220,18 @@ func (m *model) toggleIssue() tea.Cmd {
 // closePane hides a pane. When it had focus, the list gets focus.
 func (m *model) closePane(k paneKind) {
 	m.panes.hide(k)
-	if k == paneIssue {
+	switch k {
+	case paneIssue:
 		m.dropIssuePane()
+	case panePR:
+		m.dropPRPane()
 	}
 }
 
 // resumeIssue starts the read that a freeze held back.
 func (m *model) resumeIssue() tea.Cmd {
-	if v := m.ipane; v != nil && v.pending && v.cancel == nil && !v.noRef {
+	waiting := func(pending bool, cancel context.CancelFunc) bool { return pending && cancel == nil }
+	if v, p := m.ipane, m.ppane; (v != nil && waiting(v.pending, v.cancel)) || (p != nil && waiting(p.pending, p.cancel)) {
 		return m.settle()
 	}
 	return nil
