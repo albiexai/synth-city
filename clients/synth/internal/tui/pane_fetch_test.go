@@ -45,6 +45,14 @@ func (c *testClock) now() time.Time { return c.t }
 // with the Issue pane open on the first one and no read started.
 func issueBoard(t *testing.T, n int) (*model, *fakeGitHub, *testClock) {
 	t.Helper()
+	m, gh, clk := plainBoard(t, n)
+	m.key("i", epoch)
+	return m, gh, clk
+}
+
+// plainBoard is issueBoard with no pane open.
+func plainBoard(t *testing.T, n int) (*model, *fakeGitHub, *testClock) {
+	t.Helper()
 	m, _ := testModel(t, 0)
 	gh, clk := &fakeGitHub{}, &testClock{t: epoch}
 	m.github, m.clock = gh, clk.now
@@ -54,7 +62,6 @@ func issueBoard(t *testing.T, n int) (*model, *fakeGitHub, *testClock) {
 		items = append(items, factory.Work{ID: int64(100 + i), IssueNumber: int64(i), GitHubOwner: "o", GitHubRepo: "r", Title: fmt.Sprintf("Item %d", i), Category: "active"})
 	}
 	sendPage(m, epoch, items...)
-	m.key("i", epoch)
 	return m, gh, clk
 }
 
@@ -367,5 +374,67 @@ func TestIssuePaneEmptyBodyFailureAndNarrowWidth(t *testing.T) {
 		if lipgloss.Width(line) > 40 {
 			t.Fatalf("a line is wider than the terminal: %q", line)
 		}
+	}
+}
+
+func TestOpeningAPaneShowsIt(t *testing.T) {
+	title := map[string]string{"Details": "Details · work #101", "Issue": "Reading issue #1…"}
+	for _, tc := range []struct {
+		name          string
+		width, height int
+		keys          []string
+		want          string
+	}{
+		{"forced full screen, Issue then Details", 80, 18, []string{"i", "enter"}, "Details"},
+		{"tab strip, Issue then Details", 80, 24, []string{"i", "d"}, "Details"},
+		{"tab strip, Details then Issue", 80, 24, []string{"d", "i"}, "Issue"},
+		{"list full screen, then Details", 160, 45, []string{"i", "f", "enter"}, "Details"},
+		{"list full screen, then Issue", 160, 45, []string{"d", "f", "i"}, "Issue"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, _ := plainBoard(t, 3)
+			m.width, m.height = tc.width, tc.height
+			for _, k := range tc.keys {
+				m.key(k, epoch)
+			}
+			if v := m.view(); !strings.Contains(v, title[tc.want]) {
+				t.Fatalf("the pane that was opened last is not on screen, want %q:\n%s", title[tc.want], v)
+			}
+		})
+	}
+}
+
+func TestJumpWithAFailedReadShowsTheFailure(t *testing.T) {
+	m, _, _ := issueBoard(t, 3)
+	m.width, m.height = 80, 24 // one pane fits: the jump opens Details, not the Issue pane that was shown
+	m.inbox = &inboxPanel{Inbox: factory.Inbox{Rows: []factory.InboxRow{{WorkID: 500, Title: "Needs a decision"}}}}
+	m.key("enter", epoch)
+	m.Update(result{resource: item, ticket: m.reads[item].ticket, err: errors.New("read refused")})
+	if v := m.view(); !strings.Contains(v, "Details unavailable · read refused") {
+		t.Fatalf("the failed read is out of sight:\n%s", v)
+	}
+}
+
+func TestIssuePaneSaysThereIsMoreText(t *testing.T) {
+	m, _, _ := issueBoard(t, 2)
+	m.height = 24
+	m.key("tab", epoch)
+	settle(m)
+	m.receiveIssue(issueResult{m.ipane, githubissue.Issue{Title: "Long", Body: strings.Repeat("Paragraph.\n\n", 40) + "Tail.", State: "open"}, nil})
+	if v := m.view(); !strings.Contains(v, "▼ more below") || strings.Contains(v, "▲") {
+		t.Fatalf("a cut-off issue has no marker below:\n%s", v)
+	}
+	m.key("down", epoch)
+	if v := m.view(); !strings.Contains(v, "▲▼ more above and below") {
+		t.Fatalf("a scrolled issue does not say there is more both ways:\n%s", v)
+	}
+	m.key("end", epoch)
+	at := m.ipane.description.offset
+	v := m.view()
+	if m.ipane.description.offset != at {
+		t.Fatalf("drawing the pane moved the scroll position from %d to %d", at, m.ipane.description.offset)
+	}
+	if !strings.Contains(v, "▲ more above") || strings.Contains(v, "▼") || !strings.Contains(v, "Tail.") {
+		t.Fatalf("the end of the issue shows no end marker, or not its last line:\n%s", v)
 	}
 }

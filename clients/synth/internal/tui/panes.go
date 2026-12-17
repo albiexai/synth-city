@@ -29,9 +29,19 @@ const focusList = -1
 // paneSet says which panes are open, which one has focus, and whether the focused
 // one fills the screen. focus is focusList or a paneKind.
 type paneSet struct {
-	open  [paneKinds]bool
-	focus int
-	full  bool
+	open   [paneKinds]bool
+	focus  int
+	full   bool
+	opened int // the pane opened last, as its kind plus one; 0 when none was
+}
+
+// show opens a pane, and makes it the one on screen when only one fits. A pane that
+// fills the screen, or the list in full screen, would hide it, so it gives way.
+func (s *paneSet) show(k paneKind) {
+	s.open[k], s.opened = true, int(k)+1
+	if s.full && s.focus != int(k) {
+		s.full = false
+	}
 }
 
 // visible lists the open panes in display order.
@@ -79,8 +89,11 @@ func layoutPanes(width, height int, s paneSet, forceFull bool) paneLayout {
 	if len(visible) == 0 {
 		return paneLayout{list: whole}
 	}
-	// The focused pane, when it is open. Otherwise the last pane in display order.
+	// The focused pane, when it is open. Otherwise the pane opened last, or else the last in display order.
 	focused := visible[len(visible)-1]
+	if k := s.opened - 1; k >= 0 && k < paneKinds && s.open[k] {
+		focused = paneKind(k)
+	}
 	if s.focus >= 0 && s.focus < paneKinds && s.open[s.focus] {
 		focused = paneKind(s.focus)
 	}
@@ -235,12 +248,14 @@ func issuePaneBody(s screen, p ink, w, h int) []string {
 		}
 		rows = append(rows, p.apply(accent, clip(head, w)))
 	}
-	text := v.rows(h)
-	v.layout(w, text+2)
+	text := v.window(w, h)
 	pane := v.pane()
 	margin := strings.Repeat(" ", issueMargin(w))
 	for _, l := range pane.lines[pane.offset:min(len(pane.lines), pane.offset+text)] {
 		rows = append(rows, margin+toneRow(p, l, w-len(margin)))
+	}
+	if len(pane.lines) > text && text < v.rows(h) { // a row was kept for the marker
+		rows = append(rows, p.apply(quiet, clip(moreMarker(pane.offset, len(pane.lines)-text), w)))
 	}
 	return rows
 }

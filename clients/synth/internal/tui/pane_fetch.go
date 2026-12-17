@@ -175,7 +175,7 @@ func (m *model) toggleIssue() tea.Cmd {
 		m.closePane(paneIssue)
 		return nil
 	}
-	m.panes.open[paneIssue] = true
+	m.panes.show(paneIssue)
 	return m.followIssue()
 }
 
@@ -226,7 +226,6 @@ func (m *model) issuePaneKey(key string, now time.Time) (tea.Cmd, bool) {
 		return nil, false
 	}
 	w, h := m.paneInner(paneIssue, now)
-	rows := v.rows(h)
-	v.layout(w, rows+2) // the layout reserves two rows that the pane does not have
+	rows := v.window(w, h)
 	return m.readerKey(v, key, w, rows+2, max(1, rows-1)), true
 }

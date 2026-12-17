@@ -442,10 +442,7 @@ func (m *model) selectWork(s sample) tea.Cmd {
 // showWork makes the Details pane show an item for a jump. An item on the current
 // page is selected. Any other is pinned: the pane shows it by ID, with "not in this list".
 func (m *model) showWork(s sample, now time.Time) tea.Cmd {
-	m.panes.open[paneDetails] = true
-	if m.panes.full && m.panes.focus == focusList {
-		m.panes.full = false // the list fills the screen and would hide the Details that the jump opened
-	}
+	m.panes.show(paneDetails) // a jump opens Details, and leaves any full screen that would hide it
 	if i, ok := m.index[s.work.ID]; ok {
 		return m.selectWork(sample{m.page.Items[i], m.reads[board].lastGood})
 	}
@@ -798,7 +795,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 			return nil
 		}
 		if m.selected.work.ID != 0 {
-			m.panes.open[paneDetails] = true
+			m.panes.show(paneDetails)
 			return m.syncPin(now, true)
 		}
 	case "esc":

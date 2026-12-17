@@ -442,15 +442,20 @@ func detailWindow(s screen, p ink, w, h int) ([]string, int) {
 		return rows, limit
 	}
 	rows, limit = detailFacts(s, p, w, h-1) // one row goes to the marker
-	offset := min(max(s.DetailScroll, 0), limit)
-	marker := "▼ more below"
+	return append(rows, p.apply(quiet, clip(moreMarker(s.DetailScroll, limit), w))), limit
+}
+
+// moreMarker is the sign on the last row of a pane whose text does not fit: ▼ more
+// below, ▲ more above, or both. offset is how far the text is scrolled, and limit how far it can go.
+func moreMarker(offset, limit int) string {
+	offset = min(max(offset, 0), limit)
 	switch {
 	case offset > 0 && offset < limit:
-		marker = "▲▼ more above and below"
+		return "▲▼ more above and below"
 	case offset > 0:
-		marker = "▲ more above"
+		return "▲ more above"
 	}
-	return append(rows, p.apply(quiet, clip(marker, w))), limit
+	return "▼ more below"
 }
 
 // detailFacts is the body of the details: the item's facts, or why there are none.

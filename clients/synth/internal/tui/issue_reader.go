@@ -38,6 +38,20 @@ func (v *issueReader) rows(h int) int {
 	return h
 }
 
+// window lays the text out for a pane body of w by h cells and says how many text rows
+// it has. When the text does not fit, the last row is left for the marker.
+func (v *issueReader) window(w, h int) int {
+	rows, p := v.rows(h), v.pane()
+	offset := p.offset
+	v.layout(w, rows+2) // the layout reserves two rows that the pane does not have
+	if len(p.lines) > rows && rows >= 2 {
+		rows--
+		p.offset = offset // the first layout clamped it for one row more than there is
+		v.layout(w, rows+2)
+	}
+	return rows
+}
+
 type readerPane struct {
 	width, offset int
 	lines         []issueLine
