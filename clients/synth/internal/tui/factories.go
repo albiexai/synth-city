@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
@@ -114,6 +115,8 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		p.width, p.height = m.Width, m.Height
 	case tea.BackgroundColorMsg:
 		setBackground(m.IsDark())
+	case tea.ColorProfileMsg:
+		setColourProfile(lipgloss.Complete(m.Profile))
 	case tea.PasteMsg:
 		if p.mode == "input" {
 			p.typeText(m.Content)

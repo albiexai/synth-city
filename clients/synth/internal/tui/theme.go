@@ -30,6 +30,18 @@ var darkBackground = true
 
 func init() { setBackground(true) }
 
+// colourPick chooses a tone's ANSI, 256-colour or full-colour value by the terminal's
+// colour profile. Until the terminal answers, the board assumes full colour.
+var colourPick lipgloss.CompleteFunc = fullColour
+
+func fullColour(_, _, truecolor color.Color) color.Color { return truecolor }
+
+// setColourProfile rebuilds every package style for a terminal's colour profile.
+func setColourProfile(pick lipgloss.CompleteFunc) {
+	colourPick = pick
+	setBackground(darkBackground)
+}
+
 // setBackground rebuilds every package style for a dark or a light terminal.
 func setBackground(dark bool) {
 	darkBackground = dark
@@ -37,11 +49,11 @@ func setBackground(dark bool) {
 	heading = tone("#174B83", "#A4D4FF").Bold(true)
 	quiet = tone("#516274", "#9BAFC3")
 	alert = tone("#844900", "#FFC46B").Bold(true)
-	danger = tone("#A52C44", "#FF93A3").Bold(true)
+	danger = tone256("#A52C44", "#FF93A3", 160, 203).Bold(true)
 	review = tone("#6940A0", "#CDA4FF")
-	ready = tone("#15643F", "#8FE2A8")
+	ready = tone256("#15643F", "#8FE2A8", 28, 114)
 	link = tone("#81296D", "#F5ABEB")
-	changes = tone("#884622", "#F3B38D")
+	changes = tone256("#884622", "#F3B38D", 130, 216)
 	rail = tone("#457582", "#557F90")
 	barBackground = lightDark("#E8E9FA", "#272C49")
 	command = tone("#353568", "#D5DCFF").Background(barBackground)
@@ -56,6 +68,17 @@ func setBackground(dark bool) {
 
 func lightDark(light, dark string) color.Color {
 	return lipgloss.LightDark(darkBackground)(lipgloss.Color(light), lipgloss.Color(dark))
+}
+
+// tone256 is tone with a chosen 256-colour value for each theme. The automatic
+// conversion turns some colours grey, or into another tone's colour, in a 256-colour
+// terminal: danger became grey, and in the light theme ready matched accent.
+func tone256(light, dark string, light256, dark256 int) lipgloss.Style {
+	hex, indexed := lightDark(light, dark), ansi.IndexedColor(dark256)
+	if !darkBackground {
+		indexed = ansi.IndexedColor(light256)
+	}
+	return lipgloss.NewStyle().Foreground(colourPick(hex, indexed, hex))
 }
 
 func tone(light, dark string) lipgloss.Style {
