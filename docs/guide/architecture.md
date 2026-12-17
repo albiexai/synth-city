@@ -4,29 +4,9 @@ Albiex Synth City is a self-hosted software factory built around a Python backen
 
 ## Overview
 
-```text
-+--------------------------+   +---------------------------+   +---------------------------+
-| Web UI (React 19, Vite)  |   | Terminal client (synth)   |   | Android app (Flutter)     |
-| frontend/                |   | clients/synth/ (Go 1.26+) |   | clients/mobile/ (read-only|
-+------------+-------------+   +-------------+-------------+   +-------------+-------------+
-             |                               |                               |
-             +-------------------------------+-------------------------------+
-                                             | /api/v1 (HTTP + WebSocket)
-                                             v
-                         +---------------------------------------+
-                         | Backend controller (FastAPI)          |
-                         | backend/ (Python 3.11+, port 8000)    |
-                         | SQLite: backend/synth_city.db         |
-                         | Backups: ~/.albiex-synth-city/backups |
-                         +--+------------------+---------------+--+
-                            |                  |               |
-                +-----------+-----+    +-------+-------+   +---+---------------+
-                | Local host      |    | tmux servers  |   | External          |
-                | ~/.claude/      |    | Agent panes   |   | GitHub API / git  |
-                | $CODEX_HOME     |    | Supervisor    |   | Provider CLIs     |
-                | git workspaces  |    |   tmux server |   |   (direct logins) |
-                +-----------------+    +---------------+   +-------------------+
-```
+[![Albiex Synth City system overview: web UI, synth TUI and read-only Android app connecting over /api/v1 HTTP and WebSocket with no Albiex cloud relay to the Synth City controller, git workspaces, agent tmux server and separate Supervisor tmux server inside infrastructure you control, with GitHub API and provider CLI logins outside](/images/architecture/system-overview.svg)](/images/architecture/system-overview.svg)
+
+All three clients (web UI, `synth` TUI and read-only Android app) talk directly to `/api/v1` (HTTP and WebSocket) on the controller with no Albiex cloud relay. Inside infrastructure you control, the FastAPI controller stores state in SQLite (`backend/synth_city.db`) and backups in `~/.albiex-synth-city/backups/`, manages leased git workspaces, and connects to the agent `tmux` server and a separate, fenced Supervisor `tmux` server; only GitHub API/git traffic and direct provider CLI logins cross outside that boundary.
 
 ## Clients
 
@@ -38,6 +18,8 @@ All three clients use the same `/api/v1` API with no separate backend service or
 
 ## Sign-in and authority
 
+[![Sign-in and authority in Albiex Synth City: sign-in off with a shared Director key, and sign-in on with GitHub admin and member users, team Directors and the audited emergency key across browser tab, synth device (24 h cap) and read-only Android mobile sessions, all passing through centralized route authority and read authority before reaching /api/v1](/images/architecture/authority.svg)](/images/architecture/authority.svg)
+
 Synth City supports two access modes (see [Security model](/guide/security) and [Users and team Directors](/guide/users-and-team-directors)):
 
 - **Sign-in off (default):** A shared `OPERATOR_TOKEN` (shown as **Director key** in the UI) protects operator actions.
@@ -48,6 +30,8 @@ Synth City supports two access modes (see [Security model](/guide/security) and 
 - **Centralized guards:** `backend/app/api/v1/route_authority.py`, `read_authority.py` and `deps.py` enforce read and write authority once at router mount in `router.py`, separately from harness scope (`apply_harness_scope`).
 
 ## The factory loop
+
+[![The Albiex Synth City factory loop: pending GitHub issue in scope dispatched to a builder for plan and build, verified with CI checks and exact-head review, gated by delivery policy, holds and daily merge budget into merged or completed states, with side exits for attention (escalated, failed), dispositions (waiting, split) and deferred (cancelled), and campaign snapshots and retrospectives reading from finished items](/images/architecture/factory-loop.svg)](/images/architecture/factory-loop.svg)
 
 ### Scopes, work items, dispatch and verification
 
@@ -74,7 +58,7 @@ Campaign services (`backend/app/services/campaign_*` and `retro_*`) track milest
 
 ## Installation health and `doctor`
 
-`backend/app/services/installation/` implements the installation layout loader (`layout.py`), concurrent check runner and cache (`engine.py`, `runner.py`), 42 checks across machine, repository, harness, team and multi-user areas (`checks/`), the fail-closed **Settings in force** view (`settings_view.py`), activation readiness classification (`readiness.py`), scoped Director warning acknowledgements (`acknowledgements.py`), and guarded preview-and-confirm controller fixes (`fixes.py`).
+`backend/app/services/installation/` implements the installation layout loader (`layout.py`), concurrent check runner and cache (`engine.py`, `runner.py`), 43 checks across machine, repository, harness, team and multi-user areas (`checks/`), the fail-closed **Settings in force** view (`settings_view.py`), activation readiness classification (`readiness.py`), scoped Director warning acknowledgements (`acknowledgements.py`), and guarded preview-and-confirm controller fixes (`fixes.py`).
 
 The companion CLI (`backend/app/cli/`) provides `synth-city doctor` (which runs the check suite against a read-only database connection without starting the controller) and `synth-city agent-mail apply` (which repairs Agent Mail configuration inside the calling agent user's home directory). See [Installation health](/guide/installation-health).
 
