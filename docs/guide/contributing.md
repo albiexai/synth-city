@@ -1,73 +1,213 @@
 # Contributing
 
-Thanks for your interest in contributing to Albiex Synth City! We welcome pull requests and issues from everyone.
+Thanks for your interest in contributing to Albiex Synth City. Pull requests and bug reports are welcome.
 
-## Getting Started
+## Install and run locally
 
-1. Fork the repo and clone it:
+### Prerequisites
+
+- **Backend:** Python 3.11+
+- **Frontend and docs:** Node.js 22.12+ (running frontend unit tests requires Node.js 22.22.2+, 24.15+ or 26+)
+- **Terminal client (`clients/synth/`, optional):** Go 1.26+
+- **Android client (`clients/mobile/`, optional):** Flutter 3.38.5+, JDK 17
+
+### Setup
+
+1. Fork and clone the repository:
 
 ```bash
 git clone https://github.com/<your-username>/synth-city.git
 cd synth-city
 ```
 
-2. Run the install script (requires Python 3.11+ and Node.js 22.12+; running frontend tests requires Node.js 22.22.2+, 24.15+, or 26+):
+2. Install dependencies for the backend, frontend and docs:
 
 ```bash
 ./scripts/install.sh
 ```
 
-3. Start the dev servers:
+3. Start the backend (`http://localhost:8000`) and frontend dev server (`http://localhost:5173`):
 
 ```bash
 ./scripts/dev.sh
 ```
 
-Backend runs at `http://localhost:8000`, frontend at `http://localhost:5173`.
+To run only one side:
 
-## Code Style
+```bash
+# Backend only
+cd backend && source venv/bin/activate && uvicorn app.main:app --reload --port 8000
+
+# Frontend only
+cd frontend && npm run dev
+```
+
+To build the production frontend (`frontend/dist`) and docs (`docs/.vitepress/dist`):
+
+```bash
+./scripts/build.sh
+```
+
+## Tests by area
+
+Run the suites that match what you changed:
+
+### Backend (`backend/`)
+
+```bash
+cd backend && source venv/bin/activate && pytest tests/
+```
+
+When changing fixture data, also verify fixtures:
+
+```bash
+backend/venv/bin/python scripts/factory-fixtures.py --check
+```
+
+For quick curl-based command API checks against a running backend:
+
+```bash
+bash backend/test_commands_api.sh
+```
+
+### Frontend (`frontend/`)
+
+Install locked test dependencies with `npm ci` before running tests:
+
+```bash
+cd frontend && npm ci && npm test
+```
+
+### End-to-end (`frontend/`)
+
+E2E tests use Playwright and Chromium:
+
+```bash
+cd frontend
+npx playwright install --with-deps chromium
+npm run e2e:typecheck
+npm run e2e
+```
+
+`npm run e2e` runs `@active` journeys; `npm run e2e:pending` runs `@pending` journeys.
+
+### Terminal client (`clients/synth/`)
+
+Matches `.github/workflows/tui.yml`:
+
+```bash
+cd clients/synth
+go vet ./...
+go test -race -count=1 ./...
+go build ./cmd/synth
+```
+
+### Android client (`clients/mobile/`)
+
+Matches `.github/workflows/mobile.yml` (Flutter 3.38.5, JDK 17):
+
+```bash
+cd clients/mobile
+flutter pub get --enforce-lockfile
+flutter analyze --no-pub
+flutter test --no-pub
+flutter build apk --debug --no-pub
+```
+
+## Lint, type checks and repo guards
 
 ### Frontend
 
-- TypeScript strict mode (`noUnusedLocals`, `noUnusedParameters`)
-- ESLint — run `cd frontend && npm run lint` before submitting
-- Tailwind CSS + shadcn/ui for styling
-- Path alias `@/*` maps to `./src/*`
+```bash
+cd frontend
+npm run lint              # ESLint
+npm run check:dark-pairs  # Dark-mode colour pairing check
+npm run build             # TypeScript (tsc -b) + Vite production build
+```
+
+### Repository and Python guards
+
+`factory-checks.yml` runs these on every pull request:
+
+```bash
+python3 scripts/ci/old_names.py              # Rejects unclassified legacy runtime names
+python3 scripts/sync-docs-changelog.py --check  # Verifies docs/changelog.md matches CHANGELOG.md
+```
+
+It also checks changed Python files for undefined names using Ruff (`ruff==0.14.10`) via `scripts/factory-static-check.py --base <base-sha>`.
+
+## CI workflows and the docs-only fast path
+
+GitHub Actions workflows live in `.github/workflows/`:
+
+- `backend-tests.yml` — sharded backend pytest suites, full regression check and hosted real-sudo attach tests.
+- `product-ci.yml` — frontend `npm ci`, lint, dark-pairs check, Vitest unit tests and production build.
+- `e2e.yml` — Playwright E2E typecheck and sharded Chromium journeys.
+- `factory-checks.yml` — rename old-name guard, changelog sync check and changed-Python undefined-names check.
+- `tui.yml` — Go vet, race tests and build when `clients/synth/**`, shared fixtures or `tui.yml` change.
+- `mobile.yml` — Flutter analyze, tests and debug APK build when `clients/mobile/**`, shared fixtures, brand assets or `mobile.yml` change.
+- `codeql.yml` — CodeQL security analysis (ignores `docs/**` and `*.md`).
+- `release.yml` — manual release workflow (builds frontend, Go TUI binaries with checksums, and signed Android APK; creates the GitHub release).
+
+**Non-product fast path (`scripts/ci/docs_only.py`):** Pull requests whose changed files are strictly under `docs/`, `clients/mobile/`, `clients/synth/`, or root-level `*.md` skip the expensive backend, frontend and E2E suites while required jobs still finish `success`. The detector inspects both sides of file renames. Pushes, workflow edits, and any incomplete or failed file lookup run the full product suites.
+
+## Code style and project structure
+
+### Frontend
+
+- TypeScript strict mode (`noUnusedLocals`, `noUnusedParameters`) with path alias `@/*` → `./src/*`.
+- Tailwind CSS 4 + shadcn/ui; follow the theme colour roles (`--primary` for actions/links, `--success` for healthy/completed/read-only, `--warning` for attention/review, `--accent` for raised surfaces) and shared helpers (`CLICKABLE_CARD`, `MODAL_SIZES`, `MarkdownRenderer`).
+- Each feature lives under `frontend/src/features/<name>/` with its page, sub-components, `api.ts` and `types.ts`, registered in `frontend/src/App.tsx`.
 
 ### Backend
 
-- Python with type hints throughout
-- Async/await patterns
-- Pydantic models for request/response validation
+- Python type hints, async/await patterns and Pydantic v2 models.
+- Dependencies are locked in `backend/uv.lock` and exported to `backend/requirements.txt`.
+- Register new route modules in `backend/app/api/v1/router.py` and declare their read/write rules in `read_authority.py` and `route_authority.py`.
 
-## Project Structure
+## Commit messages
 
-Each feature lives in its own module under `frontend/src/features/`. When adding a new feature:
+Use Conventional Commits:
 
-1. Create a directory in `frontend/src/features/<name>/`
-2. Add a page component, sub-components, API functions, and types
-3. Register the route in `frontend/src/App.tsx`
-4. Add the backend route module in `backend/app/api/v1/`
-5. Register the router in `backend/app/api/v1/router.py`
+```text
+<type>(<optional-scope>): <short imperative summary>
+```
 
-## Submitting Changes
+Common types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`. Example: `docs(guide): update architecture and contributing guides`.
 
-1. Create a branch for your change
-2. Make your changes and test them locally
-3. Run the relevant checks before opening a pull request:
-   - Backend tests: `(cd backend && source venv/bin/activate && pytest)`
-   - Frontend lint, dark-mode check, tests and build: `(cd frontend && npm run lint && npm run check:dark-pairs && npm test && npm run build)`
-   - Docs build (when editing `docs/`): `(cd docs && npm run build)`
-   - Factory fixtures check (when changing fixture data): `backend/venv/bin/python scripts/factory-fixtures.py --check`
-4. Open a pull request with a clear description of what you changed and why
+## Documentation site and website sync
 
-## Reporting Issues
+Documentation uses VitePress under `docs/` (`docs/.vitepress/config.ts`).
 
-Found a bug or have a feature idea? [Open an issue](https://github.com/albiexai/synth-city/issues) and include:
+- **Run locally:** `./scripts/docs-dev.sh` (serves at `http://localhost:5174/docs/`).
+- **Build and verify:**
 
-- What you expected to happen
-- What actually happened
-- Steps to reproduce (if applicable)
+```bash
+cd docs
+npm run check:changelog
+npm run build
+```
+
+Never edit `docs/changelog.md` directly — edit root `CHANGELOG.md` and run `python3 scripts/sync-docs-changelog.py` (also run automatically by `npm run build` via `prebuild`).
+
+**How the public website syncs docs:** The website repository (`albiexai/synth-city-website`) pulls built documentation and `ROADMAP.md` from `albiexai/synth-city` via its manual `sync-docs.yml` workflow. For `docs/`, the workflow accepts a release tag (for example `v4.6.0`) or a full 40-character commit SHA on `master` (the branch name `master` is refused). It builds `docs/` with locked dependencies, audits the output for zero external requests and valid links, and pushes a sync branch for review; merging to the website's `master` deploys the site.
+
+## Release steps
+
+1. Add the `## [X.Y.Z]` section to `CHANGELOG.md` **first**.
+2. Run the version sync script:
+
+```bash
+./scripts/bump-version.sh X.Y.Z
+```
+
+This updates `VERSION`, `frontend/package.json`, `frontend/package-lock.json`, `backend/pyproject.toml`, `backend/uv.lock`, `backend/app/config.py`, `clients/mobile/pubspec.yaml`, and `clients/mobile/lib/app_version.g.dart`, and regenerates `docs/changelog.md` from `CHANGELOG.md`. (The Go TUI embeds `VERSION` via linker flag during `make release`.) If you run `bump-version.sh` before adding the changelog section, it warns and leaves `docs/changelog.md` untouched — add the section and run the script again.
+
+3. Open and merge the release PR, tag the release commit, and run `.github/workflows/release.yml` to build and publish the release artifacts.
+
+## Reporting issues
+
+Found a bug or have a feature idea? [Open an issue](https://github.com/albiexai/synth-city/issues) and include what you expected to happen, what actually happened and steps to reproduce.
 
 ## License
 

@@ -1,106 +1,168 @@
 # Architecture
 
-Albiex Synth City is a full-stack application with a Python backend and React frontend.
+Albiex Synth City is a self-hosted software factory built around a Python backend, a React web UI, a Go terminal client and a read-only Android app. Every client talks only to `/api/v1` (including its WebSocket endpoints) on the controller.
 
 ## Overview
 
 ```text
-┌─────────────────────────┐     ┌─────────────────────────┐
-│   Frontend (React 19)   │────▶│   Backend (FastAPI)      │
-│   Port 5173 (dev)       │     │   Port 8000              │
-│   Vite + TypeScript     │     │   Python 3.11+           │
-│   shadcn/ui + Tailwind  │     │   SQLAlchemy + SQLite    │
-└─────────────────────────┘     └──────────┬──────────────┘
-                                           │
-                                    ┌──────▼──────┐
-                                    │ ~/.claude/   │
-                                    │ $CODEX_HOME  │
-                                    │ provider CLI │
-                                    └─────────────┘
++--------------------------+   +---------------------------+   +---------------------------+
+| Web UI (React 19, Vite)  |   | Terminal client (synth)   |   | Android app (Flutter)     |
+| frontend/                |   | clients/synth/ (Go 1.26+) |   | clients/mobile/ (read-only|
++------------+-------------+   +-------------+-------------+   +-------------+-------------+
+             |                               |                               |
+             +-------------------------------+-------------------------------+
+                                             | /api/v1 (HTTP + WebSocket)
+                                             v
+                         +---------------------------------------+
+                         | Backend controller (FastAPI)          |
+                         | backend/ (Python 3.11+, port 8000)    |
+                         | SQLite: backend/synth_city.db         |
+                         | Backups: ~/.albiex-synth-city/backups |
+                         +--+------------------+---------------+--+
+                            |                  |               |
+                +-----------+-----+    +-------+-------+   +---+---------------+
+                | Local host      |    | tmux servers  |   | External          |
+                | ~/.claude/      |    | Agent panes   |   | GitHub API / git  |
+                | $CODEX_HOME     |    | Supervisor    |   | Provider CLIs     |
+                | git workspaces  |    |   tmux server |   |   (direct logins) |
+                +-----------------+    +---------------+   +-------------------+
 ```
 
-## Backend
+## Clients
 
-**Stack:** FastAPI + async SQLAlchemy + aiosqlite + SQLite
+All three clients use the same `/api/v1` API with no separate backend service or cloud relay:
+
+- **Web UI (`frontend/`):** React 19, Vite 8, TypeScript 6, Tailwind CSS 4, shadcn/ui (Radix UI), React Router 7, Recharts and xterm.js 6. In development, Vite proxies `/api` to `http://localhost:8000`; in production, FastAPI serves `frontend/dist` directly from the backend port.
+- **Terminal client (`clients/synth/`):** Standalone Go 1.26+ binary (Bubble Tea v2, Lip Gloss v2, Glamour v2) providing a live workboard with item panes (Details, GitHub issue, PR diff and read-only Agent output), Teams, Campaigns, Overview and Supervisor screens, scriptable JSON subcommands, and live terminal attachment. Signs in with the GitHub device flow and remembers multiple factories.
+- **Android app (`clients/mobile/`):** Flutter 3.38.5+ / Dart 3.10+ read-only app for Overview, Work, Teams, Campaigns and read-only live terminals. Connects over HTTPS to factories with sign-in on, adds factories by QR code or address, and keeps one Keystore-encrypted read-only session per factory on unlocked Android 9+ devices.
+
+## Sign-in and authority
+
+Synth City supports two access modes (see [Security model](/guide/security) and [Users and team Directors](/guide/users-and-team-directors)):
+
+- **Sign-in off (default):** A shared `OPERATOR_TOKEN` (shown as **Director key** in the UI) protects operator actions.
+- **Sign-in on:** Enabled only when all five settings are set: `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `OPERATOR_TOKEN`, `SYNTH_CITY_PUBLIC_URL`, and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`.
+  - **Users and roles:** Admitted GitHub accounts are either **admin** (factory settings, users, interactive terminals) or **member** (factory reads, creating teams). A **team Director** is assigned per team and can operate that team. The bootstrap admin, last-admin and last-Director guards prevent lock-out.
+  - **Emergency key:** `OPERATOR_TOKEN` becomes an audited emergency key acting as the bootstrap admin with Director authority on every team, for initial setup, claiming or undoing the bootstrap admin, and GitHub outages.
+  - **Browser and device flows:** Browser sign-in uses GitHub OAuth with PKCE and stores opaque sessions (`X-Synth-City-User-Session`) per tab in `sessionStorage` (default 12 hours idle, 7 days max). When `GITHUB_DEVICE_FLOW_ENABLED=true`, `synth` uses device sessions (capped at 24 hours) and the Android app requests read-only `mobile` sessions (GET, HEAD, sign-out and read-only/watch terminal tickets only; default 30 days max, 7 days idle).
+- **Centralized guards:** `backend/app/api/v1/route_authority.py`, `read_authority.py` and `deps.py` enforce read and write authority once at router mount in `router.py`, separately from harness scope (`apply_harness_scope`).
+
+## The factory loop
+
+### Scopes, work items, dispatch and verification
+
+A `TeamGithubScope` binds a team to a repository, label/branch rules and dispatch workspaces (`dispatch_workspace_provisioning.py`, `github_workspace_service.py`). The dispatch scheduler (`github_dispatch_scheduler.py`, `github_dispatch_service.py`) picks up ready issues and tracks each work item through its lifecycle (`work_item_states.py`): pending, active, review/verification, finished (`merged`, `completed`, `cancelled`), attention (`escalated`, `failed`), plus dispositions (`split`, `waiting`) and `deferred`.
+
+The verification loop (`github_verification_service.py`, `github_ci_watch_service.py`, `github_check_observation.py`) observes open PR heads, required CI checks, general and security reviews, and waiting reasons.
+
+### Auto-merge gates
+
+Delivery policy (`factory_delivery_policy.py`) is stored per scope and snapshotted onto each attempt. Before merging, backend rules enforce exact-head review sign-off (`github_head_acceptance_service.py`), required CI checks, revision and effort caps, daily merge budgets, and review or first-plan path holds.
+
+Every automatic merge records a `GithubMergeAttempt` row before calling GitHub (`github_merge_attempt_service.py`) so merged PRs classify cleanly as `automatic`, `outside` or `unknown`.
+
+### Campaigns, snapshots and retrospectives
+
+Campaign services (`backend/app/services/campaign_*` and `retro_*`) track milestone or label-scoped campaigns and produce deterministic snapshots (`campaign_snapshot_service.py`). A snapshot computes live and frozen counts, size-band lead times, stage breakdowns (`retro_stage_engine.py`), CI share (`retro_ci_status.py`), bottleneck diagnosis (`retro_bottleneck_service.py`, `retro_diagnosis_service.py`), and API-equivalent cost across readable Claude Code and Codex CLI rollout files (`campaign_cost_service.py`, `claude_cost_reader.py`, `codex_cost_reader.py`). Missing or unreadable history stays `unknown` with a reason, never zero.
+
+## Agent Mail, Supervisors, Agent Bridge and two-user deployment
+
+- **Agent Mail and external actors (`agent_mail_service.py`, `external_agent_mail_service.py`):** SQLite-backed team messaging for plans, clarifications, handovers and check-ins. Slot-bound agents authenticate with per-session capability tokens (`X-Synth-City-Session-Token`) verified against Linux `/proc` pane liveness. External actors authenticate with bearer tokens scoped to their bound teams.
+- **Managed Supervisors (`supervisor_sessions/`, `supervisor_runner/`, `supervisor_ownership.py`, `factory_supervisor.py`):** With sign-in on, a Director can launch an owned managed Supervisor in a dedicated Supervisor `tmux` server separate from ordinary agent panes. The controller identifies it per request by its recorded pane and fences that pane off from legacy bridge routes (`403 supervisor_pane_fenced` / WebSocket close `4403`). The owner and audited emergency key may type (one writer at a time); admins and Directors of every team it serves may watch. An admin-owned factory Supervisor covers unbound teams that admin directs.
+- **Agent Bridge (`agent_bridge/`, `cc_bridge/`, `bridge_terminal_tokens.py`):** Streams live `tmux` panes over WebSockets using single-use 30-second tokens bound to `(target, purpose)` (`readonly`, `interactive`, `attachment`) and same-origin host checks.
+- **Two-user deployment:** On Linux, the controller and agent sessions can run under separate OS accounts (`HARNESS_AGENT_USER`), isolating `backend/.env` (`chmod 600`) and SQLite state from agent panes. Cross-user terminal attach uses a narrow command-scoped `sudoers` rule (`!use_pty`), and agent-side config updates go through the allowlisted `agent-config` helper (`agent_config_client.py`).
+
+## Installation health and `doctor`
+
+`backend/app/services/installation/` implements the installation layout loader (`layout.py`), concurrent check runner and cache (`engine.py`, `runner.py`), 42 checks across machine, repository, harness, team and multi-user areas (`checks/`), the fail-closed **Settings in force** view (`settings_view.py`), activation readiness classification (`readiness.py`), scoped Director warning acknowledgements (`acknowledgements.py`), and guarded preview-and-confirm controller fixes (`fixes.py`).
+
+The companion CLI (`backend/app/cli/`) provides `synth-city doctor` (which runs the check suite against a read-only database connection without starting the controller) and `synth-city agent-mail apply` (which repairs Agent Mail configuration inside the calling agent user's home directory). See [Installation health](/guide/installation-health).
+
+## Backend layout
+
+**Stack:** Python 3.11+, FastAPI, async SQLAlchemy, aiosqlite, SQLite, Pydantic v2, APScheduler, MCP SDK.
 
 ```text
-backend/
-├── app/
-│   ├── main.py          # FastAPI app, CORS, lifespan
-│   ├── config.py        # Settings (code defaults; environment or backend/.env)
-│   ├── database.py      # Async SQLAlchemy engine, session, compatibility steps
-│   ├── api/v1/          # Route modules
-│   │   └── router.py    # Aggregates all routes
-│   ├── models/
-│   │   ├── database.py  # SQLAlchemy ORM models
-│   │   └── schemas.py   # Pydantic request/response models
-│   ├── services/        # Business logic services
-│   └── utils/           # Path and file utilities
+backend/app/
+├── main.py          # FastAPI app, CORS, lifespan, static serving of frontend/dist
+├── config.py        # pydantic-settings defaults (environment and backend/.env)
+├── database.py      # Async SQLAlchemy engine, sessions, SQLite compatibility steps
+├── cli/             # synth-city doctor and agent-mail apply entry points
+├── api/v1/          # Route modules, router.py mount table, route/read authority
+├── models/          # database.py (SQLAlchemy ORM), schemas.py (Pydantic models)
+├── services/        # Business logic grouped by domain (see below)
+└── utils/           # Safe paths, file, repo and process helpers
 ```
 
-### API Design
+### API route groups (`backend/app/api/v1/router.py`)
 
-All routes live under `/api/v1/`. The frontend's Vite dev server proxies `/api` requests to the backend at `http://localhost:8000`.
+All API routes live under `/api/v1/` (plus the public liveness probe `GET /health` on the root app):
 
-`router.py` defines `/health` and includes these route modules:
+- **Authentication and users:** `auth_github`, `auth_github_device`, `auth_sessions`, `users`
+- **Health and installation:** `/health`, `operations` (`/health/findings`, `/health/memory-diagnostics`), `installation` (`/installation/*`)
+- **Factory, teams and campaigns:** `factory`, `factory_supervisor`, `agent_teams`, `campaigns`, `campaign_asks`, `github_coordination`, `github_work_progress`, `factory_maintenance`
+- **Coordination and terminals:** `agent_mail`, `external_agent_mail`, `supervisor_sessions`, `agent_bridge`, `cc_bridge`
+- **Harnesses and native configuration:** `providers`, `harness_scope`, `config`, `codex_config`, `projects`, `cli`, `mcp`, `commands`, `plugins`, `hooks`, `permissions`, `agents`, `backup`, `output_styles`, `statusline`, `sessions`, `usage`, `memory`, `context`, `plans`, `status`
 
-- Health and operations: `/health` (in `router.py`) and `operations` (`/health/findings`, `/health/memory-diagnostics`)
-- Native and configuration modules: `harness_scope` (`/harness-scope`), `config`, `codex_config`, `providers`, `projects`, `cli`, `mcp` (`/mcp`), `commands`, `plugins`, `hooks`, `permissions`, `agents`, `backup`, `output_styles`, `statusline`, `sessions`, `usage`, `memory`, `context`, `plans`, `status`
-- Coordination modules: `agent_mail` (`/agent-mail`), `external_agent_mail` (`/external/agent-mail`), `agent_bridge` (`/agent-bridge`), `cc_bridge` (`/cc-bridge`)
-- Team and factory modules: `agent_teams` (`/agent-teams`, which also includes the `factory_delivery` routes), `campaigns`, `campaign_asks`, `github_coordination`, `github_work_progress` and `factory_maintenance` (all under `/agent-teams`), and `factory` (`/factory`)
+### Service groups (`backend/app/services/`)
 
-### Provider Boundaries
+- **Auth and access:** GitHub browser/device sign-in, opaque sessions, principals, bootstrap admin, team Directors, revocation, and Connect-a-phone QR payloads (`github_signin`, `github_device_signin`, `user_sessions`, `principal`, `user_bootstrap`, `team_directors_service`, `access_revocation`, `connect_phone`).
+- **Factory loop and GitHub delivery:** dispatch scheduler and workspace provisioning, work-item projections and states, delivery policy, verification, CI watch, head acceptance, merge attempts, recovery gates and audit events (`github_*`, `factory_*`, `work_item_states`, `dispatch_workspace_provisioning`).
+- **Campaigns and retrospectives:** campaign progress, snapshots, pace, suite metrics, cost readers and retrospective diagnosis (`campaign_*`, `retro_*`, `cost_reader_core`, `claude_cost_reader`, `codex_cost_reader`).
+- **Coordination and terminals:** Agent Mail and external Mail redaction/policy, Agent Bridge and CC Bridge terminal tokens, and managed Supervisor ownership, sessions and runner (`agent_mail_*`, `external_agent_mail_*`, `agent_bridge/`, `cc_bridge/`, `bridge_terminal_tokens`, `supervisor_sessions/`, `supervisor_runner/`, `supervisor_ownership`, `factory_supervisor`).
+- **Installation and operations:** installation checks, readiness, acknowledgements, fixes, operations health findings, heavy-read admission, maintenance operations and memory diagnostics (`installation/`, `operations_health_service`, `heavy_read_admission`, `maintenance_operations`, `memory_diagnostics`).
+- **Harnesses and native configuration:** provider registry and capabilities, per-harness activity and readiness probes, and native editors/backups (`providers/`, `provider_*`, `*_activity_service`, `config_service`, `codex_config_service`, `mcp_*`, `plugin_*`, `hook_service`, `backup_service`).
 
-Synth City keeps shared terminal viewing in Agent Bridge and pushes provider-specific behavior into provider modules, config services, diagnostics, and backup policy. The UI reads provider capabilities before showing controls so Codex users do not land on Claude-only mutation pages.
+### Provider boundaries
 
-Codex diagnostics are intentionally privacy-conservative. History, model cache, and SQLite files are not product data sources; diagnostics may summarize shape and parse state but must not expose prompt text, raw cache payloads, or SQLite contents.
+Synth City keeps shared terminal viewing in Agent Bridge and isolates harness-specific behaviour inside `backend/app/services/providers/`, config services, diagnostics and backup policy. The UI reads provider capabilities before showing controls so users do not land on unsupported mutation pages.
+
+Codex diagnostics stay privacy-conservative: history, model cache and SQLite files are not product data sources; diagnostics may report shape and parse state but must not expose prompt text or raw cache payloads.
+
+## Data and backups
 
 ### Database
 
-SQLite at `backend/synth_city.db`, auto-created on first run via `create_all()`. There is no general migration framework. At startup, Synth City then runs SQLite compatibility steps that add listed missing columns and indexes in place, and records named one-time data migrations in the `deck_compat_migrations` table. Do not delete the database to upgrade; existing data stays in place. Back up the database before an upgrade. The compatibility steps do not support downgrade or rollback, and a repair step stops when it finds duplicate constrained rows.
+SQLite defaults to `backend/synth_city.db` (override with `DATABASE_URL`) and is created on first run via `create_all()`. There is no general migration framework. At startup, `backend/app/database.py` runs SQLite compatibility steps that add missing columns and indexes in place and record named one-time data migrations in `deck_compat_migrations`.
 
-## Frontend
+Do not delete the database to upgrade; existing data stays in place. Back up the database before an upgrade. Compatibility steps do not support downgrade or rollback, and a repair step stops when it finds duplicate constrained rows.
 
-**Stack:** React 19 + Vite 8 + TypeScript + TailwindCSS + shadcn/ui
+### Backups
+
+Configuration backups are stored in `~/.albiex-synth-city/backups/` (`backend/app/services/backup_service.py`). Restore treats backup archives as untrusted input: it walks target paths with `O_NOFOLLOW`, restricts restored files to allowed harness paths, and requires explicit confirmation tokens before running hook/MCP commands or separate dependency installation.
+
+## Frontend layout
+
+**Stack:** React 19, Vite 8, TypeScript 6, Tailwind CSS 4, shadcn/ui, React Router 7, Recharts, xterm.js 6 (Node.js 22.12+).
 
 ```text
 frontend/src/
 ├── App.tsx              # Routes
-├── features/            # Feature modules
-│   └── <feature>/
-│       ├── *Page.tsx    # Main page component
-│       ├── components/  # Feature-specific components
-│       ├── api.ts       # API calls
-│       └── types.ts     # TypeScript types
+├── features/            # Self-contained feature modules (page, components, api, types)
 ├── components/
-│   ├── layout/          # Sidebar, header
-│   ├── shared/          # Reusable components
+│   ├── layout/          # Grouped sidebar, header, quick switcher
+│   ├── shared/          # Reusable components (MarkdownRenderer, dialogs, …)
 │   └── ui/              # shadcn/ui primitives
 ├── hooks/               # Custom React hooks
-├── contexts/            # React contexts (Dashboard, Project, Provider, Sidebar, Theme)
+├── contexts/            # DashboardContext, ProjectContext, ProviderContext, SidebarContext, ThemeContext
 ├── types/               # Shared TypeScript types
 └── lib/                 # API client, constants, utilities
 ```
 
-### Feature Modules
+### Feature module groups (`frontend/src/features/`)
 
-Each feature is self-contained in `frontend/src/features/<name>/` with its own page component, sub-components, API functions, and types.
+- **Factory and delivery:** `factory` (Overview, Work, Repositories, Insights/Retrospectives, Audit), `agent-teams`, `supervisor`, `agent-mail`, `cc-bridge`.
+- **Auth, users and installation:** `auth`, `users`, `installation`.
+- **Harnesses and native settings:** `harnesses`, `providers`, `native-settings`, `projects`, `config`, `mcp`, `commands`, `plugins`, `hooks`, `permissions`, `agents`, `skills`, `memory`, `output-styles`, `statusline`, `sessions`, `plans`, `context`, `usage`, `backup`.
 
-### State Management
-
-- **ProjectContext** — tracks the active project, persists across navigation
-- **ProviderContext** — tracks installed harnesses and active provider selection
-- **DashboardContext** — caches dashboard stats, refreshes on demand or project change
-- **SidebarContext** — tracks sidebar collapsed/expanded state
-- **ThemeContext** — dark/light mode
-- **React Router** — client-side routing with sidebar navigation
-
-## Key Decisions
+## Key decisions
 
 | Decision | Rationale |
-|----------|-----------|
-| SQLite over Postgres | Simple deployment, no external database needed |
-| Code defaults for settings | The dashboard starts without a `.env` file; factory polling and operator-protected actions need host settings |
-| Feature modules | Isolate each feature's code for maintainability |
-| shadcn/ui | Copy-paste components, full control over styling |
-| Async SQLAlchemy | Non-blocking database access in FastAPI |
+|---|---|
+| Single `/api/v1` API for all clients | Web UI, `synth` TUI and Android app share one auth and authority model with no extra backend service |
+| SQLite over an external database | Simple self-hosted deployment with zero external database to operate |
+| Code defaults for settings | The dashboard starts without a `.env` file; factory polling, operator actions and sign-in use host settings |
+| Centralized route and read authority | Authority rules live in one audited table instead of ad-hoc checks per handler |
+| Separate Supervisor tmux server | Keeps managed Supervisor panes isolated from ordinary agent panes and legacy bridge routes |
+| Feature modules on the frontend | Keeps each area's pages, components, API client and types self-contained |
+| Async SQLAlchemy + FastAPI | Non-blocking I/O across concurrent GitHub polling, WebSockets and client reads |
