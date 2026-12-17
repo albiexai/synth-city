@@ -5,5 +5,5 @@ i           Read GitHub issue · c for comments
 m           Choose a live agent terminal to attach
 H           Open the Overview: counts and active campaigns (read-only)
 p           View active campaign progress
-v           Hide / show observed changes
-? close  Esc back  q quit
+▼ more below
+↑/↓ scroll  PgUp/PgDn page  ? close  Esc back  q quit

@@ -6,7 +6,7 @@ Alongside the primary React web UI, Albiex Synth City **v4.5** ships two preview
 - **`clients/mobile`** — an Android-first Flutter prototype for read-only factory monitoring and read-only live terminal viewing against a disposable controller.
 
 ::: info Preview status
-Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. Neither client signs in as a factory user yet: the TUI sends only the operator key, and the Android preview sends no credential. With [sign-in](/guide/users-and-team-directors) on, factory reads require a signed-in user, so both clients are refused. Use them against a controller with sign-in off. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
+Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. The TUI can sign in with GitHub (`I`) and sign out (`O`). The Android preview sends no credential. With [sign-in](/guide/users-and-team-directors) on, factory reads require a signed-in user, so the Android preview is refused. Use it against a controller with sign-in off. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
 :::
 
 ## Go TUI and CLI (`clients/synth`)
@@ -24,7 +24,7 @@ make build      # outputs static binary at clients/synth/dist/synth
 make test       # runs go test ./...
 ```
 
-`make release` builds `dist/synth-linux-amd64`, `dist/synth-linux-arm64`, and `dist/SHA256SUMS` locally.
+`make release` builds `dist/synth-{linux,darwin}-{amd64,arm64}` and `dist/SHA256SUMS` locally.
 
 ### Commands
 
@@ -51,11 +51,11 @@ Key flags:
 
 Press `?` inside `synth` for the live keyboard legend:
 
-- **Workboard & detail:** `↑`/`↓` (`j`/`k`) to move/scroll, `Enter` to open detail, `d` to show/hide the Details pane, `t` to filter by team, `c` to cycle category, `s` to cycle sort (`updated` → `status` → `priority`), `/` to search across pages by GitHub issue number, `[` / `]` to paginate, `a` to jump to latest attention, `v` to toggle **Observed Changes**, `Space` to freeze/resume polling, and `r` to refresh.
+- **Workboard & detail:** `↑`/`↓` (`j`/`k`) to move the selection or scroll the focused pane, `Enter` or `d` to show/hide the Details pane, `t` to filter by team, `c` to cycle category, `s` to cycle sort (`updated` → `status` → `priority`), `/` to search across pages by GitHub issue number, `[` / `]` to paginate, `a` to jump to latest attention, `v` to toggle **Observed Changes**, `Space` to freeze/resume polling, and `r` to refresh.
 - **Needs you (`n`):** Team-scoped action list; `Enter` jumps directly to the referenced work item, agent pane picker, or Supervisor panel.
 - **Campaign progress (`p`):** Active campaign progress by team (`r` refreshes).
 - **Supervisor (`S` / `Shift+s`):** Read-only view of a team's Supervisor check-ins and last report (`GET /api/v1/agent-teams/presets/{id}/supervisor`). Requires `SYNTH_CITY_OPERATOR_TOKEN` and an HTTPS or loopback controller.
-- **Panes (`d`, `i`, `D`, `L`):** Four panes open under the list and follow the selected item: Details (`d` or `Enter`), the Issue (`i`), the pull request's files and diff (`D`), and the newest output of the item's agent (`L`). `Tab` and `Shift+Tab` move focus, `Shift+↑`/`↓` change the item from any pane, `f` fills the screen with the focused pane, `Esc` closes it, and `r` reads it again (in the PR pane, `.` and `,` pick a file). GitHub answers are kept for 5 minutes. The Agent pane only reads: it shows what the controller's preview returns, and `r` looks for the agent again. Below 100 columns one pane shows at a time. See the [client README](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md#panes).
+- **Panes (`d`, `i`, `D`, `L`):** Four panes open under the list and follow the selected item: Details (`d` or `Enter`), the Issue (`i`), the pull request's files and diff (`D`), and the newest output of the item's agent (`L`). `Tab` and `Shift+Tab` move focus, `Shift+↑`/`↓` change the item from any pane, `f` fills the screen with the focused pane, `Esc` closes it, and `r` reloads the Issue and PR panes (in the PR pane, `.` and `,` pick a file). In the Agent pane `r` looks for the agent again. In the list and in Details, `r` refreshes the board, and `/`, `c`, `s`, `t`, `w`, `[`, `]` and `Space` act on the board only when the list has focus. GitHub answers are kept for 5 minutes. The Agent pane only reads: it shows what the controller's preview returns, and `r` looks for the agent again. Below 100 columns one pane shows at a time. See the [client README](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md#panes).
 - **GitHub issue reader (`i`, `o`, `y`):** Reads the linked GitHub issue directly from `api.github.com` (in the Issue pane, `c` toggles comments, `[`/`]` pages comments, `o` opens in browser, `y` copies URL). Private issues use your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com` — never the controller's Director key.
 - **Live agent terminals (`m`):** Lists live agent panes for the current scope. Press `v` for a non-attaching preview (`Esc` returns), `Enter` to attach **read-only**, or `w` to attach **interactively** (requires `SYNTH_CITY_OPERATOR_TOKEN` + HTTPS or loopback). Press `Ctrl-]` to detach back to the agent list.
 

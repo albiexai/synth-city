@@ -129,7 +129,7 @@ With no active campaign, the board shows all time and explains why. If the board
 
 | Key | Action |
 |---|---|
-| `↑`/`↓` or `j`/`k` | Select work item on the board, or scroll detail panel |
+| `↑`/`↓` or `j`/`k` | Select work item on the board, or scroll the focused pane |
 | `Enter` | Show or hide the Details pane for the selected work item (see [Panes](#panes)) |
 | `d` | Show or hide the Details pane |
 | `Esc` | Return to the previous view |
@@ -156,7 +156,7 @@ With no active campaign, the board shows all time and explains why. If the board
 | `m` | Open the live agent terminal picker |
 | `r` | Refresh now |
 | `Space` | Freeze / resume automatic polling |
-| `?` | Show / hide keyboard help |
+| `?` | Show / hide keyboard help (`↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` scroll it when it is longer than the screen) |
 | `q` / `Ctrl-C` | Quit |
 
 ### Panes
@@ -177,9 +177,10 @@ Opening a pane from the list leaves focus on the list. Opening it from another p
 - **Full screen.** `f` makes the focused pane, or the list, fill the screen. `f` or `Esc` returns. Below 20 rows a pane already fills the screen, so `f` does nothing there.
 - **Close.** `Esc` closes the focused pane. With the list focused, it closes the first open pane in the order Details, Issue, PR, Agent. After a jump (`a`, **Needs you** or find), `Esc` goes back to the earlier selection, focus and full screen.
 - **Scroll.** `↑`/`↓` (`j`/`k`), `PgUp`/`PgDn`, `Home`/`End` (`g`/`G`) scroll the focused pane. A pane that is cut off says `▲ more above` or `▼ more below`.
-- **Reads.** A pane waits 250 ms for the selection to stop, so holding `↓` reads only the item where you stop. GitHub answers for the Issue and PR panes are kept for 5 minutes, and an old entry shows with `refreshing` in the title. `r` reads the focused pane again. A GitHub rate limit stays on screen until the 5 minutes pass or you press `r`. Freezing the board (`Space`) holds the reads.
+- **Reads.** A pane waits 250 ms for the selection to stop, so holding `↓` reads only the item where you stop. GitHub answers for the Issue and PR panes are kept for 5 minutes, and an old entry shows with `refreshing` in the title. `r` reloads the Issue and PR panes. In the Agent pane it looks for the agent again and reads its output. In the list and in Details, `r` refreshes the board. A GitHub rate limit stays on screen until the 5 minutes pass or you press `r`. Freezing the board (`Space`) holds the reads.
 - **PR pane.** `.` selects the next file and `,` the previous one. `o` opens the pull request's files page in your browser. The pane reads up to 100 files and says `Showing 100 of N files` for a larger pull request. A file with no diff, or a pull request that is too large, says so. Added and removed lines keep their `+` and `-`, so they read without colour.
 - **Agent pane.** The pane only reads: it never types into the agent. It shows what the controller's preview returns, the newest 512 lines at most, and says `[earlier output omitted]` when it cut. It finds the agent by the item's team and owner slot, and says `No agent terminal for this item` or `Several agents match; press m to choose` when it cannot. `r` looks for the agent again and then reads its output, so it finds an agent that was relaunched or started later. `m` opens the agent picker. The pane refreshes when the board refreshes.
+- **List keys.** `/`, `c`, `s`, `t`, `w`, `[`, `]` and `Space` act on the board only when the list has focus. With a pane focused, they do nothing.
 - **Follow mode.** `synth watch work ID` has no panes. Its `i` still opens the issue full screen.
 
 Colour is a second signal and never the only one. Failures are red, healthy and done states are green, running states are teal, and the words stay on screen. With `NO_COLOR` set, the screen has no colour and the focus marks, `+` and `-` still work. In a 256-colour terminal, such as tmux, error text is red in the dark and the light theme.

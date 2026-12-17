@@ -1,8 +1,11 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	tea "charm.land/bubbletea/v2"
 
 	"synth.local/client/internal/factory"
 )
@@ -13,10 +16,10 @@ func TestHelpCoversEveryPaneAndItsKeys(t *testing.T) {
 	for _, want := range []string{
 		"Show / hide the Details pane", "Show / hide the Issue pane", "Show / hide the PR pane", "Show / hide the Agent pane",
 		"Tab", "Shift+Tab", "Shift+↑/↓", "Move focus",
-		"Issue pane", "c comments", "[ ] pages", "r reload",
-		"PR pane", ". next file", ", previous file", "o open files",
-		"Agent pane", "r look for the agent again", "m choose agent",
-		"Details pane", "PgUp/PgDn",
+		"c comments", "[ ] pages", "r reload",
+		". next file", ", previous file", "o open files",
+		"r look for the agent again", "m choose agent",
+		"PgUp/PgDn", "act on the board only when the list has focus",
 	} {
 		if !strings.Contains(help, want) {
 			t.Errorf("the help does not say %q:\n%s", want, help)
@@ -114,5 +117,111 @@ func TestEscAfterAJumpRestoresFocusAndFullScreen(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// helpScreens presses ? at a size, then scrolls to the end one key at a time, and returns every screen it saw.
+func helpScreens(t *testing.T, width, height int, key string) []string {
+	t.Helper()
+	m, _, _ := plainBoard(t, 3)
+	m.width, m.height = width, height
+	m.key("?", epoch)
+	seen := []string{m.view()}
+	for range 80 {
+		m.key(key, epoch)
+		v := m.view()
+		if v == seen[len(seen)-1] {
+			break
+		}
+		seen = append(seen, v)
+	}
+	return seen
+}
+
+// The help scrolls, says so when it is cut off, and every row of it can be read, at real terminal sizes.
+func TestHelpScrollsAndEveryRowCanBeRead(t *testing.T) {
+	for _, size := range [][2]int{{160, 45}, {100, 30}, {90, 24}, {80, 24}, {160, 18}, {80, 15}} {
+		for _, key := range []string{"down", "pgdown", " "} {
+			name := fmt.Sprintf("%dx%d %q", size[0], size[1], key)
+			shown := map[string]bool{}
+			for _, v := range helpScreens(t, size[0], size[1], key) {
+				for _, line := range strings.Split(v, "\n") {
+					shown[strings.TrimRight(line, " ")] = true
+				}
+			}
+			m, _, _ := plainBoard(t, 3)
+			m.width, m.height = size[0], size[1]
+			for _, row := range helpRows(m.screen(epoch), ink(false)) {
+				if clipped := strings.TrimRight(clip(row, size[0]), " "); !shown[clipped] && strings.TrimSpace(clipped) != "" {
+					t.Errorf("%s: this help row never shows: %q", name, clipped)
+				}
+			}
+		}
+	}
+}
+
+func TestHelpMarkersAndFooterKeys(t *testing.T) {
+	for _, size := range [][2]int{{80, 24}, {100, 30}, {160, 45}} {
+		m, _, _ := plainBoard(t, 3)
+		m.width, m.height = size[0], size[1]
+		m.key("?", epoch)
+		top := m.view()
+		if !strings.Contains(top, "▼ more below") || strings.Contains(top, "▲") || !strings.Contains(top, "↑/↓ scroll") || !strings.Contains(top, "Esc back") {
+			t.Fatalf("%v: the top of a cut-off help has no marker or no scroll keys:\n%s", size, top)
+		}
+		m.key("down", epoch)
+		if v := m.view(); v == top || (!strings.Contains(v, "▲") && !strings.Contains(v, "▼")) {
+			t.Fatalf("%v: ↓ did not scroll the help", size)
+		}
+		m.key("end", epoch)
+		if v := m.view(); !strings.Contains(v, "▲ more above") || strings.Contains(v, "▼") || !strings.Contains(v, "Quit") && !strings.Contains(v, "q / Ctrl-C") {
+			t.Fatalf("%v: the end of the help shows no end marker, or not its last row:\n%s", size, v)
+		}
+		m.key("home", epoch)
+		if m.view() != top {
+			t.Fatalf("%v: Home did not return to the top", size)
+		}
+	}
+	// A help that fits has no marker, and offers no scroll keys.
+	m, _, _ := plainBoard(t, 3)
+	m.width, m.height = 160, 80
+	m.key("?", epoch)
+	if v := m.view(); strings.Contains(v, "▼") || strings.Contains(v, "▲") || strings.Contains(v, "↑/↓ scroll") {
+		t.Fatalf("a help that fits shows a marker or scroll keys:\n%s", v)
+	}
+}
+
+func TestHelpScrollSurvivesResizeAndClose(t *testing.T) {
+	m, _, _ := plainBoard(t, 3)
+	m.width, m.height = 80, 24
+	m.key("?", epoch)
+	m.key("end", epoch)
+	end := m.helpScroll
+	// A taller terminal: the stored scroll is clamped, so the first ↑ moves.
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 45})
+	_, limit := helpLayout(len(helpRows(m.screen(epoch), false)), compose(m.screen(epoch), false).body)
+	m.key("up", epoch)
+	if m.helpScroll != limit-1 && !(limit == 0 && m.helpScroll == 0) {
+		t.Fatalf("after a resize from %d, ↑ went to %d, want %d", end, m.helpScroll, limit-1)
+	}
+	// Closing the help forgets the scroll, with Esc and with ?.
+	for _, closer := range []string{"esc", "?"} {
+		m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		if !m.help {
+			m.key("?", epoch)
+		}
+		m.key("end", epoch)
+		if m.helpScroll == 0 {
+			t.Fatal("End did not scroll the help")
+		}
+		m.key(closer, epoch)
+		if m.help || m.helpScroll != 0 {
+			t.Fatalf("%s left the help open or scrolled (%v, %d)", closer, m.help, m.helpScroll)
+		}
+		m.key("?", epoch)
+		if !strings.Contains(m.view(), "Keyboard") {
+			t.Fatal("the help does not open at the top")
+		}
+		m.key("?", epoch)
 	}
 }
