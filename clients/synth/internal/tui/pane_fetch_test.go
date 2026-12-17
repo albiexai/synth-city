@@ -20,8 +20,23 @@ import (
 type fakeGitHub struct {
 	issues   []int64
 	comments []int
+	pulls    []int64
 	err      error
+	pullErr  error
+	pullData githubissue.PullFiles // what PullFiles returns; when empty, one small file
 	hasNext  bool
+}
+
+func (f *fakeGitHub) PullFiles(_ context.Context, _, _ string, pr int64) (githubissue.PullFiles, error) {
+	f.pulls = append(f.pulls, pr)
+	if f.pullErr != nil {
+		return githubissue.PullFiles{}, f.pullErr
+	}
+	if len(f.pullData.Files) > 0 {
+		return f.pullData, nil
+	}
+	file := githubissue.PullFile{Path: fmt.Sprintf("src/pr%d.go", pr), Status: "modified", Additions: 2, Deletions: 1, HasPatch: true, Patch: "@@ -1,2 +1,3 @@\n context\n-removed\n+added\n+added too"}
+	return githubissue.PullFiles{Files: []githubissue.PullFile{file}, Total: 1}, nil
 }
 
 func (f *fakeGitHub) Issue(_ context.Context, _, _ string, n int64) (githubissue.Issue, error) {
@@ -60,7 +75,7 @@ func plainBoard(t *testing.T, n int) (*model, *fakeGitHub, *testClock) {
 	m.width, m.height = 160, 40
 	var items []factory.Work
 	for i := 1; i <= n; i++ {
-		items = append(items, factory.Work{ID: int64(100 + i), IssueNumber: int64(i), GitHubOwner: "o", GitHubRepo: "r", Title: fmt.Sprintf("Item %d", i), Category: "active"})
+		items = append(items, factory.Work{ID: int64(100 + i), IssueNumber: int64(i), PR: int64(200 + i), GitHubOwner: "o", GitHubRepo: "r", Title: fmt.Sprintf("Item %d", i), Category: "active"})
 	}
 	sendPage(m, epoch, items...)
 	return m, gh, clk
@@ -480,10 +495,10 @@ func TestOpeningFromAnotherPaneShowsTheNewPane(t *testing.T) {
 // terminal size, on a fresh board that has those panes open.
 func paneStates(t *testing.T, fn func(name string, m *model, open []paneKind, focus int, full bool, height int)) {
 	t.Helper()
-	kinds := []paneKind{paneDetails, paneIssue}
-	keyOf := map[paneKind]string{paneDetails: "d", paneIssue: "i"}
+	kinds := []paneKind{paneDetails, paneIssue, panePR}
+	keyOf := map[paneKind]string{paneDetails: "d", paneIssue: "i", panePR: "D"}
 	for _, size := range [][2]int{{80, 18}, {80, 24}, {80, 45}, {160, 18}, {160, 24}, {160, 45}} {
-		for mask := range 4 { // which panes are open
+		for mask := range 1 << len(kinds) { // which panes are open
 			var open []paneKind
 			foci := []int{focusList}
 			for i, k := range kinds {
@@ -510,12 +525,18 @@ func paneStates(t *testing.T, fn func(name string, m *model, open []paneKind, fo
 	}
 }
 
+// boxed says a pane's box, with this title on its top edge, is drawn. The title alone may be
+// only a name in the tab strip, which lists every open pane.
+func boxed(view, title string) bool {
+	return strings.Contains(view, "╭ "+title) || strings.Contains(view, "┏ ▶ "+title)
+}
+
 // TestOpeningAndClosingSweep presses d, Enter and i in every state. The pane that was
 // opened must be drawn, and must have focus when it was opened from another pane. A pane
 // that was closed leaves the previous open pane, or the list, drawn.
 func TestOpeningAndClosingSweep(t *testing.T) {
-	titles := map[paneKind]string{paneDetails: "Details · work #101", paneIssue: "Reading issue #1…"}
-	for key, target := range map[string]paneKind{"d": paneDetails, "enter": paneDetails, "i": paneIssue} {
+	titles := map[paneKind]string{paneDetails: "Details · work #101", paneIssue: "Reading issue #1…", panePR: "Reading PR #201…"}
+	for key, target := range map[string]paneKind{"d": paneDetails, "enter": paneDetails, "i": paneIssue, "D": panePR} {
 		paneStates(t, func(name string, m *model, open []paneKind, focus int, full bool, height int) {
 			name += " key " + key
 			m.key(key, epoch)
@@ -528,7 +549,11 @@ func TestOpeningAndClosingSweep(t *testing.T) {
 					}
 				}
 				listFull := full && focus == focusList && height >= 20 // made full screen on purpose; under 20 rows a pane has the screen
-				if len(rest) > 0 && !listFull && !strings.Contains(v, titles[rest[0]]) {
+				drawn := false                                         // with more than one pane left and room for one, the layout picks which
+				for _, k := range rest {
+					drawn = drawn || boxed(v, titles[k])
+				}
+				if len(rest) > 0 && !listFull && !drawn {
 					t.Fatalf("%s: the pane left open is not drawn:\n%s", name, v)
 				}
 				if (len(rest) == 0 || listFull) && !strings.Contains(v, "All work") {
@@ -542,7 +567,7 @@ func TestOpeningAndClosingSweep(t *testing.T) {
 				}
 				return
 			}
-			if !strings.Contains(v, titles[target]) {
+			if !boxed(v, titles[target]) {
 				t.Fatalf("%s: the pane that was opened is not drawn:\n%s", name, v)
 			}
 			if want := map[bool]int{true: focusList, false: int(target)}[focus == focusList]; m.panes.focus != want {

@@ -14,12 +14,10 @@ All time · No active campaign
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-┏ ▶ Details · work #11  …┓╭ Reading issue #2511…  i ─────────────╮╭ PR · work #11  D ─────────────────────────────────╮╭ Agent · work #11  L ──────────────────╮
-┃First item              ┃│First item                            ││                                                   ││                                       │
+┏ ▶ Details · work #11  …┓╭ Reading issue #2511…  i ─────────────╮╭ Reading PR #31…  D ───────────────────────────────╮╭ Agent · work #11  L ──────────────────╮
+┃First item              ┃│First item                            ││Reading pull request files from GitHub…            ││                                       │
 ┃GitHub team/project#2511┃│                                      ││                                                   ││                                       │
-┃PR #31                  ┃│Reading issue from GitHub…            ││                                                   ││                                       │
-┃https://github.com/team/┃│                                      ││                                                   ││                                       │
-┃project/pull/31         ┃│                                      ││                                                   ││                                       │
+┃PR #31 https://github.c…┃│Reading issue from GitHub…            ││                                                   ││                                       │
 ┃State active            ┃│                                      ││                                                   ││                                       │
 ┃Waiting A long reason   ┃│                                      ││                                                   ││                                       │
 ┃the item is waiting. A  ┃│                                      ││                                                   ││                                       │
@@ -29,6 +27,8 @@ All time · No active campaign
 ┃long reason the item is ┃│                                      ││                                                   ││                                       │
 ┃waiting. A long reason  ┃│                                      ││                                                   ││                                       │
 ┃the item is waiting. A  ┃│                                      ││                                                   ││                                       │
+┃long reason the item is ┃│                                      ││                                                   ││                                       │
+┃waiting. A long reason  ┃│                                      ││                                                   ││                                       │
 ┃▼ more below            ┃│                                      ││                                                   ││                                       │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━┛╰──────────────────────────────────────╯╰───────────────────────────────────────────────────╯╰───────────────────────────────────────╯
 Observed changes   v hide  ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

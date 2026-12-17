@@ -170,3 +170,13 @@ func TestReadPullFilesRefusesBadResponses(t *testing.T) {
 		t.Error("invalid reference accepted")
 	}
 }
+
+func TestReadPullFilesBlankPatchHasNoPatch(t *testing.T) {
+	noGH(t)
+	got, err := readPullFiles(t.Context(), "a", "b", 1, transportFunc(func(*http.Request) (*http.Response, error) {
+		return response(200, `[{"filename":"f","status":"modified","additions":0,"deletions":0,"patch":"\u001b[31m\u001b[0m \n  "}]`), nil
+	}))
+	if err != nil || len(got.Files) != 1 || got.Files[0].HasPatch || got.Files[0].Patch != "" {
+		t.Fatalf("a patch that is blank once cleaned counts as a patch: %+v, %v", got, err)
+	}
+}

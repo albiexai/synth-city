@@ -205,9 +205,11 @@ func paneTitle(s screen, k paneKind, full bool) (title, key string) {
 				title = "Issue " + n
 			}
 		}
-	case panePR, paneAgent:
-		// These panes get their content in later tasks. Until then each has a title.
-		title, key = [...]string{panePR: "PR", paneAgent: "Agent"}[k], [...]string{panePR: "D", paneAgent: "L"}[k]
+	case panePR:
+		title, key = prTitle(s.PRPane), "D"
+	case paneAgent:
+		// The Agent pane gets its content in a later task. Until then it has a title.
+		title, key = "Agent", "L"
 		if s.Selected != 0 {
 			title += " · work " + workID(s.Selected)
 		}
@@ -238,6 +240,8 @@ func paneBody(s screen, p ink, k paneKind, w, h int) []string {
 		return rows
 	case paneIssue:
 		return issuePaneBody(s, p, w, h)
+	case panePR:
+		return prPaneBody(s, p, w, h)
 	}
 	return nil
 }
@@ -367,8 +371,10 @@ func (m *model) paneGlobal(key string, now time.Time) (tea.Cmd, bool) {
 		if !m.forcedFull() && len(m.panes.visible()) > 0 {
 			m.panes.full = !m.panes.full
 		}
-	case "D", "L":
-		// The PR and Agent panes are built in later tasks.
+	case "D":
+		return m.togglePR(), true
+	case "L":
+		// The Agent pane is built in a later task.
 	case "esc":
 		switch {
 		case m.panes.full && !m.forcedFull():
@@ -384,8 +390,11 @@ func (m *model) paneGlobal(key string, now time.Time) (tea.Cmd, bool) {
 
 // paneKey handles a key for the focused pane. It reports whether the pane used the key.
 func (m *model) paneKey(kind paneKind, key string, now time.Time) (tea.Cmd, bool) {
-	if kind == paneIssue {
+	switch kind {
+	case paneIssue:
 		return m.issuePaneKey(key, now)
+	case panePR:
+		return m.prPaneKey(key, now)
 	}
 	if kind != paneDetails {
 		return nil, false

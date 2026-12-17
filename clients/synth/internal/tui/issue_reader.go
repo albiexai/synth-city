@@ -342,7 +342,7 @@ func toneRow(p ink, l issueLine, w int) string {
 	case mutedTone:
 		return p.apply(quiet, text)
 	case errorTone:
-		return p.apply(alert, text)
+		return p.apply(stateStyle(meaningFailed), text) // a failed read is red, as everywhere else
 	}
 	return text
 }

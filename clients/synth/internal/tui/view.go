@@ -503,7 +503,12 @@ func detailFacts(s screen, p ink, width, height int) ([]string, int) {
 		add("GitHub", ref, link)
 	}
 	if work.PR > 0 {
-		add("PR", fmt.Sprintf("#%d %s", work.PR, pullURL(*work)), link)
+		// The address is clipped, not wrapped. y and P use the full address.
+		valueWidth := width - labelWidth
+		if width < 30 || width < labelWidth+8 {
+			valueWidth = width - len("PR ")
+		}
+		add("PR", clip(fmt.Sprintf("#%d %s", work.PR, pullURL(*work)), max(1, valueWidth)), link)
 	}
 	add("State", categoryLabel(work.Category), categoryStyle(work.Category))
 	if work.RawCategory != "" {
@@ -602,6 +607,9 @@ func keyStrip(s screen, p ink) string {
 	var hints []string
 	// issueKeys: the Issue pane has focus and shows an issue, so it takes the reading keys.
 	issueKeys := s.Panes.focus == int(paneIssue) && s.Panes.open[paneIssue] && s.IssuePane != nil && !s.IssuePane.noRef && !s.IssuePane.unread
+	// prKeys: the PR pane has focus and has a pull request, so it takes o and r. prFiles: it also has files to scroll.
+	prKeys := s.Panes.focus == int(panePR) && s.Panes.open[panePR] && s.PRPane != nil && !s.PRPane.noPR && !s.PRPane.unread
+	prFiles := prKeys && s.PRPane.ready()
 	issueHint := "i issue"
 	if s.Panes.open[paneIssue] {
 		issueHint = "i hide issue"
@@ -635,7 +643,16 @@ func keyStrip(s screen, p ink) string {
 				c = "c description"
 			}
 			hints = []string{"↑/↓ scroll", "PgUp/PgDn page", c, "r reload", "Tab next", "Shift+↑/↓ item"}
-		} else if s.Panes.focus == int(paneIssue) { // no issue to read: the pane takes no reading keys
+		} else if prKeys {
+			hints = []string{"Tab next", "Shift+↑/↓ item"}
+			if prFiles {
+				hints = []string{"↑/↓ scroll", "PgUp/PgDn page", ". next file", ", previous file", "Tab next", "Shift+↑/↓ item"}
+			}
+			if s.PRPane.cancel == nil { // r does nothing while a read is running
+				hints = append(hints, "r reload")
+			}
+			hints = append(hints, "o open files")
+		} else if s.Panes.focus == int(paneIssue) || s.Panes.focus == int(panePR) { // nothing to read: the pane takes no reading keys
 			hints = []string{"Tab next", "Shift+↑/↓ item"}
 		}
 		if s.Height >= 20 {
@@ -674,7 +691,7 @@ func keyStrip(s screen, p ink) string {
 		if s.Frozen {
 			freeze = "Space resume"
 		}
-		if !issueKeys { // the Issue pane takes r for its own reload
+		if !issueKeys && !prKeys { // the Issue and PR panes take r for their own reload
 			hints = append(hints, "r refresh")
 		}
 		if s.Panes.focus == focusList || !s.Panes.open[s.Panes.focus] { // a focused pane drops Space
