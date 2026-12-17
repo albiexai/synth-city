@@ -29,9 +29,24 @@ const focusList = -1
 // paneSet says which panes are open, which one has focus, and whether the focused
 // one fills the screen. focus is focusList or a paneKind.
 type paneSet struct {
-	open  [paneKinds]bool
-	focus int
-	full  bool
+	open   [paneKinds]bool
+	focus  int
+	full   bool
+	opened int // the pane opened last, as its kind plus one; 0 when none was
+}
+
+// show opens a pane, and makes it the one on screen when only one fits. A pane that
+// fills the screen, or the list in full screen, would hide it, so it gives way. Opening
+// from the list does not move focus. Opening from another pane moves focus to the new
+// pane, because the focused pane is the one that shows when only one fits.
+func (s *paneSet) show(k paneKind) {
+	s.open[k], s.opened = true, int(k)+1
+	if s.focus != focusList {
+		s.focus = int(k) // a full screen stays, and now shows the new pane
+	}
+	if s.full && s.focus != int(k) {
+		s.full = false
+	}
 }
 
 // visible lists the open panes in display order.
@@ -43,6 +58,17 @@ func (s paneSet) visible() []paneKind {
 		}
 	}
 	return out
+}
+
+// hide closes a pane. When it had focus, the list gets focus and a full screen ends.
+func (s *paneSet) hide(k paneKind) {
+	s.open[k] = false
+	if s.focus == int(k) {
+		s.focus, s.full = focusList, false
+	}
+	if len(s.visible()) == 0 {
+		s.full = false
+	}
 }
 
 // paneRect is a place in the body area. The list and every pane are rectangles.
@@ -79,8 +105,11 @@ func layoutPanes(width, height int, s paneSet, forceFull bool) paneLayout {
 	if len(visible) == 0 {
 		return paneLayout{list: whole}
 	}
-	// The focused pane, when it is open. Otherwise the last pane in display order.
+	// The focused pane, when it is open. Otherwise the pane opened last, or else the last in display order.
 	focused := visible[len(visible)-1]
+	if k := s.opened - 1; k >= 0 && k < paneKinds && s.open[k] {
+		focused = paneKind(k)
+	}
 	if s.focus >= 0 && s.focus < paneKinds && s.open[s.focus] {
 		focused = paneKind(s.focus)
 	}
@@ -164,9 +193,21 @@ func boxPane(p ink, title, key string, body []string, w, h int, focused bool) []
 // In full screen, the title also says where the item is in the list: "2 of 5".
 func paneTitle(s screen, k paneKind, full bool) (title, key string) {
 	switch k {
-	case paneIssue, panePR, paneAgent:
+	case paneIssue:
+		title, key = "Issue", "i"
+		if v := s.IssuePane; v != nil && !v.noRef && !v.unread {
+			switch n := workID(v.work.IssueNumber); {
+			case v.loading() && !v.refreshing:
+				title = "Reading issue " + n + "…"
+			case v.refreshing:
+				title = "Issue " + n + " · refreshing"
+			default:
+				title = "Issue " + n
+			}
+		}
+	case panePR, paneAgent:
 		// These panes get their content in later tasks. Until then each has a title.
-		title, key = [...]string{paneIssue: "Issue", panePR: "PR", paneAgent: "Agent"}[k], [...]string{paneIssue: "i", panePR: "D", paneAgent: "L"}[k]
+		title, key = [...]string{panePR: "PR", paneAgent: "Agent"}[k], [...]string{panePR: "D", paneAgent: "L"}[k]
 		if s.Selected != 0 {
 			title += " · work " + workID(s.Selected)
 		}
@@ -191,11 +232,48 @@ func paneTitle(s screen, k paneKind, full bool) (title, key string) {
 
 // paneBody is the content of a pane in a w by h space.
 func paneBody(s screen, p ink, k paneKind, w, h int) []string {
-	if k == paneDetails {
+	switch k {
+	case paneDetails:
 		rows, _ := detailWindow(s, p, w, h)
 		return rows
+	case paneIssue:
+		return issuePaneBody(s, p, w, h)
 	}
 	return nil
+}
+
+// issuePaneBody is the Issue pane's text: the issue, or its comments under a heading.
+func issuePaneBody(s screen, p ink, w, h int) []string {
+	v := s.IssuePane
+	switch {
+	case v == nil:
+		return nil
+	case v.noRef:
+		return []string{p.apply(quiet, "No GitHub issue for this item")}
+	case v.unread:
+		return []string{p.apply(quiet, "The item's details are not read yet")}
+	}
+	var rows []string
+	if v.showComments {
+		head := fmt.Sprintf("Comments · page %d", v.comments.page)
+		if v.comments.page > 1 {
+			head += "  [ prev"
+		}
+		if v.comments.data.HasNext {
+			head += "  ] next"
+		}
+		rows = append(rows, p.apply(accent, clip(head, w)))
+	}
+	text := v.window(w, h)
+	pane := v.pane()
+	margin := strings.Repeat(" ", issueMargin(w))
+	for _, l := range pane.lines[pane.offset:min(len(pane.lines), pane.offset+text)] {
+		rows = append(rows, margin+toneRow(p, l, w-len(margin)))
+	}
+	if len(pane.lines) > text && text < v.rows(h) { // a row was kept for the marker
+		rows = append(rows, p.apply(quiet, clip(moreMarker(pane.offset, len(pane.lines)-text), w)))
+	}
+	return rows
 }
 
 // paneRows draws the board with panes open: the list in a box on top, then the
@@ -306,11 +384,15 @@ func (m *model) paneGlobal(key string, now time.Time) (tea.Cmd, bool) {
 
 // paneKey handles a key for the focused pane. It reports whether the pane used the key.
 func (m *model) paneKey(kind paneKind, key string, now time.Time) (tea.Cmd, bool) {
+	if kind == paneIssue {
+		return m.issuePaneKey(key, now)
+	}
 	if kind != paneDetails {
 		return nil, false
 	}
 	limit, page := m.detailsLimit(now)
 	at := &m.paneScroll[paneDetails]
+	*at = max(0, min(*at, limit)) // the content may have got shorter since it was drawn
 	switch key {
 	case "up", "k":
 		*at--

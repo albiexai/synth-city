@@ -22,6 +22,34 @@ type issueReader struct {
 	comments     *commentRead
 	showComments bool
 	linkNotice   string
+	// For the Issue pane. pending: the read has not arrived. refreshing: the text on
+	// screen came from the cache and a new read is on its way. noRef: no GitHub issue.
+	// unread: the item is pinned and its facts have not been read, so nothing is known about its issue.
+	pending, refreshing, noRef, unread bool
+}
+
+func (v *issueReader) loading() bool { return v.cancel != nil || v.pending }
+
+// rows is how many lines of text fit in h rows. In comments mode one row is the heading.
+func (v *issueReader) rows(h int) int {
+	if v.showComments {
+		return max(1, h-1)
+	}
+	return h
+}
+
+// window lays the text out for a pane body of w by h cells and says how many text rows
+// it has. When the text does not fit, the last row is left for the marker.
+func (v *issueReader) window(w, h int) int {
+	rows, p := v.rows(h), v.pane()
+	offset := p.offset
+	v.layout(w, rows+2) // the layout reserves two rows that the pane does not have
+	if len(p.lines) > rows && rows >= 2 {
+		rows--
+		p.offset = offset // the first layout clamped it for one row more than there is
+		v.layout(w, rows+2)
+	}
+	return rows
 }
 
 type readerPane struct {
@@ -57,8 +85,9 @@ func (m *model) readIssue(work factory.Work) tea.Cmd {
 	v := &issueReader{work: work, cancel: cancel}
 	m.issue = v
 	v.layout(m.width, m.height)
+	gh := m.gh()
 	return func() tea.Msg {
-		doc, err := githubissue.Read(ctx, work.GitHubOwner, work.GitHubRepo, work.IssueNumber)
+		doc, err := gh.Issue(ctx, work.GitHubOwner, work.GitHubRepo, work.IssueNumber)
 		return issueResult{v, doc, err}
 	}
 }
@@ -76,6 +105,10 @@ func (m *model) closeIssue() {
 }
 
 func (m *model) receiveIssue(msg issueResult) {
+	if msg.reader == m.ipane && m.ipane != nil {
+		m.receivePaneIssue(msg)
+		return
+	}
 	if msg.reader != m.issue {
 		return
 	}
@@ -87,31 +120,33 @@ func (m *model) receiveIssue(msg issueResult) {
 	}
 }
 
-func (m *model) readComments(page int) tea.Cmd {
-	v := m.issue
+func (m *model) readComments(v *issueReader, page, width, height int) tea.Cmd {
 	if v.comments != nil && v.comments.cancel != nil {
 		v.comments.cancel()
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	r := &commentRead{page: page, cancel: cancel}
 	v.comments = r
-	v.layout(m.width, m.height)
-	work := v.work
+	v.layout(width, height)
+	work, gh := v.work, m.gh()
 	return func() tea.Msg {
-		data, err := githubissue.ReadComments(ctx, work.GitHubOwner, work.GitHubRepo, work.IssueNumber, page)
+		data, err := gh.Comments(ctx, work.GitHubOwner, work.GitHubRepo, work.IssueNumber, page)
 		return commentResult{r, data, err}
 	}
 }
 
 func (m *model) receiveComments(msg commentResult) {
-	if m.issue == nil || m.issue.comments != msg.read {
+	for _, v := range []*issueReader{m.issue, m.ipane} {
+		if v == nil || v.comments != msg.read {
+			continue
+		}
+		r := msg.read
+		r.cancel()
+		r.cancel, r.data, r.err, r.pane.width = nil, msg.data, msg.err, 0
+		if v == m.issue && v.showComments {
+			v.layout(m.width, m.height) // the Issue pane lays itself out each time it is drawn
+		}
 		return
-	}
-	r := msg.read
-	r.cancel()
-	r.cancel, r.data, r.err, r.pane.width = nil, msg.data, msg.err, 0
-	if m.issue.showComments {
-		m.issue.layout(m.width, m.height)
 	}
 }
 
@@ -123,32 +158,46 @@ func (v *issueReader) pane() *readerPane {
 }
 
 func (m *model) issueKey(key string) tea.Cmd {
-	v := m.issue
-	pane := v.pane()
-	page := max(1, m.height-2)
-	switch key {
-	case "esc", "i":
+	if key == "esc" || key == "i" {
 		m.closeIssue()
 		return nil
+	}
+	return m.readerKey(m.issue, key, m.width, m.height, max(1, m.height-2))
+}
+
+// readerKey handles the reading keys for the full-screen reader and the Issue pane.
+// The text fits in height-2 rows. page is how far PgUp and PgDn go.
+func (m *model) readerKey(v *issueReader, key string, width, height, page int) tea.Cmd {
+	pane := v.pane()
+	pane.clamp(height) // the text may have got shorter since it was last drawn
+	switch key {
 	case "c":
 		v.showComments = !v.showComments
 		if v.showComments && v.comments == nil {
-			return m.readComments(1)
+			return m.readComments(v, 1, width, height)
 		}
-		v.layout(m.width, m.height)
+		v.layout(width, height)
 		return nil
 	case "[":
 		if v.showComments && v.comments.page > 1 {
-			return m.readComments(v.comments.page - 1)
+			return m.readComments(v, v.comments.page-1, width, height)
 		}
 	case "]":
 		if v.showComments && v.comments.data.HasNext {
-			return m.readComments(v.comments.page + 1)
+			return m.readComments(v, v.comments.page+1, width, height)
 		}
 	case "r":
 		if v.showComments {
 			if v.comments.cancel == nil {
-				return m.readComments(v.comments.page)
+				return m.readComments(v, v.comments.page, width, height)
+			}
+			return nil
+		}
+		if v == m.ipane { // a reload skips the cache and the settle
+			delete(m.cache.issues, v.work.ID)
+			if v.cancel == nil {
+				v.pending, v.refreshing, v.description.width = true, false, 0
+				return m.fetchIssue(v)
 			}
 			return nil
 		}
@@ -169,7 +218,7 @@ func (m *model) issueKey(key string) tea.Cmd {
 	case "end", "G":
 		pane.offset = len(pane.lines)
 	}
-	pane.clamp(m.height)
+	pane.clamp(height)
 	return nil
 }
 
@@ -219,7 +268,7 @@ func (v *issueReader) layout(width, height int) {
 			}
 			p.add("", prose)
 			switch {
-			case v.cancel != nil:
+			case v.loading() && !v.refreshing:
 				p.add("Reading issue from GitHub…", mutedTone)
 			case v.err != nil:
 				p.add(plain(v.err.Error()), errorTone)
@@ -282,6 +331,22 @@ func (p *readerPane) markdown(text string) {
 	}
 }
 
+// toneRow clips a line to w cells and gives it the style of its tone.
+func toneRow(p ink, l issueLine, w int) string {
+	text := clip(l.text, w)
+	switch l.tone {
+	case titleTone:
+		return p.apply(itemStyle, text) // the issue's title, an item name
+	case headingTone:
+		return p.apply(accent, text)
+	case mutedTone:
+		return p.apply(quiet, text)
+	case errorTone:
+		return p.apply(alert, text)
+	}
+	return text
+}
+
 func renderIssue(s screen, p ink) string {
 	v, w, h := s.issue, s.Width, s.Height
 	pane := v.pane()
@@ -311,18 +376,7 @@ func renderIssue(s screen, p ink) string {
 	}
 	margin := strings.Repeat(" ", issueMargin(w))
 	for _, l := range pane.lines[pane.offset:min(len(pane.lines), pane.offset+h-2)] {
-		text := clip(l.text, w-len(margin))
-		switch l.tone {
-		case titleTone:
-			text = p.apply(itemStyle, text) // the issue's title, an item name
-		case headingTone:
-			text = p.apply(accent, text)
-		case mutedTone:
-			text = p.apply(quiet, text)
-		case errorTone:
-			text = p.apply(alert, text)
-		}
-		rows = append(rows, margin+text)
+		rows = append(rows, margin+toneRow(p, l, w-len(margin)))
 	}
 	for len(rows) < h-1 {
 		rows = append(rows, "")

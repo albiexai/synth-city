@@ -442,15 +442,20 @@ func detailWindow(s screen, p ink, w, h int) ([]string, int) {
 		return rows, limit
 	}
 	rows, limit = detailFacts(s, p, w, h-1) // one row goes to the marker
-	offset := min(max(s.DetailScroll, 0), limit)
-	marker := "▼ more below"
+	return append(rows, p.apply(quiet, clip(moreMarker(s.DetailScroll, limit), w))), limit
+}
+
+// moreMarker is the sign on the last row of a pane whose text does not fit: ▼ more
+// below, ▲ more above, or both. offset is how far the text is scrolled, and limit how far it can go.
+func moreMarker(offset, limit int) string {
+	offset = min(max(offset, 0), limit)
 	switch {
 	case offset > 0 && offset < limit:
-		marker = "▲▼ more above and below"
+		return "▲▼ more above and below"
 	case offset > 0:
-		marker = "▲ more above"
+		return "▲ more above"
 	}
-	return append(rows, p.apply(quiet, clip(marker, w))), limit
+	return "▼ more below"
 }
 
 // detailFacts is the body of the details: the item's facts, or why there are none.
@@ -595,6 +600,12 @@ func keyStrip(s screen, p ink) string {
 		endWidth += len("? help  ")
 	}
 	var hints []string
+	// issueKeys: the Issue pane has focus and shows an issue, so it takes the reading keys.
+	issueKeys := s.Panes.focus == int(paneIssue) && s.Panes.open[paneIssue] && s.IssuePane != nil && !s.IssuePane.noRef && !s.IssuePane.unread
+	issueHint := "i issue"
+	if s.Panes.open[paneIssue] {
+		issueHint = "i hide issue"
+	}
 	hasPR := s.Detail != nil && s.Detail.PR > 0
 	feedHint := "v hide changes"
 	if s.FeedHidden {
@@ -618,6 +629,15 @@ func keyStrip(s screen, p ink) string {
 	case s.Panes.focus != focusList && s.Panes.open[s.Panes.focus]:
 		// A pane has focus: its keys first, then the keys that always work.
 		hints = []string{"↑/↓ scroll", "PgUp/PgDn page", "Tab next", "Shift+↑/↓ item"}
+		if issueKeys {
+			c := "c comments"
+			if v := s.IssuePane; v != nil && v.showComments {
+				c = "c description"
+			}
+			hints = []string{"↑/↓ scroll", "PgUp/PgDn page", c, "r reload", "Tab next", "Shift+↑/↓ item"}
+		} else if s.Panes.focus == int(paneIssue) { // no issue to read: the pane takes no reading keys
+			hints = []string{"Tab next", "Shift+↑/↓ item"}
+		}
 		if s.Height >= 20 {
 			if s.Panes.full {
 				hints = append(hints, "f back")
@@ -625,13 +645,16 @@ func keyStrip(s screen, p ink) string {
 				hints = append(hints, "f full screen")
 			}
 		}
-		hints = append(hints, "d hide details", "i issue", "Esc back")
+		if s.Panes.open[paneDetails] {
+			hints = append(hints, "d hide details")
+		}
+		hints = append(hints, issueHint, "Esc back")
 	default:
 		details := "Enter details"
 		if s.Panes.open[paneDetails] {
 			details = "d hide details"
 		}
-		hints = []string{details, "n needs you", "i issue", "/ find", "m agents", "S Supervisor", feedHint}
+		hints = []string{details, "n needs you", issueHint, "/ find", "m agents", "S Supervisor", feedHint}
 		if s.BoardScope != "" {
 			hints = append([]string{"w scope"}, hints...)
 		}
@@ -651,7 +674,9 @@ func keyStrip(s screen, p ink) string {
 		if s.Frozen {
 			freeze = "Space resume"
 		}
-		hints = append(hints, "r refresh")
+		if !issueKeys { // the Issue pane takes r for its own reload
+			hints = append(hints, "r refresh")
+		}
 		if s.Panes.focus == focusList || !s.Panes.open[s.Panes.focus] { // a focused pane drops Space
 			hints = append(hints, freeze)
 		}

@@ -48,6 +48,8 @@ func TestCopyIssueURL(t *testing.T) {
 	copyAndCheck()
 	m.key("i", epoch)
 	copyAndCheck()
+	m.key("tab", epoch) // focus Details, then the Issue pane, where c shows the comments
+	m.key("tab", epoch)
 	m.key("c", epoch)
 	helper("wl-copy", "exit 1")
 	helper("xsel", `[ "$*" = "--clipboard --input" ] && exec /bin/cat > "$TEST_CLIP"`)

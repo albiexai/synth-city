@@ -22,6 +22,7 @@ func paneBoard(t *testing.T, width, height, focus int, kinds ...paneKind) *model
 		m.panes.open[k] = true
 	}
 	m.panes.focus = focus
+	m.followIssue()
 	return m
 }
 

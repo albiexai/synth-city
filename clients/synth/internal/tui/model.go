@@ -34,7 +34,8 @@ type screen struct {
 	SortUnsupported                        bool
 	HasNext, HasPrev                       bool
 	Panes                                  paneSet
-	Pinned                                 bool // the pane shows an item that is not on this page, read by ID
+	IssuePane                              *issueReader // what the Issue pane shows, when it is open
+	Pinned                                 bool         // the pane shows an item that is not on this page, read by ID
 	// DetailNote replaces the pinned item's facts while nothing is known about it:
 	// the by-ID read is still running (DetailFail false) or it failed. DetailErr is a
 	// failed refresh, shown above the facts that the last good read gave.
@@ -132,6 +133,7 @@ type returnPoint struct {
 	overlay bool
 	details bool // the Details pane was open before the jump
 	full    bool // a pane filled the screen before the jump
+	focus   int  // the pane that had focus, or focusList
 }
 
 type bookmark struct {
@@ -183,8 +185,15 @@ type model struct {
 	pinned   *inspection // the Details pane's item while it is not on the current page, read by ID
 	panes    paneSet
 	returns  []returnPoint // where Esc goes back to after a jump
-	// paneScroll is how far each pane is scrolled. Only Details scrolls so far.
+	// paneScroll is how far each pane is scrolled. Only Details uses it: the Issue
+	// pane's reader keeps its own offset.
 	paneScroll [paneKinds]int
+	// The Issue pane: what GitHub reads go through, what they returned, and the pane's reader.
+	github githubReader
+	clock  func() time.Time
+	cache  paneCache
+	ticket uint64
+	ipane  *issueReader
 	// overlayHidden hides Needs you or find while a jump from it shows the board.
 	overlayHidden bool
 
@@ -433,10 +442,7 @@ func (m *model) selectWork(s sample) tea.Cmd {
 // showWork makes the Details pane show an item for a jump. An item on the current
 // page is selected. Any other is pinned: the pane shows it by ID, with "not in this list".
 func (m *model) showWork(s sample, now time.Time) tea.Cmd {
-	m.panes.open[paneDetails] = true
-	if m.panes.full && m.panes.focus == focusList {
-		m.panes.full = false // the list fills the screen and would hide the Details that the jump opened
-	}
+	m.panes.show(paneDetails) // a jump opens Details, and leaves any full screen that would hide it
 	if i, ok := m.index[s.work.ID]; ok {
 		return m.selectWork(sample{m.page.Items[i], m.reads[board].lastGood})
 	}
@@ -450,7 +456,7 @@ func (m *model) showWork(s sample, now time.Time) tea.Cmd {
 // jumpFromPanel shows an item chosen in Needs you or find. The panel stays open
 // underneath, out of sight, and Esc brings it back.
 func (m *model) jumpFromPanel(s sample, now time.Time) tea.Cmd {
-	m.returns = append(m.returns, returnPoint{sel: m.selected, overlay: true, details: m.panes.open[paneDetails], full: m.panes.full})
+	m.returns = append(m.returns, returnPoint{sel: m.selected, overlay: true, details: m.panes.open[paneDetails], full: m.panes.full, focus: m.panes.focus})
 	m.overlayHidden = true
 	return m.showWork(s, now)
 }
@@ -474,14 +480,7 @@ func (m *model) takeOverlay() {
 }
 
 func (m *model) closeDetails() {
-	m.panes.open[paneDetails] = false
-	if m.panes.focus == int(paneDetails) {
-		m.panes.focus = focusList
-		m.panes.full = false
-	}
-	if len(m.panes.visible()) == 0 {
-		m.panes.full = false
-	}
+	m.panes.hide(paneDetails)
 	m.paneScroll[paneDetails] = 0
 	m.pinned = nil
 	m.returns = nil
@@ -514,10 +513,18 @@ func (m *model) back(now time.Time) tea.Cmd {
 			return nil
 		}
 		m.panes.full = rp.full
+		if rp.focus == focusList || m.panes.open[rp.focus] { // focus returns to where the jump left it
+			m.panes.focus = rp.focus
+		}
 		return m.syncPin(now, true)
 	}
-	if m.panes.open[paneDetails] {
+	switch { // Esc closes the pane that has focus, else Details, else the Issue pane
+	case m.panes.focus == int(paneIssue) && m.panes.open[paneIssue]:
+		m.closePane(paneIssue)
+	case m.panes.open[paneDetails]:
 		m.closeDetails()
+	case m.panes.open[paneIssue]:
+		m.closePane(paneIssue)
 	}
 	return nil
 }
@@ -538,7 +545,7 @@ func (m *model) jump(now time.Time) tea.Cmd {
 		m.notice("Already inspecting the latest attention item", now)
 		return nil
 	}
-	m.returns = append(m.returns, returnPoint{sel: m.selected, details: m.panes.open[paneDetails], full: m.panes.full})
+	m.returns = append(m.returns, returnPoint{sel: m.selected, details: m.panes.open[paneDetails], full: m.panes.full, focus: m.panes.focus})
 	if i, ok := m.index[s.work.ID]; ok {
 		s = sample{m.page.Items[i], m.reads[board].lastGood}
 	}
@@ -573,6 +580,7 @@ func (m *model) changePage(cursor string, selection sample) tea.Cmd {
 	m.query.Cursor, m.selected = cursor, selection
 	m.pinned = nil // a new page has its own selection
 	m.reads[item].reset()
+	m.paneScroll = [paneKinds]int{} // and reads from its top
 	m.endJump()
 	m.page = factory.Page{}
 	clear(m.index)
@@ -582,11 +590,23 @@ func (m *model) changePage(cursor string, selection sample) tea.Cmd {
 }
 
 func (m *model) key(key string, now time.Time) tea.Cmd {
+	cmd := m.keyPress(key, now)
+	if key == "q" || key == "ctrl+c" {
+		return cmd
+	}
+	if follow := m.followIssue(); follow != nil { // the selection may have moved
+		return tea.Batch(cmd, follow)
+	}
+	return cmd
+}
+
+func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 	if key == "q" || key == "ctrl+c" {
 		m.closePicker()
 		m.closeTeams()
 		m.closeCampaignList()
 		m.closeIssue()
+		m.dropIssuePane()
 		m.closeCampaigns()
 		m.closeOverview()
 		m.closeSearch()
@@ -705,6 +725,9 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		m.campaigns = &campaignPanel{team: m.query.Team}
 		return m.readCampaigns()
 	case "i", "o", "y":
+		if key == "i" && !m.follow {
+			return m.toggleIssue() // on the board, i shows or hides the Issue pane
+		}
 		work := m.shown()
 		if !githubissue.ValidRef(work.GitHubOwner, work.GitHubRepo, work.IssueNumber) {
 			m.notice("No GitHub issue reference for this selection", now)
@@ -713,7 +736,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		if key != "i" {
 			return issueLink(key, work, nil)
 		}
-		return m.readIssue(work)
+		return m.readIssue(work) // follow mode keeps the full-screen reader
 	case "P":
 		work := m.shown()
 		url := pullURL(work)
@@ -747,7 +770,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	case " ":
 		m.frozen = !m.frozen
 		if !m.frozen {
-			return m.refresh()
+			return tea.Batch(m.refresh(), m.resumeIssue())
 		}
 		for i := range m.reads {
 			m.reads[i].stop()
@@ -765,14 +788,14 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 			return nil
 		}
 		if m.selected.work.ID != 0 {
-			m.panes.open[paneDetails] = true
+			m.panes.show(paneDetails)
 			return m.syncPin(now, true)
 		}
 	case "esc":
 		if m.follow {
 			return nil
 		}
-		if len(m.returns) > 0 || m.panes.open[paneDetails] {
+		if len(m.returns) > 0 || m.panes.open[paneDetails] || m.panes.open[paneIssue] {
 			return m.back(now)
 		}
 		if m.overviewBack != nil {
@@ -917,6 +940,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case issueResult:
 		m.receiveIssue(msg)
+	case settleMsg:
+		cmd = m.settled(msg)
 	case commentResult:
 		m.receiveComments(msg)
 	case signInStarted:
@@ -973,6 +998,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveTeamDetail(msg, now)
 	case result:
 		m.apply(msg, now)
+		cmd = m.followIssue() // a new page can move the selection
 	case wake:
 		if msg != m.wakeTicket {
 			return m, nil
@@ -1060,6 +1086,9 @@ func (m *model) screen(now time.Time) screen {
 		s.inbox = m.inbox
 	}
 	s.DetailScroll = m.paneScroll[paneDetails]
+	if m.panes.open[paneIssue] {
+		s.IssuePane = m.ipane
+	}
 	s.Host = m.host
 	s.Versions = m.versions
 	s.FeedHidden = m.feedHidden

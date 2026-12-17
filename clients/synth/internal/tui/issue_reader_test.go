@@ -19,13 +19,13 @@ func TestIssueReaderReturnsToSelectionAndDropsLateRead(t *testing.T) {
 	work := factory.Work{ID: 91, IssueNumber: 7, GitHubOwner: "owner", GitHubRepo: "repo", Title: "Factory title"}
 	sendPage(m, epoch, work)
 	m.key("enter", epoch)
-	m.key("i", epoch)
+	m.readIssue(work) // follow mode keeps the full-screen reader; the board shows the Issue pane
 	old := m.issue
 	if s := m.view(); !strings.Contains(s, "owner/repo#7") || strings.Contains(s, "repo#91") || !strings.Contains(s, "Reading issue") {
 		t.Fatal(s)
 	}
 	m.key("esc", epoch)
-	m.key("i", epoch)
+	m.readIssue(work)
 	m.receiveIssue(issueResult{old, githubissue.Issue{Body: "outdated"}, nil})
 	if m.issue.cancel == nil {
 		t.Fatal("late response replaced current issue")
@@ -59,7 +59,7 @@ func TestIssueReaderEmptyFailureAndRetry(t *testing.T) {
 	m, _ := testModel(t, 0)
 	m.width, m.height = 70, 12
 	sendPage(m, epoch, factory.Work{ID: 2, IssueNumber: 1, GitHubOwner: "owner", GitHubRepo: "repo"})
-	m.key("i", epoch)
+	m.readIssue(m.shown())
 	m.receiveIssue(issueResult{m.issue, githubissue.Issue{}, errors.New("Access unavailable")})
 	if !strings.Contains(m.view(), "Access unavailable") {
 		t.Fatal("failed read rendered as empty")
@@ -82,7 +82,7 @@ func TestCommentPagesKeepDescriptionAndIgnoreSupersededReads(t *testing.T) {
 	m.width, m.height = 65, 9
 	work := factory.Work{ID: 2, GitHubOwner: "owner", GitHubRepo: "repo", IssueNumber: 7}
 	sendPage(m, epoch, work)
-	m.key("i", epoch)
+	m.readIssue(work)
 	doc := githubissue.Issue{Body: strings.Repeat("Paragraph.\n\n", 25) + "Description tail.", CommentCount: 12}
 	m.receiveIssue(issueResult{m.issue, doc, nil})
 	m.key("end", epoch)
