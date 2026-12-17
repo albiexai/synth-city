@@ -124,7 +124,7 @@ Backup archives are treated as untrusted input during restore (`backend/app/serv
 ## Hardening checklist for shared or two-user hosts
 
 1. **Generate and protect `OPERATOR_TOKEN`:** Create a 32-byte secret (`openssl rand -hex 32`), put it in `backend/.env`, and run `chmod 600 backend/.env`.
-2. **Keep loopback binding behind a trusted proxy or tunnel:** Bind `uvicorn` to `127.0.0.1` unless you explicitly expose it over a trusted private network. Set `CORS_ORIGINS` only to origins that legitimately host the UI (note that `CORSMiddleware` in `backend/app/main.py` hardcodes `allow_credentials=False`).
+2. **Keep loopback binding behind a trusted proxy or tunnel:** Bind `uvicorn` to `127.0.0.1` unless you explicitly expose it over a trusted private network. Set `CORS_ORIGINS` only to origins that legitimately host the UI (note that `CORSMiddleware` in `backend/app/main.py` hardcodes `allow_credentials=False`). For an end-to-end private-network HTTPS and sign-in walkthrough, see [Run a factory on a server and reach it over your private network](/guide/remote-access).
 3. **Separate controller and agent OS users:** Run the backend as a dedicated controller user and agents as a dedicated unprivileged agent user. Set `HARNESS_AGENT_USER=<agent-user>` in `backend/.env` so Harnesses pages default to the agent user's `~/.claude` while keeping backups and Synth City state in the controller's home.
 4. **Scope `sudoers` tightly:**
    - For cross-user live terminals, add only the command-scoped `Defaults!<tmux> !use_pty` rule (see [Terminals when agents run as another user](/features/agent-bridge#terminals-when-agents-run-as-another-user)).
@@ -138,6 +138,7 @@ Backup archives are treated as untrusted input during restore (`backend/app/serv
 - [v4.5 API authority](/api/v4.5-authority)
 - [Users and team Directors](/guide/users-and-team-directors)
 - [Installation health](/guide/installation-health)
+- [Run a factory on a server and reach it over your private network](/guide/remote-access)
 - [Environment variables and configuration](/reference/environment-variables)
 - [Deployment with separate controller and agent users](/features/agent-teams#deployment-with-separate-controller-and-agent-users)
 - [Troubleshooting](/guide/troubleshooting)

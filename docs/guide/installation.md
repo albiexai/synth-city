@@ -149,7 +149,7 @@ For deployment hardening and authentication rules, see [Security model](/guide/s
 
 ## Remote Use
 
-For remote access, install and run Synth City natively on the remote host where the agents, credentials, repositories, and tmux sessions exist. Then connect from your browser over a trusted tunnel or network route.
+For remote access, install and run Synth City natively on the remote host where the agents, credentials, repositories, and tmux sessions exist. Then connect from your browser, `synth`, or the Android app over HTTPS on your private network with sign-in turned on. See [Run a factory on a server and reach it over your private network](/guide/remote-access) for the end-to-end setup.
 
 The header shows the backend host's short name by default. Set `SYNTH_CITY_INSTANCE_NAME` when starting a shared or remote factory so visitors can identify the instance.
 
