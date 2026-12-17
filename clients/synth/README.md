@@ -113,7 +113,7 @@ The client saves the list in `factories.json` beside `sessions.json`. Both files
 | `--server URL` | all | `http://127.0.0.1:8000` | Controller HTTP(S) origin only (no userinfo, path, query, or fragment) |
 | `--server-name NAME` | `watch`, `watch work` | controller host / local hostname | Display name shown in the watch header (useful over SSH port forwards) |
 | `--team ID` | `watch`, `work list` | all teams | Filter by positive team preset ID |
-| `--category STATE` | `watch`, `work list` | `all` | One of `all`, `open`, `attention`, `review`, `active`, `queued`, `waiting`, `split`, `finished`, `unknown` |
+| `--category STATE` | `watch`, `work list` | `all` | One of `all`, `open`, `attention`, `review`, `active`, `queued`, `waiting`, `split`, `deferred`, `finished`, `unknown` |
 | `--attention` | `watch`, `work list` | `false` | Shorthand for `--category attention` (conflicts with other `--category` values) |
 | `--cursor TOKEN` | `work list` | none | Pagination cursor from the previous page (pass with the same filters) |
 | `--interval DURATION` | `watch`, `watch work` | `5s` | Polling interval (minimum `1s`) |
@@ -225,9 +225,9 @@ A controller older than 4.5 has no Overview route. The screen then says `Overvie
 
 ## Security and credentials
 
-- **Sign-in session:** With sign-in on, every request carries your session in `X-Synth-City-User-Session`, and the Director key is never sent. See [Sign in](#sign-in).
+- **Sign-in session:** With sign-in on, authenticated controller HTTP requests carry your session in `X-Synth-City-User-Session`, and the Director key is ignored. Public reads before sign-in, such as `GET /api/v1/auth/status`, carry no credential. See [Sign in](#sign-in).
 - **Director key (`SYNTH_CITY_OPERATOR_TOKEN`):** With sign-in off, required only for **Supervisor observation (`S`)** and **interactive terminal attachment (`w`)**. Sent in `X-Synth-City-Operator-Token`. (Note: the backend itself reads `OPERATOR_TOKEN` from `backend/.env`.)
 - **HTTPS or loopback guard:** `synth` refuses to send `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to any non-loopback host (`operator credentials require HTTPS or a loopback controller`). Use HTTPS or an SSH loopback tunnel (`ssh -L 8000:127.0.0.1:8000 ...` with `--server-name`).
-- **Terminal tokens:** For interactive terminal attachment, the credential (your session, or `SYNTH_CITY_OPERATOR_TOKEN` with sign-in off) is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant.
+- **Legacy agent terminals:** For interactive attachment to an agent terminal (`m`, then `w`), the credential (your session, or `SYNTH_CITY_OPERATOR_TOKEN` with sign-in off) is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant. Watching and typing into an owned Supervisor (`S`) use the dedicated Supervisor terminal instead.
 - **GitHub issue credentials:** Reading private GitHub issues and pull request files (`i`, `D`) calls `api.github.com` directly using your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com`. Those credentials are never sent to the Synth City controller, and the controller's Director key is never sent to GitHub.
 - **Transport hardening:** `synth` does not follow HTTP redirects, caps Factory controller responses at 8 MiB (GitHub API responses at 1 MiB), and neutralizes untrusted terminal control and bidi sequences before rendering TUI views, GitHub issues, and pane previews (live attached terminals stream raw PTY output and reset terminal modes on detach).

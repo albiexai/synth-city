@@ -1,6 +1,6 @@
 # Troubleshooting
 
-This guide maps concrete error codes and symptoms in Albiex Synth City **v4.5** to their verified causes and fixes.
+This guide maps concrete error codes and symptoms in Albiex Synth City **v4.6** to their verified causes and fixes.
 
 ::: tip Start with installation health
 Run `bash scripts/synth-city doctor` in the Synth City checkout, or open the **Installation** page in the web UI. Both use the same installation checks and show the fix for a check when it has one. The doctor runs without starting the controller. See [Installation health](/guide/installation-health).
@@ -125,7 +125,7 @@ With sign-in on, Synth City refuses a request that has no valid session, comes f
 ### Pi extension not ready, or `oh-my-pi` real-provider launch blocked
 
 - **Pi (`pi-cli`):** Run `npm ci` inside `integrations/pi-agent-mail`, confirm Node.js `22.19.0+` and Pi `0.87.1`, and re-check **Harnesses → Pi**.
-- **oh-my-pi (`omp-cli`):** Real-provider launches are intentionally blocked in v4.5. `oh-my-pi` is restricted to isolated loopback-stub test trials (`kitstub/stub`) via the [Isolated Runtime Kit](/guide/isolated-runtime-kit#oh-my-pi).
+- **oh-my-pi (`omp-cli`):** Real-provider launches are intentionally blocked in v4.6. `oh-my-pi` is restricted to isolated loopback-stub test trials (`kitstub/stub`) via the [Isolated Runtime Kit](/guide/isolated-runtime-kit#oh-my-pi).
 
 ## Autonomous dispatch, workspaces, and rate limits
 

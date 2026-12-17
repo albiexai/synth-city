@@ -94,7 +94,7 @@ If `sqlite3` is not installed, **stop Synth City first** and copy `backend/synth
 
 The v4.6 upgrade keeps sign-in in the state you had. With sign-in off, the factory keeps working as in v4.5. Read the Compatibility section of the [v4.6.0 changelog](/changelog) before you upgrade.
 
-- **Supervisor owners.** On first start, an existing Supervisor actor gets an owner only when that is unambiguous: the only active user, or the same single Director on every team it is bound to. Other external actors stay unowned and keep their v4.5 Agent Mail. An admin can assign an eligible owner on the team's Supervisor page.
+- **Supervisor owners.** On first start, an existing Supervisor actor gets an owner only when that is unambiguous: the only active user, or the same single Director on every team it is bound to. Other external actors stay unowned and keep their v4.5 Agent Mail. An admin can assign an eligible owner in the admin view of the Supervisor page.
 - **Dedicated installations.** Managed Supervisors and the group-access restore of a Dedicated workspace reset need this release's `agent-tmux` and `agent-config` helpers. Install them from `scripts/product-factory/` together with the controller, the same way you installed them first, then run **Installation health** to confirm the agent terminal check passes.
 - **Terminal and Android clients.** Update the terminal client together with the controller: the v4.5.0 client cannot read work items in the new `deferred` category. The Android app needs this release and sign-in on (see [Users and team Directors](/guide/users-and-team-directors)).
 

@@ -1,6 +1,6 @@
 # Security Model
 
-This page describes how Albiex Synth City **v4.5** enforces access control, isolates agent processes, and guards local files and terminals.
+This page describes how Albiex Synth City **v4.6** enforces access control, isolates agent processes, and guards local files and terminals.
 
 Synth City has two access modes:
 
@@ -84,6 +84,14 @@ On subsequent requests carrying `X-Synth-City-Session-Token` (when `MAIL_CAPABIL
 - Slot-restricted routes refuse unbound sessions with `403 session_not_slot_bound`.
 
 **Non-Linux caveat:** macOS and Windows do not expose Linux `/proc/net/tcp` or `/proc/<pid>/stat`. On those platforms, agents register unbound and `MAIL_CAPABILITY_TOKENS_REQUIRED=true` cannot authenticate slot-bound sessions.
+
+## Managed Supervisors and phone sessions
+
+- **Supervisor ownership.** A Supervisor actor can belong to a user. An owned actor acts only on the teams it is bound to and its owner directs, and it loses its binding when its owner loses the Director role. An admin-owned factory Supervisor covers the unbound teams that admin directs.
+- **Pane identity.** A managed Supervisor runs in its own tmux server under the agent account. It is identified per request by its recorded pane, so it holds no token. Its Mail, writes, attachments and paste are scoped to its owner's teams.
+- **The Supervisor terminal.** `GET /api/v1/supervisor-sessions/{session_id}/terminal-ticket` issues a short-lived ticket for `WS /api/v1/supervisor-sessions/{session_id}/terminal`. The owner and the audited emergency key may type, one writer at a time, and each change of writer is audited. Admins and the Directors of every team the Supervisor serves may watch. When the authority behind a connection ends, the connection closes.
+- **Fenced legacy paths.** With sign-in on, the Agent Bridge routes below refuse a managed Supervisor's pane, also for the emergency key, with `403 supervisor_pane_fenced` or WebSocket close 4403.
+- **Phone sessions.** A mobile session is read-only: GET, HEAD and `POST /api/v1/auth/sign-out`, a legacy terminal ticket only with `purpose=readonly`, and a Supervisor terminal ticket only with `purpose=watch`. It lasts `MOBILE_SESSION_MAX_HOURS` (default 30 days) with a `MOBILE_SESSION_IDLE_MINUTES` idle limit (default seven days). Signing out or removing the user revokes it.
 
 ## Live terminals and attachments (Agent Bridge)
 

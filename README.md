@@ -94,15 +94,15 @@ Harness pages for each supported agent; the Claude Code and Codex settings edito
 
 **Harnesses:** Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode 2, Pi and Muse Code. Antigravity CLI is in preview (Live sessions and read-only observation only; team launch stays blocked), and `oh-my-pi` (`omp`) is registered for isolated loopback-stub trials only (real-provider launches remain blocked). Support varies by harness; see [Harnesses](docs/features/harnesses.md).
 
-**Client previews:** [`clients/synth`](clients/synth/README.md) provides a Go terminal UI and CLI for observing workboards, campaign progress, Supervisors and live agent terminals; [`clients/mobile`](clients/mobile/README.md) provides an Android-first Flutter prototype for read-only factory observation against a disposable controller. See [Client Previews](docs/features/clients.md).
+**Clients:** [`clients/synth`](clients/synth/README.md) is a Go terminal UI and CLI: it signs in with GitHub, remembers several factories, shows workboards with panes for a work item's details, issue, pull request diff and agent output, and lets you watch and type into your own Supervisor. [`clients/mobile`](clients/mobile/README.md) is an Android app for read-only factory observation: it signs in to factories with sign-in on and adds one by scanning a QR code. Each release attaches the terminal client binaries and a signed APK. See [Clients](docs/features/clients.md).
 
 ## What's new
 
-Version 4.4.4 completes campaign retrospectives with accurate CI, review, and deferral metrics and clearer pace summaries, adds evidence-checked post-budget merges for accepted work, registers `oh-my-pi` (`omp`) for isolated loopback-stub trials, adds opt-in controller memory diagnostics, and gives the Android preview a read-only live terminal and rebuilt Overview. See the [changelog](CHANGELOG.md).
+Version 4.6.0 gives each Director a Supervisor of their own: a managed session in the factory that its owner watches and types into from the web app or the terminal client, acting only on the teams its owner directs. The terminal client and the Android app now sign in and work on a factory that several people share, and Work explains what each waiting item needs. See the [changelog](CHANGELOG.md).
 
 ## Roadmap
 
-Next is a factory that a small group of developers can share: users and roles, sign-in with GitHub, and team owners (4.5); one GitHub identity per team and Supervisors that act for their user (4.6); and an installer for a shared factory (5.0). See the [roadmap](ROADMAP.md).
+Next is reaching your Supervisor from your phone and from a messaging app, and then an installer for a shared factory (5.0). See the [roadmap](ROADMAP.md).
 
 ## Screenshots
 

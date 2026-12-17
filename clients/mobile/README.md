@@ -135,7 +135,7 @@ If the field is missing or invalid, About shows **Unknown** and Overview shows n
 The anonymous debug connection still reads the public version from `GET /health`.
 Factories with sign-in enabled omit the public version.
 
-The app supports its own minor release and the previous minor release within the same major version. For example, app 4.6 supports controllers 4.5 and 4.6. Overview explains when to update the controller or the app. A version warning leaves readable data available. An unversioned development build cannot determine the supported range.
+The app's version check accepts its own minor release and the previous one within the same major version: for example, app 4.6 shows no version warning for controllers 4.5 and 4.6. Signing in with a phone session needs a 4.6 or later controller. Overview explains when to update the controller or the app. A version warning leaves readable data available. An unversioned development build cannot determine the supported range.
 
 Overview leads with the controller’s **observation age**, not the time of the last successful phone read. When stale, it shows both times; long-press a time for its absolute local timestamp, also available to TalkBack. Scheduler state and repository intake eligibility are independent: a running scheduler need not have any eligible repositories. A failed refresh retains the last observation and labels it stale. With no observation, the app shows unavailable instead of zero. A `401` clears prior data. Only an explicit tap starts sign-in.
 
