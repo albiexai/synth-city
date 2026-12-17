@@ -339,17 +339,22 @@ func listRows(s screen, p ink, width, height int) []string {
 	if height >= 2 {
 		rows = append(rows, section(p, label, width))
 	}
+	headers := height >= 5 && width >= 28
 	idWidth, issueWidth := len("WORK"), len("GITHUB")
 	for _, work := range s.Items[start:stop] {
 		idWidth = max(idWidth, len(workID(work.ID)))
 		if work.IssueNumber > 0 {
-			issueWidth = max(issueWidth, len(workID(work.IssueNumber)))
+			// The compact form, with no header row, writes GH before the number.
+			prefix := 0
+			if !headers && width >= 28 {
+				prefix = len("GH")
+			}
+			issueWidth = max(issueWidth, prefix+len(workID(work.IssueNumber)))
 		}
 	}
 	// Don't let a long integer squeeze the title out of a small terminal.
 	idWidth = min(idWidth, max(3, width/4))
 	issueWidth = min(issueWidth, max(6, width/4))
-	headers := height >= 5 && width >= 28
 	row := func(mark, id, issue, category, priority, title string, colored bool) string {
 		line := mark + pad(clip(id, idWidth), idWidth) + "  "
 		if s.Sort == "priority" {
@@ -426,6 +431,26 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	}
 	facts, limit := detailFacts(s, p, width, height-1)
 	return append(rows, facts...), limit
+}
+
+// detailWindow is the Details pane's content in w by h cells, and how far it can scroll.
+// When the facts do not fit, the last row is a marker, so a hidden row never goes
+// without a sign: ▼ more below, ▲ more above, or both.
+func detailWindow(s screen, p ink, w, h int) ([]string, int) {
+	rows, limit := detailFacts(s, p, w, h)
+	if limit == 0 || h < 2 {
+		return rows, limit
+	}
+	rows, limit = detailFacts(s, p, w, h-1) // one row goes to the marker
+	offset := min(max(s.DetailScroll, 0), limit)
+	marker := "▼ more below"
+	switch {
+	case offset > 0 && offset < limit:
+		marker = "▲▼ more above and below"
+	case offset > 0:
+		marker = "▲ more above"
+	}
+	return append(rows, p.apply(quiet, clip(marker, w))), limit
 }
 
 // detailFacts is the body of the details: the item's facts, or why there are none.
@@ -590,6 +615,17 @@ func keyStrip(s screen, p ink) string {
 			hints = append(hints, "P open PR")
 		}
 		hints = append(hints, "a attention")
+	case s.Panes.focus != focusList && s.Panes.open[s.Panes.focus]:
+		// A pane has focus: its keys first, then the keys that always work.
+		hints = []string{"↑/↓ scroll", "PgUp/PgDn page", "Tab next", "Shift+↑/↓ item"}
+		if s.Height >= 20 {
+			if s.Panes.full {
+				hints = append(hints, "f back")
+			} else {
+				hints = append(hints, "f full screen")
+			}
+		}
+		hints = append(hints, "d hide details", "i issue", "Esc back")
 	default:
 		details := "Enter details"
 		if s.Panes.open[paneDetails] {
@@ -598,6 +634,12 @@ func keyStrip(s screen, p ink) string {
 		hints = []string{details, "n needs you", "i issue", "/ find", "m agents", "S Supervisor", feedHint}
 		if s.BoardScope != "" {
 			hints = append([]string{"w scope"}, hints...)
+		}
+		if len(s.Panes.visible()) > 0 {
+			hints = append([]string{"Tab pane"}, hints...)
+			if s.Panes.full && s.Height >= 20 { // under 20 rows f does nothing
+				hints = append([]string{"f back"}, hints...)
+			}
 		}
 		hints = append(hints, "p campaigns", "o browser", "y copy URL", "t team", "T teams", "C campaigns", "j/k move", "a attention", "c category")
 		if s.HasPrev || s.HasNext {
@@ -609,7 +651,10 @@ func keyStrip(s screen, p ink) string {
 		if s.Frozen {
 			freeze = "Space resume"
 		}
-		hints = append(hints, "r refresh", freeze)
+		hints = append(hints, "r refresh")
+		if s.Panes.focus == focusList || !s.Panes.open[s.Panes.focus] { // a focused pane drops Space
+			hints = append(hints, freeze)
+		}
 	}
 	var strip strings.Builder
 	used := endWidth
@@ -664,6 +709,15 @@ func helpRows(s screen, p ink) []string {
 		bind("[ / ]", "Previous / next page")
 	} else {
 		bind("↑/↓  j/k", "Scroll detail")
+	}
+	if !s.Follow {
+		rows = append(rows, section(p, "Panes", s.Width))
+		bind("d  Enter", "Show / hide the Details pane")
+		bind("Tab", "Move focus: list, then the open panes")
+		bind("Shift+Tab", "Move focus the other way")
+		bind("Shift+↑/↓", "Select another item from any pane")
+		bind("f", "Fill the screen with the focused pane; f or Esc returns")
+		bind("↑/↓ PgUp/Dn", "Scroll the focused pane")
 	}
 	bind("r", "Refresh now")
 	bind("Space", "Freeze / resume polling")

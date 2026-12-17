@@ -14,7 +14,7 @@ SYNTH CITY
 │Waiting     The PR base SHA could not be read. The controller will recheck on its next poll.                                    │
 │Actor       controller                                                                                                          │
 │Status      running                                                                                                             │
-│Team        Core                                                                                                                │
+│▼ more below                                                                                                                    │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-d hide details  n needs you  i issue  / find  m agents  S Supervisor  v hide changes  p campaigns  o browser  ? help  q quit
+Tab pane  d hide details  n needs you  i issue  / find  m agents  S Supervisor  v hide changes  p campaigns  ? help  q quit
