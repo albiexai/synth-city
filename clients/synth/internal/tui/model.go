@@ -528,7 +528,9 @@ func (m *model) back(now time.Time) tea.Cmd {
 		}
 		return m.syncPin(now, true)
 	}
-	switch {
+	switch { // Esc closes the pane that has focus, else Details, else the Issue pane
+	case m.panes.focus == int(paneIssue) && m.panes.open[paneIssue]:
+		m.closePane(paneIssue)
 	case m.panes.open[paneDetails]:
 		m.closeDetails()
 	case m.panes.open[paneIssue]:
@@ -803,7 +805,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 		if m.follow {
 			return nil
 		}
-		if len(m.returns) > 0 || m.panes.open[paneDetails] {
+		if len(m.returns) > 0 || m.panes.open[paneDetails] || m.panes.open[paneIssue] {
 			return m.back(now)
 		}
 		if m.overviewBack != nil {

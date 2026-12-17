@@ -24,7 +24,8 @@ type issueReader struct {
 	linkNotice   string
 	// For the Issue pane. pending: the read has not arrived. refreshing: the text on
 	// screen came from the cache and a new read is on its way. noRef: no GitHub issue.
-	pending, refreshing, noRef bool
+	// unread: the item is pinned and its facts have not been read, so nothing is known about its issue.
+	pending, refreshing, noRef, unread bool
 }
 
 func (v *issueReader) loading() bool { return v.cancel != nil || v.pending }

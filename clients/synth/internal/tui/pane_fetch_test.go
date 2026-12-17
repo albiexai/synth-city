@@ -2,10 +2,14 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"synth.local/client/internal/factory"
 	"synth.local/client/internal/githubissue"
@@ -97,6 +101,10 @@ func TestRevisitShowsCacheImmediately(t *testing.T) {
 	if v := m.view(); !strings.Contains(v, "Body of issue 1") || len(gh.issues) != 2 {
 		t.Fatalf("a revisit did not show the cache at once, or read again (%v):\n%s", gh.issues, v)
 	}
+	settle(m) // a fresh entry needs no read, so the settle starts nothing
+	if v := m.view(); len(gh.issues) != 2 || strings.Contains(v, "refreshing") || !strings.Contains(v, "Body of issue 1") {
+		t.Fatalf("a revisit inside the lifetime read again, or says refreshing (%v):\n%s", gh.issues, v)
+	}
 	clk.t = clk.t.Add(ghTTL + time.Second)
 	m.key("down", epoch)
 	m.key("up", epoch)
@@ -165,9 +173,15 @@ func TestFreezePausesPaneFetches(t *testing.T) {
 	if len(gh.issues) != 0 {
 		t.Fatalf("a frozen board read GitHub: %v", gh.issues)
 	}
-	m.key(" ", epoch)
-	if m.resumeIssue() == nil {
-		t.Fatal("unfreezing did not start the read again")
+	started := false
+	for _, c := range m.key(" ", epoch)().(tea.BatchMsg) { // Space unfreezes: the commands include the held settle
+		if c != nil {
+			_, ok := c().(settleMsg)
+			started = started || ok
+		}
+	}
+	if !started {
+		t.Fatal("unfreezing did not start the held read again")
 	}
 	settle(m)
 	if len(gh.issues) != 1 || gh.issues[0] != 2 {
@@ -274,5 +288,84 @@ func TestFooterOffersIssueKeysOnlyWithAnIssue(t *testing.T) {
 	m.followIssue()
 	if v := m.view(); strings.Contains(v, "c comments") || strings.Contains(v, "r reload") || !strings.Contains(v, "r refresh") {
 		t.Fatalf("an Issue pane with no issue offers keys that do nothing:\n%s", v)
+	}
+}
+
+func TestPinnedItemFromNeedsYouShowsItsIssueAfterTheRead(t *testing.T) {
+	m, gh, _ := issueBoard(t, 3)
+	m.key("d", epoch) // a pinned item needs the Details pane
+	m.inbox = &inboxPanel{Inbox: factory.Inbox{Rows: []factory.InboxRow{{WorkID: 500, Title: "Needs a decision"}}}}
+	m.key("enter", epoch)
+	if v := m.view(); strings.Contains(v, "No GitHub issue for this item") || !strings.Contains(v, "details are not read yet") {
+		t.Fatalf("an item that is not read yet is said to have no issue:\n%s", v)
+	}
+	read := factory.Work{ID: 500, IssueNumber: 77, GitHubOwner: "o", GitHubRepo: "r", Category: "attention"}
+	m.Update(result{resource: item, ticket: m.reads[item].ticket, work: read})
+	if v := m.view(); !strings.Contains(v, "Reading issue #77…") {
+		t.Fatalf("the pane did not follow the item's read:\n%s", v)
+	}
+	settle(m)
+	if v := m.view(); !strings.Contains(v, "Title of issue 77") || len(gh.issues) != 1 || gh.issues[0] != 77 {
+		t.Fatalf("the pinned item's issue is not shown (%v):\n%s", gh.issues, v)
+	}
+}
+
+func TestPaneFollowsAChangedReference(t *testing.T) {
+	m, _, _ := issueBoard(t, 2)
+	m.start(board)
+	changed := factory.Work{ID: 101, IssueNumber: 55, GitHubOwner: "o", GitHubRepo: "r", Category: "active"}
+	m.Update(result{resource: board, ticket: m.reads[board].ticket, page: page(changed)})
+	if m.ipane == nil || m.ipane.work.IssueNumber != 55 {
+		t.Fatal("the pane did not follow the item's new GitHub reference after a board read")
+	}
+}
+
+func TestEscClosesTheFocusedIssuePane(t *testing.T) {
+	m, _, _ := issueBoard(t, 2)
+	m.key("esc", epoch)
+	if m.panes.open[paneIssue] || m.ipane != nil {
+		t.Fatal("Esc did not close the Issue pane")
+	}
+	m.key("d", epoch)
+	m.key("i", epoch)
+	m.key("tab", epoch)
+	m.key("tab", epoch) // Details, then the Issue pane
+	m.key("esc", epoch)
+	if m.panes.open[paneIssue] || !m.panes.open[paneDetails] || m.panes.focus != focusList {
+		t.Fatal("Esc did not close the pane that had focus, or it closed Details too")
+	}
+}
+
+func TestReloadForgetsTheCache(t *testing.T) {
+	m, gh, _ := issueBoard(t, 2)
+	settle(m)
+	m.key("tab", epoch)
+	gh.err = errors.New("GitHub issue request failed (HTTP 502)")
+	m.receiveIssue(m.key("r", epoch)().(issueResult))
+	m.key("shift+down", epoch)
+	m.key("shift+up", epoch)
+	if v := m.view(); strings.Contains(v, "Body of issue 1") || !strings.Contains(v, "Reading issue #1…") {
+		t.Fatalf("a reload that failed left the old text in the cache:\n%s", v)
+	}
+}
+
+func TestIssuePaneEmptyBodyFailureAndNarrowWidth(t *testing.T) {
+	m, gh, _ := issueBoard(t, 2)
+	m.key("tab", epoch)
+	settle(m)
+	m.receiveIssue(issueResult{m.ipane, githubissue.Issue{Title: "Title"}, nil})
+	if v := m.view(); !strings.Contains(v, "No issue description.") {
+		t.Fatalf("an empty issue is not said to be empty:\n%s", v)
+	}
+	gh.err = errors.New("Access unavailable")
+	m.receiveIssue(m.key("r", epoch)().(issueResult))
+	if v := m.view(); !strings.Contains(v, "Access unavailable") {
+		t.Fatalf("a failed read shows as empty:\n%s", v)
+	}
+	m.width = 40
+	for _, line := range strings.Split(m.view(), "\n") {
+		if lipgloss.Width(line) > 40 {
+			t.Fatalf("a line is wider than the terminal: %q", line)
+		}
 	}
 }

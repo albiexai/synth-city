@@ -166,7 +166,7 @@ func paneTitle(s screen, k paneKind, full bool) (title, key string) {
 	switch k {
 	case paneIssue:
 		title, key = "Issue", "i"
-		if v := s.IssuePane; v != nil && !v.noRef {
+		if v := s.IssuePane; v != nil && !v.noRef && !v.unread {
 			switch n := workID(v.work.IssueNumber); {
 			case v.loading() && !v.refreshing:
 				title = "Reading issue " + n + "…"
@@ -221,6 +221,8 @@ func issuePaneBody(s screen, p ink, w, h int) []string {
 		return nil
 	case v.noRef:
 		return []string{p.apply(quiet, "No GitHub issue for this item")}
+	case v.unread:
+		return []string{p.apply(quiet, "The item's details are not read yet")}
 	}
 	var rows []string
 	if v.showComments {

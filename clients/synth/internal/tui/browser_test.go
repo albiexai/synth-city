@@ -53,7 +53,7 @@ func TestBrowserOpensSelectedInspectedAndPinnedIssueAndPullRequest(t *testing.T)
 	open()
 	m.key("esc", epoch)
 	open()
-	m.key("i", epoch) // hide the Issue pane, which would follow the selection that this test sets by hand
+	// Esc closed the focused Issue pane, which would follow the selection that this test sets by hand.
 	// P opens the pull request only for an item that has one.
 	if cmd := m.key("P", epoch); cmd != nil || !strings.Contains(m.note, "No pull request") {
 		t.Fatalf("P without a pull request: cmd %v, note %q", cmd != nil, m.note)

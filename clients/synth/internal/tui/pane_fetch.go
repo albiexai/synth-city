@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"synth.local/client/internal/factory"
 	"synth.local/client/internal/githubissue"
 )
 
@@ -72,13 +73,18 @@ func (m *model) followIssue() tea.Cmd {
 		return nil
 	}
 	work := m.shown()
-	if v := m.ipane; v != nil && v.work.ID == work.ID {
+	unread := m.pinned != nil && m.pinned.at.IsZero() // a jump from Needs you knows only the ID, until its read arrives
+	if v := m.ipane; v != nil && v.unread == unread && sameIssue(v.work, work) {
 		return nil
 	}
 	m.dropIssuePane()
 	m.ticket++
 	v := &issueReader{work: work, pending: true}
 	m.ipane = v
+	if unread {
+		v.pending, v.unread = false, true // when the read arrives, the reference changes and the pane follows it
+		return nil
+	}
 	if !githubissue.ValidRef(work.GitHubOwner, work.GitHubRepo, work.IssueNumber) {
 		v.pending, v.noRef = false, true
 		return nil
@@ -94,6 +100,11 @@ func (m *model) followIssue() tea.Cmd {
 		}
 	}
 	return m.settle()
+}
+
+// sameIssue says two samples of an item name the same GitHub issue.
+func sameIssue(a, b factory.Work) bool {
+	return a.ID == b.ID && a.GitHubOwner == b.GitHubOwner && a.GitHubRepo == b.GitHubRepo && a.IssueNumber == b.IssueNumber
 }
 
 func (m *model) settle() tea.Cmd {
@@ -206,7 +217,7 @@ func (m *model) paneInner(k paneKind, now time.Time) (w, h int) {
 // issuePaneKey handles a key for the focused Issue pane. It reports whether the pane used the key.
 func (m *model) issuePaneKey(key string, now time.Time) (tea.Cmd, bool) {
 	v := m.ipane
-	if v == nil || v.noRef {
+	if v == nil || v.noRef || v.unread {
 		return nil, false
 	}
 	switch key {

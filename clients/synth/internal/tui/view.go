@@ -596,7 +596,7 @@ func keyStrip(s screen, p ink) string {
 	}
 	var hints []string
 	// issueKeys: the Issue pane has focus and shows an issue, so it takes the reading keys.
-	issueKeys := s.Panes.focus == int(paneIssue) && s.Panes.open[paneIssue] && s.IssuePane != nil && !s.IssuePane.noRef
+	issueKeys := s.Panes.focus == int(paneIssue) && s.Panes.open[paneIssue] && s.IssuePane != nil && !s.IssuePane.noRef && !s.IssuePane.unread
 	issueHint := "i issue"
 	if s.Panes.open[paneIssue] {
 		issueHint = "i hide issue"
