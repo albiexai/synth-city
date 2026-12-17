@@ -38,6 +38,7 @@ Agents propose plans for designated Leader decisions. Operators configure polici
 
 - [Start here: how Synth City works](/guide/how-it-works) — the concepts, roles and issue lifecycle.
 - [Installation](/guide/installation) — prerequisites and native setup on your host.
+- [Run a factory on a server and reach it over your private network](/guide/remote-access) — put HTTPS and GitHub sign-in in front of a loopback factory for the browser, `synth` and Android clients.
 - [Quick Start](/guide/quick-start) — start the servers, explore the UI and connect your first repository.
 - [Configure the factory](/guide/configure-the-factory) — every setting in day-one order.
 - [Supervised factory playbook](./supervised-factory-playbook.md) — delegate a backlog, provision a team, supervise delivery, review fixes and maintain the factory.

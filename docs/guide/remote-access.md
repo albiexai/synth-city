@@ -1,0 +1,149 @@
+# Run a factory on a server and reach it over your private network
+
+You can run Albiex Synth City on a server you control and reach it from your laptop or phone over your private network, with GitHub sign-in turned on.
+
+## When to choose this setup
+
+Run a factory on a server behind your private network when:
+
+- you want the factory to stay on while your laptop sleeps;
+- several Directors share one factory with their own GitHub accounts and team assignments;
+- you want to use the `synth` terminal client or the Android app away from the host.
+
+## What stays the same
+
+Running on your own server keeps the same trust model as a local install:
+
+- **Self-hosted.** The backend, SQLite database, repositories, agent CLIs and `tmux` sessions run on the server you control.
+- **Your own agent subscriptions.** Each harness runs under the logins already configured on that host.
+- **No Albiex cloud relay.** Every client — browser, `synth` and Android — talks directly to your controller over your private network. Code, prompts and factory data never leave infrastructure you control.
+- **Same host isolation choices.** A single-user install shares one OS UID between the controller and agent panes. A two-user install separates the controller user from the agent user to isolate `backend/.env` and controller state. See [Security model — Deployment boundary](/guide/security#deployment-boundary).
+
+## Set up the server
+
+### 1. Keep the backend bound to loopback
+
+Install Synth City natively on the server where your repositories, agent CLIs and `tmux` sessions live. See [Installation](/guide/installation).
+
+Build the frontend so the backend serves both the web UI (`frontend/dist`) and `/api/v1` from one loopback address:
+
+```bash
+./scripts/build.sh
+```
+
+Run the backend bound to `127.0.0.1` (default port `8000`):
+
+```bash
+cd backend && source venv/bin/activate
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Keep `HOST=127.0.0.1` (the default in `backend/app/config.py`). Keeping the controller on loopback satisfies the `network.loopback_only` installation check and avoids exposing the backend directly on a network interface.
+
+### 2. Put HTTPS in front of it on your private network
+
+Terminate HTTPS in front of `http://127.0.0.1:8000` with a reverse proxy on a private network, using a valid TLS certificate for that private hostname. Configure the proxy to:
+
+- preserve the incoming `Host` header (live terminal WebSockets and attachment endpoints check that the browser `Origin` matches the request `Host` header);
+- forward WebSocket upgrades for live sessions and Supervisor terminals.
+
+As one example, on a Tailscale tailnet you can expose the local controller over HTTPS inside your tailnet with `tailscale serve`:
+
+```bash
+tailscale serve --bg http://127.0.0.1:8000
+```
+
+This serves the factory at a private HTTPS address such as `https://factory.example-tailnet.ts.net` with a valid certificate for that hostname, while the backend stays bound to `127.0.0.1:8000`. Any other reverse proxy on a private network works the same way as long as clients trust its TLS certificate.
+
+### 3. Register a GitHub OAuth App
+
+Create a GitHub OAuth App for the factory:
+
+1. Set the **Homepage URL** to your factory's HTTPS address, for example `https://factory.example-tailnet.ts.net`.
+2. Set the **Authorization callback URL** to `<SYNTH_CITY_PUBLIC_URL>/auth/callback`, for example `https://factory.example-tailnet.ts.net/auth/callback`.
+3. If you want people to sign in from the `synth` terminal client or the Android app, select **Enable Device Flow** in the OAuth App settings.
+4. Copy the Client ID and generate a Client Secret.
+
+### 4. Turn sign-in on in `backend/.env`
+
+Sign-in turns on **only when all five required settings are set**:
+
+- `GITHUB_OAUTH_CLIENT_ID` — Client ID of your GitHub OAuth App
+- `GITHUB_OAUTH_CLIENT_SECRET` — Client secret of your GitHub OAuth App
+- `OPERATOR_TOKEN` — emergency operator key (generate a 32-byte secret with `openssl rand -hex 32`)
+- `SYNTH_CITY_PUBLIC_URL` — your factory's HTTPS base URL (no query string or fragment)
+- `MAIL_CAPABILITY_TOKENS_REQUIRED=true` — required by sign-in (also the default)
+
+Add `GITHUB_DEVICE_FLOW_ENABLED=true` as well so `synth` and the Android app can sign in with the GitHub device flow:
+
+```bash
+OPERATOR_TOKEN=<32-byte-hex-secret>
+SYNTH_CITY_PUBLIC_URL=https://factory.example-tailnet.ts.net
+GITHUB_OAUTH_CLIENT_ID=<oauth-client-id>
+GITHUB_OAUTH_CLIENT_SECRET=<oauth-client-secret>
+MAIL_CAPABILITY_TOKENS_REQUIRED=true
+GITHUB_DEVICE_FLOW_ENABLED=true
+```
+
+Lock down the file and restart the controller:
+
+```bash
+chmod 600 backend/.env
+```
+
+Optionally set `SYNTH_CITY_INSTANCE_NAME` so the header displays a clear name for this server. Set it in the backend process environment (for example the service unit), not in `backend/.env`: the settings loader rejects keys it does not know, and the controller will not start. See [Environment variables and configuration — Instance identity](/reference/environment-variables#instance-identity). For the sign-in settings, see [GitHub sign-in and user sessions](/reference/environment-variables#github-sign-in-and-user-sessions).
+
+### 5. Verify health and claim the first admin
+
+1. Run `bash scripts/synth-city doctor` on the server (or open **Installation** once signed in) and check that:
+   - `network.loopback_only` passes;
+   - `secrets.env_credentials` passes;
+   - `signin.configured` reports sign-in on (and GitHub device flow enabled if you turned it on).
+2. Open `https://factory.example-tailnet.ts.net` in your browser, choose **Use the emergency key**, open **Users**, and select **Claim your GitHub login** to link your account to the bootstrap admin.
+3. Add other users on **Users** and assign them as Directors on the teams they should manage. See [Users and team Directors](/guide/users-and-team-directors).
+
+## Connect your clients
+
+All three clients connect to the same private HTTPS address (`https://factory.example-tailnet.ts.net` in the examples below).
+
+### Web browser
+
+Open `https://factory.example-tailnet.ts.net` and choose **Sign in with GitHub**. Finish the sign-in in the same tab that started it. Synth City keeps the session in that tab's `sessionStorage` without a cookie (12 hours idle and 7 days absolute by default; configurable with `USER_SESSION_IDLE_MINUTES` and `USER_SESSION_MAX_HOURS`).
+
+### Terminal client (`synth`)
+
+Run `synth` against the factory's HTTPS address and sign in with the GitHub device flow:
+
+```bash
+synth --server https://factory.example-tailnet.ts.net sign in
+```
+
+You can also add the factory inside the TUI and press `I` on the workboard. Open the verification URL in your browser, enter the displayed code and approve with an admitted GitHub account.
+
+`synth` saves one session per factory in `~/.config/synth/sessions.json` (`0600`) and ignores `SYNTH_CITY_OPERATOR_TOKEN` while signed in. Device sessions are capped at 24 hours. Use `synth sign out` (or `O`) to sign out. See [Client previews — Go TUI and CLI](/features/clients#go-tui-and-cli-clients-synth).
+
+### Android app
+
+The Android app requires v4.6 or later, HTTPS with a valid certificate, sign-in on, and `GITHUB_DEVICE_FLOW_ENABLED=true`.
+
+1. As an admin in the browser, open **Installation → Settings in force**. When sign-in is on, the device flow is on and `SYNTH_CITY_PUBLIC_URL` is a plain HTTPS address, the page shows a **Connect a phone** QR code and matching text. The code holds only the factory URL and factory ID, with no secret.
+2. On your phone, open the Synth City app and choose **Factories → Add factory**.
+3. Tap **Scan QR code** (or type `https://factory.example-tailnet.ts.net` and tap **Check address**), check the full address on **Add this factory?**, and tap **Add**.
+4. Tap **Sign in**, open `https://github.com/login/device`, enter the code shown on your phone and approve with an admitted GitHub account.
+
+The app keeps one read-only mobile session per factory, encrypted with the Android Keystore on an unlocked Android 9+ device (30 days absolute and 7 days idle by default; configurable with `MOBILE_SESSION_MAX_HOURS` and `MOBILE_SESSION_IDLE_MINUTES`). See [Security model — Managed Supervisors and phone sessions](/guide/security#managed-supervisors-and-phone-sessions) and [Client previews](/features/clients).
+
+## What not to do
+
+- **Never expose the factory on the public internet without sign-in.** With sign-in off, reads are unauthenticated across the factory. Always keep the controller behind a private network and configure all five sign-in settings before sharing access. Even with sign-in on, keep the HTTPS endpoint on your private network rather than the public internet.
+- **Never put tokens in the shell environment of the factory user.** Keep `OPERATOR_TOKEN`, `GITHUB_TOKEN` and `GITHUB_OAUTH_CLIENT_SECRET` in `backend/.env` (`chmod 600`), not exported in shell profiles, service environments or `tmux`. Process environment variables override `backend/.env`, and the required `secrets.env_credentials` check flags `OPERATOR_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_OAUTH_CLIENT_SECRET` (or values matching configured secrets) found in the controller or `tmux` environments.
+- **Never share `OPERATOR_TOKEN` as a daily login.** With sign-in on, `OPERATOR_TOKEN` is the emergency key with bootstrap admin and all-team Director authority. Keep it for initial setup, claiming or undoing the bootstrap admin, and GitHub outages; every action taken with it is audited as emergency-key use.
+
+## Related guides
+
+- [Installation](/guide/installation)
+- [Security model](/guide/security)
+- [Users and team Directors](/guide/users-and-team-directors)
+- [Installation health](/guide/installation-health)
+- [Client previews (TUI and Android)](/features/clients)
+- [Environment variables and configuration](/reference/environment-variables)

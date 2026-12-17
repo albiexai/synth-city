@@ -7,6 +7,7 @@ const guideSidebar = [
       { text: 'Introduction', link: '/guide/' },
       { text: 'Start here: how Synth City works', link: '/guide/how-it-works' },
       { text: 'Installation', link: '/guide/installation' },
+      { text: 'Remote Access', link: '/guide/remote-access' },
       { text: 'Installation health', link: '/guide/installation-health' },
       { text: 'Quick Start', link: '/guide/quick-start' },
       { text: 'Configure the factory', link: '/guide/configure-the-factory' },
