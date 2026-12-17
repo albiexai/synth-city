@@ -139,17 +139,17 @@ func (m *model) receivePR(msg pullResult) {
 			}
 			v.patches = append(v.patches, parsePatch(f.Patch))
 		}
-		m.rememberPR(v.work.ID, cached[githubissue.PullFiles]{at: m.timeNow(), val: msg.files})
+		m.rememberPR(v.work, cached[githubissue.PullFiles]{at: m.timeNow(), val: msg.files})
 	} else if errors.Is(msg.err, githubissue.ErrRateLimited) {
-		m.rememberPR(v.work.ID, cached[githubissue.PullFiles]{at: m.timeNow(), err: msg.err})
+		m.rememberPR(v.work, cached[githubissue.PullFiles]{at: m.timeNow(), err: msg.err})
 	}
 }
 
-func (m *model) rememberPR(id int64, c cached[githubissue.PullFiles]) {
+func (m *model) rememberPR(w factory.Work, c cached[githubissue.PullFiles]) {
 	if m.cache.pulls == nil {
-		m.cache.pulls = map[int64]cached[githubissue.PullFiles]{}
+		m.cache.pulls = map[pullKey]cached[githubissue.PullFiles]{}
 	}
-	m.cache.pulls[id] = c
+	m.cache.pulls[pullKeyOf(w)] = c
 }
 
 // fill puts a cached answer into the pane.
@@ -181,7 +181,7 @@ func (m *model) followPR() (changed, settle bool) {
 	case work.PR <= 0 || !githubissue.ValidRef(work.GitHubOwner, work.GitHubRepo, work.PR):
 		v.pending, v.noPR = false, true
 	default:
-		if c, ok := m.cache.pulls[work.ID]; ok {
+		if c, ok := m.cache.pulls[pullKeyOf(work)]; ok {
 			switch age := m.timeNow().Sub(c.at); {
 			case age < ghTTL:
 				v.pending = false
@@ -238,7 +238,7 @@ func (m *model) prPaneKey(key string, now time.Time) (tea.Cmd, bool) {
 		if v.cancel != nil {
 			return nil, true
 		}
-		delete(m.cache.pulls, v.work.ID)
+		delete(m.cache.pulls, pullKeyOf(v.work))
 		v.pending, v.refreshing, v.err = true, false, nil
 		return m.fetchPR(v), true
 	}
@@ -357,11 +357,7 @@ func prTitle(v *prPane) string {
 	case v.loading() && !v.refreshing && len(v.files.Files) == 0:
 		return "Reading PR " + n + "…"
 	case v.ready():
-		var adds, dels int
-		for _, f := range v.files.Files {
-			adds, dels = adds+f.Additions, dels+f.Deletions
-		}
-		title := fmt.Sprintf("PR %s · +%d −%d · %d files", n, adds, dels, v.files.Total)
+		title := fmt.Sprintf("PR %s · +%d −%d · %d files", n, v.files.TotalAdditions, v.files.TotalDeletions, v.files.Total)
 		if v.refreshing {
 			title += " · refreshing"
 		}

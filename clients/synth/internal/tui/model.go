@@ -521,13 +521,23 @@ func (m *model) back(now time.Time) tea.Cmd {
 		}
 		return m.syncPin(now, true)
 	}
-	switch { // Esc closes the pane that has focus, else Details, else the Issue pane
-	case m.panes.focus == int(paneIssue) && m.panes.open[paneIssue]:
-		m.closePane(paneIssue)
-	case m.panes.open[paneDetails]:
+	// Esc closes the pane that has focus, else the first open pane in this order: Details, Issue, PR.
+	closing, found := paneKind(0), false
+	if f := m.panes.focus; f >= 0 && f < paneKinds && m.panes.open[f] {
+		closing, found = paneKind(f), true
+	}
+	for _, k := range []paneKind{paneDetails, paneIssue, panePR} {
+		if !found && m.panes.open[k] {
+			closing, found = k, true
+		}
+	}
+	if !found {
+		return nil
+	}
+	if closing == paneDetails {
 		m.closeDetails()
-	case m.panes.open[paneIssue]:
-		m.closePane(paneIssue)
+	} else {
+		m.closePane(closing)
 	}
 	return nil
 }
@@ -799,7 +809,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 		if m.follow {
 			return nil
 		}
-		if len(m.returns) > 0 || m.panes.open[paneDetails] || m.panes.open[paneIssue] {
+		if len(m.returns) > 0 || len(m.panes.visible()) > 0 {
 			return m.back(now)
 		}
 		if m.overviewBack != nil {

@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -39,6 +40,9 @@ func pullFiles(n int) githubissue.PullFiles {
 		})
 	}
 	out.Total = n
+	for _, f := range out.Files {
+		out.TotalAdditions, out.TotalDeletions = out.TotalAdditions+f.Additions, out.TotalDeletions+f.Deletions
+	}
 	return out
 }
 
@@ -103,9 +107,9 @@ func TestPRPaneTooLarge(t *testing.T) {
 func TestPRPaneMoreThan100(t *testing.T) {
 	m, gh, _ := prBoard(t, 2)
 	gh.pullData = pullFiles(100)
-	gh.pullData.More, gh.pullData.Total = true, 140
+	gh.pullData.More, gh.pullData.Total, gh.pullData.TotalAdditions, gh.pullData.TotalDeletions = true, 140, 5228, 317
 	settlePR(m)
-	if v := m.view(); !strings.Contains(v, "Showing 100 of 140 files · o open on GitHub") || !strings.Contains(v, "140 files") {
+	if v := m.view(); !strings.Contains(v, "Showing 100 of 140 files · o open on GitHub") || !strings.Contains(v, "PR #201 · +5228 −317 · 140 files") {
 		t.Fatalf("more files than the page holds are not said so:\n%s", v)
 	}
 }
@@ -319,10 +323,12 @@ func TestPRPaneFooterKeysAllWork(t *testing.T) {
 		press [][2]string // keys to press in order, and what each must do
 	}{
 		{"files", func(m *model, gh *fakeGitHub) { gh.pullData = long; settlePR(m) },
-			[]string{"↑/↓ scroll", ". next file", ", previous file", "r reload", "o open files"}, nil,
+			[]string{"↑/↓ scroll", ". next file", "r reload", "o open files"}, []string{", previous file"},
 			[][2]string{{"down", "scroll"}, {".", "file"}, {"r", "read"}, {"o", "open"}}},
 		{"reading", func(m *model, gh *fakeGitHub) { m.settled(settleMsg{m.ticket}) },
 			[]string{"o open files"}, []string{"r reload", "↑/↓ scroll", ". next file"}, [][2]string{{"o", "open"}}},
+		{"last file", func(m *model, gh *fakeGitHub) { gh.pullData = long; settlePR(m); m.key(".", epoch); m.key(".", epoch) },
+			[]string{", previous file", "↑/↓ scroll"}, []string{". next file"}, [][2]string{{",", "file"}}},
 		{"failed", func(m *model, gh *fakeGitHub) { gh.pullErr = errors.New("GitHub request failed"); settlePR(m) },
 			[]string{"r reload", "o open files"}, []string{"↑/↓ scroll", ". next file"}, [][2]string{{"r", "read"}, {"o", "open"}}},
 		{"no pull request", func(m *model, gh *fakeGitHub) { m.selected.work.PR = 0; m.followIssue() },
@@ -373,13 +379,13 @@ func TestPRPaneGoldens(t *testing.T) {
 	}{
 		{"pr_pane_files", func(m *model, gh *fakeGitHub) { gh.pullData = pullFiles(5); settlePR(m) }},
 		{"pr_pane_no_diff", func(m *model, gh *fakeGitHub) {
-			gh.pullData = githubissue.PullFiles{Files: []githubissue.PullFile{{Path: "logo.png", Status: "added"}, pullFiles(1).Files[0]}, Total: 2}
+			gh.pullData = githubissue.PullFiles{Files: []githubissue.PullFile{{Path: "logo.png", Status: "added"}, pullFiles(1).Files[0]}, Total: 2, TotalAdditions: 1, TotalDeletions: 0}
 			settlePR(m)
 		}},
 		{"pr_pane_too_large", func(m *model, gh *fakeGitHub) { gh.pullErr = githubissue.ErrTooLarge; settlePR(m) }},
 		{"pr_pane_more_files", func(m *model, gh *fakeGitHub) {
 			gh.pullData = pullFiles(100)
-			gh.pullData.More, gh.pullData.Total = true, 140
+			gh.pullData.More, gh.pullData.Total, gh.pullData.TotalAdditions, gh.pullData.TotalDeletions = true, 140, 5228, 317
 			settlePR(m)
 		}},
 	} {
@@ -411,4 +417,76 @@ func TestPRDiffSaysThereIsMoreText(t *testing.T) {
 	if m.ppane.offset != at || !strings.Contains(v, "▲ more above") || strings.Contains(v, "▼") || !strings.Contains(v, "+tail") {
 		t.Fatalf("the end of the diff shows no end marker, or not its last line:\n%s", v)
 	}
+}
+
+func TestPRPaneIsKeyedByPullRequest(t *testing.T) {
+	m, gh, _ := prBoard(t, 2)
+	settlePR(m)
+	if v := m.view(); !strings.Contains(v, "src/pr201.go") {
+		t.Fatalf("the first pull request is not shown:\n%s", v)
+	}
+	// The item gets a new pull request while the pane is open: the old files must go.
+	m.selected.work.PR = 225
+	m.followIssue()
+	if v := m.view(); strings.Contains(v, "src/pr201.go") || !strings.Contains(v, "Reading PR #225…") {
+		t.Fatalf("the pane shows the old pull request's files under the new number:\n%s", v)
+	}
+	// A late result for the old pull request is dropped, and is not kept under the new one.
+	late := m.ppane
+	m.selected.work.PR = 201
+	m.followIssue()
+	m.receivePR(pullResult{late, githubissue.PullFiles{Files: []githubissue.PullFile{{Path: "late.go", Status: "added", HasPatch: true, Patch: "+x"}}, Total: 1}, nil})
+	if v := m.view(); strings.Contains(v, "late.go") {
+		t.Fatalf("a late result for an old pull request was shown:\n%s", v)
+	}
+	if _, kept := m.cache.pulls[pullKey{"o", "r", 225}]; kept {
+		t.Fatal("a dropped result was cached")
+	}
+	settlePR(m)
+	// The same number in another repository is another pull request.
+	m.selected.work.GitHubRepo = "other"
+	m.followIssue()
+	if v := m.view(); strings.Contains(v, "src/pr201.go") || !strings.Contains(v, "Reading PR #201…") {
+		t.Fatalf("pull request 201 of another repository shows these files:\n%s", v)
+	}
+	if len(gh.pulls) != 1 {
+		t.Fatalf("reads: %v", gh.pulls)
+	}
+}
+
+// Esc closes the pane that has focus, whatever it is. With the list focused, it closes the
+// first open pane in this order: Details, Issue, PR. Under full screen it leaves full screen first.
+func TestEscSweep(t *testing.T) {
+	order := []paneKind{paneDetails, paneIssue, panePR}
+	paneStates(t, func(name string, m *model, open []paneKind, focus int, full bool, height int) {
+		m.key("esc", epoch)
+		switch {
+		case full && height >= 20: // leaves full screen, and closes nothing
+			if m.panes.full || len(m.panes.visible()) != len(open) || m.panes.focus != focus {
+				t.Fatalf("%s: Esc did not only leave full screen (full %v, open %v, focus %d)", name, m.panes.full, m.panes.visible(), m.panes.focus)
+			}
+		case len(open) == 0:
+			if len(m.panes.visible()) != 0 {
+				t.Fatalf("%s: panes opened", name)
+			}
+		default:
+			closing := paneKind(0)
+			if focus != focusList {
+				closing = paneKind(focus)
+			} else {
+				for _, k := range order {
+					if slices.Contains(open, k) {
+						closing = k
+						break
+					}
+				}
+			}
+			if m.panes.open[closing] || len(m.panes.visible()) != len(open)-1 {
+				t.Fatalf("%s: Esc did not close %d only (open %v)", name, closing, m.panes.visible())
+			}
+			if focus == int(closing) && (m.panes.focus != focusList || m.panes.full) {
+				t.Fatalf("%s: closing the focused pane left focus %d, full %v", name, m.panes.focus, m.panes.full)
+			}
+		}
+	})
 }

@@ -646,7 +646,14 @@ func keyStrip(s screen, p ink) string {
 		} else if prKeys {
 			hints = []string{"Tab next", "Shift+↑/↓ item"}
 			if prFiles {
-				hints = []string{"↑/↓ scroll", "PgUp/PgDn page", ". next file", ", previous file", "Tab next", "Shift+↑/↓ item"}
+				hints = []string{"↑/↓ scroll", "PgUp/PgDn page"}
+				if s.PRPane.file < len(s.PRPane.files.Files)-1 {
+					hints = append(hints, ". next file")
+				}
+				if s.PRPane.file > 0 {
+					hints = append(hints, ", previous file")
+				}
+				hints = append(hints, "Tab next", "Shift+↑/↓ item")
 			}
 			if s.PRPane.cancel == nil { // r does nothing while a read is running
 				hints = append(hints, "r reload")

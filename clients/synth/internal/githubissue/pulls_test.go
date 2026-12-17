@@ -102,10 +102,10 @@ func TestReadPullFilesMore(t *testing.T) {
 			resp.Header.Set("Link", `<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=2>; rel="last"`)
 			return resp, nil
 		}
-		return response(200, `{"changed_files":140}`), nil
+		return response(200, `{"changed_files":140,"additions":5228,"deletions":317}`), nil
 	}))
-	if err != nil || !got.More || got.Total != 140 || len(got.Files) != 100 {
-		t.Fatalf("more: More %v Total %d files %d, %v", got.More, got.Total, len(got.Files), err)
+	if err != nil || !got.More || got.Total != 140 || len(got.Files) != 100 || got.TotalAdditions != 5228 || got.TotalDeletions != 317 {
+		t.Fatalf("more: More %v Total %d (+%d −%d) files %d, %v", got.More, got.Total, got.TotalAdditions, got.TotalDeletions, len(got.Files), err)
 	}
 	if len(calls) != 2 || calls[1] != "/repos/a/b/pulls/9" {
 		t.Errorf("requests: %v", calls)
@@ -116,7 +116,7 @@ func TestReadPullFilesMore(t *testing.T) {
 		calls = append(calls, req.URL.Path)
 		return response(200, `[{"filename":"f","status":"added","additions":1,"deletions":0}]`), nil
 	}))
-	if err != nil || got.More || got.Total != 1 || len(calls) != 1 {
+	if err != nil || got.More || got.Total != 1 || got.TotalAdditions != 1 || got.TotalDeletions != 0 || len(calls) != 1 {
 		t.Errorf("one page: %+v, %v, requests %v", got, err, calls)
 	}
 }
@@ -178,5 +178,27 @@ func TestReadPullFilesBlankPatchHasNoPatch(t *testing.T) {
 	}))
 	if err != nil || len(got.Files) != 1 || got.Files[0].HasPatch || got.Files[0].Patch != "" {
 		t.Fatalf("a patch that is blank once cleaned counts as a patch: %+v, %v", got, err)
+	}
+}
+
+func TestReadPullFilesRefusesTotalsBelowTheFilesRead(t *testing.T) {
+	noGH(t)
+	files := `[{"filename":"f","status":"added","additions":50,"deletions":5}]`
+	for name, pr := range map[string]string{
+		"fewer additions": `{"changed_files":3,"additions":10,"deletions":5}`,
+		"fewer deletions": `{"changed_files":3,"additions":50,"deletions":1}`,
+		"fewer files":     `{"changed_files":0,"additions":50,"deletions":5}`,
+	} {
+		_, err := readPullFiles(t.Context(), "a", "b", 1, transportFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/files") {
+				resp := response(200, files)
+				resp.Header.Set("Link", `<https://api.github.com/x?page=2>; rel="next"`)
+				return resp, nil
+			}
+			return response(200, pr), nil
+		}))
+		if err == nil || !strings.Contains(err.Error(), "invalid GitHub pull request") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

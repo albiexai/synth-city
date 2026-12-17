@@ -36,7 +36,7 @@ func (f *fakeGitHub) PullFiles(_ context.Context, _, _ string, pr int64) (github
 		return f.pullData, nil
 	}
 	file := githubissue.PullFile{Path: fmt.Sprintf("src/pr%d.go", pr), Status: "modified", Additions: 2, Deletions: 1, HasPatch: true, Patch: "@@ -1,2 +1,3 @@\n context\n-removed\n+added\n+added too"}
-	return githubissue.PullFiles{Files: []githubissue.PullFile{file}, Total: 1}, nil
+	return githubissue.PullFiles{Files: []githubissue.PullFile{file}, Total: 1, TotalAdditions: 2, TotalDeletions: 1}, nil
 }
 
 func (f *fakeGitHub) Issue(_ context.Context, _, _ string, n int64) (githubissue.Issue, error) {

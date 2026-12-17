@@ -49,8 +49,16 @@ type cached[T any] struct {
 // paneCache holds what the panes read, by work ID.
 type paneCache struct {
 	issues map[int64]cached[githubissue.Issue]
-	pulls  map[int64]cached[githubissue.PullFiles]
+	pulls  map[pullKey]cached[githubissue.PullFiles]
 }
+
+// pullKey names one pull request. The work ID is not enough: an item can get a new pull request.
+type pullKey struct {
+	owner, repo string
+	pr          int64
+}
+
+func pullKeyOf(w factory.Work) pullKey { return pullKey{w.GitHubOwner, w.GitHubRepo, w.PR} }
 
 // settleMsg says the selection has stayed on one item for settleDelay. A message
 // with an old ticket is for an item the selection has already left.
