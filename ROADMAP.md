@@ -2,27 +2,30 @@
 
 Where Albiex Synth City is heading, release by release. Plans change as we learn, and each release's milestone on GitHub is the source of truth for its exact contents. What has shipped is in the [changelog](CHANGELOG.md).
 
-## Now: 4.5 (released 2026-12-13)
+## Now: 4.6 (released 2026-12-17)
 
-The first step towards a factory that a small group of developers can share. Sign-in is off by default, and existing factories can keep using the operator key with sign-in off.
+Each Director gets a Supervisor of their own, and the clients work on a factory that several people share.
 
-- **Users and roles.** Admins admit GitHub accounts as admins or members, and each team gets its own Directors. Team actions need a Director of that team.
-- **Sign in with GitHub** in the browser. Once sign-in is on, protected factory reads need a signed-in user or the emergency key. The operator key becomes an audited emergency key for setup and for when GitHub is unavailable.
-- **Installation health** (#978): the Installation page and `synth-city doctor` say whether a factory is set up correctly and how to fix what is not.
-- **A grouped sidebar** with recent pages and a page switcher.
+- **Supervisors owned by their Directors.** With sign-in on, a Director launches a managed Supervisor from the Supervisor page or the terminal client, then watches it, types into it, stops and restarts it. It acts only on the teams it is bound to and that its owner directs. A **factory Supervisor** covers teams with no Supervisor of their own.
+- **The terminal client signs in** with GitHub, remembers several factories, and adds Teams, Campaigns, Overview and Supervisor screens and panes that follow the selected item: details, the GitHub issue, the pull request diff and the agent's output.
+- **The Android app signs in,** adds a factory by scanning a QR code, and ships as a signed APK with each release.
+- **Clearer waits:** Work says who an item waits for, why, and which recovery it allows.
 
-## Next: 4.6, teams of humans
+## Next: 4.7, your Supervisor wherever you are
 
-- **A team's own GitHub identity (optional),** through its own GitHub App installation, so its pull requests come from that identity.
-- **Supervisors as delegates of their user:** a Supervisor can act only on teams its human runs. A **factory Supervisor** handles factory matters and covers teams without a Supervisor of their own, so team Supervisors are truly optional and escalations always reach someone. External actors are tied to teams, with routes beyond Mail and refusal of writes from an invalid or stale Mail session (#1292).
-- **Team kits:** layered harness configuration per team, role or slot.
-- **Managed Supervisors from the TUI:** launch, watch and reconnect to your own Supervisor running on the factory host.
-- **Push instead of poll** for clients (#1903), and heavy work off the request path.
+The design is still in progress, so details may change.
+
+- **Sign-in for every factory.** Factories without sign-in are upgraded in place, keeping their users, teams and history, and the operator key becomes the emergency key.
+- **Your Supervisor from your phone:** watch and type into your own Supervisor from the Android app.
+- **Talk to your Supervisor from Slack and WhatsApp,** through one conversation route: your messages reach your Supervisor's session, and its replies come back to you as plain text. Only the owner's messages reach a Supervisor.
+- **Smaller items:** external actors with routes beyond Mail (#1292), escalation to a stronger tier after repeated failed reviews (#1288), and a structured "needs split" escalation (#1287). Optional: a dependency chain view of a campaign (#2142) and a team's own GitHub identity (#1964).
 
 ## Later: 5.0, an installable shared factory
 
+- **Team kits:** layered harness configuration per installation, team, role or slot, provisioned into the agents' harnesses (#979).
 - **A dedicated installer** that sets up the accounts, services, sign-in and first admin of a shared factory.
 - **Migration** from a Quick start install to a dedicated one, keeping users, teams and history.
+- **Push instead of poll** for clients (#1903), and heavy work off the request path (#1652), so a shared factory stays responsive with many clients.
 
 ## Backlog
 
