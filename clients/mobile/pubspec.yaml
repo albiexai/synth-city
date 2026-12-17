@@ -1,7 +1,7 @@
 name: synth_mobile
 description: Read-only Synth City Factory Overview for Android.
 publish_to: none
-version: 4.6.0+40601
+version: 4.6.0+40600
 
 environment:
   sdk: ^3.10.0
