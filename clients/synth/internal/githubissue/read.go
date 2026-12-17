@@ -189,6 +189,10 @@ func get(ctx context.Context, owner, repo string, number int64, suffix string, t
 
 // Never surface response bodies, Location, X-GitHub-SSO, or other upstream
 // diagnostics: these may contain credentials, private URLs, or terminal escapes.
+// ErrRateLimited says GitHub refused the read because of a rate limit. A caller that
+// shows the error can keep it for a while, because asking again only costs more of the limit.
+var ErrRateLimited = errors.New("GitHub rate limit reached; retry later or sign in with gh auth login")
+
 func statusError(resp *http.Response) error {
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
@@ -201,7 +205,7 @@ func statusError(resp *http.Response) error {
 		}
 		fallthrough
 	case http.StatusTooManyRequests:
-		return errors.New("GitHub rate limit reached; retry later or sign in with gh auth login")
+		return ErrRateLimited
 	default:
 		return fmt.Errorf("GitHub issue request failed (HTTP %d)", resp.StatusCode)
 	}

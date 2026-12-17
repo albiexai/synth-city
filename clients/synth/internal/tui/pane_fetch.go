@@ -1,0 +1,221 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"synth.local/client/internal/githubissue"
+)
+
+// A pane that shows GitHub content waits for the selection to stop moving, and keeps
+// what it read for a while. Holding ↓ then reads only the item where you stop, and an
+// item you come back to shows at once.
+const (
+	settleDelay = 250 * time.Millisecond
+	ghTTL       = 5 * time.Minute
+)
+
+// githubReader is what the panes read GitHub through. Tests replace it.
+type githubReader interface {
+	Issue(ctx context.Context, owner, repo string, n int64) (githubissue.Issue, error)
+	Comments(ctx context.Context, owner, repo string, n int64, page int) (githubissue.CommentPage, error)
+}
+
+type liveGitHub struct{}
+
+func (liveGitHub) Issue(ctx context.Context, owner, repo string, n int64) (githubissue.Issue, error) {
+	return githubissue.Read(ctx, owner, repo, n)
+}
+
+func (liveGitHub) Comments(ctx context.Context, owner, repo string, n int64, page int) (githubissue.CommentPage, error) {
+	return githubissue.ReadComments(ctx, owner, repo, n, page)
+}
+
+type cached[T any] struct {
+	at  time.Time
+	val T
+	err error
+}
+
+// paneCache holds what the panes read, by work ID.
+type paneCache struct {
+	issues map[int64]cached[githubissue.Issue]
+}
+
+// settleMsg says the selection has stayed on one item for settleDelay. A message
+// with an old ticket is for an item the selection has already left.
+type settleMsg struct{ ticket uint64 }
+
+func (m *model) gh() githubReader {
+	if m.github == nil {
+		return liveGitHub{}
+	}
+	return m.github
+}
+
+func (m *model) timeNow() time.Time {
+	if m.clock == nil {
+		return time.Now()
+	}
+	return m.clock()
+}
+
+// followIssue makes the Issue pane show the item that the selection is on. It reads
+// nothing at once: a fresh cache entry is shown in place, and a read waits for the
+// settle. It does nothing while the pane already shows this item.
+func (m *model) followIssue() tea.Cmd {
+	if !m.panes.open[paneIssue] || m.follow {
+		m.dropIssuePane()
+		return nil
+	}
+	work := m.shown()
+	if v := m.ipane; v != nil && v.work.ID == work.ID {
+		return nil
+	}
+	m.dropIssuePane()
+	m.ticket++
+	v := &issueReader{work: work, pending: true}
+	m.ipane = v
+	if !githubissue.ValidRef(work.GitHubOwner, work.GitHubRepo, work.IssueNumber) {
+		v.pending, v.noRef = false, true
+		return nil
+	}
+	if c, ok := m.cache.issues[work.ID]; ok {
+		age := m.timeNow().Sub(c.at)
+		switch {
+		case age < ghTTL:
+			v.doc, v.err, v.pending = c.val, c.err, false
+			return nil
+		case c.err == nil:
+			v.doc, v.refreshing = c.val, true // the old text stays until the new read arrives
+		}
+	}
+	return m.settle()
+}
+
+func (m *model) settle() tea.Cmd {
+	ticket := m.ticket
+	return tea.Tick(settleDelay, func(time.Time) tea.Msg { return settleMsg{ticket} })
+}
+
+// settled starts the read for the item the selection stopped on. While the board is
+// frozen it starts nothing. Space starts it again.
+func (m *model) settled(msg settleMsg) tea.Cmd {
+	v := m.ipane
+	if v == nil || msg.ticket != m.ticket || m.frozen || v.cancel != nil || !v.pending {
+		return nil
+	}
+	return m.fetchIssue(v)
+}
+
+func (m *model) fetchIssue(v *issueReader) tea.Cmd {
+	ctx, cancel := context.WithCancel(m.ctx)
+	v.cancel = cancel
+	work, gh := v.work, m.gh()
+	return func() tea.Msg {
+		doc, err := gh.Issue(ctx, work.GitHubOwner, work.GitHubRepo, work.IssueNumber)
+		return issueResult{v, doc, err}
+	}
+}
+
+// receivePaneIssue keeps a result only when its pane is still the one on screen.
+func (m *model) receivePaneIssue(msg issueResult) {
+	v := msg.reader
+	if v.cancel != nil {
+		v.cancel()
+	}
+	v.cancel, v.pending, v.refreshing = nil, false, false
+	v.doc, v.err, v.description.width = msg.doc, msg.err, 0
+	switch {
+	case msg.err == nil:
+		m.remember(v.work.ID, cached[githubissue.Issue]{at: m.timeNow(), val: msg.doc})
+	case errors.Is(msg.err, githubissue.ErrRateLimited):
+		// Asking again would only spend more of the limit, so the message stays until the lifetime ends.
+		m.remember(v.work.ID, cached[githubissue.Issue]{at: m.timeNow(), err: msg.err})
+	}
+}
+
+func (m *model) remember(id int64, c cached[githubissue.Issue]) {
+	if m.cache.issues == nil {
+		m.cache.issues = map[int64]cached[githubissue.Issue]{}
+	}
+	m.cache.issues[id] = c
+}
+
+// dropIssuePane stops the pane's reads. Their late results find no pane and are dropped.
+func (m *model) dropIssuePane() {
+	if v := m.ipane; v != nil {
+		if v.cancel != nil {
+			v.cancel()
+		}
+		if v.comments != nil && v.comments.cancel != nil {
+			v.comments.cancel()
+		}
+	}
+	m.ipane = nil
+}
+
+// toggleIssue shows or hides the Issue pane. Showing it does not move focus.
+func (m *model) toggleIssue() tea.Cmd {
+	if m.panes.open[paneIssue] {
+		m.closePane(paneIssue)
+		return nil
+	}
+	m.panes.open[paneIssue] = true
+	return m.followIssue()
+}
+
+// closePane hides a pane. When it had focus, the list gets focus.
+func (m *model) closePane(k paneKind) {
+	m.panes.open[k] = false
+	if m.panes.focus == int(k) {
+		m.panes.focus = focusList
+		m.panes.full = false
+	}
+	if len(m.panes.visible()) == 0 {
+		m.panes.full = false
+	}
+	if k == paneIssue {
+		m.dropIssuePane()
+	}
+}
+
+// resumeIssue starts the read that a freeze held back.
+func (m *model) resumeIssue() tea.Cmd {
+	if v := m.ipane; v != nil && v.pending && v.cancel == nil && !v.noRef {
+		return m.settle()
+	}
+	return nil
+}
+
+// paneInner is the size of a pane's body: the pane without its border.
+func (m *model) paneInner(k paneKind, now time.Time) (w, h int) {
+	s := m.screen(now)
+	f := compose(s, false)
+	for _, r := range layoutPanes(s.Width, f.body, s.Panes, m.forcedFull()).panes {
+		if r.kind == k {
+			return max(1, r.w-2), max(1, r.h-2)
+		}
+	}
+	return 1, 1
+}
+
+// issuePaneKey handles a key for the focused Issue pane. It reports whether the pane used the key.
+func (m *model) issuePaneKey(key string, now time.Time) (tea.Cmd, bool) {
+	v := m.ipane
+	if v == nil || v.noRef {
+		return nil, false
+	}
+	switch key {
+	case "c", "[", "]", "r", "up", "k", "down", "j", "pgdown", " ", "pgup", "home", "g", "end", "G":
+	default:
+		return nil, false
+	}
+	w, h := m.paneInner(paneIssue, now)
+	rows := v.rows(h)
+	v.layout(w, rows+2) // the layout reserves two rows that the pane does not have
+	return m.readerKey(v, key, w, rows+2, max(1, rows-1)), true
+}

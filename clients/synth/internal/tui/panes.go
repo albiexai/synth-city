@@ -164,9 +164,21 @@ func boxPane(p ink, title, key string, body []string, w, h int, focused bool) []
 // In full screen, the title also says where the item is in the list: "2 of 5".
 func paneTitle(s screen, k paneKind, full bool) (title, key string) {
 	switch k {
-	case paneIssue, panePR, paneAgent:
+	case paneIssue:
+		title, key = "Issue", "i"
+		if v := s.IssuePane; v != nil && !v.noRef {
+			switch n := workID(v.work.IssueNumber); {
+			case v.loading() && !v.refreshing:
+				title = "Reading issue " + n + "…"
+			case v.refreshing:
+				title = "Issue " + n + " · refreshing"
+			default:
+				title = "Issue " + n
+			}
+		}
+	case panePR, paneAgent:
 		// These panes get their content in later tasks. Until then each has a title.
-		title, key = [...]string{paneIssue: "Issue", panePR: "PR", paneAgent: "Agent"}[k], [...]string{paneIssue: "i", panePR: "D", paneAgent: "L"}[k]
+		title, key = [...]string{panePR: "PR", paneAgent: "Agent"}[k], [...]string{panePR: "D", paneAgent: "L"}[k]
 		if s.Selected != 0 {
 			title += " · work " + workID(s.Selected)
 		}
@@ -191,11 +203,44 @@ func paneTitle(s screen, k paneKind, full bool) (title, key string) {
 
 // paneBody is the content of a pane in a w by h space.
 func paneBody(s screen, p ink, k paneKind, w, h int) []string {
-	if k == paneDetails {
+	switch k {
+	case paneDetails:
 		rows, _ := detailWindow(s, p, w, h)
 		return rows
+	case paneIssue:
+		return issuePaneBody(s, p, w, h)
 	}
 	return nil
+}
+
+// issuePaneBody is the Issue pane's text: the issue, or its comments under a heading.
+func issuePaneBody(s screen, p ink, w, h int) []string {
+	v := s.IssuePane
+	switch {
+	case v == nil:
+		return nil
+	case v.noRef:
+		return []string{p.apply(quiet, "No GitHub issue for this item")}
+	}
+	var rows []string
+	if v.showComments {
+		head := fmt.Sprintf("Comments · page %d", v.comments.page)
+		if v.comments.page > 1 {
+			head += "  [ prev"
+		}
+		if v.comments.data.HasNext {
+			head += "  ] next"
+		}
+		rows = append(rows, p.apply(accent, clip(head, w)))
+	}
+	text := v.rows(h)
+	v.layout(w, text+2)
+	pane := v.pane()
+	margin := strings.Repeat(" ", issueMargin(w))
+	for _, l := range pane.lines[pane.offset:min(len(pane.lines), pane.offset+text)] {
+		rows = append(rows, margin+toneRow(p, l, w-len(margin)))
+	}
+	return rows
 }
 
 // paneRows draws the board with panes open: the list in a box on top, then the
@@ -306,11 +351,15 @@ func (m *model) paneGlobal(key string, now time.Time) (tea.Cmd, bool) {
 
 // paneKey handles a key for the focused pane. It reports whether the pane used the key.
 func (m *model) paneKey(kind paneKind, key string, now time.Time) (tea.Cmd, bool) {
+	if kind == paneIssue {
+		return m.issuePaneKey(key, now)
+	}
 	if kind != paneDetails {
 		return nil, false
 	}
 	limit, page := m.detailsLimit(now)
 	at := &m.paneScroll[paneDetails]
+	*at = max(0, min(*at, limit)) // the content may have got shorter since it was drawn
 	switch key {
 	case "up", "k":
 		*at--

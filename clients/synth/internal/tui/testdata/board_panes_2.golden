@@ -14,10 +14,10 @@ All time · No active campaign
 ┃                                                                                                                                                              ┃
 ┃                                                                                                                                                              ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
-╭ Details · work #11  d ───────────────────────────────────────╮╭ Issue · work #11  i ─────────────────────────────────────────────────────────────────────────╮
-│First item                                                    ││                                                                                              │
+╭ Details · work #11  d ───────────────────────────────────────╮╭ Reading issue #2511…  i ─────────────────────────────────────────────────────────────────────╮
+│First item                                                    ││  First item                                                                                  │
 │GitHub      team/project#2511                                 ││                                                                                              │
-│PR          #31 https://github.com/team/project/pull/31       ││                                                                                              │
+│PR          #31 https://github.com/team/project/pull/31       ││  Reading issue from GitHub…                                                                  │
 │State       active                                            ││                                                                                              │
 │Waiting     A long reason the item is waiting. A long reason  ││                                                                                              │
 │            the item is waiting. A long reason the item is    ││                                                                                              │
@@ -37,4 +37,4 @@ No changes observed yet.
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-Tab pane  w scope  d hide details  n needs you  i issue  / find  m agents  S Supervisor  v hide changes  p campaigns  o browser  y copy URL  ? help  q quit
+Tab pane  w scope  d hide details  n needs you  i hide issue  / find  m agents  S Supervisor  v hide changes  p campaigns  o browser  y copy URL  ? help  q quit
