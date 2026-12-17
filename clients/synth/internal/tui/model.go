@@ -480,14 +480,7 @@ func (m *model) takeOverlay() {
 }
 
 func (m *model) closeDetails() {
-	m.panes.open[paneDetails] = false
-	if m.panes.focus == int(paneDetails) {
-		m.panes.focus = focusList
-		m.panes.full = false
-	}
-	if len(m.panes.visible()) == 0 {
-		m.panes.full = false
-	}
+	m.panes.hide(paneDetails)
 	m.paneScroll[paneDetails] = 0
 	m.pinned = nil
 	m.returns = nil

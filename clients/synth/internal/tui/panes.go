@@ -36,9 +36,14 @@ type paneSet struct {
 }
 
 // show opens a pane, and makes it the one on screen when only one fits. A pane that
-// fills the screen, or the list in full screen, would hide it, so it gives way.
+// fills the screen, or the list in full screen, would hide it, so it gives way. Opening
+// from the list does not move focus. Opening from another pane moves focus to the new
+// pane, because the focused pane is the one that shows when only one fits.
 func (s *paneSet) show(k paneKind) {
 	s.open[k], s.opened = true, int(k)+1
+	if s.focus != focusList {
+		s.focus = int(k) // a full screen stays, and now shows the new pane
+	}
 	if s.full && s.focus != int(k) {
 		s.full = false
 	}
@@ -53,6 +58,30 @@ func (s paneSet) visible() []paneKind {
 		}
 	}
 	return out
+}
+
+// hide closes a pane. When it had focus, focus goes to the previous open pane in display
+// order, else the next one, else the list, and a full screen ends.
+func (s *paneSet) hide(k paneKind) {
+	s.open[k] = false
+	if s.focus == int(k) {
+		s.focus, s.full = focusList, false
+		for j := int(k) - 1; j >= 0; j-- {
+			if s.open[j] {
+				s.focus = j
+				return
+			}
+		}
+		for j := int(k) + 1; j < paneKinds; j++ {
+			if s.open[j] {
+				s.focus = j
+				return
+			}
+		}
+	}
+	if len(s.visible()) == 0 {
+		s.full = false
+	}
 }
 
 // paneRect is a place in the body area. The list and every pane are rectangles.

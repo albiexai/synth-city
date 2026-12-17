@@ -179,16 +179,9 @@ func (m *model) toggleIssue() tea.Cmd {
 	return m.followIssue()
 }
 
-// closePane hides a pane. When it had focus, the list gets focus.
+// closePane hides a pane. When it had focus, the previous open pane or the list gets focus.
 func (m *model) closePane(k paneKind) {
-	m.panes.open[k] = false
-	if m.panes.focus == int(k) {
-		m.panes.focus = focusList
-		m.panes.full = false
-	}
-	if len(m.panes.visible()) == 0 {
-		m.panes.full = false
-	}
+	m.panes.hide(k)
 	if k == paneIssue {
 		m.dropIssuePane()
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -338,8 +339,8 @@ func TestEscClosesTheFocusedIssuePane(t *testing.T) {
 	m.key("tab", epoch)
 	m.key("tab", epoch) // Details, then the Issue pane
 	m.key("esc", epoch)
-	if m.panes.open[paneIssue] || !m.panes.open[paneDetails] || m.panes.focus != focusList {
-		t.Fatal("Esc did not close the pane that had focus, or it closed Details too")
+	if m.panes.open[paneIssue] || !m.panes.open[paneDetails] || m.panes.focus != int(paneDetails) {
+		t.Fatal("Esc did not close the pane that had focus, or it closed Details too, or focus did not go to the previous open pane")
 	}
 }
 
@@ -436,5 +437,151 @@ func TestIssuePaneSaysThereIsMoreText(t *testing.T) {
 	}
 	if !strings.Contains(v, "▲ more above") || strings.Contains(v, "▼") || !strings.Contains(v, "Tail.") {
 		t.Fatalf("the end of the issue shows no end marker, or not its last line:\n%s", v)
+	}
+}
+
+func TestOpeningFromAnotherPaneShowsTheNewPane(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		width, height int
+		focus         paneKind
+		key, want     string
+		full          bool
+	}{
+		{"tab strip, Issue focused, d", 80, 24, paneIssue, "d", "Details · work #101", false},
+		{"tab strip, Details focused, i", 80, 24, paneDetails, "i", "Reading issue #1…", false},
+		{"forced full screen, Issue focused, d", 160, 18, paneIssue, "d", "Details · work #101", false},
+		{"forced full screen, Details focused, i", 80, 18, paneDetails, "i", "Reading issue #1…", false},
+		{"both fit, Issue focused, d", 160, 45, paneIssue, "d", "Details · work #101", false},
+		{"full screen Issue, d", 160, 45, paneIssue, "d", "Details · work #101", true},
+		{"full screen Details, i", 160, 45, paneDetails, "i", "Reading issue #1…", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, _ := plainBoard(t, 3)
+			m.width, m.height = tc.width, tc.height
+			other := map[paneKind]string{paneDetails: "d", paneIssue: "i"}[tc.focus]
+			m.key(other, epoch)
+			m.panes.focus, m.panes.full = int(tc.focus), tc.full
+			m.key(tc.key, epoch)
+			if v := m.view(); !strings.Contains(v, tc.want) || m.panes.focus == int(tc.focus) {
+				t.Fatalf("the pane that was opened is not on screen, or has no focus (focus %d):\n%s", m.panes.focus, v)
+			}
+		})
+	}
+	m, _, _ := plainBoard(t, 3)
+	m.key("d", epoch)
+	m.key("i", epoch)
+	if m.panes.focus != focusList {
+		t.Fatal("opening a pane from the list moved focus")
+	}
+}
+
+// paneStates calls fn for every combination of open panes, focus, full screen and
+// terminal size, on a fresh board that has those panes open.
+func paneStates(t *testing.T, fn func(name string, m *model, open []paneKind, focus int, full bool, height int)) {
+	t.Helper()
+	kinds := []paneKind{paneDetails, paneIssue}
+	keyOf := map[paneKind]string{paneDetails: "d", paneIssue: "i"}
+	for _, size := range [][2]int{{80, 18}, {80, 24}, {80, 45}, {160, 18}, {160, 24}, {160, 45}} {
+		for mask := range 4 { // which panes are open
+			var open []paneKind
+			foci := []int{focusList}
+			for i, k := range kinds {
+				if mask&(1<<i) != 0 {
+					open = append(open, k)
+					foci = append(foci, int(k))
+				}
+			}
+			for _, focus := range foci {
+				for _, full := range []bool{false, true} {
+					if full && len(open) == 0 {
+						continue
+					}
+					m, _, _ := plainBoard(t, 3)
+					m.width, m.height = size[0], size[1]
+					for _, k := range open {
+						m.key(keyOf[k], epoch)
+					}
+					m.panes.focus, m.panes.full = focus, full
+					fn(fmt.Sprintf("%dx%d open %v focus %d full %v", size[0], size[1], open, focus, full), m, open, focus, full, size[1])
+				}
+			}
+		}
+	}
+}
+
+// TestOpeningAndClosingSweep presses d, Enter and i in every state. The pane that was
+// opened must be drawn, and must have focus when it was opened from another pane. A pane
+// that was closed leaves the previous open pane, or the list, drawn.
+func TestOpeningAndClosingSweep(t *testing.T) {
+	titles := map[paneKind]string{paneDetails: "Details · work #101", paneIssue: "Reading issue #1…"}
+	for key, target := range map[string]paneKind{"d": paneDetails, "enter": paneDetails, "i": paneIssue} {
+		paneStates(t, func(name string, m *model, open []paneKind, focus int, full bool, height int) {
+			name += " key " + key
+			m.key(key, epoch)
+			v := m.view()
+			if slices.Contains(open, target) { // the key closed it
+				var rest []paneKind
+				for _, k := range open {
+					if k != target {
+						rest = append(rest, k)
+					}
+				}
+				listFull := full && focus == focusList && height >= 20 // made full screen on purpose; under 20 rows a pane has the screen
+				if len(rest) > 0 && !listFull && !strings.Contains(v, titles[rest[0]]) {
+					t.Fatalf("%s: the pane left open is not drawn:\n%s", name, v)
+				}
+				if (len(rest) == 0 || listFull) && !strings.Contains(v, "All work") {
+					t.Fatalf("%s: the list is not drawn:\n%s", name, v)
+				}
+				if f := m.panes.focus; f != focusList && !m.panes.open[f] {
+					t.Fatalf("%s: focus is on a closed pane", name)
+				}
+				if focus == int(target) { // the focused pane closed: the previous open pane, or the list, gets focus
+					want := focusList
+					if len(rest) > 0 {
+						want = int(rest[0])
+					}
+					if m.panes.focus != want {
+						t.Fatalf("%s: focus is %d after closing the focused pane, want %d", name, m.panes.focus, want)
+					}
+				}
+				return
+			}
+			if !strings.Contains(v, titles[target]) {
+				t.Fatalf("%s: the pane that was opened is not drawn:\n%s", name, v)
+			}
+			if want := map[bool]int{true: focusList, false: int(target)}[focus == focusList]; m.panes.focus != want {
+				t.Fatalf("%s: focus is %d, want %d", name, m.panes.focus, want)
+			}
+		})
+	}
+}
+
+// TestJumpSweep makes each jump (a, Needs you, find) in every state. Details must be
+// drawn, and must have focus when a pane had focus.
+func TestJumpSweep(t *testing.T) {
+	for _, via := range []string{"a", "needs you", "find"} {
+		paneStates(t, func(name string, m *model, open []paneKind, focus int, full bool, height int) {
+			name += " via " + via
+			off := factory.Work{ID: 500, IssueNumber: 77, GitHubOwner: "o", GitHubRepo: "r", Category: "attention"}
+			switch via {
+			case "a":
+				m.attention = sample{off, epoch}
+				m.key("a", epoch)
+			case "needs you":
+				m.inbox = &inboxPanel{Inbox: factory.Inbox{Rows: []factory.InboxRow{{WorkID: 500, Title: "Needs a decision"}}}}
+				m.key("enter", epoch)
+			case "find":
+				m.jumpFromPanel(sample{off, epoch}, epoch)
+				m.followIssue()
+			}
+			if v := m.view(); !strings.Contains(v, "Details · work #500") {
+				t.Fatalf("%s: Details is not drawn after the jump:\n%s", name, v)
+			}
+			if want := map[bool]int{true: focusList, false: int(paneDetails)}[focus == focusList]; m.panes.focus != want {
+				t.Fatalf("%s: focus is %d, want %d", name, m.panes.focus, want)
+			}
+		})
 	}
 }
