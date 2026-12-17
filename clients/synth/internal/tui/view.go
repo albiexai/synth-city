@@ -610,6 +610,11 @@ func keyStrip(s screen, p ink) string {
 	// prKeys: the PR pane has focus and has a pull request, so it takes o and r. prFiles: it also has files to scroll.
 	prKeys := s.Panes.focus == int(panePR) && s.Panes.open[panePR] && s.PRPane != nil && !s.PRPane.noPR && !s.PRPane.unread
 	prFiles := prKeys && s.PRPane.ready()
+	// The Agent pane has focus. It takes r (and scrolling) when it has found its agent, or has an error to retry.
+	ag := s.AgentPane
+	agentFocus := s.Panes.focus == int(paneAgent) && s.Panes.open[paneAgent] && ag != nil
+	agentKeys := agentFocus && !ag.noOwner && !ag.unread
+	agentTakesR := agentKeys && (ag.found || ag.err != nil || ag.cancelFind != nil)
 	issueHint := "i issue"
 	if s.Panes.open[paneIssue] {
 		issueHint = "i hide issue"
@@ -659,6 +664,16 @@ func keyStrip(s screen, p ink) string {
 				hints = append(hints, "r reload")
 			}
 			hints = append(hints, "o open files")
+		} else if agentFocus {
+			hints = nil
+			if agentKeys && ag.found && ag.has {
+				hints = []string{"↑/↓ scroll", "PgUp/PgDn page"}
+			}
+			hints = append(hints, "Tab next", "Shift+↑/↓ item")
+			if agentKeys && ag.cancelFind == nil && ag.cancelTail == nil && (ag.found || ag.err != nil) {
+				hints = append(hints, "r refresh") // r reads the output again, or looks for the agent again
+			}
+			hints = append(hints, "m choose agent")
 		} else if s.Panes.focus == int(paneIssue) || s.Panes.focus == int(panePR) { // nothing to read: the pane takes no reading keys
 			hints = []string{"Tab next", "Shift+↑/↓ item"}
 		}
@@ -698,7 +713,7 @@ func keyStrip(s screen, p ink) string {
 		if s.Frozen {
 			freeze = "Space resume"
 		}
-		if !issueKeys && !prKeys { // the Issue and PR panes take r for their own reload
+		if !issueKeys && !prKeys && !agentTakesR { // the Issue, PR and Agent panes take r for their own reload
 			hints = append(hints, "r refresh")
 		}
 		if s.Panes.focus == focusList || !s.Panes.open[s.Panes.focus] { // a focused pane drops Space

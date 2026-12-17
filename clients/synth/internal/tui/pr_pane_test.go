@@ -457,7 +457,7 @@ func TestPRPaneIsKeyedByPullRequest(t *testing.T) {
 // Esc closes the pane that has focus, whatever it is. With the list focused, it closes the
 // first open pane in this order: Details, Issue, PR. Under full screen it leaves full screen first.
 func TestEscSweep(t *testing.T) {
-	order := []paneKind{paneDetails, paneIssue, panePR}
+	order := []paneKind{paneDetails, paneIssue, panePR, paneAgent}
 	paneStates(t, func(name string, m *model, open []paneKind, focus int, full bool, height int) {
 		m.key("esc", epoch)
 		switch {

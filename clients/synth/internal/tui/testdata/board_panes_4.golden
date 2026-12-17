@@ -14,8 +14,8 @@ All time · No active campaign
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-┏ ▶ Details · work #11  …┓╭ Reading issue #2511…  i ─────────────╮╭ Reading PR #31…  D ───────────────────────────────╮╭ Agent · work #11  L ──────────────────╮
-┃First item              ┃│First item                            ││Reading pull request files from GitHub…            ││                                       │
+┏ ▶ Details · work #11  …┓╭ Reading issue #2511…  i ─────────────╮╭ Reading PR #31…  D ───────────────────────────────╮╭ Agent  L ─────────────────────────────╮
+┃First item              ┃│First item                            ││Reading pull request files from GitHub…            ││No agent terminal for this item        │
 ┃GitHub team/project#2511┃│                                      ││                                                   ││                                       │
 ┃PR #31 https://github.c…┃│Reading issue from GitHub…            ││                                                   ││                                       │
 ┃State active            ┃│                                      ││                                                   ││                                       │

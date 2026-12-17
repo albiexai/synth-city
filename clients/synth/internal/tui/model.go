@@ -37,6 +37,7 @@ type screen struct {
 	Panes                                  paneSet
 	IssuePane                              *issueReader // what the Issue pane shows, when it is open
 	PRPane                                 *prPane      // what the PR pane shows, when it is open
+	AgentPane                              *agentPane   // what the Agent pane shows, when it is open
 	Pinned                                 bool         // the pane shows an item that is not on this page, read by ID
 	// DetailNote replaces the pinned item's facts while nothing is known about it:
 	// the by-ID read is still running (DetailFail false) or it failed. DetailErr is a
@@ -74,6 +75,7 @@ type reader interface {
 	AgentPanes(context.Context, int64) ([]factory.AgentPane, error)
 	Inbox(context.Context, int64) (factory.Inbox, error)
 	PreviewPane(context.Context, factory.AgentPane) (string, error)
+	PreviewPaneTail(context.Context, factory.AgentPane) (string, error)
 	Supervisor(context.Context, int64) (factory.SupervisorObservation, error)
 }
 
@@ -197,6 +199,7 @@ type model struct {
 	ticket uint64
 	ipane  *issueReader
 	ppane  *prPane
+	apane  *agentPane
 	// overlayHidden hides Needs you or find while a jump from it shows the board.
 	overlayHidden bool
 
@@ -526,7 +529,7 @@ func (m *model) back(now time.Time) tea.Cmd {
 	if f := m.panes.focus; f >= 0 && f < paneKinds && m.panes.open[f] {
 		closing, found = paneKind(f), true
 	}
-	for _, k := range []paneKind{paneDetails, paneIssue, panePR} {
+	for _, k := range []paneKind{paneDetails, paneIssue, panePR, paneAgent} {
 		if !found && m.panes.open[k] {
 			closing, found = k, true
 		}
@@ -621,6 +624,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 		m.closeIssue()
 		m.dropIssuePane()
 		m.dropPRPane()
+		m.dropAgentPane()
 		m.closeCampaigns()
 		m.closeOverview()
 		m.closeSearch()
@@ -958,6 +962,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveIssue(msg)
 	case pullResult:
 		m.receivePR(msg)
+	case agentFound:
+		cmd = m.receiveAgentFound(msg)
+	case agentTail:
+		m.receiveAgentTail(msg)
 	case settleMsg:
 		cmd = m.settled(msg)
 	case commentResult:
@@ -1016,7 +1024,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveTeamDetail(msg, now)
 	case result:
 		m.apply(msg, now)
-		cmd = m.followIssue() // a new page can move the selection
+		cmd = m.followIssue()      // a new page can move the selection
+		if msg.resource == board { // the output of the agent is read on each board read
+			cmd = joinCmds(cmd, m.agentTick())
+		}
 	case wake:
 		if msg != m.wakeTicket {
 			return m, nil
@@ -1109,6 +1120,9 @@ func (m *model) screen(now time.Time) screen {
 	}
 	if m.panes.open[panePR] {
 		s.PRPane = m.ppane
+	}
+	if m.panes.open[paneAgent] {
+		s.AgentPane = m.apane
 	}
 	s.Host = m.host
 	s.Versions = m.versions

@@ -208,11 +208,7 @@ func paneTitle(s screen, k paneKind, full bool) (title, key string) {
 	case panePR:
 		title, key = prTitle(s.PRPane), "D"
 	case paneAgent:
-		// The Agent pane gets its content in a later task. Until then it has a title.
-		title, key = "Agent", "L"
-		if s.Selected != 0 {
-			title += " · work " + workID(s.Selected)
-		}
+		title, key = agentTitle(s.AgentPane), "L"
 	case paneDetails:
 		title, key = "Details", "d"
 		if s.Selected != 0 {
@@ -242,6 +238,8 @@ func paneBody(s screen, p ink, k paneKind, w, h int) []string {
 		return issuePaneBody(s, p, w, h)
 	case panePR:
 		return prPaneBody(s, p, w, h)
+	case paneAgent:
+		return agentPaneBody(s, p, w, h)
 	}
 	return nil
 }
@@ -374,7 +372,7 @@ func (m *model) paneGlobal(key string, now time.Time) (tea.Cmd, bool) {
 	case "D":
 		return m.togglePR(), true
 	case "L":
-		// The Agent pane is built in a later task.
+		return m.toggleAgent(), true
 	case "esc":
 		switch {
 		case m.panes.full && !m.forcedFull():
@@ -395,6 +393,8 @@ func (m *model) paneKey(kind paneKind, key string, now time.Time) (tea.Cmd, bool
 		return m.issuePaneKey(key, now)
 	case panePR:
 		return m.prPaneKey(key, now)
+	case paneAgent:
+		return m.agentPaneKey(key, now)
 	}
 	if kind != paneDetails {
 		return nil, false
