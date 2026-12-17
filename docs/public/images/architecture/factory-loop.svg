@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 660" width="760" height="660" role="img" aria-labelledby="svg-title svg-desc">
+<title id="svg-title">The Albiex Synth City factory loop</title>
+<desc id="svg-desc">Diagram of the factory loop from a pending GitHub issue in scope through dispatch, plan and build, verification with CI and exact-head review, auto-merge gates (delivery policy, merge budget, holds), and finished states (merged, completed), with side exits for attention (escalated, failed), dispositions (waiting, split) and deferred (cancelled), and campaign snapshots and retrospectives reading from finished items.</desc>
+<style>text{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}</style>
+<defs>
+  <symbol id="i-human" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.6"/><path d="M2.5 23c0-5.6 4.3-9.4 9.5-9.4s9.5 3.8 9.5 9.4z"/></symbol>
+  <symbol id="i-agent" viewBox="0 0 24 24"><rect x="11" y="1.5" width="2" height="4"/><circle cx="12" cy="2" r="2"/><rect x="2.5" y="5.5" width="19" height="15.5" rx="4.5"/><circle cx="8.5" cy="12.5" r="2.1" fill="#fff"/><circle cx="15.5" cy="12.5" r="2.1" fill="#fff"/><rect x="8" y="16.6" width="8" height="1.7" rx=".8" fill="#fff"/><rect x="0" y="10" width="2" height="5" rx="1"/><rect x="22" y="10" width="2" height="5" rx="1"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="5" stroke-dasharray="3.4 3.35"/><circle cx="12" cy="12" r="6.6"/><circle cx="12" cy="12" r="2.6" fill="#fff"/></symbol>
+  <marker id="ms" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker>
+  <marker id="ma" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/></marker>
+  <marker id="mo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2410c"/></marker>
+  <marker id="mg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
+</defs>
+
+<rect width="100%" height="100%" rx="12" fill="#ffffff"/>
+
+<!-- Section label -->
+<text x="24" y="34" font-size="15.5" font-weight="700" fill="#57534e" letter-spacing=".6">MAIN DELIVERY PATH</text>
+
+<!-- Row 1: Issue in scope -> Dispatch -> Plan & build -->
+<rect x="24" y="48" width="214" height="96" rx="10" fill="#f1f5f9" stroke="#334155" stroke-width="2.2"/>
+<use href="#i-system" x="36" y="61" width="20" height="20" fill="#334155" color="#334155"/>
+<text x="64" y="77" font-size="17" font-weight="700" fill="#1e293b">Issue in scope</text>
+<text x="36" y="106" font-size="16" fill="#334155">GitHub backlog</text>
+<text x="36" y="129" font-size="15.5" font-weight="600" fill="#57534e">pending</text>
+
+<path d="M238,96 L267,96" stroke="#334155" stroke-width="2.4" fill="none" marker-end="url(#ms)"/>
+
+<rect x="273" y="48" width="214" height="96" rx="10" fill="#ede9fe" stroke="#6d28d9" stroke-width="2.2"/>
+<use href="#i-agent" x="285" y="61" width="20" height="20" fill="#6d28d9"/>
+<text x="313" y="77" font-size="17" font-weight="700" fill="#4c1d95">Dispatch</text>
+<text x="285" y="106" font-size="16" fill="#4c1d95">Builder + workspace</text>
+<text x="285" y="129" font-size="15.5" font-weight="600" fill="#5b21b6">dispatched</text>
+
+<path d="M487,96 L516,96" stroke="#6d28d9" stroke-width="2.4" fill="none" marker-end="url(#ma)"/>
+
+<rect x="522" y="48" width="214" height="96" rx="10" fill="#ede9fe" stroke="#6d28d9" stroke-width="2.2"/>
+<use href="#i-agent" x="534" y="61" width="20" height="20" fill="#6d28d9"/>
+<text x="562" y="77" font-size="17" font-weight="700" fill="#4c1d95">Plan &amp; build</text>
+<text x="534" y="106" font-size="16" fill="#4c1d95">Plan → code → PR</text>
+<text x="534" y="129" font-size="15.5" font-weight="600" fill="#5b21b6">Leader approval</text>
+
+<!-- Connector from Row 1 right to Row 2 left -->
+<path d="M629,144 L629,168 L131,168 L131,192" stroke="#334155" stroke-width="2.2" fill="none" marker-end="url(#ms)"/>
+
+<!-- Row 2: Verification -> Auto-merge gates -> Finished -->
+<rect x="24" y="198" width="214" height="106" rx="10" fill="#f1f5f9" stroke="#334155" stroke-width="2.2"/>
+<use href="#i-system" x="36" y="211" width="20" height="20" fill="#334155" color="#334155"/>
+<text x="64" y="227" font-size="17" font-weight="700" fill="#1e293b">Verification</text>
+<text x="36" y="255" font-size="16" fill="#334155">CI + exact-head review</text>
+<text x="36" y="279" font-size="15.5" font-weight="600" fill="#57534e">verifying</text>
+
+<path d="M238,251 L267,251" stroke="#334155" stroke-width="2.4" fill="none" marker-end="url(#ms)"/>
+
+<rect x="273" y="198" width="214" height="106" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2.2"/>
+<use href="#i-system" x="283" y="211" width="20" height="20" fill="#b45309" color="#b45309"/>
+<text x="309" y="227" font-size="16.5" font-weight="700" fill="#78350f">Auto-merge gates</text>
+<text x="285" y="255" font-size="16" fill="#78350f">Delivery policy · holds</text>
+<text x="285" y="279" font-size="15.5" font-weight="600" fill="#92400e">daily merge budget</text>
+
+<path d="M487,251 L516,251" stroke="#047857" stroke-width="2.4" fill="none" marker-end="url(#mg)"/>
+
+<rect x="522" y="198" width="214" height="106" rx="10" fill="#ecfdf5" stroke="#047857" stroke-width="2.4"/>
+<use href="#i-system" x="534" y="211" width="20" height="20" fill="#047857" color="#047857"/>
+<text x="562" y="227" font-size="17" font-weight="700" fill="#065f46">Finished</text>
+<text x="534" y="255" font-size="16" fill="#065f46">Done on target branch</text>
+<text x="534" y="279" font-size="15.5" font-weight="600" fill="#047857">merged · completed</text>
+
+<!-- Side exits -->
+<path d="M131,304 L131,366" stroke="#c2410c" stroke-width="2" stroke-dasharray="6 4" fill="none" marker-end="url(#mo)"/>
+<path d="M380,304 L380,366" stroke="#334155" stroke-width="2" stroke-dasharray="6 4" fill="none" marker-end="url(#ms)"/>
+<path d="M131,334 L629,334 L629,366" stroke="#334155" stroke-width="2" stroke-dasharray="6 4" fill="none" marker-end="url(#ms)"/>
+<text x="24" y="355" font-size="15.5" font-weight="700" fill="#57534e" letter-spacing=".6">SIDE EXITS</text>
+
+<rect x="24" y="372" width="214" height="86" rx="10" fill="#fff7ed" stroke="#c2410c" stroke-width="2"/>
+<use href="#i-human" x="36" y="384" width="20" height="20" fill="#c2410c"/>
+<text x="64" y="400" font-size="17" font-weight="700" fill="#9a3412">Attention</text>
+<text x="36" y="427" font-size="16" font-weight="600" fill="#9a3412">escalated · failed</text>
+<text x="36" y="447" font-size="15.5" fill="#9a3412">stopped attempt</text>
+
+<rect x="273" y="372" width="214" height="86" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="2"/>
+<text x="285" y="400" font-size="17" font-weight="700" fill="#1e293b">Dispositions</text>
+<text x="285" y="427" font-size="16" font-weight="600" fill="#334155">waiting · split</text>
+<text x="285" y="447" font-size="15.5" fill="#57534e">marked on item</text>
+
+<rect x="522" y="372" width="214" height="86" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="2"/>
+<text x="534" y="400" font-size="17" font-weight="700" fill="#1e293b">Not merged</text>
+<text x="534" y="427" font-size="16" font-weight="600" fill="#334155">cancelled · deferred</text>
+<text x="534" y="447" font-size="15.5" fill="#57534e">closed, or moved out of scope</text>
+
+<!-- Finished -> Campaign snapshot & retrospective -->
+<line x1="24" y1="484" x2="736" y2="484" stroke="#d6d3d1" stroke-width="1.5"/>
+<text x="24" y="508" font-size="15.5" font-weight="700" fill="#57534e" letter-spacing=".6">READS FROM FINISHED ITEMS</text>
+<path d="M736,251 L748,251 L748,524 L563,524 L563,542" stroke="#047857" stroke-width="2.2" fill="none" marker-end="url(#mg)"/>
+<path d="M563,524 L197,524 L197,542" stroke="#047857" stroke-width="2.2" fill="none" marker-end="url(#mg)"/>
+
+<rect x="24" y="548" width="346" height="92" rx="10" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
+<use href="#i-system" x="40" y="562" width="22" height="22" fill="#334155" color="#334155"/>
+<text x="70" y="579" font-size="18" font-weight="700" fill="#1e293b">Campaign snapshot</text>
+<text x="40" y="607" font-size="16" fill="#334155">Live &amp; frozen counts · pace</text>
+<text x="40" y="629" font-size="15.5" fill="#57534e">size-band lead times</text>
+
+<rect x="390" y="548" width="346" height="92" rx="10" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
+<use href="#i-system" x="406" y="562" width="22" height="22" fill="#334155" color="#334155"/>
+<text x="436" y="579" font-size="18" font-weight="700" fill="#1e293b">Retrospective</text>
+<text x="406" y="607" font-size="16" fill="#334155">Stage breakdown · CI share</text>
+<text x="406" y="629" font-size="15.5" fill="#57534e">bottlenecks · readable rollout cost</text>
+</svg>

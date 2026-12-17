@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 656" width="760" height="656" role="img" aria-labelledby="svg-title svg-desc">
+<title id="svg-title">Sign-in and authority in Albiex Synth City</title>
+<desc id="svg-desc">Diagram comparing sign-in off (shared Director key) and sign-in on (GitHub admin and member users, team Directors and the audited emergency key) with browser tab, synth device (24 hour cap) and read-only Android mobile sessions, all passing through centralized route authority and read authority before reaching the /api/v1 controller API.</desc>
+<style>text{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}</style>
+<defs>
+  <symbol id="i-human" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.6"/><path d="M2.5 23c0-5.6 4.3-9.4 9.5-9.4s9.5 3.8 9.5 9.4z"/></symbol>
+  <symbol id="i-agent" viewBox="0 0 24 24"><rect x="11" y="1.5" width="2" height="4"/><circle cx="12" cy="2" r="2"/><rect x="2.5" y="5.5" width="19" height="15.5" rx="4.5"/><circle cx="8.5" cy="12.5" r="2.1" fill="#fff"/><circle cx="15.5" cy="12.5" r="2.1" fill="#fff"/><rect x="8" y="16.6" width="8" height="1.7" rx=".8" fill="#fff"/><rect x="0" y="10" width="2" height="5" rx="1"/><rect x="22" y="10" width="2" height="5" rx="1"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="5" stroke-dasharray="3.4 3.35"/><circle cx="12" cy="12" r="6.6"/><circle cx="12" cy="12" r="2.6" fill="#fff"/></symbol>
+  <marker id="mh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b45309"/></marker>
+  <marker id="ms" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker>
+  <marker id="mg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
+</defs>
+
+<rect width="100%" height="100%" rx="12" fill="#ffffff"/>
+
+<!-- Left mode: Sign-in off -->
+<rect x="24" y="28" width="212" height="238" rx="12" fill="#fafaf9" stroke="#78716c" stroke-width="2" stroke-dasharray="8 5"/>
+<rect x="52" y="14" width="156" height="26" rx="5" fill="#57534e"/>
+<text x="130" y="32" text-anchor="middle" font-size="15.5" font-weight="700" fill="#ffffff">SIGN-IN OFF</text>
+
+<rect x="38" y="62" width="184" height="146" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2.2"/>
+<use href="#i-human" x="50" y="75" width="20" height="20" fill="#b45309"/>
+<text x="76" y="91" font-size="17" font-weight="700" fill="#78350f">Director key</text>
+<text x="50" y="118" font-size="16" font-weight="600" fill="#78350f">Shared key</text>
+<text x="50" y="144" font-size="15.5" fill="#92400e">OPERATOR_TOKEN</text>
+<text x="50" y="168" font-size="15.5" fill="#92400e">default · operator</text>
+
+<!-- Right mode: Sign-in on -->
+<rect x="256" y="28" width="480" height="238" rx="12" fill="#fafaf9" stroke="#1c1917" stroke-width="2.2" stroke-dasharray="8 5"/>
+<rect x="572" y="14" width="144" height="26" rx="5" fill="#1c1917"/>
+<text x="644" y="32" text-anchor="middle" font-size="15.5" font-weight="700" fill="#ffffff">SIGN-IN ON</text>
+
+<!-- Principals in Sign-in on -->
+<rect x="272" y="54" width="214" height="90" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+<use href="#i-human" x="284" y="66" width="20" height="20" fill="#b45309"/>
+<text x="312" y="82" font-size="17.5" font-weight="700" fill="#78350f">GitHub users</text>
+<text x="284" y="109" font-size="16" font-weight="600" fill="#78350f">admin · member</text>
+<text x="284" y="132" font-size="15.5" fill="#92400e">admitted accounts</text>
+
+<rect x="504" y="54" width="216" height="90" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+<use href="#i-human" x="516" y="66" width="20" height="20" fill="#b45309"/>
+<text x="544" y="82" font-size="17.5" font-weight="700" fill="#78350f">Team Directors</text>
+<text x="516" y="109" font-size="16" font-weight="600" fill="#78350f">Assigned per team</text>
+<text x="516" y="132" font-size="15.5" fill="#92400e">operate own team</text>
+
+<rect x="272" y="160" width="448" height="88" rx="10" fill="#fff7ed" stroke="#c2410c" stroke-width="2" stroke-dasharray="6 4"/>
+<use href="#i-system" x="286" y="174" width="20" height="20" fill="#c2410c" color="#c2410c"/>
+<text x="314" y="190" font-size="17.5" font-weight="700" fill="#9a3412">Emergency key (OPERATOR_TOKEN)</text>
+<text x="286" y="218" font-size="16" fill="#9a3412">Audited · bootstrap admin · setup &amp; GitHub outages</text>
+
+<!-- Session types (for sign-in on) -->
+<text x="256" y="295" font-size="15.5" font-weight="700" fill="#57534e" letter-spacing=".5">SESSION TYPES (SIGN-IN ON)</text>
+<path d="M560,266 L560,310" stroke="#334155" stroke-width="2" fill="none"/>
+<path d="M332,310 L660,310" stroke="#334155" stroke-width="2" fill="none"/>
+<path d="M332,310 L332,322 M496,310 L496,322 M660,310 L660,322" stroke="#334155" stroke-width="2" fill="none"/>
+
+<rect x="256" y="322" width="152" height="86" rx="9" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
+<text x="332" y="348" text-anchor="middle" font-size="17" font-weight="700" fill="#1e293b">Browser tab</text>
+<text x="332" y="374" text-anchor="middle" font-size="15.5" fill="#334155">OAuth PKCE</text>
+<text x="332" y="396" text-anchor="middle" font-size="15.5" fill="#57534e">sessionStorage</text>
+
+<rect x="420" y="322" width="152" height="86" rx="9" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
+<text x="496" y="348" text-anchor="middle" font-size="17" font-weight="700" fill="#1e293b">synth device</text>
+<text x="496" y="374" text-anchor="middle" font-size="15.5" fill="#334155">Device flow</text>
+<text x="496" y="396" text-anchor="middle" font-size="15.5" font-weight="600" fill="#334155">24 h cap</text>
+
+<rect x="584" y="322" width="152" height="86" rx="9" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
+<text x="660" y="348" text-anchor="middle" font-size="17" font-weight="700" fill="#1e293b">Android</text>
+<text x="660" y="374" text-anchor="middle" font-size="15.5" fill="#334155">Mobile session</text>
+<text x="660" y="396" text-anchor="middle" font-size="15.5" font-weight="600" fill="#334155">read-only</text>
+
+<!-- Convergence arrows into Centralized guards -->
+<path d="M130,266 L130,456" stroke="#b45309" stroke-width="2.4" fill="none" marker-end="url(#mh)"/>
+<path d="M332,408 L332,432 L660,432 L660,408" stroke="#334155" stroke-width="2.2" fill="none"/>
+<path d="M496,408 L496,432 L564,432 L564,456" stroke="#334155" stroke-width="2.4" fill="none" marker-end="url(#ms)"/>
+<path d="M496,432 L264,432 L264,456" stroke="#334155" stroke-width="2.2" fill="none" marker-end="url(#ms)"/>
+
+<!-- Centralized authority guards -->
+<rect x="24" y="464" width="344" height="82" rx="10" fill="#e2e8f0" stroke="#334155" stroke-width="2.4"/>
+<use href="#i-system" x="40" y="478" width="22" height="22" fill="#334155" color="#334155"/>
+<text x="70" y="496" font-size="18" font-weight="700" fill="#1e293b">Route authority</text>
+<text x="40" y="528" font-size="15.5" fill="#334155">Write &amp; action rules · route_authority.py</text>
+
+<rect x="392" y="464" width="344" height="82" rx="10" fill="#e2e8f0" stroke="#334155" stroke-width="2.4"/>
+<use href="#i-system" x="408" y="478" width="22" height="22" fill="#334155" color="#334155"/>
+<text x="438" y="496" font-size="18" font-weight="700" fill="#1e293b">Read authority</text>
+<text x="408" y="528" font-size="15.5" fill="#334155">Scoped read rules · read_authority.py</text>
+
+<!-- Guards -> API -->
+<path d="M196,546 L196,570 L564,570 L564,546" stroke="#047857" stroke-width="2.4" fill="none"/>
+<path d="M380,570 L380,580" stroke="#047857" stroke-width="2.4" fill="none" marker-end="url(#mg)"/>
+
+<rect x="130" y="586" width="500" height="54" rx="10" fill="#ecfdf5" stroke="#047857" stroke-width="2.4"/>
+<use href="#i-system" x="148" y="601" width="22" height="22" fill="#047857" color="#047857"/>
+<text x="392" y="619" text-anchor="middle" font-size="18" font-weight="700" fill="#065f46">Controller /api/v1 (mounted in router.py)</text>
+</svg>
