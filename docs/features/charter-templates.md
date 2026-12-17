@@ -69,9 +69,11 @@ A template has six placeholders. A value is filled in only when its source state
 | `{{hold_label}}` | The label that holds a PR | The scope's `review_hold_label`. It has no value when the scope sets none. |
 | `{{lane_label}}` | The builder's lane | The area labels of the builder's slot, joined by commas. It has no value when the slot has none. |
 | `{{plan_size_limit}}` | The plan limit in active minutes | The scope's own plan limit (`max_plan_estimate_minutes`) when the scope is saved. Otherwise the documented default of 60 minutes, clamped to the scope's `max_item_effort_minutes` when that is lower. |
-| `{{supervisor_address}}` | Who to escalate to | The bound supervisor, as its display name and key. It has no value when no supervisor is bound. |
+| `{{supervisor_address}}` | Who to escalate to | The team's bound Supervisor, as its display name and public Mail address. It has no value when no supervisor is bound. |
 
 Repository operators can set `max_plan_estimate_minutes` from 15 minutes up to `max_item_effort_minutes` via the scope settings API (`PATCH /api/v1/agent-teams/github-scopes/{scope_id}`; this field is not currently exposed in the **Review hold and effort limit** UI dialog). Sending `null` restores the inherited limit, and the scope's settings history records changes. Existing charter text stays editable.
+
+A saved repository's settings page shows the templates read-only in its **Charter templates** section. It shows the plan limit the templates use for that scope, and each role's template filled in with the scope's saved values. Values set per slot, such as area labels and the team Supervisor, stay as `{{name}}` there. The section follows the scope's current settings.
 
 ## Edit and append
 
@@ -85,7 +87,7 @@ In the Routing step, the Leader and each worker have a **Charter** field. In the
 - A field with text is never replaced. The page asks if it should append the template below your text.
 - A warning names each placeholder that is still in the text of the field.
 - A templated charter must be resolved before the team is created. **Save configuration** stays off while a placeholder is left. Replace each placeholder with a real value in the text, or clear the charter.
-- Guided setup cannot fill `{{hold_label}}` or `{{supervisor_address}}`. Type the real value in each charter that has it.
-- An existing team keeps its roster and charters. Guided setup shows no charter field for it.
+- Guided setup shows the review hold label from the matching saved scope and the Supervisor from the current team binding. Both are read-only here. A new team and scope have no saved sources yet, so the template leaves these placeholders unresolved until the values are available.
+- An existing team keeps its roster and charters. To edit them, open the member editor in Teams. If the team has several repository scopes, choose the one the template should use. The editor uses that scope's review hold label and the team's Supervisor binding.
 
 :::

@@ -2,6 +2,7 @@
 
 import inspect
 from dataclasses import replace
+from datetime import timedelta
 from urllib.parse import quote
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,12 +20,14 @@ from app.main import app
 from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.cc_bridge import router as cc_bridge
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember, TeamDirector,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember, TeamDirector, UserSession,
 )
-from app.services.agent_bridge import discovery, spawn
+from app.services import access_revocation, user_sessions
+from app.services.agent_bridge import discovery, spawn, terminal_access
 from app.services.user_sessions import signin_enabled
 from app.services.agent_mail_service import agent_mail_service
 from app.services.cc_bridge.pty_relay import PtyRelay
+from app.services.bridge_terminal_tokens import TicketPrincipal
 from app.utils import peer_process
 from tests.users.test_team_directors_api import seed_directed_team
 from tests.users.test_users_api import OPERATOR, acting_as, refusal, seed_user
@@ -35,6 +38,7 @@ from tests.users.test_user_sessions import USER_SESSION, issue_session, signin_c
 @pytest.fixture(autouse=True)
 def terminal_grants(monkeypatch, user_store):
     monkeypatch.setattr(settings, "operator_token", "test-operator-secret")
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "deck")
 
     async def isolated_db():
         async with user_store.begin() as db:
@@ -725,11 +729,14 @@ async def test_readonly_ticket_refuses_members_without_access(namespace, store, 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_member_watch_allowed_for_own_team_bound_session(namespace, watch, monkeypatch):
+@pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
+async def test_member_watch_allowed_for_own_team_bound_session(namespace, store, watch, monkeypatch, user_store):
     relays = _record_relays(monkeypatch)
-    _, headers = await watch.director_session()
+    user_id, headers = await watch.director_session()
     token = (await _issue(namespace, headers=headers)).json()["token"]
+    async with user_store() as db:
+        session_id = await db.scalar(select(UserSession.id).where(UserSession.user_id == user_id))
+    assert store._tokens[token].principal == TicketPrincipal(user_id, session_id, False)
     with _connect(namespace, "deck:0.0", token, "readonly"):
         pass
     assert relays == [("deck:0.0", True, "%3")]
@@ -737,18 +744,128 @@ async def test_member_watch_allowed_for_own_team_bound_session(namespace, watch,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
 @pytest.mark.parametrize("caller", ["admin_session", "operator_key"])
 @pytest.mark.parametrize("mode", ["readonly", "interactive"])
-async def test_admin_watch_any_discovered_session(namespace, caller, mode, watch, user_store, monkeypatch):
+async def test_admin_watch_any_discovered_session(namespace, store, caller, mode, watch, user_store, monkeypatch):
     await watch.break_binding("no_binding")  # a discovered session with no team slot, such as one started by hand
     relays = _record_relays(monkeypatch)
-    headers = await _member(user_store, role="admin") if caller == "admin_session" else OPERATOR
+    if caller == "admin_session":
+        user_id, session_id, headers = await issue_session(user_store, "watch-admin", role="admin")
+        principal = TicketPrincipal(user_id, session_id, False)
+    else:
+        headers = OPERATOR
     issued = await _issue(namespace, purpose=mode, headers=headers)
     assert issued.status_code == 200
+    if caller == "operator_key":
+        async with user_store() as db:
+            user_id = await db.scalar(select(FactoryUser.id).where(FactoryUser.is_bootstrap.is_(True)))
+        assert user_id is not None
+        principal = TicketPrincipal(user_id, None, True)
+    assert store._tokens[issued.json()["token"]].principal == principal
     with _connect(namespace, "deck:0.0", issued.json()["token"], mode):
         pass
     assert relays == [("deck:0.0", mode == "readonly", "%3")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
+@pytest.mark.parametrize("change,remove_guard", [
+    ("session_ended", False), ("session_expired", False), ("demoted", False),
+    pytest.param("session_ended", True, marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="Terminal use requires current ticket authority."))),
+    pytest.param("session_expired", True, marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="Terminal use must enforce absolute expiry."))),
+])
+async def test_terminal_ticket_rechecks_admin_authority(namespace, change, remove_guard, watch, user_store, monkeypatch):
+    relays = _record_relays(monkeypatch)
+    user_id, session_id, headers = await issue_session(user_store, "terminal-caller", role="admin")
+    issued = await _issue(namespace, purpose="interactive", headers=headers)
+    assert issued.status_code == 200
+    now = user_sessions._utc_now()
+    async with user_store.begin() as db:
+        if change == "session_ended":
+            await user_sessions.revoke_session(db, session_id, owner_id=user_id)
+        elif change == "session_expired":
+            (await db.get(UserSession, session_id)).expires_at = now - timedelta(seconds=1)
+        else:
+            (await db.get(FactoryUser, user_id)).role = "member"
+    await access_revocation.drain()
+    if remove_guard and change == "session_expired":
+        monkeypatch.setattr(access_revocation, "_utc_now", lambda: now - timedelta(seconds=2))
+    elif remove_guard:
+        async def allow_fixture(*_args):
+            return True
+        monkeypatch.setattr(access_revocation, "terminal_grant_allowed", allow_fixture)
+    code = None
+    try:
+        with _connect(namespace, "deck:0.0", issued.json()["token"], "interactive"):
+            pass
+    except WebSocketDisconnect as refused:
+        code = refused.code
+    assert code == 4401
+    assert relays == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,removed_check", [
+    ("pid", None), ("start", None),
+    pytest.param("pid", "pid", marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="The replacement PID must differ from the watched PID."))),
+    pytest.param("start", "forward-start", marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="The member recheck must carry the watched process start."))),
+    pytest.param("start", "compare-start", marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="The slot lookup must enforce the watched process start."))),
+])
+async def test_live_member_check_keeps_original_pane_identity(watch, user_store, monkeypatch, change, removed_check):
+    from app.services.agent_bridge import terminal_access
+
+    user_id, _ = await watch.director_session()
+    async with user_store() as db:
+        session_id = await db.scalar(select(UserSession.id).where(UserSession.user_id == user_id))
+    closed = AsyncMock()
+    connection = access_revocation.LiveConnection(
+        "live-member-pane-fixture", TicketPrincipal(user_id, session_id, False), "deck:0.0", 4242, PANE_START,
+        False, closed,
+    )
+    access_revocation.register(connection)
+    try:
+        await access_revocation.drain()
+        assert await access_revocation.connection_allowed(connection)
+        pid, start = (4243, PANE_START) if change == "pid" else (4242, "999")
+        watch.discovered[:] = [{"tmux_target": "deck:0.0", "pane_id": "%4", "pid": str(pid)}]
+        watch.inventory[:] = [peer_process.TmuxPane("$1", "deck", "deck:0.0", "%4", pid, False)]
+        watch.start = start
+        async with user_store.begin() as db:
+            db.add(AgentPaneBinding(pane_pid=pid, pane_proc_start=start, slot_id=watch.slot_id,
+                                    preset_id=watch.team_id, tmux_target="deck:0.0"))
+
+        if removed_check == "pid":
+            still_allowed = access_revocation.still_allowed
+
+            async def accept_observed_pid(db, principal, **kwargs):
+                return await still_allowed(db, principal, **(kwargs | {"pane_pid": pid}))
+
+            monkeypatch.setattr(access_revocation, "still_allowed", accept_observed_pid)
+        elif removed_check == "forward-start":
+            directs_pane = terminal_access._directs_bound_pane
+
+            async def omit_expected_start(db, pane, user_id, _expected_start):
+                return await directs_pane(db, pane, user_id)
+
+            monkeypatch.setattr(terminal_access, "_directs_bound_pane", omit_expected_start)
+        elif removed_check == "compare-start":
+            pane_slot_binding = terminal_access.pane_slot_binding
+
+            async def accept_observed_start(db, pane, _expected_start):
+                return await pane_slot_binding(db, pane)
+
+            monkeypatch.setattr(terminal_access, "pane_slot_binding", accept_observed_start)
+
+        assert await access_revocation.recheck(user_id) == 1
+        closed.assert_awaited_once_with("access_ended")
+    finally:
+        access_revocation.unregister(connection.connection_id)
 
 
 @pytest.mark.invariant
@@ -803,7 +920,7 @@ async def test_member_attach_rechecks_slot_binding(namespace, case, watch, monke
     with pytest.raises(WebSocketDisconnect) as refused:
         with _connect(namespace, "deck:0.0", token, "readonly"):
             pass
-    assert refused.value.code == (4404 if case == "left_discovery" else 4403)
+    assert refused.value.code == (4404 if case == "left_discovery" else 4401)
     assert relays == []
 
 
@@ -832,7 +949,7 @@ async def test_member_attach_refuses_stale_team_authority(namespace, change, wat
         with _connect(namespace, "deck:0.0", issued.json()["token"], "readonly"):
             pass
 
-    assert refused.value.code == 4403
+    assert refused.value.code == 4401
 
 
 class RecordingSessions:
@@ -875,6 +992,6 @@ async def test_attach_holds_no_database_session_during_relay(namespace, caller, 
         pass
     route = agent_bridge.session_terminal if namespace == "agent-bridge" else cc_bridge.session_terminal
     assert "db" not in inspect.signature(route).parameters
-    # A member's attach opened one short-lived session for the binding check; it had ended before the relay began.
-    opened = 1 if caller == "member" else 0
+    # A session-backed attach rechecks the credential before opening the relay.
+    opened = 0 if caller == "operator_key" else 1
     assert seen == [(opened, [False] * opened, 0)]

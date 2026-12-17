@@ -85,6 +85,8 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "github_continuation_owner_ack_nudge_cooldown_seconds",
     "user_session_idle_minutes",
     "user_session_max_hours",
+    "mobile_session_idle_minutes",
+    "mobile_session_max_hours",
     "github_recovery_nudge_cooldown_seconds",
     "host",
     "port",
@@ -102,6 +104,8 @@ class UnclassifiedSettingError(RuntimeError):
 
 class SettingRow(BaseModel):
     name: str
+    env_name: str
+    env_line: str
     secret: bool
     value: str | None  # never set for a secret
     is_set: bool
@@ -131,11 +135,11 @@ def classify(settings_cls: type[Settings] = Settings) -> None:
 
 
 def read_dotenv(path: Path) -> tuple[dict[str, str | None], DotenvState]:
-    """The .env entries by lower-case name. An unreadable file is reported, never guessed."""
+    """Read the .env entries with their original spelling for the Settings source."""
     if not path.exists():
         return {}, "missing"
     try:
-        return {key.lower(): value for key, value in dotenv_values(path).items()}, "ok"
+        return dict(dotenv_values(path)), "ok"
     except Exception as error:  # noqa: BLE001 - a decode error can quote the file
         logger.warning("Settings file could not be read (%s)", type(error).__name__)
         return {}, "unreadable"
@@ -149,6 +153,22 @@ def _refused_fields(error: Exception) -> list[str]:
     return [match.group(1)] if match else []
 
 
+class _CapturedEnv(EnvSettingsSource):
+    def __init__(self, settings_cls: type[Settings], env: Mapping[str, str]):
+        self.captured = env
+        super().__init__(settings_cls)
+
+    def _load_env_vars(self):
+        return self.parse_values(self.captured)
+
+    def parse_values(self, values: Mapping[str, str | None]):
+        return parse_env_vars(values, self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str)
+
+    def names_for(self, name: str) -> list[str]:
+        field = self.settings_cls.model_fields[name]
+        return [env_name for _, env_name, _ in self._extract_field_info(field, name)]
+
+
 def _after_restart(
     settings_cls: type[Settings], dotenv: Mapping[str, str | None], env: Mapping[str, str],
 ) -> tuple[Settings | None, list[str]]:
@@ -159,10 +179,6 @@ def _after_restart(
     constraints are then startup's own, not a copy. The second value lists the fields the controller would
     refuse, by name only. A refused file means the controller would not start.
     """
-    class _CapturedEnv(EnvSettingsSource):
-        def _load_env_vars(self):
-            return parse_env_vars(env, self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str)
-
     class _CapturedDotenv(DotEnvSettingsSource):
         def _read_env_files(self):
             return parse_env_vars(dotenv, self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str)
@@ -170,7 +186,7 @@ def _after_restart(
     class _AtNextStart(settings_cls):  # type: ignore[valid-type, misc]
         @classmethod
         def settings_customise_sources(cls, settings_cls_, init_settings, env_settings, dotenv_settings, file_secret_settings):
-            return (_CapturedEnv(settings_cls_), _CapturedDotenv(settings_cls_, env_file=None))
+            return (_CapturedEnv(settings_cls_, env), _CapturedDotenv(settings_cls_, env_file=None))
 
     try:
         return _AtNextStart(_env_file=None), []  # no file is opened: the captured read stands in for it
@@ -191,12 +207,28 @@ def _render(value: Any) -> str | None:
     return str(value)
 
 
+_UNQUOTED_VALUE = re.compile(r"[A-Za-z0-9_./:@%+=,-]+")
+_DOTENV_ESCAPES = str.maketrans({"\\": r"\\", '"': r'\"', "\n": r"\n", "\r": r"\r", "\t": r"\t"})
+
+
+def _env_line(name: str, value: str | None) -> str:
+    if not value:
+        return f"{name}="
+    if _UNQUOTED_VALUE.fullmatch(value):
+        return f"{name}={value}"
+    # python-dotenv expands variables even in quotes. An empty-name default
+    # emits a literal dollar sign, and expansion does not scan it a second time.
+    escaped = value.translate(_DOTENV_ESCAPES).replace("${", "${:-$}{")
+    return f'{name}="{escaped}"'
+
+
 def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Path) -> SettingsReport:
     """One row per setting: secrets first, then the rest, each in definition order. .env is read once."""
     settings_cls = type(settings)
     classify(settings_cls)
     dotenv, state = read_dotenv(dotenv_path)
-    env_names = {key.lower() for key in env}
+    env_source = _CapturedEnv(settings_cls, env)
+    dotenv_names = env_source.parse_values(dotenv)
     after, invalid = (None, [])
     if state == "ok":
         after, invalid = _after_restart(settings_cls, dotenv, env)
@@ -208,14 +240,17 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
     for name in settings_cls.model_fields:
         secret = name in SECRET_SETTINGS
         current = getattr(settings, name)
-        if name in env_names:
+        candidates = env_source.names_for(name)
+        env_name = candidates[0] if env_source.case_sensitive else candidates[0].upper()
+        if any(candidate in env_source.env_vars for candidate in candidates):
             source = "environment"
         elif state == "unreadable":
             source = "unknown"
         else:
-            source = "dotenv" if name in dotenv else "default"
+            source = "dotenv" if any(candidate in dotenv_names for candidate in candidates) else "default"
+        value = None if secret else _render(current)
         row = SettingRow(
-            name=name, secret=secret, value=None if secret else _render(current),
+            name=name, env_name=env_name, env_line=_env_line(env_name, value), secret=secret, value=value,
             is_set=current not in (None, "", [], {}), source=source, restart_needed=False,
         )
         # An environment value wins over .env. With no usable prediction there is no restart claim.

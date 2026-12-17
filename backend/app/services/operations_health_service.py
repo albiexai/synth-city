@@ -5,7 +5,8 @@ clears. Each open finding appears through the API and in ``/health`` (as ``healt
 A finding with a team is also sent once to its Supervisor. The finding and its notice share one transaction.
 
 Detection never breaks the work it watches: every public method catches its own failure, logs it and returns.
-Findings hold identifiers and counts only; no prompt, token or raw error text.
+Keep prompts, tokens and raw errors out of findings. Workspace findings include the path and the redacted first
+diagnostic line. Never include file contents.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import DateTime, String, and_, bindparam, cast, func, literal, or_, select, text, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,11 +25,14 @@ from app.database import AsyncSessionLocal, Base
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
+    FactoryAuditEvent,
     GithubRequiredCheckWatch,
     GithubWorkItem,
+    GithubWorkspace,
     MailMessage,
     MailTeamMember,
     OperationsFinding,
+    SupervisorSession,
     TeamGithubScope,
 )
 from app.services.agent_status_service import agent_status_service
@@ -48,8 +52,13 @@ CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
 ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
+RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
+SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
+TWO_SUPERVISORS = "two_supervisors"
+WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
-         ITEM_SKIPPED, POLL_ROLLED_BACK, TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
+         ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, SUPERVISOR_NOTICE_UNCOVERED,
+         TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -68,6 +77,36 @@ _SUMMARY_ENDPOINTS = {
     "work_item": "work-item summary",
 }
 _SUMMARY_FAILURE_PHASES = {"native", "dispatch", "pauses", "human_actions", "progress"}
+
+
+# #2408: one statement for SQLite and PostgreSQL. Its conflict target names the open-row predicate of
+# uix_operations_findings_open, so a resolved row stays history and a later gap opens a new episode on both.
+_RECORD_UNCOVERED_NOTICE = text("""
+    INSERT INTO operations_findings (kind, subject, detail, status, occurrences, first_seen_at, last_seen_at)
+    SELECT :kind, :subject, :detail, 'open', 1, :now, :now
+    WHERE EXISTS (SELECT 1 FROM agent_team_presets WHERE id = :preset_id AND supervisor_actor_id IS NULL)
+    ON CONFLICT (kind, subject) WHERE status = 'open'
+    DO UPDATE SET last_seen_at = :now, occurrences = operations_findings.occurrences + 1
+    RETURNING id
+""").bindparams(bindparam("now", type_=DateTime()))
+
+
+async def record_uncovered_notice(db: AsyncSession, preset_id: int, notice_kind: str) -> bool:
+    """Stage a missed notice in the caller's transaction, without sending Mail."""
+    return (await db.scalar(_RECORD_UNCOVERED_NOTICE, {
+        "kind": SUPERVISOR_NOTICE_UNCOVERED, "subject": f"team:{preset_id}:{notice_kind}",
+        "detail": f"Team {preset_id} has no Supervisor for the {notice_kind} notice.",
+        "now": datetime.utcnow(), "preset_id": preset_id,
+    })) is not None
+
+
+async def resolve_uncovered_notices(db: AsyncSession, preset_id: int, *, now: datetime | None = None) -> None:
+    """Keep the team's missed notices as history in the caller's check-in or deletion transaction."""
+    await db.execute(update(OperationsFinding).where(
+        OperationsFinding.kind == SUPERVISOR_NOTICE_UNCOVERED,
+        OperationsFinding.status == "open",
+        OperationsFinding.subject.startswith(f"team:{preset_id}:"),
+    ).values(status="resolved", resolved_at=now or datetime.utcnow()).execution_options(synchronize_session=False))
 
 
 def _visible_finding():
@@ -156,17 +195,95 @@ class OperationsHealthService:
             await db.commit()
             return False
         try:
-            finding = OperationsFinding(
-                kind=kind, subject=subject, detail=detail, scope_id=scope_id, work_item_id=work_item_id,
-                first_seen_at=now, last_seen_at=now)
-            db.add(finding)
-            await db.flush()
-            await self._add_operator_notice(db, finding, scope_id, now)
+            await self._stage_finding(db, kind=kind, subject=subject, detail=detail, now=now,
+                                      scope_id=scope_id, work_item_id=work_item_id)
             await db.commit()  # the finding and its notice persist together or not at all
         except BaseException:
             await db.rollback()
             raise
         return True
+
+    async def _stage_finding(
+        self, db: AsyncSession, *, kind: str, subject: str, detail: str, now: datetime,
+        scope_id: int | None, work_item_id: int | None = None,
+    ) -> None:
+        finding = OperationsFinding(
+            kind=kind, subject=subject, detail=detail, scope_id=scope_id, work_item_id=work_item_id,
+            first_seen_at=now, last_seen_at=now,
+        )
+        db.add(finding)
+        await db.flush()
+        await self._add_operator_notice(db, finding, scope_id, now)
+
+    async def stage_supervisor_overlap(self, db: AsyncSession, *, actor_id: int, now: datetime) -> None:
+        """Record once per running session in the actor-locked check-in transaction."""
+        session = (await db.execute(select(SupervisorSession.id, SupervisorSession.scope_id).where(
+            SupervisorSession.actor_id == actor_id, SupervisorSession.state == "running",
+            SupervisorSession.ended_at.is_(None),
+        ))).one_or_none()
+        if session is None:
+            return
+        subject = f"supervisor_session:{session.id}"
+        recorded = await db.scalar(select(OperationsFinding.id).where(
+            OperationsFinding.kind == TWO_SUPERVISORS, OperationsFinding.subject == subject,
+        ).limit(1))
+        if recorded is None:
+            await self._stage_finding(
+                db, kind=TWO_SUPERVISORS, subject=subject, scope_id=session.scope_id, now=now,
+                detail="A token check-in was received while the same Supervisor had a running managed session.",
+            )
+
+    async def record_supervisor_session_finding(
+        self, db: AsyncSession, *, session_id: int, scope_id: int, code: str,
+    ) -> None:
+        detail = {
+            "supervisor_stop_unproven": "Supervisor identity could not be verified during user removal.",
+            "launch_incomplete_orphan_pane": "An incomplete Supervisor launch left a pane with unproven identity.",
+        }[code]
+        await self._open(db, kind=code, subject=f"supervisor_session:{session_id}",
+                         detail=detail, scope_id=scope_id)
+
+    async def resolve_supervisor_orphan_finding(self, db: AsyncSession, *, session_id: int, now: datetime) -> None:
+        await db.execute(update(OperationsFinding).where(
+            OperationsFinding.kind == "launch_incomplete_orphan_pane",
+            OperationsFinding.subject == f"supervisor_session:{session_id}",
+            OperationsFinding.status == "open",
+        ).values(status="resolved", resolved_at=now).execution_options(synchronize_session=False))
+
+    async def reconcile_recovery_merge_findings(
+        self, db: AsyncSession, *, item_id: int | None = None, repository: tuple[str, str] | None = None,
+    ) -> None:
+        """Publish missing findings from the committed, exact-merge audit."""
+        subject = literal("recovery_merge:") + cast(FactoryAuditEvent.id, String)
+        recorded = select(OperationsFinding.id).where(
+            OperationsFinding.kind == RECOVERY_MERGE_PARENT_MISMATCH,
+            OperationsFinding.subject == subject,
+        ).exists()
+        pending = select(
+            FactoryAuditEvent.id, FactoryAuditEvent.scope_id, FactoryAuditEvent.item_id, FactoryAuditEvent.after_values,
+        ).where(
+            FactoryAuditEvent.event_kind == "recovery_merge",
+            FactoryAuditEvent.item_id.is_not(None),
+            FactoryAuditEvent.after_values["parent_check"].as_string().in_(("mismatch", "unavailable")),
+            ~recorded,
+        )
+        if item_id is not None:
+            pending = pending.where(FactoryAuditEvent.item_id == item_id)
+        if repository is not None:
+            owner, repo = repository
+            pending = pending.join(TeamGithubScope, TeamGithubScope.id == FactoryAuditEvent.scope_id).where(
+                TeamGithubScope.repo_owner == owner, TeamGithubScope.repo_name == repo,
+            )
+        events = (await db.execute(pending.order_by(FactoryAuditEvent.id).limit(SWEEP_LIMIT))).all()
+        for event in events:
+            evidence = event.after_values
+            merge_sha = evidence.get("merge_commit_sha") or "unavailable"
+            await self._open(
+                db, kind=RECOVERY_MERGE_PARENT_MISMATCH, subject=f"recovery_merge:{event.id}",
+                scope_id=event.scope_id, work_item_id=event.item_id,
+                detail=(f"Recovery merge parent check was {evidence['parent_check']} for work item "
+                        f"{event.item_id}. Merge commit: {merge_sha}. Expected second parent: {evidence['head_sha']}."),
+            )
 
     async def _add_operator_notice(
         self, db: AsyncSession, finding: OperationsFinding, scope_id: int | None, now: datetime,
@@ -176,7 +293,10 @@ class OperationsHealthService:
         if preset_id is None:
             return
         preset = await db.get(AgentTeamPreset, preset_id)
-        if preset is None or preset.supervisor_actor_id is None:
+        if preset is None:
+            return
+        if preset.supervisor_actor_id is None:
+            await record_uncovered_notice(db, preset.id, "operations_finding")
             return
         db.add(MailMessage(
             kind="message",
@@ -412,6 +532,39 @@ class OperationsHealthService:
             self._assigned_unwakeable_since.pop(scope_id, None)
             self._failed("assigned Mail wake observation")
 
+    async def record_workspace_health(self, scope_id: int, *, workspace_id: int | None = None) -> None:
+        """Check committed provisioning results after a repository poll or a single workspace reprobe."""
+        from app.services.dispatch_workspace_provisioning import _PENDING
+        from app.services.github_workspace_service import _redact_git_diagnostic
+
+        try:
+            async with self._session() as db:
+                query = select(GithubWorkspace.id, GithubWorkspace.path, GithubWorkspace.provision_error).where(
+                    GithubWorkspace.scope_id == scope_id, GithubWorkspace.enabled.is_(False),
+                    GithubWorkspace.provision_error.is_not(None), GithubWorkspace.provision_error != _PENDING,
+                )
+                target_subject = None
+                if workspace_id is not None:
+                    query = query.where(GithubWorkspace.id == workspace_id)
+                    target_subject = f"workspace:{workspace_id}"
+                findings = await self._open_findings(
+                    db, WORKSPACE_PROVISION_FAILED, scope_id=scope_id, subject=target_subject,
+                )
+                failed = set()
+                for row in (await db.execute(query)).all():
+                    if not row.provision_error.strip():
+                        continue
+                    subject = f"workspace:{row.id}"
+                    failed.add(subject)
+                    first_line = _redact_git_diagnostic(row.provision_error.splitlines()[0])
+                    await self._open(
+                        db, kind=WORKSPACE_PROVISION_FAILED, subject=subject, scope_id=scope_id,
+                        detail=f"Provisioning disabled workspace {row.path} in scope {scope_id}. {first_line}",
+                    )
+                await self._resolve(db, [finding for finding in findings if finding.subject not in failed])
+        except Exception as error:
+            logger.warning("Workspace health check failed (%s)", type(error).__name__)
+
     # ---- detector 4: a poll whose writes were rolled back -----------------------------------------------
 
     async def record_poll_failure(self, owner: str, repo: str, error: BaseException, stage: str | None = None) -> None:
@@ -431,6 +584,12 @@ class OperationsHealthService:
             async with self._session() as db:
                 await self._resolve(db, await self._open_findings(
                     db, POLL_ROLLED_BACK, subject=f"repo:{owner}/{repo}"))
+                await self.reconcile_recovery_merge_findings(db, repository=(owner, repo))
+                scope_ids = (await db.scalars(select(TeamGithubScope.id).where(
+                    TeamGithubScope.repo_owner == owner, TeamGithubScope.repo_name == repo,
+                ))).all()
+            for scope_id in scope_ids:
+                await self.record_workspace_health(scope_id)
         except Exception:
             self._failed("poll success record")
 

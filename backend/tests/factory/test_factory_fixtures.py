@@ -12,6 +12,7 @@ from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScop
 from app.services import factory_projection_service as projection
 from app.services import heavy_read_admission as admission_module
 from app.services import shared_read_cache as cache_module
+from app.services.github_watcher_service import defer_milestone_exit
 from app.services.agent_mail_service import agent_mail_service
 from app.services.operations_health_service import operations_health_service
 
@@ -137,6 +138,23 @@ async def test_frozen_response_contract(factory_client, factory_store, monkeypat
         escalated.pr_number = None
         await db.commit()
     await record("work-item", "operator_stop_retry_eligible", f"/api/v1/factory/work-items/{ids.by_status['escalated']}")
+
+    # The last example is recorded after all others, so it changes no other example's counts.
+    async with factory_store.maker() as db:
+        scope = await db.get(TeamGithubScope, ids.scopes[0])
+        late = GithubWorkItem(scope_id=scope.id, issue_number=133, issue_title="Fixture issue 133",
+            issue_url="https://untrusted.example/deferred", github_updated_at=NOW.replace(tzinfo=None),
+            dispatch_status="pending", created_at=NOW.replace(tzinfo=None), updated_at=NOW.replace(tzinfo=None))
+        db.add(late)
+        await db.flush()
+        await defer_milestone_exit(db, scope, late, "Later milestone", "2026-09-30T12:30:00Z")
+        await db.commit()
+        late_id = late.id
+    async with factory_store.maker() as db:
+        # Ending the item stamps the real clock. Freeze it so the example is the same on every run.
+        (await db.get(GithubWorkItem, late_id)).updated_at = NOW.replace(tzinfo=None)
+        await db.commit()
+    await record("work-items", "deferred", "/api/v1/factory/work-items", {"category": "deferred", "limit": 1})
 
     await record("errors", "missing_work_item", "/api/v1/factory/work-items/9999", status=404)
     await record("errors", "missing_repository", "/api/v1/factory/repositories/9999", status=404)

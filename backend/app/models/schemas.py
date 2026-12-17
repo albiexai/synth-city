@@ -603,6 +603,7 @@ class Hook(BaseModel):
     """Hook configuration."""
 
     id: str
+    editable: bool = True
     event: str  # PreToolUse, PostToolUse, PostToolUseFailure, Stop, SessionStart, SessionEnd, UserPromptSubmit, PermissionRequest, Notification, SubagentStart, SubagentStop, PreCompact
     matcher: Optional[str] = None  # Tool matcher pattern (e.g., "Write(*.py)")
     type: str = "command"  # "command", "prompt", "agent", or "http"
@@ -1468,6 +1469,19 @@ class BackupManifest(PydanticBaseModel):
     contents: BackupManifestContents
 
 
+class BackupAction(BaseModel):
+    """An action the operator needs to review before confirming."""
+
+    kind: Literal["hook", "mcp", "npm", "pip", "plugin"]
+    name: str
+    command: Optional[str] = None
+
+
+class BackupConfirmation(BaseModel):
+    token: str
+    actions: List[BackupAction]
+
+
 class RestoreOptions(BaseModel):
     """Options for restore operation."""
 
@@ -1477,6 +1491,7 @@ class RestoreOptions(BaseModel):
     skip_plugins: bool = False
     skip_skills: bool = False
     skip_mcp_servers: bool = False
+    confirmation_token: Optional[str] = None
 
 
 class DependencyInstallStatus(BaseModel):
@@ -1544,6 +1559,7 @@ class RestoreResult(BaseModel):
     dry_run: bool = False
     dependency_results: List[DependencyInstallStatus] = []
     manual_steps: List[str] = []
+    confirmation_required: Optional[BackupConfirmation] = None
 
 
 class DependencyInstallRequest(BaseModel):
@@ -1554,6 +1570,7 @@ class DependencyInstallRequest(BaseModel):
     install_plugins: bool = True
     skill_names: Optional[List[str]] = None  # Specific skills to install deps for
     plugin_names: Optional[List[str]] = None  # Specific plugins to reinstall
+    confirmation_token: Optional[str] = None
 
 
 class DependencyInstallResult(BaseModel):
@@ -1564,6 +1581,7 @@ class DependencyInstallResult(BaseModel):
     installed: List[DependencyInstallStatus] = []
     failed: List[DependencyInstallStatus] = []
     logs: str = ""
+    confirmation_required: Optional[BackupConfirmation] = None
 
 
 # Context Window Analysis Schemas
@@ -2224,6 +2242,9 @@ class GithubRevisionReviewCreate(GithubReviewCauseRequest):
     verdict: str = Field(default="changes_required", pattern=r"^(changes_required|accepted)$")
 
 
+HeadReviewKind = Literal["general", "security"]
+
+
 class GithubHeadReviewCreate(GithubReviewCauseRequest):
     """An explicit reviewer verdict for the exact current head of a work item's PR; the verdict has no default."""
 
@@ -2232,6 +2253,7 @@ class GithubHeadReviewCreate(GithubReviewCauseRequest):
     verdict: str = Field(pattern=r"^(changes_required|accepted)$")
     summary: str = Field(min_length=1, max_length=12000)
     evidence_url: str = Field(min_length=1, max_length=2000)
+    review_kind: HeadReviewKind = "general"
 
 
 class InitialPathComparison(BaseModel):
@@ -2270,6 +2292,7 @@ class GithubHeadReviewResponse(GithubReviewCauseResponse):
     head_sha: str
     scope_revision: int
     reviewer_member_id: int
+    review_kind: HeadReviewKind
     verdict: str
     summary: str
     evidence_url: str
@@ -3391,7 +3414,7 @@ class GithubWorkspaceListResponse(BaseModel):
 
 class GithubWorkspaceReadiness(BaseModel):
     workspace_id: int
-    path: str
+    path: str | None
     kind: str
     state: Literal["free", "leased", "blocked", "missing"]
     reason: str | None = None

@@ -38,6 +38,7 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
   const [busy, setBusy] = useState(false)
   const working = useRef(false)
   const optionsId = useId()
+  const selectorHintId = useId()
   const timeHintId = useId()
   const team = teams.find(({ id }) => id === selectedId) ?? teams[0]
   const teamId = team?.id
@@ -130,12 +131,16 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
               <DialogDescription>Start recording for {draft.team.name} from the time you choose.</DialogDescription>
             </DialogHeader>
             <form className="space-y-3" onSubmit={(event) => submit(event, draft)}>
-              <label className="grid gap-1 text-sm">
-                GitHub selector
-                <Input required value={draft.selector} list={optionsId} placeholder="milestone:title or label:name"
-                  onChange={(event) => setDraft({ ...draft, selector: event.target.value })} />
+              <div className="grid gap-1 text-sm">
+                <label className="grid gap-1">
+                  GitHub selector
+                  <Input required value={draft.selector} list={optionsId} placeholder="milestone:title or label:name"
+                    aria-describedby={selectorHintId}
+                    onChange={(event) => setDraft({ ...draft, selector: event.target.value })} />
+                </label>
                 <datalist id={optionsId}>{draft.selectors.map((selector) => <option key={selector} value={selector} />)}</datalist>
-              </label>
+                <p id={selectorHintId} className="text-muted-foreground">Add <code>-label:name</code> after the selector to exclude a label.</p>
+              </div>
               <div className="grid gap-1 text-sm">
                 <label className="grid gap-1">
                   Start time (local)

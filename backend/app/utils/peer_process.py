@@ -19,6 +19,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import Optional
 
+from app.services.supervisor_sessions.tmux import supervisor_tmux_command
+
 logger = logging.getLogger(__name__)
 
 _PROC_NET_TABLES = (
@@ -208,11 +210,12 @@ class PeerPaneResolution:
     max_parent_walk: int
 
 
-def _run_tmux(*args: str) -> Optional[str]:
+def _run_tmux(*args: str, supervisor_server: bool = False) -> Optional[str]:
     """Run a read-only tmux command, or return None if tmux is unavailable."""
+    tmux = supervisor_tmux_command() if supervisor_server else ("tmux",)
     try:
         completed = subprocess.run(
-            ["tmux", *args],
+            [*tmux, *args],
             capture_output=True,
             text=True,
             timeout=5,
@@ -257,12 +260,13 @@ class TmuxPane:
     dead: bool
 
 
-def list_tmux_panes() -> tuple[TmuxPane, ...]:
-    """Read the complete pane inventory or return no usable evidence."""
-    output = _run_tmux(
+def list_tmux_panes(*, supervisor_server: bool = False) -> tuple[TmuxPane, ...]:
+    """Read one server's pane identities. Pane IDs are only unique within that server."""
+    args = (
         "list-panes", "-a", "-F",
         "#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
     )
+    output = _run_tmux(*args, supervisor_server=True) if supervisor_server else _run_tmux(*args)
     panes = []
     for line in (output or "").splitlines():
         fields = line.split("\t")
@@ -291,6 +295,7 @@ def resolve_peer_pane_detailed(
     local_port: Optional[int] = None,
     *,
     max_parent_walk: int = _MAX_PARENT_WALK,
+    supervisor_server: bool = False,
 ) -> PeerPaneResolution:
     """Resolve a TCP peer and retain why resolution stopped."""
     inode = find_socket_inode(host, port, local_port=local_port)
@@ -300,7 +305,8 @@ def resolve_peer_pane_detailed(
     if peer_pid is None:
         return PeerPaneResolution(None, (), "peer_pid_not_found", max_parent_walk)
 
-    panes = list_tmux_pane_pids()
+    panes = ({pane.pid: pane.target for pane in list_tmux_panes(supervisor_server=True) if not pane.dead}
+             if supervisor_server else list_tmux_pane_pids())
     if not panes:
         return PeerPaneResolution(None, (peer_pid,), "no_tmux_panes", max_parent_walk)
 

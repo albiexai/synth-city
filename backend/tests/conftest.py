@@ -1,15 +1,21 @@
 """Keep test imports and each test independent of installation settings."""
 import copy
 import atexit
+from functools import cache
+import json
 import os
+import subprocess
 import tempfile
 from collections import OrderedDict
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from pydantic_settings import BaseSettings
 
 from tests import home_guard, stray_children
+
+pytest_plugins = ("tests.tmux_guard",)
 
 
 # A memory database does not suppress independent HOME-resource conversion.
@@ -91,6 +97,58 @@ def isolated_settings(monkeypatch):
     defaults = Settings()
     for name in Settings.model_fields:
         monkeypatch.setattr(settings, name, copy.deepcopy(getattr(defaults, name)))
+
+
+@pytest.fixture(autouse=True)
+def isolated_supervisor_stream_layout(monkeypatch, request):
+    """Keep the Supervisor cleanup and hub away from the installation layout."""
+    from app.services.installation import layout as installation_layout
+    from app.services.supervisor_sessions import pane_hub, reconcile
+
+    @cache
+    def load_test_layout():
+        tmp_path = request.getfixturevalue("tmp_path")
+        state = tmp_path / "supervisor-test-state"
+        state.mkdir()
+        path = state / "layout.toml"
+        directories = "".join(f"{key} = {json.dumps(str(state))}\n" for key in ("install_root", "state_dir", "work_root"))
+        path.write_text(
+            'mode = "quick_start"\ncontroller_user = "test-controller"\nagent_user = "test-agent"\n' + directories,
+            encoding="utf-8",
+        )
+        result = installation_layout.load_layout(path)
+        if result.path != path or result.errors:
+            pytest.fail("Supervisor tests must load their explicit temporary layout")
+        if not result.layout.supervisor_stream_dir.resolve().is_relative_to(tmp_path.resolve()):
+            pytest.fail("Supervisor stream directory resolved outside tmp_path")
+        return result
+
+    monkeypatch.setattr(reconcile, "load_layout", load_test_layout)
+    monkeypatch.setattr(pane_hub, "load_layout", load_test_layout)
+    return load_test_layout
+
+
+@pytest.fixture(autouse=True)
+def isolate_bridge_tmux(monkeypatch, isolated_settings):
+    """Require explicit subprocess doubles for bridge tmux calls."""
+    from app.services.agent_bridge import discovery, spawn, terminal_access
+
+    def guarded_run(argv, *args, **kwargs):
+        if argv[0] == "git":
+            return subprocess.run(argv, *args, **kwargs)
+        if len(argv) > 1 and argv[0] == "tmux" and argv[1] in {"list-panes", "show-environment", "capture-pane"}:
+            # Older discovery tests allow an absent server. Simulate that without calling tmux.
+            raise FileNotFoundError("No tmux discovery fixture")
+        pytest.fail("Unstubbed bridge tmux subprocess", pytrace=False)
+
+    # Keep launch and discovery doubles shared within the bridges without patching subprocess globally.
+    bridge_subprocess = SimpleNamespace(
+        run=guarded_run,
+        SubprocessError=subprocess.SubprocessError,
+        TimeoutExpired=subprocess.TimeoutExpired,
+    )
+    for module in (discovery, spawn, terminal_access):
+        monkeypatch.setattr(module, "subprocess", bridge_subprocess)
 
 
 @pytest.fixture(autouse=True)

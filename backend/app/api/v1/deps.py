@@ -3,10 +3,10 @@
 import hmac
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, AsyncIterator, Optional
+from typing import TYPE_CHECKING, Annotated, AsyncIterator, Optional
 
 from fastapi import Depends, Header, HTTPException, Query, Request
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import HTTPConnection
@@ -16,6 +16,7 @@ from app.config import settings
 from app.database import get_db
 from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
+from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.team_targets import team_for_route
 from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 from app.utils import peer_process
@@ -29,6 +30,7 @@ def resolve_request_pane_detailed(
     http_request: Request,
     *,
     max_parent_walk: int = 32,
+    supervisor_server: bool = False,
 ) -> peer_process.PeerPaneResolution:
     """Resolve a live request's process tree while its socket still exists."""
     client = http_request.client
@@ -36,12 +38,14 @@ def resolve_request_pane_detailed(
         return peer_process.PeerPaneResolution(
             None, (), "client_unavailable", max_parent_walk
         )
-    local_port = http_request.scope.get("server", (None, None))[1]
+    local_port = (http_request.scope.get("server") or (None, None))[1]
+    server = {"supervisor_server": True} if supervisor_server else {}
     return peer_process.resolve_peer_pane_detailed(
         client.host,
         client.port,
         local_port=local_port,
         max_parent_walk=max_parent_walk,
+        **server,
     )
 
 
@@ -184,6 +188,7 @@ async def require_operator(
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _PRESET_PATH_ID = TypeAdapter(int)
+_MEMBER_PATH_ID = TypeAdapter(Annotated[int, Field(ge=1, le=2**63 - 1)])
 
 
 async def factory_read_visibility(
@@ -346,7 +351,9 @@ async def _authorize_user_route(
     if holder == "settings" and not settings.operator_token:
         return None
     session_token = request.headers.get("x-synth-city-session-token")
-    if session_token and (holder == "agent_or_team_director" or authority.allow_mail_session):
+    if SESSION_HEADER not in request.headers and session_token and (
+        holder == "agent_or_team_director" or authority.allow_mail_session
+    ):
         session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
         if session_supplied:
             await validate_supplied_operator_key(request.headers.get("x-synth-city-operator-token"))
@@ -366,10 +373,11 @@ async def _authorize_user_route(
         except ValidationError:
             pass
     principal = await resolve_principal(request, db, context, source=f"director_action.{route_name}", preset_id=preset_id)
-    if holder in {"admin", "settings"} and principal.role != "admin":
+    via_supervisor = principal.credential == "supervisor_pane"
+    if (via_supervisor or holder in {"admin", "settings"}) and principal.role != "admin":
         raise HTTPException(403, detail={"code": "admin_required"})
 
-    if holder in {"team_director", "agent_or_team_director"}:
+    if via_supervisor or holder in {"team_director", "agent_or_team_director"}:
         parameters = dict(request.query_params)
         parameters.update((name, str(value)) for name, value in request.path_params.items())
         if authority.targets == (("pane", "target"),) and await _uses_operator_key(request, principal):
@@ -377,7 +385,13 @@ async def _authorize_user_route(
             pass
         else:
             team_id = await team_for_route(db, authority.targets, parameters)
-            admin_override = authority.allow_admin_without_directorship and principal.role == "admin"
+            if via_supervisor:
+                caller = await resolve_supervisor_caller(request, db)
+                if caller is None or team_id not in caller.teams:
+                    raise HTTPException(403, detail="supervisor_team_not_acting")
+            admin_override = (
+                not via_supervisor and authority.allow_admin_without_directorship and principal.role == "admin"
+            )
             if not admin_override and not await _is_team_director(request, db, principal, team_id):
                 raise HTTPException(403, detail={"code": "not_team_director"})
 
@@ -459,9 +473,51 @@ async def _table_authority(request: HTTPConnection, db: AsyncSession) -> "Princi
         raise HTTPException(500, detail="Route authority is not configured")
     if authority.inline or authority.holder in {"agent", "open"}:
         return None
-    identity = await _authorize_user_route(request, db, authority)
+    try:
+        if authority.refusal_audit == "mail_wake":
+            _wake_precheck(request)
+        identity = await _authorize_user_route(request, db, authority)
+    except HTTPException as exc:
+        if authority.refusal_audit == "mail_wake":
+            await _record_wake_refusal(request, db, exc)
+        raise
     request.state.route_authority_identity = identity
     return identity
+
+
+def _wake_precheck(request: Request) -> None:
+    """Keep the wake route's own first refusals, which come before any credential is checked (#2262)."""
+    headers = request.headers
+    mail, key = "x-synth-city-session-token" in headers, "x-synth-city-operator-token" in headers
+    if mail and key:
+        raise HTTPException(status_code=400, detail="wake_principal_ambiguous")
+    if not mail and not key and not (signin_enabled() and USER_SESSION_HEADER in headers):
+        raise HTTPException(status_code=401, detail="wake_auth_required")
+
+
+async def _record_wake_refusal(request: Request, db: AsyncSession, exc: HTTPException) -> None:
+    """Keep every refused wake in mail_wake_attempts. The actor is what the request claimed, unverified."""
+    try:
+        member_id = _MEMBER_PATH_ID.validate_python(request.path_params.get("member_id"))
+    except ValidationError:
+        return
+    headers = request.headers
+    mail, key = "x-synth-city-session-token" in headers, "x-synth-city-operator-token" in headers
+    if mail and key:
+        actor_type, source = "ambiguous", "manual_ambiguous"
+    elif mail:
+        actor_type, source = "session_unverified", "manual_session"
+    elif key:
+        actor_type, source = "operator_unverified", "manual_operator"
+    elif signin_enabled() and USER_SESSION_HEADER in headers:
+        actor_type, source = "director_unverified", "manual_director"
+    else:
+        actor_type, source = "anonymous", "manual_anonymous"
+    detail = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
+    await agent_mail_service.record_wake_denial(
+        db, member_id, actor_type=actor_type, actor_session_id=None, source=source, reason_code=None,
+        failure_code=str(detail),
+    )
 
 
 async def require_route_authority(
@@ -562,8 +618,12 @@ async def require_mail_session_or_operator(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     x_synth_city_operator_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
 ) -> Optional[MailAgentSession]:
     """Authenticate either one agent session or the configured operator."""
+    if request is not None and getattr(request.state, "supervisor_read", False) is True:
+        # The read gate admitted this Supervisor read for the target's team (S3c).
+        return None
     if x_synth_city_session_token:
         return await mail_session(x_synth_city_session_token, db)
     await require_operator(x_synth_city_operator_token)

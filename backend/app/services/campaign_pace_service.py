@@ -12,6 +12,8 @@ from app.models.schemas import MailMessageCreate
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
 from app.services.campaign_pace_catalog import ANCHORS, Submission, figure_failures, quotable_figures
+from app.services.operations_health_service import record_uncovered_notice
+from app.services.supervisor_ownership import lock_owned_actor, teams_acting
 
 logger = logging.getLogger(__name__)
 MAIL_KIND = "campaign_pace_summary"
@@ -60,7 +62,7 @@ async def _team(db, campaign):
     return preset
 
 
-async def _author(db, campaign):
+async def _author(db, campaign, *, record_gap=False):
     preset = await _team(db, campaign)
     if preset is None:
         return None
@@ -70,6 +72,8 @@ async def _author(db, campaign):
     leader = await _leader(db, preset)
     if leader:
         return "leader", leader.display_name, leader.id, leader.team_slot_id, None
+    if record_gap:
+        await record_uncovered_notice(db, preset.id, "campaign_pace_request")
     return None
 
 
@@ -156,7 +160,9 @@ async def poll_once(sessions, *, now=None):
                     if row is not None and row.status == "due":
                         campaign = await db.get(Campaign, campaign_id)
                         version = await db.scalar(_frozen(campaign_id, row.snapshot_id))
-                        author = await _author(db, campaign) if campaign and version and campaign.status == "finished" else None
+                        author = None
+                        if campaign and version and campaign.status == "finished":
+                            author = await _author(db, campaign, record_gap=True)
                         if author:
                             member = await _deliver(db, row, campaign, version, author, now)
                         else:
@@ -240,6 +246,12 @@ async def submit(db, request_id, request: Submission, *, session=None, actor_id=
                    and session.team_preset_id == preset.id)
     else:
         allowed = row.author_role == "supervisor" and actor_id is not None and actor_id == row.author_actor_id
+        if allowed:
+            await lock_owned_actor(db, actor_id)
+            owned_teams = await teams_acting(db, actor_id)
+            if owned_teams is not None:
+                preset = await _team(db, campaign)
+                allowed = preset is not None and preset.id in owned_teams
     if not allowed:
         raise PaceError("campaign_summary_wrong_author", 403)
     if request.snapshot_version != row.snapshot_version:

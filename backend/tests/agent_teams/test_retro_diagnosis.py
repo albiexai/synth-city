@@ -356,8 +356,8 @@ def test_rules_3_and_5_are_not_evaluable_without_their_ci_inputs():
 
 
 # Rule 1: small correction batches waiting on a decision (#1496)
-SMALL, OTHER, UNKNOWN = (WaitFacts("continuation", "approved", "small"), WaitFacts("initial_plan", "approved", "other"),
-                         WaitFacts(None, None, "unknown"))
+SMALL, OTHER, UNKNOWN = (WaitFacts("continuation", "small"), WaitFacts("initial_plan", "other"),
+                         WaitFacts(None, "unknown"))
 
 
 def _waits(*, items=5, small=25, other=75, unknown=0, actor="leader", as_of=AS_OF):
@@ -427,15 +427,15 @@ def test_rule_1_is_not_evaluable_without_exact_wait_classes():
     assert (rule.state, rule.reason) == ("not_evaluable", "exact_credit_unavailable")
 
 
-# The pending rules
-def test_the_pending_rules_are_not_evaluable_with_their_issue_in_both_windows():
+# Every rule is implemented
+def test_no_rule_reports_itself_pending_in_either_window():
     result = diagnosis.diagnose(_rankings(), [_outcome(_sample(0))])
     for window in ("whole_campaign", "last_four_hours"):
         check = _stage(result, window, "required_check")  # rules 3 and 5 landed in #1495
         assert not [o for o in check.diagnosis.rules if (o.reason or "").startswith("rule_pending")]
         decision = _stage(result, window, "decision")  # rule 1 landed in #1496
         assert [o.rule for o in decision.diagnosis.rules] == ["correction_batches_wait"]
-        assert decision.diagnosis.rules[0].reason != "rule_pending:#1496"
+        assert not (decision.diagnosis.rules[0].reason or "").startswith("rule_pending")
         assert decision.diagnosis.investigate_actor == "leader"
 
 

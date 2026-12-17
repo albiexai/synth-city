@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import event, func, select, text
 
+from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.database import Base
 from app.models.database import (
     AgentTeamLaunch,
@@ -38,6 +39,7 @@ from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import campaign_suite_metrics_service as suite_metrics
 from app.services import factory_audit_service as audit
+from app.services.factory_campaign_list_service import campaign_list
 from app.services.factory_metrics_service import build_metrics_window
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_rate_limit_history import _active_writers
@@ -421,7 +423,7 @@ async def _versions(db, campaign_id):
 @pytest.mark.invariant
 async def test_each_freeze_or_recompute_creates_a_new_version_and_leaves_earlier_ones_unchanged(db, world):
     campaign = await _campaign(db, world)
-    first = await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
+    first = await freeze_snapshot(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
     stored = (await _versions(db, campaign.id))[0].payload
     await _stopped(db, world.items[("a1", 1)], "deferred", T0 + timedelta(days=1), target_milestone="v4.5")
     second = await snapshots.recompute(db, campaign, _client(), actor=OPERATOR, as_of=AS_OF)
@@ -445,7 +447,7 @@ async def test_only_the_director_recomputes_a_frozen_snapshot(tmp_path, monkeypa
 
 async def _case_only_the_director_recomputes_a_frozen_snapshot(db, world, actor):
     campaign = await _campaign(db, world)
-    await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
+    await freeze_snapshot(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
     with pytest.raises(campaigns.CampaignError) as refused:
         await snapshots.recompute(db, campaign, _client(), actor=actor, as_of=AS_OF)
     assert refused.value.code == "campaign_recompute_director_only"
@@ -464,7 +466,7 @@ async def test_a_recompute_needs_a_frozen_snapshot(db, world):
 @pytest.mark.invariant
 async def test_a_frozen_snapshot_records_who_made_it(db, world):
     campaign = await _campaign(db, world)
-    await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
+    await freeze_snapshot(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
     await snapshots.recompute(db, campaign, _client(), actor=OPERATOR, as_of=AS_OF)
     assert [row.created_by for row in await _versions(db, campaign.id)] == ["system", "operator"]
 
@@ -477,7 +479,7 @@ async def test_the_snapshot_table_is_created_on_upgrade_and_keeps_existing_rows(
     await db.commit()
     await db.run_sync(lambda session: Base.metadata.create_all(session.connection()))
     await db.commit()
-    await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
+    await freeze_snapshot(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
     assert [row.version for row in await _versions(db, campaign.id)] == [1]
     assert (await campaigns.current(db, world.team)).id == campaign.id
 
@@ -685,9 +687,9 @@ async def test_a_frozen_snapshot_is_never_rewritten(tmp_path, monkeypatch):
 
 async def _case_a_repeated_finish_returns_the_first_frozen_version(db, world):
     campaign = await _campaign(db, world)
-    first = await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
+    first = await freeze_snapshot(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
     await _stopped(db, world.items[("a1", 1)], "deferred", T0 + timedelta(days=1), target_milestone="v4.5")
-    again = await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF + timedelta(minutes=5))
+    again = await freeze_snapshot(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF + timedelta(minutes=5))
     assert again == first
     assert [row.version for row in await _versions(db, campaign.id)] == [1]
 
@@ -716,7 +718,7 @@ async def _case_two_simultaneous_first_finishes_both_return_version_one(db, worl
     async def finish():
         async with maker() as session:
             own = await campaigns.current(session, world.team)
-            return await snapshots.freeze(session, own, _client(), actor=SYSTEM, as_of=AS_OF)
+            return await freeze_snapshot(session, own, _client(), actor=SYSTEM, as_of=AS_OF)
 
     try:
         results = await asyncio.gather(finish(), finish())
@@ -731,7 +733,7 @@ async def test_two_concurrent_director_recomputes_keep_every_version(db, world, 
     import asyncio
 
     campaign = await _campaign(db, world)
-    await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
+    await freeze_snapshot(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
     campaign_id = campaign.id
     engine, maker = await _second_session(tmp_path)
 
@@ -765,7 +767,7 @@ async def test_a_recorded_non_delivery_is_not_merged(db, world):
 async def test_a_recompute_reads_membership_after_the_cutoff_as_unknown(db, world):
     """GitHub's membership today says nothing about an earlier cutoff: the normal recompute entry point is unknown."""
     campaign = await _campaign(db, world)
-    first = await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=CUTOFF)
+    first = await freeze_snapshot(db, campaign, _client(), actor=SYSTEM, as_of=CUTOFF)
     assert _measures(first)["issues_in_scope"].value == 2
     later = _client()
     later.labelled["a2"].append(_issue("a2", 6))  # an issue added after the finish
@@ -1142,6 +1144,27 @@ async def test_the_cached_snapshot_is_read_without_building_one(db, world):
     assert snapshots.cached_snapshot(campaign.id) is None
     built = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     assert snapshots.cached_snapshot(campaign.id) == built
+
+
+async def test_campaign_list_uses_only_cached_counts_for_its_current_selector(db, world):
+    campaign = await _campaign(db, world)
+    github = _client()
+    github.labelled["a1"][0]["labels"].append({"name": "clients"})
+    filters = {"team_id": world.team, "scope_id": None, "status": "all", "limit": 10, "cursor": None}
+    await snapshots.build_snapshot(db, campaign, github, as_of=AS_OF)
+    (before,) = (await campaign_list(db, **filters)).campaigns
+    assert before.in_scope.value == 2 and before.source.kind == "live"
+
+    corrected = "label:v4.4 -label:clients"
+    await campaigns.adjust_selector(db, campaign.id, selector=corrected,
+                                    expected_selector=campaign.selector, actor=OPERATOR)
+    (pending,) = (await campaign_list(db, **filters)).campaigns
+    assert pending.selector == corrected and pending.source is None
+    assert pending.in_scope.value is None and all(repo.issues is None for repo in pending.repositories)
+
+    await snapshots.build_snapshot(db, campaign, github, as_of=AS_OF)
+    (after,) = (await campaign_list(db, **filters)).campaigns
+    assert after.selector == corrected and after.in_scope.value == 1
 
 
 @pytest.mark.invariant
@@ -2336,7 +2359,7 @@ async def test_frozen_snapshot_adds_suite_growth_and_retains_original_payload(db
 
     monkeypatch.setattr(suite_metrics, "observe_repository_test_evidence", observe)
     assert (await snapshots.build_snapshot(db, campaign, client)).ci.suite_growth is None
-    first = await snapshots.freeze(db, campaign, client, actor=OPERATOR, as_of=client.cutoff)
+    first = await freeze_snapshot(db, campaign, client, actor=OPERATOR, as_of=client.cutoff)
     growth = first.ci.suite_growth
     row, missing = growth.repositories
     assert (row.branch, row.start_sha, row.end_sha) == ("release/historical", client.base, client.merge)

@@ -69,3 +69,35 @@ it('edits only changed overrides, including explicit false, and clears a timeout
   expect(await screen.findByText('In effect 45 s · Team override')).toBeVisible()
   expect(wakeFollowup).toHaveValue('false')
 })
+
+it('shows each history event once with its reason and redacted field labels', async () => {
+  const repeated = {
+    event_id: 7, occurred_at: '2026-11-26T08:00:00Z', actor_kind: 'operator', actor_reference: null, via: null,
+    reason: 'Finish the timeout audit',
+    changes: { future_limit: { before: 30, after: 60 }, future_private_setting: { before: 'old fixture value', after: 'new fixture value' } },
+    redacted_fields: ['github_team_idle_timeout_seconds', 'future_private_setting'],
+  }
+  const defaults = {
+    mail_request_unanswered_seconds: 1200, github_team_idle_timeout_seconds: 1800, github_publish_summaries_enabled: true,
+    github_owner_idle_timeout_seconds: 900, github_nudge_grace_seconds: 180,
+    wake_followup_enabled: true, wake_followup_delay_seconds: 120,
+  }
+  const load = vi.fn<(beforeId?: number) => Promise<TeamWorkSettingsResponse>>()
+    .mockResolvedValueOnce({ defaults, overrides: defaults, history: [repeated], next_before_id: 7 })
+    .mockResolvedValueOnce({
+      defaults, overrides: defaults,
+      history: [repeated, { ...repeated, event_id: 6, reason: 'Older decision', changes: {}, redacted_fields: [] }],
+      next_before_id: null,
+    })
+  render(<TeamWorkSettingsEditor load={load} save={vi.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Load work settings' }))
+  const summary = await screen.findByText('Work settings history')
+  fireEvent.click(summary)
+  fireEvent.click(screen.getByRole('button', { name: 'Older changes' }))
+  expect(await screen.findByText('Older decision')).toBeVisible()
+  expect(screen.getAllByText('Finish the timeout audit')).toHaveLength(1)
+  expect(screen.getByText('future_limit: 30 s → 60 s')).toBeVisible()
+  expect(screen.getByText('Team idle timeout: changed, value hidden')).toBeVisible()
+  expect(screen.getByText('future_private_setting: changed, value hidden')).toBeVisible()
+  expect(screen.queryByText(/fixture value/)).not.toBeInTheDocument()
+})

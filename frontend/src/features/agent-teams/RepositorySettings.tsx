@@ -20,6 +20,7 @@ import { useDeliveryRevisions } from './useDeliveryPolicy'
 import { ScopeLimitsDialog } from './ScopeLimitsDialog'
 import { authStatus } from './scopeAuthStatus'
 import { useScopeSettings } from './useScopeSettings'
+import { charterTemplateValues, resolveCharterTemplate, type CharterRole } from '@/features/factory/charterTemplates'
 
 function Section({ title, editLabel, presetId, onEdit, onViewHistory, children }: {
   title: string
@@ -58,6 +59,41 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   )
 }
 
+const CHARTER_ROLES: [CharterRole, string][] = [['leader', 'Leader'], ['builder', 'Builder'], ['reviewer', 'Reviewer']]
+
+/**
+ * #1420: the charter templates as they apply to this saved repository, read-only. The values come from the same
+ * resolver the "Start from a template" inserts use, so the plan limit shown here is the one a template would insert.
+ */
+function CharterTemplatesView({ scope }: { scope: TeamGithubScope }) {
+  const values = charterTemplateValues({
+    baseRef: scope.base_ref,
+    dispatchLabel: scope.dispatch_label,
+    reviewHoldLabel: scope.review_hold_label,
+    maxItemEffortMinutes: scope.max_item_effort_minutes,
+    maxPlanEstimateMinutes: scope.max_plan_estimate_minutes,
+  })
+  return (
+    <section aria-label="Charter templates" className="space-y-3 rounded-lg border bg-card p-4">
+      <h3 className="font-semibold">Charter templates</h3>
+      <dl className="space-y-2 text-sm">
+        <Row label="Plan limit in the templates">{values.plan_size_limit} minutes</Row>
+      </dl>
+      <p className="text-sm text-muted-foreground">
+        Read-only. Area labels and the team Supervisor are set per slot, so they stay as {'{{name}}'} here.
+      </p>
+      {CHARTER_ROLES.map(([role, label]) => (
+        <details key={role} className="rounded-md border p-3">
+          <summary className="cursor-pointer text-sm font-medium">{label} template</summary>
+          <pre className="mt-2 whitespace-pre-wrap text-sm" aria-label={`${label} charter template`}>
+            {resolveCharterTemplate(role, values)}
+          </pre>
+        </details>
+      ))}
+    </section>
+  )
+}
+
 /**
  * The settings of one watched repository. The edit dialogs and the remove
  * confirmation moved here from the Autonomy tab (#536), with the same
@@ -80,13 +116,13 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
   const { saveScope, savePolicy, removeScope, tokenDialog } = useScopeSettings({ presetId: scope.preset_id, refresh })
   const [scopeDialog, setScopeDialog] = useState<ScopeDialogState>(null)
   const [policyDialog, setPolicyDialog] = useState<PolicyDialogState>(null)
-  const [limitsOpen, setLimitsOpen] = useState(false)
-  const [checksOpen, setChecksOpen] = useState(false)
-  const [deliveryOpen, setDeliveryOpen] = useState(false)
+  const [activeDialog, setActiveDialog] = useState<'limits' | 'checks' | 'delivery' | null>(null)
   const revisions = useDeliveryRevisions() // one view of the policy revision for both delivery policy dialogs
   const [scopeToRemove, setScopeToRemove] = useState<TeamGithubScope | null>(null)
   const [removalPending, setRemovalPending] = useState(false)
   const trigger = useRef<HTMLButtonElement | null>(null)
+  const onSettingsOpenChange = (open: boolean) => { if (!open) setActiveDialog(null) }
+  const returnFocus = () => trigger.current?.focus()
   const auth = authStatus(scope)
   const design = scope.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW
 
@@ -145,17 +181,18 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         presetId={scope.preset_id}
         title="Review hold and effort limit"
         editLabel={`Edit review hold and effort limit for ${scope.repo_owner}/${scope.repo_name}`}
-        onEdit={(element) => { trigger.current = element; setLimitsOpen(true) }}
-        onViewHistory={(element) => { trigger.current = element; setLimitsOpen(true) }}
+        onEdit={(element) => { trigger.current = element; setActiveDialog('limits') }}
+        onViewHistory={(element) => { trigger.current = element; setActiveDialog('limits') }}
       >
         <Row label="Review hold label">{scope.review_hold_label ? <code>{scope.review_hold_label}</code> : 'No hold label'}</Row>
         <Row label="Effort ceiling per item">{scope.max_item_effort_minutes ?? 120} minutes</Row>
       </Section>
+      <CharterTemplatesView scope={scope} />
       <Section
         presetId={scope.preset_id}
         title="Required checks"
         editLabel={`Edit required checks for ${scope.repo_owner}/${scope.repo_name}`}
-        onEdit={(element) => { trigger.current = element; setChecksOpen(true) }}
+        onEdit={(element) => { trigger.current = element; setActiveDialog('checks') }}
       >
         <Row label="Must succeed to merge">
           {!scope.delivery_policy
@@ -176,7 +213,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         presetId={scope.preset_id}
         title="Delivery policy"
         editLabel={`Edit delivery policy for ${scope.repo_owner}/${scope.repo_name}`}
-        onEdit={(element) => { trigger.current = element; setDeliveryOpen(true) }}
+        onEdit={(element) => { trigger.current = element; setActiveDialog('delivery') }}
       >
         {!scope.delivery_policy ? <Row label="Choices">Not available from this server</Row> : (
           <>
@@ -228,31 +265,31 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         state={scopeDialog}
         onOpenChange={setScopeDialog}
         onSave={(input) => saveScope(scope.id, input as TeamGithubScopeUpdate)}
-        onReturnFocus={() => trigger.current?.focus()}
+        onReturnFocus={returnFocus}
       />
-      <ScopeLimitsDialog
+      {activeDialog === 'limits' && <ScopeLimitsDialog
         scope={scope}
-        open={limitsOpen}
-        onOpenChange={setLimitsOpen}
+        open
+        onOpenChange={onSettingsOpenChange}
         refresh={refresh}
-        onReturnFocus={() => trigger.current?.focus()}
-      />
-      <RequiredChecksDialog
-        scope={scope}
-        revisions={revisions}
-        open={checksOpen}
-        onOpenChange={setChecksOpen}
-        refresh={refresh}
-        onReturnFocus={() => trigger.current?.focus()}
-      />
-      <DeliveryPolicyDialog
+        onReturnFocus={returnFocus}
+      />}
+      {activeDialog === 'checks' && <RequiredChecksDialog
         scope={scope}
         revisions={revisions}
-        open={deliveryOpen}
-        onOpenChange={setDeliveryOpen}
+        open
+        onOpenChange={onSettingsOpenChange}
         refresh={refresh}
-        onReturnFocus={() => trigger.current?.focus()}
-      />
+        onReturnFocus={returnFocus}
+      />}
+      {activeDialog === 'delivery' && <DeliveryPolicyDialog
+        scope={scope}
+        revisions={revisions}
+        open
+        onOpenChange={onSettingsOpenChange}
+        refresh={refresh}
+        onReturnFocus={returnFocus}
+      />}
       <ContinuationPolicyDialog
         state={policyDialog}
         autonomyEnabled={autonomyEnabled}

@@ -1128,6 +1128,15 @@
         "title": "Head Sha",
         "type": "string"
       },
+      "review_kind": {
+        "default": "general",
+        "enum": [
+          "general",
+          "security"
+        ],
+        "title": "Review Kind",
+        "type": "string"
+      },
       "summary": {
         "title": "Summary",
         "type": "string"

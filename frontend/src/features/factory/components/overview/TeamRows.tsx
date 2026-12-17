@@ -22,6 +22,7 @@ function Progress({ summary, retrospective }: { summary: AgentTeamSummary; retro
         {retrospective === undefined ? text : <Link className={anchor} to={`/insights/retrospectives/${retrospective}`}>{text}</Link>}
         {backlogUnknown && <span className="ml-2 rounded border px-2 text-xs font-medium">backlog unknown</span>}
       </p>
+      {campaign.selector && <p className="text-xs text-muted-foreground wrap-anywhere">{campaign.selector}</p>}
       <CampaignBar campaign={campaign} />
       {closed > 0 && <p className="text-xs text-muted-foreground">{closed} closed without delivery</p>}
     </div>

@@ -61,7 +61,7 @@ SAFE_VALUE_FIELDS = {
     "wake_followup_enabled", "wake_followup_delay_seconds",
     "origin_kind", "previous_scope_revision", "review_id", "reviewer_member_id",
     "head_sha", "verdict", "outcome",
-    "target_milestone", "superseding_pr_number", "merge_commit_sha",
+    "target_milestone", "superseding_pr_number", "merge_commit_sha", "parent_check",
     # #945: a campaign change stores the milestone title and only the number of planned decisions.
     "backlog_milestone", "planned_decisions_count",
     # #1239: a wait on a decision, keyed by its request id.
@@ -73,6 +73,8 @@ SAFE_VALUE_FIELDS = {
     # #1238: the facts of a merged pull request, as GitHub reports them, and how it is known to have merged.
     "additions", "deletions", "changed_files", "commit_count", "merged_by", "merged_by_type", "merge_path",
     "size_all_lines", "size_counted_lines", "size_excluded_lines", "size_filtered", "size_filter_reason",
+    # #2374: Supervisor terminal access and its writer reservation, never console contents.
+    "supervisor_session_id", "holder_kind", "user_id", "terminal_mode", "break_glass", "duration_seconds",
 }
 
 # C10: typed, named fields for event-time snapshots. Values are primitive
@@ -320,9 +322,12 @@ def derive_actor(
         principal = current_principal.get()
         if principal is not None:
             actor["actor_user_id"] = principal.user_id
-            if principal.credential == "session":
-                actor["actor_credential"] = "session"
+            if principal.credential in {"session", "supervisor_pane"}:
+                actor["actor_credential"] = principal.credential
                 actor["actor_reference"] = f"user:{principal.user_id}"
+            if principal.credential == "supervisor_pane":
+                actor["external_actor_id"] = principal.supervisor_actor_id
+                actor["via"] = principal.via
     return actor
 
 
@@ -1025,6 +1030,8 @@ async def record_event(
     for key, value in (context_snapshot or {}).items():
         if value is not None or key not in enriched:
             enriched[key] = value
+    if actor.get("actor_credential") == "supervisor_pane":
+        enriched["external_actor_id"] = actor.get("external_actor_id")
     projected_snapshot = project_snapshot(enriched)
     projected_before = allowlist_values(before_values)
     projected_after = allowlist_values(after_values)

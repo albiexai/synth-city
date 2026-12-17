@@ -42,6 +42,7 @@ from app.models.schemas import (
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import MailDeliveryIntegrityError, agent_mail_service
+from app.services.operations_health_service import record_uncovered_notice
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +329,8 @@ async def send_finish_batch(db, preset_id: int, version: CampaignSnapshot) -> tu
             agents[f"member:{member_id}"] = ("verifier", member_id, None)
     if preset.supervisor_actor_id is not None:
         agents[f"supervisor:{preset.supervisor_actor_id}"] = ("supervisor", None, preset.supervisor_actor_id)
+    else:
+        await record_uncovered_notice(db, preset.id, "campaign_finish_ask")
 
     earlier = list((await db.scalars(_requests(version.campaign_id))).all())
     request_ids, recipients = [], set()
@@ -405,7 +408,7 @@ async def frozen_lesson_mail(db, version: CampaignSnapshot, request_ids: list[in
     return suggestions, views
 
 
-async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None, client, actor: dict,
+async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None, client,
                      director_question: str | None = None, acknowledge_verifier_warning: bool = False) -> CampaignAskView:
     campaign_id, preset_id = campaign.id, campaign.preset_id
     # Take the write reservation first, so concurrent callers run one after the other (SQLite) and each reads what

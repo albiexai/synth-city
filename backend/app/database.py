@@ -246,6 +246,33 @@ async def _sqlite_migrate_factory_users(conn, columns: set[str]) -> None:
             await conn.commit()
 
 
+async def _sqlite_migrate_user_session_clients(conn) -> None:
+    from app.models.database import USER_SESSION_CLIENT_CHECK
+
+    ddl = await conn.scalar(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='user_sessions'"))
+    if ddl is None:
+        return
+    updated = re.sub(
+        r"client\s+IN\s*\(\s*'browser'\s*,\s*'device'\s*\)",
+        USER_SESSION_CLIENT_CHECK, ddl, flags=re.IGNORECASE,
+    )
+    if updated == ddl:
+        return
+
+    # SQLite cannot alter an inline CHECK. Keep the existing rows, index and trigger definitions.
+    async with conn.begin_nested():
+        artifacts = (await conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE tbl_name='user_sessions' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        ))).scalars().all()
+        await conn.execute(text("CREATE TABLE user_sessions_upgrade " + updated[updated.index("("):]))
+        await conn.execute(text("INSERT INTO user_sessions_upgrade SELECT * FROM user_sessions"))
+        await conn.execute(text("DROP TABLE user_sessions"))
+        await conn.execute(text("ALTER TABLE user_sessions_upgrade RENAME TO user_sessions"))
+        for statement in artifacts:
+            await conn.execute(text(statement))
+
+
 def _canonical_payload_fingerprint(payload: dict) -> str:
     canonical = json.dumps(
         payload,
@@ -514,14 +541,30 @@ async def _sqlite_reconcile_historical_approvals(conn) -> bool:
 _APPROVAL_RECONCILIATION_MIGRATION = "pr1_historical_approval_reconciliation"
 
 
-async def _sqlite_approval_reconciliation_pending(conn) -> bool:
-    # Frozen bookkeeping name: existing applied rows must still prevent replay.
-    await conn.execute(
-        text(
-            "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
-            "name VARCHAR PRIMARY KEY, applied_at DATETIME NOT NULL)"
-        )
+async def _ensure_compat_migration_table(conn) -> None:
+    # The bookkeeping name is shared by upgrades from earlier releases.
+    timestamp_type = "TIMESTAMP" if conn.dialect.name == "postgresql" else "DATETIME"
+    await conn.execute(text(
+        "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
+        f"name VARCHAR PRIMARY KEY, applied_at {timestamp_type} NOT NULL)"
+    ))
+
+
+async def record_compat_migration(conn, name: str, *, if_absent: bool = False) -> bool:
+    """Record an applied migration or claim it atomically inside the caller's transaction."""
+    statement = (
+        "INSERT INTO deck_compat_migrations (name, applied_at) "
+        "VALUES (:name, CURRENT_TIMESTAMP)"
     )
+    if if_absent:
+        await _ensure_compat_migration_table(conn)
+        statement += " ON CONFLICT (name) DO NOTHING RETURNING name"
+    result = await conn.execute(text(statement), {"name": name})
+    return not if_absent or result.first() is not None
+
+
+async def _sqlite_approval_reconciliation_pending(conn) -> bool:
+    await _ensure_compat_migration_table(conn)
     return (
         await conn.execute(
             text(
@@ -851,6 +894,7 @@ async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
     indexes = {
         "mail_external_actors": (
             ("ix_mail_external_actors_token_hash", {"token_hash"}, "token_hash"),
+            ("ix_mail_external_actors_owner_user_id", {"owner_user_id"}, "owner_user_id"),
             ("ix_mail_external_actors_browser_pool",
              {"browser_user_id", "browser_admission", "revoked_at", "created_at", "id"},
              "browser_user_id, browser_admission, revoked_at, created_at, id"),
@@ -888,7 +932,53 @@ async def _backfill_supervisor_mail_actor_provenance(conn) -> None:
     ))
 
 
+async def _repair_open_findings_index(conn) -> None:
+    """#2408: make an older PostgreSQL database's open-findings index partial, as the model declares it.
+
+    The index used to be unconditional on PostgreSQL, so a resolved finding blocked a later episode. It runs in the
+    startup transaction and leaves a partial index alone. The old index already kept one row per kind and subject,
+    so recreating it never meets a duplicate. SQLite always had the partial index and is never touched.
+    """
+    if conn.dialect.name != "postgresql":
+        return
+    definition = await conn.scalar(text(
+        "SELECT indexdef FROM pg_indexes "
+        "WHERE schemaname = current_schema() AND indexname = 'uix_operations_findings_open'"
+    ))
+    if definition is not None and " WHERE " in definition:
+        return
+    await conn.execute(text("DROP INDEX IF EXISTS uix_operations_findings_open"))
+    await conn.execute(text(
+        "CREATE UNIQUE INDEX uix_operations_findings_open ON operations_findings (kind, subject) "
+        "WHERE status = 'open'"
+    ))
+
+
+async def _backfill_supervisor_binding_source(conn) -> None:
+    unclassified = "supervisor_actor_id IS NOT NULL AND supervisor_binding_source IS NULL"
+    has_legacy_bindings = await conn.scalar(text(f"SELECT 1 FROM agent_team_presets WHERE {unclassified} LIMIT 1"))
+    if has_legacy_bindings and await record_compat_migration(conn, "v46_team_supervisor_binding_source", if_absent=True):
+        await conn.execute(text(
+            "UPDATE agent_team_presets SET supervisor_binding_source = 'team' "
+            f"WHERE {unclassified}"
+        ))
+
+
+_SUPERVISOR_ATTACHMENT_INDEX = (
+    "CREATE INDEX IF NOT EXISTS ix_bridge_session_attachments_supervisor_session_id "
+    "ON bridge_session_attachments (supervisor_session_id)"
+)
+
+
 async def _run_sqlite_compat_migrations(conn) -> None:
+    attachment_columns = await _sqlite_columns(conn, "bridge_session_attachments")
+    if attachment_columns:
+        if "supervisor_session_id" not in attachment_columns:
+            await conn.execute(text(
+                "ALTER TABLE bridge_session_attachments ADD COLUMN supervisor_session_id "
+                "INTEGER REFERENCES supervisor_sessions (id)"
+            ))
+        await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
     )
@@ -959,6 +1049,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
         ("browser_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
         ("browser_admission", "INTEGER"),
+        ("owner_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
     ):
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
@@ -1082,6 +1173,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("supervisor_note", "VARCHAR"), ("supervisor_grace_seconds", "INTEGER"),
         ("supervisor_observed_status", "VARCHAR"),
         ("supervisor_binding_version", "INTEGER DEFAULT 0 NOT NULL"),
+        ("supervisor_binding_source", "VARCHAR"),
+        ("supervisor_checkin_via", "VARCHAR DEFAULT 'token' NOT NULL"),
         ("supervisor_last_run_id", "VARCHAR"),
     ):
         if preset_columns and column not in preset_columns:
@@ -1089,6 +1182,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     if preset_columns and external_actor_columns:
         await _backfill_supervisor_mail_actor_provenance(conn)
     if preset_columns:
+        await _backfill_supervisor_binding_source(conn)
         await conn.execute(text(
             "CREATE TABLE IF NOT EXISTS deck_compat_migrations ("
             "name VARCHAR PRIMARY KEY, applied_at DATETIME NOT NULL)"
@@ -1106,10 +1200,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "ORDER BY slot.position, slot.id LIMIT 1) "
                 "WHERE leader_slot_id IS NULL"
             ))
-            await conn.execute(text(
-                "INSERT INTO deck_compat_migrations (name, applied_at) "
-                "VALUES (:name, CURRENT_TIMESTAMP)"
-            ), {"name": leader_migration})
+            await record_compat_migration(conn, leader_migration)
 
     result = await conn.execute(text("PRAGMA table_info(team_github_scopes)"))
     scope_columns = {row[1] for row in result.fetchall()}
@@ -1120,6 +1211,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     for review_table in ("github_head_reviews", "github_revision_reviews"):
         review_columns = await _sqlite_columns(conn, review_table)
         if review_columns:
+            if review_table == "github_head_reviews" and "review_kind" not in review_columns:
+                await conn.execute(text(
+                    "ALTER TABLE github_head_reviews ADD COLUMN review_kind VARCHAR DEFAULT 'general' NOT NULL"
+                ))
             for name, kind in (
                 ("cause", "VARCHAR(120)"), ("cause_options", "JSON"),
                 ("corrected_head_sha", "VARCHAR(40)"), ("regression_test", "VARCHAR(400)"),
@@ -1345,6 +1440,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "ALTER TABLE github_work_items ADD COLUMN continuation_nudged_at DATETIME"
             )
         )
+    if work_item_columns and "recovery_escalated_at" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN recovery_escalated_at DATETIME"))
     for column, definition in (
         ("effort_estimate_minutes", "INTEGER"),
         ("effort_limit_minutes", "INTEGER"),
@@ -1584,8 +1681,12 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
         ))
+    await _sqlite_migrate_user_session_clients(conn)
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
+    finding_columns = await _sqlite_columns(conn, "campaign_design_findings")
+    if finding_columns and "publication_destination" not in finding_columns:
+        await conn.execute(text("ALTER TABLE campaign_design_findings ADD COLUMN publication_destination JSON"))
     check_columns = await _sqlite_columns(conn, "github_check_run_history")
     if check_columns and "workflow_run_id" not in check_columns:
         await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
@@ -1598,6 +1699,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         from app.services.user_bootstrap import ensure_bootstrap_admin
 
         await ensure_bootstrap_admin(conn)
+    if user_columns and preset_columns and external_actor_columns and await _sqlite_columns(conn, "team_directors"):
+        from app.services.supervisor_ownership import assign_owners_on_upgrade
+
+        await assign_owners_on_upgrade(conn)
     await conn.commit()
 
 
@@ -1610,13 +1715,37 @@ async def init_db() -> None:
     from app.services.github_check_history_service import install_check_history_coverage
     from app.services.github_merge_attempt_service import install_merge_attempt_coverage
     from app.services.github_rate_limit_history import install_rate_limit_history_coverage
+    from app.services.instance_identity import install_factory_instance
+    from app.services.supervisor_ownership import assign_owners_on_upgrade
     from app.services.user_bootstrap import ensure_bootstrap_admin
     from app.upgrade_references import reference_startup, complete_reference_upgrade
 
     with reference_startup(settings.database_url, test_instance=settings.test_instance) as phase:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await install_factory_instance(conn)
             if conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE bridge_session_attachments ADD COLUMN IF NOT EXISTS supervisor_session_id "
+                    "INTEGER REFERENCES supervisor_sessions (id)"
+                ))
+                await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
+                await conn.execute(text(
+                    "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE github_head_reviews ADD COLUMN IF NOT EXISTS review_kind VARCHAR DEFAULT 'general' NOT NULL"
+                ))
+                await _repair_open_findings_index(conn)
+                client_constraint = await conn.scalar(text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conrelid = 'user_sessions'::regclass AND conname = 'ck_user_sessions_client'"
+                ))
+                if client_constraint is None or "'mobile'" not in client_constraint:
+                    await conn.execute(text(
+                        "ALTER TABLE user_sessions DROP CONSTRAINT IF EXISTS ck_user_sessions_client, "
+                        f"ADD CONSTRAINT ck_user_sessions_client CHECK ({database.USER_SESSION_CLIENT_CHECK})"
+                    ))
                 await conn.execute(text(
                     "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
                     "was_bound_as_supervisor BOOLEAN DEFAULT FALSE NOT NULL"
@@ -1638,15 +1767,33 @@ async def init_db() -> None:
                     "CREATE INDEX IF NOT EXISTS ix_mail_external_actors_browser_pool ON mail_external_actors "
                     "(browser_user_id, browser_admission, revoked_at, created_at, id)"
                 ))
+                await conn.execute(text(
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
+                    "owner_user_id INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_mail_external_actors_owner_user_id "
+                    "ON mail_external_actors (owner_user_id)"
+                ))
                 await _backfill_supervisor_mail_actor_provenance(conn)
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
+                await conn.execute(text(
+                    "ALTER TABLE campaign_design_findings ADD COLUMN IF NOT EXISTS publication_destination JSON"))
                 await conn.execute(text(
                     "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
                 await conn.execute(text(
                     "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER "
                     "REFERENCES factory_users (id) ON DELETE SET NULL"
                 ))
+                await conn.execute(text(
+                    "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS supervisor_binding_source VARCHAR"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE agent_team_presets ADD COLUMN IF NOT EXISTS "
+                    "supervisor_checkin_via VARCHAR DEFAULT 'token' NOT NULL"
+                ))
+                await _backfill_supervisor_binding_source(conn)
                 await conn.execute(text(
                     "ALTER TABLE factory_audit_events ADD COLUMN IF NOT EXISTS actor_user_id INTEGER "
                     "REFERENCES factory_users (id) ON DELETE SET NULL"
@@ -1671,6 +1818,7 @@ async def init_db() -> None:
 
                 await reconcile_browser_actors_on_upgrade(conn)
                 await ensure_bootstrap_admin(conn)
+                await assign_owners_on_upgrade(conn)
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)

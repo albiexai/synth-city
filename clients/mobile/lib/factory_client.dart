@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 
+import 'controller_version.dart';
+
 part 'attention_models.dart';
 part 'campaign_models.dart';
 part 'retrospective_models.dart';
@@ -44,7 +46,7 @@ final class PhoneSession {
 
 typedef CredentialSource = FutureOr<PhoneSession?> Function(Uri origin);
 
-/// POST is not a general write API. No UI invokes these routes in the preview.
+/// POST is limited to authentication, never factory operations.
 enum AuthPost {
   start('/api/v1/auth/github/device/start'),
   poll('/api/v1/auth/github/device/poll'),
@@ -69,6 +71,9 @@ final class FactoryResponse {
   final int statusCode;
   final List<int> body;
   final String? retryAfter;
+
+  Duration retryDelay(DateTime now) =>
+      _retryDeadline(retryAfter, now.toUtc()).difference(now);
 
   // Only surface a short machine-readable reason, never arbitrary error text.
   static final _code = RegExp(r'^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$');
@@ -186,18 +191,20 @@ final class Overview {
     'active',
     'queued',
     'waiting',
+    'deferred',
     'split',
     'finished',
     'unknown',
   ];
 
-  static Overview _decode(_Envelope envelope) {
-    final raw = envelope.data['counts'];
+  static Map<String, int> _decodeCounts(Object? raw) {
     if (raw is! Map<String, dynamic>) throw const FactoryReadException();
     final counts = <String, int>{};
     for (final category in _categories) {
-      // The v1 schema omits these two additive categories at zero.
-      if ((category == 'split' || category == 'waiting') &&
+      // Older controllers can omit these counts.
+      if ((category == 'split' ||
+              category == 'waiting' ||
+              category == 'deferred') &&
           !raw.containsKey(category)) {
         counts[category] = 0;
         continue;
@@ -206,6 +213,11 @@ final class Overview {
       if (value is! int || value < 0) throw const FactoryReadException();
       counts[category] = value;
     }
+    return counts;
+  }
+
+  static Overview _decode(_Envelope envelope) {
+    final counts = _decodeCounts(envelope.data['counts']);
     final automation = OverviewAutomation._decode(envelope.data['automation']);
     return Overview._(
       envelope.generatedAt,
@@ -238,6 +250,8 @@ DateTime _parseInstant(Object? value, {bool allowNaiveUtc = false}) {
   return DateTime.parse(match[4] == null ? '${value}Z' : value);
 }
 
+typedef FactoryAuthStatus = ({bool enabled, bool deviceFlow, String instanceId});
+
 final class FactoryClient {
   FactoryClient({
     FactoryTransport? transport,
@@ -248,7 +262,15 @@ final class FactoryClient {
        now = now ?? DateTime.now;
 
   final FactoryTransport _transport;
-  final CredentialSource _credentialSource;
+  CredentialSource _credentialSource;
+  void Function()? _onUnauthorized;
+
+  // Each selection has its own source. A late refusal from a previous
+  // selection must never revoke a replacement session at the same origin.
+  void selectAccess(CredentialSource source, {void Function()? onUnauthorized}) {
+    _credentialSource = source;
+    _onUnauthorized = onUnauthorized;
+  }
 
   /// The clock for this client's read deadlines and screen refresh decisions.
   final DateTime Function() now;
@@ -284,6 +306,48 @@ final class FactoryClient {
 
   Future<Overview> overview(Uri origin) async =>
       Overview._decode(await _read(origin, '/api/v1/factory/overview'));
+
+  Future<void> health(Uri origin) async {
+    // Nothing else in the public health response belongs in the list.
+    final response = await _request(origin, '/health');
+    if (response.statusCode != HttpStatus.ok) throw const FactoryReadException();
+  }
+
+  Future<ControllerVersion> controllerVersion(Uri origin) async {
+    try {
+      final health = await _getJson(origin, '/health');
+      return ControllerVersion.read(health['version']);
+    } on FactoryReadException {
+      // Public metadata cannot sign out a user or make the factory unavailable.
+      return ControllerVersion.unknown;
+    }
+  }
+
+  // List reads and removal never borrow the selected tab's credential or
+  // change its identity. The session itself supplies the only destination.
+  Future<({int attention, int review})> factoryCounts(PhoneSession session) async {
+    final response = await _request(
+      session.origin, '/api/v1/factory/overview', candidate: session,
+    );
+    try {
+      if (_decodeJson(response) case {
+        'schema_version': 1,
+        'counts': {'attention': final int attention, 'review': final int review},
+      } when attention >= 0 && review >= 0) {
+        return (attention: attention, review: review);
+      }
+    } on FormatException {
+      throw const FactoryReadException();
+    }
+    throw const FactoryReadException();
+  }
+
+  Future<void> signOut(PhoneSession session) async {
+    await _request(
+      session.origin, AuthPost.signOut.path,
+      route: AuthPost.signOut, post: const {}, candidate: session,
+    );
+  }
 
   static final _nonDisplayText = RegExp(r'[\p{C}\u2028\u2029]', unicode: true);
 
@@ -379,6 +443,30 @@ final class FactoryClient {
   }
 
   static const _workPath = '/api/v1/factory/work-items';
+
+  // The controller counts the entire filtered result before paging the rows.
+  Future<Map<String, int>> campaignWorkCounts(Uri origin, Campaign campaign) async {
+    final envelope = await _read(
+      origin,
+      _workPath,
+      query: {'category': 'all', 'campaign_id': '${campaign.id}', 'limit': '1'},
+    );
+    final data = envelope.data;
+    final filters = _expect<_Json>(data['filters']);
+    final scope = WorkCampaign._decode(data['campaign'], campaign.id);
+    if (scope == null ||
+        scope.selector != campaign.selector ||
+        filters['category'] != 'all' ||
+        _positiveId(filters['campaign_id']) != campaign.id ||
+        filters['team_id'] != null) {
+      throw const FactoryReadException();
+    }
+    final counts = Overview._decodeCounts(data['counts']);
+    if (_count(data['total']) != counts['total']) {
+      throw const FactoryReadException();
+    }
+    return Map.unmodifiable(counts);
+  }
 
   Future<WorkPage> workItems(
     Uri origin, {
@@ -483,6 +571,49 @@ final class FactoryClient {
     }
   }
 
+  static final _instanceId = RegExp(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+    caseSensitive: false,
+  );
+
+  static String? parseInstanceId(Object? value) =>
+      value is String && _instanceId.hasMatch(value) ? value.toLowerCase() : null;
+
+  Future<FactoryAuthStatus?> authStatus(Uri origin) async {
+    final response = await _request(origin, '/api/v1/auth/status');
+    if (response.statusCode == HttpStatus.notFound) return null;
+    if (_decodeJson(response) case {
+      'signin_enabled': final bool enabled,
+      'device_flow_enabled': final bool deviceFlow,
+      'instance_id': final String id,
+    }) {
+      final instanceId = parseInstanceId(id);
+      if (instanceId != null) {
+        return (enabled: enabled, deviceFlow: deviceFlow, instanceId: instanceId);
+      }
+    }
+    throw const FormatException('Unsupported factory identity');
+  }
+
+  // Verify a candidate in isolation. It is not yet a credential for normal
+  // reads and cannot survive process death before identity confirmation.
+  Future<({String? instanceId, String? name, ControllerVersion version})> authMe(
+    PhoneSession candidate,
+  ) async {
+    final response = await _request(
+      candidate.origin, '/api/v1/auth/me', candidate: candidate,
+    );
+    final identity = _decodeJson(response);
+    final id = identity['instance_id'];
+    final name = identity['factory_name'];
+    return (
+      instanceId: parseInstanceId(id),
+      version: ControllerVersion.read(identity['controller_version']),
+      name: name is String && name.trim().isNotEmpty && name.length <= 128 &&
+          !_nonDisplayText.hasMatch(name) ? name.trim() : null,
+    );
+  }
+
   Future<FactoryResponse> postAuth(
     Uri origin,
     AuthPost route, {
@@ -495,31 +626,42 @@ final class FactoryClient {
     Map<String, String>? query,
     AuthPost? route,
     Map<String, Object?>? post,
+    PhoneSession? candidate,
+    FactoryTransport? transport,
+    void Function()? beforeSend,
   }) async {
     if (_closed) throw const FactoryReadException();
     try {
       final base = parseOrigin(origin.toString());
       if (!allowsRead(base)) throw const FactoryReadException();
       final polling = route == AuthPost.poll;
-      if (!polling) _respectBackoff(base);
-      // Start and poll are anonymous. Never attach a previous session.
-      final credential = route == null || route == AuthPost.signOut
-          ? await Future<PhoneSession?>.sync(
-              () => _credentialSource(base),
-            ).timeout(_readTimeout)
-          : null;
+      // Removal attempts revocation even when observation reads are paused.
+      final checkBackoff = !polling && route != AuthPost.signOut;
+      if (checkBackoff) _respectBackoff(base);
+      final source = _credentialSource;
+      final public = path == '/health' || path == '/api/v1/auth/status' ||
+          route == AuthPost.start || polling;
+      final credential = public ? null : candidate ??
+          await Future<PhoneSession?>.sync(() => source(base)).timeout(_readTimeout);
       if (_closed || (route == AuthPost.signOut && credential == null)) {
         throw const FactoryReadException();
       }
       // Test the final destination, not just the address used for lookup.
       final uri = base.replace(path: path, queryParameters: query);
-      if (!polling) _respectBackoff(base);
-      final response = await _transport.request(
+      if (checkBackoff) _respectBackoff(base);
+      if (!identical(source, _credentialSource)) throw const FactoryReadException();
+      beforeSend?.call();
+      final response = await (transport ?? _transport).request(
         uri,
         session: credential?.tokenFor(uri),
         post: post,
       );
       if (_closed) throw const FactoryReadException();
+      // Only a signed read can invalidate the selected credential.
+      if (response.statusCode == HttpStatus.unauthorized && credential != null &&
+          candidate == null && identical(source, _credentialSource)) {
+        _onUnauthorized?.call();
+      }
       // The device poller owns slow_down, not the shared read cooldown.
       if (!polling) _checkReadStatus(base, response);
       return response;

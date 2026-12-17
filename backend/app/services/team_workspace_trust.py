@@ -195,14 +195,14 @@ def _atomic_write(
             temporary.unlink(missing_ok=True)
 
 
-def prepare_dispatch_git_trust(
-    folder: str, repo: str, identity: tuple[int, int], *, user: NativeUser, work_root: Path,
-) -> bool:
-    """Allowlist one verified dispatch worktree in the current user's Git config."""
-    git_env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-               "GIT_CONFIG_GLOBAL": "/dev/null"}
-    git = ["/usr/bin/git"]
+_GIT_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+_GIT = ["/usr/bin/git"]
 
+
+def _verified_dispatch_workspace(
+    folder: str, repo: str, identity: tuple[int, int], *, user: NativeUser, work_root: Path,
+) -> tuple[Path, Callable[[], None]]:
+    """Return one exact dispatch worktree of the repository, and a check that it is still the same folder."""
     def verify_workspace() -> None:
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != identity:
@@ -210,27 +210,36 @@ def prepare_dispatch_git_trust(
         _workspace_under_root(directory, work_root)
 
     def probe(path: Path) -> tuple[Path, Path, Path]:
-        result = subprocess.run([*git, "-c", f"safe.directory={path}", "-c", "core.fsmonitor=false",
+        result = subprocess.run([*_GIT, "-c", f"safe.directory={path}", "-c", "core.fsmonitor=false",
             "-C", str(path), "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"],
-            env=git_env, capture_output=True, text=True, check=True, timeout=3)
+            env=_GIT_ENV, capture_output=True, text=True, check=True, timeout=3)
         git_dir, common_dir, top = (Path(line).resolve(strict=True) for line in result.stdout.splitlines())
         return git_dir, common_dir, top
 
+    directory = _workspace_under_root(Path(folder), work_root)
+    checkout = _workspace_under_root(Path(repo), work_root)
+    if (user.uid != os.geteuid() or directory.parent != checkout.parent or directory == checkout
+            or not re.fullmatch(r"dispatch-[1-9][0-9]*", directory.name)
+            or any(character in str(directory) for character in "*\r\n")):
+        raise ValueError(_ERROR)
+    verify_workspace()
+    git_dir, common_dir, top = probe(directory)
+    _, repo_common_dir, repo_top = probe(checkout)
+    if (top != directory or repo_top != checkout or common_dir != repo_common_dir
+            or git_dir.parent != common_dir / "worktrees"
+            or not all(os.access(path, os.R_OK | os.W_OK | os.X_OK)
+                       for path in (directory, git_dir, common_dir))):
+        raise ValueError(_ERROR)
+    return directory, verify_workspace
+
+
+def prepare_dispatch_git_trust(
+    folder: str, repo: str, identity: tuple[int, int], *, user: NativeUser, work_root: Path,
+) -> bool:
+    """Allowlist one verified dispatch worktree in the current user's Git config."""
     try:
-        directory = _workspace_under_root(Path(folder), work_root)
-        checkout = _workspace_under_root(Path(repo), work_root)
-        if (user.uid != os.geteuid() or directory.parent != checkout.parent or directory == checkout
-                or not re.fullmatch(r"dispatch-[1-9][0-9]*", directory.name)
-                or any(character in str(directory) for character in "*\r\n")):
-            raise ValueError(_ERROR)
-        verify_workspace()
-        git_dir, common_dir, top = probe(directory)
-        _, repo_common_dir, repo_top = probe(checkout)
-        if (top != directory or repo_top != checkout or common_dir != repo_common_dir
-                or git_dir.parent != common_dir / "worktrees"
-                or not all(os.access(path, os.R_OK | os.W_OK | os.X_OK)
-                           for path in (directory, git_dir, common_dir))):
-            raise ValueError(_ERROR)
+        directory, verify_workspace = _verified_dispatch_workspace(
+            folder, repo, identity, user=user, work_root=work_root)
         with _WRITE_LOCK, _pinned_config(user.home / ".gitconfig", user.home, user.uid) as config:
             before = _snapshot(config)
             if before and before[3] != user.uid:
@@ -239,19 +248,92 @@ def prepare_dispatch_git_trust(
             with tempfile.TemporaryDirectory(prefix="synth-git-trust-") as temporary:
                 snapshot = Path(temporary) / "gitconfig"
                 snapshot.write_text(content, encoding="utf-8")
-                command = [*git, "config", "--file", str(snapshot)]
+                command = [*_GIT, "config", "--file", str(snapshot)]
                 current = subprocess.run([*command, "--null", "--get-all", "safe.directory"],
-                    env=git_env, capture_output=True, text=True, timeout=3)
+                    env=_GIT_ENV, capture_output=True, text=True, timeout=3)
                 if current.returncode not in (0, 1):
                     raise ValueError(_ERROR)
                 verify_workspace()
                 if str(directory) in current.stdout.split("\0"):
                     return False
                 subprocess.run([*command, "--add", "safe.directory", str(directory)],
-                    env=git_env, capture_output=True, check=True, timeout=3)
+                    env=_GIT_ENV, capture_output=True, check=True, timeout=3)
                 _atomic_write(config, snapshot.read_text(encoding="utf-8"), user.uid, before,
                               before_replace=verify_workspace)
         return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError(_ERROR) from None
+
+
+def _entry_owner() -> int:
+    return os.geteuid()
+
+
+def _entry_status(name: str, dir_fd: int) -> os.stat_result:
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def _restore_entry(name: str, dir_fd: int, owner: int, gid: int) -> bool:
+    before = _entry_status(name, dir_fd)
+    if before.st_uid != owner or not (stat.S_ISREG(before.st_mode) or stat.S_ISDIR(before.st_mode)):
+        return False
+    if stat.S_ISREG(before.st_mode) and before.st_nlink > 1:
+        # Another name may lie outside the worktree, for example in a package store. Leave it to the reset.
+        return False
+    descriptor = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        info = os.fstat(descriptor)
+        # The same inode keeps its owner. A link swapped in after the check opens another inode and stops here.
+        if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            raise ValueError(_ERROR)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            # A second name may have appeared after the status read. Decide on the opened file itself.
+            return False
+        # The opened descriptor names this exact entry, so a swapped symbolic link cannot redirect the change.
+        target = f"/proc/self/fd/{descriptor}"
+        changed = info.st_gid != gid
+        if changed:
+            os.chown(target, -1, gid)
+            info = os.fstat(descriptor)
+        mode = stat.S_IMODE(info.st_mode)
+        wanted = mode | stat.S_IRGRP | stat.S_IWGRP
+        if stat.S_ISDIR(info.st_mode):
+            wanted |= stat.S_IXGRP | stat.S_ISGID
+        elif mode & (stat.S_IXUSR | stat.S_IXOTH):
+            wanted |= stat.S_IXGRP
+        if wanted != mode:
+            os.chmod(target, wanted)
+            changed = True
+        return changed
+    finally:
+        os.close(descriptor)
+
+
+def _stop_walk(error: OSError) -> None:
+    # A folder that cannot be listed leaves part of the worktree unrepaired, so the whole restore is refused.
+    raise error
+
+
+def restore_dispatch_group_access(
+    folder: str, repo: str, identity: tuple[int, int], *, user: NativeUser, work_root: Path,
+) -> bool:
+    """#2394: give the worktree's shared group access to this user's files, so the controller can reset it."""
+    try:
+        directory, _ = _verified_dispatch_workspace(folder, repo, identity, user=user, work_root=work_root)
+        root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(root)
+            gid = info.st_gid
+            if ((info.st_dev, info.st_ino) != identity or not info.st_mode & stat.S_ISGID
+                    or gid not in {os.getegid(), *os.getgroups()}):
+                raise ValueError(_ERROR)
+            owner, changed = _entry_owner(), False
+            for _, folders, files, dir_fd in os.fwalk(".", dir_fd=root, follow_symlinks=False, onerror=_stop_walk):
+                for name in (*folders, *files):
+                    changed = _restore_entry(name, dir_fd, owner, gid) or changed
+            return changed
+        finally:
+            os.close(root)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise ValueError(_ERROR) from None
 

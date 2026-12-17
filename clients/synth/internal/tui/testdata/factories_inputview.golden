@@ -1,0 +1,5 @@
+Factories  ─────────────────────────────────────────────────────
+
+Enter an HTTPS origin or a loopback HTTP origin.
+> http://127.0.0.1:8080
+Enter check  Esc cancel

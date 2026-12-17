@@ -179,9 +179,17 @@ const operatorErrorMessages: Record<string, string> = {
   user_session_invalid: 'Your session has ended. Sign in again.',
   user_session_not_found: 'That session could not be found.',
   user_session_revoke_forbidden: 'You can only end your own sessions.',
+  supervisor_pane_fenced: 'This target is unavailable through the legacy terminal.',
   supervisor_actor_not_bound: 'This Supervisor is not bound to the target team.',
+  supervisor_actor_unowned: 'Assign this Supervisor to a user before binding it.',
+  supervisor_owner_not_team_director: 'The Supervisor’s owner must be a Director of this team.',
+  actor_owned_by_other_user: 'This Supervisor already has a different owner.',
+  actor_bound_to_other_users_team: 'The selected user must direct every team this Supervisor serves.',
+  browser_actor_not_assignable: 'A browser Agent Mail actor cannot be assigned as a Supervisor.',
   external_actor_send_forbidden: 'This Agent Mail credential cannot send to that destination.',
   installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
+  recovery_merge_scope_disabled: 'Enable this repository scope before using recovery merge.',
+  recovery_merge_human_policy_supervisor: 'A team Director must perform this recovery merge.',
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
 }
 
@@ -192,6 +200,7 @@ const userPolicyMessages: Record<string, string> = {
   last_admin: 'The factory must have at least one admin.',
   bootstrap_user_fixed: 'The bootstrap admin cannot be demoted or removed.',
   last_team_director: 'Each team must have at least one Director.',
+  supervisor_binding_changed: 'The Supervisor binding changed. Refresh and try again.',
 }
 
 export function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {
@@ -347,7 +356,7 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
   const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
   const sent = mergeHeaders({
-    'Content-Type': 'application/json',
+    ...(options?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
     ...storedCredentialHeaders(options?.method, endpoint),
     ...scopeUserHeaders(),
   }, options?.headers)

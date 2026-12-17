@@ -33,6 +33,7 @@ from app.models.database import (
 )
 from app.models.schemas import CONTINUABLE_ESCALATIONS, ROLE_TRIM, MailMessageCreate, TeamGithubScopeSafetyBounds
 from app.services import companion_paths, request_preflight
+from app.services.initial_path_wait import InitialPathReason
 from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
@@ -1397,38 +1398,50 @@ class GithubApprovalService:
         *,
         delivery_key: str,
     ) -> bool:
+        return cls.linked_request_message_mismatch(request, message, delivery_key=delivery_key) is None
+
+    @classmethod
+    def linked_request_message_mismatch(
+        cls,
+        request: GithubApprovalRequest,
+        message: MailMessage,
+        *,
+        delivery_key: str,
+    ) -> InitialPathReason | None:
+        """Return a fixed diagnostic that can be shown without exposing Mail fields."""
         # The normal lifecycle moves an answered root to "acknowledged" once the owner acknowledges the answer.
         valid_request_statuses = (
             {"pending"}
             if request.status == "pending"
             else {"pending", "answered", "acknowledged"}
         )
-        if (
-            message.kind != "context_request"
-            or message.thread_root_id is not None
-            or message.request_status not in valid_request_statuses
-            or message.sender_member_id != request.owner_member_id
-            or message.recipient_member_id != request.leader_member_id
-            or message.delivery_key not in {None, delivery_key}
-        ):
-            return False
+        if message.kind != "context_request" or message.thread_root_id is not None:
+            return InitialPathReason.INITIAL_PATHS_MAIL_NOT_REQUEST
+        if message.request_status not in valid_request_statuses:
+            return InitialPathReason.INITIAL_PATHS_MAIL_STATUS_MISMATCH
+        if message.sender_member_id != request.owner_member_id or message.recipient_member_id != request.leader_member_id:
+            return InitialPathReason.INITIAL_PATHS_MAIL_PARTICIPANTS_MISMATCH
+        if message.delivery_key not in {None, delivery_key}:
+            return InitialPathReason.INITIAL_PATHS_MAIL_DELIVERY_MISMATCH
         payload = message.payload if isinstance(message.payload, dict) else {}
-        if (
-            payload.get("work_item_id") != request.work_item_id
-            or payload.get("dispatch_nonce") != request.dispatch_nonce
-            or payload.get("approval_round") != request.approval_round
-        ):
-            return False
+        if payload.get("work_item_id") != request.work_item_id:
+            return InitialPathReason.INITIAL_PATHS_MAIL_ITEM_MISMATCH
+        if payload.get("dispatch_nonce") != request.dispatch_nonce:
+            return InitialPathReason.INITIAL_PATHS_MAIL_DISPATCH_MISMATCH
+        if payload.get("approval_round") != request.approval_round:
+            return InitialPathReason.INITIAL_PATHS_MAIL_ROUND_MISMATCH
         summary = payload.get("summary")
         if not isinstance(summary, str):
             summary = message.body_markdown
         plan_metadata = payload.get("plan_metadata")
         if not isinstance(plan_metadata, dict):
             plan_metadata = {}
-        return request.request_fingerprint == cls.initial_request_fingerprint(
+        if request.request_fingerprint != cls.initial_request_fingerprint(
             summary=summary,
             plan_metadata=plan_metadata,
-        )
+        ):
+            return InitialPathReason.INITIAL_PATHS_MAIL_FINGERPRINT_MISMATCH
+        return None
 
     @classmethod
     def continuation_request_payload(
@@ -2578,9 +2591,6 @@ class GithubApprovalService:
             *self._attempt_actor_conditions(context),
         )
 
-    async def _escalated_initial_rejection_conditions(self, db, item, request, owner, leader, actor):
-        return await self._fenced_initial_decision_conditions(db, item, request, owner, leader, actor)
-
     async def decide(
         self,
         db: AsyncSession,
@@ -2673,8 +2683,7 @@ class GithubApprovalService:
             GithubApprovalRequest.leader_member_id == leader.id,
         )
         if escalated_rejection or reroute:
-            fence = self._fenced_initial_decision_conditions if reroute else self._escalated_initial_rejection_conditions
-            item_conditions += await fence(db, item, request, owner, leader, actor)
+            item_conditions += await self._fenced_initial_decision_conditions(db, item, request, owner, leader, actor)
             request_conditions += (
                 GithubApprovalRequest.scope_revision_id.is_(None),
                 GithubApprovalRequest.request_message_id == request.request_message_id,
@@ -3681,6 +3690,7 @@ class GithubApprovalService:
             .values(
                 dispatch_status="escalated",
                 escalation_reason=new_escalation_reason,
+                recovery_escalated_at=now,
                 status_note=(
                     f"Continuation revision {revision.revision} was cancelled by "
                     f"the operator. {next_step_note} Reason: {canonical_reason}"

@@ -21,6 +21,7 @@ const workCategoryLabels = {
   'review': 'In review',
   'split': 'Split',
   'waiting': 'Waiting',
+  'deferred': 'Deferred',
   'finished': 'Finished',
   'unknown': 'Unknown',
 };
@@ -41,6 +42,7 @@ const _workStateLabels = {
   'cancelled': 'Finished',
   'split': 'Split',
   'waiting': 'Waiting',
+  'deferred': 'Deferred',
 };
 
 String? _stateLabel(WorkItem item) {
@@ -719,7 +721,8 @@ class _WorkStatus extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final label = _stateLabel(item);
-    final category = workCategoryLabels[item.category] ?? item.category;
+    // A category a newer controller added shows as Unknown. The raw value stays on the item.
+    final category = workCategoryLabels[item.category] ?? workCategoryLabels['unknown']!;
     final (icon, tone) = switch (item.category) {
       'active' => (Icons.play_circle_outline, ChipTone.success),
       'finished' => (Icons.check_circle_outline, ChipTone.success),
@@ -728,6 +731,7 @@ class _WorkStatus extends StatelessWidget {
       'queued' => (Icons.schedule, ChipTone.quiet),
       'split' => (Icons.call_split, ChipTone.quiet),
       'waiting' => (Icons.hourglass_empty, ChipTone.quiet),
+      'deferred' => (Icons.event_repeat, ChipTone.quiet),
       _ => (Icons.help_outline, ChipTone.quiet),
     };
     final state = label ?? 'Unknown state';

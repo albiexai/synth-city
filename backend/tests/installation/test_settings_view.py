@@ -7,8 +7,8 @@ import logging
 import os
 
 import pytest
-from pydantic import ValidationError
-from pydantic_settings import BaseSettings, SettingsError
+from pydantic import AliasChoices, Field, ValidationError
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
 from app.config import Settings
 from app.services.installation import settings_view
@@ -66,6 +66,9 @@ def test_secret_shown_as_set_only(tmp_path, caplog):
     assert rows["operator_token"].is_set and rows["operator_token"].value is None
     assert not rows["github_app_private_key_path"].is_set
     assert rows["github_token"].pending_change and rows["github_token"].pending_value is None
+    for row in rows.values():
+        if row.secret:
+            assert row.env_line == f"{row.env_name}="
     for name in oauth:
         assert name in SECRET_SETTINGS
         row = rows[name]
@@ -131,6 +134,41 @@ def test_value_the_controller_would_refuse_is_not_restart_advice(tmp_path):
 def real_startup(monkeypatch):
     """The suite builds every Settings without a .env file. These tests compare with the model's own startup."""
     monkeypatch.setattr(Settings, "__init__", BaseSettings.__init__)
+
+
+def test_copy_line_ignores_pending_value_and_round_trips_as_dotenv(tmp_path, monkeypatch, real_startup):
+    monkeypatch.delenv("APP_NAME", raising=False)
+    monkeypatch.setenv("COPY_LINE_TEST_EXPANSION", "synthetic-expansion")
+    current_name = '  Work # "quote" and \\ ${COPY_LINE_TEST_EXPANSION}\nnext\t '
+    current = Settings(_env_file=None, app_name=current_name, port=8001)
+    pending = tmp_path / "pending.env"
+    pending.write_text("app_name=pending\nport=9001\n")
+    rows = _rows(current, {}, pending)
+    assert rows["port"].env_line == "PORT=8001"
+    assert rows["port"].pending_value == "9001"
+    app_name = rows["app_name"]
+    assert app_name.env_name == "APP_NAME"
+    assert app_name.env_line.startswith('APP_NAME="  Work #')
+    assert "\n" not in app_name.env_line
+    copied = tmp_path / "copied.env"
+    copied.write_text(app_name.env_line + "\n")
+    assert Settings(_env_file=copied).app_name == current_name
+
+
+def test_copy_key_matches_case_sensitive_alias_and_environment_prefix(tmp_path, real_startup):
+    class AliasedSettings(Settings):
+        model_config = SettingsConfigDict(env_prefix="App_", case_sensitive=True)
+        port: int = Field(default=8000, validation_alias=AliasChoices("LegacyPort", "OlderPort"))
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("LegacyPort=8123\nApp_app_name=Example\n")
+    current = AliasedSettings(_env_file=dotenv)
+    assert current.port == 8123 and current.app_name == "Example"
+    rows = _rows(current, {}, dotenv)
+    assert (rows["port"].env_name, rows["port"].env_line, rows["port"].source) == (
+        "LegacyPort", "LegacyPort=8123", "dotenv",
+    )
+    assert rows["app_name"].env_line == "App_app_name=Example"
 
 
 @pytest.mark.parametrize("text", [

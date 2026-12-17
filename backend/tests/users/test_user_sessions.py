@@ -1,8 +1,13 @@
 """Exercise session authority with synthetic credentials and an isolated database."""
 
+import json
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -90,7 +95,12 @@ async def test_session_token_stored_hashed_only(user_store, tmp_path):
         assert row.expires_at - row.created_at == timedelta(hours=168)
 
 
-async def test_session_resolves_to_user_principal(client, user_store):
+@pytest.mark.parametrize("factory_name", [None, "Fixture Factory"])
+async def test_session_resolves_to_user_principal(client, user_store, monkeypatch, factory_name):
+    if factory_name is None:
+        monkeypatch.delenv("SYNTH_CITY_INSTANCE_NAME", raising=False)
+    else:
+        monkeypatch.setenv("SYNTH_CITY_INSTANCE_NAME", factory_name)
     user_id, _, headers = await issue_session(user_store, "member")
     async with user_store.begin() as db:
         await db.execute(update(FactoryUser).where(FactoryUser.id == user_id).values(
@@ -99,6 +109,8 @@ async def test_session_resolves_to_user_principal(client, user_store):
     result = await client.get(f"{AUTH}/me", headers=headers)
     assert result.status_code == 200
     assert result.headers["cache-control"] == "no-store"
+    instance_id = result.json()["instance_id"]
+    assert UUID(instance_id).version == 4
     assert result.json() == {
         "user_id": user_id,
         "github_login": "member",
@@ -107,7 +119,15 @@ async def test_session_resolves_to_user_principal(client, user_store):
         "credential": "session",
         "directed_preset_ids": [],
         "github_avatar_url": "https://avatars.invalid/member",
+        "instance_id": instance_id,
+        "factory_name": factory_name,
+        "controller_version": settings.app_version,
     }
+    # #2402: the setting as-is, which bump-version.sh keeps equal to VERSION.
+    assert result.json()["controller_version"] == (Path(__file__).parents[3] / "VERSION").read_text().strip()
+    public = await client.get(f"{AUTH}/status")
+    assert public.json() == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id}
+    assert refusal(await client.get(f"{AUTH}/me")) == (401, "signin_required")
 
 
 @pytest.mark.parametrize("role", ["member", "admin"])
@@ -239,18 +259,74 @@ async def test_session_header_ignored_when_signin_off(client, signin_config, mon
         assert refusal(await client.request(method, f"{AUTH}{route}", headers=stray)) == (404, "signin_not_configured")
     result = await client.get(f"{AUTH}/status")
     assert result.status_code == 200
-    assert result.json() == {"signin_enabled": False, "device_flow_enabled": False}
+    instance_id = result.json()["instance_id"]
+    assert UUID(instance_id).version == 4
+    assert result.json() == {"signin_enabled": False, "device_flow_enabled": False, "instance_id": instance_id}
     assert refusal(await client.post("/api/v1/users", headers=stray, json={
         "github_login": "other", "display_name": "Other", "role": "member",
     })) == (401, "operator_token_required")
 
 
 async def test_public_status_and_default_settings(client, signin_config, monkeypatch):
-    assert (await client.get(f"{AUTH}/status")).json() == {"signin_enabled": True, "device_flow_enabled": False}
+    monkeypatch.setenv("SYNTH_CITY_INSTANCE_NAME", "Synthetic configured name")
+    status = (await client.get(f"{AUTH}/status")).json()
+    instance_id = status["instance_id"]
+    assert UUID(instance_id).version == 4
+    assert status == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id}
     monkeypatch.setattr(signin_config, "github_device_flow_enabled", True)
-    assert (await client.get(f"{AUTH}/status")).json() == {"signin_enabled": True, "device_flow_enabled": True}
+    assert (await client.get(f"{AUTH}/status")).json() == {
+        "signin_enabled": True, "device_flow_enabled": True, "instance_id": instance_id,
+    }
     monkeypatch.setattr(user_sessions, "settings", settings)
-    assert (await client.get(f"{AUTH}/status")).json() == {"signin_enabled": False, "device_flow_enabled": False}
+    assert (await client.get(f"{AUTH}/status")).json() == {
+        "signin_enabled": False, "device_flow_enabled": False, "instance_id": instance_id,
+    }
+
+
+async def test_auth_instance_id_persists_across_process_starts(tmp_path):
+    script = """
+import asyncio
+import json
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from app.api.v1.auth_sessions import router
+from app.database import engine, init_db
+
+async def main():
+    await init_db()
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/api/v1/auth/status")
+        response.raise_for_status()
+        print(json.dumps(response.json()))
+    await engine.dispose()
+
+asyncio.run(main())
+"""
+
+    def boot(database_name):
+        run = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            env={
+                "HOME": str(tmp_path),
+                "DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / database_name}",
+                "TEST_INSTANCE": "true",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+        return json.loads(run.stdout)
+
+    first = boot("factory.db")
+    instance_id = first["instance_id"]
+    assert UUID(instance_id).version == 4
+    assert boot("factory.db") == first
+    separate_id = boot("separate.db")["instance_id"]
+    assert UUID(separate_id).version == 4
+    assert separate_id != instance_id
 
 
 async def test_cannot_issue_session_for_removed_user(user_store):
@@ -266,7 +342,8 @@ async def test_cannot_issue_session_for_removed_user(user_store):
 async def test_removed_user_session_refused_everywhere(client, user_store, previewed_user, monkeypatch):
     from app import database
     from app.main import app
-    from app.services.agent_bridge import discovery
+    from app.services.agent_bridge import discovery, terminal_access
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "fixture")
 
     # #2191: with sign-in on, an interactive ticket needs an authenticated caller and a discovered session (pane id and
     # pid from one record); this one is synthetic, no tmux runs. The ticket route authenticates on the app session.

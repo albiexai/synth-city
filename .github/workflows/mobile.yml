@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/mobile.yml'
       - 'clients/mobile/**'
+      - 'backend/tests/factory/fixtures/**'
       - 'frontend/src/index.css'
       - 'frontend/public/albiex-logo-compact.svg'
       - 'frontend/public/albiex-logo-compact-dark.svg'

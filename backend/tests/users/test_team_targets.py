@@ -17,6 +17,7 @@ from app.models.database import (
     FactoryContextKey,
     GithubWorkItem,
     GithubWorkspace,
+    MailTeamMember,
     TeamGithubScope,
 )
 from app.services.team_targets import team_for, team_for_route
@@ -62,6 +63,9 @@ async def targets(db):
                        issue_url="https://example.test/a/issues/1", github_updated_at=now),
         GithubWorkspace(id=31, scope_id=11, path="/test/a"),
         GithubWorkspace(id=32, scope_id=12, path="/test/b"),
+        *(MailTeamMember(id=member_id, identity_key=f"member-{member_id}", display_name="Member", repo_path="/test",
+                         repo_id=f"member-{member_id}", repo_name="member", team_preset_id=team)
+          for member_id, team in ((81, 1), (82, None), (83, 2))),
         CampaignDesignReview(id=61, campaign_id=51, scope_id=11, scope_context_key="scope-a",
                              repo_owner="test", repo_name="a", source_issue_number=1,
                              feature_digest="test", reference={}, deliveries=[], integration_ref="test", preview={}),
@@ -74,7 +78,7 @@ async def targets(db):
 
 @pytest.mark.parametrize(("kind", "raw"), [
     ("preset", "1"), ("scope", "11"), ("work_item", "21"), ("workspace", "31"),
-    ("slot", "41"), ("campaign", "51"), ("design_finding", "71"),
+    ("slot", "41"), ("campaign", "51"), ("design_finding", "71"), ("member", "81"),
 ])
 async def test_resolves_live_team_for_each_kind(db, targets, kind, raw):
     assert await team_for(db, kind, raw) == 1
@@ -110,6 +114,10 @@ async def test_pane_resolution_requires_the_live_process_binding(db, targets, mo
     assert await team_for_route(
         db, (("preset", "preset_id"), ("pane", "target")), {"preset_id": "1", "target": "1"},
     ) is None
+
+
+async def test_member_resolves_to_its_own_team_and_a_teamless_member_to_none(db, targets):
+    assert [await team_for(db, "member", raw) for raw in ("81", "82", "83")] == [1, None, 2]
 
 
 @pytest.mark.parametrize("campaign_id", ["52", "53", "54"])

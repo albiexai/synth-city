@@ -67,7 +67,7 @@ export function RepositoryPage() {
               </Link>
             </p>
           </div>
-          <RepositoryWorkspaces key={repository.scope_id} scopeId={repository.scope_id} />
+          <RepositoryWorkspaces key={repository.scope_id} scopeId={repository.scope_id} presetId={repository.team.id} />
           {scope.scope ? (
             <RepositorySettings
               scope={scope.scope}

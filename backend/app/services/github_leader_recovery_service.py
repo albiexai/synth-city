@@ -36,6 +36,8 @@ from app.services.github_terminal_revision_service import (
 from app.services.github_workspace_service import (
     GithubWorkspaceConfigError, GithubWorkspaceCredentialRevokeError, github_workspace_service,
 )
+from app.services.operations_health_service import record_uncovered_notice
+from app.services.supervisor_ownership import owned_actor_allows_team
 
 KEY = "leader-recovery"
 
@@ -114,7 +116,7 @@ async def _authorize(db, item, session, *, need_supervisor=True):
     supervisor = None
     if preset.supervisor_actor_id is not None:
         supervisor = await db.get(MailExternalActor, preset.supervisor_actor_id)
-    if need_supervisor and supervisor is None:
+    if need_supervisor and (supervisor is None or not await owned_actor_allows_team(db, supervisor.id, preset.id)):
         raise LeaderRecoveryError("supervisor_not_bound")
     await _refuse_observation_pause(db, item.id)
     if hold_code():  # HOLD may have arrived during the reads above
@@ -150,6 +152,8 @@ async def _assert_authority(db, ctx, *, terminal=False):
         raise LeaderRecoveryError("recovery_context_unavailable")
     if preset.supervisor_actor_id != ctx.supervisor_id or await db.scalar(
             select(MailExternalActor.id).where(MailExternalActor.id == ctx.supervisor_id)) is None:
+        raise LeaderRecoveryError("supervisor_not_bound")
+    if not await owned_actor_allows_team(db, ctx.supervisor_id, scope.preset_id):
         raise LeaderRecoveryError("supervisor_not_bound")
     if await db.scalar(select(MailAgentSession.id).where(
             MailAgentSession.id == ctx.session_id, MailAgentSession.member_id == ctx.member_id,
@@ -270,15 +274,19 @@ async def _abandon(db, kind, ctx, operation_id, replay, **proof):
 
 
 async def _insert_notice(db, *, preset_id, leader_member_id, supervisor_actor_id, key, subject, body, payload) -> bool:
-    """Insert the Supervisor message unless its key exists, in one statement. True only for the inserting caller."""
+    """Insert once while the authorized Supervisor is still bound."""
     payload = dict(payload, supervisor_actor_id=supervisor_actor_id)
+    still_bound = select(AgentTeamPreset.id).where(
+        AgentTeamPreset.id == preset_id,
+        AgentTeamPreset.supervisor_actor_id == supervisor_actor_id,
+    ).with_for_update().exists()
     statement = insert(MailMessage).from_select(
         ["kind", "sender_member_id", "audience_type", "audience_id", "subject", "body_markdown", "payload",
          "delivery_key", "created_at"],
         select(literal("message"), literal(leader_member_id), literal("team_preset"), literal(str(preset_id)),
                literal(subject), literal(body), literal(payload, type_=JSON), literal(key),
                literal(datetime.utcnow())).where(
-                   ~exists().where(MailMessage.delivery_key == key))).returning(MailMessage.id)
+                   still_bound, ~exists().where(MailMessage.delivery_key == key))).returning(MailMessage.id)
     message_id = (await db.execute(statement)).scalar_one_or_none()
     if message_id is None:
         await db.rollback()
@@ -296,6 +304,15 @@ async def _notify(db, ctx: _Ctx, *, kind, operation_id, digest, summary, reason)
         sent = await _insert_notice(db, preset_id=ctx.preset_id, leader_member_id=ctx.member_id,
             supervisor_actor_id=ctx.supervisor_id, key=key, subject=f"Leader recovery: {kind}", body=body,
             payload={"leader_recovery": {"kind": kind, "work_item_id": ctx.item_id, "operation_id": operation_id}})
+        if sent:
+            return "sent"
+        if await db.scalar(select(MailMessage.id).where(MailMessage.delivery_key == key)) is not None:
+            await db.rollback()
+            return "already_sent"
+        if await record_uncovered_notice(db, ctx.preset_id, "leader_recovery"):
+            await db.commit()
+            return "operations_finding"
+        raise RuntimeError("Supervisor routing changed before the recovery notice was recorded")
     except Exception:
         await db.rollback()
         # The action stays committed. The failure is recorded and visible; the same request retries only the notice.
@@ -304,7 +321,6 @@ async def _notify(db, ctx: _Ctx, *, kind, operation_id, digest, summary, reason)
             correlation_id=key, operation_id=f"{key}:uncertain", action_outcome="uncertain",
             sanitized_reason="supervisor notice delivery unsettled after the action committed")
         raise LeaderRecoveryError("recovery_notice_failed", 502) from None
-    return "sent" if sent else "already_sent"
 
 
 def _need_reason(reason):

@@ -1,6 +1,6 @@
 import { ReadOnlyNotice } from './ReadOnlyNotice'
 import { useTeamAction } from './teamActionPermissions'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -8,9 +8,10 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { MODAL_SIZES } from '@/lib/constants'
-import { formatServerTime } from '@/lib/serverTime'
 import type { ScopeSettingDefinition, ScopeSettingsHistoryEntry, TeamGithubScope, TeamGithubScopeUpdate } from '@/types/agentTeams'
 import { fetchScopeSettings, updateTeamGithubScope } from './api'
+import { SettingsChangeHistoryList } from './SettingsHistoryList'
+import { useDialogHistoryAndSave } from './useDialogHistoryAndSave'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 
 const NAMES: Record<string, string> = {
@@ -32,6 +33,7 @@ const SAFETY_EFFECTS = {
 }
 const SAFETY_KEYS = Object.keys(SAFETY_EFFECTS) as Array<keyof typeof SAFETY_EFFECTS>
 const SAFETY_CONFIRMATION = 'safety_bounds'
+const eventId = (entry: ScopeSettingsHistoryEntry) => entry.event_id
 const show = (name: string, value: unknown) => {
   if (Array.isArray(value)) return value.join(', ') || 'none allowed'
   if (value != null) return String(value)
@@ -46,30 +48,36 @@ const parseRoles = (input: string) => [...new Set(input.split(',').map((role) =>
  * Edit the review hold label and the effort ceiling of one repository (#1297 part A). The ranges and the history
  * come from the server. A label is cleared with an explicit null: an empty label is invalid.
  */
-export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturnFocus }: {
+type ScopeLimitsDialogProps = {
   scope: TeamGithubScope
   open: boolean
   onOpenChange: (open: boolean) => void
   refresh: () => Promise<void>
   onReturnFocus: () => void
-}) {
+}
+
+export function ScopeLimitsDialog(props: ScopeLimitsDialogProps) {
+  return props.open ? <ScopeLimitsBody key={props.scope.id} {...props} /> : null
+}
+
+function ScopeLimitsBody({ scope, onOpenChange, refresh, onReturnFocus }: ScopeLimitsDialogProps) {
   const director = useTeamAction('team_director', scope.preset_id)
   const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow('to read or change repository limits')
-  const [definitions, setDefinitions] = useState<Record<string, ScopeSettingDefinition>>({})
-  const [history, setHistory] = useState<ScopeSettingsHistoryEntry[]>([])
-  const [next, setNext] = useState<number | null>(null)
-  const [historyState, setHistoryState] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const readPage = useCallback(async (beforeId?: number) => {
+    const page = await withOperatorToken((token) => fetchScopeSettings(scope.id, token, beforeId))
+    return { entries: page.history, next: page.next_before_id, definitions: page.definitions }
+  }, [scope.id, withOperatorToken])
+  const { history, historyState, error, setError, saving, loadHistory, runSave } = useDialogHistoryAndSave({
+    readPage, entryId: eventId, readErrorTitle: 'Could not read the settings and history', clearErrorOnRead: true,
+  })
+  const definitions: Record<string, ScopeSettingDefinition> = history?.page.definitions ?? {}
+  const next = history?.page.next ?? null
   // A field the user has not touched is undefined and follows the server, so a background refresh never erases a draft.
   const [draft, setDraft] = useState<{
     label?: string; clear?: boolean; minutes?: string; requirePaths?: boolean; reason: string
     bounds?: Partial<Record<keyof typeof SAFETY_EFFECTS, string>>; confirm?: string
     continuationReasons?: string[]; roles?: string | null
   }>({ reason: '' })
-  const [error, setError] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
-  const generation = useRef(0) // a newer first load, or closing the dialog, makes older answers obsolete
-  const pending = useRef(new Set<number>()) // one request for each cursor at a time
-  const session = useRef(0) // each open and each close starts a new session; a save from an older session changes nothing
   const label = draft.label ?? scope.review_hold_label ?? ''
   const clear = draft.clear ?? scope.review_hold_label == null
   const minutes = draft.minutes ?? String(scope.max_item_effort_minutes ?? '')
@@ -96,48 +104,6 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
   const roles = roleText === null ? null : parseRoles(roleText)
   const rolesWiden = roles === null ? previousRoles !== null : addsChoice(previousRoles ?? defaultHeadRoles ?? [], roles)
   const widens = increases.length > 0 || reasonsWiden || rolesWiden
-
-  const load = useCallback(async (beforeId?: number) => {
-    const key = beforeId ?? 0
-    if (beforeId === undefined) {
-      generation.current += 1
-      pending.current.clear()
-    } else if (pending.current.has(key)) {
-      return
-    }
-    const mine = generation.current
-    pending.current.add(key)
-    try {
-      const page = await withOperatorToken((token) => fetchScopeSettings(scope.id, token, beforeId))
-      if (mine !== generation.current) return
-      setDefinitions(page.definitions)
-      setHistory((current) => (beforeId === undefined ? page.history : [...current, ...page.history.filter((item) => !current.some((seen) => seen.event_id === item.event_id))]))
-      setNext(page.next_before_id)
-      setHistoryState('ready')
-      setError(null)
-    } catch (failure) {
-      if (mine !== generation.current) return
-      if (beforeId === undefined) setHistoryState('failed')
-      setError(`Could not read the settings and history: ${failure instanceof Error ? failure.message : 'unknown error'}`)
-    } finally {
-      pending.current.delete(key)
-    }
-  }, [scope.id, withOperatorToken])
-
-  useEffect(() => {
-    session.current += 1
-  }, [open])
-
-  useEffect(() => {
-    if (!open) {
-      generation.current += 1
-      return
-    }
-    queueMicrotask(() => {
-      setDraft({ reason: '' }); setDefinitions({}); setHistory([]); setNext(null); setSaving(false); setHistoryState('loading')
-      void load()
-    })
-  }, [open, load])
 
   const range = definitions.max_item_effort_minutes
   const min = range?.minimum, max = range?.maximum
@@ -189,27 +155,25 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
       return
     }
     if (reason.trim()) update.reason = reason.trim()
-    const mine = session.current
-    setSaving(true)
-    try {
-      await withOperatorToken((token) => {
-        director.assertAllowed()
-        return updateTeamGithubScope(scope.id, update, token)
-      })
-      await refresh()
-      if (mine !== session.current) return
-      setDraft({ reason: '' })
-      await load()
-      toast.success('Repository limits saved')
-    } catch (failure) {
-      if (mine === session.current) setError(failure instanceof Error ? failure.message : 'Failed to save the limits')
-    } finally {
-      if (mine === session.current) setSaving(false)
-    }
+    await runSave(async (isCurrent) => {
+      try {
+        await withOperatorToken((token) => {
+          director.assertAllowed()
+          return updateTeamGithubScope(scope.id, update, token)
+        })
+        await refresh()
+        if (!isCurrent()) return
+        setDraft({ reason: '' })
+        await loadHistory()
+        if (isCurrent()) toast.success('Repository limits saved')
+      } catch (failure) {
+        if (isCurrent()) setError(failure instanceof Error ? failure.message : 'Failed to save the limits')
+      }
+    })
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className={MODAL_SIZES.SM} onCloseAutoFocus={(event) => { event.preventDefault(); onReturnFocus() }}>
         <DialogHeader>
           <DialogTitle>Review hold and effort limit</DialogTitle>
@@ -308,22 +272,9 @@ export function ScopeLimitsDialog({ scope, open, onOpenChange, refresh, onReturn
           <ReadOnlyNotice {...director} />
           <Button {...director.aria} onClick={() => director.run(() => void submit())} disabled={director.allowed && (saving || !range)}>Save</Button>
         </div>
-        <section aria-label="History" className="space-y-2">
-          <h4 className="text-sm font-semibold">History</h4>
-          {historyState === 'ready' && history.length === 0 && <p className="text-sm text-muted-foreground">No changes recorded yet.</p>}
-          {historyState === 'failed' && <p className="text-sm text-muted-foreground">The history is not available.</p>}
-          <ul className="space-y-2 text-sm">
-            {history.map((item) => (
-              <li key={item.event_id} className="rounded-md border p-2">
-                <p className="text-xs text-muted-foreground">{formatServerTime(item.occurred_at)} · {item.actor_reference ?? item.actor_kind}</p>
-                {Object.entries(item.changes).map(([name, change]) => <p key={name}>{NAMES[name] ?? name}: {show(name, change.before)} → {show(name, change.after)}</p>)}
-                {item.redacted_fields.map((name) => <p key={name}>{NAMES[name] ?? name}: changed, value hidden</p>)}
-                {item.reason && <p className="break-words text-muted-foreground">{item.reason}</p>}
-              </li>
-            ))}
-          </ul>
-          {historyState === 'ready' && next !== null && <Button variant="outline" size="sm" onClick={() => void load(next)}>Load more history</Button>}
-        </section>
+        <SettingsChangeHistoryList entries={history?.entries ?? []} state={historyState} labels={NAMES} formatValue={show}>
+          {historyState === 'ready' && next !== null && <Button variant="outline" size="sm" onClick={() => void loadHistory(next)}>Load more history</Button>}
+        </SettingsChangeHistoryList>
         {tokenDialog}
       </DialogContent>
     </Dialog>

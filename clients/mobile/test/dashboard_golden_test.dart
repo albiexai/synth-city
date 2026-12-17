@@ -1,16 +1,14 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
-import 'dart:typed_data' as data;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show FontLoader;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
+import 'golden_fonts.dart';
 import 'overflow_actions.dart';
+import 'overview_campaign_fixture.dart';
 import 'recent_history_fixture.dart';
 import 'retrospective_fixture.dart';
 
@@ -36,7 +34,19 @@ final class _Seed implements FactoryTransport {
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    if (uri.path == '/health') {
+      return ok({
+        'version': switch (screen) {
+          'controller_old' => '4.4.3',
+          'controller_new' => '4.7.0',
+          _ => '4.5.0',
+        },
+      });
+    }
     if (uri.path.endsWith('/overview')) {
+      if (screen == 'controller_old' || screen == 'controller_new') {
+        return ok({'schema_version': 2});
+      }
       if (screen == 'loading') {
         pending = Completer<FactoryResponse>();
         return pending!.future;
@@ -46,6 +56,9 @@ final class _Seed implements FactoryTransport {
         return FactoryResponse(403, '{"detail":{"code":"admin_required"}}'.codeUnits);
       }
       if (screen == 'sign_in') return const FactoryResponse(401, []);
+    }
+    if (uri.path.endsWith('/work-items') && uri.queryParameters['limit'] == '1') {
+      return ok(campaignWorkPage(7, selector: 'milestone:Sample release'));
     }
     if (screen == 'stale' && uri.path.endsWith('/work-items')) {
       if (hasWork) return const FactoryResponse(503, []);
@@ -200,39 +213,10 @@ final class _Seed implements FactoryTransport {
   void close() => pending?.complete(const FactoryResponse(503, []));
 }
 
-// Use Android's typeface rather than Ahem boxes. These files already ship in
-// the Flutter SDK; no host fonts, font downloads or application assets added.
-Future<void> _loadSdkFonts() async {
-  final config = File('.dart_tool/package_config.json');
-  final packages = jsonDecode(await config.readAsString())['packages'] as List;
-  final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
-  final root = config.absolute.uri.resolve('${flutter['rootUri']}/');
-  final fonts = root.resolve('../../bin/cache/artifacts/material_fonts/');
-  const mono = '../../dart-sdk/bin/resources/devtools/assets/fonts/Roboto_Mono';
-  for (final (family, files) in [
-    ('Roboto', ['Roboto-Regular.ttf', 'Roboto-Medium.ttf', 'Roboto-Bold.ttf']),
-    ('MaterialIcons', ['MaterialIcons-Regular.otf']),
-    (
-      'monospace',
-      ['$mono/RobotoMono-Regular.ttf', '$mono/RobotoMono-Medium.ttf'],
-    ),
-  ]) {
-    final loader = FontLoader(family);
-    for (final file in files) {
-      loader.addFont(
-        File.fromUri(
-          fonts.resolve(file),
-        ).readAsBytes().then(data.ByteData.sublistView),
-      );
-    }
-    await loader.load();
-  }
-}
-
 void main() {
   setUp(mockRecentControllerHistory);
   TestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(_loadSdkFonts);
+  setUpAll(loadSdkFonts);
 
   for (final mode in Brightness.values) {
     for (final (screen, scale) in [
@@ -247,6 +231,8 @@ void main() {
         'campaigns',
         ..._historyScreens,
         'about',
+        'controller_old',
+        'controller_new',
         'loading',
         'stale',
         'unavailable',
@@ -264,6 +250,9 @@ void main() {
         'members',
         'campaigns',
         ..._historyScreens,
+        'about',
+        'controller_old',
+        'controller_new',
         'loading',
         'stale',
         'unavailable',
@@ -375,6 +364,13 @@ void main() {
             await tap(find.byTooltip('More options'));
             await tap(find.text('About'));
             expect(find.text('Read-only prototype'), findsOneWidget);
+            expect(find.text('Controller version 4.5.0'), findsOneWidget);
+          } else if (screen == 'controller_old' || screen == 'controller_new') {
+            expect(find.text('Overview unavailable'), findsNothing);
+            expect(
+              find.text(screen == 'controller_old' ? 'Controller too old' : 'Controller too new'),
+              findsOneWidget,
+            );
           } else if (screen == 'overview') {
             expect(find.text('Live'), findsOneWidget);
             expect(t.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
@@ -387,6 +383,29 @@ void main() {
             expect(find.text('2 closed without delivery'), findsOneWidget);
             // Prove the campaign remains reachable, then capture the entry view.
             Scrollable.of(t.element(headline)).position.jumpTo(0);
+            await t.pumpAndSettle();
+          }
+          if (screen == 'overview') {
+            final work = find.text('Work · Sample release');
+            await t.scrollUntilVisible(work, 200);
+            final position = Scrollable.of(t.element(work)).position;
+            await t.ensureVisible(work);
+            await t.pumpAndSettle();
+            expect(find.text('View all 2'), findsOneWidget);
+            await expectLater(
+              find.byKey(frame),
+              matchesGoldenFile('goldens/overview_work_${mode.name}$scaleSuffix.png'),
+            );
+            if (scale == 2.0) {
+              // The single column puts Deferred below the first Work screen.
+              await t.scrollUntilVisible(find.text('Deferred'), 200);
+              await t.pumpAndSettle();
+              await expectLater(
+                find.byKey(frame),
+                matchesGoldenFile('goldens/overview_deferred_${mode.name}$scaleSuffix.png'),
+              );
+            }
+            position.jumpTo(0);
             await t.pumpAndSettle();
           }
           await expectLater(

@@ -13,7 +13,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"golang.org/x/term"
 
 	"synth.local/client/internal/factory"
@@ -28,8 +28,15 @@ const help = `synth — observe a Synth City controller
   synth watch work ID [--interval 5s]
   synth work list [--team ID] [--category STATE | --attention] [--cursor TOKEN] [--json]
   synth work show ID [--json]
+  synth sign in
+  synth sign out
 
-Without a command, open the live workboard. A terminal is required for watch.
+Sign in uses GitHub's device flow: open the address it prints and enter the code. The session is kept in
+$XDG_CONFIG_HOME/synth/sessions.json (default ~/.config/synth/sessions.json), for this controller only.
+With sign-in on, the operator token is never sent. On the workboard, press I to sign in and O to sign out.
+
+With saved factories, synth opens Factories unless you give --server.
+Press F on the workboard to add, switch or remove factories. Watch requires a terminal.
 Work list returns one page; pass its next cursor with the same filters to continue.
 Work show and watch work take a Factory work item ID, not a GitHub issue number.
 On the workboard, press / and enter a GitHub issue number to search across pages within your filters.
@@ -51,9 +58,9 @@ Private issues use your local GitHub credentials, not the controller's Director 
 
   --server URL   controller origin (default: http://127.0.0.1:8000)
   --server-name  machine name to show in watch (use for SSH-forwarded ports)
-  --category     all, open, attention, review, active, queued, waiting, split, finished, unknown
+  --category     all, open, attention, review, active, queued, waiting, split, deferred, finished, unknown
   --json         original versioned Factory response on stdout; errors on stderr
-  --version      print the client version
+  --version      print the TUI version and last known controller version offline
   --help         show this help
 
 Workboard: ↑/↓ select · Enter details · d hide/recall · Esc back · a latest attention · c category
@@ -66,6 +73,7 @@ type options struct {
 	interval                             time.Duration
 	command                              string
 	json, version, help                  bool
+	explicitServer                       bool
 }
 
 func parse(args []string) (options, error) {
@@ -104,6 +112,8 @@ func parse(args []string) (options, error) {
 		o.command = "watch"
 	case len(words) == 2 && words[0] == "work" && words[1] == "list":
 		o.command = "list"
+	case len(words) == 2 && words[0] == "sign" && (words[1] == "in" || words[1] == "out"):
+		o.command = "sign " + words[1]
 	case len(words) == 3 && ((words[0] == "watch" && words[1] == "work") || (words[0] == "work" && words[1] == "show")):
 		o.command = "show"
 		if words[0] == "watch" {
@@ -122,6 +132,8 @@ func parse(args []string) (options, error) {
 	var invalid error
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "server":
+			o.explicitServer = true
 		case "team", "category", "attention":
 			if !filters {
 				invalid = fmt.Errorf("--%s is a list filter", f.Name)
@@ -133,7 +145,7 @@ func parse(args []string) (options, error) {
 				invalid = errors.New("--server-name requires watch")
 			}
 		case "json":
-			if interactive {
+			if interactive || strings.HasPrefix(o.command, "sign ") {
 				invalid = errors.New("--json requires work list or work show")
 			}
 		case "cursor":
@@ -170,29 +182,44 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		_, err = io.WriteString(out, help)
 		return err
 	}
-	if o.version {
-		_, err = fmt.Fprintln(out, "synth", version)
-		return err
-	}
 	c, err := factory.New(o.server)
 	if err != nil {
 		return err
 	}
+	if o.version {
+		_, err = fmt.Fprintf(out, "synth %s\nController (last seen): %s\nController support: %s\n", version, c.LastVersion(), (factory.Versions{TUI: version}).Supported())
+		return err
+	}
+	checkVersion := func(err error) error {
+		if err == nil || errors.Is(err, factory.ErrSchema) {
+			v := c.CheckVersions(ctx, version)
+			if warning := v.Warning(); err != nil && warning != "" {
+				return errors.New(warning)
+			}
+		}
+		return err
+	}
 	q := factory.Query{Team: o.team, Category: o.category, Cursor: o.cursor}
 	switch o.command {
+	case "sign in":
+		return signIn(ctx, c, out)
+	case "sign out":
+		if err := c.SignOut(ctx); err != nil {
+			_, err = fmt.Fprintln(out, "Signed out here · the controller did not confirm")
+			return err
+		}
+		_, err = fmt.Fprintln(out, "Signed out")
+		return err
 	case "watch", "follow":
 		f, ok := out.(*os.File)
 		if !ok || !term.IsTerminal(int(f.Fd())) || !term.IsTerminal(int(os.Stdin.Fd())) {
 			return errors.New("watch needs an interactive terminal; use synth work list --json for a snapshot")
 		}
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		p := tea.NewProgram(tui.New(ctx, c, q, o.id, o.interval, o.serverName), tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithAltScreen())
-		_, err := p.Run()
-		return err
+		return tui.Watch(ctx, c, q, o.id, o.interval, o.serverName, version, o.explicitServer,
+			tea.WithInput(os.Stdin), tea.WithOutput(out))
 	case "list":
 		page, err := c.List(ctx, q)
-		if err != nil {
+		if err = checkVersion(err); err != nil {
 			return err
 		}
 		if o.json {
@@ -218,7 +245,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	default:
 		d, err := c.Show(ctx, o.id)
-		if err != nil {
+		if err = checkVersion(err); err != nil {
 			return err
 		}
 		if o.json {
@@ -237,6 +264,56 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			}
 		}
 		return nil
+	}
+}
+
+// Tests replace these to run at once.
+var (
+	now  = time.Now
+	wait = func(ctx context.Context, d time.Duration) error {
+		select {
+		case <-time.After(d):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+)
+
+// signIn runs the device flow in plain text. It prints the code and the fixed
+// GitHub address, never the session.
+func signIn(ctx context.Context, c *factory.Client, out io.Writer) error {
+	ch, err := c.BeginSignIn(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "Open %s\nEnter the code %s\nWaiting for approval…\n", factory.DevicePage, ch.Code); err != nil {
+		return err
+	}
+	deadline, interval, delay := now().Add(ch.ExpiresIn), ch.Interval, ch.Interval
+	for {
+		if err := wait(ctx, delay); err != nil {
+			return err
+		}
+		if !now().Before(deadline) {
+			return errors.New("the code expired; sign in again for a new code")
+		}
+		poll, err := c.PollSignIn(ctx, ch, interval)
+		if err != nil {
+			return err
+		}
+		switch poll.Kind {
+		case factory.PollStopped:
+			return errors.New(strings.ToLower(poll.Reason[:1]) + poll.Reason[1:])
+		case factory.PollApproved:
+			id, err := c.FinishSignIn(ctx, ch, poll.Session)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(out, "Signed in as %s (%s)\n", id.Name, id.Role)
+			return err
+		}
+		interval, delay = poll.Interval, poll.Wait
 	}
 }
 

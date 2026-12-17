@@ -15,6 +15,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import func, select, text
 
+from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.models.database import (
     AgentTeamSlot,
     CampaignSnapshot,
@@ -670,24 +671,23 @@ async def test_the_campaigns_own_asks_and_replies_are_not_counted_but_another_ca
     assert size.mail_excludes == "campaign_asks_and_replies"
 
 
-@pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.invariant
-async def test_an_ask_and_its_answer_leave_the_version_and_the_size_unchanged(db, world, scoped):
+async def test_an_ask_and_its_answer_leave_the_version_and_the_size_unchanged(db, world):
     leader = await _member(db, world.team, "leader", "leader")
     builder = await _member(db, world.team, "builder", "implementer")
     await _mail(db, 20, sender=leader)
     first = await _size(db, world, [(10, 60, {})])
     campaign = await campaigns.current(db, world.team)
-    before = await snapshots._fingerprint(db, campaign, scoped=scoped)
+    before = await snapshots._fingerprint(db, campaign)
     await _ask(db, campaign.id, 30, leader, reply=False)
     await db.commit()
-    assert await snapshots._fingerprint(db, campaign, scoped=scoped) == before
+    assert await snapshots._fingerprint(db, campaign) == before
     message = (await db.scalars(select(MailMessage.id).where(MailMessage.kind == "context_request"))).one()
     db.add(MailMessage(kind="answer", sender_type="member", sender_member_id=leader, thread_root_id=message,
                        body_markdown="a", created_at=_m(40)))
     db.add(MailReceipt(message_id=message, member_id=builder, created_at=_m(45)))  # another member gets the ask
     await db.commit()
-    assert await snapshots._fingerprint(db, campaign, scoped=scoped) == before
+    assert await snapshots._fingerprint(db, campaign) == before
     snapshots.clear_cache()
     assert (await snapshots.build_snapshot(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 10, state="closed")]}),
                                            as_of=AS_OF, cached=False)).size == first
@@ -769,7 +769,7 @@ async def test_a_stored_v6_snapshot_without_the_section_reads_back_unchanged(db,
     db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v6",
                             payload=old, created_by="operator"))
     await db.commit()
-    frozen = await snapshots.freeze(db, campaign, FakeGithub(), actor=OPERATOR)
+    frozen = await freeze_snapshot(db, campaign, FakeGithub(), actor=OPERATOR)
     assert (frozen.size, frozen.calculation_version) == (None, "campaign-snapshot-v6")
     assert (await snapshots.latest(db, campaign.id)).payload == old
 
@@ -778,7 +778,7 @@ async def test_a_stored_v6_snapshot_without_the_section_reads_back_unchanged(db,
 async def test_a_new_freeze_stores_the_current_version_with_the_section(db, world):
     await _size(db, world, [(10, 60, {})])
     campaign = await campaigns.current(db, world.team)
-    frozen = await snapshots.freeze(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 10, state="closed")]}),
+    frozen = await freeze_snapshot(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 10, state="closed")]}),
                                     actor=OPERATOR, as_of=AS_OF)
     stored = await snapshots.latest(db, campaign.id)
     assert (stored.calculation_version, frozen.calculation_version) == (snapshots.CALCULATION_VERSION,) * 2

@@ -1,0 +1,338 @@
+"""S5c terminal routes using an isolated database and an inert pane hub."""
+
+import asyncio
+from datetime import datetime, timedelta
+from threading import Event
+
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from app.api.v1 import supervisor_sessions as routes
+from app.api.v1.mobile_session_authority import MobileSessionAuthority
+from app.api.v1.read_authority import require_read_authority
+from app.api.v1.router import router
+from app.models.database import FactoryAuditEvent, SupervisorSession, SupervisorWriterReservation
+from app.services.bridge_terminal_tokens import TERMINAL_PROTOCOL_PREFIX, TerminalTokenStore
+from app.services.principal import Principal
+from app.services.supervisor_caller import supervisor_header_gate
+from app.services.supervisor_sessions import pane_hub, writer
+from app.services.team_directors_service import remove_director
+from app.services.user_sessions import USER_SESSION_HEADER, create_session
+from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, ONE, OWNER, env, signin_config
+from tests.users.test_mobile_sessions import mobile_config
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+PATH = "/api/v1/supervisor-sessions"
+
+
+class FixtureHub:
+    def __init__(self):
+        self.watchers = {}
+        self.writes = []
+        self.subscriptions = 0
+
+    async def subscribe(self, connection_id):
+        self.subscriptions += 1
+        subscriber = self.watchers[connection_id] = pane_hub.Subscriber(asyncio.get_running_loop().time)
+        subscriber.offer(b"fixture snapshot")
+        return subscriber
+
+    async def unsubscribe(self, connection_id):
+        self.watchers.pop(connection_id)
+
+    async def write(self, reservation, items):
+        self.writes.extend(items)
+        self.watchers[reservation.holder_ref].offer({"type": "fixture_written"})
+
+    async def paste_text(self, reservation, text, *, submit, authorize):
+        assert await authorize()
+        self.writes.append(("text", text))
+        if submit:
+            self.writes.append(("key", "Enter"))
+
+
+@pytest_asyncio.fixture
+async def terminal_client(env, mobile_config, monkeypatch):
+    hub = FixtureHub()
+    monkeypatch.setattr(pane_hub, "get_pane_hub", lambda _: hub)
+    monkeypatch.setattr(routes, "_terminal_tickets", TerminalTokenStore(digest_keys=True))
+    app = FastAPI(dependencies=[Depends(supervisor_header_gate), Depends(require_read_authority)])
+    app.add_middleware(MobileSessionAuthority, api_prefix="/api/v1")
+    app.include_router(router, prefix="/api/v1")
+    with TestClient(app) as client:
+        yield client, hub
+
+
+def headers(env, user=OWNER):
+    return {USER_SESSION_HEADER: env.tokens[user]}
+
+
+def issue(client, identity, purpose="watch"):
+    response = client.get(f"{PATH}/1/terminal-ticket", params={"purpose": purpose}, headers=identity)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    return response.json()["token"]
+
+
+def connect(client, token, purpose="watch", session_id=1, **kwargs):
+    return client.websocket_connect(f"{PATH}/{session_id}/terminal?purpose={purpose}",
+                                    subprotocols=[f"{TERMINAL_PROTOCOL_PREFIX}{token}"], **kwargs)
+
+
+def mode(socket, read_only):
+    socket.send_json({"type": "mode", "readOnly": read_only})
+    return socket.receive_json()
+
+
+def assert_closed(socket, code, reason):
+    assert socket.receive_json() == {"type": "closed", "code": code, "reason": reason}
+    with pytest.raises(WebSocketDisconnect) as error:
+        socket.receive_json()
+    assert (error.value.code, error.value.reason) == (code, reason)
+
+
+async def current_writers(env):
+    async with env.sessions() as db:
+        return list((await db.scalars(select(SupervisorWriterReservation).where(
+            SupervisorWriterReservation.released_at.is_(None),
+        ))).all())
+
+
+async def test_owner_types_only_in_writer_mode_and_disconnect_releases(env, terminal_client):
+    client, hub = terminal_client
+    token = issue(client, headers(env), "type")
+    assert token not in routes._terminal_tickets._tokens
+    with connect(client, token, "type") as socket:
+        assert socket.receive_bytes() == b"fixture snapshot"
+        socket.send_bytes(b"fixture discarded")
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        assert hub.writes == []
+        socket.send_json({"type": "resize", "rows": 24, "cols": 80})
+        socket.send_bytes(b"fixture input")
+        assert socket.receive_json() == {"type": "fixture_written"}
+        assert hub.writes == [("text", "fixture input")]
+        assert mode(socket, True) == {"type": "mode", "readOnly": True}
+        assert await current_writers(env) == []
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+    assert await current_writers(env) == []
+    assert hub.watchers == {}
+
+
+async def test_watch_ticket_cannot_enter_writer_mode(env, terminal_client):
+    client, hub = terminal_client
+    with connect(client, issue(client, headers(env))) as socket:
+        assert socket.receive_bytes() == b"fixture snapshot"
+        assert mode(socket, False) == {"type": "mode", "readOnly": True}
+        socket.send_bytes(b"fixture discarded")
+        assert mode(socket, True) == {"type": "mode", "readOnly": True}
+    assert hub.writes == [] and await current_writers(env) == []
+
+
+async def test_input_rechecks_an_expired_writer_before_forwarding(env, terminal_client):
+    client, hub = terminal_client
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        async with env.sessions() as db:
+            row = (await db.scalars(select(SupervisorWriterReservation))).one()
+            row.heartbeat_at = datetime.utcnow() - timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS + 1)
+            await db.commit()
+        socket.send_bytes(b"fixture discarded")
+        assert socket.receive_json() == {"type": "writer_lost"}
+    assert hub.writes == [] and await current_writers(env) == []
+
+
+async def test_busy_owner_tab_and_emergency_takeover(env, terminal_client):
+    client, hub = terminal_client
+    owner = headers(env)
+    emergency = {"X-Synth-City-Operator-Token": env.signin.operator_token}
+    with connect(client, issue(client, owner, "type"), "type") as first:
+        first.receive_bytes()
+        assert mode(first, False) == {"type": "mode", "readOnly": False}
+        with connect(client, issue(client, owner, "type"), "type") as second:
+            second.receive_bytes()
+            assert mode(second, False) == {"type": "writer_busy", "holder": "the owner's terminal"}
+        with connect(client, issue(client, emergency, "type"), "type") as operator:
+            operator.receive_bytes()
+            assert mode(operator, False) == {"type": "mode", "readOnly": False}
+            assert first.receive_json() == {"type": "writer_lost"}
+            first.send_bytes(b"fixture discarded")
+            assert mode(first, True) == {"type": "mode", "readOnly": True}
+            assert hub.writes == []
+            assert [row.holder_kind for row in await current_writers(env)] == ["emergency"]
+    assert await current_writers(env) == []
+    async with env.sessions() as db:
+        attaches = (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "supervisor_terminal.attach",
+        ).order_by(FactoryAuditEvent.id))).all()
+    assert [row.after_values["break_glass"] for row in attaches] == [False, False, True]
+
+
+async def test_writer_heartbeat_and_real_signout_send_closed_and_release(env, terminal_client, monkeypatch):
+    client, hub = terminal_client
+    held = Event()
+    hold = writer.hold
+    heartbeat_seconds = writer.WRITER_HEARTBEAT_SECONDS
+    renewals = 0
+
+    async def observe_hold(*args, **kwargs):
+        nonlocal renewals
+        result = await hold(*args, **kwargs)
+        if result:
+            renewals += 1
+        if renewals == 2:
+            monkeypatch.setattr(writer, "WRITER_HEARTBEAT_SECONDS", heartbeat_seconds)
+            held.set()
+        return result
+
+    monkeypatch.setattr(writer, "hold", observe_hold)
+    monkeypatch.setattr(writer, "WRITER_HEARTBEAT_SECONDS", 0.02)
+    owner = headers(env)
+    with connect(client, issue(client, owner, "type"), "type") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        assert await asyncio.to_thread(held.wait, 3)
+        assert client.post("/api/v1/auth/sign-out", headers=owner).status_code == 204
+        assert_closed(socket, 4401, "access_ended")
+    assert await current_writers(env) == []
+    assert hub.watchers == {}
+
+
+@pytest.mark.parametrize("reason", ["sign_out", "director_removed"])
+async def test_idle_watcher_is_revoked_without_terminal_input(env, terminal_client, reason):
+    client, hub = terminal_client
+    identity = headers(env, ADMIN if reason == "sign_out" else BOTH)
+
+    async def remove_one_directorship():
+        async with env.sessions() as db:
+            await remove_director(db, Principal(OWNER, "member", "session", "api"), 2, BOTH)
+            await db.commit()
+
+    with connect(client, issue(client, identity)) as socket:
+        assert socket.receive_bytes() == b"fixture snapshot"
+        if reason == "sign_out":
+            assert client.post("/api/v1/auth/sign-out", headers=identity).status_code == 204
+        else:
+            client.portal.call(remove_one_directorship)
+        await asyncio.wait_for(asyncio.to_thread(assert_closed, socket, 4401, "access_ended"), timeout=10)
+        assert hub.watchers == {}
+
+
+@pytest.mark.parametrize("stalled_operation", ["send_json", "close"])
+async def test_stalled_final_delivery_cannot_delay_cleanup(env, terminal_client, monkeypatch, stalled_operation):
+    client, hub = terminal_client
+    entered, ended = Event(), Event()
+    unblock = asyncio.Event()
+    send_json = WebSocket.send_json
+
+    async def stall():
+        entered.set()
+        try:
+            await unblock.wait()
+        finally:
+            ended.set()
+
+    async def block_send(socket, data, *args, **kwargs):
+        if data.get("type") == "closed":
+            await stall()
+        else:
+            await send_json(socket, data, *args, **kwargs)
+
+    async def block_close(socket, *args, **kwargs):
+        await stall()
+
+    monkeypatch.setattr(routes, "_TERMINAL_CLOSE_SECONDS", 0.1)
+    monkeypatch.setattr(WebSocket, stalled_operation, block_send if stalled_operation == "send_json" else block_close)
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        assert socket.receive_bytes() == b"fixture snapshot"
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        subscriber = next(iter(hub.watchers.values()))
+        try:
+            client.portal.call(subscriber.close, pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert await current_writers(env) == [] and hub.watchers == {}
+            async with env.sessions() as db:
+                detach = await db.scalar(select(FactoryAuditEvent).where(
+                    FactoryAuditEvent.event_kind == "supervisor_terminal.detach",
+                ))
+            assert detach is not None
+            assert await asyncio.to_thread(ended.wait, 3)
+        finally:
+            client.portal.call(unblock.set)
+
+
+@pytest.mark.parametrize("case", ["wrong_purpose", "wrong_session", "expired", "replay", "origin", "revoked"])
+async def test_invalid_tickets_send_closed_without_a_subscription(env, terminal_client, case, monkeypatch):
+    client, hub = terminal_client
+    owner = headers(env)
+    token = issue(client, owner)
+    purpose, session_id, options = "watch", 1, {}
+    code, reason = 4401, "access_ended"
+    if case == "wrong_purpose":
+        purpose = "type"
+    elif case == "wrong_session":
+        session_id = 2
+        async with env.sessions() as db:
+            previous = await db.get(SupervisorSession, 1)
+            previous.state = "stopped"
+            previous.ended_at = datetime.utcnow()
+            await db.flush()
+            db.add(SupervisorSession(
+                id=session_id, actor_id=previous.actor_id, owner_user_id=previous.owner_user_id,
+                preset_id=previous.preset_id, scope_id=previous.scope_id, provider=previous.provider,
+                state="running", pane_id=previous.pane_id, pane_pid=previous.pane_pid,
+                pane_proc_start=previous.pane_proc_start,
+            ))
+            await db.commit()
+    elif case == "expired":
+        monkeypatch.setattr(routes._terminal_tickets, "_ttl_seconds", -1)
+    elif case == "origin":
+        options = {"headers": {"Origin": "https://unrelated.invalid"}}
+        code, reason = 4403, "invalid_origin"
+    elif case == "replay":
+        with connect(client, token) as allowed:
+            allowed.receive_bytes()
+    elif case == "revoked":
+        assert client.post("/api/v1/auth/sign-out", headers=owner).status_code == 204
+    with connect(client, token, purpose, session_id, **options) as refused:
+        assert_closed(refused, code, reason)
+    assert hub.watchers == {} and hub.writes == []
+    assert hub.subscriptions == (1 if case == "replay" else 0)
+
+
+async def test_hub_closure_preserves_control_frame_order(env, terminal_client):
+    client, hub = terminal_client
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        subscriber = next(iter(hub.watchers.values()))
+        client.portal.call(subscriber.close, pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
+        assert_closed(socket, pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
+    assert await current_writers(env) == [] and hub.watchers == {}
+
+
+async def test_ticket_role_and_mobile_limits(env, terminal_client):
+    client, _ = terminal_client
+    path = f"{PATH}/1/terminal-ticket"
+    issue(client, headers(env, ADMIN))
+    assert client.get(path, params={"purpose": "type"}, headers=headers(env, ADMIN)).json() == {
+        "detail": "supervisor_terminal_not_allowed",
+    }
+    assert client.get(path, headers=headers(env, ONE)).status_code == 403
+    async with env.sessions() as db:
+        mobile = await create_session(db, OWNER, "mobile", None)
+        await db.commit()
+    identity = {USER_SESSION_HEADER: mobile}
+    issue(client, identity)
+    response = client.get(path, params={"purpose": "type"}, headers=identity)
+    assert response.status_code == 403 and response.json() == {"detail": "read_only_session"}
+
+
+async def test_ticket_signin_off_is_409(env, terminal_client, monkeypatch):
+    client, _ = terminal_client
+    monkeypatch.setattr(env.signin, "github_oauth_client_id", "")
+    assert client.get(f"{PATH}/1/terminal-ticket").status_code == 409

@@ -803,7 +803,8 @@ async def test_the_leader_route_returns_the_terminal_context_after_release_and_k
         item.last_verified_sha = None
         await db.commit()
         refused = await http.get(path, headers={"X-Synth-City-Session-Token": "leader-token"})
-        assert refused.status_code == 409 and refused.json()["detail"] == "progress_context_unavailable"
+        assert refused.status_code == 409
+        assert refused.json() == {"detail": "progress_context_unavailable", "reason": "no_context"}
 
 
 # --- #971 folded into #976: no dispatch nonce in any public report value; terminal facts after the last await -----
@@ -963,7 +964,8 @@ async def _assert_the_route_refuses_a_terminal_context_whose_facts_changed_after
     http, path, headers = await _leader_http(db, monkeypatch, item, scope, preset, Racing())
     async with http:
         response = await http.get(path, headers=headers)
-    assert response.status_code == 409 and response.json()["detail"] == "progress_context_unavailable"
+    assert response.status_code == 409
+    assert response.json() == {"detail": "progress_context_unavailable", "reason": "terminal_mismatch"}
 
 
 def _merged_pull(head):
@@ -1002,7 +1004,8 @@ async def test_a_merged_item_binds_its_terminal_context_to_the_merged_pull_head(
     async with http:
         response = await http.get(path, headers=headers)
     if expected is None:
-        assert response.status_code == 409 and response.json()["detail"] == "progress_context_unavailable"
+        assert response.status_code == 409
+        assert response.json() == {"detail": "progress_context_unavailable", "reason": "no_context"}
     else:
         assert response.status_code == 200, response.text
         assert response.json()["remaining_work_context"]["source_sha"] == expected
@@ -1159,31 +1162,20 @@ async def _leader_http(db, monkeypatch, item, scope, preset, service):
             f"/github-work-items/{item.id}/remaining-work-context", {"X-Synth-City-Session-Token": "leader-token"})
 
 
-_BOUNDARY_CHANGES = {
-    "nonterminal": dict(dispatch_status="dispatched"),
-    "replaced_head": dict(last_verified_sha=REMOTE),
-    "changed_nonce": dict(dispatch_nonce="changed-dispatch-id"),
-    "removed_owner": dict(owner_slot_id=None),
-    "changed_revision": dict(active_scope_revision=3),
-    "other_status": dict(dispatch_status="closed"),
-    "reset_generation": dict(dispatch_nonce="replacement-dispatch-id", retry_count=0),
-    "workspace_leased": None,   # the lease lands on the workspace row, not the item
-}
-
-
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_route_refuses_what_another_connection_changes_during_its_final_leader_check(tmp_path_factory):
-    for change in sorted(_BOUNDARY_CHANGES):
-        tmp_path = tmp_path_factory.mktemp("case")
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _progress_file_database(monkeypatch, tmp_path) as fdb:
-                await _assert_the_route_refuses_what_another_connection_changes_during_its_final_leader_check(
-                    fdb, monkeypatch, change,
-                )
-
-
-async def _assert_the_route_refuses_what_another_connection_changes_during_its_final_leader_check(fdb, monkeypatch, change):
+@pytest.mark.parametrize("changes, reason", [
+    pytest.param([{"dispatch_status": "dispatched"}], "terminal_mismatch", id="nonterminal"),
+    pytest.param([{"last_verified_sha": REMOTE}], "terminal_mismatch", id="replaced-head"),
+    pytest.param([{"dispatch_nonce": "changed-dispatch-id"}], "nonce_changed", id="changed-nonce"),
+    pytest.param([{"owner_slot_id": None, "dispatch_status": "closed"}], "owner_changed", id="owner-and-status"),
+    pytest.param([{"active_scope_revision": 3}], "revision_changed", id="changed-revision"),
+    pytest.param([{"dispatch_status": "closed"}], None, id="status-changes-once"),
+    pytest.param([{"dispatch_status": "closed"}, {"dispatch_status": "merged"}], "status_changed", id="status-changes-twice"),
+    pytest.param([{"dispatch_nonce": "replacement-dispatch-id", "retry_count": 0}], "nonce_changed", id="reset-generation"),
+    pytest.param([None], "terminal_mismatch", id="workspace-leased"),
+])
+async def test_the_route_rechecks_changes_during_its_final_leader_check(fdb, monkeypatch, caplog, changes, reason):
     from app.services.github_coordination_service import github_coordination_service as coordination
     item, scope, preset, workspace = await _released(fdb)
     item_id, workspace_id = item.id, workspace.id
@@ -1194,21 +1186,88 @@ async def _assert_the_route_refuses_what_another_connection_changes_during_its_f
     async def require_leader(session, scope_id, principal):
         result = await real(session, scope_id, principal)
         calls["n"] += 1
-        if calls["n"] == 2:   # the route's FINAL Leader check: a second real connection commits the change here
+        check = calls["n"] - 2
+        if 0 <= check < len(changes):
+            change = changes[check]
             async with fdb.maker() as other:
-                if change == "workspace_leased":
+                if change is None:
                     await other.execute(update(GithubWorkspace).where(GithubWorkspace.id == workspace_id).values(
                         leased_item_id=item_id, lease_token="private-lease-value", leased_at=datetime.utcnow()))
                 else:
                     await other.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
-                        **_BOUNDARY_CHANGES[change]))
+                        **change))
                 await other.commit()
         return result
     monkeypatch.setattr(coordination, "require_leader", require_leader)
     async with http:
         response = await http.get(path, headers=headers)
-    assert response.status_code == 409, (change, response.status_code, response.text[:160])
-    assert response.json()["detail"] in {"progress_context_unavailable", "progress_context_changed"}
+    messages = [record.getMessage() for record in caplog.records if record.name == api.__name__]
+    assert response.headers["Cache-Control"] == "no-store"
+    if reason is None:
+        assert response.status_code == 200, response.text
+        assert response.json()["remaining_work_context_status"] == "closed"
+        assert response.json()["dispatch_nonce"] is None
+        assert messages == []
+    else:
+        assert response.status_code == 409
+        assert response.json() == {"detail": "progress_context_unavailable", "reason": reason}
+        assert messages == [f"Remaining work context refused for work item {item_id}: {reason}"]
+    assert calls["n"] == (3 if reason in (None, "status_changed") else 2)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, value, reason", [
+    ("generation", "f" * 64, "generation_changed"),
+    ("owner_slot_id", 999, "owner_changed"),
+])
+async def test_the_route_checks_the_context_binding(db, monkeypatch, field, value, reason):
+    item, scope, preset, _ = await _released(db)
+    service = GithubWorkProgressService(Observer(), Client())
+    read = service.summary
+
+    async def summary(session, item_id):
+        result = await read(session, item_id)
+        context = result.remaining_work_context.model_copy(update={field: value})
+        return result.model_copy(update={"remaining_work_context": context})
+
+    monkeypatch.setattr(service, "summary", summary)
+    http, path, headers = await _leader_http(db, monkeypatch, item, scope, preset, service)
+    async with http:
+        response = await http.get(path, headers=headers)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "progress_context_unavailable", "reason": reason}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_status_retry_stays_bound_to_the_initial_dispatch(fdb, monkeypatch):
+    item, scope, preset, _ = await _released(fdb)
+    service = GithubWorkProgressService(Observer(), Client())
+    read = service.summary
+    reads = 0
+
+    async def summary(session, item_id):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            await session.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
+                dispatch_nonce="replacement-dispatch-id"))
+            await session.commit()
+        result = await read(session, item_id)
+        if reads == 1:
+            await session.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
+                dispatch_status="closed"))
+            await session.commit()
+        return result
+
+    monkeypatch.setattr(service, "summary", summary)
+    http, path, headers = await _leader_http(fdb, monkeypatch, item, scope, preset, service)
+    async with http:
+        response = await http.get(path, headers=headers)
+    assert reads == 2
+    assert response.status_code == 409
+    assert response.json() == {"detail": "progress_context_unavailable", "reason": "nonce_changed"}
 
 
 @pytest.mark.invariant

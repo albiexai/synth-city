@@ -69,7 +69,8 @@ def read_request(stdin: BinaryIO) -> dict[str, object]:
             and request["provider"] in ("codex-cli", "claude-code")):
         return request
     if (request.keys() == {"operation", "folder", "repo", "device", "inode"}
-            and request["operation"] == "dispatch_git_trust" and isinstance(request["repo"], str)
+            and request["operation"] in ("dispatch_git_trust", "restore_group_access")
+            and isinstance(request["repo"], str)
             and type(request["device"]) is int and request["device"] >= 0
             and type(request["inode"]) is int and request["inode"] > 0):
         return request
@@ -127,7 +128,9 @@ def main(argv: list[str], stdin: BinaryIO, *, installed: bool = False) -> int:
             changed = writer.prepare_workspace_trust(
                 provider, request["folder"], user=user, work_root=work_root, before_write=guard)
         else:
-            changed = writer.prepare_dispatch_git_trust(
+            prepare = {"dispatch_git_trust": writer.prepare_dispatch_git_trust,
+                       "restore_group_access": writer.restore_dispatch_group_access}[request["operation"]]
+            changed = prepare(
                 request["folder"], request["repo"], (request["device"], request["inode"]),
                 user=user, work_root=work_root)
     except ConfigBusy:

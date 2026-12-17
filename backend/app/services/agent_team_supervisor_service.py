@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from sqlalchemy import JSON, exists, insert, literal, select, update
 
 from app.models.api_model import utc_datetime
 from app.models.database import (AgentTeamPreset, AgentTeamSlot, FactoryContextKey, MailAgentSession, MailExternalActor,
                                  MailMessage, MailReceipt, MailTeamMember)
-from app.services import factory_audit_service as audit
+from app.services import access_revocation, factory_audit_service as audit
 from app.services.factory_audit_service import sanitize_text
 
 MINIMUM_GRACE_SECONDS = 30 * 60
@@ -160,12 +161,11 @@ async def observe_supervisor(db, preset_id: int, *, now: datetime | None = None)
     return observation
 
 
-async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
-                          grace_seconds: int | None, set_grace: bool, now: datetime | None = None,
-                          expected_binding_version: int | None = None,
-                          expected_team_context_key: str | None = None,
-                          recording_actor: dict | None = None) -> dict:
-    """Register an operator-selected actor without changing team permissions.
+async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_seconds: int | None,
+                        set_grace: bool, recording_actor: dict | None, expected_binding_version: int | None = None,
+                        expected_team_context_key: str | None = None, now: datetime | None = None,
+                        reason: str | None = None, source: Literal["team", "factory"] = "team") -> dict:
+    """Apply a binding and its audit event in the caller’s transaction.
 
     ``expected_binding_version`` and ``expected_team_context_key``: when given (they come together), the write applies only to
     the binding that the caller reviewed, in the team lifetime (the active context key) that the caller reviewed. The key is
@@ -180,20 +180,20 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
     protected = expected_binding_version is not None
     if protected and (expected_binding_version != team.supervisor_binding_version
             or expected_team_context_key != await audit.current_context_key(db, "team", preset_id)):
-        await db.rollback()
         raise ValueError("supervisor_binding_changed")
     actor = await db.get(MailExternalActor, actor_id) if actor_id is not None else None
     if actor_id is not None and actor is None:
         raise ValueError("supervisor_actor_missing")
     old_actor, old_grace = team.supervisor_actor_id, team.supervisor_grace_seconds
+    new_source = source if actor_id is not None else None
     expected_binding = _current_binding(team)
     # Mail sends lock the actor before reading its bound teams. Keep that lock order here.
     actor_ids = {bound_id for bound_id in (old_actor, actor_id) if bound_id is not None}
-    for bound_id in sorted(actor_ids):
-        await db.execute(
-            update(MailExternalActor).where(MailExternalActor.id == bound_id).values(was_bound_as_supervisor=True)
-        )
+    if actor_ids:
+        await db.execute(select(MailExternalActor.id).where(MailExternalActor.id.in_(actor_ids))
+                         .order_by(MailExternalActor.id).with_for_update())
     values = {"supervisor_actor_id": actor_id, "updated_at": current.replace(tzinfo=None),
+              "supervisor_binding_source": new_source,
               "supervisor_last_run_id": None,
               "supervisor_binding_version": AgentTeamPreset.supervisor_binding_version + 1}
     if actor_id != old_actor:
@@ -207,30 +207,70 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
     result = await db.execute(update(AgentTeamPreset).where(*expected_binding, *key_still_active)
         .values(**values).execution_options(synchronize_session=False))
     if result.rowcount != 1:
-        await db.rollback()
         raise ValueError("supervisor_binding_changed")
-    await _commit_event(db, event_kind="policy_change", source="agent_team_supervisor.registration",
+    if actor_ids:
+        await db.execute(update(MailExternalActor).where(MailExternalActor.id.in_(actor_ids))
+                         .values(was_bound_as_supervisor=True))
+    new_grace = values.get("supervisor_grace_seconds", old_grace)
+    await audit.record_event(db, event_kind="policy_change", source="agent_team_supervisor.registration",
         occurred_at=current, actor=recording_actor or audit.derive_actor(actor_kind="operator"), team_preset_id=preset_id,
         before_values={"supervisor_actor_id": old_actor, "supervisor_grace_seconds": old_grace},
-        after_values={"supervisor_actor_id": actor_id,
-                      "supervisor_grace_seconds": values.get("supervisor_grace_seconds", old_grace)},
-        sanitized_reason="supervisor_registered" if actor_id is not None else "supervisor_removed")
-    observation = await observe_supervisor(db, preset_id, now=current)
-    return observation
+        after_values={"supervisor_actor_id": actor_id, "supervisor_grace_seconds": new_grace},
+        sanitized_reason=reason if reason is not None else (
+            "supervisor_registered" if actor_id is not None else "supervisor_removed"
+        ))
+    if actor_id != old_actor:
+        access_revocation.recheck_after_commit(db)
+    return {"actor_id": actor_id, "grace_seconds": new_grace,
+            "binding_version": team.supervisor_binding_version + 1}
+
+
+async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
+                          grace_seconds: int | None, set_grace: bool, now: datetime | None = None,
+                          expected_binding_version: int | None = None,
+                          expected_team_context_key: str | None = None,
+                          recording_actor: dict | None = None) -> dict:
+    """Commit an operator-selected binding, then observe its current status."""
+    from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+    from app.services.team_directors_service import serialize_policy_write
+
+    current = utc_datetime(now or datetime.now(timezone.utc))
+    try:
+        # Manual bindings and factory sync share this lock even when sign-in is off.
+        await serialize_policy_write(db)
+        if actor_id is None:
+            await lock_registered_actor(db)
+        await apply_binding(db, preset_id, actor_id=actor_id, grace_seconds=grace_seconds,
+            set_grace=set_grace, recording_actor=recording_actor, expected_binding_version=expected_binding_version,
+            expected_team_context_key=expected_team_context_key, now=current)
+        if actor_id is None:
+            await sync_factory_supervisor(db, recording_actor=recording_actor or audit.derive_actor(actor_kind="operator"))
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+    return await observe_supervisor(db, preset_id, now=current)
 
 
 async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
                              note: str | None = None, *, now: datetime | None = None,
-                             managed: tuple[str, str] | None = None) -> dict:
+                             managed: tuple[str, str] | None = None,
+                             via: str = "token") -> dict:
     """Accept a promise only from the currently bound external actor."""
+    from app.services.operations_health_service import operations_health_service, resolve_uncovered_notices
+    from app.services.supervisor_ownership import lock_owned_actor, owned_actor_allows_team
+
     current = utc_datetime(now or datetime.now(timezone.utc))
     promise = validate_promise(next_check_at, now=current)
     team = await _team(db, preset_id)
-    if team is None or team.supervisor_actor_id != actor.id:
+    if (team is None or team.supervisor_actor_id != actor.id
+            or not await owned_actor_allows_team(db, actor.id, preset_id)):
         raise PermissionError("supervisor_actor_not_bound")
     await observe_supervisor(db, preset_id, now=current)
+    await lock_owned_actor(db, actor.id)
     team = await _team(db, preset_id)
-    if team is None or team.supervisor_actor_id != actor.id:
+    if (team is None or team.supervisor_actor_id != actor.id
+            or not await owned_actor_allows_team(db, actor.id, preset_id)):
         raise PermissionError("supervisor_actor_not_bound")
     previous_status = team.supervisor_observed_status
     guards = list(_current_binding(team))
@@ -239,12 +279,15 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
         guards.append(report_authority(*managed, preset_id).scalar_subquery() == actor.id)
     result = await db.execute(update(AgentTeamPreset).where(*guards)
         .values(supervisor_checked_at=current.replace(tzinfo=None),
-                supervisor_last_run_id=managed[0] if managed else None,
+                supervisor_last_run_id=managed[0] if managed else None, supervisor_checkin_via=via,
                 supervisor_next_check_at=promise.replace(tzinfo=None), supervisor_note=clean_note(note),
                 supervisor_observed_status="healthy").execution_options(synchronize_session=False))
     if result.rowcount != 1:
         await db.rollback()
         raise PermissionError("supervisor_actor_not_bound")
+    await resolve_uncovered_notices(db, preset_id, now=current.replace(tzinfo=None))
+    if via == "token":
+        await operations_health_service.stage_supervisor_overlap(db, actor_id=actor.id, now=current.replace(tzinfo=None))
     if managed is not None:
         from app.models.database import SupervisorRunEvent
         db.add(SupervisorRunEvent(run_id=managed[0], event="report_authorized"))
@@ -374,7 +417,8 @@ def _is_operations_finding_notice(root) -> bool:
         and payload["notice"] == "operations_finding"
         and all(type(payload[key]) is int and payload[key] > 0 for key in ("finding_id", "supervisor_actor_id"))
         and payload["kind"] in {
-            "verifying_after_merge", "item_skipped", "admission_missing", "poll_rolled_back"}
+            "verifying_after_merge", "item_skipped", "admission_missing", "poll_rolled_back",
+            "workspace_provision_failed"}
         and all(isinstance(payload[key], str) and bool(payload[key]) for key in ("subject", "detail")))
 
 
@@ -453,18 +497,24 @@ def is_supervisor_message(root) -> bool:
 
 async def require_supervisor_thread(db, actor, root) -> None:
     """A direct supervisor thread belongs only to its current bound actor."""
+    from app.services.supervisor_ownership import owned_actor_allows_team
+
     if not is_supervisor_message(root):
         raise PermissionError("supervisor_actor_not_bound")
     team = await db.scalar(select(AgentTeamPreset.id).where(
         AgentTeamPreset.id == root.audience_id, AgentTeamPreset.supervisor_actor_id == actor.id))
-    if team is None or root.payload.get("supervisor_actor_id") != actor.id:
+    if (team is None or root.payload.get("supervisor_actor_id") != actor.id
+            or not await owned_actor_allows_team(db, actor.id, team)):
         raise PermissionError("supervisor_actor_not_bound")
 
 
 async def supervisor_inbox(db, actor, *, limit: int = 50):
     """Return bounded direct messages for teams the actor currently supervises."""
-    teams = list((await db.scalars(select(AgentTeamPreset.id)
-        .where(AgentTeamPreset.supervisor_actor_id == actor.id))).all())
+    from app.services.supervisor_ownership import teams_acting
+
+    teams = await teams_acting(db, actor.id)
+    if teams is None:
+        teams = set(await db.scalars(select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor.id)))
     if not teams:
         raise PermissionError("supervisor_actor_not_bound")
     roots = (await db.scalars(select(MailMessage).where(

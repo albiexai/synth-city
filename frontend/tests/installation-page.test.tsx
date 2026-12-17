@@ -71,10 +71,10 @@ const checks = (over: Partial<InstallationChecks> = {}): InstallationChecks => (
 });
 const SETTINGS: InstallationSettings = {
   dotenv: "ok", invalid_fields: [], restart_needed: 2, rows: [
-    { name: "operator_token", secret: true, value: null, is_set: true, source: "dotenv", restart_needed: true, pending_value: null, pending_change: true },
-    { name: "github_token", secret: true, value: null, is_set: false, source: "default", restart_needed: false, pending_value: null, pending_change: false },
-    { name: "port", secret: false, value: "8000", source: "dotenv", is_set: true, restart_needed: true, pending_value: "9001", pending_change: false },
-    { name: "host", secret: false, value: "127.0.0.1", source: "default", is_set: true, restart_needed: false, pending_value: null, pending_change: false },
+    { name: "operator_token", env_name: "OPERATOR_TOKEN", env_line: "OPERATOR_TOKEN=", secret: true, value: null, is_set: true, source: "dotenv", restart_needed: true, pending_value: null, pending_change: true },
+    { name: "github_token", env_name: "GITHUB_TOKEN", env_line: "GITHUB_TOKEN=", secret: true, value: null, is_set: false, source: "default", restart_needed: false, pending_value: null, pending_change: false },
+    { name: "port", env_name: "PORT", env_line: "PORT=8000", secret: false, value: "8000", source: "dotenv", is_set: true, restart_needed: true, pending_value: "9001", pending_change: false },
+    { name: "host", env_name: "HOST", env_line: "HOST=127.0.0.1", secret: false, value: "127.0.0.1", source: "default", is_set: true, restart_needed: false, pending_value: null, pending_change: false },
   ],
 };
 
@@ -82,6 +82,7 @@ type Read = {
   checks?: InstallationChecks; settings?: InstallationSettings; status?: number; readStatus?: number;
   previewStatus?: number; runStatus?: number; needKey?: { detail: string; status: number };
   auth?: Record<string, Response | (() => Response)>;
+  phone?: unknown; phoneStatus?: number; // #2129: the Connect a phone read
 };
 const DESCRIPTION = "Refresh the installation checks and update their cached results.";
 function open(read: Read, path = "/installation") {
@@ -110,6 +111,7 @@ function open(read: Read, path = "/installation") {
     if (read.readStatus) return jsonResponse({ detail: read.readStatus === 401 ? "operator_token_required" : "installation_checks_unknown" }, read.readStatus);
     if (route === "installation/checks") return jsonResponse(read.checks ?? checks());
     if (route === "installation/settings") return jsonResponse(read.settings ?? SETTINGS);
+    if (route === "installation/connect-phone") return jsonResponse(read.phone ?? { available: false }, read.phoneStatus ?? 200);
     return jsonResponse({}, options ? 404 : 404);
   });
   function Gate() { useSessionGate(); return null; }
@@ -193,6 +195,43 @@ describe("the Installation checks", () => { // invariant
 });
 
 describe("Settings in force", () => { // invariant
+  const fakeSecret = "synthetic-copy-test-secret";
+  const malformedSecret = {
+    ...SETTINGS.rows[0], value: fakeSecret, pending_value: fakeSecret, env_line: `OPERATOR_TOKEN=${fakeSecret}`,
+  };
+
+  it("copies current and quoted assignments, and omits the secret even on a malformed row", async () => {
+    const quoted = 'RenamedHost="Local # development"';
+    const { clipboard } = open({ settings: { ...SETTINGS, rows: [
+      malformedSecret,
+      SETTINGS.rows[2],
+      { ...SETTINGS.rows[3], env_name: "RenamedHost", value: "Local # development", env_line: quoted },
+    ] } }, "/installation?tab=settings");
+    const table = await screen.findByRole("table", { name: "Settings in force" });
+    expect(within(table).getAllByRole("button", { name: /^Copy \.env line/ })).toHaveLength(3);
+    fireEvent.click(within(table).getByRole("button", { name: "Copy .env line for PORT" }));
+    fireEvent.click(within(table).getByRole("button", { name: "Copy .env line for RenamedHost" }));
+    fireEvent.click(within(table).getByRole("button", { name: "Copy .env line for OPERATOR_TOKEN (secret value omitted)" }));
+    await waitFor(() => expect(clipboard.mock.calls).toEqual([["PORT=8000"], [quoted], ["OPERATOR_TOKEN="]]));
+    expect(table).not.toHaveTextContent(fakeSecret);
+  });
+
+  it.each(["missing", "rejected"])("offers a selected redacted line when clipboard access is %s", async (failure) => {
+    const { clipboard } = open({ settings: { ...SETTINGS, rows: [malformedSecret] } }, "/installation?tab=settings");
+    if (failure === "missing") {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    } else {
+      clipboard.mockRejectedValueOnce(new Error("denied"));
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "Copy .env line for OPERATOR_TOKEN (secret value omitted)" }));
+    const fallback = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "OPERATOR_TOKEN .env line" });
+    expect(fallback).toHaveValue("OPERATOR_TOKEN=");
+    expect(fallback).toHaveFocus();
+    expect(fallback.selectionStart).toBe(0);
+    expect(fallback.selectionEnd).toBe("OPERATOR_TOKEN=".length);
+    expect(fallback).toHaveAttribute("readonly");
+  });
+
   it("shows secrets as set or not set only, notes a restart, and filters by name", async () => {
     open({}, "/installation?tab=settings");
     await screen.findByText("operator_token");
@@ -207,6 +246,71 @@ describe("Settings in force", () => { // invariant
     expect(screen.getByText("port")).toBeInTheDocument();
     expect(screen.queryByText("host")).not.toBeInTheDocument();
     expect(screen.getByText(/Showing 1 of 4 settings/)).toBeInTheDocument();
+  });
+
+  // #2129: the server decides who may see the code and when. The page shows what it is given, and nothing else.
+  describe("Connect a phone", () => {
+    const PAYLOAD = "synth-city://factory?url=https%3A%2F%2Ffactory.invalid&id=7d444840-9dc0-4f2e-8d6a-1b3f5c9e0a11&v=1";
+    const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 2" class="segno"><path stroke="#000" d="M0 .5h1"/></svg>';
+    const phone = { available: true, payload: PAYLOAD, svg: SVG };
+    const asAdminSession = () => Object.assign(auth, { mode: "session", role: "admin", session: true });
+
+    it("shows the code as an image and copies the same text", async () => {
+      asAdminSession();
+      const { clipboard } = open({ phone }, "/installation?tab=settings");
+      const card = await screen.findByRole("region", { name: "Connect a phone" });
+      expect(within(card).getByRole("img")).toHaveAttribute("src", `data:image/svg+xml;utf8,${encodeURIComponent(SVG)}`);
+      expect(within(card).getByLabelText("Connection text")).toHaveValue(PAYLOAD);
+      fireEvent.click(within(card).getByRole("button", { name: "Copy text" }));
+      await waitFor(() => expect(clipboard).toHaveBeenCalledWith(PAYLOAD));
+      expect(card.querySelector('svg[class="segno"], path[stroke="#000"]')).toBeNull(); // the server markup is never put in the page
+    });
+
+    it.each([
+      ["says it is not available", { phone: { available: false } }],
+      ["is refused", { phone: { detail: "admin_required" }, phoneStatus: 403 }],
+      ["fails", { phone: { detail: "failed" }, phoneStatus: 500 }],
+    ] as [string, Read][])("shows nothing when the read %s", async (_name, read) => {
+      asAdminSession();
+      open(read, "/installation?tab=settings");
+      await screen.findByText("operator_token");
+      await settle();
+      expect(screen.queryByRole("region", { name: "Connect a phone" })).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Connection text")).not.toBeInTheDocument();
+    });
+
+    // A read that the browser cannot make with the right credential is refused (401), and the e2e guard fails on it.
+    // So only an admin session asks.
+    it.each([
+      ["sign-in is off", { mode: "signin_off", role: null, session: false }],
+      ["the Director key is the credential", { mode: "emergency_key", role: "admin", session: false }],
+      ["nobody is signed in", { mode: "signed_out", role: null, session: false }],
+      ["the role is not known yet", { mode: "session", role: null, session: true }],
+    ] as [string, Partial<typeof auth>][])("makes no request and shows nothing when %s", async (_name, who) => {
+      Object.assign(auth, who);
+      const { requests } = open({ phone }, "/installation?tab=settings");
+      await screen.findByText("operator_token");
+      await settle();
+      expect(requests.some((request) => request.path === "installation/connect-phone")).toBe(false);
+      expect(screen.queryByRole("region", { name: "Connect a phone" })).not.toBeInTheDocument();
+    });
+
+    it("stays off the Checks tab", async () => {
+      asAdminSession();
+      const { requests } = open({ phone });
+      await screen.findByRole("heading", { name: "Installation" });
+      await settle();
+      expect(screen.queryByRole("region", { name: "Connect a phone" })).not.toBeInTheDocument();
+      expect(requests.some((request) => request.path === "installation/connect-phone")).toBe(false);
+    });
+
+    it("is reached from the Checks tab by a click on Settings in force", async () => {
+      asAdminSession();
+      open({ phone });
+      await screen.findByRole("heading", { name: "Installation" });
+      fireEvent.click(screen.getByRole("tab", { name: "Settings in force" }));
+      expect(await screen.findByRole("region", { name: "Connect a phone" })).toBeInTheDocument();
+    });
   });
 
   it("opens from the tab and keeps Checks as the default", async () => {

@@ -10,7 +10,7 @@ import (
 	"synth.local/client/internal/factory"
 )
 
-func TestBrowserOpensSelectedInspectedAndPinnedIssue(t *testing.T) {
+func TestBrowserOpensSelectedInspectedAndPinnedIssueAndPullRequest(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("uses a POSIX desktop opener fixture")
 	}
@@ -26,7 +26,7 @@ func TestBrowserOpensSelectedInspectedAndPinnedIssue(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, _ := testModel(t, 0)
-	a := factory.Work{ID: 91, IssueNumber: 7, GitHubOwner: "first", GitHubRepo: "notes"}
+	a := factory.Work{ID: 91, IssueNumber: 7, PR: 31, GitHubOwner: "first", GitHubRepo: "notes"}
 	b := factory.Work{ID: 92, IssueNumber: 12, GitHubOwner: "second", GitHubRepo: "review"}
 	sendPage(m, epoch, a, b)
 	const first = "https://github.com/first/notes/issues/7\n"
@@ -46,14 +46,29 @@ func TestBrowserOpensSelectedInspectedAndPinnedIssue(t *testing.T) {
 	m.selected.work = b
 	open()
 	m.key("i", epoch)
-	m.inspect.work = b
 	open()
+	m.key("tab", epoch) // focus Details, then the Issue pane, where c shows the comments
+	m.key("tab", epoch)
 	m.key("c", epoch)
 	open()
 	m.key("esc", epoch)
 	open()
+	// Esc closed the focused Issue pane, which would follow the selection that this test sets by hand.
+	// P opens the pull request only for an item that has one.
+	if cmd := m.key("P", epoch); cmd != nil || !strings.Contains(m.note, "No pull request") {
+		t.Fatalf("P without a pull request: cmd %v, note %q", cmd != nil, m.note)
+	}
+	m.selected.work = a
+	cmd := m.key("P", epoch)
+	if cmd == nil {
+		t.Fatal("no browser action for the pull request")
+	}
+	if msg := cmd(); msg != nil {
+		t.Fatal(msg)
+	}
+	const pull = "https://github.com/first/notes/pull/31\n"
 	got, err := os.ReadFile(log)
-	if err != nil || string(got) != strings.Repeat(first, 4)+second {
+	if err != nil || string(got) != first+strings.Repeat(second, 4)+pull {
 		t.Fatalf("urls: %q, err: %v", got, err)
 	}
 }
@@ -70,8 +85,8 @@ func TestBrowserUnavailableAndInvalidReference(t *testing.T) {
 		}
 		msg := m.key("o", epoch)()
 		m.Update(msg)
-		if !strings.Contains(m.View(), "Browser unavailable: https://github.com/owner/notes/issues/7") {
-			t.Fatal(m.View())
+		if !strings.Contains(m.view(), "Browser unavailable: https://github.com/owner/notes/issues/7") {
+			t.Fatal(m.view())
 		}
 	}
 	m.key("esc", epoch)

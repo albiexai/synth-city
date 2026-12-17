@@ -201,7 +201,7 @@ class NotAllowedNotice extends StatelessWidget {
       'You don’t have permission to view this information.',
       if (refusal.code != null) 'Reason: ${refusal.code}',
     ].join('\n'),
-    action: changeController == null ? null : 'Change controller',
+    action: changeController == null ? null : 'Factories',
     onAction: changeController,
     primaryAction: true,
   );

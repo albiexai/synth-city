@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"synth.local/client/internal/factory"
 )
 
@@ -55,7 +55,7 @@ func (s *issueSearch) typeText(text string) {
 	s.problem = ""
 }
 
-func (m *model) searchKey(key string) tea.Cmd {
+func (m *model) searchKey(key string, now time.Time) tea.Cmd {
 	s := m.search
 	if key == "esc" {
 		m.closeSearch()
@@ -68,7 +68,7 @@ func (m *model) searchKey(key string) tea.Cmd {
 	case "enter":
 		if len(s.matches) > 0 {
 			w := s.matches[s.row]
-			return m.open(inspection{id: w.ID, sample: sample{work: w, at: s.readAt}})
+			return m.jumpFromPanel(sample{work: w, at: s.readAt}, now)
 		}
 		digits := strings.TrimPrefix(s.input, "#")
 		n, err := strconv.ParseInt(digits, 10, 64)
@@ -140,6 +140,9 @@ func renderSearch(sc screen, p ink) string {
 	scope := sc.TeamLabel
 	if scope == "" {
 		scope = "All teams"
+	}
+	if sc.BoardScope != "" {
+		scope += " · " + sc.BoardScope
 	}
 	if sc.Category != "" && sc.Category != "all" {
 		scope += " · " + sc.Category

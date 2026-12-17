@@ -1,15 +1,16 @@
 """#1242: the campaign record across a team's repositories (design §2).
 
 A campaign belongs to one team lifetime and selects issues with ``label:<name>`` or ``milestone:<title>`` in every
-repository the team watches: a label by name, a milestone by title, since GitHub milestones are per repository.
+repository the team watches, optionally excluding issues that carry one label.
 Membership is read live from GitHub; #1219's deferrals and supersessions since the start take an issue out of it, with
 their reason. A repository that can't be read leaves the membership incomplete, never empty. The Director can adjust
-the start (#1243). Finishing (#1261) and creation on upgrade (#1243, ``campaign_upgrade_service``) live elsewhere.
+the start or correct the selector. Finishing and creation on upgrade live elsewhere.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import re
 
 import httpx
 from sqlalchemy import and_, func, select, update
@@ -27,7 +28,7 @@ from app.services import factory_audit_service as audit
 from app.services.github_client import GithubClientResponseError
 
 OPEN_STATUSES = ("active", "finishing")
-_PREFIXES = ("label:", "milestone:")
+_CLAUSE_BOUNDARY = re.compile(r"(?<=\s)(?=-(?:label|milestone)(?:[:\s]|$))")
 
 
 class CampaignError(ValueError):
@@ -42,6 +43,18 @@ class CampaignMember:
     issue_number: int
     title: str
     state: str
+
+
+@dataclass(frozen=True)
+class CampaignIssueDetails:
+    labels: tuple[str, ...] = ()
+    milestone: str | None = None
+
+
+def milestone_title(issue: dict) -> str | None:
+    milestone = issue.get("milestone")
+    title = milestone.get("title") if isinstance(milestone, dict) else None
+    return title if isinstance(title, str) else None
 
 
 @dataclass(frozen=True)
@@ -71,18 +84,37 @@ class CampaignMembership:
     unavailable: str | None = None
     state_reasons: dict[tuple[str, int], str] = field(default_factory=dict)
     departures_matching_selector: dict[tuple[str, int], CampaignMember] = field(default_factory=dict)
+    issue_details: dict[tuple[str, int], CampaignIssueDetails] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
         return self.unavailable is None and all(repository.complete for repository in self.repositories)
 
 
-def parse_selector(selector: str) -> tuple[str, str]:
-    """The selector's kind and value; refuses anything but a non-empty ``label:`` or ``milestone:``."""
-    for prefix in _PREFIXES:
-        if isinstance(selector, str) and selector.startswith(prefix) and selector[len(prefix):].strip():
-            return prefix[:-1], selector[len(prefix):]
-    raise CampaignError("campaign_selector_invalid")
+@dataclass(frozen=True)
+class CampaignSelector:
+    kind: str
+    value: str
+    excluded_label: str | None = None
+
+    def excludes(self, labels: list[dict]) -> bool:
+        return self.excluded_label is not None and any(label["name"] == self.excluded_label for label in labels)
+
+
+def parse_selector(selector: str) -> CampaignSelector:
+    """Parse a base selector and at most one label exclusion."""
+    if not isinstance(selector, str):
+        raise CampaignError("campaign_selector_invalid")
+    base, *clauses = _CLAUSE_BOUNDARY.split(selector, maxsplit=2)
+    kind, _, value = (base.rstrip() if clauses else base).partition(":")
+    if kind not in {"label", "milestone"} or not value.strip() or len(clauses) > 1:
+        raise CampaignError("campaign_selector_invalid")
+    if not clauses:
+        return CampaignSelector(kind, value)
+    prefix, _, excluded_label = clauses[0].partition(":")
+    if prefix != "-label" or not excluded_label.strip():
+        raise CampaignError("campaign_selector_invalid")
+    return CampaignSelector(kind, value, excluded_label)
 
 
 async def current(db, preset_id: int) -> Campaign | None:
@@ -265,11 +297,46 @@ async def adjust_start(db, preset_id: int, *, started_at: datetime, expected_sta
     return campaign
 
 
+async def adjust_selector(
+    db, campaign_id: int, *, selector: str, expected_selector: str, actor: dict,
+) -> Campaign:
+    """Correct an active campaign and audit the change in the same transaction."""
+    parse_selector(selector)
+    lifetime = select(FactoryContextKey.context_key).where(
+        FactoryContextKey.key_kind == "team", FactoryContextKey.numeric_id == Campaign.preset_id,
+        FactoryContextKey.retired_at.is_(None),
+    ).correlate(Campaign).scalar_subquery()
+    result = await db.execute(update(Campaign).where(
+        Campaign.id == campaign_id, Campaign.team_context_key == lifetime, Campaign.status == "active",
+        Campaign.selector == expected_selector,
+    ).values(selector=selector).returning(Campaign).execution_options(populate_existing=True))
+    campaign = result.scalar_one_or_none()
+    if campaign is None:
+        current_row = await db.scalar(select(Campaign).where(
+            Campaign.id == campaign_id, Campaign.team_context_key == lifetime,
+        ).execution_options(populate_existing=True))
+        if current_row is None:
+            raise CampaignError("campaign_not_found")
+        if current_row.status != "active":
+            raise CampaignError("campaign_not_active")
+        raise CampaignError("campaign_selector_changed")
+    if selector != expected_selector:
+        await audit.record_event(
+            db, event_kind="campaign_selector_adjusted", source="campaign_record_service.adjust_selector",
+            occurred_at=datetime.now(UTC), actor=actor, team_preset_id=campaign.preset_id,
+            team_context_key=campaign.team_context_key, action_outcome="applied",
+            sanitized_reason=f"campaign selector changed from {expected_selector!r} to {selector!r}",
+            correlation_id=f"campaign:{campaign_id}",
+        )
+    await db.commit()
+    return campaign
+
+
 async def members(db, campaign: Campaign, client) -> CampaignMembership:
     """The campaign's members in every repository its team watches, and the issues that left it."""
     from app.services.agent_team_campaign_service import _parent
 
-    kind, value = parse_selector(campaign.selector)
+    selector = parse_selector(campaign.selector)
     membership = CampaignMembership(departures=await departures(db, campaign))
     # Only the campaign's own team lifetime: a preset id reused by a new team never lends it its repositories. The
     # lifetime and its scopes come from one statement, one snapshot (V1 review 6073257579): a replacement landing
@@ -290,10 +357,10 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
         parent = _parent(parent_url)
         parent_number = parent[2] if parent and f"{parent[0]}/{parent[1]}".lower() == normalized_repo else None
         try:
-            if kind == "label":
-                issues = await client.list_label_issues(scope.repo_owner, scope.repo_name, value)
+            if selector.kind == "label":
+                issues = await client.list_label_issues(scope.repo_owner, scope.repo_name, selector.value)
             else:
-                issues, reason = await _milestone_issues(client, scope.repo_owner, scope.repo_name, value)
+                issues, reason = await _milestone_issues(client, scope.repo_owner, scope.repo_name, selector.value)
                 if reason is not None:
                     membership.repositories.append(RepositoryCoverage(repo, False, reason))
                     continue
@@ -304,13 +371,16 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
         for issue in sorted(issues, key=lambda issue: issue["number"]):
             number = issue["number"]
             key = (normalized_repo, number)
-            if "pull_request" in issue or number == parent_number:
+            labels = issue.get("labels", [])
+            if "pull_request" in issue or number == parent_number or selector.excludes(labels):
                 continue
             member = CampaignMember(repo, number, issue["title"], issue["state"])
             if key in departed:
                 membership.departures_matching_selector[key] = member
             else:
                 membership.members.append(member)
+                membership.issue_details[key] = CampaignIssueDetails(
+                    tuple(sorted({label["name"] for label in labels})), milestone_title(issue))
             if isinstance(reason := issue.get("state_reason"), str):
                 membership.state_reasons.setdefault(key, reason)
     return membership

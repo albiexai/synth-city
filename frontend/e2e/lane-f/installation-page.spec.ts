@@ -25,8 +25,8 @@ const checks = () => ({
 })
 const settings = () => ({
   dotenv: 'ok', restart_needed: 1, rows: [
-    { name: 'operator_token', secret: true, value: null, is_set: true, source: 'dotenv', restart_needed: false, pending_value: null, pending_change: false },
-    { name: 'installation_check_interval_seconds', secret: false, value: '600', is_set: true, source: 'default', restart_needed: true, pending_value: '1200', pending_change: false },
+    { name: 'operator_token', env_name: 'OPERATOR_TOKEN', env_line: 'OPERATOR_TOKEN=', secret: true, value: null, is_set: true, source: 'dotenv', restart_needed: false, pending_value: null, pending_change: false },
+    { name: 'installation_check_interval_seconds', env_name: 'INSTALLATION_CHECK_INTERVAL_SECONDS', env_line: 'INSTALLATION_CHECK_INTERVAL_SECONDS=600', secret: false, value: '600', is_set: true, source: 'default', restart_needed: true, pending_value: '1200', pending_change: false },
   ],
 })
 
@@ -52,15 +52,38 @@ for (const theme of ['light', 'dark'] as Theme[]) {
     expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
   })
 
-  test(`@active the Settings in force tab fits 390 px and meets AA contrast in the ${theme} theme`, async ({ page }) => {
+  test(`@active Settings in force copies with keyboard access at desktop and 390 px in the ${theme} theme`, async ({ page, context }) => {
     await useTheme(page, theme)
     await serve(page)
-    await page.goto('/installation?tab=settings')
-    await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
-    await expect(page.getByText('Restart needed: backend/.env now says 1200')).toBeVisible()
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto('/installation?tab=settings')
+      await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+      await expect(page.getByText('Restart needed: backend/.env now says 1200')).toBeVisible()
+
+      const secret = page.getByRole('button', { name: 'Copy .env line for OPERATOR_TOKEN (secret value omitted)' })
+      await page.getByLabel('Filter').focus()
+      await page.keyboard.press('Tab')
+      await expect(secret).toBeFocused()
+      await page.keyboard.press('Enter')
+      await expect(page.getByText('Copied the .env line.')).toBeVisible()
+      await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('OPERATOR_TOKEN=')
+
+      const interval = page.getByRole('button', { name: 'Copy .env line for INSTALLATION_CHECK_INTERVAL_SECONDS' })
+      await interval.click()
+      await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('INSTALLATION_CHECK_INTERVAL_SECONDS=600')
+      await expectNoSidewaysScroll(page)
+      const failures = await contrastFailures(page.locator('main'))
+      expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
+    }
+
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }))
+    await page.getByRole('button', { name: 'Copy .env line for INSTALLATION_CHECK_INTERVAL_SECONDS' }).click()
+    const fallback = page.getByRole('textbox', { name: 'INSTALLATION_CHECK_INTERVAL_SECONDS .env line' })
+    await expect(fallback).toHaveValue('INSTALLATION_CHECK_INTERVAL_SECONDS=600')
+    await expect(fallback).toBeFocused()
     await expectNoSidewaysScroll(page)
-    const failures = await contrastFailures(page.locator('main'))
-    expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
   })
 }
 
@@ -247,4 +270,43 @@ test('@active a signed-in member sees that only admins can view the installation
   await expect(page.getByRole('status').filter({ hasText: 'Only admins can view the installation.' })).toBeVisible()
   await expect(page.getByRole('tablist', { name: 'Installation sections' })).toHaveCount(0)
   expect(reads).toEqual([])
+})
+
+// #2129: the Connect a phone card. Only an admin session asks for the code, because the browser sends no Director key on
+// that read. Sign-in off (the instance here has a key) must ask for nothing, or the guard fails on a 401.
+const PHONE = {
+  available: true,
+  payload: 'synth-city://factory?url=https%3A%2F%2Fmy-machine.tail1234.ts.net&id=7d444840-9dc0-4f2e-8d6a-1b3f5c9e0a11&v=1',
+  svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8" class="segno"><path stroke="#000" d="M1 1.5h6m-6 1h1m4 0h1m-6 1h1m4 0h1m-6 1h6"/></svg>',
+}
+
+for (const theme of ['light', 'dark'] as Theme[]) {
+  test(`@active an admin session sees the Connect a phone card on the Settings in force tab at 390 px in the ${theme} theme`, async ({ page }) => {
+    await useTheme(page, theme)
+    await signIn(page, 'admin')
+    await serve(page)
+    await page.route('**/api/v1/installation/connect-phone', route => route.fulfill({ json: PHONE }))
+    await page.goto('/installation?tab=settings')
+    const card = page.getByRole('region', { name: 'Connect a phone' })
+    await expect(card).toBeVisible()
+    await expect(card.getByLabel('Connection text')).toHaveValue(PHONE.payload)
+    await expect.poll(() => card.getByRole('img').evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true)
+    await expect(card.getByLabel('Connection text').evaluate((text: HTMLTextAreaElement) => text.scrollHeight <= text.clientHeight)).resolves.toBe(true)
+    await expectNoSidewaysScroll(page)
+    const failures = await contrastFailures(card)
+    expect(failures.map(f => `"${f.text}" ${f.ratio}:1`)).toEqual([])
+  })
+}
+
+test('@active the Settings in force tab asks for no code with sign-in off, also after a click from the Checks tab', async ({ page }) => {
+  const asked: string[] = []
+  page.on('request', request => { if (request.url().includes('/installation/connect-phone')) asked.push(request.url()) })
+  await serve(page)
+  await page.goto('/installation?tab=settings')
+  await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Connect a phone' })).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Checks' }).click()
+  await page.getByRole('tab', { name: 'Settings in force' }).click()
+  await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+  expect(asked).toEqual([])
 })

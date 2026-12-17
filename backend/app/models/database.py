@@ -1,5 +1,6 @@
 """SQLAlchemy database models."""
 from datetime import datetime
+from uuid import UUID
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     Index,
     Text,
     UniqueConstraint,
+    Uuid,
     event,
     false,
     func,
@@ -184,6 +186,8 @@ class AgentTeamPreset(Base):
     supervisor_actor_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("mail_external_actors.id", ondelete="SET NULL"), nullable=True
     )
+    supervisor_binding_source: Mapped[str | None] = mapped_column(String, nullable=True)
+    supervisor_checkin_via: Mapped[str] = mapped_column(String, default="token", server_default="token", nullable=False)
     supervisor_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_next_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_note: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -466,6 +470,7 @@ class GithubWorkItem(Base):
     dispatch_head_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     dispatch_base_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     escalation_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    recovery_escalated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status_note: Mapped[str | None] = mapped_column(String, nullable=True)
     initial_paths_readiness: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     checks_unavailable_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -877,12 +882,15 @@ class AgentPaneBinding(Base):
 
 
 class BridgeSessionAttachment(Base):
-    """Image attachment uploaded for an Agent Bridge tmux session."""
+    """Image attachment uploaded for an Agent Bridge or managed Supervisor session."""
 
     __tablename__ = "bridge_session_attachments"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     target: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    supervisor_session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("supervisor_sessions.id"), index=True, nullable=True,
+    )
     session_name: Mapped[str | None] = mapped_column(String, nullable=True)
     provider: Mapped[str | None] = mapped_column(String, nullable=True)
     original_filename: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1010,6 +1018,31 @@ class MailExternalActor(Base):
     was_bound_as_supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     browser_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
     browser_admission: Mapped[int | None] = mapped_column(Integer)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("factory_users.id", ondelete="SET NULL"), index=True,
+    )
+
+
+class FactorySupervisorBinding(Base):
+    """The factory-wide Supervisor registration."""
+
+    __tablename__ = "factory_supervisor_binding"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_factory_supervisor_singleton"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    actor_id: Mapped[int | None] = mapped_column(ForeignKey("mail_external_actors.id", ondelete="SET NULL"))
+    binding_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    bound_at: Mapped[datetime | None] = mapped_column(DateTime)
+    bound_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
+
+
+class FactoryInstance(Base):
+    """Persist the UUID used to recognize this factory across controller restarts."""
+
+    __tablename__ = "factory_instance"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    instance_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
 
 
 class FactoryUser(Base):
@@ -1043,12 +1076,15 @@ Index(
 )
 
 
+USER_SESSION_CLIENT_CHECK = "client IN ('browser', 'device', 'mobile')"
+
+
 class UserSession(Base):
     """A revocable user credential stored by token digest."""
 
     __tablename__ = "user_sessions"
     __table_args__ = (
-        CheckConstraint("client IN ('browser', 'device')", name="ck_user_sessions_client"),
+        CheckConstraint(USER_SESSION_CLIENT_CHECK, name="ck_user_sessions_client"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -1112,6 +1148,66 @@ class InstallationAcknowledgement(Base):
         ForeignKey("factory_users.id", ondelete="SET NULL"), nullable=True,
     )
     acknowledged_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class SupervisorSession(Base):
+    """Controller record for a managed Supervisor's own tmux session."""
+
+    __tablename__ = "supervisor_sessions"
+    __table_args__ = (
+        Index(
+            "uix_supervisor_session_active_actor", "actor_id", unique=True,
+            sqlite_where=text("ended_at IS NULL"), postgresql_where=text("ended_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_id: Mapped[int] = mapped_column(ForeignKey("mail_external_actors.id"))
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id"), index=True)
+    preset_id: Mapped[int] = mapped_column(ForeignKey("agent_team_presets.id"))
+    scope_id: Mapped[int] = mapped_column(ForeignKey("team_github_scopes.id"))
+    provider: Mapped[str] = mapped_column(String)
+    model: Mapped[str | None] = mapped_column(String)
+    effort: Mapped[str | None] = mapped_column(String)
+    state: Mapped[str] = mapped_column(String, default="starting")
+    tmux_session: Mapped[str | None] = mapped_column(String)
+    pane_id: Mapped[str | None] = mapped_column(String)
+    pane_pid: Mapped[int | None] = mapped_column(Integer)
+    pane_proc_start: Mapped[str | None] = mapped_column(String)
+    boot_id: Mapped[str | None] = mapped_column(String)
+    checkout_path: Mapped[str | None] = mapped_column(String)
+    harness_session_id: Mapped[str | None] = mapped_column(String)
+    launch_mode: Mapped[str] = mapped_column(String, default="plain")
+    waiting_input_reason: Mapped[str | None] = mapped_column(String)
+    waiting_input_since: Mapped[datetime | None] = mapped_column(DateTime)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime)
+    end_reason: Mapped[str | None] = mapped_column(String)
+
+
+class SupervisorWriterReservation(Base):
+    """Who may type into a Supervisor's pane right now. One live row per session; never a token or console text."""
+
+    __tablename__ = "supervisor_writer_reservations"
+    __table_args__ = (
+        Index(
+            "uix_supervisor_writer_live", "supervisor_session_id", unique=True,
+            sqlite_where=text("released_at IS NULL"), postgresql_where=text("released_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    supervisor_session_id: Mapped[int] = mapped_column(ForeignKey("supervisor_sessions.id"), index=True)
+    holder_kind: Mapped[str] = mapped_column(String)
+    # A connection or request id chosen by the controller.
+    holder_ref: Mapped[str] = mapped_column(String)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id"))
+    acquired_at: Mapped[datetime] = mapped_column(DateTime)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime)
+    release_reason: Mapped[str | None] = mapped_column(String)
 
 
 class ManagedSupervisorRun(Base):
@@ -1428,7 +1524,7 @@ class GithubRevisionReview(GithubReviewCauseColumns, Base):
 class GithubHeadReview(GithubReviewCauseColumns, Base):
     """Authenticated reviewer verdict bound to one PR head; the auto-merge gate reads it.
 
-    It grants no source authority. A newer fact for the same work item, nonce, PR and head supersedes older ones.
+    A newer fact supersedes older ones of the same kind for that work item, nonce, PR and head.
     """
 
     __tablename__ = "github_head_reviews"
@@ -1439,6 +1535,7 @@ class GithubHeadReview(GithubReviewCauseColumns, Base):
     head_sha: Mapped[str] = mapped_column(String, nullable=False)
     scope_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     reviewer_member_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    review_kind: Mapped[str] = mapped_column(String, default="general", server_default="general", nullable=False)
     verdict: Mapped[str] = mapped_column(String, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_url: Mapped[str] = mapped_column(String, nullable=False)
@@ -1557,6 +1654,7 @@ class CampaignDesignFinding(Base):
     detail: Mapped[str] = mapped_column(Text)
     marker: Mapped[str] = mapped_column(String, unique=True)
     publication: Mapped[str] = mapped_column(String, default="pending")
+    publication_destination: Mapped[dict | None] = mapped_column(JSON)
     followup_issue_number: Mapped[int | None] = mapped_column(Integer)
     followup_issue_url: Mapped[str | None] = mapped_column(String)
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -1825,5 +1923,6 @@ class OperationsFinding(Base):
             "subject",
             unique=True,
             sqlite_where=text("status = 'open'"),
+            postgresql_where=text("status = 'open'"),
         ),
     )

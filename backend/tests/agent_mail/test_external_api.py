@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -150,6 +151,11 @@ async def _mail_write_counts(db):
 def _assert_scoped_send_refused(response):
     assert response.status_code == 403
     assert response.json() == {"detail": "supervisor_actor_not_bound"}
+
+
+def _assert_thread_not_found(response):
+    assert response.status_code == 404
+    assert response.json() == {"detail": "thread_not_found"}
 
 
 def _assert_browser_send_refused(response):
@@ -512,7 +518,7 @@ async def test_supervisor_tool_direct_and_thread_sends_follow_bindings(client, d
     unresolved_reply = {"body_markdown": "Unresolved reply"}
     before = await _mail_write_counts(db)
     wake_count = len(wake_calls)
-    _assert_scoped_send_refused(await client.post(unresolved_reply_path, headers=world.headers, json=unresolved_reply))
+    _assert_thread_not_found(await client.post(unresolved_reply_path, headers=world.headers, json=unresolved_reply))
     assert await _mail_write_counts(db) == before
     assert len(wake_calls) == wake_count
 
@@ -520,7 +526,7 @@ async def test_supervisor_tool_direct_and_thread_sends_follow_bindings(client, d
     before = await _mail_write_counts(db)
     wake_count = len(wake_calls)
     _assert_scoped_send_refused(await client.post(reply_path, headers=world.headers, json={"body_markdown": "Removed"}))
-    _assert_scoped_send_refused(await client.post(unresolved_reply_path, headers=world.headers, json=unresolved_reply))
+    _assert_thread_not_found(await client.post(unresolved_reply_path, headers=world.headers, json=unresolved_reply))
     _assert_scoped_send_refused(await client.post(f"{external}/messages", headers=world.headers, json={
         "recipient_member_id": first, "body_markdown": "Removed",
     }))
@@ -533,13 +539,11 @@ async def test_supervisor_tool_direct_and_thread_sends_follow_bindings(client, d
         "recipient_member_id": second, "body_markdown": "Legacy browser",
     })
     legacy = await client.post(unresolved_reply_path, headers=_auth(tab), json=unresolved_reply)
+    _assert_thread_not_found(legacy)
     if world.signin:
         _assert_browser_send_refused(tab_send)
-        _assert_browser_send_refused(legacy)
     else:
         assert tab_send.status_code == 200
-        assert legacy.status_code == 400
-        assert legacy.json() == {"detail": "Message 100000 not found"}
 
 
 @pytest.mark.asyncio
@@ -829,7 +833,7 @@ async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(clie
     thread = f"/api/v1/external/agent-mail/threads/{thread_id}"
     assert (await client.get(thread, headers=_auth(rotated))).status_code == 200
     assert (await client.get(thread, headers=_auth(first_token))).status_code == 401
-    _assert_browser_send_refused(await client.post(f"{thread}/replies", headers=_auth(other_token), json={
+    _assert_thread_not_found(await client.post(f"{thread}/replies", headers=_auth(other_token), json={
         "body_markdown": "Different user",
     }))
 
@@ -926,7 +930,7 @@ async def test_removed_browser_actor_stays_retired_after_readmission(client, db,
     assert new_actor["id"] != old_actor["id"]
     assert (await send(new_token)).status_code == 200
     assert (await client.get(f"/api/v1/external/agent-mail/threads/{old_thread_id}",
-                             headers=_auth(new_token))).status_code == 403
+                             headers=_auth(new_token))).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1219,7 +1223,15 @@ async def test_legacy_message_create_cannot_spoof_external_actor(client, db):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_external_actor_cannot_read_other_actor_threads(client, db):
+@pytest.mark.parametrize("route", ["thread", "status", "wait", "replies"])
+@pytest.mark.parametrize("remove_mask", [
+    pytest.param(False, id="uniform-refusal"),
+    pytest.param(True, id="without-mask", marks=[
+        pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="Both thread refusals must match."),
+    ]),
+])
+async def test_external_actor_cannot_read_other_actor_threads(client, db, monkeypatch, route, remove_mask):
     recipient = await _member(db, "repo-beta", "beta")
     token, _ = await _actor_token(client, key="openclaw", name="OpenClaw")
     other_token, _ = await _actor_token(client, key="runner", name="Runner")
@@ -1234,22 +1246,40 @@ async def test_external_actor_cannot_read_other_actor_threads(client, db):
     )
     message_id = created.json()["message"]["id"]
 
-    thread = await client.get(
-        f"/api/v1/external/agent-mail/threads/{message_id}",
-        headers=_auth(other_token),
-    )
-    status = await client.get(
-        f"/api/v1/external/agent-mail/requests/{message_id}/status",
-        headers=_auth(other_token),
-    )
-    wait = await client.get(
-        f"/api/v1/external/agent-mail/requests/{message_id}/wait?timeout_seconds=0",
-        headers=_auth(other_token),
-    )
+    if remove_mask:
+        # Restore the previous HTTP responses after the real lookup and ownership check.
+        read = external_agent_mail_service.thread
 
-    assert thread.status_code == 403
-    assert status.status_code == 403
-    assert wait.status_code == 403
+        async def unmasked(*args, **kwargs):
+            try:
+                return await read(*args, **kwargs)
+            except PermissionError as exc:
+                detail = "supervisor_actor_not_bound" if route == "replies" else str(exc)
+                raise HTTPException(status_code=403, detail=detail) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400 if route == "replies" else 404, detail=str(exc)) from exc
+
+        monkeypatch.setattr(external_agent_mail_service, "thread", unmasked)
+
+    async def lookup(target):
+        base = "/api/v1/external/agent-mail"
+        headers = _auth(other_token)
+        if route == "replies":
+            return await client.post(f"{base}/threads/{target}/replies", headers=headers,
+                                     json={"body_markdown": "Reply"})
+        if route == "thread":
+            return await client.get(f"{base}/threads/{target}", headers=headers)
+        params = {"timeout_seconds": 0} if route == "wait" else {}
+        return await client.get(f"{base}/requests/{target}/{route}", headers=headers, params=params)
+
+    thread = await lookup(message_id)
+    missing = await lookup(message_id + 1)
+    previous = (403, 400) if route == "replies" else (403, 404)
+    if remove_mask and (thread.status_code, missing.status_code) != previous:
+        pytest.fail("The probe did not restore the previous thread refusals.")
+    assert thread.status_code == missing.status_code == 404
+    assert thread.content == missing.content
+    _assert_thread_not_found(thread)
 
 
 @pytest.mark.asyncio
@@ -1541,6 +1571,25 @@ async def test_external_message_rate_limit_returns_429(client, db, monkeypatch):
     assert second.json()["detail"]["code"] == "external_agent_mail_rate_limited"
     assert int(second.headers["retry-after"]) >= 1
 
+    # A successful lookup still permits the original validation and rate limit responses.
+    base = "/api/v1/external/agent-mail"
+    message_id = first.json()["message"]["id"]
+    for action in ("status", "wait"):
+        response = await client.get(f"{base}/requests/{message_id}/{action}", headers=_auth(token))
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Message is not a request"}
+
+    replies = f"{base}/threads/{message_id}/replies"
+    malformed = await client.post(replies, headers=_auth(token), json={})
+    assert malformed.status_code == 422
+    invalid = await client.post(replies, headers=_auth(token), json={"body_markdown": "Reply", "audience_id": "1"})
+    assert invalid.status_code == 400
+    assert invalid.json() == {"detail": "audience_fields_only_allowed_for_broadcasts"}
+    limited = await client.post(replies, headers=_auth(token), json={"body_markdown": "Reply"})
+    assert limited.status_code == 429
+    assert limited.json()["detail"]["code"] == "external_agent_mail_rate_limited"
+    assert int(limited.headers["retry-after"]) >= 1
+
 
 # --- #752: external actors and canonical thread roots ----------------------------------------
 
@@ -1568,7 +1617,7 @@ async def test_external_actor_cannot_reach_a_foreign_thread_through_a_nested_id(
         refused = await client.post(
             f"/api/v1/external/agent-mail/threads/{target}/replies", headers=_auth(other_token),
             json={"body_markdown": "Not mine."})
-        assert refused.status_code in {403, 404}, (target, refused.status_code, refused.text)
+        _assert_thread_not_found(refused)
     after = (await client.get(f"/api/v1/external/agent-mail/threads/{root_id}",
                               headers=_auth(owner_token))).json()["replies"]
     assert [item["id"] for item in after] == [item["id"] for item in before]

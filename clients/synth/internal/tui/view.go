@@ -1,11 +1,13 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
@@ -45,8 +47,14 @@ func plain(text string) string { return strings.TrimSpace(factory.Plain(text)) }
 
 func workID(id int64) string { return "#" + strconv.FormatInt(id, 10) }
 
+// section is the second heading level: a part of a screen.
 func section(p ink, label string, width int) string {
-	return panelHeading(p, heading, label, width)
+	return panelHeading(p, sectionStyle, label, width)
+}
+
+// screenTitle is the first heading level: the name of a whole screen, ruled to its width.
+func screenTitle(p ink, label string, width int) string {
+	return panelHeading(p, titleStyle, label, width)
 }
 
 func panelHeading(p ink, style lipgloss.Style, label string, width int) string {
@@ -76,9 +84,9 @@ func frameRails(height, available int) bool {
 // The header and feed reserve their rows before allocating the panes. A new
 // feed entry never moves the row the operator is reading out of view.
 type frame struct {
-	header                  []string
-	body, feed, left, right int
-	rails                   bool
+	header     []string
+	body, feed int
+	rails      bool
 }
 
 func compose(s screen, p ink) frame {
@@ -96,7 +104,7 @@ func compose(s screen, p ink) frame {
 	case strings.HasPrefix(status, "Live"):
 		statusInk = ready
 	}
-	f := frame{right: w}
+	var f frame
 	const brand = "SYNTH CITY"
 	stacked := w < 52 && h >= 5
 	titleWidth := w
@@ -106,6 +114,9 @@ func compose(s screen, p ink) frame {
 	title := p.apply(accent, clip(brand, w))
 	if room := titleWidth - len(brand) - 3; s.Host != "" && room > 0 {
 		title += p.apply(quiet, " · "+clip(s.Host, room))
+		if left := room - ansi.StringWidth(clip(s.Host, room)) - 3; s.Account != "" && left > 0 {
+			title += p.apply(quiet, " · "+clip(s.Account, left))
+		}
 	}
 	if stacked {
 		f.header = append(f.header, title)
@@ -118,15 +129,25 @@ func compose(s screen, p ink) frame {
 	} else {
 		f.header = append(f.header, title)
 	}
-	if s.TeamLabel != "" && !s.Help && h >= 4 {
-		f.header = append(f.header, p.apply(heading, clip("Team: "+plain(s.TeamLabel), w)))
+	if warning := s.Versions.Warning(); warning != "" {
+		lines := wrapText(p, "", warning, w, danger)
+		f.header = append(f.header, lines[:min(len(lines), max(0, h-len(f.header)-2))]...)
 	}
-	if !s.Help && !s.Follow && s.Counts != nil && h >= 7 {
+	if s.SignInNeeded && !s.Help && h-len(f.header) >= 4 {
+		f.header = append(f.header, p.apply(alert, clip(signInNeededText, w)))
+	}
+	if s.TeamLabel != "" && !s.Help && h-len(f.header) >= 3 {
+		f.header = append(f.header, p.apply(heading, clip("Team: "+plain(s.TeamLabel), w)))
+		if s.BoardScope != "" && h-len(f.header) >= 3 {
+			f.header = append(f.header, p.apply(accent, clip(plain(s.BoardScope), w)))
+		}
+	}
+	if !s.Help && !s.Follow && s.Counts != nil && h >= 7 && h-len(f.header) >= 3 {
 		parts := []string{p.apply(heading, strconv.Itoa(s.Total)+" total")}
 		for _, key := range factory.BoardCategories() {
 			if n, ok := s.Counts[key]; ok {
-				part := strconv.Itoa(n) + " " + key
-				style := stateStyle(key)
+				part := strconv.Itoa(n) + " " + categoryLabel(key)
+				style := categoryStyle(key)
 				if n == 0 {
 					style = quiet
 				}
@@ -162,14 +183,11 @@ func compose(s screen, p ink) frame {
 		f.header = append(f.header, frameRule(p, "━", w))
 		remaining -= 2
 	}
-	if remaining >= 8 && !s.Help && !s.FeedHidden {
+	// The panes need the room: the changes strip waits for a terminal of 30 rows.
+	if remaining >= 8 && !s.Help && !s.FeedHidden && (h >= 30 || len(s.Panes.visible()) == 0) {
 		f.feed = min(5, max(2, remaining/4))
 	}
 	f.body = max(0, remaining-f.feed)
-	if w >= 100 && s.Inspect && !s.Follow && !s.Help {
-		f.left = w * 55 / 100
-		f.right = w - f.left - 3 // column gutter and separator
-	}
 	return f
 }
 
@@ -179,6 +197,9 @@ func render(s screen) string {
 	}
 	_, noColor := os.LookupEnv("NO_COLOR")
 	p := ink(!noColor)
+	if s.signIn != nil {
+		return renderSignIn(s, p)
+	}
 	if s.supervisor != nil {
 		return renderSupervisor(s, p)
 	}
@@ -188,8 +209,17 @@ func render(s screen) string {
 	if s.issue != nil {
 		return renderIssue(s, p)
 	}
+	if s.campaignList != nil {
+		return renderCampaignList(s, p)
+	}
+	if s.teams != nil {
+		return renderTeams(s, p)
+	}
 	if s.picker != nil {
 		return renderPicker(s, p)
+	}
+	if s.overview != nil {
+		return renderOverview(s, p)
 	}
 	if s.campaigns != nil {
 		return renderCampaigns(s, p)
@@ -205,23 +235,11 @@ func render(s screen) string {
 	var body []string
 	switch {
 	case s.Help:
-		body = helpRows(s, p)
-	case f.left > 0:
-		list := listRows(s, p, f.left, f.body)
-		detail, _ := detailRows(s, p, f.right, f.body)
-		separator := " " + p.apply(accent, "┃") + " "
-		for i := range min(f.body, max(len(list), len(detail))) {
-			var l, r string
-			if i < len(list) {
-				l = list[i]
-			}
-			if i < len(detail) {
-				r = detail[i]
-			}
-			body = append(body, pad(clip(l, f.left), f.left)+separator+r)
-		}
+		body = helpWindow(helpRows(s, p), s.HelpScroll, f.body, p, s.Width)
 	case s.Follow || s.Inspect:
 		body, _ = detailRows(s, p, s.Width, f.body)
+	case len(s.Panes.visible()) > 0:
+		body = paneRows(s, p, s.Width, f.body)
 	default:
 		body = listRows(s, p, s.Width, f.body)
 	}
@@ -269,7 +287,7 @@ func listRows(s screen, p ink, width, height int) []string {
 	}
 	label := "All work"
 	if c := plain(s.Category); c != "" && c != "all" {
-		label = "Work · " + c
+		label = "Work · " + categoryLabel(c)
 	}
 	order := s.Sort
 	if order == "" {
@@ -321,17 +339,22 @@ func listRows(s screen, p ink, width, height int) []string {
 	if height >= 2 {
 		rows = append(rows, section(p, label, width))
 	}
+	headers := height >= 5 && width >= 28
 	idWidth, issueWidth := len("WORK"), len("GITHUB")
 	for _, work := range s.Items[start:stop] {
 		idWidth = max(idWidth, len(workID(work.ID)))
 		if work.IssueNumber > 0 {
-			issueWidth = max(issueWidth, len(workID(work.IssueNumber)))
+			// The compact form, with no header row, writes GH before the number.
+			prefix := 0
+			if !headers && width >= 28 {
+				prefix = len("GH")
+			}
+			issueWidth = max(issueWidth, prefix+len(workID(work.IssueNumber)))
 		}
 	}
 	// Don't let a long integer squeeze the title out of a small terminal.
 	idWidth = min(idWidth, max(3, width/4))
 	issueWidth = min(issueWidth, max(6, width/4))
-	headers := height >= 5 && width >= 28
 	row := func(mark, id, issue, category, priority, title string, colored bool) string {
 		line := mark + pad(clip(id, idWidth), idWidth) + "  "
 		if s.Sort == "priority" {
@@ -351,7 +374,7 @@ func listRows(s screen, p ink, width, height int) []string {
 		if width >= 40 {
 			cell := pad(clip(category, 9), 9)
 			if colored {
-				cell = p.apply(stateStyle(category), cell)
+				cell = p.apply(categoryStyle(category), cell)
 			}
 			line += cell + "  "
 		}
@@ -381,7 +404,7 @@ func listRows(s screen, p ink, width, height int) []string {
 		if s.Sort == "priority" && work.Priority != 0 {
 			priority = strconv.Itoa(work.Priority)
 		}
-		text := row(mark, workID(work.ID), issue, plain(work.Category), priority, plain(work.Title), !selected)
+		text := row(mark, workID(work.ID), issue, categoryLabel(plain(work.Category)), priority, plain(work.Title), !selected)
 		if selected && !s.Inspect {
 			text = p.selection(text, width)
 		}
@@ -390,6 +413,7 @@ func listRows(s screen, p ink, width, height int) []string {
 	return rows
 }
 
+// detailRows is the follow-mode details screen: a title row, then the facts.
 func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	if height < 1 || width < 1 {
 		return nil, 0
@@ -401,11 +425,51 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	if s.Selected != 0 {
 		label += " " + workID(s.Selected)
 	}
-	var rows []string
-	rows = append(rows, p.selection(label+" · focused", width))
-	height--
-	if height == 0 {
+	rows := []string{p.selection(label+" · focused", width)}
+	if height == 1 {
 		return rows, 0
+	}
+	facts, limit := detailFacts(s, p, width, height-1)
+	return append(rows, facts...), limit
+}
+
+// detailWindow is the Details pane's content in w by h cells, and how far it can scroll.
+// When the facts do not fit, the last row is a marker, so a hidden row never goes
+// without a sign: ▼ more below, ▲ more above, or both.
+func detailWindow(s screen, p ink, w, h int) ([]string, int) {
+	rows, limit := detailFacts(s, p, w, h)
+	if limit == 0 || h < 2 {
+		return rows, limit
+	}
+	rows, limit = detailFacts(s, p, w, h-1) // one row goes to the marker
+	return append(rows, p.apply(quiet, clip(moreMarker(s.DetailScroll, limit), w))), limit
+}
+
+// moreMarker is the sign on the last row of a pane whose text does not fit: ▼ more
+// below, ▲ more above, or both. offset is how far the text is scrolled, and limit how far it can go.
+func moreMarker(offset, limit int) string {
+	offset = min(max(offset, 0), limit)
+	switch {
+	case offset > 0 && offset < limit:
+		return "▲▼ more above and below"
+	case offset > 0:
+		return "▲ more above"
+	}
+	return "▼ more below"
+}
+
+// detailFacts is the body of the details: the item's facts, or why there are none.
+// It is the Details pane's content, and follow mode's under its title.
+func detailFacts(s screen, p ink, width, height int) ([]string, int) {
+	if height < 1 || width < 1 {
+		return nil, 0
+	}
+	if s.DetailNote != "" { // a pinned item that has not been read: say so, and show no empty facts
+		style := quiet
+		if s.DetailFail {
+			style = stateStyle(meaningFailed)
+		}
+		return field(p, "", s.DetailNote, style, width), 0
 	}
 	work := s.Detail
 	if work == nil || work.ID != s.Selected {
@@ -425,40 +489,31 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 				message = "Reading details…"
 			}
 		}
-		return append(rows, p.apply(quiet, message)), 0
+		return []string{p.apply(quiet, message)}, 0
 	}
 	var facts []string
 	add := func(key, value string, style lipgloss.Style) {
-		value = plain(value)
-		if value == "" {
-			return
-		}
-		prefix, indent := "", ""
-		if key != "" {
-			if width >= 32 {
-				prefix = pad(key, 9) + "  "
-				indent = strings.Repeat(" ", 11)
-			} else {
-				prefix = key + ": "
-			}
-		}
-		// On narrow panes the label flows with its value, rather than taking
-		// half the width as a hanging indent. Wrap breaks long identifiers too.
-		if indent == "" {
-			value = prefix + value
-			prefix = ""
-		}
-		wrapped := ansi.Wrap(value, max(1, width-len(indent)), "")
-		for line := range strings.SplitSeq(wrapped, "\n") {
-			facts = append(facts, p.apply(quiet, prefix)+p.apply(style, clip(line, width-len(prefix))))
-			prefix = indent
-		}
+		facts = append(facts, field(p, key, value, style, width)...)
+	}
+	if s.DetailErr != "" {
+		add("", s.DetailErr, stateStyle(meaningFailed))
 	}
 	add("", work.Title, heading)
 	if ref := work.GitHubRef(); ref != "" {
 		add("GitHub", ref, link)
 	}
-	add("State", work.Category, stateStyle(work.Category))
+	if work.PR > 0 {
+		// The address is clipped, not wrapped. y and P use the full address.
+		valueWidth := width - labelWidth
+		if width < 30 || width < labelWidth+8 {
+			valueWidth = width - len("PR ")
+		}
+		add("PR", clip(fmt.Sprintf("#%d %s", work.PR, pullURL(*work)), max(1, valueWidth)), link)
+	}
+	add("State", categoryLabel(work.Category), categoryStyle(work.Category))
+	if work.RawCategory != "" {
+		add("Category", work.RawCategory, quiet) // what a newer controller sent
+	}
 	if work.Priority != 0 {
 		add("Priority", strconv.Itoa(work.Priority), heading)
 	}
@@ -474,9 +529,28 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	add("Team", work.Team, text)
 	add("Repo", work.Repository, text)
 	add("Session", work.Session, text)
+	add("", observedLabel(s.DetailAt, s.Now), quiet)
 	limit := max(0, len(facts)-height)
 	offset := min(max(s.DetailScroll, 0), limit)
-	return append(rows, facts[offset:min(offset+height, len(facts))]...), limit
+	return facts[offset:min(offset+height, len(facts))], limit
+}
+
+// observedLabel says how old the last observation of an item is. A missing
+// observation is unknown, never "just now".
+func observedLabel(at, now time.Time) string {
+	if at.IsZero() {
+		return "observed unknown"
+	}
+	d := max(time.Duration(0), now.Sub(at))
+	switch {
+	case d >= 24*time.Hour:
+		return fmt.Sprintf("observed %d d ago", d/(24*time.Hour))
+	case d >= time.Hour:
+		return fmt.Sprintf("observed %d h ago", d/time.Hour)
+	case d >= time.Minute:
+		return fmt.Sprintf("observed %d min ago", d/time.Minute)
+	}
+	return "observed just now"
 }
 
 // maxDetailScroll uses the same wrapping and chrome budgets as the display so
@@ -486,12 +560,21 @@ func maxDetailScroll(s screen) int {
 		return 0
 	}
 	f := compose(s, false)
-	_, limit := detailRows(s, false, f.right, f.body)
+	_, limit := detailRows(s, false, s.Width, f.body)
 	return limit
 }
 
 // Keep the shortcuts on one continuous surface, even where individual keys are bold.
 // Monochrome retains the group spacing and doesn't emit padding or style escapes.
+// categoryLabel is how the board names a category. Deferred is "Deferred", as the
+// issue asks. The other categories keep the wire name the board has always shown.
+func categoryLabel(category string) string {
+	if category == "deferred" {
+		return "Deferred"
+	}
+	return category
+}
+
 func commandBar(p ink, hints string, width int) string {
 	hints = clip(hints, width)
 	if !p {
@@ -505,9 +588,9 @@ func commandBar(p ink, hints string, width int) string {
 		}
 		first = false
 		key, rest, ok := strings.Cut(hint, " ")
-		b.WriteString(p.apply(keycap, key))
+		b.WriteString(p.apply(keyStyle.Background(barBackground), key))
 		if ok {
-			b.WriteString(p.apply(command, " "+rest))
+			b.WriteString(p.apply(command, " ") + p.apply(descStyle.Background(barBackground), rest))
 		}
 	}
 	b.WriteString(p.apply(command, strings.Repeat(" ", max(0, width-ansi.StringWidth(hints)))))
@@ -522,6 +605,28 @@ func keyStrip(s screen, p ink) string {
 		endWidth += len("? help  ")
 	}
 	var hints []string
+	// issueKeys: the Issue pane has focus and shows an issue, so it takes the reading keys.
+	issueKeys := s.Panes.focus == int(paneIssue) && s.Panes.open[paneIssue] && s.IssuePane != nil && !s.IssuePane.noRef && !s.IssuePane.unread
+	// prKeys: the PR pane has focus and has a pull request, so it takes o and r. prFiles: it also has files to scroll.
+	prKeys := s.Panes.focus == int(panePR) && s.Panes.open[panePR] && s.PRPane != nil && !s.PRPane.noPR && !s.PRPane.unread
+	prFiles := prKeys && s.PRPane.ready()
+	// The Agent pane has focus. It takes r (and scrolling) when it has found its agent, or has an error to retry.
+	ag := s.AgentPane
+	agentFocus := s.Panes.focus == int(paneAgent) && s.Panes.open[paneAgent] && ag != nil
+	agentKeys := agentFocus && !ag.noOwner && !ag.unread
+	agentTakesR := agentKeys // r looks for the agent again, and reads its output
+	issueHint := "i issue"
+	if s.Panes.open[paneIssue] {
+		issueHint = "i hide issue"
+	}
+	prHint, agentHint := "D PR", "L agent"
+	if s.Panes.open[panePR] {
+		prHint = "D hide PR"
+	}
+	if s.Panes.open[paneAgent] {
+		agentHint = "L hide agent"
+	}
+	hasPR := s.Detail != nil && s.Detail.PR > 0
 	feedHint := "v hide changes"
 	if s.FeedHidden {
 		feedHint = "v show changes"
@@ -529,16 +634,86 @@ func keyStrip(s screen, p ink) string {
 	switch {
 	case s.Help:
 		hints = []string{"? close", "Esc back"}
-	case s.Follow:
-		hints = []string{"i issue", "m agents", feedHint, "p campaigns", "o browser", "y copy URL", "j/k scroll"}
-	case s.Inspect:
-		hints = []string{"d hide", "i issue", "m agents", feedHint, "p campaigns", "Esc back", "j/k scroll", "o browser", "y copy URL", "a attention"}
-	default:
-		hints = []string{"Enter details", "n needs you", "i issue", "/ find", "m agents", "S Supervisor", feedHint}
-		if s.CanRecall {
-			hints = append(hints, "d recall")
+		if _, limit := helpLayout(len(helpRows(s, false)), compose(s, false).body); limit > 0 { // the help is cut off: it scrolls
+			hints = []string{"↑/↓ scroll", "PgUp/PgDn page", "? close", "Esc back"}
 		}
-		hints = append(hints, "p campaigns", "o browser", "y copy URL", "t team", "j/k move", "a attention", "c category")
+	case s.Follow:
+		hints = []string{"i issue", "m agents", feedHint, "p campaigns", "o browser", "y copy URL"}
+		if hasPR {
+			hints = append(hints, "P open PR")
+		}
+		hints = append(hints, "j/k scroll")
+	case s.Inspect:
+		hints = []string{"d hide", "i issue", "m agents", feedHint, "p campaigns", "Esc back", "j/k scroll", "o browser", "y copy URL"}
+		if hasPR {
+			hints = append(hints, "P open PR")
+		}
+		hints = append(hints, "a attention")
+	case s.Panes.focus != focusList && s.Panes.open[s.Panes.focus]:
+		// A pane has focus: its keys first, then the keys that always work.
+		hints = []string{"↑/↓ scroll", "PgUp/PgDn page", "Tab next", "Shift+↑/↓ item"}
+		if issueKeys {
+			c := "c comments"
+			if v := s.IssuePane; v != nil && v.showComments {
+				c = "c description"
+			}
+			hints = []string{"↑/↓ scroll", "PgUp/PgDn page", c, "r reload", "Tab next", "Shift+↑/↓ item"}
+		} else if prKeys {
+			hints = []string{"Tab next", "Shift+↑/↓ item"}
+			if prFiles {
+				hints = []string{"↑/↓ scroll", "PgUp/PgDn page"}
+				if s.PRPane.file < len(s.PRPane.files.Files)-1 {
+					hints = append(hints, ". next file")
+				}
+				if s.PRPane.file > 0 {
+					hints = append(hints, ", previous file")
+				}
+				hints = append(hints, "Tab next", "Shift+↑/↓ item")
+			}
+			if s.PRPane.cancel == nil { // r does nothing while a read is running
+				hints = append(hints, "r reload")
+			}
+			hints = append(hints, "o open files")
+		} else if agentFocus {
+			hints = nil
+			if agentKeys && ag.found && ag.has && ag.err == nil {
+				hints = []string{"↑/↓ scroll", "PgUp/PgDn page"}
+			}
+			hints = append(hints, "Tab next", "Shift+↑/↓ item")
+			if agentKeys && ag.cancelFind == nil && ag.cancelTail == nil {
+				hints = append(hints, "r refresh") // r looks for the agent again, then reads its output
+			}
+			hints = append(hints, "m choose agent")
+		} else if s.Panes.focus == int(paneIssue) || s.Panes.focus == int(panePR) { // nothing to read: the pane takes no reading keys
+			hints = []string{"Tab next", "Shift+↑/↓ item"}
+		}
+		if s.Height >= 20 {
+			if s.Panes.full {
+				hints = append(hints, "f back")
+			} else {
+				hints = append(hints, "f full screen")
+			}
+		}
+		if s.Panes.open[paneDetails] {
+			hints = append(hints, "d hide details")
+		}
+		hints = append(hints, issueHint, "Esc back")
+	default:
+		details := "Enter details"
+		if s.Panes.open[paneDetails] {
+			details = "d hide details"
+		}
+		hints = []string{details, "n needs you", issueHint, prHint, agentHint, "/ find", "m agents", "S Supervisor", feedHint}
+		if s.BoardScope != "" {
+			hints = append([]string{"w scope"}, hints...)
+		}
+		if len(s.Panes.visible()) > 0 {
+			hints = append([]string{"Tab pane"}, hints...)
+			if s.Panes.full && s.Height >= 20 { // under 20 rows f does nothing
+				hints = append([]string{"f back"}, hints...)
+			}
+		}
+		hints = append(hints, "p campaigns", "o browser", "y copy URL", "t team", "T teams", "C campaigns", "j/k move", "a attention", "c category")
 		if s.HasPrev || s.HasNext {
 			hints = append(hints, "[ ] pages")
 		}
@@ -548,7 +723,12 @@ func keyStrip(s screen, p ink) string {
 		if s.Frozen {
 			freeze = "Space resume"
 		}
-		hints = append(hints, "r refresh", freeze)
+		if !issueKeys && !prKeys && !agentTakesR { // the Issue, PR and Agent panes take r for their own reload
+			hints = append(hints, "r refresh")
+		}
+		if s.Panes.focus == focusList || !s.Panes.open[s.Panes.focus] { // a focused pane drops Space
+			hints = append(hints, freeze)
+		}
 	}
 	var strip strings.Builder
 	used := endWidth
@@ -567,30 +747,78 @@ func keyStrip(s screen, p ink) string {
 	return commandBar(p, strip.String(), s.Width)
 }
 
+// helpLayout says how many help rows show in h rows, and how far the help can scroll. When the help
+// is longer than the body, the last row is a marker, so a cut-off help always says so.
+func helpLayout(total, h int) (text, limit int) {
+	if total <= h || h < 2 {
+		return min(total, h), 0
+	}
+	return h - 1, total - (h - 1)
+}
+
+// helpWindow is the part of the help that shows, with a marker on the last row when it is cut off.
+func helpWindow(rows []string, offset, h int, p ink, w int) []string {
+	text, limit := helpLayout(len(rows), h)
+	if limit == 0 {
+		return rows[:text]
+	}
+	offset = min(max(offset, 0), limit)
+	return append(append([]string{}, rows[offset:offset+text]...), p.apply(quiet, clip(moreMarker(offset, limit), w)))
+}
+
 func helpRows(s screen, p ink) []string {
-	rows := []string{section(p, "Keyboard", s.Width)}
-	bind := func(keys, action string) { rows = append(rows, p.apply(accent, pad(keys, 12))+action) }
+	var rows []string
+	if v := s.Versions; v.TUI != "" {
+		rows = wrapText(p, "", fmt.Sprintf("TUI %s · Controller %s · Controller support: %s", v.TUI, v.Controller, v.Supported()), s.Width, heading)
+	}
+	rows = append(rows, section(p, "Keyboard", s.Width))
+	bind := func(keys, action string) { rows = append(rows, p.apply(keyStyle, pad(keys, 12))+action) }
 	bind("i", "Read GitHub issue · c for comments")
 	bind("m", "Choose a live agent terminal to attach")
+	bind("H", "Open the Overview: counts and active campaigns (read-only)")
 	bind("p", "View active campaign progress")
 	bind("v", "Hide / show observed changes")
 	bind("o", "Open GitHub issue in browser")
 	bind("y", "Copy GitHub issue URL to clipboard")
+	bind("P", "Open the pull request in browser")
 	if !s.Follow {
+		bind("F", "Open Factories to add, switch or remove")
 		bind("n", "Open Needs you for the current team filter")
 		bind("S", "Observe the team's Supervisor (read-only)")
+		bind("I", "Sign in with GitHub")
+		bind("O", "Sign out")
 		bind("s", "Sort board: updated → status → priority")
 		bind("/", "Search workboard by GitHub issue number")
 		bind("↑/↓  j/k", "Select work · scroll in detail")
 		bind("Enter", "Open details for the selected item")
-		bind("d", "Hide details / recall the last panel")
+		bind("d", "Show / hide the Details pane")
 		bind("Esc", "Back to previous view")
 		bind("a", "Jump to latest attention")
 		bind("t", "Filter board by team")
+		bind("w", "Switch this team between its campaign and all time")
+		bind("T", "Browse teams, members and campaigns (read-only)")
+		bind("C", "List campaigns, live then finished (read-only)")
 		bind("c", "Cycle board category")
 		bind("[ / ]", "Previous / next page")
 	} else {
 		bind("↑/↓  j/k", "Scroll detail")
+	}
+	if !s.Follow {
+		rows = append(rows, section(p, "Panes", s.Width))
+		bind("d  Enter", "Show / hide the Details pane")
+		bind("i", "Show / hide the Issue pane")
+		bind("D", "Show / hide the PR pane")
+		bind("L", "Show / hide the Agent pane")
+		bind("Tab", "Move focus: list, then the open panes")
+		bind("Shift+Tab", "Move focus the other way")
+		bind("Shift+↑/↓", "Select another item from any pane")
+		bind("f", "Fill the screen with the focused pane; f or Esc returns")
+		bind("Esc", "Close the focused pane; with none focused, the first open one")
+		bind("Details", "↑/↓ j/k PgUp/PgDn Home/End g/G scroll")
+		bind("Issue", "c comments · [ ] pages · r reload · scroll keys, Space")
+		bind("PR", ". next file · , previous file · o open files · r reload · scroll")
+		bind("Agent", "r look for the agent again and read it · m choose agent · scroll")
+		bind("List keys", "/ c s t w [ ] and Space act on the board only when the list has focus")
 	}
 	bind("r", "Refresh now")
 	bind("Space", "Freeze / resume polling")

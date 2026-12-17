@@ -95,6 +95,35 @@ describe("the campaign page header", () => {
     expect(within(crumbs).getByRole("link", { name: "Retrospectives" })).toHaveAttribute("href", "/insights/retrospectives")
   })
 
+  it("shows a corrected selector after the Director confirms it", async () => {
+    setOperatorToken("director-key");
+    const original = "milestone:v4.6";
+    const corrected = "milestone:v4.6 -label:clients";
+    let selector = original;
+    const sent: unknown[] = [];
+    window.history.replaceState({}, "", "/insights/retrospectives/41");
+    fixtureFetch((requested, _query, options) => {
+      if (requested === "agent-teams/campaigns/41/selector" && options?.method === "PATCH") {
+        sent.push(JSON.parse(String(options.body)));
+        selector = corrected;
+        return jsonResponse({ campaign_id: 41, selector });
+      }
+      if (requested === "factory/campaigns/41/snapshot") {
+        return jsonResponse(page({ campaign: { ...page().campaign, selector } }));
+      }
+      return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] });
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Correct selector" }));
+    fireEvent.change(screen.getByLabelText("New selector"), { target: { value: corrected } });
+    const save = screen.getByRole("button", { name: "Save selector" });
+    expect(save).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Type CORRECT to confirm"), { target: { value: "CORRECT" } });
+    fireEvent.click(save);
+    expect(await screen.findByRole("heading", { name: /milestone:v4\.6 -label:clients/ })).toBeInTheDocument();
+    expect(sent).toEqual([{ selector: corrected, expected_selector: original, confirm: "CORRECT" }]);
+  });
+
   it("shows a cold snapshot being built and displays its figures after polling", async () => {
     vi.useFakeTimers()
     let building = true

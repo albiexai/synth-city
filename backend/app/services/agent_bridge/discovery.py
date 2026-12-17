@@ -9,6 +9,7 @@ from app.models.constants import SessionStatus
 from app.services.agent_bridge.spawn import get_spawned_sessions
 from app.services.providers import get_provider, get_providers
 from app.services.providers.base import AgentProvider
+from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command
 
 logger = logging.getLogger(__name__)
 
@@ -105,12 +106,15 @@ def _build_session_info_from_parts(
     }
 
 
-def discover_agent_sessions(provider_id: str | None = None) -> list[dict[str, Any]]:
-    """Find all tmux panes running supported agent providers."""
+def discover_agent_sessions(
+    provider_id: str | None = None, *, supervisor_server: bool = False,
+) -> list[dict[str, Any]]:
+    """Discover panes on the selected server. Legacy callers always use the default."""
     providers = [get_provider(provider_id)] if provider_id else get_providers()
+    tmux = supervisor_tmux_command() if supervisor_server else ("tmux",)
     try:
         result = subprocess.run(
-            ["tmux", "list-panes", "-a", "-F", _PANE_FORMAT],
+            [*tmux, "list-panes", "-a", "-F", _PANE_FORMAT],
             capture_output=True,
             text=True,
             timeout=10,
@@ -134,7 +138,10 @@ def discover_agent_sessions(provider_id: str | None = None) -> list[dict[str, An
         target, session_name, window_name, pane_id, cwd, pid, command = parts
         for provider in providers:
             if provider.is_process_match(command, pid):
-                team_context = _team_context_for_session(session_name, team_context_cache)
+                if supervisor_server or session_name.startswith(SUPERVISOR_SESSION_PREFIX):
+                    team_context = {"supervisor": True}
+                else:
+                    team_context = _team_context_for_session(session_name, team_context_cache)
                 sessions.append(
                     _build_session_info_from_parts(
                         target=target,

@@ -17,6 +17,7 @@ import { CampaignPaceSummary } from "../components/campaign/CampaignPaceSummary"
 import { CampaignDesignReviews } from "../components/campaign/CampaignDesignReviews";
 import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
 import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinishing";
+import { CampaignAdjustSelector } from "../components/campaign/CampaignAdjustSelector";
 import { CampaignAdjustStart } from "../components/campaign/CampaignAdjustStart";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignRepositories } from "../components/campaign/CampaignRepositories";
@@ -87,7 +88,10 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} action={access} />
           )}
           {campaign.status === "active" && campaign.team && (
-            <CampaignAdjustStart key={`adjust-${campaign.id}`} teamId={campaign.team.id} startedAt={campaign.started_at} onChanged={onRefresh} action={access} />
+            <>
+              <CampaignAdjustStart key={`adjust-${campaign.id}`} teamId={campaign.team.id} startedAt={campaign.started_at} onChanged={onRefresh} action={access} />
+              <CampaignAdjustSelector key={`selector-${campaign.id}`} campaignId={campaign.id} selector={campaign.selector} onChanged={onRefresh} action={access} />
+            </>
           )}
           {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} action={access} />}
           {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} views={data.finishing?.views ?? null} action={access} />}

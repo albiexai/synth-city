@@ -35,7 +35,7 @@ from app.models.database import (
 )
 from app.models.schemas import AgentTeamLaunchRequest
 from app.models.schemas import MailMessageCreate
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import MailDeliveryIntegrityError, agent_mail_service
 from app.services.continuation_phase_guidance import PHASE_GUIDANCE
 from app.services.agent_team_service import agent_team_service
 from app.services.team_communication_policy import (
@@ -223,20 +223,6 @@ def restored_escalation_reason(revision) -> str:
     fresh bounded proposal, which is "plan_blocked", the Leader-cancel path's fallback too. Never empty.
     """
     return revision.originating_escalation_reason or "plan_blocked"
-
-PENDING_REASONS = frozenset(
-    {
-        "dispatch_paused",
-        "queued_repo_cap",
-        "queued_low_memory",
-        "queued_slot_busy",
-        "queued_ambiguous_sessions",
-        "queued_no_workspace",
-        "queued_auth_mode_unresolved",
-        "no_eligible_owner",
-        "difficulty_above_tier",
-    }
-)
 
 NO_ELIGIBLE_OWNER_NOTE = (
     "No eligible owner: no enabled implementer slot matches this issue. "
@@ -3013,6 +2999,7 @@ class GithubDispatchService:
                 item_update = item_update.values(
                     dispatch_status="escalated",
                     escalation_reason=restored_escalation_reason(active_revision),
+                    recovery_escalated_at=now,
                     pending_reason=None,
                     continuation_nudged_at=None,
                     status_note=(
@@ -3791,6 +3778,20 @@ class GithubDispatchService:
                             owner_ack_nudge_cooldown=owner_ack_nudge_cooldown,
                         )
                     )
+                except MailDeliveryIntegrityError as error:
+                    await recover_session(db, error)
+                    logger.warning(
+                        "Recovery transport Mail delivery failed for work item %s", item.id,
+                    )
+                    self._log_recovery_monitor(
+                        item,
+                        revision=revision,
+                        anchor=None,
+                        now=now,
+                        action="skip",
+                        block_code="recovery_transport_delivery_failed",
+                    )
+                    continue
                 except GithubApprovalError as exc:
                     logger.exception(
                         "Recovery monitor could not repair continuation transport "
@@ -3897,6 +3898,10 @@ class GithubDispatchService:
                 continue
             if (
                 item.continuation_nudged_at is not None
+                and (
+                    item.recovery_escalated_at is None
+                    or item.continuation_nudged_at >= item.recovery_escalated_at
+                )
                 and now - item.continuation_nudged_at < recovery_nudge_cooldown
             ):
                 self._log_recovery_monitor(
@@ -3940,42 +3945,28 @@ class GithubDispatchService:
                     block_code="continuation_pr_not_open",
                 )
                 continue
-            evidence = {
-                "escalation_reason": item.escalation_reason,
-                "status_note": item.status_note,
-                "retry_count": item.retry_count,
-                "diagnostic_retry_count": item.diagnostic_retry_count,
-                "last_verified_sha": item.last_verified_sha,
-                "diagnostic_last_verified_sha": item.diagnostic_last_verified_sha,
-            }
-            await agent_mail_service.send_direct_message(
-                db,
-                recipient_member_id=owner.id,
-                subject=f"Recovery proposal requested: issue #{item.issue_number}",
-                body_markdown=(
-                    f"Work item {item.id} is preserving PR #{item.pr_number}, its "
-                    "workspace, branch, owner, nonce, and history after escalation "
-                    f"`{item.escalation_reason}`. Perform read-only diagnosis first. "
-                    "Do not edit, build, push, or report completion yet. Then call "
-                    "`synth_city_request_continuation` with the smallest exact paths, actions, "
-                    "commands, execution target, failed-head budget, and tool fallbacks "
-                    f"needed for the next step. {PHASE_GUIDANCE} Wait for Leader approval "
-                    "and acknowledge the delivered revision before acting."
-                ),
-                payload={
-                    "kind": "github_dispatch_recovery_proposal_requested",
-                    "work_item_id": item.id,
-                    "issue_number": item.issue_number,
-                    "pr_number": item.pr_number,
-                    "dispatch_nonce": item.dispatch_nonce,
-                    "failure_evidence": evidence,
-                },
-                auto_nudge=False,
-                delivery_key=(
-                    f"github-recovery:{item.id}:{item.dispatch_nonce}:proposal:"
-                    f"{revision_count + 1}"
-                ),
-            )
+            try:
+                async with db.begin_nested():
+                    await self._stage_recovery_proposal(db, item, owner.id, revision_count + 1)
+            except Exception as error:
+                if not db.is_active:
+                    await recover_session(db, error)
+                logger.warning(
+                    "Recovery proposal delivery failed for work item %s (%s)",
+                    item.id,
+                    type(error).__name__,
+                )
+                self._log_recovery_monitor(
+                    item,
+                    revision=None,
+                    anchor=item.recovery_escalated_at,
+                    now=now,
+                    action="skip",
+                    block_code="recovery_proposal_delivery_failed",
+                )
+                continue
+            # Keep Mail durable before waking the owner so a wake failure can be replayed.
+            await db.commit()
             await agent_mail_service.auto_nudge_members(
                 db,
                 {owner.id},
@@ -4003,6 +3994,66 @@ class GithubDispatchService:
                 now=now,
                 action="nudge_owner_proposal",
             )
+
+    async def _stage_recovery_proposal(
+        self, db: AsyncSession, item: GithubWorkItem, owner_id: int, proposal_number: int,
+    ) -> None:
+        escalation = item.recovery_escalated_at
+        # Older rows have no escalation timestamp. Give that existing episode a
+        # stable identity without reusing the old, ambiguous delivery key.
+        episode = escalation.isoformat(timespec="microseconds") if escalation else "legacy"
+        key = (
+            f"github-recovery:{item.id}:{item.dispatch_nonce}:proposal:{proposal_number}:"
+            f"escalation:{episode}:owner:{owner_id}"
+        )
+        identity = {
+            "kind": "github_dispatch_recovery_proposal_requested",
+            "work_item_id": item.id,
+            "issue_number": item.issue_number,
+            "pr_number": item.pr_number,
+            "dispatch_nonce": item.dispatch_nonce,
+        }
+        existing = await db.scalar(select(MailMessage).where(
+            MailMessage.delivery_key == key,
+            MailMessage.kind == "message",
+            MailMessage.sender_type == "system",
+            MailMessage.recipient_member_id == owner_id,
+        ))
+        if existing and all((existing.payload or {}).get(name) == value for name, value in identity.items()):
+            # A poll may update the item's evidence while its first proposal is still current.
+            return
+        await agent_mail_service.send_message(
+            db,
+            MailMessageCreate(
+                kind="message",
+                recipient_member_id=owner_id,
+                subject=f"Recovery proposal requested: issue #{item.issue_number}",
+                body_markdown=(
+                    f"Work item {item.id} is preserving PR #{item.pr_number}, its "
+                    "workspace, branch, owner, nonce, and history after escalation "
+                    f"`{item.escalation_reason}`. Perform read-only diagnosis first. "
+                    "Do not edit, build, push, or report completion yet. Then call "
+                    "`synth_city_request_continuation` with the smallest exact paths, actions, "
+                    "commands, execution target, failed-head budget, and tool fallbacks "
+                    f"needed for the next step. {PHASE_GUIDANCE} Wait for Leader approval "
+                    "and acknowledge the delivered revision before acting."
+                ),
+                payload={
+                    **identity,
+                    "failure_evidence": {
+                        "escalation_reason": item.escalation_reason,
+                        "status_note": item.status_note,
+                        "retry_count": item.retry_count,
+                        "diagnostic_retry_count": item.diagnostic_retry_count,
+                        "last_verified_sha": item.last_verified_sha,
+                        "diagnostic_last_verified_sha": item.diagnostic_last_verified_sha,
+                    },
+                },
+            ),
+            auto_nudge=False,
+            commit=False,
+            delivery_key=key,
+        )
 
     async def _reconcile_revision_exhaustion(
         self,
@@ -4055,6 +4106,7 @@ class GithubDispatchService:
             )
             .values(
                 escalation_reason="continuation_revision_exhausted",
+                recovery_escalated_at=now,
                 updated_at=now,
             )
             .execution_options(synchronize_session=False)
@@ -4062,6 +4114,7 @@ class GithubDispatchService:
         if result.rowcount != 1:
             return False
         item.escalation_reason = "continuation_revision_exhausted"
+        item.recovery_escalated_at = now
         item.updated_at = now
         await db.commit()
         return True
@@ -4349,6 +4402,7 @@ class GithubDispatchService:
                                   request: GithubApprovalRequest) -> None:
         from app.services.github_coordination_service import hold_code
         from app.services.native_owner_contact import contact_context, refresh_contact_context
+        from app.services.operations_health_service import record_uncovered_notice
 
         if hold_code():
             return
@@ -4476,6 +4530,8 @@ class GithubDispatchService:
                          "approval_request_id": request.id, "leader_slot_id": leader.id,
                          "supervisor_actor_id": preset.supervisor_actor_id},
                 delivery_key=f"leader-ack-supervisor:{request.id}"))
+        else:
+            await record_uncovered_notice(db, preset.id, "leader_ack_wait")
         await db.commit()
         await agent_mail_service.auto_nudge_members(db, [request.leader_member_id])
 
@@ -4653,10 +4709,12 @@ class GithubDispatchService:
             return False
         item.dispatch_status = "escalated"
         item.escalation_reason = reason
+        now = datetime.utcnow()
+        item.recovery_escalated_at = now
         item.pending_reason = None
         if note is not None:
             item.status_note = note
-        item.updated_at = datetime.utcnow()
+        item.updated_at = now
         return True
 
     async def notify_owner(

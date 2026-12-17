@@ -3,12 +3,14 @@ package factory
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
+	"strconv"
 
 	"synth.local/client/internal/githubissue"
 )
 
-var categories = [...]string{"attention", "review", "active", "queued", "waiting", "split", "finished", "unknown"}
+var categories = [...]string{"attention", "review", "active", "queued", "waiting", "split", "deferred", "finished", "unknown"}
 
 // BoardCategories lists row categories in the controller's status sort order. Treat as read-only.
 func BoardCategories() []string { return categories[:] }
@@ -24,6 +26,7 @@ type projection struct {
 		ID          int64
 		IssueNumber int64   `json:"issue_number"`
 		Priority    int     `json:"dispatch_priority"`
+		PR          int64   `json:"pr_number"`
 		Title       *string `json:"issue_title"`
 		Status      *string `json:"dispatch_status"`
 	}
@@ -53,15 +56,22 @@ func (w Work) GitHubRef() string {
 }
 
 func (p projection) work() (Work, error) {
-	if p.Item.ID <= 0 || p.Item.Title == nil || p.Item.Status == nil || !slices.Contains(BoardCategories(), p.Category) || p.Team.Name == nil || p.Repository.Name == nil || p.Session.State == nil {
+	if p.Item.ID <= 0 || p.Item.Title == nil || p.Item.Status == nil || p.Category == "" || p.Team.Name == nil || p.Repository.Name == nil || p.Session.State == nil {
 		return Work{}, fmt.Errorf("%w: invalid work projection", ErrSchema)
 	}
 	w := Work{ID: p.Item.ID, Title: Plain(*p.Item.Title), Category: p.Category, Team: Plain(*p.Team.Name), TeamID: p.Team.ID, Repository: Plain(*p.Repository.Name), Status: Plain(*p.Item.Status), Session: Plain(*p.Session.State)}
+	// A category added by a newer controller must not fail the page. It shows as unknown; the raw value stays.
+	if !slices.Contains(BoardCategories(), p.Category) {
+		w.Category, w.RawCategory = "unknown", Plain(p.Category)
+	}
 	if p.Item.Priority > 0 && p.Item.Priority <= 9999 {
 		w.Priority = p.Item.Priority
 	}
 	if ref := p.Repository.GitHub; githubissue.ValidRef(ref.Owner, ref.Name, p.Item.IssueNumber) {
 		w.GitHubOwner, w.GitHubRepo, w.IssueNumber = ref.Owner, ref.Name, p.Item.IssueNumber
+		if p.Item.PR > 0 {
+			w.PR = p.Item.PR
+		}
 	}
 	if p.Owner != nil {
 		if p.Owner.Name == nil {
@@ -91,10 +101,18 @@ func (e envelope) validate() error {
 	return nil
 }
 
-func decodePage(raw json.RawMessage, sort string) (Page, error) {
+func decodePage(raw json.RawMessage, params url.Values) (Page, error) {
 	var r struct {
 		envelope
-		Filters    struct{ Sort string }
+		Filters struct {
+			Sort     string
+			Team     int64 `json:"team_id"`
+			Campaign int64 `json:"campaign_id"`
+		}
+		Campaign struct {
+			ID       int64
+			Selector string
+		}
 		Total      *int
 		Counts     map[string]*int
 		HasMore    *bool   `json:"has_more"`
@@ -107,13 +125,22 @@ func decodePage(raw json.RawMessage, sort string) (Page, error) {
 	if err := r.validate(); err != nil {
 		return Page{}, err
 	}
-	if sort != "" && r.Filters.Sort != sort {
+	if sort := params.Get("sort"); sort != "" && r.Filters.Sort != sort {
 		return Page{}, ErrSortUnsupported
 	}
 	if r.Total == nil || *r.Total < len(r.Items) || r.Items == nil || r.HasMore == nil || *r.HasMore != (r.NextCursor != nil && *r.NextCursor != "") {
 		return Page{}, fmt.Errorf("%w: invalid list envelope", ErrSchema)
 	}
 	page := Page{Raw: raw, Total: *r.Total, Items: make([]Work, len(r.Items)), Counts: make(map[string]int, len(r.Counts))}
+	if id := params.Get("campaign_id"); id != "" {
+		// Older controllers can silently ignore a filter.
+		team := params.Get("team_id")
+		page.CampaignSelector = Plain(r.Campaign.Selector)
+		if id != strconv.FormatInt(r.Campaign.ID, 10) || r.Filters.Campaign != r.Campaign.ID ||
+			(team != "" && team != strconv.FormatInt(r.Filters.Team, 10)) || page.CampaignSelector == "" {
+			return Page{}, fmt.Errorf("%w: unconfirmed campaign filter", ErrSchema)
+		}
+	}
 	for key, n := range r.Counts {
 		if n == nil || *n < 0 {
 			return Page{}, fmt.Errorf("%w: invalid count", ErrSchema)
@@ -124,8 +151,8 @@ func decodePage(raw json.RawMessage, sort string) (Page, error) {
 		return Page{}, fmt.Errorf("%w: missing total count", ErrSchema)
 	}
 	for _, key := range categories {
-		// The v1 wire omits zero counts for the two disposition categories.
-		if _, ok := page.Counts[key]; !ok && key != "split" && key != "waiting" {
+		// The v1 wire omits zero counts for the disposition categories.
+		if _, ok := page.Counts[key]; !ok && key != "split" && key != "waiting" && key != "deferred" {
 			return Page{}, fmt.Errorf("%w: missing category count", ErrSchema)
 		}
 	}
@@ -137,6 +164,9 @@ func decodePage(raw json.RawMessage, sort string) (Page, error) {
 		w, err := entry.work()
 		if err != nil {
 			return Page{}, err
+		}
+		if page.CampaignSelector != "" && r.Filters.Team != 0 && w.TeamID != r.Filters.Team {
+			return Page{}, fmt.Errorf("%w: work outside selected team", ErrSchema)
 		}
 		if _, ok := seen[w.ID]; ok {
 			return Page{}, fmt.Errorf("%w: duplicate work ID", ErrSchema)

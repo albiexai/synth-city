@@ -15,10 +15,13 @@ from app.services.github_offline import github_http_client
 
 _GITHUB_API = "https://api.github.com"
 
-GithubTokenPurpose = Literal["push", "pull_request", "issue_difficulty", "campaign_suite_evidence"]
+GithubTokenPurpose = Literal[
+    "push", "pull_request", "issue_difficulty", "campaign_suite_evidence", "campaign_issue_recovery",
+]
 _TOKEN_PERMISSIONS: dict[GithubTokenPurpose, dict[str, str]] = {
     "push": {"contents": "write"},
     "issue_difficulty": {"issues": "write"},
+    "campaign_issue_recovery": {"issues": "read"},
     "pull_request": {"contents": "read", "pull_requests": "write"},
     "campaign_suite_evidence": {"actions": "read", "checks": "read", "contents": "read", "pull_requests": "read"},
 }

@@ -1,17 +1,18 @@
 """Agent Team Preset endpoints."""
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import ipaddress
 from datetime import datetime, timedelta, timezone
 from string import Formatter
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import httpx
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from app.models.api_model import format_utc_time
@@ -49,6 +50,7 @@ from app.models.database import (
     FactoryAuditEvent,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
+    GithubHeadReview,
     GithubMilestoneWait,
     GithubWorkItem,
     GithubWorkspace,
@@ -339,7 +341,8 @@ from app.services.github_app_auth_service import (
     GithubAppUnconfigured,
     github_app_auth_service,
 )
-from app.services.github_workspace_readiness import read_workspace_readiness
+from app.services.github_workspace_readiness import WorkspaceReadinessLimitExceeded, read_workspace_readiness
+from app.services.operations_health_service import operations_health_service
 from app.services.github_workspace_service import (
     _RELEASABLE_STATUSES,
     GithubWorkspaceCredentialRevokeError,
@@ -376,7 +379,7 @@ router = APIRouter()
 
 
 @router.get("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation,
-            dependencies=[Depends(require_operator)])
+            dependencies=[Depends(require_user_or_legacy_operator)])
 async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
     from app.services.agent_team_supervisor_service import observe_supervisor
     observation = await observe_supervisor(db, preset_id)
@@ -385,16 +388,123 @@ async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
     return observation
 
 
+class SupervisorViewWorkspace(BaseModel):
+    """S3c: one workspace lease as a Supervisor may see it. No path, token, process or error text."""
+
+    workspace_id: int
+    scope_id: int
+    state: Literal["leased", "available", "disabled"]
+    item_id: int | None
+    slot_id: int | None
+
+
+class SupervisorViewAcceptance(BaseModel):
+    """S3c: the exact-head verdict a Supervisor may see. No summary, evidence link or member ids."""
+
+    item_id: int
+    head_sha: str | None
+    verdict: str | None
+    verifier_slot_id: int | None
+    recorded_at: datetime | None
+
+
+async def _team_workspaces(db: AsyncSession, preset_id: int) -> list[tuple[GithubWorkspace, int | None]]:
+    """This team's workspaces with the leased item's owner slot; never another team's."""
+    rows = await db.execute(
+        select(GithubWorkspace, GithubWorkItem.owner_slot_id)
+        .join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id)
+        .outerjoin(GithubWorkItem, GithubWorkItem.id == GithubWorkspace.leased_item_id)
+        .where(TeamGithubScope.preset_id == preset_id)
+        .order_by(GithubWorkspace.id)
+    )
+    return [(workspace, slot_id) for workspace, slot_id in rows.all()]
+
+
+async def _team_work_item(db: AsyncSession, preset_id: int, item_id: int) -> GithubWorkItem | None:
+    """The work item only if it belongs to this team; an admin read names the team too."""
+    return await db.scalar(
+        select(GithubWorkItem).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+        .where(GithubWorkItem.id == item_id, TeamGithubScope.preset_id == preset_id)
+    )
+
+
+async def _current_head_review(db: AsyncSession, item: GithubWorkItem) -> GithubHeadReview | None:
+    """The current attempt's latest active verdict only; an earlier attempt's review is history."""
+    if not item.dispatch_nonce:
+        return None
+    return await db.scalar(
+        select(GithubHeadReview).where(
+            GithubHeadReview.work_item_id == item.id, GithubHeadReview.dispatch_nonce == item.dispatch_nonce,
+            GithubHeadReview.status == "active",
+        ).order_by(GithubHeadReview.created_at.desc(), GithubHeadReview.id.desc()).limit(1)
+    )
+
+
+@router.get("/presets/{preset_id}/supervisor-view/workspaces", response_model=list[SupervisorViewWorkspace],
+            dependencies=[Depends(require_user_or_legacy_operator)])
+async def supervisor_view_workspaces(preset_id: int, response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    if await db.get(AgentTeamPreset, preset_id) is None:
+        raise HTTPException(status_code=404, detail="preset_not_found")
+    views = []
+    for workspace, slot_id in await _team_workspaces(db, preset_id):
+        leased = workspace.leased_item_id is not None
+        state = "leased" if leased else "available" if workspace.enabled and workspace.dispatchable else "disabled"
+        views.append(SupervisorViewWorkspace(
+            workspace_id=workspace.id, scope_id=workspace.scope_id, state=state,
+            item_id=workspace.leased_item_id, slot_id=slot_id if leased else None,
+        ))
+    return views
+
+
+@router.get("/presets/{preset_id}/work-items/{item_id}/supervisor-view/acceptance",
+            response_model=SupervisorViewAcceptance, dependencies=[Depends(require_user_or_legacy_operator)])
+async def supervisor_view_acceptance(
+    preset_id: int, item_id: int, response: Response, db: AsyncSession = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    item = await _team_work_item(db, preset_id, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="work_item_not_found")
+    review = await _current_head_review(db, item)
+    if review is None:
+        return SupervisorViewAcceptance(item_id=item.id, head_sha=None, verdict=None, verifier_slot_id=None,
+                                        recorded_at=None)
+    slot_id = await db.scalar(select(MailTeamMember.team_slot_id).where(MailTeamMember.id == review.reviewer_member_id))
+    return SupervisorViewAcceptance(item_id=item.id, head_sha=review.head_sha, verdict=review.verdict,
+                                    verifier_slot_id=slot_id, recorded_at=review.created_at)
+
+
 @router.put("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation)
-async def update_supervisor(preset_id: int, request: SupervisorBindingRequest,
+async def update_supervisor(preset_id: int, request: SupervisorBindingRequest, http_request: Request,
                             db: AsyncSession = Depends(get_db),
                             write_context: dict | None = Depends(operator_write_context)):
     from app.services.agent_team_supervisor_service import bind_supervisor
+    from app.services.supervisor_ownership import SupervisorOwnershipError, check_bind_owner, is_active_team_director
+    from app.services.team_directors_service import serialize_policy_write
+
     try:
+        if signin_enabled():
+            principal = route_principal(http_request)
+            if principal.credential == "session":
+                # Finish the authentication touch before taking the user-policy lock.
+                await db.commit()
+            await serialize_policy_write(db)
+            current = (await db.execute(select(AgentTeamPreset.supervisor_actor_id).where(
+                AgentTeamPreset.id == preset_id,
+            ))).one_or_none()
+            if current is None:
+                raise ValueError("supervisor_team_missing")
+            if principal.credential == "session" and not await is_active_team_director(db, preset_id, principal.user_id):
+                raise HTTPException(status_code=403, detail={"code": "not_team_director"})
+            if request.actor_id is not None and request.actor_id != current.supervisor_actor_id:
+                await check_bind_owner(db, request.actor_id, preset_id, principal)
         return await bind_supervisor(db, preset_id, actor_id=request.actor_id,
             grace_seconds=request.grace_seconds, set_grace="grace_seconds" in request.model_fields_set,
             expected_binding_version=request.expected_binding_version,
             expected_team_context_key=request.expected_team_context_key, recording_actor=_write_actor(write_context))
+    except SupervisorOwnershipError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     except ValueError as exc:
         code = str(exc)
         raise HTTPException(status_code=409 if code == "supervisor_binding_changed" else 404,
@@ -3221,19 +3331,46 @@ async def list_github_workspaces(
     )
 
 
+_DIRECTOR_WORKSPACE_READ_TIMEOUT_SECONDS = 8
+
+
 @router.get(
     "/github-scopes/{scope_id}/workspaces/readiness",
     response_model=GithubWorkspaceReadinessResponse,
 )
 async def get_github_workspace_readiness(
     scope_id: int,
-    _operator: None = Depends(require_operator),
+    response: Response,
+    identity: ReadIdentity | None = Depends(require_user_or_legacy_operator),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.services.supervisor_ownership import is_active_team_director
+
+    if signin_enabled():
+        response.headers["Cache-Control"] = "no-store"
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
         raise HTTPException(status_code=404, detail="GitHub scope not found")
-    return await read_workspace_readiness(db, scope)
+    if not isinstance(identity, Principal) or identity.role == "admin":
+        return await read_workspace_readiness(db, scope)
+
+    team_id = scope.preset_id
+    if not await is_active_team_director(db, team_id, identity.user_id):
+        raise HTTPException(status_code=403, detail={"code": "not_team_director"})
+    try:
+        async with asyncio.timeout(_DIRECTOR_WORKSPACE_READ_TIMEOUT_SECONDS):
+            result = await read_workspace_readiness(db, scope, director_view=True)
+    except WorkspaceReadinessLimitExceeded:
+        raise HTTPException(status_code=409, detail={"code": "workspace_readiness_limit"}) from None
+    except TimeoutError:
+        raise HTTPException(status_code=503, detail={"code": "workspace_readiness_timeout"}) from None
+
+    # The filesystem observation can outlast the grant. Read the current binding before returning it.
+    await db.rollback()
+    current_team = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
+    if current_team != team_id or not await is_active_team_director(db, team_id, identity.user_id):
+        raise HTTPException(status_code=403, detail={"code": "not_team_director"})
+    return result
 
 
 @router.post(
@@ -3334,11 +3471,13 @@ async def reprobe_github_workspace(
         workspace.provision_error = str(exc)
         workspace.updated_at = datetime.utcnow()
         await db.commit()
+        await operations_health_service.record_workspace_health(scope_id, workspace_id=workspace_id)
         raise _conflict(str(exc), block_code="workspace_reset_failed") from exc
     workspace.enabled = True
     workspace.provision_error = None
     workspace.updated_at = datetime.utcnow()
     await db.commit()
+    await operations_health_service.record_workspace_health(scope_id, workspace_id=workspace_id)
     await db.refresh(workspace)
     return _workspace_response(workspace)
 
@@ -3508,6 +3647,54 @@ async def list_github_work_items(
     )
 
 
+class RecoveryMerge(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    reason: str = Field(min_length=1, max_length=500)
+
+
+async def _check_recovery_director(
+    db: AsyncSession, request: Request, principal: Principal, preset_id: int,
+) -> None:
+    from app.api.v1.factory_maintenance import check_recovery_caller
+
+    await check_recovery_caller(db, request, principal, preset_id)
+
+
+@router.post("/presets/{preset_id}/work-items/{item_id}/recovery-merge")
+async def recovery_merge_route(
+    preset_id: int, item_id: int, request: RecoveryMerge, http_request: Request, response: Response,
+    db: AsyncSession = Depends(get_db), write_context: dict = Depends(operator_write_context),
+):
+    from app.api.v1.factory_maintenance import context
+    from app.services.github_accepted_delivery_service import RECOVERY_MERGE_DIRECTOR, RECOVERY_MERGE_SUPERVISOR
+    from app.services.github_check_observation import GithubCheckObservationError
+    from app.services.github_recovery_merge_service import recovery_merge
+
+    response.headers["Cache-Control"] = "no-store"
+    principal = route_principal(http_request)
+    item, scope = await context(db, preset_id, item_id)
+    policy = RECOVERY_MERGE_SUPERVISOR if principal.credential == "supervisor_pane" else RECOVERY_MERGE_DIRECTOR
+
+    async def authority_check(session: AsyncSession) -> None:
+        await _check_recovery_director(session, http_request, principal, preset_id)
+
+    try:
+        return await recovery_merge(
+            db, item, scope, github_client, head=request.expected_head_sha, reason=request.reason,
+            actor=_write_actor(write_context), policy=policy, authority_check=authority_check,
+        )
+    except GithubApprovalError as error:
+        await db.rollback()
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from None
+    except (TimeoutError, GithubClientResponseError, GithubCheckObservationError, httpx.HTTPError):
+        await db.rollback()
+        raise HTTPException(409, detail="accepted_delivery_evidence_unavailable") from None
+    except (ValueError, IntegrityError, OperationalError):
+        await db.rollback()
+        raise HTTPException(409, detail="accepted_delivery_context_changed") from None
+
+
 @router.post(
     "/github-work-items/{work_item_id}/retry",
     response_model=GithubWorkItemResponse,
@@ -3517,7 +3704,10 @@ async def retry_github_work_item(
     request: GithubWorkItemRetryRequest | None = None,
     principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
+    write_context: dict = Depends(operator_write_context),
 ):
+    from app.services import factory_audit_service as audit
+
     item = await db.get(GithubWorkItem, work_item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="GitHub work item not found")
@@ -3562,8 +3752,18 @@ async def retry_github_work_item(
     if not eligibility.allowed:
         raise _retry_conflict(item, eligibility.block_code or "retry_blocked")
     await github_dispatch_service.reset_for_retry(db, item)
-    if request is not None and request.reason:
-        item.pending_reason = f"retry requested: {request.reason}"
+    reason = request.reason if request is not None else None
+    if reason:
+        item.pending_reason = f"retry requested: {reason}"
+    actor = _write_actor(write_context) if principal is None else audit.derive_actor(
+        actor_kind="member", member_id=principal.member_id, session_id=principal.id, via="mail_tool",
+    )
+    await audit.record_event(
+        db, event_kind="work_item_retry", source="agent_teams.retry_github_work_item",
+        occurred_at=datetime.now(timezone.utc), actor=actor, item_id=item.id, action_outcome="applied",
+        sanitized_reason=reason, before_values={"dispatch_status": "escalated"},
+        after_values={"dispatch_status": item.dispatch_status},
+    )
     await db.commit()
     return await _reload_work_item_response(db, item.id)
 
@@ -4516,7 +4716,7 @@ async def record_github_head_review(item_id: int, request: GithubHeadReviewCreat
         fact = await record_head_review(db, item, dispatch_nonce=request.dispatch_nonce, head_sha=request.head_sha,
             reviewer_member_id=session.member_id, verdict=request.verdict, summary=request.summary,
             evidence_url=request.evidence_url, actor=_session_actor(session),
-            cause=request.cause, corrections=request.corrections)
+            cause=request.cause, corrections=request.corrections, review_kind=request.review_kind)
         return GithubHeadReviewResponse(**{key: getattr(fact, key) for key in GithubHeadReviewResponse.model_fields})
     except GithubApprovalError as exc:
         await db.rollback()

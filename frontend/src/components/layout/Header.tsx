@@ -11,7 +11,6 @@ import { MODAL_SIZES } from "@/lib/constants";
 import { cn } from "@/lib/utils";
 import { Link } from "react-router-dom";
 import { harnessSummary } from "./harnessSummary";
-import { withRegistryVersion } from "@/features/harnesses/versionLine";
 import { SessionHeader } from "@/features/auth/SessionHeader";
 
 const CLI_WARNING_LABEL = "Container cannot see host agent CLIs";
@@ -22,10 +21,13 @@ export function Header() {
   const instance = status?.instance ?? null;
   const accentClasses = getInstanceAccentClasses(instance?.accent);
   const { providers, selectedProvider } = useProviderContext();
-  const summary = harnessSummary(providers.map(provider => withRegistryVersion({
+  const summary = harnessSummary(providers.map(provider => ({
     ...provider,
-    version: status?.providers?.[provider.id]?.version ?? provider.version,
-  }, provider)), selectedProvider);
+    // The registry supplies Claude Code's user-scoped version. Status describes the controller.
+    version: provider.id === "claude-code"
+      ? provider.version ?? null
+      : status?.providers?.[provider.id]?.version ?? provider.version,
+  })), selectedProvider);
   useInstanceDocumentTitle(instance);
 
   const instanceName = instance?.name_configured ? instance.name : instance?.short_hostname;

@@ -5,10 +5,12 @@ import asyncio
 import logging
 import os
 import pathlib
+import pwd
 import re
 import secrets
 import shlex
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
@@ -20,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services.agent_bridge.discovery import discover_agent_sessions
+from app.services.agent_config_client import AgentConfigError, restore_dispatch_group_access_via_helper
 from app.services.agent_mail_install_service import synth_city_base_url
 from app.services.github_app_auth_service import (
     GithubAppAuthError,
@@ -44,9 +47,9 @@ _RELEASABLE_STATUSES = ("merged", "completed", "escalated", "failed")
 logger = logging.getLogger(__name__)
 
 _GITHUB_CREDENTIAL_PREFIX = "credential.https://github.com"
+_WORKTREE_IDENTITY_KEYS = ("user.name", "user.email")
 _MANAGED_WORKTREE_KEYS = (
-    "user.name",
-    "user.email",
+    *_WORKTREE_IDENTITY_KEYS,
     f"{_GITHUB_CREDENTIAL_PREFIX}.useHttpPath",
     f"{_GITHUB_CREDENTIAL_PREFIX}.helper",
 )
@@ -103,9 +106,25 @@ class GithubWorkspaceRemoteError(GithubWorkspaceError):
         super().__init__(message, "workspace_remote_invalid")
 
 
+def _dedicated_agent_helper_applies(path: str) -> bool:
+    """True when a separate agent user owns agent files and its helper may act in this work root."""
+    agent_name = (settings.harness_agent_user or "").strip()
+    if not agent_name or not settings.team_workspace_trust_helper_enabled:
+        return False
+    try:
+        if pwd.getpwnam(agent_name).pw_uid == os.geteuid():
+            return False
+    except KeyError:
+        return False
+    policy = settings.agent_config
+    return (agent_name == policy.agent_config_agent_user
+            and pathlib.Path(path).is_relative_to(policy.agent_config_work_root))
+
+
 class GithubWorkspaceService:
-    def __init__(self, runner=None):
+    def __init__(self, runner=None, group_access_helper=None):
         self._runner = runner or self._run_git
+        self._group_access_helper = group_access_helper or restore_dispatch_group_access_via_helper
         self._config_locks: dict[int, asyncio.Lock] = {}
 
     def config_lock(self, workspace_id: int) -> asyncio.Lock:
@@ -151,6 +170,11 @@ class GithubWorkspaceService:
             await process.wait()
             command = _redact_git_diagnostic(shlex.join(args))
             return 124, f"git {command} timed out after {GIT_TIMEOUT_SECONDS}s"
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            raise
         return process.returncode, stdout.decode("utf-8", "replace")
 
     def _parse_proc_start(self, raw: str) -> str | None:
@@ -275,13 +299,14 @@ class GithubWorkspaceService:
         return len(result.scalars().all())
 
     @staticmethod
-    def slot_email(display_name: str, slot_id: int) -> str:
+    def _worktree_email(display_name: str, suffix: str) -> str:
         slug = re.sub(r"[^a-z0-9]+", "-", display_name.lower()).strip("-")
-        if not slug:
-            slug = "agent"
-        suffix = f"+slot{slot_id}"
         slug = slug[: 64 - len(suffix)].rstrip("-") or "agent"
         return f"{slug}{suffix}@synth-city.local"
+
+    @staticmethod
+    def slot_email(display_name: str, slot_id: int) -> str:
+        return GithubWorkspaceService._worktree_email(display_name, f"+slot{slot_id}")
 
     @staticmethod
     def slot_name(display_name: str) -> str:
@@ -425,6 +450,16 @@ class GithubWorkspaceService:
         for key in _MANAGED_WORKTREE_KEYS:
             await self._clear_config_key(workspace, key)
 
+    async def _write_worktree_identity(self, workspace: GithubWorkspace, name: str, email: str) -> None:
+        for key, value in zip(_WORKTREE_IDENTITY_KEYS, (name, email), strict=True):
+            command = ["-C", workspace.path, "config", "--worktree", "--replace-all", key, value]
+            result, output = await self._runner(command)
+            if result != 0:
+                raise GithubWorkspaceConfigError(
+                    _redact_git_diagnostic(output.strip())
+                    or f"git {_redact_git_diagnostic(shlex.join(command))} failed"
+                )
+
     async def apply_slot_identity(
         self,
         workspace: GithubWorkspace,
@@ -433,33 +468,27 @@ class GithubWorkspaceService:
         slot_id: int,
     ) -> None:
         """Write the managed commit identity while the caller holds config_lock."""
-        commands = [
-            [
-                "-C",
-                workspace.path,
-                "config",
-                "--worktree",
-                "--replace-all",
-                "user.name",
-                self.slot_name(display_name),
-            ],
-            [
-                "-C",
-                workspace.path,
-                "config",
-                "--worktree",
-                "--replace-all",
-                "user.email",
-                self.slot_email(display_name, slot_id),
-            ],
-        ]
-        for command in commands:
-            return_code, output = await self._runner(command)
-            if return_code != 0:
-                raise GithubWorkspaceConfigError(
-                    _redact_git_diagnostic(output.strip())
-                    or f"git {_redact_git_diagnostic(shlex.join(command))} failed"
-                )
+        await self._write_worktree_identity(
+            workspace, self.slot_name(display_name), self.slot_email(display_name, slot_id),
+        )
+
+    async def _configure_supervisor_identity(self, checkout: pathlib.Path, actor_id: int, display_name: str) -> None:
+        # Use the managed config without registering or leasing a dispatch workspace.
+        workspace = GithubWorkspace(path=str(checkout), kind="worktree")
+        result, _ = await self._runner(
+            ["-C", workspace.path, "config", "extensions.worktreeConfig", "true"]
+        )
+        if result != 0:
+            raise GithubWorkspaceConfigError("Unable to enable Supervisor worktree config")
+        snapshot = await self.snapshot_worktree_config(workspace)
+        try:
+            await self._write_worktree_identity(
+                workspace, f"Synth City Supervisor {display_name}",
+                self._worktree_email(display_name, f"+actor{actor_id}"),
+            )
+        except BaseException:
+            await self.restore_worktree_config(workspace, snapshot)
+            raise
 
     async def validate_app_remote(
         self, scope: TeamGithubScope, workspace: GithubWorkspace
@@ -494,6 +523,64 @@ class GithubWorkspaceService:
             raise GithubWorkspaceRemoteError(
                 f"origin push URL does not match https://github.com/{expected_path}.git"
             )
+
+    async def prepare_supervisor_checkout(
+        self, scope: TeamGithubScope, actor_id: int, *, actor_display_name: str,
+    ) -> pathlib.Path:
+        """Create or safely reuse a checkout with the actor's managed commit identity."""
+        if type(actor_id) is not int or actor_id < 1:
+            raise ValueError("A positive Supervisor actor ID is required")
+        repo = pathlib.Path(scope.repo_path).resolve()
+        root = repo.parent / "supervisors"
+        checkout = root / str(actor_id)
+        branch = f"supervisor/{actor_id}"
+        mismatch = GithubWorkspaceError(
+            "Supervisor checkout does not match the repository scope", "supervisor_checkout_mismatch",
+        )
+
+        async def matches_origin(path: pathlib.Path) -> bool:
+            expected = f"{scope.repo_owner}/{scope.repo_name}".casefold()
+            for flags in ([], ["--push"]):
+                code, output = await self._runner(["-C", str(path), "remote", "get-url", *flags, "--all", "origin"])
+                match = re.fullmatch(
+                    r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                    r"([a-z0-9_.-]+/[a-z0-9_.-]+)", output.strip(), re.IGNORECASE,
+                )
+                if code or match is None or match[1].casefold().removesuffix(".git") != expected:
+                    return False
+            return True
+
+        if root.is_symlink() or checkout.is_symlink():
+            raise mismatch
+        source = await self._probe_identity(str(repo))
+        if source is None or source[2] != str(repo) or not await matches_origin(repo):
+            raise mismatch
+        if not checkout.exists():
+            root.mkdir(exist_ok=True)
+            branch_exists, _ = await self._runner(
+                ["-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]
+            )
+            options = [str(checkout), branch] if branch_exists == 0 else [
+                "-b", branch, str(checkout), scope.base_ref,
+            ]
+            code, _ = await self._runner([
+                "-C", str(repo), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                "worktree", "add", *options,
+            ])
+            if code:
+                raise GithubWorkspaceError("Supervisor checkout could not be created", "supervisor_checkout_failed")
+        identity = await self._probe_identity(str(checkout))
+        if (identity is None or identity[0] == identity[1] or identity[1] != source[1]
+                or identity[2] != str(checkout) or not await matches_origin(checkout)):
+            raise mismatch
+        branch_code, actual = await self._runner(["-C", str(checkout), "symbolic-ref", "--short", "HEAD"])
+        helper_code, helpers = await self._runner(
+            ["-C", str(checkout), "config", "--get-regexp", r"^credential(\..*)?\.helper$"]
+        )
+        if branch_code or actual.strip() != branch or helper_code not in (0, 1) or "git_credential_helper.py" in helpers:
+            raise mismatch
+        await self._configure_supervisor_identity(checkout, actor_id, actor_display_name)
+        return checkout
 
     async def resolve_attempt_base_ref(
         self,
@@ -1285,6 +1372,20 @@ class GithubWorkspaceService:
         if workspace.kind == "primary":
             return
 
+        restore_error = None
+        # #2394: agent tools can leave files only their owner may change. The agent user gives the shared group
+        # access back before the controller resets. Nothing here is fatal: the reset itself decides.
+        try:
+            applies = _dedicated_agent_helper_applies(workspace.path)
+        except (OSError, ValueError):
+            applies, restore_error = False, "agent_config_policy_unreadable"
+        if applies:
+            try:
+                info = os.lstat(workspace.path)
+                await asyncio.to_thread(self._group_access_helper, workspace.path, scope.repo_path,
+                                        (info.st_dev, info.st_ino))
+            except (AgentConfigError, OSError) as exc:
+                restore_error = getattr(exc, "code", "agent_config_refused")
         commands = [
             ["-C", workspace.path, "fetch", "origin", "--prune"],
             ["-C", workspace.path, "switch", "--detach", "--force", scope.base_ref],
@@ -1296,6 +1397,8 @@ class GithubWorkspaceService:
             if return_code == 0:
                 continue
             message = output.strip() or f"git {' '.join(command)} failed"
+            if restore_error is not None:
+                message = f"group access restore failed ({restore_error}): {message}"
             workspace.provision_error = message
             workspace.updated_at = datetime.utcnow()
             transient = index == 0

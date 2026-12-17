@@ -12,7 +12,7 @@ import { MarkdownRenderer } from "@/components/shared/MarkdownRenderer";
 import { MODAL_SIZES } from "@/lib/constants";
 import { Terminal, MessageSquare, Bot, Clock, Repeat, Loader2, Pencil } from "lucide-react";
 import type { Hook } from "@/types/hooks";
-import { AGENT_MODELS } from "@/types/hooks";
+import { AGENT_MODELS, HOOK_READ_ONLY_MESSAGE } from "@/types/hooks";
 
 interface HookDetailDialogProps {
   hook: Hook | null;
@@ -76,6 +76,9 @@ export function HookDetailDialog({ hook, open, onOpenChange, onEdit }: HookDetai
         </DialogHeader>
 
         <div className="space-y-4">
+          {hook.editable === false && (
+            <p className="text-sm text-muted-foreground">{HOOK_READ_ONLY_MESSAGE}</p>
+          )}
           {/* Matcher Pattern */}
           {hook.matcher && (
             <div className="space-y-1">
@@ -143,10 +146,12 @@ export function HookDetailDialog({ hook, open, onOpenChange, onEdit }: HookDetai
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Close
           </Button>
-          <Button onClick={handleEdit}>
-            <Pencil className="h-4 w-4 mr-2" />
-            Edit
-          </Button>
+          {hook.editable !== false && (
+            <Button onClick={handleEdit}>
+              <Pencil className="h-4 w-4 mr-2" />
+              Edit
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

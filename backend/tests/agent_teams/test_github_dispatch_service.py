@@ -40,7 +40,7 @@ from app.models.database import (
 from app.models.schemas import MailMessageCreate
 from app.services import decision_wait_service as decision_waits
 from app.services import github_dispatch_service as dispatch_module
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import MailDeliveryIntegrityError, agent_mail_service
 from app.services.github_dispatch_service import (
     AttemptState,
     GithubAuthModeUnresolved,
@@ -103,10 +103,12 @@ def host_has_enough_memory(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_discovered_panes(monkeypatch):
+    """Use synthetic pane identities when a dispatch case explicitly supplies them."""
     monkeypatch.setattr(
         "app.services.agent_mail_service.discover_agent_sessions",
         lambda: [],
     )
+    monkeypatch.setattr(github_dispatch_service, "_resolve_pane_pid", lambda _target: None)
 
 
 async def _team(db):
@@ -5292,8 +5294,9 @@ async def test_recovery_monitor_reproposes_after_revision_budget_exhaustion(
     messages = (
         await db.execute(
             select(MailMessage).where(
-                MailMessage.delivery_key
-                == f"github-recovery:{item.id}:{item.dispatch_nonce}:proposal:2"
+                MailMessage.delivery_key.startswith(
+                    f"github-recovery:{item.id}:{item.dispatch_nonce}:proposal:2:escalation:"
+                )
             )
         )
     ).scalars().all()
@@ -5356,6 +5359,138 @@ async def _check_recovery_monitor_does_not_reclassify_true_or_diagnostic_budget_
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_recovery_monitor_distinguishes_escalations_without_a_new_revision(
+    db, monkeypatch
+):
+    _isolate_agent_mail_nudges(monkeypatch)
+    monkeypatch.setattr(settings, "github_recovery_nudge_cooldown_seconds", 0)
+    monkeypatch.setattr(
+        "app.services.github_dispatch_service.github_client.get_pull",
+        AsyncMock(return_value={"state": "open", "merged_at": None}),
+    )
+    _preset, slots, scope, item, _workspace, owner, _session = (
+        await _recoverable_escalated_item(db)
+    )
+
+    await github_dispatch_service.monitor_recovery(db, scope, slots)
+    item.dispatch_status = "verifying"
+    item.continuation_nudged_at = None
+    await github_dispatch_service.escalate_without_notification(
+        db, item, "continuation_revision_exhausted", "A later failure needs recovery"
+    )
+    await github_dispatch_service.monitor_recovery(db, scope, slots)
+
+    item.status_note = "The same escalation received a progress update"
+    await db.commit()
+    await github_dispatch_service.monitor_recovery(db, scope, slots)
+    messages = (
+        await db.scalars(
+            select(MailMessage)
+            .where(
+                MailMessage.recipient_member_id == owner.id,
+                MailMessage.subject.like("Recovery proposal requested:%"),
+            )
+            .order_by(MailMessage.id)
+        )
+    ).all()
+    assert len(messages) == 2
+    assert messages[0].delivery_key != messages[1].delivery_key
+    assert [
+        message.payload["failure_evidence"]["status_note"] for message in messages
+    ] == ["Hosted playback check failed", "A later failure needs recovery"]
+    assert await github_approval_service.continuation_budget_usage(
+        db, item.id, item.dispatch_nonce
+    ) == (0, 0)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_recovery_proposal_failure_rolls_back_only_the_failed_delivery(
+    db, monkeypatch, caplog
+):
+    _isolate_agent_mail_nudges(monkeypatch)
+    monkeypatch.setattr(
+        "app.services.github_dispatch_service.github_client.get_pull",
+        AsyncMock(return_value={"state": "open", "merged_at": None}),
+    )
+    _preset, slots, scope, failed, _workspace, owner, _session = (
+        await _recoverable_escalated_item(db)
+    )
+    healthy = GithubWorkItem(
+        scope_id=scope.id,
+        issue_number=951,
+        issue_title="Another recoverable attempt",
+        issue_url="https://example.test/951",
+        github_updated_at=datetime.utcnow(),
+        dispatch_status="escalated",
+        escalation_reason=failed.escalation_reason,
+        owner_slot_id=failed.owner_slot_id,
+        dispatch_nonce="other-recovery-nonce",
+        pr_number=951,
+    )
+    db.add(healthy)
+    await db.flush()
+    await _lease_for(db, scope, healthy)
+    failed_id, healthy_id = failed.id, healthy.id
+    real_send = agent_mail_service.send_message
+
+    async def fail_one_delivery(session, request, **kwargs):
+        response = await real_send(session, request, **kwargs)
+        if request.payload["work_item_id"] == failed_id:
+            raise MailDeliveryIntegrityError("synthetic delivery conflict")
+        return response
+
+    monkeypatch.setattr(agent_mail_service, "send_message", fail_one_delivery)
+    caplog.set_level(logging.DEBUG, logger=dispatch_module.__name__)
+    failed.status_note = "A poll write to preserve"
+    await github_dispatch_service.monitor_recovery(db, scope, slots)
+    await db.commit()
+    await db.refresh(failed)
+    await db.refresh(healthy)
+
+    messages = (
+        await db.scalars(select(MailMessage).where(
+            MailMessage.recipient_member_id == owner.id,
+            MailMessage.subject.like("Recovery proposal requested:%"),
+        ))
+    ).all()
+    assert [message.payload["work_item_id"] for message in messages] == [healthy_id]
+    assert failed.status_note == "A poll write to preserve"
+    assert failed.continuation_nudged_at is None
+    assert healthy.continuation_nudged_at is not None
+    assert any(
+        getattr(record, "work_item_id", None) == failed_id
+        and getattr(record, "block_code", None) == "recovery_proposal_delivery_failed"
+        for record in caplog.records
+    )
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_recovery_monitor_records_transport_mail_conflict(db, monkeypatch, caplog):
+    _preset, slots, scope, item, workspace, owner, _session = (
+        await _recoverable_escalated_item(db)
+    )
+    await _continuation_transport_authority(db, item, workspace, owner)
+    monkeypatch.setattr(
+        github_approval_service,
+        "repair_continuation_transport",
+        AsyncMock(side_effect=MailDeliveryIntegrityError("synthetic delivery conflict")),
+    )
+    caplog.set_level(logging.DEBUG, logger=dispatch_module.__name__)
+
+    await github_dispatch_service.monitor_recovery(db, scope, slots)
+
+    assert item.dispatch_status == "escalated"
+    assert any(
+        getattr(record, "work_item_id", None) == item.id
+        and getattr(record, "block_code", None) == "recovery_transport_delivery_failed"
+        for record in caplog.records
+    )
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_recovery_monitor_uses_a_new_delivery_key_for_each_proposal_cycle(
     db, monkeypatch
 ):
@@ -5414,8 +5549,8 @@ async def test_recovery_monitor_uses_a_new_delivery_key_for_each_proposal_cycle(
         )
     ).scalars().all()
     assert [message.delivery_key for message in messages] == [
-        f"github-recovery:{item.id}:{item.dispatch_nonce}:proposal:1",
-        f"github-recovery:{item.id}:{item.dispatch_nonce}:proposal:2",
+        f"github-recovery:{item.id}:{item.dispatch_nonce}:proposal:{number}:escalation:legacy:owner:{owner.id}"
+        for number in (1, 2)
     ]
     assert messages[0].payload["failure_evidence"]["status_note"] == (
         "Hosted playback check failed"
@@ -6140,6 +6275,7 @@ async def test_recovery_monitor_nudges_only_current_owner_after_delivery_cooldow
     db,
     monkeypatch,
 ):
+    _isolate_agent_mail_nudges(monkeypatch)
     _preset, slots, scope, item, workspace, owner, _session = (
         await _recoverable_escalated_item(db)
     )
@@ -9774,7 +9910,7 @@ async def test_claim_boundary_still_accepts_an_eligible_owner(db):
 
 @pytest.mark.asyncio
 async def test_no_eligible_owner_reason_and_note_reach_the_queue_projection(db):
-    from app.services.github_dispatch_service import PENDING_REASONS
+    from tests.agent_teams.test_dispatch_state_namespaces import PENDING_REASONS
     from app.services.github_work_item_projection import _work_item_response
     preset, slots, scope = await _team(db)
     item = await _pending_item(db, scope, 50)

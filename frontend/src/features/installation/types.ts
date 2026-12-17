@@ -40,6 +40,8 @@ export interface FixPreview {
 
 export interface SettingRow {
   name: string
+  env_name: string
+  env_line: string
   secret: boolean
   value: string | null
   is_set: boolean
@@ -55,3 +57,6 @@ export interface InstallationSettings {
   restart_needed: number
   rows: SettingRow[]
 }
+
+/** #2129: the text and the QR code that add this factory to the Android app. The server draws the SVG. */
+export type ConnectPhone = { available: false } | { available: true; payload: string; svg: string }

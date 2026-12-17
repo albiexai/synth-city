@@ -93,7 +93,7 @@ from app.services.github_client import GithubClientResponseError
 from app.services.github_pr_size import PullLineSize, observe_pull_size, unfiltered_size
 from app.services.github_rate_limit_history import campaign_rate_limit_time
 from app.services.retro_bottleneck_service import (
-    BottleneckStage, CampaignBottleneckResponse, CampaignBottlenecks, RankingAttempt, build_bottlenecks,
+    BottleneckStage, CampaignBottlenecks, RankingAttempt, build_bottlenecks,
 )
 from app.services.retro_ci_status import RequiredRunKey, STATUS_SOURCE, StatusRun, status_runs
 
@@ -133,7 +133,7 @@ _clock = time.monotonic
 _cache: dict[int | tuple[int, str], tuple[float, tuple, Snapshot]] = {}
 # #1565: the build running now for a cache key. A second live read of the same campaign waits for it instead of
 # starting its own; before, every concurrent request built in parallel and they slowed each other down.
-_building: dict[int | tuple[int, str], asyncio.Future] = {}
+_building: dict[tuple[int | tuple[int, str], str, str], asyncio.Future] = {}
 # Interactive reads share one worker. Waiting scopes retain only identity and worker arguments, once per scope.
 _live_build: tuple[tuple, asyncio.Task[Snapshot | None]] | None = None
 _live_waiting: OrderedDict[tuple, tuple[float, tuple]] = OrderedDict()
@@ -645,17 +645,17 @@ async def _team_events(db, campaign: Campaign):
             FactoryAuditEvent.team_preset_id.in_(team)))))
 
 
-async def _fingerprint(db, campaign: Campaign, *, scoped: bool = False) -> tuple:
+async def _fingerprint(db, campaign: Campaign) -> tuple:
     """Everything the membership measures read from the database: any new or changed record misses the cache.
     The rate-limit measure is read again on every hit instead, with its windows, gaps and the recorder's state.
 
     The team lifetime's own repositories and work items are compared row by row (V1 review 6079984028): a newly
     watched repository, or a status change that leaves every maximum as it was, misses too.
 
-    ``scoped`` (#1260) reads the audit events of this team lifetime only, for the identity of an ask version: another
-    team's event never makes this campaign's ask stale. The cache keeps the global mark.
+    It reads the audit events of this team lifetime only (#1260): another team's event never makes this campaign's
+    ask or cached snapshot stale.
     """
-    events = await (_team_events(db, campaign) if scoped else db.scalar(select(func.max(FactoryAuditEvent.id))))
+    events = await _team_events(db, campaign)
     scopes = tuple((await db.execute(select(TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name,
                                             TeamGithubScope.created_at, AgentTeamPreset.parent_issue_url)
                                      .join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
@@ -774,13 +774,14 @@ async def _reuse_snapshot(db, campaign, cache_key, key):
     return None
 
 
-async def _build_live_read(engine, campaign_id, team_context_key, client, repository):
+async def _build_live_read(engine, campaign_id, team_context_key, selector, client, repository):
     sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     async with sessions() as db:
         if engine.dialect.name == "sqlite":
             await db.execute(text("BEGIN"))
         campaign = await db.get(Campaign, campaign_id)
-        if campaign is None or campaign.team_context_key != team_context_key or campaign.status == "finished":
+        if (campaign is None or campaign.team_context_key != team_context_key or campaign.selector != selector
+                or campaign.status == "finished"):
             return None
         options = {} if repository is None else {"repository": repository}
         return await build_snapshot(db, campaign, client, **options)
@@ -839,20 +840,20 @@ async def read_live_snapshot(db, campaign: Campaign, client, *, repository: str 
     hit = _cache.get(cache_key)
     if hit is not None and hit[0] > _clock() and hit[1][3]:
         now = _naive_utc(datetime.now(UTC))
-        fingerprint = await _fingerprint(db, campaign, scoped=True)
+        fingerprint = await _fingerprint(db, campaign)
         snapshot = await _reuse_snapshot(db, campaign, cache_key, (fingerprint, now, now, True))
         if snapshot is not None:
             return snapshot
     bind = db.bind
     engine = bind.engine if isinstance(bind, AsyncConnection) else bind
-    key = (engine, cache_key, campaign.team_context_key)
+    key = (engine, cache_key, campaign.team_context_key, campaign.selector)
     failure = _live_failures.pop(key, None)
     if failure is not None and failure[0] > _clock():
         _, repository_missing = failure
         if repository_missing:
             raise RepositoryNotInCampaign(repository)
         raise RuntimeError("Campaign snapshot build failed")
-    args = (engine, campaign.id, campaign.team_context_key, client, repository)
+    args = (engine, campaign.id, campaign.team_context_key, campaign.selector, client, repository)
     if _live_build is None:
         task = _start_live_read(key, args)
     elif _live_build[0] == key:
@@ -901,12 +902,13 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     if cached:
         # #1565: this team lifetime's own records key the cache. The factory-wide newest audit event changed on almost
         # every request, so the cache never hit; the ask identity already reads the team's events the same way.
-        key = (await _fingerprint(db, campaign, scoped=True), as_of, observed, live_read)
+        key = (await _fingerprint(db, campaign), as_of, observed, live_read)
         hit = await _reuse_snapshot(db, campaign, cache_key, key)
         if hit is not None:
             return hit
     single_flight = cached and live_read
-    pending = _building.get(cache_key) if single_flight else None
+    flight_key = (cache_key, campaign.team_context_key, campaign.selector)
+    pending = _building.get(flight_key) if single_flight else None
     if pending is not None:
         try:
             return await asyncio.shield(pending)
@@ -916,7 +918,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
             # V2 review (PR #1566): the building request was cancelled; this one builds instead of failing with it
     future = asyncio.get_running_loop().create_future() if single_flight else None
     if future is not None:
-        _building[cache_key] = future
+        _building[flight_key] = future
     try:
         # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
         args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
@@ -928,7 +930,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
         snapshot = await _build(*args, **options)
     except BaseException as error:
         if future is not None:
-            _building.pop(cache_key, None)
+            _building.pop(flight_key, None)
             if isinstance(error, asyncio.CancelledError):
                 future.cancel()  # waiters see a cancelled build and build again themselves
             elif not future.done():
@@ -940,7 +942,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     if cached:
         _cache[cache_key] = (_clock() + CACHE_SECONDS, key, snapshot)
     if future is not None:
-        _building.pop(cache_key, None)
+        _building.pop(flight_key, None)
         future.set_result(snapshot)
     return snapshot
 
@@ -3168,52 +3170,9 @@ async def latest(db, campaign_id: int) -> CampaignSnapshot | None:
                            .order_by(CampaignSnapshot.version.desc()).limit(1))
 
 
-async def read_bottlenecks(db, campaign: Campaign, client, *, previous_top: str | None) -> CampaignBottleneckResponse:
-    if campaign.status == "finished":
-        stored = await latest(db, campaign.id)
-        snapshot = Snapshot.model_validate(stored.payload) if stored is not None else None
-        source = "frozen" if stored is not None else "unavailable"
-    else:
-        snapshot = await build_snapshot(db, campaign, client)
-        source = "live"
-
-    rankings = snapshot.bottlenecks if snapshot is not None else None
-    if rankings is None:
-        start = snapshot.started_at if snapshot is not None else campaign.started_at
-        end = snapshot.as_of if snapshot is not None else campaign.finished_at or start
-        reason = "snapshot_without_bottlenecks" if snapshot is not None else "no_snapshot"
-        rankings = build_bottlenecks([], start=_naive_utc(start), as_of=_naive_utc(end),
-                                     group_coverage={"waiting": "unavailable", "process": "unavailable"},
-                                     unknown_reasons=[reason])
-    return CampaignBottleneckResponse(campaign_id=campaign.id, source=source,
-                                      bottlenecks=rankings.with_previous_top(previous_top))
-
-
 async def _first(db, campaign_id: int) -> CampaignSnapshot | None:
     return await db.scalar(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign_id,
                                                           CampaignSnapshot.version == 1))
-
-
-async def freeze(db, campaign: Campaign, client, *, actor: dict, as_of: datetime | None = None) -> Snapshot:
-    """The campaign's first frozen snapshot; the finish flow (#1261) calls this.
-
-    Idempotent (V1 review 6079984028): a repeated finish, or one racing it, returns the stored first version
-    unchanged. Only the Director's recompute adds versions.
-    """
-    campaign_id = campaign.id
-    stored = await _first(db, campaign_id)
-    if stored is not None:
-        return Snapshot.model_validate(stored.payload)
-    end = as_of or campaign.finished_at or datetime.now(UTC).replace(tzinfo=None)
-    snapshot = await build_snapshot(db, campaign, client, as_of=end, cached=False, include_suite_growth=True)
-    db.add(CampaignSnapshot(campaign_id=campaign_id, version=1, calculation_version=CALCULATION_VERSION,
-                            payload=snapshot.model_dump(mode="json"), created_by=actor["actor_kind"]))
-    try:
-        await db.commit()
-    except IntegrityError:  # a concurrent finish stored version 1 first: return it
-        await db.rollback()
-        return Snapshot.model_validate((await _first(db, campaign_id)).payload)
-    return snapshot
 
 
 _RECOMPUTE_ATTEMPTS = 5
@@ -3300,7 +3259,7 @@ async def _rate_sample(db, campaign: Campaign) -> FactoryMetricSample:
 async def _identity_of(db, campaign: Campaign, membership, rate: tuple) -> str:
     """The identity of the records that a snapshot reads (V1 reviews 128 and 129): this team lifetime's database
     records, the one membership observation, and the rate-limit evidence. Nothing here reads GitHub."""
-    records = await _fingerprint(db, campaign, scoped=True)
+    records = await _fingerprint(db, campaign)
     return hashlib.sha256(repr((records, _membership_part(membership), rate)).encode()).hexdigest()
 
 
@@ -3346,11 +3305,6 @@ async def _live_identity(
     if not membership.complete:
         return None, membership.unavailable or "membership_incomplete"
     return await _identity_of(db, campaign, membership, _rate_part(await _rate_sample(db, campaign))), None
-
-
-async def record_fingerprint(db, campaign: Campaign, client=None) -> str | None:
-    """The hash of what the snapshot reads, or None when the live membership cannot be read. No clock."""
-    return (await _live_identity(db, campaign, client))[0]
 
 
 async def _ask_row(db, campaign_id: int, fingerprint: str) -> CampaignSnapshot | None:

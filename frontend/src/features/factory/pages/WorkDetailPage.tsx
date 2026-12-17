@@ -13,7 +13,7 @@ import { SplitParts, StateText } from "../components/WorkTable";
 import { factoryQuery, isCampaignId } from "../filterHelpers";
 import { useObservation } from "../reads";
 import { ownerSessionEvidence, useNow } from "../sessionEvidence";
-import { waitingActorLabel } from "../waitingActor";
+import { securityReviewSentence, waitingSentence } from "../waitingActor";
 
 export function WorkDetailPage() {
   const { workItemId } = useParams();
@@ -23,6 +23,7 @@ export function WorkDetailPage() {
     `factory/work-items/${encodeURIComponent(workItemId ?? "")}`,
   );
   const w = state.data?.work_item;
+  const securityReview = securityReviewSentence(w?.review_facts);
   const comparison = state.data?.initial_path_comparison;
   const now = useNow();
   const title = w ? `#${w.item.issue_number} ${w.item.issue_title}` : null;
@@ -57,11 +58,9 @@ export function WorkDetailPage() {
             <PlanRefusalNotice refusal={w.item.plan_refusal} />
             <SplitParts work={w} />
             {w.waiting && !w.display_state && (
-              <p>
-                Waiting for {waitingActorLabel(w.waiting.actor)}
-                : {w.waiting.summary}
-              </p>
+              <p>{waitingSentence(w.waiting)}</p>
             )}
+            {securityReview && <p>{securityReview}</p>}
             {w.item.dispatch_status === "completed" && (
               <p>
                 Tracking finished; delivery and human review are unconfirmed

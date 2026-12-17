@@ -131,7 +131,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_check_inbox",
-    "description": "Read your Agent Mail inbox, including messages, context requests, handoffs, and\n    answers. Returned messages are marked read. Check before major work and after\n    finishing a task.",
+    "description": "Read your Agent Mail inbox, including messages, context requests, handoffs, and\n    answers. Member inbox reads mark messages as read. Managed Supervisors read the\n    external actor inbox, which has no unread-only filter.",
     "inputSchema": {
       "properties": {
         "unread_only": {
@@ -1065,7 +1065,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_prepare_work_remaining_summary",
-    "description": "Leader-only: prepare three short public lines for the main GitHub issue and PR.\n\n    This tool does not publish to GitHub. Use existing authorized GitHub access.\n    State what remains and who acts next. An effort range covers active work only;\n    name its scope and confidence. Omit both bounds when the estimate is unknown.\n    Publish after a safe checkpoint and refresh after source, scope or phase changes.\n    Reports grant no approval and do not satisfy review, CI or milestone gates.\n    Do not include private values, raw output, prompts or an inferred percentage.\n    ",
+    "description": "Leader-only: prepare three short public lines for the main GitHub issue and PR.\n\n    This tool does not publish to GitHub. Use existing authorized GitHub access.\n    State what remains and who acts next. An effort range covers active work only;\n    name its scope and confidence. Omit both bounds when the estimate is unknown.\n    Publish after a safe checkpoint and refresh after source, scope or phase changes.\n    Reports grant no approval and do not satisfy review, CI or milestone gates.\n    Do not include private values, raw output, prompts or an inferred percentage.\n    A progress_context_unavailable error can include a reason. The status_changed\n    reason is retryable after the server's one automatic retry.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1220,7 +1220,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_record_head_review",
-    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    ",
+    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    The review_kind argument records a general or security verdict for that head.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1274,6 +1274,15 @@ export const manifest = [
           ],
           "default": null,
           "title": "Corrections"
+        },
+        "review_kind": {
+          "default": "general",
+          "enum": [
+            "general",
+            "security"
+          ],
+          "title": "Review Kind",
+          "type": "string"
         }
       },
       "required": [
@@ -1400,7 +1409,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_render_pull_summary",
-    "description": "Leader-only, read-only: render the generated Human review summary and Work remaining blocks of a PR.\n\n    Facts come from recorded work, review and check facts, or from GitHub alone for a pull request that is not a\n    dispatched work item (plan, review and effort then read 'not recorded'). Estimate is always Unknown here;\n    the recorded effort limit is shown on its own line and is not an estimate of remaining work.\n    This call writes nothing and grants no approval, review or merge authority.\n    ",
+    "description": "Leader-only, read-only: render the generated Human review summary and Work remaining blocks of a PR.\n\n    Facts come from recorded work, review and check facts, or from GitHub alone for a pull request that is not a\n    dispatched work item (plan, review and effort then read 'not recorded'). Estimate is always Unknown here;\n    the recorded effort limit is shown on its own line and is not an estimate of remaining work.\n    If the tool returns github_checks_unavailable (HTTP 503), retry after a short delay.\n    This call writes nothing and grants no approval, review or merge authority.\n    ",
     "inputSchema": {
       "properties": {
         "scope_id": {

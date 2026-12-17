@@ -10,7 +10,7 @@ from datetime import datetime
 
 import httpx
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, inspect, select, update
 
 from app.api.v1.agent_teams import _RELEASABLE_STATUSES
 from app.models.database import FactoryAuditEvent, GithubAttemptScopeRevision, GithubHeadReview, GithubWorkItem
@@ -60,6 +60,27 @@ async def test_a_pr_merged_at_the_settled_head_records_the_merge_and_the_item_is
     # The settlement already decided this revision: it keeps its status, its time and its one outcome record.
     assert revision.status == "completed" and revision.completed_at == SETTLED_AT
     assert await _outcome_events(db, revision.id) == events_before
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_poll_observes_settled_revision_when_pr_number_is_expired(db, monkeypatch):
+    scope, item, revision, client = await _settled(db)
+    select_settled_revision = service._settled_revision
+
+    async def expire_pr_number_after_selection(session, row):
+        settled = await select_settled_revision(session, row)
+        if settled is not None:
+            # Recreate the incident's partial expiration at the observation boundary.
+            session.expire(row, ["pr_number"])
+            assert inspect(row).expired_attributes == {"pr_number"}
+        return settled
+
+    monkeypatch.setattr(service, "_settled_revision", expire_pr_number_after_selection)
+    await _tick(db, scope, client, item, revision)
+
+    assert item.dispatch_status == "merged"
+    assert revision.status == "completed" and revision.completed_at == SETTLED_AT
 
 
 @pytest.mark.invariant

@@ -2,6 +2,7 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"synth.local/client/internal/termtext"
@@ -29,8 +31,15 @@ var (
 
 type Client struct {
 	base       url.URL
+	origin     string // the only destination a session is sent to
 	http       *http.Client
 	credential credentialSource
+	sessions   SessionStore
+	expectedID string // Set only on a selection from the factory list.
+
+	mu         sync.Mutex
+	signinOn   bool // the controller said sign-in is on; kept for the life of the client
+	needSignIn bool // a request found that sign-in is needed
 }
 
 // Hostname identifies the configured endpoint, without a port or DNS lookup.
@@ -46,7 +55,7 @@ func (c *Client) Hostname() string {
 }
 
 type Query struct {
-	Team                   int64
+	Team, Campaign         int64
 	Category, Cursor, Sort string
 }
 
@@ -76,11 +85,12 @@ func (c *Client) Teams(ctx context.Context) ([]Team, error) {
 }
 
 type Page struct {
-	Items      []Work
-	Counts     map[string]int
-	Total      int
-	NextCursor string
-	Raw        json.RawMessage
+	CampaignSelector string
+	Items            []Work
+	Counts           map[string]int
+	Total            int
+	NextCursor       string
+	Raw              json.RawMessage
 }
 
 type Detail struct {
@@ -93,8 +103,9 @@ type Work struct {
 	Priority                                                                  int   // 1..9999; zero means no recorded priority.
 	OwnerSlotID, TeamID                                                       int64 `json:"-"`
 	GitHubOwner, GitHubRepo                                                   string
-	IssueNumber                                                               int64
+	IssueNumber, PR                                                           int64 // PR is zero when the item has no valid pull request.
 	Title, Category, Team, Repository, Owner, Waiting, Actor, Status, Session string
+	RawCategory                                                               string // set only when the controller sent a category this client does not know; Category is then "unknown"
 }
 
 // Plain neutralizes control characters (including bidi controls) in a single
@@ -106,18 +117,22 @@ func New(server string) (*Client, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
 		return nil, errors.New("server must be an HTTP(S) origin without credentials, path, query, or fragment")
 	}
-	return &Client{
-		base:       *u,
-		http:       &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		credential: environmentCredential,
-	}, nil
+	c := &Client{
+		base:     *u,
+		origin:   originOf(u),
+		http:     &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		sessions: FileSessionStore(DefaultSessionPath()),
+	}
+	c.credential = c.credentialFor
+	return c, nil
 }
 
 // HTTPError exposes only the public Factory error vocabulary. Neither arbitrary
 // error bodies nor request URLs (which can carry cursors) reach diagnostics.
 type HTTPError struct {
-	Status int
-	Code   string
+	Status     int
+	Code       string
+	RetryAfter string // the Retry-After header of a 429, unparsed
 }
 
 var messages = map[string]string{
@@ -125,6 +140,12 @@ var messages = map[string]string{
 	"invalid_cursor":     "Refresh from start with the selected filters.",
 	"resource_not_found": "The selected resource was not found.",
 	"projection_failed":  "Factory observations could not be loaded.",
+
+	"slow_down":                "Polling is too fast.",
+	"too_many_signin_attempts": "Too many sign-in attempts. Try again later.",
+	"github_state_invalid":     "The sign-in code is not valid.",
+	"access_denied":            "Sign-in was denied on GitHub.",
+	"not_team_director":        "Read only: you do not direct this team.",
 }
 
 func (e *HTTPError) Error() string {
@@ -139,58 +160,143 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) (json.
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, params url.Values, authenticated bool) (json.RawMessage, error) {
-	u := c.base
-	u.Path = path
-	u.RawQuery = params.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	raw, _, err := c.send(ctx, call{method: http.MethodGet, path: path, params: params, authenticated: authenticated})
+	return raw, err
+}
+
+// postJSON sends body as JSON. It accepts any 2xx status and returns it; an
+// error response also returns its status.
+func (c *Client) postJSON(ctx context.Context, path string, body any, authenticated bool) (json.RawMessage, int, error) {
+	payload, err := json.Marshal(body)
 	if err != nil {
-		return nil, errors.New("invalid Factory request")
+		return nil, 0, errors.New("invalid Factory request")
+	}
+	return c.send(ctx, call{method: http.MethodPost, path: path, body: payload, authenticated: authenticated})
+}
+
+// call is one request. session, when set, is a session that is not stored yet;
+// it is sent for this call only, and a 401 does not touch the store.
+type call struct {
+	method, path  string
+	params        url.Values
+	body          []byte
+	authenticated bool
+	session       string
+}
+
+func (c *Client) secureTransport() bool {
+	host := c.base.Hostname()
+	return c.base.Scheme == "https" || strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+}
+
+// credentials picks the one header a call carries. A stored session goes on
+// every call, reads included. The operator token goes only on authenticated
+// calls, by the rules in credentialFor.
+func (c *Client) credentials(ctx context.Context, k call) (header, value string, stored bool, err error) {
+	switch {
+	case k.session != "":
+		header, value = sessionHeader, k.session
+	case k.authenticated:
+		if header, value, err = c.credential(ctx); err != nil {
+			return "", "", false, err
+		}
+		if value == "" {
+			return "", "", false, errNoCredential
+		}
+		stored = header == sessionHeader
+	default:
+		session, found, err := c.sessions.Load(c.origin)
+		if err != nil || !found {
+			return "", "", false, err // no credential: the read goes out as it always did
+		}
+		header, value, stored = sessionHeader, session, true
+	}
+	if !c.secureTransport() {
+		if header == sessionHeader {
+			return "", "", false, errors.New("user sessions require HTTPS or a loopback controller")
+		}
+		return "", "", false, errors.New("operator credentials require HTTPS or a loopback controller")
+	}
+	return header, value, stored, nil
+}
+
+func (c *Client) send(ctx context.Context, k call) (json.RawMessage, int, error) {
+	u := c.base
+	u.Path = k.path
+	u.RawQuery = k.params.Encode()
+	var reader io.Reader
+	if k.body != nil {
+		reader = bytes.NewReader(k.body)
+	}
+	req, err := http.NewRequestWithContext(ctx, k.method, u.String(), reader)
+	if err != nil {
+		return nil, 0, errors.New("invalid Factory request")
 	}
 	req.Header.Set("Accept", "application/json")
-	if authenticated {
-		header, value := c.credential()
-		if value == "" {
-			return nil, errNoCredential
-		}
-		host := c.base.Hostname()
-		if c.base.Scheme != "https" && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
-			return nil, errors.New("operator credentials require HTTPS or a loopback controller")
-		}
+	if k.body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	header, value, stored, err := c.credentials(ctx, k)
+	if err != nil {
+		return nil, 0, err
+	}
+	if value != "" {
 		req.Header.Set(header, value)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("%w: request timed out", ErrUnavailable)
+			return nil, 0, fmt.Errorf("%w: request timed out", ErrUnavailable)
 		}
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		status := &HTTPError{Status: resp.StatusCode}
-		var envelope struct{ Detail struct{ Code string } }
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
-		if err == nil && len(body) <= 8192 && json.Unmarshal(body, &envelope) == nil {
-			if _, ok := messages[envelope.Detail.Code]; ok {
-				status.Code = envelope.Detail.Code
-			}
+	if resp.StatusCode != http.StatusOK && (k.method == http.MethodGet || resp.StatusCode/100 != 2) {
+		status := &HTTPError{Status: resp.StatusCode, Code: errorCode(resp.Body)}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			status.RetryAfter = resp.Header.Get("Retry-After")
 		}
-		return nil, status
+		if resp.StatusCode == http.StatusUnauthorized && k.session == "" && k.path != statusPath {
+			return nil, resp.StatusCode, c.unauthorized(ctx, status, stored, value, k.authenticated)
+		}
+		return nil, resp.StatusCode, status
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
-		return nil, fmt.Errorf("%w: response interrupted", ErrUnavailable)
+		return nil, 0, fmt.Errorf("%w: response interrupted", ErrUnavailable)
 	}
 	if len(raw) > maxResponse {
-		return nil, errors.New("Factory response exceeds size limit")
+		return nil, 0, errors.New("Factory response exceeds size limit")
 	}
-	return raw, nil
+	return raw, resp.StatusCode, nil
+}
+
+// errorCode reads the public error code of a failed response. The controller
+// sends it as detail.code or as a plain detail string. Nothing else is kept.
+func errorCode(body io.Reader) string {
+	raw, err := io.ReadAll(io.LimitReader(body, 8193))
+	if err != nil || len(raw) > 8192 {
+		return ""
+	}
+	var envelope struct{ Detail json.RawMessage }
+	if json.Unmarshal(raw, &envelope) != nil {
+		return ""
+	}
+	var code string
+	var object struct{ Code string }
+	if json.Unmarshal(envelope.Detail, &code) != nil && json.Unmarshal(envelope.Detail, &object) == nil {
+		code = object.Code
+	}
+	if _, ok := messages[code]; !ok {
+		return ""
+	}
+	return code
 }
 
 func listParams(q Query) (url.Values, error) {
@@ -200,6 +306,12 @@ func listParams(q Query) (url.Values, error) {
 	}
 	if q.Team > 0 {
 		params.Set("team_id", strconv.FormatInt(q.Team, 10))
+	}
+	if q.Campaign < 0 {
+		return nil, errors.New("campaign ID must be positive")
+	}
+	if q.Campaign > 0 {
+		params.Set("campaign_id", strconv.FormatInt(q.Campaign, 10))
 	}
 	if q.Category != "" {
 		if !ValidCategoryFilter(q.Category) {
@@ -233,11 +345,11 @@ func (c *Client) listPage(ctx context.Context, params url.Values) (Page, error) 
 	if err != nil {
 		return Page{}, err
 	}
-	return decodePage(raw, params.Get("sort"))
+	return decodePage(raw, params)
 }
 
 // SearchIssue finds every linked GitHub issue with this number in the selected
-// team and category. It searches from the beginning regardless of the board cursor.
+// team, campaign and category. It starts at the beginning regardless of the board cursor.
 func (c *Client) SearchIssue(ctx context.Context, q Query, number int64) ([]Work, error) {
 	if number <= 0 {
 		return nil, errors.New("issue number must be positive")

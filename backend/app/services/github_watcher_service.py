@@ -24,6 +24,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.models.schemas import GithubDesignReviewSettings
+from app.services.campaign_record_service import milestone_title
 from app.services.github_client import GithubClient, GithubClientResponseError, github_client
 from app.services.github_design_reference import observe_design_references
 from app.services.github_dispatch_difficulty import difficulty_from_labels, observe_issue_difficulty
@@ -33,7 +34,7 @@ from app.services.github_work_item_disposition_service import deferral_facts
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
-from app.services.operations_health_service import operations_health_service
+from app.services.operations_health_service import operations_health_service, record_uncovered_notice
 from app.services.session_recovery import recover_session
 
 _ACTIVE_STATUSES = ("dispatched", "verifying", "awaiting_human_review")
@@ -203,10 +204,9 @@ async def milestone_routes(db, scope):
                                  .where(*_repository_scope(scope)))).all())
 
 
-def milestone_title(issue):
-    milestone = issue.get("milestone")
-    title = milestone.get("title") if isinstance(milestone, dict) else None
-    return title if isinstance(title, str) else None
+def matches_milestone_route(routes: dict[int, str | None], team_id: int, title: str | None) -> bool:
+    matches = {candidate for candidate, configured in routes.items() if configured and configured == title}
+    return matches == {team_id} if routes.get(team_id) else not matches
 
 
 async def _wait_issue_observations(db, scope, client, labeled):
@@ -437,6 +437,8 @@ async def _notify_milestone_exit(db, scope, item, title):
             db.add(MailMessage(kind="message", audience_type="team_preset", audience_id=str(preset.id),
                 subject=subject, body_markdown=body, delivery_key=delivery,
                 payload={"notice": "issue_milestone_changed", "supervisor_actor_id": preset.supervisor_actor_id}))
+    elif preset is not None:
+        await record_uncovered_notice(db, preset.id, "issue_milestone_changed")
     await db.commit()
 
 
@@ -493,8 +495,7 @@ class GithubWatcherService:
         deferrals = await _load_milestone_deferrals(db, scope, open_labeled.keys())
         for number, issue in open_labeled.items():
             title = milestone_title(issue)
-            matches = {team_id for team_id, configured in routes.items() if configured and configured == title}
-            if (matches != {scope.preset_id} if milestone else bool(matches)):
+            if not matches_milestone_route(routes, scope.preset_id, title):
                 continue
             if number in blocked:
                 continue

@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import authorize_admin
 from app.database import get_db
+from app.services import access_revocation
 from app.services.agent_bridge.terminal_access import (
-    attach_member_authorized,
+    allow_legacy_terminal,
     authorize_terminal_ticket,
+    refuse_supervisor_pane,
     discovered_pane,
     require_preview_pane_id,
 )
@@ -66,12 +68,12 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
-    member_user_id = None
+    principal = None
     if purpose in ("readonly", "interactive") and signin_enabled():
         # Sign-in-on tickets require a discovered session and the caller's authority to watch it.
-        member_user_id = await authorize_terminal_ticket(request, db, target)
+        principal = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
-    return {"token": _terminal_tokens.issue(target, purpose, member_user_id=member_user_id)}
+    return {"token": _terminal_tokens.issue(target, purpose, principal=principal)}
 
 
 def _is_same_origin(origin: str, websocket: WebSocket) -> bool:
@@ -117,22 +119,27 @@ async def session_terminal(
     token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
     grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
     if grant is None:
-        await websocket.close(code=4401, reason="Invalid or expired token")
+        await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="Invalid or expired token")
         return
 
     read_only = mode != "interactive"
     attach_target = None
+    pane_pid = None
     if signin_enabled():
+        if not await allow_legacy_terminal(websocket, target):
+            return
         # With sign-in on, attach uses the current discovered pane after checking a member's team authority.
         pane = discovered_pane(target)
         if pane is None:
             await websocket.close(code=4404, reason="Session not found")
             return
-        if grant.member_user_id is not None and not await attach_member_authorized(pane, grant.member_user_id):
-            await websocket.close(code=4403, reason="Admin required")
-            return
         attach_target = pane.pane_id
-    relay = PtyRelay(target=target, read_only=read_only, attach_target=attach_target)
+        pane_pid = pane.pid
+    if not await access_revocation.terminal_grant_allowed(grant, pane_pid):
+        await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="access_ended")
+        return
+    relay = PtyRelay(target=target, read_only=read_only, attach_target=attach_target,
+                     principal=grant.principal, pane_pid=pane_pid)
     await relay.run(websocket, subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
 
 
@@ -154,7 +161,7 @@ def spawn_session_endpoint(request: SpawnRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.delete("/sessions/{target}")
+@router.delete("/sessions/{target}", dependencies=[Depends(refuse_supervisor_pane)])
 def kill_session_endpoint(
     target: str,
     cleanup_worktree: bool = False,

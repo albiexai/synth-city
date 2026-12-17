@@ -23,22 +23,30 @@ from app.models.schemas import (
 )
 from app.config import settings
 from app.api.v1.deps import authorize_admin, route_mail_session
-from app.api.v1.read_authority import authorize_attachment_ticket
+from app.api.v1.read_authority import ActorReadIdentity, authorize_attachment_ticket
+from app.services import access_revocation
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_bridge.discovery import capture_pane_preview, discover_agent_sessions
 from app.services.agent_bridge.terminal_access import (
-    attach_member_authorized,
+    allow_legacy_terminal,
     authorize_terminal_ticket,
+    refuse_supervisor_pane,
     discovered_pane,
     require_preview_pane_id,
+    user_ticket_principal,
 )
+from app.services.principal import Principal
+from app.services.team_targets import team_for
 from app.services.user_sessions import signin_enabled
 from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
 from app.services.agent_bridge.spawn import kill_session, spawn_session
 from app.services.bridge_terminal_tokens import (
+    ActorTicketPrincipal,
+    MailTicketPrincipal,
     TERMINAL_PROTOCOL_PREFIX,
     TerminalPurpose,
     TerminalTokenStore,
+    TerminalPrincipal,
     token_from_protocol_header,
 )
 from app.services.providers import get_provider
@@ -330,14 +338,27 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
-    member_user_id = None
+    principal: TerminalPrincipal | None = None
     if signin_enabled():
         if purpose == "attachment":
-            await authorize_attachment_ticket(request)
+            identity = await authorize_attachment_ticket(request)
+            await refuse_supervisor_pane(target)
+            if isinstance(identity, MailAgentSession):
+                principal = MailTicketPrincipal(identity.member_id, identity.id, identity.pane_id,
+                                               identity.bound_pane_pid, identity.bound_pane_proc_start)
+            elif isinstance(identity, ActorReadIdentity):
+                team_id = await team_for(db, "pane", target)
+                if team_id is None or team_id not in identity.team_ids:
+                    raise HTTPException(403, detail={"code": "not_team_member"})
+                principal = ActorTicketPrincipal(identity.actor_id, team_id)
+            else:
+                if isinstance(identity, Principal) and identity.role != "admin":
+                    raise HTTPException(403, detail={"code": "admin_required"})
+                principal = await user_ticket_principal(db, identity)
         else:
-            member_user_id = await authorize_terminal_ticket(request, db, target)
+            principal = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
-    return {"token": _terminal_tokens.issue(target, purpose, member_user_id=member_user_id)}
+    return {"token": _terminal_tokens.issue(target, purpose, principal=principal)}
 
 
 def _is_same_origin_host(origin: str, request_host: str) -> bool:
@@ -357,16 +378,21 @@ def _is_same_origin(origin: str, websocket: WebSocket) -> bool:
     return _is_same_origin_host(origin, (websocket.headers.get("host") or "").lower())
 
 
-def _require_attachment_access(
+async def _require_attachment_access(
     request: Request,
     token: str,
     target: str,
+    db: AsyncSession,
 ) -> None:
     origin = request.headers.get("origin", "")
     if origin and not _is_same_origin_host(origin, (request.headers.get("host") or "").lower()):
         raise HTTPException(status_code=403, detail="Invalid origin")
-    if not _terminal_tokens.consume(token, target, "attachment"):
+    grant = _terminal_tokens.consume_grant(token, target, "attachment")
+    if grant is None or grant.principal is not None and not await access_revocation.still_allowed(
+        db, grant.principal, target=target, pane_pid=None, pane_proc_start=None, interactive=True,
+    ):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+    await refuse_supervisor_pane(target)
 
 
 @router.websocket("/sessions/{target:path}/terminal")
@@ -383,21 +409,26 @@ async def session_terminal(
     token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
     grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
     if grant is None:
-        await websocket.close(code=4401, reason="Invalid or expired token")
+        await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="Invalid or expired token")
         return
 
     attach_target = None
+    pane_pid = None
     if signin_enabled():
+        if not await allow_legacy_terminal(websocket, target):
+            return
         # With sign-in on, attach uses the current discovered pane after checking a member's team authority.
         pane = discovered_pane(target)
         if pane is None:
             await websocket.close(code=4404, reason="Session not found")
             return
-        if grant.member_user_id is not None and not await attach_member_authorized(pane, grant.member_user_id):
-            await websocket.close(code=4403, reason="Admin required")
-            return
         attach_target = pane.pane_id
-    relay = PtyRelay(target=target, read_only=mode != "interactive", attach_target=attach_target)
+        pane_pid = pane.pid
+    if not await access_revocation.terminal_grant_allowed(grant, pane_pid):
+        await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="access_ended")
+        return
+    relay = PtyRelay(target=target, read_only=mode != "interactive", attach_target=attach_target,
+                     principal=grant.principal, pane_pid=pane_pid)
     await relay.run(websocket, subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
 
 
@@ -412,7 +443,7 @@ async def upload_session_attachment(
     token: str = Header(default="", alias="X-Synth-City-Terminal-Token"),
     db: AsyncSession = Depends(get_db),
 ):
-    _require_attachment_access(request, token, target)
+    await _require_attachment_access(request, token, target, db)
     try:
         content = await file.read(settings.bridge_attachment_max_bytes + 1)
         return await agent_bridge_attachment_service.create_attachment(
@@ -435,7 +466,7 @@ async def list_session_attachments(
     token: str = Header(default="", alias="X-Synth-City-Terminal-Token"),
     db: AsyncSession = Depends(get_db),
 ):
-    _require_attachment_access(request, token, target)
+    await _require_attachment_access(request, token, target, db)
     attachments = await agent_bridge_attachment_service.list_attachments(db, target=target)
     return BridgeAttachmentListResponse(attachments=attachments)
 
@@ -453,7 +484,7 @@ async def paste_session_attachment(
     principal: MailAgentSession | None = Depends(route_mail_session),
     db: AsyncSession = Depends(get_db),
 ):
-    _require_attachment_access(request, token, target)
+    await _require_attachment_access(request, token, target, db)
     send_target = None
     if principal is not None:
         if (
@@ -502,7 +533,7 @@ async def delete_session_attachment(
     token: str = Header(default="", alias="X-Synth-City-Terminal-Token"),
     db: AsyncSession = Depends(get_db),
 ):
-    _require_attachment_access(request, token, target)
+    await _require_attachment_access(request, token, target, db)
     try:
         return await agent_bridge_attachment_service.delete_attachment(
             db,
@@ -583,7 +614,7 @@ def spawn_session_endpoint(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@router.delete("/sessions/{target}")
+@router.delete("/sessions/{target}", dependencies=[Depends(refuse_supervisor_pane)])
 def kill_session_endpoint(
     target: str,
     cleanup_worktree: bool = False,

@@ -202,12 +202,28 @@ async def test_a_campaign_is_bound_to_the_team_lifetime_with_its_selector(db, wo
 @pytest.mark.invariant
 async def test_a_malformed_selector_is_refused(tmp_path):
     # Scenario: each malformed selector on a database of its own (was 6 parametrized cases).
-    for n, selector in enumerate(["", "label:", "milestone:  ", "parent:1238", "Label:v4.4", "v4.4"]):
+    for n, selector in enumerate([
+        "", "label:", "milestone:  ", "parent:1238", "Label:v4.4", "v4.4",
+        "milestone: -label:clients", "milestone:v4.4 -label:", "milestone:v4.4 -label",
+        "milestone:v4.4 -milestone:old", "milestone:v4.4 -label:first -label:second",
+    ]):
         async with fresh_world(tmp_path, f"selector-{n}") as (db, world):
             with pytest.raises(campaigns.CampaignError) as refused:
                 await campaigns.start(db, world.team, selector, started_at=T0, actor=OPERATOR)
             assert refused.value.code == "campaign_selector_invalid", selector
             assert (await db.scalars(select(Campaign))).all() == [], selector
+
+
+async def test_selector_boundaries_preserve_whitespace_and_colons_in_names():
+    selection = campaigns.CampaignSelector
+    for selector, expected in [
+        ("label:project:next ", selection("label", "project:next ")),
+        ("milestone:Design release", selection("milestone", "Design release")),
+        ("milestone:Design release \t  -label:client: mobile apps",
+         selection("milestone", "Design release", "client: mobile apps")),
+        ("label:project:next -label:old work", selection("label", "project:next", "old work")),
+    ]:
+        assert campaigns.parse_selector(selector) == expected
 
 
 @pytest.mark.invariant
@@ -503,3 +519,39 @@ async def test_the_label_reader_refuses_an_issue_without_the_label():
                                  base_url="https://api.github.com") as http:
         with pytest.raises(GithubClientResponseError):
             await GithubClient(http=http).list_label_issues("o", "r", "v4.4")
+
+
+@pytest.mark.parametrize("ambient", [True, False])
+async def test_repository_issue_window_preserves_cutoff_and_authentication_across_pages(ambient):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        assert request.headers["authorization"] == "Bearer synthetic-test-key"
+        if request.url.path == "/repos/o/r":
+            return httpx.Response(200, json={"id": 71, "full_name": "o/r"})
+        assert request.url.params["since"] == "2026-11-20T09:00:00Z"
+        assert request.url.params["state"] == "all"
+        if request.url.params.get("page") == "2":
+            return httpx.Response(200, json=[_issue("r", 2, state="closed")])
+        next_page = ("<https://api.github.com/repositories/71/issues?"
+                     "since=2026-11-20T09%3A00%3A00Z&state=all&per_page=100&page=2>; rel=\"next\"")
+        return httpx.Response(200, json=[_issue("r", 1), {"number": 5, "pull_request": {}}],
+                              headers={"Link": next_page})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        github = GithubClient(http=http, token="synthetic-test-key" if ambient else "")
+        issues = await github.list_issues_updated_since(
+            "o", "r", datetime(2026, 11, 20, 9), token=None if ambient else "synthetic-test-key",
+        )
+    assert [issue["number"] for issue in issues] == [1, 2] and len(seen) == 3
+
+
+async def test_repository_issue_window_refuses_an_unauthenticated_read():
+    def handle_read(_request):
+        raise AssertionError("Repository issue request should not be sent")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_read), base_url="https://api.github.com") as http:
+        github = GithubClient(http=http, token="")
+        with pytest.raises(GithubClientResponseError, match="authentication was unavailable"):
+            await github.list_issues_updated_since("o", "r", datetime(2026, 11, 20, 9))

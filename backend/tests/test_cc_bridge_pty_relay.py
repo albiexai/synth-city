@@ -12,6 +12,7 @@ import sys
 import termios
 import threading
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from starlette.websockets import WebSocketState
@@ -62,7 +63,9 @@ class FakeWebSocket:
         if self.fail_send:
             raise RuntimeError("send failed")
 
-    async def close(self):
+    async def close(self, code=1000, reason=""):
+        self.close_code = code
+        self.close_reason = reason
         self.closed = True
         self.client_state = WebSocketState.DISCONNECTED
 
@@ -85,6 +88,78 @@ def fake_relay_io(monkeypatch):
     )
     monkeypatch.setattr(loop, "remove_reader", lambda fd: removed_fds.append(fd))
     return callbacks, removed_fds, processes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_authority_close_uses_4401_and_relay_unregisters(monkeypatch, revoked):
+    from app.services import access_revocation
+    from app.services.bridge_terminal_tokens import TicketPrincipal
+
+    _, _, processes = fake_relay_io(monkeypatch)
+    websocket = FakeWebSocket(disconnect_first=not revoked)
+    relay = pty_relay.PtyRelay("fixture:0.0", principal=TicketPrincipal(1, None, False))
+    allowed = True
+
+    async def current_authority(_conn):
+        return allowed
+
+    monkeypatch.setattr(access_revocation, "connection_allowed", current_authority)
+    task = asyncio.create_task(relay.run(websocket))
+    await asyncio.wait_for(websocket.receive_started.wait(), timeout=1)
+    allowed = False
+    if revoked:
+        assert await access_revocation.recheck() == 1
+    await asyncio.wait_for(task, timeout=1)
+
+    if revoked:
+        assert (websocket.close_code, websocket.close_reason) == (4401, "access_ended")
+    assert processes[0].terminate_calls == 1
+    assert await access_revocation.recheck() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove_recheck", [
+    False,
+    pytest.param(True, marks=(pytest.mark.removal_probe,
+        pytest.mark.xfail(strict=True, raises=AssertionError, reason="Registration must be followed by an authority read."))),
+])
+async def test_relay_rechecks_authority_lost_after_route_check(monkeypatch, remove_recheck):
+    from app.api.v1.agent_bridge import router
+    from app.services import access_revocation
+    from app.services.agent_bridge.terminal_access import DiscoveredPane
+    from app.services.bridge_terminal_tokens import TerminalTokenStore, TicketPrincipal
+
+    target = "fixture:0.0"
+    store = TerminalTokenStore()
+    token = store.issue(target, "readonly", principal=TicketPrincipal(1, None, False))
+    websocket = FakeWebSocket()
+    websocket.headers = {"sec-websocket-protocol": f"deck-terminal.{token}"}
+    allowed = True
+
+    async def route_read(_grant, _pid):
+        nonlocal allowed
+        assert allowed
+        allowed = False
+        assert await access_revocation.recheck() == 0
+        return True
+
+    async def registered_read(_conn):
+        return allowed or remove_recheck
+
+    attach = AsyncMock()
+    monkeypatch.setattr(router, "_terminal_tokens", store)
+    monkeypatch.setattr(router, "signin_enabled", lambda: True)
+    monkeypatch.setattr(router, "discovered_pane", lambda _target: DiscoveredPane("%7", 12))
+    monkeypatch.setattr(pty_relay, "pane_start", AsyncMock(return_value="34"))
+    monkeypatch.setattr(access_revocation, "terminal_grant_allowed", route_read)
+    monkeypatch.setattr(access_revocation, "connection_allowed", registered_read)
+    monkeypatch.setattr(pty_relay.PtyRelay, "_run", attach)
+
+    await router.session_terminal(websocket, target)
+    assert websocket.closed and websocket.close_code == 4401
+    attach.assert_not_awaited()
+    assert await access_revocation.recheck() == 0
 
 
 def test_parse_control_message_resize():

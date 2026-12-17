@@ -3,13 +3,15 @@ import logging
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import (
     enforce_director_access_path, operator_audit_actor, operator_write_context, require_operator,
-    route_authority_identity,
+    route_authority_identity, route_principal,
 )
+from app.api.v1.read_authority import require_user_or_legacy_operator
 from app.database import get_db
 from app.models.database import MailExternalActor
 from app.models.schemas import (
@@ -35,6 +37,8 @@ from app.services.external_agent_mail_service import (
     ExternalAgentMailAuthError,
     ExternalAgentMailCredentialError,
     ExternalAgentMailRateLimitError,
+    ExternalThreadMissing,
+    ExternalThreadUnavailable,
     external_agent_mail_service,
 )
 from app.services.factory_audit_service import AuditWriteError
@@ -43,6 +47,8 @@ from app.services.campaign_pace_catalog import Submission
 from app.services.mail_redaction import redact_lease_thread
 from app.services.principal import Principal
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
+from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
+from app.services.supervisor_ownership import SupervisorOwnershipError, assign_owner, unowned_supervisors
 
 from app.services.github_coordination_service import CoordinationError
 from app.services.github_issue_difficulty_service import set_issue_difficulty
@@ -67,9 +73,20 @@ def _is_loopback_request(request: Request) -> bool:
 
 
 async def external_actor(
+    request: Request,
     authorization: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> MailExternalActor:
+    caller = await resolve_supervisor_caller(request, db)
+    if caller is not None:
+        actor = await db.scalar(select(MailExternalActor).where(
+            MailExternalActor.id == caller.actor_id, MailExternalActor.revoked_at.is_(None),
+            MailExternalActor.owner_user_id == caller.owner_user_id,
+        ).execution_options(populate_existing=True))
+        if actor is None:
+            raise HTTPException(403, detail="supervisor_pane_not_bound")
+        return actor
+
     try:
         return await external_agent_mail_service.authenticate_actor(
             db,
@@ -182,16 +199,47 @@ async def restore_external_actor(
     return await _change_actor_credential(db, actor_id, "restore", write_context)
 
 
-@router.get("/actors", response_model=list[MailExternalActorInventoryEntry],
-            dependencies=[Depends(require_operator)])
-async def list_external_actors(response: Response, db: AsyncSession = Depends(get_db)):
-    response.headers["Cache-Control"] = "no-store"
+class SupervisorOwnerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: int = Field(gt=0, le=2**63 - 1, strict=True)
+
+
+@router.put("/actors/{actor_id}/owner", status_code=204)
+async def assign_supervisor_owner(
+    actor_id: ActorId, payload: SupervisorOwnerRequest, request: Request, db: AsyncSession = Depends(get_db),
+):
+    principal = route_principal(request)
+    if principal.credential == "session":
+        # Release the session touch before assign_owner takes the user-policy lock.
+        await db.commit()
+    try:
+        await assign_owner(db, actor_id, payload.user_id, principal=principal)
+    except SupervisorOwnershipError as exc:
+        detail = {"code": exc.code} if exc.code == "admin_required" else exc.code
+        raise HTTPException(status_code=exc.status, detail=detail) from exc
+
+
+async def _actor_inventory(db, *filters):
     fields = MailExternalActor
     rows = await db.execute(select(
         fields.id, fields.actor_key, fields.display_name, fields.kind,
         fields.created_at, fields.last_used_at, fields.revoked_at,
-    ).order_by(fields.actor_key))
+    ).where(*filters).order_by(fields.actor_key))
     return [MailExternalActorInventoryEntry.model_validate(row) for row in rows.mappings()]
+
+
+@router.get("/actors", response_model=list[MailExternalActorInventoryEntry],
+            dependencies=[Depends(require_operator)])
+async def list_external_actors(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return await _actor_inventory(db)
+
+
+@router.get("/actors/unowned-supervisors", response_model=list[MailExternalActorInventoryEntry],
+            dependencies=[Depends(require_user_or_legacy_operator)])
+async def list_unowned_supervisors(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return await _actor_inventory(db, unowned_supervisors())
 
 
 @router.get("/actors/me", response_model=MailExternalActorResponse)
@@ -212,7 +260,10 @@ async def _checkin_credential(
     except ValueError:
         payload = None
     if not isinstance(payload, dict) or payload.get("run_id") is None:
-        return await external_actor(authorization, db)
+        return await external_actor(request, authorization, db)
+    if SESSION_HEADER in request.headers:
+        await resolve_supervisor_caller(request, db)
+        raise HTTPException(403, detail="managed_report_refused")
 
     token = _bearer_token(authorization)
     if not token:
@@ -223,6 +274,7 @@ async def _checkin_credential(
 
 @router.post("/supervisor-checkin", response_model=SupervisorReportObservation)
 async def checkin_supervisor(
+    http_request: Request,
     request: SupervisorCheckinRequest,
     credential: MailExternalActor | str = Depends(_checkin_credential),
     db: AsyncSession = Depends(get_db),
@@ -243,7 +295,10 @@ async def checkin_supervisor(
         if actor is None:
             raise HTTPException(status_code=403, detail="managed_report_refused")
     try:
-        return await supervisor_checkin(db, actor, request.preset_id, request.next_check_at, request.note, managed=managed)
+        return await supervisor_checkin(
+            db, actor, request.preset_id, request.next_check_at, request.note, managed=managed,
+            via="pane" if getattr(http_request.state, "supervisor_caller", None) is not None else "token",
+        )
     except PermissionError as exc:
         if managed:
             logging.getLogger(__name__).warning("managed_report_denied: binding changed before write")
@@ -303,10 +358,13 @@ async def submit_supervisor_campaign_pace(
 
 @router.post("/broadcasts", response_model=ExternalAgentMailSendResponse)
 async def send_external_agent_mail_broadcast(
+    http_request: Request,
     request: ExternalAgentMailMessageRequest,
     actor: MailExternalActor = Depends(external_actor),
     db: AsyncSession = Depends(get_db),
 ):
+    if SESSION_HEADER in http_request.headers:
+        raise HTTPException(403, detail="supervisor_route_not_allowed")
     if request.audience_type == "operator_global":
         raise HTTPException(status_code=403, detail="operator_global_forbidden")
     if request.audience_type not in {"team_preset", "repository", "work_item"}:
@@ -366,6 +424,8 @@ async def reply_external_agent_mail_thread(
 ):
     try:
         return await external_agent_mail_service.reply_in_thread(db, actor, message_id, request)
+    except (ExternalThreadMissing, ExternalThreadUnavailable) as exc:
+        raise HTTPException(status_code=404, detail="thread_not_found") from exc
     except PermissionError as exc:
         raise _send_refusal(exc) from exc
     except ExternalAgentMailRateLimitError as exc:
@@ -397,10 +457,9 @@ async def get_external_agent_mail_thread(
         return redact_lease_thread(
             await external_agent_mail_service.thread(db, actor, message_id)
         )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (PermissionError, ValueError) as exc:
+        # A refusal must not reveal whether the message exists.
+        raise HTTPException(status_code=404, detail="thread_not_found") from exc
 
 
 @router.get("/requests/{message_id}/status", response_model=ExternalAgentMailRequestStatus)
@@ -411,6 +470,8 @@ async def get_external_agent_mail_request_status(
 ):
     try:
         return redact_lease_thread(await external_agent_mail_service.request_status(db, actor, message_id))
+    except (ExternalThreadMissing, ExternalThreadUnavailable) as exc:
+        raise HTTPException(status_code=404, detail="thread_not_found") from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -431,6 +492,8 @@ async def wait_external_agent_mail_request_status(
             message_id,
             timeout_seconds,
         ))
+    except (ExternalThreadMissing, ExternalThreadUnavailable) as exc:
+        raise HTTPException(status_code=404, detail="thread_not_found") from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:

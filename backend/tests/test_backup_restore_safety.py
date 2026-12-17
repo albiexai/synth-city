@@ -79,15 +79,17 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
 
     from app.models.database import Backup, Base
     from app.services.backup_service import BackupService
+    from app.services.instance_identity import install_factory_instance
 
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    from app.models.schemas import RestoreOptions
+    from app.models.schemas import DependencyInstallRequest
     from app.services import backup_service
 
     skills = home / ".claude" / "skills"
     (skills / "ok").mkdir(parents=True)
+    (skills / "ok" / "package.json").write_text("{}")
     (tmp_path / "outside-skill").mkdir()
     (skills / "linked").symlink_to(tmp_path / "outside-skill")
     (home / ".claude" / "up").symlink_to(home)  # a link inside ~/.claude back to the home folder
@@ -148,16 +150,23 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
         monkeypatch.setattr(os, fn, lambda target, *a, _orig=original, **k: (
             staged.append(parent_mode(target)) if isinstance(target, int) else None, _orig(target, *a, **k))[1])
     monkeypatch.setattr(backup_service.BackupService, "_install_skill_dependencies",
-                        lambda self, path: installed.append(path) or (True, ""))
+                        lambda self, path, managers: installed.append(path) or (True, ""))
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await install_factory_instance(conn)
     async with async_sessionmaker(engine, expire_on_commit=False)() as db:
         db.add(Backup(name="b", file_path=str(archive), scope="user", size_bytes=archive.stat().st_size))
         db.add(Backup(name="p", file_path=str(archive), scope="project", size_bytes=archive.stat().st_size))
         await db.commit()
         user_id, project_id = (await db.scalars(__import__("sqlalchemy").select(Backup.id).order_by(Backup.id))).all()
-        result = await BackupService(db).restore_backup(user_id, options=RestoreOptions(install_dependencies=True))
+        service = BackupService(db)
+        result = await service.restore_backup(user_id)
+        request = DependencyInstallRequest()
+        install_preview = await service.install_dependencies(user_id, request)
+        assert not installed and install_preview.confirmation_required
+        request.confirmation_token = install_preview.confirmation_required.token
+        await service.install_dependencies(user_id, request)
         no_project = await BackupService(db).restore_backup(project_id)
         # V1's fifth review: a project path that runs through a link is refused, not followed
         (home / "real-project").mkdir()

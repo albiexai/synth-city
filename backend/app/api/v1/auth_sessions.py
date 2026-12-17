@@ -3,17 +3,22 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Response
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from pydantic import UUID4, BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import require_route_authority, route_principal
+from app.config import settings
 from app.database import get_db
 from app.models.database import FactoryUser, UserSession
+from app.services.instance_identity import configured_factory_name, read_factory_instance_id
 from app.services.principal import Principal
 from app.services.team_directors_service import list_directed_preset_ids
-from app.services.user_sessions import SessionClient, device_flow_enabled, revoke_session, signin_enabled
+from app.services.user_sessions import (
+    USER_SESSION_HEADER, SessionClient, device_flow_enabled, resolve_mobile_session_identity, revoke_session,
+    signin_enabled,
+)
 
 router = APIRouter(prefix="/auth")
 Database = Annotated[AsyncSession, Depends(get_db)]
@@ -38,6 +43,19 @@ class UserIdentity(BaseModel):
     credential: Literal["emergency_key", "session"]
     directed_preset_ids: list[int] | Literal["all"]
     github_avatar_url: str | None
+
+
+class AuthenticatedFactoryIdentity(UserIdentity):
+    instance_id: UUID4
+    factory_name: str | None
+    # #2402: signed-in clients compare their version with this one; the public /health omits it with sign-in on.
+    controller_version: str
+
+
+class AuthStatus(BaseModel):
+    signin_enabled: bool
+    device_flow_enabled: bool
+    instance_id: UUID4
 
 
 async def read_user_identity(
@@ -65,22 +83,38 @@ class SessionRead(BaseModel):
 
 
 @router.get("/status")
-async def auth_status() -> dict[str, bool]:
-    return {"signin_enabled": signin_enabled(), "device_flow_enabled": device_flow_enabled()}
+async def auth_status(db: Database) -> AuthStatus:
+    return AuthStatus(
+        signin_enabled=signin_enabled(),
+        device_flow_enabled=device_flow_enabled(),
+        instance_id=await read_factory_instance_id(db),
+    )
 
 
-@protected.get("/me", response_model=UserIdentity)
-async def auth_me(principal: UserPrincipal, db: Database):
+@protected.get("/me", response_model=AuthenticatedFactoryIdentity)
+async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactoryIdentity:
     user = await db.get(FactoryUser, principal.user_id)
     if user is None:
         raise HTTPException(401, detail="user_session_invalid")
-    return await read_user_identity(db, user, principal.credential)
+    identity = await read_user_identity(db, user, principal.credential)
+    return AuthenticatedFactoryIdentity(
+        **identity.model_dump(),
+        instance_id=await read_factory_instance_id(db),
+        factory_name=configured_factory_name(),
+        controller_version=settings.app_version,
+    )
 
 
 @protected.post("/sign-out", status_code=204)
-async def sign_out(principal: UserPrincipal, db: Database):
+async def sign_out(request: Request, principal: UserPrincipal, db: Database):
     if principal.session_id is not None:
         await revoke_session(db, principal.session_id, owner_id=principal.user_id)
+        return
+    # A supplied operator key can take precedence over the mobile credential.
+    mobile = await resolve_mobile_session_identity(db, request.headers.get(USER_SESSION_HEADER, ""))
+    if mobile is not None:
+        user, session_id = mobile
+        await revoke_session(db, session_id, owner_id=user.id)
 
 
 @protected.get("/sessions", response_model=list[SessionRead])

@@ -66,7 +66,7 @@ func TestReadWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Work{ID: 124, TeamID: 2, OwnerSlotID: 4, GitHubOwner: "fixture", GitHubRepo: "shared", IssueNumber: 124, Title: "Fixture issue 124", Category: "active", Team: "Fixture team 2", Repository: "fixture/shared", Owner: "Owner", Waiting: "Checks are being verified.", Actor: "unknown", Status: "verifying", Session: "bound"}
+	want := Work{ID: 124, TeamID: 2, OwnerSlotID: 4, GitHubOwner: "fixture", GitHubRepo: "shared", IssueNumber: 124, Title: "Fixture issue 124", Category: "active", Team: "Fixture team 2", Repository: "fixture/shared", Owner: "Owner", Waiting: "No verification head is recorded yet.", Actor: "unknown", Status: "verifying", Session: "bound"}
 	if len(p.Items) != 1 || p.Items[0] != want || p.Counts["active"] != 24 || p.Total != 24 || p.NextCursor == "" || !bytes.Equal(p.Raw, list) {
 		t.Fatal("wrong projected list or raw response")
 	}
@@ -76,6 +76,52 @@ func TestReadWork(t *testing.T) {
 	}
 	if d.Work.Title != "Fixture issue 1" || d.Work.Owner != "" || d.Work.OwnerSlotID != 0 || d.Work.TeamID != 1 || d.Work.Waiting != "Waiting for dispatch." || d.Work.Session != "unknown" || !bytes.Equal(d.Raw, detail) {
 		t.Fatal("wrong projected detail or raw response")
+	}
+}
+
+func TestCampaignWorkRequiresConfirmedScope(t *testing.T) {
+	list := fixture(t, "active")
+	for _, tc := range []struct {
+		name                   string
+		team, filter, campaign int
+	}{
+		{"confirmed", 2, 19, 19},
+		{"filter ignored", 2, 0, 0},
+		{"wrong campaign", 2, 19, 33},
+		{"wrong team", 3, 19, 19},
+		{"wrong filter", 2, 33, 19},
+		{"wrong row team", 2, 19, 19},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data wire
+			if err := json.Unmarshal(list, &data); err != nil {
+				t.Fatal(err)
+			}
+			data["filters"] = wire{"team_id": tc.team, "campaign_id": tc.filter, "category": "active", "sort": "status"}
+			if tc.campaign != 0 {
+				data["campaign"] = wire{"id": tc.campaign, "selector": "milestone:April"}
+			}
+			if tc.name == "wrong row team" {
+				row := data["items"].([]any)[0].(map[string]any)
+				row["team"] = wire{"id": 3, "name": "Other team"}
+			}
+			c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if r.URL.Path != workPath || r.Method != http.MethodGet || q.Get("campaign_id") != "19" ||
+					q.Get("team_id") != "2" || q.Get("category") != "active" || q.Get("sort") != "status" || q.Get("cursor") != "more" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+				json.NewEncoder(w).Encode(data)
+			})
+			got, err := c.List(t.Context(), Query{Team: 2, Campaign: 19, Category: "active", Sort: "status", Cursor: "more"})
+			if tc.name == "confirmed" {
+				if err != nil || got.CampaignSelector != "milestone:April" || got.Total != 24 || got.Counts["active"] != 24 {
+					t.Fatalf("campaign totals: %d %v %v", got.Total, got.Counts, err)
+				}
+			} else if !errors.Is(err, ErrSchema) || got.Counts != nil {
+				t.Fatalf("accepted unconfirmed counts: %v %v", got.Counts, err)
+			}
+		})
 	}
 }
 
@@ -213,6 +259,17 @@ func TestIssueReferenceIndependentOfBoardIdentity(t *testing.T) {
 	if err != nil || d.Work.GitHubOwner != "fixture" || d.Work.GitHubRepo != "shared" || d.Work.IssueNumber != 87 {
 		t.Fatalf("wrong canonical issue reference: %+v, %v", d.Work, err)
 	}
+	if d.Work.PR != 0 {
+		t.Fatalf("an item without a pull request reported PR %d", d.Work.PR)
+	}
+	withPR := bytes.Replace(raw, []byte(`"pr_number": null`), []byte(`"pr_number": 31`), 1)
+	if d, err := decodeDetail(withPR, 1); err != nil || d.Work.PR != 31 {
+		t.Fatalf("pull request number lost: %+v, %v", d.Work, err)
+	}
+	// Without a validated repository the PR number cannot name a URL.
+	if d, err := decodeDetail(bytes.Replace(withPR, []byte(`"github"`), []byte(`"unused"`), 1), 1); err != nil || d.Work.PR != 0 {
+		t.Fatalf("pull request kept without a repository: %+v, %v", d.Work, err)
+	}
 	for _, field := range []string{`"github"`, `"issue_number"`} {
 		d, err := decodeDetail(bytes.Replace(raw, []byte(field), []byte(`"unused"`), 1), 1)
 		if err != nil || d.Work.ID != 1 || d.Work.Repository != "Local project" || d.Work.IssueNumber != 0 {
@@ -228,7 +285,7 @@ func TestBackendFixtureParity(t *testing.T) {
 	} else if err != nil {
 		t.Fatal(err)
 	}
-	for _, pair := range [][2]string{{"work-items", "active"}, {"work-item", "pending"}} {
+	for _, pair := range [][2]string{{"work-items", "active"}, {"work-items", "deferred"}, {"work-item", "pending"}} {
 		b, err := os.ReadFile(filepath.Join(dir, pair[0]+".json"))
 		if err != nil {
 			t.Fatal(err)
@@ -254,7 +311,7 @@ func TestRejectMalformedObservations(t *testing.T) {
 	list := fixture(t, "active")
 	for name, body := range map[string][]byte{"schema": bytes.Replace(list, []byte(`"schema_version": 1`), []byte(`"schema_version": 2`), 1), "shape": []byte(`{"schema_version":1,"items":null}`), "missing title": bytes.Replace(list, []byte(`"issue_title"`), []byte(`"wrong_title"`), 1), "trailing": append(bytes.Clone(list), 'x')} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := decodePage(body, ""); !errors.Is(err, ErrSchema) {
+			if _, err := decodePage(body, nil); !errors.Is(err, ErrSchema) {
 				t.Errorf("got %v", err)
 			}
 		})
@@ -350,5 +407,95 @@ func TestTeamsReadsOnlyRosterIdentities(t *testing.T) {
 	teams, err := c.Teams(t.Context())
 	if err != nil || len(teams) != 1 || teams[0] != (Team{ID: 11, Name: "Release"}) {
 		t.Fatalf("unexpected roster: %+v, %v", teams, err)
+	}
+}
+
+func TestPostJSONSendsBodyAndReturnsStatus(t *testing.T) {
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "operator-secret")
+	for _, status := range []int{200, 201, 204} {
+		c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if r.Method != http.MethodPost || r.URL.Path != "/api/v1/probe" || string(body) != `{"k":"v"}` || r.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("unexpected request %s %s %q", r.Method, r.URL.Path, body)
+			}
+			if r.Header.Get(operatorHeader) != "" || r.Header.Get(sessionHeader) != "" {
+				t.Error("unauthenticated POST carried a credential")
+			}
+			w.WriteHeader(status)
+			if status != 204 {
+				io.WriteString(w, `{"ok":true}`)
+			}
+		})
+		raw, got, err := c.postJSON(t.Context(), "/api/v1/probe", map[string]string{"k": "v"}, false)
+		if err != nil || got != status || (status != 204) != (string(raw) == `{"ok":true}`) {
+			t.Errorf("%d: got %q %d %v", status, raw, got, err)
+		}
+	}
+}
+
+func TestPostJSONErrorsKeepStatusAndHideBody(t *testing.T) {
+	for _, status := range []int{302, 401, 409, 500} {
+		c := serve(t, func(w http.ResponseWriter, r *http.Request) { http.Error(w, "private detail", status) })
+		raw, got, err := c.postJSON(t.Context(), "/api/v1/probe", struct{}{}, false)
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != status || got != status || raw != nil || strings.Contains(err.Error(), "private") {
+			t.Errorf("%d: got %q %d %v", status, raw, got, err)
+		}
+	}
+}
+
+// pageWith decodes the deferred example after an edit to its top-level object.
+func pageWith(t *testing.T, edit func(page map[string]any)) (Page, error) {
+	t.Helper()
+	var page map[string]any
+	if err := json.Unmarshal(fixture(t, "deferred"), &page); err != nil {
+		t.Fatal(err)
+	}
+	edit(page)
+	raw, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decodePage(raw, nil)
+}
+
+func firstRow(page map[string]any) map[string]any { return page["items"].([]any)[0].(map[string]any) }
+
+func TestDeferredWorkDecodes(t *testing.T) {
+	page, err := decodePage(fixture(t, "deferred"), nil)
+	if err != nil || len(page.Items) != 1 || page.Items[0].Category != "deferred" || page.Items[0].RawCategory != "" || page.Counts["deferred"] != 1 {
+		t.Fatalf("%+v %v", page, err)
+	}
+	if !ValidCategoryFilter("deferred") {
+		t.Error("deferred is not a category filter")
+	}
+	// Older controllers leave a zero count out, as they do for split and waiting.
+	page, err = pageWith(t, func(p map[string]any) { delete(p["counts"].(map[string]any), "deferred") })
+	if err != nil || page.Counts["deferred"] != 0 {
+		t.Fatalf("a missing deferred count: %+v %v", page.Counts, err)
+	}
+	// The other counts are still required.
+	if _, err = pageWith(t, func(p map[string]any) { delete(p["counts"].(map[string]any), "finished") }); !errors.Is(err, ErrSchema) {
+		t.Errorf("a missing finished count: %v", err)
+	}
+}
+
+func TestUnknownFutureCategoryShowsAsUnknownAndKeepsItsValue(t *testing.T) {
+	page, err := pageWith(t, func(p map[string]any) { firstRow(p)["category"] = "later" })
+	if err != nil || page.Items[0].Category != "unknown" || page.Items[0].RawCategory != "later" {
+		t.Fatalf("%+v %v", page.Items, err)
+	}
+	if !bytes.Contains(page.Raw, []byte(`"later"`)) {
+		t.Error("the raw value is not kept in the raw JSON")
+	}
+	page, err = pageWith(t, func(p map[string]any) { firstRow(p)["category"] = "la\x1b[31mter" })
+	if err != nil || strings.ContainsRune(page.Items[0].RawCategory, 0x1b) {
+		t.Errorf("control characters stay in the raw category: %q %v", page.Items[0].RawCategory, err)
+	}
+	// A row with no category at all is still not a valid row.
+	for _, bad := range []any{"", nil} {
+		if _, err = pageWith(t, func(p map[string]any) { firstRow(p)["category"] = bad }); !errors.Is(err, ErrSchema) {
+			t.Errorf("category %v: %v", bad, err)
+		}
 	}
 }

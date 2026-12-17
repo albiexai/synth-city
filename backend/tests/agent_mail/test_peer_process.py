@@ -322,3 +322,27 @@ def test_pane_is_alive_is_none_when_proc_cannot_be_read(monkeypatch):
 
     monkeypatch.setattr(peer_process, "read_proc_stat", _boom)
     assert peer_process.pane_is_alive(1234, "120913170") is None
+
+
+@pytest.mark.invariant
+def test_supervisor_resolution_uses_only_live_panes_on_its_server(monkeypatch):
+    peer_pid = 5000
+    monkeypatch.setattr(peer_process, "find_socket_inode", lambda *_args, **_kwargs: 77)
+    monkeypatch.setattr(peer_process, "find_pid_for_inode", lambda _inode: peer_pid)
+    monkeypatch.setattr(peer_process, "read_proc_stat", lambda _pid: (1, "1234"))
+    monkeypatch.setattr(peer_process, "list_tmux_pane_pids", lambda: {5000: "builder:0.0"})
+
+    def supervisor_panes(*, supervisor_server):
+        assert supervisor_server
+        return (
+            peer_process.TmuxPane("$0", "supervisor", "supervisor:0.0", "%0", 6000, False),
+            peer_process.TmuxPane("$1", "ended", "ended:0.0", "%1", 7000, True),
+        )
+
+    monkeypatch.setattr(peer_process, "list_tmux_panes", supervisor_panes)
+    assert peer_process.resolve_peer_pane_detailed("127.0.0.1", 65000).pane.tmux_target == "builder:0.0"
+    for peer_pid in (5000, 7000):
+        assert peer_process.resolve_peer_pane_detailed("127.0.0.1", 65000, supervisor_server=True).pane is None
+    peer_pid = 6000
+    pane = peer_process.resolve_peer_pane_detailed("127.0.0.1", 65000, supervisor_server=True).pane
+    assert (pane.pane_pid, pane.pane_proc_start, pane.tmux_target) == (6000, "1234", "supervisor:0.0")

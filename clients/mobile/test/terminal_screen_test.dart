@@ -176,35 +176,50 @@ void main() {
     feeds.attempts.last.addError(const SignInRequired());
     await tester.pump();
     expect(signIns, 1);
+    _state('Sign in needed', Icons.login);
+    expect(find.text('Unable to watch this terminal.'), findsNothing);
+    expect(find.text('Reconnect'), findsNothing);
   });
 
-  testWidgets('a refusal clears live output without sign-in or reconnect', (
-    tester,
-  ) async {
-    _protect(tester);
-    final feeds = _Feeds();
-    await _open(tester, feeds.connect);
-    feeds.send(const TerminalConnected());
-    feeds.send(const TerminalOutput('private output'));
-    await tester.pump();
-    final model = _model(tester);
-    const refusal = ReadForbidden('admin_required');
-    feeds.attempts.last.addError(refusal);
-    await tester.pump();
-    expect(_view, findsNothing);
-    expect(model.buffer.getText().trim(), isEmpty);
-    expect(find.text(refusal.message), findsOneWidget);
-    expect(find.text('Failed'), findsNothing);
-    expect(find.text('Reconnect'), findsNothing);
+  for (final signIn in [true, false]) {
+    final label = signIn ? 'Sign in needed' : 'Not allowed';
+    final icon = signIn ? Icons.login : Icons.lock_outline;
+    testWidgets('renewal clears live output and ends in $label', (
+      tester,
+    ) async {
+      _protect(tester);
+      final feeds = _Feeds();
+      var signIns = 0;
+      await _open(tester, feeds.connect, signIn: () => signIns++);
+      feeds.send(const TerminalConnected());
+      feeds.send(const TerminalOutput('private output'));
+      await tester.pump();
+      final model = _model(tester);
+      feeds.send(const TerminalReconnecting());
+      await tester.pump();
+      _state('Connecting', Icons.hourglass_empty);
+      expect(_view, findsNothing);
+      expect(model.buffer.getText().trim(), isEmpty);
+      feeds.attempts.last.addError(
+        signIn ? const SignInRequired() : const ReadForbidden('admin_required'),
+      );
+      await tester.pump();
+      _state(label, icon);
+      expect(signIns, signIn ? 1 : 0);
+      if (!signIn) expect(find.text('Reason: admin_required'), findsOneWidget);
+      expect(find.text('Failed'), findsNothing);
+      expect(find.text('Unable to watch this terminal.'), findsNothing);
+      expect(find.text('Reconnect'), findsNothing);
 
-    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
-    lifecycle(AppLifecycleState.inactive);
-    lifecycle(AppLifecycleState.resumed);
-    await tester.pump(const Duration(minutes: 5));
-    expect(find.text(refusal.message), findsOneWidget);
-    expect(find.text('Reconnect'), findsNothing);
-    expect(feeds.attempts, hasLength(1));
-  });
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pump(const Duration(minutes: 5));
+      _state(label, icon);
+      expect(find.text('Reconnect'), findsNothing);
+      expect(feeds.attempts, hasLength(1));
+    });
+  }
 
   testWidgets('background scrubs both buffers; only manual return reconnects', (
     tester,
@@ -260,7 +275,9 @@ void main() {
     expect(_view, findsNothing);
   });
 
-  testWidgets('full-width footer redraws never displace agent output', (tester) async {
+  testWidgets('full-width footer redraws never displace agent output', (
+    tester,
+  ) async {
     final nativeModes = <bool>[];
     const display = MethodChannel('synth_mobile/terminal_display');
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -289,7 +306,8 @@ void main() {
 
     await repaint(1);
     await repaint(2);
-    double paintedWidth() => tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx;
+    double paintedWidth() =>
+        tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx;
     expect(paintedWidth(), closeTo(390, 0.01));
     final left = tester.getTopLeft(_view).dx;
     await tester.dragFrom(const Offset(290, 350), const Offset(-160, 0));
@@ -431,7 +449,8 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.drag(_view, const Offset(0, -100));
-    double paintedWidth() => tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx;
+    double paintedWidth() =>
+        tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx;
     final initial = paintedWidth();
     await tester.tap(find.byTooltip('Increase terminal text size'));
     await tester.pump();

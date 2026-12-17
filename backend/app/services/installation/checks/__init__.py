@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from app.services.supervisor_sessions.tmux import SUPERVISOR_SOCKET_OPTION
+
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,7 +32,7 @@ EXPECTED_CHECK_IDS: frozenset[str] = frozenset({
     "github.agent_token_rights",
     "harness.binary", "harness.login", "harness.agent_mail", "harness.codex_login_expiry",
     "scope.ready_label", "scope.lane_labels", "scope.auto_merge_requirements", "scope.supervisor_bound",
-    "scope.first_campaign_caution", "scope.usable_workspace",
+    "scope.first_campaign_caution", "scope.usable_workspace", "scope.workspace_group_write",
     "teams.workspaces", "teams.members_registered", "teams.supervisor_checkin",
     "users.first_admin", "users.every_team_has_director", "signin.configured", "signin.allowlist",
 })
@@ -147,6 +149,13 @@ async def _configured_tmux(ctx: CheckContext) -> tuple[str, ...] | None:
 async def read_tmux(ctx: CheckContext, *argv: str) -> str | None:
     command = await _configured_tmux(ctx)
     return await read_command(*command, *argv) if command is not None else None
+
+
+async def read_supervisor_tmux(ctx: CheckContext, *argv: str) -> str | None:
+    command = await _configured_tmux(ctx)
+    if command is None:
+        return None
+    return await read_command(command[0], SUPERVISOR_SOCKET_OPTION, *argv)
 
 
 async def resolve_tmux_socket(ctx: CheckContext) -> tuple[str, ...] | None:

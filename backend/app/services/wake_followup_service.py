@@ -35,6 +35,7 @@ from app.models.database import (
 from app.models.schemas import MailMessageCreate
 from app.services.agent_mail_service import MailWakeError, agent_mail_service
 from app.services.agent_status_service import agent_status_service
+from app.services.operations_health_service import record_uncovered_notice
 from app.services.session_recovery import recover_session
 
 logger = logging.getLogger(__name__)
@@ -245,7 +246,9 @@ class WakeFollowupService:
                 recipient_member_id=leader.id, audience_type="member", audience_id=str(leader.id),
                 subject=subject, body_markdown=body, payload=payload),
                 sender_type="system", commit=False, auto_nudge=False, delivery_key=leader_key)
-        if preset.supervisor_actor_id is not None and supervisor_key not in sent:
+        if preset.supervisor_actor_id is None and supervisor_key not in sent:
+            await record_uncovered_notice(db, preset.id, "wake_followup_silent")
+        elif supervisor_key not in sent:
             try:
                 async with db.begin_nested():
                     # The Supervisor reads only strictly shaped system notices (see

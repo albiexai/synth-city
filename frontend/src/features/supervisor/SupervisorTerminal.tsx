@@ -1,0 +1,142 @@
+import { useEffect, useRef, useState } from 'react'
+import { Eye, Image, Keyboard } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { cn } from '@/lib/utils'
+import { useTerminal } from '@/features/cc-bridge/useTerminal'
+import { fetchSupervisorTicket, supervisorTerminalUrl } from './api'
+import { SupervisorAttachments } from './SupervisorAttachments'
+import type { SupervisorSession } from './types'
+
+const RECONNECT_DELAY = 2000
+const WRITER_TEXT: Readonly<Record<string, string>> = {
+  "the owner's terminal": 'You are typing in another tab.',
+  'a paste': 'A screenshot is being pasted.',
+  'break-glass': 'Someone is typing with the emergency key.',
+}
+const CLOSE_TEXT: Readonly<Record<number, string>> = {
+  4401: 'Sign in needed',
+  4403: 'Not allowed',
+  4404: 'The Supervisor’s pane is gone',
+}
+
+export function SupervisorTerminal({ session, waiting }: { session: SupervisorSession; waiting: boolean }) {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const wrapperRef = useRef<HTMLDivElement>(null)
+  const mayType = session.my_role === 'type'
+  const { attachTo, connected, readOnly, focusTerminal } = useTerminal(containerRef, wrapperRef, undefined, {
+    canInteract: () => mayType,
+  })
+  const connection = useRef<ReturnType<typeof attachTo> | null>(null)
+  const [notice, setNotice] = useState('')
+  const [closed, setClosed] = useState<{ code: number; reconnecting: boolean } | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  const [writer, setWriter] = useState<{ sessionId: number; id: string } | null>(null)
+  const [pasteOpen, setPasteOpen] = useState(false)
+  const purpose = mayType ? 'type' : 'watch'
+  const id = session.id
+  const typing = mayType && !readOnly
+  const writerId = connected && typing && writer?.sessionId === id ? writer.id : null
+
+  useEffect(() => {
+    let active = true
+    let retried = false
+    let timer: number | undefined
+    function open() {
+      let connectionId: string | undefined
+      connection.current = attachTo({
+        async fetchTicket() {
+          const ticket = await fetchSupervisorTicket(id, purpose)
+          connectionId = ticket.connection_id
+          return ticket
+        },
+        url: supervisorTerminalUrl(id, purpose),
+        noResize: true,
+        onControl(message) {
+          switch (message.type) {
+            case 'ping': connection.current?.sendControl({ type: 'pong' }); break
+            case 'mode':
+              setNotice('')
+              setWriter(message.readOnly === false && connectionId ? { sessionId: id, id: connectionId } : null)
+              break
+            case 'writer_busy':
+              setNotice(typeof message.holder === 'string' && Object.hasOwn(WRITER_TEXT, message.holder)
+                ? WRITER_TEXT[message.holder] : 'Someone else is typing.')
+              break
+            case 'writer_lost': setNotice('Someone else took over typing'); break
+            case 'pane_busy': setNotice('The Supervisor’s pane is busy.'); break
+            case 'input_limited': setNotice('Input was limited. Try typing more slowly.'); break
+          }
+        },
+        onClose(code) {
+          if (!active) return
+          setWriter(null)
+          setNotice('')
+          const reconnecting = !retried && (code === 1001 || code === 1006)
+          setClosed({ code, reconnecting })
+          if (reconnecting) {
+            retried = true
+            timer = window.setTimeout(() => { setClosed(null); open() }, RECONNECT_DELAY)
+          }
+        },
+      })
+    }
+    open()
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+      connection.current?.detach()
+      connection.current = null
+    }
+  }, [attachTo, attempt, id, purpose])
+
+  function setMode(readOnlyMode: boolean) {
+    if (!readOnlyMode && typing) return
+    if (!mayType || !connection.current?.sendControl({ type: 'mode', readOnly: readOnlyMode })) return
+    if (!readOnlyMode) focusTerminal()
+  }
+
+  const disconnected = closed !== null && !closed.reconnecting
+  return <>
+    <section aria-label="Supervisor terminal" className="min-w-0 overflow-hidden rounded-lg border bg-card">
+      {waiting && (
+        <div role="status" className="border-b border-warning/40 bg-warning/10 px-4 py-2 text-sm">
+          <strong>Waiting for input</strong>
+          {mayType && <p>Your Supervisor asked a question. Press Type to answer it.</p>}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b bg-background px-3 py-2 text-sm">
+        {mayType ? (
+          <div role="group" aria-label="Terminal mode" className="flex gap-0.5 rounded-md border p-0.5">
+            <Button type="button" size="sm" variant={typing ? 'ghost' : 'secondary'} aria-pressed={!typing}
+              className="gap-1" onClick={() => setMode(true)} disabled={!connected}><Eye className="size-4" />Watch</Button>
+            <Button type="button" size="sm" variant={typing ? 'default' : 'ghost'} aria-pressed={typing}
+              className="gap-1" onClick={() => setMode(false)} disabled={!connected}><Keyboard className="size-4" />Type</Button>
+          </div>
+        ) : <span className="flex items-center gap-1.5 font-medium"><Eye className="size-4" />Watch only</span>}
+        <span className={cn('inline-flex items-center gap-1.5', connected ? 'text-success' : 'text-muted-foreground')}>
+          <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+          {closed?.reconnecting ? 'Reconnecting…' : connected ? 'Connected' : disconnected ? 'Disconnected' : 'Connecting…'}
+        </span>
+        {typing && <span role="status">You are typing in this tab.</span>}
+        {typing && <Button type="button" size="sm" variant="outline" className="sm:ml-auto" onClick={() => setMode(true)}>Stop typing</Button>}
+        {mayType && <Button type="button" size="sm" variant="outline" disabled={!writerId}
+          onClick={() => setPasteOpen(true)}><Image aria-hidden="true" />Paste screenshot</Button>}
+      </div>
+      {notice && <p role="status" className="border-b bg-muted/40 px-4 py-2 text-sm">{notice}</p>}
+      {disconnected && (
+        <div role="status" className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-sm">
+          <span className="font-semibold">{CLOSE_TEXT[closed.code] ?? 'Terminal disconnected'}</span>
+          {!CLOSE_TEXT[closed.code] && (
+            <Button type="button" size="sm" variant="outline" onClick={() => { setClosed(null); setAttempt((n) => n + 1) }}>Reconnect</Button>
+          )}
+        </div>
+      )}
+      <div ref={wrapperRef} className={cn('h-80 min-w-0 overflow-hidden bg-[#0c1521] p-3 sm:h-96', typing && 'outline-2 -outline-offset-2 outline-primary')}>
+        <div ref={containerRef} className="h-full w-full min-w-0" />
+      </div>
+      {!mayType && <p className="border-t px-4 py-2 text-sm text-muted-foreground">You can watch this Supervisor but not type.</p>}
+    </section>
+    {mayType && <SupervisorAttachments key={id} sessionId={id} writerId={writerId}
+      pasteOpen={pasteOpen} onPasteOpenChange={setPasteOpen} />}
+  </>
+}

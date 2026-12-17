@@ -1,22 +1,31 @@
 """Service for managing configuration backups."""
 import errno
+import hashlib
+import hmac
 import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import stat
 import subprocess
+import tempfile
 import zipfile
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+from uuid import uuid4
 
+from packaging.requirements import InvalidRequirement, Requirement
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import Backup
 from app.models.schemas import (
+    BackupAction,
+    BackupConfirmation,
     BackupManifest,
     BackupManifestContents,
     BackupMCPServerInfo,
@@ -47,6 +56,7 @@ from app.utils.path_utils import (
     get_project_claude_md_file,
 )
 from app.services.cli_executor import ProviderCLIExecutor
+from app.services.instance_identity import read_factory_instance_id
 from app.services.providers import get_provider
 from app.services.providers.codex_cli import get_codex_home
 
@@ -54,6 +64,9 @@ from app.services.providers.codex_cli import get_codex_home
 # Codebase audit 2026-11-30 (WS-3 CRIT-2): a backup is untrusted input. Its plugin install command used to run through a
 # shell, and its member names were joined to the restore target without containment.
 _PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._/-]{0,199}$")
+_CONFIRMATION_KEY = secrets.token_bytes(32)
+_SKILL_PACKAGE_FILES = {"npm": "package.json", "pip": "requirements.txt"}
+_NPM_OUTPUTS = {"node_modules": stat.S_ISDIR, "package-lock.json": stat.S_ISREG}
 
 
 def _plugin_install_argv(command: str) -> Optional[List[str]]:
@@ -90,8 +103,8 @@ def _restorable_path(relative: Path) -> bool:
     return bool(parts) and (str(relative) in RESTORABLE_FILES or (parts[0] == ".claude" and len(parts) > 1))
 
 
-def _restore_destination(target: Path, member: str) -> Tuple[Optional[Path], str]:
-    """(destination, reason) for one archive member; destination is None when it is not restored (#1739 review).
+def _restore_destination(target: Path, member: str) -> Tuple[Optional[Tuple[Path, Path]], str]:
+    """Return the validated absolute and relative destination, or a skip reason.
 
     The allowlist applies to the resolved destination relative to the real target, never to the raw name, so
     ``.claude/../.bashrc`` or a link such as ``~/.claude/up -> ~`` cannot reach a file outside Claude configuration.
@@ -105,9 +118,10 @@ def _restore_destination(target: Path, member: str) -> Tuple[Optional[Path], str
     claude = Path(os.path.realpath(base / ".claude"))
     if Path(member).parts[:1] == (".claude",) and claude != base / ".claude" and base not in claude.parents:
         return None, "~/.claude is a link outside the restore target, so its files are not restored"
-    if not _restorable_path(destination.relative_to(base)):
+    relative = destination.relative_to(base)
+    if not _restorable_path(relative):
         return None, "only Claude configuration inside the restore target is restored"
-    return destination, ""
+    return (destination, relative), ""
 
 
 class RestoreRoot:
@@ -139,6 +153,21 @@ class RestoreRoot:
 
     def close(self) -> None:
         os.close(self.fd)
+
+    def open_regular(self, relative: Path) -> BinaryIO:
+        """Open an existing file without following links below this root."""
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+            raise ValueError("Expected a file path inside the restore root")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.dup(self.fd)
+        try:
+            for part in relative.parts[:-1]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            return _open_regular_file(fd, relative.name)
+        finally:
+            os.close(fd)
 
 
 _ACCESS_ACL = "system.posix_acl_access"
@@ -289,6 +318,304 @@ def get_backup_storage_dir() -> Path:
     return backup_dir
 
 
+def _file_digest(file: BinaryIO) -> str:
+    file.seek(0)
+    digest = hashlib.file_digest(file, "sha256").hexdigest()
+    file.seek(0)
+    return digest
+
+
+def _archive_snapshot(file: BinaryIO) -> Tuple[int, int, int]:
+    stat_result = os.fstat(file.fileno())
+    return stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns
+
+
+def _open_regular_file(parent_fd: int, name: str) -> BinaryIO:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Expected a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _skill_inventory(skill_path: Path, *, after_npm: bool = False) -> Dict[str, str]:
+    """Hash the files in the exact directory the installer will use."""
+    inventory = {}
+    pending: Dict[Path, Optional[Tuple[int, int]]] = {Path("."): None}
+    root = RestoreRoot(skill_path, from_request=True)
+
+    def reject_walk_error(error: OSError) -> None:
+        raise error
+
+    try:
+        for directory, children, names, fd in os.fwalk(
+            ".", dir_fd=root.fd, follow_symlinks=False, onerror=reject_walk_error,
+        ):
+            relative = Path(directory)
+            expected_directory = pending.pop(relative, ())
+            current = os.fstat(fd)
+            if expected_directory is not None and expected_directory != (current.st_dev, current.st_ino):
+                raise ValueError("A skill directory changed during review")
+            if after_npm and relative == Path("."):
+                for name, expected_type in _NPM_OUTPUTS.items():
+                    try:
+                        mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                    except FileNotFoundError:
+                        continue
+                    if not expected_type(mode):
+                        raise ValueError("An npm output is not the expected file type")
+                children[:] = [child for child in children if child not in _NPM_OUTPUTS]
+                names = [name for name in names if name not in _NPM_OUTPUTS]
+            for child in children:
+                child_stat = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISLNK(child_stat.st_mode):
+                    raise OSError(errno.ELOOP, "The skill folder contains a symbolic link")
+                if not stat.S_ISDIR(child_stat.st_mode):
+                    raise ValueError("A skill directory changed during review")
+                pending[relative / child] = (child_stat.st_dev, child_stat.st_ino)
+            for name in names:
+                with _open_regular_file(fd, name) as file:
+                    before = _archive_snapshot(file)
+                    digest = _file_digest(file)
+                    if before != _archive_snapshot(file):
+                        raise ValueError("A dependency file changed during review")
+                inventory[(relative / name).as_posix()] = digest
+            if current.st_mtime_ns != os.fstat(fd).st_mtime_ns:
+                raise ValueError("The skill directory changed during review")
+        # A directory can disappear or be skipped after it was listed.
+        if pending:
+            raise ValueError("A skill directory could not be reviewed")
+    finally:
+        root.close()
+    return inventory
+
+
+def _inventory_digest(inventory: Dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+
+
+def _standalone_pip_requirements(skill_path: Path, reviewed_digest: str) -> bytes:
+    """Return reviewed index requirements that can run outside the skill directory."""
+    root = RestoreRoot(skill_path, from_request=True)
+    try:
+        with root.open_regular(Path("requirements.txt")) as file:
+            data = file.read()
+    finally:
+        root.close()
+    if hashlib.sha256(data).hexdigest() != reviewed_digest:
+        raise ValueError("The pip requirements changed during review")
+
+    requirements = []
+    try:
+        for line in data.decode("utf-8-sig").split("\n"):
+            requirement = re.split(r"\s+#", line.strip(), maxsplit=1)[0].strip()
+            if not requirement or requirement.startswith("#"):
+                continue
+            parsed = Requirement(requirement)
+            if "\\" in requirement or "${" in requirement or parsed.url is not None:
+                raise ValueError("Expected index requirements")
+            requirements.append(str(parsed))
+    except (InvalidRequirement, UnicodeError) as exc:
+        raise ValueError("The pip inputs depend on files outside the reviewed requirements") from exc
+    return "".join(f"{requirement}\n" for requirement in requirements).encode()
+
+
+def _confirmation(
+    action: str, backup_id: int, digest: str, selection: List[Any], actions: List[BackupAction],
+) -> BackupConfirmation:
+    data = json.dumps([action, backup_id, digest, selection], sort_keys=True).encode()
+    token = hmac.new(_CONFIRMATION_KEY, data, hashlib.sha256).hexdigest()
+    return BackupConfirmation(token=token, actions=actions)
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key in configuration")
+        result[key] = value
+    return result
+
+
+def _read_configuration(data: bytes) -> Dict[str, Any]:
+    config = json.loads(data, object_pairs_hook=_unique_json_object)
+    if not isinstance(config, dict):
+        raise ValueError("Expected a configuration object")
+    return config
+
+
+def _config_entries(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else [value]
+
+
+def _command_with_args(entry: Dict[str, Any]) -> Optional[str]:
+    command = entry.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    args = entry.get("args")
+    if isinstance(args, list) and args and all(isinstance(arg, str) for arg in args):
+        return shlex.join([command, *args])
+    return command
+
+
+def _configuration_actions(
+    relative: Path, config: Dict[str, Any], *, bare_mcp: bool = False,
+) -> List[BackupAction]:
+    actions = []
+    documents = [config]
+    projects = config.get("projects")
+    if relative.name.lower() == ".claude.json" and isinstance(projects, dict):
+        documents.extend(project for project in projects.values() if isinstance(project, dict))
+    for document in documents:
+        hooks = [document.get("hooks")]
+        while hooks:
+            entry = hooks.pop()
+            if isinstance(entry, dict):
+                command = _command_with_args(entry)
+                if command:
+                    actions.append(BackupAction(kind="hook", name=str(relative), command=command))
+                hooks.extend(reversed(list(entry.values())))
+            elif isinstance(entry, list):
+                hooks.extend(reversed(entry))
+
+        servers = document.get("mcpServers")
+        if servers is None and (bare_mcp or relative.name.lower() == ".mcp.json"):
+            servers = document
+        for entries in _config_entries(servers):
+            if not isinstance(entries, dict):
+                continue
+            for name, server in entries.items():
+                command = _command_with_args(server) if isinstance(server, dict) else None
+                if command:
+                    actions.append(BackupAction(kind="mcp", name=f"{relative} · {name}", command=command))
+    return actions
+
+
+def _is_command_configuration(relative: Path) -> bool:
+    relative = Path(relative.as_posix().lower())
+    return relative.as_posix() in {
+        ".claude.json", ".mcp.json", ".claude/settings.json", ".claude/settings.local.json",
+    } or (relative.parts[:2] == (".claude", "plugins")
+          and relative.name in {".mcp.json", "hooks.json", "plugin.json"})
+
+
+def _plugin_config_reference(value: str) -> Path:
+    reference = Path(value)
+    if (not value.startswith("./") or ".." in reference.parts or "\\" in value
+            or reference.suffix.lower() != ".json"):
+        raise ValueError("Expected a JSON configuration path inside the plugin")
+    return reference
+
+
+def _read_installed_manifest(root: RestoreRoot, relative: Path) -> Optional[bytes]:
+    try:
+        with root.open_regular(relative) as file:
+            before = _archive_snapshot(file)
+            data = file.read()
+            if before != _archive_snapshot(file):
+                raise ValueError("The installed plugin manifest changed during review")
+            return data
+    except FileNotFoundError:
+        return None
+
+
+def _review_plugin_references(
+    archive: zipfile.ZipFile,
+    document: Dict[str, Any],
+    relative: Path,
+    target: Path,
+    selected_targets: Dict[Path, List[zipfile.ZipInfo]],
+    reviewed: Dict[zipfile.ZipInfo, bytes],
+    direct_sources: set[zipfile.ZipInfo],
+    installed_root: Optional[RestoreRoot] = None,
+) -> List[BackupAction]:
+    actions = []
+    plugin_root = target.parent
+    plugin_relative = relative.parent
+    if plugin_root.name.lower() == ".claude-plugin":
+        plugin_root = plugin_root.parent
+    if plugin_relative.name.lower() == ".claude-plugin":
+        plugin_relative = plugin_relative.parent
+    for field in ("hooks", "mcpServers"):
+        for entry in _config_entries(document.get(field)):
+            if not isinstance(entry, str):
+                continue
+            # An installed plugin may also reference an unchanged remote bundle.
+            if installed_root is not None and field == "mcpServers" and entry.startswith("https://"):
+                continue
+            source_target = plugin_root / Path(entry)
+            sources = selected_targets.get(source_target, [])
+            if installed_root is not None and not sources:
+                # Check that an apparently unchanged reference cannot alias a selected destination.
+                reference = Path(entry)
+                if not entry.startswith("./") or ".." in reference.parts or "\\" in entry:
+                    raise ValueError("The installed plugin configuration path could not be verified")
+                try:
+                    with installed_root.open_regular(source_target.relative_to(installed_root.path)):
+                        pass
+                except FileNotFoundError:
+                    pass
+                continue
+            reference = _plugin_config_reference(entry)
+            if len(sources) != 1:
+                raise ValueError("Select the plugin's referenced JSON file along with the manifest")
+            source = sources[0]
+            source_data = archive.read(source)
+            reviewed[source] = source_data
+            source_document = _read_configuration(source_data)
+            if field == "hooks" and not isinstance(source_document.get("hooks"), dict):
+                raise ValueError("Expected a hooks configuration object")
+            if field == "mcpServers" and not isinstance(source_document.get("mcpServers", source_document), dict):
+                raise ValueError("Expected an MCP server configuration object")
+            if source in direct_sources and (field == "hooks" or reference.name.lower() == ".mcp.json"):
+                continue
+            actions.extend(_configuration_actions(
+                plugin_relative / reference, source_document, bare_mcp=field == "mcpServers",
+            ))
+    return actions
+
+
+def _review_restore_commands(
+    archive: zipfile.ZipFile,
+    config_sources: List[Tuple[zipfile.ZipInfo, Path, Path]],
+    selected_targets: Dict[Path, List[zipfile.ZipInfo]],
+    verified: bool,
+    installed_manifests: Dict[Tuple[RestoreRoot, Path], Optional[bytes]],
+) -> Tuple[Dict[zipfile.ZipInfo, bytes], List[BackupAction]]:
+    reviewed = {}
+    actions = []
+    direct_sources = {info for info, _, _ in config_sources}
+    for info, target, relative in config_sources:
+        try:
+            data = archive.read(info)
+            reviewed[info] = data
+            if verified:
+                continue
+            document = _read_configuration(data)
+            actions.extend(_configuration_actions(relative, document))
+            if relative.name.lower() == "plugin.json":
+                actions.extend(_review_plugin_references(
+                    archive, document, relative, target, selected_targets, reviewed, direct_sources,
+                ))
+        except (ValueError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
+            raise ValueError(f"The configuration in {info.filename!r} could not be reviewed.") from exc
+    for (root, relative), data in installed_manifests.items():
+        if data is None:
+            continue
+        try:
+            actions.extend(_review_plugin_references(
+                archive, _read_configuration(data), relative, root.path / relative,
+                selected_targets, reviewed, direct_sources, installed_root=root,
+            ))
+        except (OSError, ValueError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
+            raise ValueError(f"The configuration referenced by {str(relative)!r} could not be reviewed.") from exc
+    unique_actions = {(action.kind, action.name, action.command): action for action in actions}
+    return reviewed, list(unique_actions.values())
+
+
 def _get_current_platform() -> str:
     """Get current platform identifier."""
     system = platform.system().lower()
@@ -321,6 +648,11 @@ class BackupService:
     def __init__(self, db: AsyncSession, codex_home: Optional[Path] = None):
         self.db = db
         self.codex_home = codex_home or get_codex_home()
+
+    async def _provenance_dir(self) -> Path:
+        # Two factory instances can share a home. Keep their proofs separate and outside the archives.
+        instance_id = await read_factory_instance_id(self.db)
+        return get_backup_storage_dir().parent / "backup-provenance" / instance_id.hex
 
     def _get_user_config_paths(self) -> List[Path]:
         """Get all user-level configuration paths."""
@@ -706,6 +1038,7 @@ class BackupService:
         file_overrides: Optional[Dict[Path, str]] = None,
         provider_inventory: Optional[Dict[str, Any]] = None,
         project_home_relative: Optional[str] = None,
+        provenance_dir: Optional[Path] = None,
     ) -> Tuple[Path, int, BackupManifest]:
         """
         Create a zip archive from the given paths.
@@ -720,7 +1053,8 @@ class BackupService:
             Tuple of (archive_path, size_bytes, manifest)
         """
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        archive_name = f"{name}_{timestamp}.zip"
+        filename = name.replace("/", "_").replace("\\", "_")
+        archive_name = f"{filename}_{timestamp}_{uuid4().hex}.zip"
         archive_path = get_backup_storage_dir() / archive_name
 
         # Generate manifest
@@ -729,7 +1063,28 @@ class BackupService:
             # #1739 review: a full backup records where its project files sit, so restore can route them.
             manifest.contents.backup_policy["full_project_home_relative"] = project_home_relative
 
-        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        with archive_path.open("x+b") as file:
+            self._write_archive(file, paths, base_path, manifest, extra_files, file_overrides)
+            size_bytes = file.tell()
+            if provenance_dir is not None:
+                proof = provenance_dir / _file_digest(file)
+                proof.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                try:
+                    proof.touch(mode=0o600, exist_ok=False)
+                except FileExistsError:
+                    pass
+        return archive_path, size_bytes, manifest
+
+    @staticmethod
+    def _write_archive(
+        file: BinaryIO,
+        paths: List[Path],
+        base_path: Optional[Path],
+        manifest: BackupManifest,
+        extra_files: Optional[Dict[str, str]],
+        file_overrides: Optional[Dict[Path, str]],
+    ) -> None:
+        with zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED) as zf:
             # Add manifest.json first
             zf.writestr("manifest.json", manifest.model_dump_json(indent=2))
             for arcname, content in (extra_files or {}).items():
@@ -752,9 +1107,6 @@ class BackupService:
                     zf.writestr(arcname, file_overrides[file_path])
                 else:
                     zf.write(file_path, arcname)
-
-        size_bytes = archive_path.stat().st_size
-        return archive_path, size_bytes, manifest
 
     async def create_backup(
         self,
@@ -814,6 +1166,7 @@ class BackupService:
         elif scope == "codex":
             base_path = self.codex_home.parent
 
+        provenance_dir = await self._provenance_dir() if scope in {"user", "project", "full"} else None
         archive_path, size_bytes, manifest = self._create_archive(
             name,
             paths,
@@ -823,6 +1176,7 @@ class BackupService:
             file_overrides=file_overrides,
             provider_inventory=provider_inventory,
             project_home_relative=self._project_home_relative(scope, project_path),
+            provenance_dir=provenance_dir,
         )
 
         backup = Backup(
@@ -885,13 +1239,16 @@ class BackupService:
 
         try:
             with zipfile.ZipFile(archive_path, "r") as zf:
-                if "manifest.json" in zf.namelist():
-                    manifest_data = zf.read("manifest.json")
-                    return BackupManifest.model_validate_json(manifest_data)
+                return self._archive_manifest(zf)
         except Exception:
-            pass
+            return None
 
-        return None
+    @staticmethod
+    def _archive_manifest(archive: zipfile.ZipFile) -> Optional[BackupManifest]:
+        try:
+            return BackupManifest.model_validate_json(archive.read("manifest.json"))
+        except (KeyError, ValueError, zipfile.BadZipFile):
+            return None
 
     async def get_restore_plan(
         self, backup_id: int, project_path: Optional[str] = None
@@ -951,7 +1308,7 @@ class BackupService:
                 type="project_required", severity="warning",
                 message="Choose a registered project to restore this backup's project files; "
                         "without one, only the user configuration is restored."))
-        elif backup.scope == "full" and not self._full_backup_project_prefix(backup):
+        elif backup.scope == "full" and not self._full_backup_project_prefix(backup.scope, manifest):
             plan.warnings.append(RestorePlanWarning(
                 type="project_unknown", severity="warning",
                 message="This full backup does not record its project, so its project files are not restored."))
@@ -1063,55 +1420,62 @@ class BackupService:
 
         return len(issues) == 0, issues
 
-    def _install_skill_dependencies(self, skill_path: Path) -> Tuple[bool, str]:
+    def _install_skill_dependencies(self, skill_path: Path, managers: Dict[str, Dict[str, str]]) -> Tuple[bool, str]:
         """
         Install dependencies for a skill.
 
         Args:
             skill_path: Path to skill directory
+            managers: Selected package managers and their reviewed file inventory
 
         Returns:
             Tuple of (success, log output)
         """
         logs = []
         success = True
+        npm_completed = False
 
-        # npm install
-        if (skill_path / "package.json").exists():
+        commands = {"npm": ["npm", "install"], "pip": ["pip", "install", "-r", "requirements.txt"]}
+        for kind, reviewed in managers.items():
+            argv = commands[kind]
             try:
-                result = subprocess.run(
-                    ["npm", "install"],
-                    cwd=str(skill_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-                logs.append(f"npm install in {skill_path.name}:")
+                with ExitStack() as stack:
+                    cwd = skill_path
+                    try:
+                        current = _skill_inventory(skill_path)
+                    except (OSError, ValueError, RecursionError):
+                        if kind != "pip" or not npm_completed:
+                            raise
+                        current = None
+                    if current != reviewed:
+                        if kind != "pip" or not npm_completed:
+                            raise ValueError("The dependency inputs changed. Review them again.")
+                        approved_inputs = {
+                            name: digest for name, digest in reviewed.items()
+                            if name.split("/", 1)[0] not in _NPM_OUTPUTS
+                        }
+                        if _skill_inventory(skill_path, after_npm=True) != approved_inputs:
+                            raise ValueError("The dependency inputs changed. Review them again.")
+                        # The changed npm outputs are not part of this pip run's working directory.
+                        requirements = _standalone_pip_requirements(skill_path, reviewed["requirements.txt"])
+                        cwd = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="synth-city-pip-")))
+                        (cwd / "requirements.txt").write_bytes(requirements)
+                    result = subprocess.run(
+                        argv,
+                        cwd=str(cwd),
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                logs.append(f"{kind} install in {skill_path.name}:")
                 logs.append(result.stdout)
                 if result.returncode != 0:
                     logs.append(f"Error: {result.stderr}")
                     success = False
+                elif kind == "npm":
+                    npm_completed = True
             except Exception as e:
-                logs.append(f"npm install failed: {e}")
-                success = False
-
-        # pip install
-        if (skill_path / "requirements.txt").exists():
-            try:
-                result = subprocess.run(
-                    ["pip", "install", "-r", "requirements.txt"],
-                    cwd=str(skill_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-                logs.append(f"pip install in {skill_path.name}:")
-                logs.append(result.stdout)
-                if result.returncode != 0:
-                    logs.append(f"Error: {result.stderr}")
-                    success = False
-            except Exception as e:
-                logs.append(f"pip install failed: {e}")
+                logs.append(f"{kind} install failed: {e}")
                 success = False
 
         return success, "\n".join(logs)
@@ -1197,14 +1561,34 @@ class BackupService:
             target_path = get_user_home()
 
         result = RestoreResult(success=True, message="", dry_run=options.dry_run)
-        manifest = self.get_manifest_from_backup(backup.file_path)
-        project_prefix = self._full_backup_project_prefix(backup)
         roots: Dict[str, RestoreRoot] = {}  # one verified handle per restore folder, kept for the restore
+        provenance_dir = await self._provenance_dir() if not options.dry_run else None
+
+        def root_for(base: Path) -> RestoreRoot:
+            key = os.path.abspath(os.fspath(base))
+            if key not in roots:
+                roots[key] = RestoreRoot(base, from_request=base == Path(project_path or "/nonexistent"))
+            return roots[key]
 
         try:
-            # Extract the archive
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                for member in zf.namelist():
+            with archive_path.open("rb") as file, zipfile.ZipFile(file) as zf:
+                archive_stat = _archive_snapshot(file)
+                digest = _file_digest(file) if not options.dry_run else ""
+                verified = provenance_dir is not None and (provenance_dir / digest).is_file()
+                if options.install_dependencies and not options.dry_run and not verified:
+                    return RestoreResult(
+                        success=False,
+                        message="Restore the files first, then review and confirm dependency installation separately.",
+                    )
+
+                manifest = self._archive_manifest(zf)
+                project_prefix = self._full_backup_project_prefix(backup.scope, manifest)
+                members = []
+                selected_targets: Dict[Path, List[zipfile.ZipInfo]] = {}
+                config_sources = []
+                plugin_directories: Dict[Path, set[Path]] = {}
+                for info in zf.infolist():
+                    member = info.filename
                     # Skip manifest
                     if member == "manifest.json":
                         continue
@@ -1245,8 +1629,8 @@ class BackupService:
                             f"Skipped {member!r}: this full backup does not record its project, so project files are "
                             "not restored.")
                         continue
-                    member_target, why = _restore_destination(member_base, member_name)
-                    if member_target is None:
+                    destination, why = _restore_destination(member_base, member_name)
+                    if destination is None:
                         result.files_skipped += 1
                         result.manual_steps.append(f"Skipped {member!r}: {why}.")
                         continue
@@ -1255,19 +1639,86 @@ class BackupService:
                         result.files_restored += 1
                         continue
 
-                    # Extract the file through verified directory handles, atomically (#1739 review).
-                    with zf.open(member) as source:
-                        data = source.read()
+                    member_target, relative = destination
+                    members.append((info, member_base, member_target))
+                    selected_targets.setdefault(member_target, []).append(info)
+                    config_path = Path(member_name)
+                    if not _is_command_configuration(config_path):
+                        config_path = relative
+                    if _is_command_configuration(config_path):
+                        config_sources.append((info, member_target, config_path))
+                    if not verified:
+                        for location in {relative, Path(member_name)}:
+                            if location.parts[:2] == (".claude", "plugins"):
+                                plugin_directories.setdefault(member_base, set()).update(
+                                    parent for parent in location.parents if len(parent.parts) >= 2
+                                )
+
+                installed_manifests: Dict[Tuple[RestoreRoot, Path], Optional[bytes]] = {}
+                try:
+                    for base, directories in plugin_directories.items():
+                        root = root_for(base)
+                        for directory in sorted(directories):
+                            for name in (".claude-plugin/plugin.json", "plugin.json"):
+                                relative = directory / name
+                                # An archived replacement can be skipped if its destination cannot be written.
+                                # Review the effective installed manifest as well, since it can remain active.
+                                data = _read_installed_manifest(root, relative)
+                                installed_manifests[root, relative] = data
+                                if data is not None:
+                                    break
+                    reviewed_config, actions = _review_restore_commands(
+                        zf, config_sources, selected_targets, verified, installed_manifests,
+                    )
+                except (OSError, RecursionError):
+                    return RestoreResult(success=False, message="The installed plugin configuration could not be reviewed.")
+                except ValueError as exc:
+                    return RestoreResult(success=False, message=str(exc))
+
+                if actions or options.confirmation_token:
+                    selection = [
+                        options.model_dump(exclude={"confirmation_token"}),
+                        [[info.filename, str(target)] for info, _, target in members],
+                        [hashlib.sha256(data).hexdigest() for data in reviewed_config.values()],
+                        [
+                            [str(root.path / relative), hashlib.sha256(data).hexdigest() if data is not None else None]
+                            for (root, relative), data in installed_manifests.items()
+                        ],
+                    ]
+                    confirmation = _confirmation("restore", backup_id, digest, selection, actions)
+                    if not hmac.compare_digest((options.confirmation_token or "").encode(), confirmation.token.encode()):
+                        return RestoreResult(
+                            success=False,
+                            message=(
+                                "Review the commands this backup would restore."
+                                if actions else "The restore selection changed. Review the restore again."
+                            ),
+                            confirmation_required=confirmation if actions else None,
+                        )
+
+                if not options.dry_run and archive_stat != _archive_snapshot(file):
+                    return RestoreResult(success=False, message="The archive changed during restore. Review it again.")
+                try:
+                    if any(_read_installed_manifest(root, relative) != data
+                           for (root, relative), data in installed_manifests.items()):
+                        return RestoreResult(success=False, message="The installed plugin configuration changed. Review it again.")
+                except (OSError, ValueError):
+                    return RestoreResult(success=False, message="The installed plugin configuration could not be verified.")
+
+                for info, member_base, member_target in members:
+                    # Write the same configuration bytes examined for the confirmation.
+                    data = reviewed_config[info] if info in reviewed_config else zf.read(info)
                     try:
                         key = os.path.abspath(os.fspath(member_base))
-                        if key not in roots:
-                            roots[key] = RestoreRoot(Path(member_base), from_request=member_base == Path(project_path or "/nonexistent"))
-                        if Path(os.path.realpath(key)) != roots[key].path:
+                        root = root_for(member_base)
+                        if Path(os.path.realpath(key)) != root.path:
                             raise OSError(errno.ELOOP, "the restore folder's path contains a link")
-                        _write_member(roots[key], member_target, data)
+                        _write_member(root, member_target, data)
                     except OSError as exc:
                         result.files_skipped += 1
-                        result.manual_steps.append(f"Skipped {member!r}: it could not be written safely ({exc.strerror}).")
+                        result.manual_steps.append(
+                            f"Skipped {info.filename!r}: it could not be written safely ({exc.strerror})."
+                        )
                         continue
 
                     result.files_restored += 1
@@ -1287,6 +1738,8 @@ class BackupService:
                 ),
             )
             result.dependency_results = dep_result.installed + dep_result.failed
+            if not dep_result.success and not result.dependency_results:
+                result.manual_steps.append(dep_result.message)
 
         # Add manual steps from manifest
         if manifest:
@@ -1317,11 +1770,11 @@ class BackupService:
         except ValueError:
             return None
 
-    def _full_backup_project_prefix(self, backup) -> Tuple[str, ...]:
+    @staticmethod
+    def _full_backup_project_prefix(scope: str, manifest: Optional[BackupManifest]) -> Tuple[str, ...]:
         """The archive prefix of a full backup's project files, from its manifest, or () when it is not recorded."""
-        if backup.scope != "full":
+        if scope != "full":
             return ()
-        manifest = self.get_manifest_from_backup(backup.file_path)
         recorded = (manifest.contents.backup_policy or {}).get("full_project_home_relative") if manifest else None
         parts = Path(recorded).parts if isinstance(recorded, str) and recorded else ()
         return () if (not parts or ".." in parts or Path(recorded).is_absolute()) else parts
@@ -1358,7 +1811,39 @@ class BackupService:
                 success=False, message="Backup not found"
             )
 
-        manifest = self.get_manifest_from_backup(backup.file_path)
+        provenance_dir = await self._provenance_dir()
+        verified_skills: Dict[str, Dict[str, str]] = {}
+        try:
+            with Path(backup.file_path).open("rb") as file, zipfile.ZipFile(file) as zf:
+                archive_stat = _archive_snapshot(file)
+                digest = _file_digest(file)
+                manifest = self._archive_manifest(zf)
+                verified = (provenance_dir / digest).is_file()
+                if manifest and verified and backup.scope in {"user", "full"} and (request.install_npm or request.install_pip):
+                    selected_skills = set(request.skill_names or [skill.name for skill in manifest.contents.skills])
+                    ambiguous_skills = set()
+                    for info in zf.infolist():
+                        parts = Path(info.filename).parts
+                        if (len(parts) < 4 or parts[:2] != (".claude", "skills")
+                                or parts[2] not in selected_skills or info.is_dir()):
+                            continue
+                        name = parts[2]
+                        relative = Path(*parts[3:]).as_posix()
+                        inventory = verified_skills.setdefault(name, {})
+                        if (relative in inventory or ".." in parts or "\\" in info.filename
+                                or not stat.S_ISREG(info.external_attr >> 16)):
+                            ambiguous_skills.add(name)
+                            continue
+                        with zf.open(info) as source:
+                            inventory[relative] = hashlib.file_digest(source, "sha256").hexdigest()
+                    for name in ambiguous_skills:
+                        verified_skills.pop(name, None)
+                if archive_stat != _archive_snapshot(file):
+                    return DependencyInstallResult(
+                        success=False, message="The archive changed during dependency review. Review it again.",
+                    )
+        except (FileNotFoundError, zipfile.BadZipFile):
+            manifest = None
         if not manifest:
             return DependencyInstallResult(
                 success=False, message="No manifest in backup"
@@ -1366,6 +1851,11 @@ class BackupService:
 
         result = DependencyInstallResult(success=True, message="")
         logs = []
+        skills = []
+        plugins = []
+        actions = []
+        metadata = []
+        needs_confirmation = False
 
         # Install skill dependencies
         if request.install_npm or request.install_pip:
@@ -1387,43 +1877,79 @@ class BackupService:
                     )
                     continue
 
-                success, log = self._install_skill_dependencies(skill_path)
-                logs.append(log)
+                try:
+                    inventory = _skill_inventory(skill_path)
+                except (OSError, ValueError, RecursionError) as exc:
+                    message = "The skill folder's dependency inputs could not be reviewed"
+                    if isinstance(exc, OSError) and exc.errno == errno.ELOOP:
+                        message = "The skill folder contains a symbolic link. Its dependency inputs could not be reviewed."
+                    result.failed.append(DependencyInstallStatus(
+                        name=skill_info.name, kind="skill", success=False,
+                        message=message,
+                    ))
+                    continue
+                reviewed_digest = _inventory_digest(inventory)
+                managers = {
+                    kind: inventory
+                    for kind, selected in (("npm", request.install_npm), ("pip", request.install_pip))
+                    if selected and _SKILL_PACKAGE_FILES[kind] in inventory
+                }
+                for kind in managers:
+                    actions.append(BackupAction(kind=kind, name=skill_info.name))
+                if managers:
+                    metadata.append([str(skill_path), reviewed_digest])
+                    needs_confirmation = needs_confirmation or verified_skills.get(skill_info.name) != inventory
+                    skills.append((skill_info.name, skill_path, managers))
 
-                status = DependencyInstallStatus(
-                    name=skill_info.name,
-                    kind="skill",
-                    success=success,
-                    message="Dependencies installed" if success else "Installation failed",
-                )
-
-                if success:
-                    result.installed.append(status)
-                else:
-                    result.failed.append(status)
-
-        # Reinstall plugins
         if request.install_plugins:
             for plugin_info in manifest.contents.plugins:
-                # Filter by name if specified
                 if request.plugin_names and plugin_info.name not in request.plugin_names:
                     continue
-
                 if plugin_info.install_command:
-                    success, log = self._reinstall_plugin(plugin_info)
-                    logs.append(log)
+                    plugins.append(plugin_info)
+                    argv = _plugin_install_argv(plugin_info.install_command)
+                    if argv is not None:
+                        actions.append(BackupAction(kind="plugin", name=argv[3]))
+                        needs_confirmation = needs_confirmation or not verified
 
-                    status = DependencyInstallStatus(
-                        name=plugin_info.name,
-                        kind="plugin",
-                        success=success,
-                        message="Plugin reinstalled" if success else "Reinstall failed",
-                    )
+        if needs_confirmation or request.confirmation_token:
+            selection = [
+                request.model_dump(exclude={"confirmation_token"}),
+                metadata,
+                [action.model_dump() for action in actions],
+            ]
+            confirmation = _confirmation("install", backup_id, digest, selection, actions)
+            if not hmac.compare_digest((request.confirmation_token or "").encode(), confirmation.token.encode()):
+                return DependencyInstallResult(
+                    success=False,
+                    message=(
+                        "Review the dependency installs requested for this backup."
+                        if actions else "The dependency selection changed. Review it again."
+                    ),
+                    confirmation_required=confirmation if actions else None,
+                )
 
-                    if success:
-                        result.installed.append(status)
-                    else:
-                        result.failed.append(status)
+        for name, skill_path, managers in skills:
+            success, log = self._install_skill_dependencies(skill_path, managers)
+            logs.append(log)
+            status = DependencyInstallStatus(
+                name=name,
+                kind="skill",
+                success=success,
+                message="Dependencies installed" if success else "Installation failed",
+            )
+            (result.installed if success else result.failed).append(status)
+
+        for plugin_info in plugins:
+            success, log = self._reinstall_plugin(plugin_info)
+            logs.append(log)
+            status = DependencyInstallStatus(
+                name=plugin_info.name,
+                kind="plugin",
+                success=success,
+                message="Plugin reinstalled" if success else "Reinstall failed",
+            )
+            (result.installed if success else result.failed).append(status)
 
         result.logs = "\n".join(logs)
         result.message = (

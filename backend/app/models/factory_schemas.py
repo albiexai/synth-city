@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from app.models.api_model import ApiModel as BaseModel
 from app.models.schemas import (
-    AgentStatus, InitialPathComparison, IssueDifficultyProvenance, RequiredCIUnreadableSignal,
+    AgentStatus, HeadReviewKind, InitialPathComparison, IssueDifficultyProvenance, RequiredCIUnreadableSignal,
     SupervisorObservation, UnansweredRequestReason, WorkItemDisplayState, wait_label_from_reason,
 )
 
@@ -134,9 +134,10 @@ class LinkHints(FactoryModel):
 
 
 class WaitingActor(FactoryModel):
-    actor: Literal["owner", "leader", "operator", "human", "unknown"]
+    actor: Literal["owner", "leader", "operator", "human", "ci", "controller", "verifier", "unknown"]
     reason_code: str
     summary: str
+    name: str | None = None
 
 
 class FactoryAction(FactoryModel):
@@ -199,6 +200,13 @@ class SafeWorkItem(FactoryModel):
     plan_refusal: PlanRefusal | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class WorkHeadReview(FactoryModel):
+    review_kind: HeadReviewKind
+    reviewer_member_id: PositiveId
+    reviewer_name: str | None
+    verdict: Literal["accepted", "changes_required"]
+
+
 class WorkProjection(FactoryModel):
     owner_queue_position: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
     item: SafeWorkItem
@@ -209,6 +217,7 @@ class WorkProjection(FactoryModel):
     owner: OwnerReference | None
     approver: ApproverReference | None
     waiting: WaitingActor | None
+    review_facts: list[WorkHeadReview] = Field(default_factory=list, exclude_if=lambda value: not value)
     session: SessionAssociation
     approver_session: SessionAssociation
     policy: WorkPolicy
@@ -274,11 +283,21 @@ class OverviewResponse(FactoryEnvelope):
     reminder_attention_complete: bool = True
 
 
+class WorkNotStartedIssue(FactoryModel):
+    issue_number: PositiveId
+    title: str
+    repository: GithubIdentity
+    labels: list[str]
+    reason: Literal["scope_filtered", "design_label", "dispatch_label_missing", "waiting_for_builder", "ready"]
+    lanes: list[str] = Field(default_factory=list)
+
+
 class WorkCampaign(FactoryModel):
     id: PositiveId
     selector: str
     in_scope: int | None
     done: int
+    not_started: list[WorkNotStartedIssue] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkListResponse(FactoryEnvelope):
@@ -511,6 +530,7 @@ class AgentTeamSummaryResponse(FactoryModel):
     description: str | None
     parent_issue_url: str | None
     supervisor: Literal["none"] = "none"
+    supervisor_source: Literal["team", "factory"] | None = None
     supervisor_observation: SupervisorObservation | None = None
     waiting_input: list[TeamWaitingInput] | None = None
     checked_at: Timestamp

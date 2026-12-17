@@ -36,8 +36,8 @@ func TestCopyIssueURL(t *testing.T) {
 		t.Helper()
 		m.Update(m.key("y", epoch)())
 		data, err := os.ReadFile(clip)
-		if err != nil || string(data) != url || !strings.Contains(m.View(), "Copied issue URL: "+url) {
-			t.Fatalf("clipboard %q, err %v, view: %s", data, err, m.View())
+		if err != nil || string(data) != url || !strings.Contains(m.view(), "Copied issue URL: "+url) {
+			t.Fatalf("clipboard %q, err %v, view: %s", data, err, m.view())
 		}
 		if err := os.Remove(clip); err != nil {
 			t.Fatal(err)
@@ -45,21 +45,22 @@ func TestCopyIssueURL(t *testing.T) {
 	}
 	copyAndCheck()
 	m.key("enter", epoch)
-	m.selected.work = factory.Work{}
 	copyAndCheck()
 	m.key("i", epoch)
-	m.inspect.work = factory.Work{}
 	copyAndCheck()
+	m.key("tab", epoch) // focus Details, then the Issue pane, where c shows the comments
+	m.key("tab", epoch)
 	m.key("c", epoch)
 	helper("wl-copy", "exit 1")
 	helper("xsel", `[ "$*" = "--clipboard --input" ] && exec /bin/cat > "$TEST_CLIP"`)
 	copyAndCheck()
 	t.Setenv("DISPLAY", "")
 	m.Update(m.key("y", epoch)())
-	if !strings.Contains(m.View(), "Clipboard unavailable: "+url) {
-		t.Fatal(m.View())
+	if !strings.Contains(m.view(), "Clipboard unavailable: "+url) {
+		t.Fatal(m.view())
 	}
 	m.key("esc", epoch)
+	m.selected.work = factory.Work{}
 	if m.key("y", epoch) != nil || !strings.Contains(m.note, "No GitHub issue reference") {
 		t.Fatal("copied a missing reference")
 	}

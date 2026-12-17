@@ -3,12 +3,17 @@
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import String, and_, case, cast, delete, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import aliased
 
-from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor, TeamDirector
+from app.models.database import (
+    AgentTeamPreset, FactoryAuditEvent, FactorySupervisorBinding, FactoryUser, MailExternalActor, TeamDirector,
+)
+from app.services import access_revocation
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
+from app.services.supervisor_ownership import unbind_teams_no_longer_directed
 from app.services.user_sessions import revoke_user_sessions
 
 if TYPE_CHECKING:
@@ -139,16 +144,80 @@ async def _record_change(db: AsyncSession, principal: "Principal", action: str, 
 
 async def assign_preset_creator(db: AsyncSession, preset: AgentTeamPreset, principal: "Principal") -> None:
     """Attach the creator and initial Director inside the preset transaction."""
+    from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+
     await serialize_policy_write(db)
     creator = await _active_user(db, principal.user_id)
     preset.created_by_user_id = creator.id
     db.add(TeamDirector(preset_id=preset.id, user_id=creator.id, added_by_user_id=creator.id))
+    await lock_registered_actor(db)
+    await sync_factory_supervisor(db, recording_actor=derive_actor(actor_kind="operator", via=principal.via))
 
 
 async def list_users(db: AsyncSession):
     return (await db.scalars(
         select(FactoryUser).where(FactoryUser.removed_at.is_(None)).order_by(FactoryUser.id)
     )).all()
+
+
+def _applied_user_events(event):
+    return and_(event.event_kind == "policy_change", event.source == "user_management",
+                event.record_kind == "observed", event.action_outcome == "applied", event.actor_kind == "operator")
+
+
+async def removed_user_history(db: AsyncSession, limit: int, before: tuple[datetime, int] | None):
+    users = select(FactoryUser.id, FactoryUser.github_login, FactoryUser.display_name,
+                   FactoryUser.role, FactoryUser.removed_at).where(FactoryUser.removed_at.is_not(None))
+    if before is not None:
+        removed_at, user_id = before
+        users = users.where(or_(FactoryUser.removed_at < removed_at,
+                               (FactoryUser.removed_at == removed_at) & (FactoryUser.id < user_id)))
+    page = users.order_by(FactoryUser.removed_at.desc(), FactoryUser.id.desc()).limit(limit + 1).subquery()
+
+    # The audit reason is produced by _record_change. A former removal of the
+    # same user predates the timestamp of this soft deletion.
+    event = FactoryAuditEvent
+    reason = literal("Removed user ") + cast(page.c.id, String) + "."
+    latest = select(event.id).where(
+        _applied_user_events(event), event.sanitized_reason == reason, event.occurred_at >= page.c.removed_at,
+    ).order_by(event.id.desc()).limit(1).correlate(page).scalar_subquery()
+    other = aliased(FactoryAuditEvent)
+    conflicting = select(other.id).where(
+        _applied_user_events(other), other.sanitized_reason == reason, other.occurred_at >= page.c.removed_at,
+        or_(other.actor_user_id.is_distinct_from(event.actor_user_id),
+            other.actor_credential.is_distinct_from(event.actor_credential),
+            other.actor_reference.is_distinct_from(event.actor_reference)),
+    ).correlate(page, event).exists()
+    actor = aliased(FactoryUser)
+    remover = case(
+        (conflicting, None),
+        ((event.actor_credential == "emergency_key") & (event.actor_reference == "shared-operator-credential"),
+         "Emergency key"),
+        ((event.actor_credential == "session") &
+         (event.actor_reference == literal("user:") + cast(actor.id, String)),
+         func.coalesce(actor.github_login, actor.display_name)),
+    ).label("removed_by")
+    return (await db.execute(
+        select(page, remover).outerjoin(event, event.id == latest).outerjoin(actor, actor.id == event.actor_user_id)
+        .order_by(page.c.removed_at.desc(), page.c.id.desc())
+    )).mappings().all()
+
+
+async def bootstrap_claim_history(db: AsyncSession):
+    event = FactoryAuditEvent
+    subject = cast(FactoryUser.id, String) + "."
+    claim = literal("Claimed bootstrap user ") + subject
+    unclaim = literal("Unclaimed bootstrap user ") + subject
+    latest = select(event.id).where(
+        _applied_user_events(event), event.sanitized_reason.in_((claim, unclaim)),
+        event.occurred_at >= FactoryUser.created_at,
+    ).order_by(event.id.desc()).limit(1).correlate(FactoryUser).scalar_subquery()
+    return (await db.execute(
+        select(FactoryUser.github_login, FactoryUser.github_user_id, event.occurred_at.label("claimed_at"))
+        .outerjoin(event, (event.id == latest) & (event.sanitized_reason == claim))
+        .where(FactoryUser.is_bootstrap.is_(True), FactoryUser.removed_at.is_(None),
+               FactoryUser.github_login.is_not(None))
+    )).mappings().one_or_none()
 
 
 async def list_directed_preset_ids(db: AsyncSession, user_id: int) -> list[int]:
@@ -235,10 +304,13 @@ async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
     await revoke_user_sessions(db, user.id, reason="bootstrap_unclaimed")
     await retire_stale_browser_actors(db, user.id, datetime.utcnow())
     await _record_change(db, principal, "Unclaimed bootstrap", user.id)
+    access_revocation.recheck_after_commit(db, user_id=user.id)
 
 
 async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
                       role: str | None, display_name: str | None) -> FactoryUser:
+    from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+
     await serialize_policy_write(db)
     user = await _active_user(db, user_id)
     changes = {}
@@ -259,12 +331,32 @@ async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
     if changed is None:
         raise UserPolicyError(409, "bootstrap_user_fixed" if user.is_bootstrap else "last_admin")
     await _record_change(db, principal, "Updated", user_id)
+    if "role" in changes:
+        await lock_registered_actor(db)
+        await sync_factory_supervisor(db, recording_actor=derive_actor(actor_kind="operator", via=principal.via))
+        access_revocation.recheck_after_commit(db, user_id=user_id)
     return changed
 
 
+async def _lock_teams_for_role_removal(db: AsyncSession, user_id: int, affected_directorships) -> None:
+    owned_actors = select(MailExternalActor.id).where(MailExternalActor.owner_user_id == user_id)
+    registered_actor = select(FactorySupervisorBinding.actor_id).where(FactorySupervisorBinding.id == 1)
+    await db.execute(select(MailExternalActor.id).where(or_(
+        MailExternalActor.owner_user_id == user_id, MailExternalActor.id.in_(registered_actor),
+    )).order_by(MailExternalActor.id).with_for_update())
+    await db.execute(select(AgentTeamPreset.id).where(
+        or_(affected_directorships, AgentTeamPreset.supervisor_actor_id.in_(owned_actors)),
+    ).order_by(AgentTeamPreset.id).with_for_update())
+
+
 async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) -> None:
+    from app.services.factory_supervisor import sync_factory_supervisor
+
+    # Take the user-policy lock, then actors by ID, then team rows by ID.
     await serialize_policy_write(db)
     user = await _active_user(db, user_id)
+    directorships = select(TeamDirector.preset_id).where(TeamDirector.user_id == user_id)
+    await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id.in_(directorships))
     sole_teams = _teams_without_another_director(user_id)
     removed = await db.scalar(
         update(FactoryUser)
@@ -291,8 +383,12 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
     team_ids = (await db.scalars(
         delete(TeamDirector).where(TeamDirector.user_id == user_id).returning(TeamDirector.preset_id)
     )).all()
+    recording_actor = derive_actor(actor_kind="operator", via=principal.via)
+    await unbind_teams_no_longer_directed(db, user_id, reason="user_removed", recording_actor=recording_actor)
+    await sync_factory_supervisor(db, recording_actor=recording_actor)
     for team_id in sorted(team_ids) or [None]:
         await _record_change(db, principal, "Removed", user_id, team_id)
+    access_revocation.recheck_after_commit(db, user_id=user_id)
 
 
 def _director_view(assignment: TeamDirector, display_name: str) -> dict:
@@ -319,7 +415,10 @@ async def list_directors(db: AsyncSession, preset_id: int) -> dict:
 
 
 async def add_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> dict:
+    from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
+
     await serialize_policy_write(db)
+    await lock_registered_actor(db)
     await _team(db, preset_id, for_update=True)
     user = await _active_user(db, user_id)
     assignment = await db.get(TeamDirector, (preset_id, user_id))
@@ -328,12 +427,17 @@ async def add_director(db: AsyncSession, principal: "Principal", preset_id: int,
         db.add(assignment)
         await db.flush()
         await _record_change(db, principal, "Added a Director assignment for", user_id, preset_id)
+        await sync_factory_supervisor(db, recording_actor=derive_actor(actor_kind="operator", via=principal.via))
     return _director_view(assignment, user.display_name)
 
 
 async def remove_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> None:
+    from app.services.factory_supervisor import sync_factory_supervisor
+
+    # Take the user-policy lock, then actors by ID, then team rows by ID.
     await serialize_policy_write(db)
-    await _team(db, preset_id, for_update=True)
+    await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id == preset_id)
+    await _team(db, preset_id)
     active_count = (
         select(func.count()).select_from(TeamDirector)
         .join(FactoryUser, FactoryUser.id == TeamDirector.user_id)
@@ -349,4 +453,8 @@ async def remove_director(db: AsyncSession, principal: "Principal", preset_id: i
         if await db.get(TeamDirector, (preset_id, user_id), populate_existing=True) is None:
             raise UserPolicyError(404, "Director assignment not found")
         raise UserPolicyError(409, "last_team_director")
+    recording_actor = derive_actor(actor_kind="operator", via=principal.via)
+    await unbind_teams_no_longer_directed(db, user_id, reason="director_removed", recording_actor=recording_actor)
+    await sync_factory_supervisor(db, recording_actor=recording_actor)
     await _record_change(db, principal, "Removed a Director assignment for", user_id, preset_id)
+    access_revocation.recheck_after_commit(db, user_id=user_id)

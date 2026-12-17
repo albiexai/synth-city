@@ -23,6 +23,11 @@ _WAIT_REASONS = (
     "workspace_preparation_failed",
     "no_free_workspace",
 )
+_DIRECTOR_ROW_LIMIT = 64
+
+
+class WorkspaceReadinessLimitExceeded(Exception):
+    """The Director view cannot return a complete observation within its row budget."""
 
 
 def work_item_workspace_wait_reason(item: GithubWorkItem) -> str | None:
@@ -82,9 +87,9 @@ async def _worktree_blocker(
 
 
 async def _read_workspaces(
-    db: AsyncSession, scope: TeamGithubScope,
+    db: AsyncSession, scope: TeamGithubScope, *, director_view: bool = False,
 ) -> list[GithubWorkspaceReadiness]:
-    rows = await db.execute(
+    rows = (await db.execute(
         select(GithubWorkspace, GithubWorkItem.issue_number)
         .outerjoin(
             GithubWorkItem,
@@ -93,7 +98,10 @@ async def _read_workspaces(
         )
         .where(GithubWorkspace.scope_id == scope.id)
         .order_by(GithubWorkspace.id)
-    )
+        .limit(_DIRECTOR_ROW_LIMIT + 1 if director_view else None)
+    )).all()
+    if director_view and len(rows) > _DIRECTOR_ROW_LIMIT:
+        raise WorkspaceReadinessLimitExceeded
     workspaces = []
     repo_identity = None
     repo_checked = False
@@ -112,7 +120,7 @@ async def _read_workspaces(
                 state = "missing"
         workspaces.append(GithubWorkspaceReadiness(
             workspace_id=workspace.id,
-            path=workspace.path,
+            path=None if director_view else workspace.path,
             kind=workspace.kind,
             state=state,
             reason=reason,
@@ -128,10 +136,9 @@ async def explain_workspace_wait(db: AsyncSession, scope: TeamGithubScope) -> st
 
 
 async def read_workspace_readiness(
-    db: AsyncSession, scope: TeamGithubScope,
+    db: AsyncSession, scope: TeamGithubScope, *, director_view: bool = False,
 ) -> GithubWorkspaceReadinessResponse:
-    workspaces = await _read_workspaces(db, scope)
-    items = await db.scalars(
+    items = (await db.scalars(
         select(GithubWorkItem)
         .where(
             GithubWorkItem.scope_id == scope.id,
@@ -140,7 +147,11 @@ async def read_workspace_readiness(
             GithubWorkItem.milestone_replaced_at.is_(None),
         )
         .order_by(GithubWorkItem.id)
-    )
+        .limit(_DIRECTOR_ROW_LIMIT + 1 if director_view else None)
+    )).all()
+    if director_view and len(items) > _DIRECTOR_ROW_LIMIT:
+        raise WorkspaceReadinessLimitExceeded
+    workspaces = await _read_workspaces(db, scope, director_view=director_view)
     waiting_items = [
         GithubWorkspaceWaitingItem(work_item_id=item.id, issue_number=item.issue_number, reason=reason)
         for item in items

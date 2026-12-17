@@ -147,10 +147,22 @@ func get(ctx context.Context, owner, repo string, number int64, suffix string, t
 	if !ValidRef(owner, repo, number) {
 		return nil, nil, errors.New("no valid GitHub issue reference for this item")
 	}
+	return getPath(ctx, "/repos/"+owner+"/"+repo+"/issues/"+strconv.FormatInt(number, 10)+suffix, transport)
+}
+
+// errTooBig says a response was over maxResponse. Issue reads show its text;
+// a pull request read turns it into ErrTooLarge.
+var errTooBig = errors.New("GitHub issue response exceeds size limit")
+
+// getPath reads one path of the fixed GitHub REST origin, with the local token when there is one.
+func getPath(ctx context.Context, path string, transport http.RoundTripper) ([]byte, http.Header, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	endpoint := "https://api.github.com/repos/" + owner + "/" + repo + "/issues/" + strconv.FormatInt(number, 10) + suffix
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	noun := "issue"
+	if strings.Contains(path, "/pulls/") {
+		noun = "pull request"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com"+path, nil)
 	if err != nil {
 		return nil, nil, errors.New("invalid GitHub request")
 	}
@@ -172,7 +184,7 @@ func get(ctx context.Context, owner, repo string, number int64, suffix string, t
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, statusError(resp)
+		return nil, nil, statusError(resp, noun)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
@@ -182,27 +194,31 @@ func get(ctx context.Context, owner, repo string, number int64, suffix string, t
 		return nil, nil, errors.New("GitHub response interrupted; retry the request")
 	}
 	if len(raw) > maxResponse {
-		return nil, nil, errors.New("GitHub issue response exceeds size limit")
+		return nil, nil, errTooBig
 	}
 	return raw, resp.Header, nil
 }
 
+// ErrRateLimited says GitHub refused the read because of a rate limit. A caller that
+// shows the error can keep it for a while, because asking again only costs more of the limit.
+var ErrRateLimited = errors.New("GitHub rate limit reached; retry later or sign in with gh auth login")
+
 // Never surface response bodies, Location, X-GitHub-SSO, or other upstream
 // diagnostics: these may contain credentials, private URLs, or terminal escapes.
-func statusError(resp *http.Response) error {
+func statusError(resp *http.Response, noun string) error {
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		return errors.New("GitHub authentication failed; check gh auth status or your GitHub token")
 	case http.StatusNotFound, http.StatusGone:
-		return errors.New("GitHub issue not found or private; check the issue number and your gh account's repository access")
+		return errors.New("GitHub " + noun + " not found or private; check the " + noun + " number and your gh account's repository access")
 	case http.StatusForbidden:
 		if resp.Header.Get("X-RateLimit-Remaining") != "0" && resp.Header.Get("Retry-After") == "" {
-			return errors.New("GitHub denied access; check your gh account's issue read permission or retry later")
+			return errors.New("GitHub denied access; check your gh account's " + noun + " read permission or retry later")
 		}
 		fallthrough
 	case http.StatusTooManyRequests:
-		return errors.New("GitHub rate limit reached; retry later or sign in with gh auth login")
+		return ErrRateLimited
 	default:
-		return fmt.Errorf("GitHub issue request failed (HTTP %d)", resp.StatusCode)
+		return fmt.Errorf("GitHub %s request failed (HTTP %d)", noun, resp.StatusCode)
 	}
 }

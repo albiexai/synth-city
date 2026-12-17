@@ -8,6 +8,7 @@ import { fetchTerminalToken, buildTerminalWsUrl } from './api'
 import type { TeamSlotTerminalTheme } from '@/lib/agentTeamColors'
 import type { LeaderNavigationDirection } from './types'
 import { credentialFor, type DirectorCredential } from '@/lib/authHeaders'
+import { ApiHttpError } from '@/lib/api'
 
 const DEFAULT_TERMINAL_THEME: TeamSlotTerminalTheme = {
   background: '#0c1521',
@@ -25,6 +26,19 @@ interface TerminalShortcutOptions {
   onLeaderStateChange?: (sourceTarget: string, active: boolean) => void
   onRequestModeChange?: () => void
   canInteract?: () => boolean
+}
+
+export interface TerminalControl {
+  type: string
+  [key: string]: unknown
+}
+
+interface TicketedTerminal {
+  fetchTicket: () => Promise<{ token: string }>
+  url: string
+  noResize: boolean
+  onControl: (message: TerminalControl) => void
+  onClose: (code: number, reason: string) => void
 }
 
 function isLeaderPrefix(event: KeyboardEvent): boolean {
@@ -65,11 +79,16 @@ export function useTerminal(
   const onRequestModeChangeRef = useRef(shortcutOptions.onRequestModeChange)
   const canInteract = useRef(shortcutOptions.canInteract)
   const attachSequenceRef = useRef(0)
+  const ticketedRef = useRef<TicketedTerminal | null>(null)
   const leaderArmedRef = useRef(false)
   const leaderTimeoutRef = useRef<number | null>(null)
   const [connected, setConnected] = useState(false)
   const [readOnly, setReadOnlyState] = useState(true)
   const readOnlyRef = useRef(true)
+  const setSocketReadOnly = useCallback((value: boolean) => {
+    readOnlyRef.current = value
+    setReadOnlyState(value)
+  }, [])
 
   useLayoutEffect(() => {
     canInteract.current = shortcutOptions.canInteract
@@ -134,6 +153,10 @@ export function useTerminal(
 
     term.open(containerRef.current)
     term.attachCustomKeyEventHandler((event) => {
+      if (ticketedRef.current) {
+        event.stopPropagation()
+        return true
+      }
       if (event.type !== 'keydown' || event.isComposing) return true
       if (!sourceTargetRef.current) return true
 
@@ -193,39 +216,26 @@ export function useTerminal(
     termRef.current.options.theme = themeRef.current
   }, [terminalTheme])
 
-  const attach = useCallback(async (
-    target: string,
-    mode: 'readonly' | 'interactive' = 'readonly',
-    credential?: DirectorCredential,
+  const connect = useCallback((
+    term: Terminal, url: string, token: string, startReadOnly: boolean, ticketed: TicketedTerminal | null,
   ) => {
-    if (mode === 'interactive' && canInteract.current?.() === false) return
-    const sequence = ++attachSequenceRef.current
-    initTerminal()
-    const term = termRef.current
-    if (!term) return
-
-    const { token } = await fetchTerminalToken(target, mode, credential)
-
-    // Guard against StrictMode race: if the terminal was disposed and replaced
-    // during the async token fetch, this attach call is stale — bail out.
-    if (termRef.current !== term || attachSequenceRef.current !== sequence) return
-    if (mode === 'interactive' && canInteract.current?.() === false) return
-
     if (wsRef.current) wsRef.current.close()
     term.clear()
-    readOnlyRef.current = mode === 'readonly'
-    setReadOnlyState(readOnlyRef.current)
-    const url = buildTerminalWsUrl(target, mode)
+    ticketedRef.current = ticketed
+    setSocketReadOnly(startReadOnly)
 
     const ws = new WebSocket(url, [`deck-terminal.${token}`])
     ws.binaryType = 'arraybuffer'
     wsRef.current = ws
+    let remoteClose: { code: number; reason: string } | undefined
 
     ws.onopen = () => {
       if (wsRef.current !== ws) return
       setConnected(true)
       requestAnimationFrame(() => {
+        if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return
         fitAddonRef.current?.fit()
+        if (ticketed?.noResize) return
         const dims = fitAddonRef.current?.proposeDimensions()
         if (dims) {
           ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }))
@@ -234,22 +244,43 @@ export function useTerminal(
     }
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return
       if (event.data instanceof ArrayBuffer) {
         term.write(new Uint8Array(event.data))
-      } else {
-        try {
-          const msg = JSON.parse(event.data)
-          if (msg.type === 'error') {
-            term.writeln(`\r\n\x1b[31mError: ${msg.message}\x1b[0m`)
-          }
-        } catch {
-          term.write(event.data)
+        return
+      }
+      const data: string = event.data
+      let msg: TerminalControl | null
+      try {
+        msg = JSON.parse(data)
+      } catch {
+        term.write(data)
+        return
+      }
+      if (ticketed && typeof msg?.type === 'string') {
+        if (msg.type === 'closed' && typeof msg.code === 'number') {
+          remoteClose = { code: msg.code, reason: typeof msg.reason === 'string' ? msg.reason : '' }
         }
+        if (msg.type === 'mode' && typeof msg.readOnly === 'boolean') {
+          setSocketReadOnly(msg.readOnly || canInteract.current?.() === false)
+        } else if (['closed', 'writer_busy', 'writer_lost'].includes(msg.type)) {
+          setSocketReadOnly(true)
+        }
+        ticketed.onControl(msg)
+      } else if (ticketed || msg === null) {
+        term.write(data)
+      } else if (msg.type === 'error') {
+        term.writeln(`\r\n\x1b[31mError: ${msg.message}\x1b[0m`)
       }
     }
 
-    ws.onclose = () => {
-      if (wsRef.current === ws) setConnected(false)
+    ws.onclose = (event) => {
+      if (wsRef.current !== ws) return
+      setConnected(false)
+      if (ticketed) {
+        setSocketReadOnly(true)
+        ticketed.onClose(remoteClose?.code ?? event.code, remoteClose?.reason ?? event.reason)
+      }
     }
 
     ws.onerror = () => {
@@ -262,17 +293,36 @@ export function useTerminal(
       }
     })
 
-    const onResizeDisposable = term.onResize(({ cols, rows }) => {
-      if (ws.readyState === WebSocket.OPEN) {
+    const onResizeDisposable = ticketed?.noResize ? undefined : term.onResize(({ cols, rows }) => {
+      if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'resize', cols, rows }))
       }
     })
 
     ws.addEventListener('close', () => {
       onDataDisposable.dispose()
-      onResizeDisposable.dispose()
+      onResizeDisposable?.dispose()
     }, { once: true })
-  }, [initTerminal])
+    return ws
+  }, [setSocketReadOnly])
+
+  const attach = useCallback(async (
+    target: string,
+    mode: 'readonly' | 'interactive' = 'readonly',
+    credential?: DirectorCredential,
+  ) => {
+    if (mode === 'interactive' && canInteract.current?.() === false) return
+    const sequence = ++attachSequenceRef.current
+    initTerminal()
+    const term = termRef.current
+    if (!term) return
+    const { token } = await fetchTerminalToken(target, mode, credential)
+
+    // StrictMode or a later attachment may replace the terminal while the ticket is being fetched.
+    if (termRef.current !== term || attachSequenceRef.current !== sequence) return
+    if (mode === 'interactive' && canInteract.current?.() === false) return
+    connect(term, buildTerminalWsUrl(target, mode), token, mode === 'readonly', null)
+  }, [connect, initTerminal])
 
   const setReadOnly = useCallback(async (value: boolean, operatorToken?: string) => {
     const target = sourceTargetRef.current
@@ -283,17 +333,47 @@ export function useTerminal(
 
   const detach = useCallback(() => {
     attachSequenceRef.current += 1
-    if (wsRef.current) {
-      wsRef.current.close()
-      wsRef.current = null
-    }
+    const socket = wsRef.current
+    wsRef.current = null
+    socket?.close()
     disarmLeader()
     setConnected(false)
-    readOnlyRef.current = true
-    setReadOnlyState(true)
+    ticketedRef.current = null
+    setSocketReadOnly(true)
     termRef.current?.clear()
     termRef.current?.writeln('\x1b[90mDetached.\x1b[0m')
-  }, [disarmLeader])
+  }, [disarmLeader, setSocketReadOnly])
+
+  const attachTo = useCallback((options: TicketedTerminal) => {
+    detach()
+    const sequence = attachSequenceRef.current
+    ticketedRef.current = options
+    initTerminal()
+    const term = termRef.current
+    let socket: WebSocket | undefined
+    if (term) {
+      void Promise.resolve().then(options.fetchTicket).then(({ token }) => {
+        if (termRef.current !== term || attachSequenceRef.current !== sequence) return
+        socket = connect(term, options.url, token, true, options)
+      }).catch((error: unknown) => {
+        if (attachSequenceRef.current !== sequence) return
+        const status = error instanceof ApiHttpError ? error.status : 0
+        options.onClose(status === 401 ? 4401 : status === 403 ? 4403 : status === 404 ? 4404 : 0, '')
+      })
+    }
+
+    return {
+      sendControl(message: TerminalControl) {
+        if (!socket || wsRef.current !== socket || socket.readyState !== WebSocket.OPEN) return false
+        if (message.type === 'mode' && message.readOnly === true) setSocketReadOnly(true)
+        socket.send(JSON.stringify(message))
+        return true
+      },
+      detach() {
+        if (attachSequenceRef.current === sequence) detach()
+      },
+    }
+  }, [connect, detach, initTerminal, setSocketReadOnly])
 
   const focusTerminal = useCallback(() => {
     termRef.current?.focus()
@@ -312,7 +392,7 @@ export function useTerminal(
         fitAddonRef.current.fit()
         // Sync new dimensions to backend
         const dims = fitAddonRef.current.proposeDimensions()
-        if (dims && wsRef.current?.readyState === WebSocket.OPEN) {
+        if (dims && !ticketedRef.current?.noResize && wsRef.current?.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }))
         }
       })
@@ -334,11 +414,12 @@ export function useTerminal(
       }
       wsRef.current?.close()
       wsRef.current = null
+      ticketedRef.current = null
       termRef.current?.dispose()
       termRef.current = null
       fitAddonRef.current = null
     }
   }, [clearLeaderTimeout, notifyLeaderState])
 
-  return { connected, readOnly, setReadOnly, attach, detach, focusTerminal }
+  return { connected, readOnly, setReadOnly, attach, attachTo, detach, focusTerminal }
 }

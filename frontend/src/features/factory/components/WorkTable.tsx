@@ -5,7 +5,7 @@ import { GithubLink } from "./GithubLink";
 import { RelativeTime } from "./RelativeTime";
 import { PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "./ScopeEffortLimit";
 import { anchor } from "./styles";
-import { waitingActorLabel } from "../waitingActor";
+import { securityReviewSentence, waitingSentence } from "../waitingActor";
 
 const STATE_STYLE: Record<WorkProjection["category"], string> = {
   attention: "border-destructive/60 text-destructive",
@@ -22,7 +22,7 @@ const STATE_STYLE: Record<WorkProjection["category"], string> = {
 // "Waiting for" is shown only while the work is not finished and someone is awaited.
 function waitingText(work: WorkProjection) {
   if (!work.waiting || work.category === "finished" || work.display_state) return null;
-  return `Waiting for ${waitingActorLabel(work.waiting.actor)}: ${work.waiting.summary}`;
+  return waitingSentence(work.waiting);
 }
 
 /** The state word of one item (#1905). A held item names the issue that it waits for, as a link. */
@@ -94,6 +94,7 @@ export function WorkTable({ rows, showOwnerQueue = false }: { rows: WorkProjecti
         <tbody>
           {rows.map((work) => {
             const waiting = waitingText(work);
+            const securityReview = securityReviewSentence(work.review_facts);
             const position = showOwnerQueue ? work.owner_queue_position : undefined;
             return (
               <tr key={work.item.id} className="border-t align-top">
@@ -142,6 +143,7 @@ export function WorkTable({ rows, showOwnerQueue = false }: { rows: WorkProjecti
                       </span>
                     )}
                   </div>
+                  {securityReview && <p className="mt-1 text-xs text-muted-foreground">{securityReview}</p>}
                   <SplitParts work={work} />
                   <ScopeEffortLimit minutes={work.item.scope_default_effort_limit_minutes} />
                   <PlanEstimate estimate={work.item.plan_estimate_minutes} limit={work.item.plan_limit_minutes} />

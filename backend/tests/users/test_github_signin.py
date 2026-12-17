@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy import delete, func, select, update
 
 from app.api.v1 import auth_github, auth_github_device
@@ -357,6 +357,85 @@ async def test_device_flow_pending_then_success(device, user_store, tmp_path, ca
 
 
 @pytest.mark.asyncio
+async def test_mobile_device_start_fixes_the_session_client(device, user_store):
+    client, provider = device
+    await seed_pinned(user_store)
+
+    start = await client.post(DEVICE_START, json={"client": "mobile"})
+    assert start.status_code == 200 and start.headers["cache-control"] == "no-store"
+    handle = start.json()["handle"]
+    provider.exchange_status, provider.exchange_body = 200, {"access_token": FAKE_ACCESS}
+    completed = await client.post(DEVICE_POLL, json={"handle": handle, "client": "device"})
+    assert completed.status_code == 200 and completed.headers["cache-control"] == "no-store"
+
+    async with user_store() as db:
+        attempt = await db.scalar(select(SigninAttempt))
+        assert attempt.consumed_at is not None and attempt.device_code is None
+        stored = await db.scalar(select(UserSession))
+        assert stored.client == "mobile"
+        assert stored.expires_at - stored.created_at == timedelta(days=30)
+        assert stored.token_sha256 == sha256(completed.json()["session_token"].encode()).hexdigest()
+    sessions = await client.get("/api/v1/auth/sessions", headers={USER_SESSION: completed.json()["session_token"]})
+    assert sessions.status_code == 200
+    assert [entry["client"] for entry in sessions.json()] == ["mobile"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b'{"client":"synthetic-invalid-client"}', b'synthetic-invalid-json'])
+async def test_device_start_rejects_invalid_input_without_echoing_it(device, body):
+    client, provider = device
+    response = await client.post(DEVICE_START, content=body)
+    assert refusal(response) == (400, "github_state_invalid")
+    assert response.headers["cache-control"] == "no-store"
+    assert "synthetic-invalid" not in response.text
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_device_start_applies_the_rate_limit_before_reading(monkeypatch):
+    limiter = github_device_signin.SigninStartLimiter(per_minute=0, per_hour=0)
+    monkeypatch.setattr(github_device_signin, "_start_limiter", limiter)
+
+    async def receive():
+        pytest.fail("The rate-limited request must not read the body")
+
+    request = Request({"type": "http", "client": ("192.0.2.1", 123)}, receive)
+    with pytest.raises(HTTPException) as raised:
+        await auth_github_device.start(request, None)
+    assert raised.value.status_code == 429
+    assert raised.value.detail == "too_many_signin_attempts"
+    assert raised.value.headers == {"Cache-Control": "no-store"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("extra_bytes", "status"), [(0, 200), (1, 413)])
+async def test_device_start_caps_streamed_body(device, user_store, monkeypatch, extra_bytes, status):
+    client, provider = device
+    assert auth_github_device._DEVICE_START_MAX_BYTES == 1024
+    limit = 32
+    monkeypatch.setattr(auth_github_device, "_DEVICE_START_MAX_BYTES", limit)
+    payload = b'{"client":"mobile"}'
+
+    async def chunks():
+        yield payload
+        yield b" " * (limit - len(payload) + extra_bytes)
+        if extra_bytes:
+            pytest.fail("The handler must stop receiving at the body limit")
+
+    response = await client.post(DEVICE_START, content=chunks())
+    assert response.status_code == status
+    assert response.headers["cache-control"] == "no-store"
+    async with user_store() as db:
+        stored_client = await db.scalar(select(SigninAttempt.flow))
+    if extra_bytes:
+        assert refusal(response) == (413, "github_state_invalid")
+        assert provider.calls == [] and stored_client is None
+    else:
+        assert provider.calls == [("POST", "/login/device/code")]
+        assert stored_client == "mobile"
+
+
+@pytest.mark.asyncio
 async def test_device_poll_too_fast_is_slow_down(device, user_store):
     client, provider = device
     handle = (await device_start(client))["handle"]
@@ -528,13 +607,19 @@ async def test_device_rejects_malformed_handles_before_lookup(device, monkeypatc
 async def test_device_requires_opt_in_and_signin_settings(web, user_store, monkeypatch):
     client, provider = web
     status_path = "/api/v1/auth/status"
-    assert (await client.get(status_path)).json() == {"signin_enabled": True, "device_flow_enabled": False}
+    status = (await client.get(status_path)).json()
+    instance_id = status["instance_id"]
+    assert status == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id}
     assert refusal(await client.post(DEVICE_START)) == (404, "signin_not_configured")
     assert refusal(await device_poll(client, "x" * 43)) == (404, "signin_not_configured")
     monkeypatch.setattr(settings, "github_device_flow_enabled", True)
-    assert (await client.get(status_path)).json() == {"signin_enabled": True, "device_flow_enabled": True}
+    assert (await client.get(status_path)).json() == {
+        "signin_enabled": True, "device_flow_enabled": True, "instance_id": instance_id,
+    }
     monkeypatch.setattr(settings, "operator_token", "")
-    assert (await client.get(status_path)).json() == {"signin_enabled": False, "device_flow_enabled": False}
+    assert (await client.get(status_path)).json() == {
+        "signin_enabled": False, "device_flow_enabled": False, "instance_id": instance_id,
+    }
     assert refusal(await client.post(DEVICE_START)) == (404, "signin_not_configured")
     assert refusal(await device_poll(client, "x" * 43)) == (404, "signin_not_configured")
     assert provider.calls == []

@@ -55,6 +55,7 @@ from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
+from app.utils.tmux_text import literal_send_commands
 from app.services.team_communication_policy import team_communication_guidance
 
 logger = logging.getLogger(__name__)
@@ -1118,6 +1119,7 @@ class AgentMailService:
         self, db: AsyncSession, *, team_preset_id: int | None = None, external_actor_id: int | None = None,
     ) -> List[MailMemberResponse]:
         from app.services.agent_status_service import agent_status_service
+        from app.services.supervisor_ownership import teams_acting
 
         now = datetime.utcnow()
         member_query = select(MailTeamMember)
@@ -1126,9 +1128,10 @@ class AgentMailService:
         if team_preset_id is not None:
             team_filters.append(MailTeamMember.team_preset_id == team_preset_id)
         if external_actor_id is not None:
+            owned_teams = await teams_acting(db, external_actor_id)
             bound_teams = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == external_actor_id)
-            roster_scope = MailTeamMember.team_preset_id.in_(bound_teams)
-            if not signin_enabled():
+            roster_scope = MailTeamMember.team_preset_id.in_(bound_teams if owned_teams is None else owned_teams)
+            if owned_teams is None and not signin_enabled():
                 never_bound = select(MailExternalActor.id).where(
                     MailExternalActor.id == external_actor_id,
                     MailExternalActor.was_bound_as_supervisor.is_(False),
@@ -1645,6 +1648,8 @@ class AgentMailService:
 
     async def lock_actor_send_scope(self, db: AsyncSession, actor_id: int) -> ActorSendScope | None:
         """Lock the send authority through receipt creation. None preserves legacy sends."""
+        from app.services.supervisor_ownership import teams_acting
+
         # An update takes a SQLite write lock and also serializes PostgreSQL sends
         # with changes to this actor's bindings until the receipts are committed.
         actor = (await db.execute(
@@ -1662,7 +1667,11 @@ class AgentMailService:
             select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
             .order_by(AgentTeamPreset.id).with_for_update()
         ))
-        tool_scope = ActorSendScope(bound_teams, supervisor_refusal) if actor.was_bound_as_supervisor or bound_teams else None
+        owned_teams = await teams_acting(db, actor_id)
+        if owned_teams is not None:
+            bound_teams &= owned_teams
+        tool_scope = (ActorSendScope(bound_teams, supervisor_refusal)
+                      if owned_teams is not None or actor.was_bound_as_supervisor or bound_teams else None)
         if not signin_enabled():
             return tool_scope
         if actor.browser_user_id is None:
@@ -2605,14 +2614,9 @@ class AgentMailService:
                 self._require_opencode_2_pane(session)
 
         try:
-            require_current_pane()
-            subprocess.run(
-                ["tmux", "send-keys", "-t", session.pane_id, "-l", nudge_prompt],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=True,
-            )
+            for command in literal_send_commands(session.pane_id, nudge_prompt):
+                require_current_pane()
+                subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
             time.sleep(TMUX_ENTER_DELAY_SECONDS)
             require_current_pane()
             subprocess.run(
@@ -2676,12 +2680,11 @@ class AgentMailService:
         if not session.tmux_target or not session.pane_id or session.pid is None:
             raise MailWakeError("wake_target_unbound")
         try:
-            await current()
-            # Once text may have been written, a failed guard or syscall is uncertain.
-            staged = True
-            await asyncio.to_thread(subprocess.run,
-                ["tmux", "send-keys", "-t", session.pane_id, "-l", nudge_prompt],
-                capture_output=True, text=True, timeout=5, check=True)
+            for command in literal_send_commands(session.pane_id, nudge_prompt):
+                await current()
+                # Once text may have been written, a failed guard or syscall is uncertain.
+                staged = True
+                await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=5, check=True)
             await asyncio.sleep(TMUX_ENTER_DELAY_SECONDS)
             await current()
             await asyncio.to_thread(subprocess.run,
@@ -2895,7 +2898,7 @@ class AgentMailService:
             db, member_id, datetime.utcnow(),
             actor_type=actor_type,
             actor_session_id=actor_session_id,
-            source="manual_operator" if actor_type == "operator" else "manual_session",
+            source={"operator": "manual_operator", "director": "manual_director"}.get(actor_type, "manual_session"),
             force=force,
             reason_code=reason_code,
         )

@@ -131,7 +131,7 @@ async def test_6b_actor_reply_requires_owned_or_addressed_thread(client, db):
     before = await _receipts(db, root.id)
     response = await client.post(f"/api/v1/external/agent-mail/threads/{root.id}/replies",
                                  json={"body_markdown": "Reply"}, headers=auth)
-    assert response.status_code == 403
+    assert response.status_code == 404
     assert await _receipts(db, root.id) == before
     count = await db.execute(text("SELECT COUNT(*) FROM mail_messages WHERE thread_root_id = :r"), {"r": root.id})
     assert count.scalar_one() == 1
@@ -243,7 +243,7 @@ async def test_6m_actor_reply_into_an_anonymous_root(client, db):
         json={"body_markdown": "operator follow-up"},
         headers=auth,
     )
-    assert resp.status_code == 403
+    assert resp.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -275,7 +275,7 @@ async def test_6i_a_second_actor_is_refused_both_writes(client, db):
         json={"body_markdown": "intruding from another actor"},
         headers=tab_b,
     )
-    assert reply.status_code == 403
+    assert reply.status_code == 404
 
     ack = await client.post(
         f"/api/v1/external/agent-mail/requests/{root_id}/actor-ack", headers=tab_b
@@ -433,24 +433,20 @@ async def test_6f_a_self_minted_actor_token_grants_nothing_more(client, db):
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_6h_only_a_pruned_token_is_401(client, db):
-    """6h backend half -- which failures are 401, and which are not.
-
-    These three codes are exactly what bounds actorFetch's single retry
-    (Step 10). A 403 or a 400 that were reported as 401 would retry forever.
-    """
+    """Only a pruned actor triggers the single retry in actorFetch."""
     asker = await _member(db, "repo-alpha", "alpha")
     asked = await _member(db, "repo-beta", "beta")
     root, _ = await _agent_context_request(db, asker, asked)
     auth = await _actor(client)
     other = await _actor(client, key="deck-ui-bbbb2222")
 
-    # A thread the actor does not own: 403, and NOT 401.
+    # A thread outside the actor's scope looks missing.
     forbidden = await client.get(
         f"/api/v1/external/agent-mail/threads/{root.id}", headers=auth
     )
-    assert forbidden.status_code == 403
+    assert forbidden.status_code == 404
 
-    # A cross-actor write: 400, and NOT 401.
+    # A reply to another actor's thread also looks missing.
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests",
         headers=auth,
@@ -466,7 +462,7 @@ async def test_6h_only_a_pruned_token_is_401(client, db):
         json={"body_markdown": "not mine"},
         headers=other,
     )
-    assert intruder.status_code == 403
+    assert intruder.status_code == 404
 
     # Only a pruned actor row is 401 -- the one case that may re-provision.
     await db.execute(
@@ -547,7 +543,7 @@ async def test_6h_recovery_reuses_the_tab_key_and_keeps_its_own_threads(client, 
     refused = await client.post(
         f"/api/v1/external/agent-mail/threads/{root_id}/replies",
         json={"body_markdown": "reply"}, headers=fresh)
-    assert refused.status_code == 403
+    assert refused.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -561,7 +557,7 @@ async def test_actor_read_scope_is_unchanged(client, db):
 
     # The actor read stays owner-scoped...
     resp = await client.get(f"/api/v1/external/agent-mail/threads/{root.id}", headers=auth)
-    assert resp.status_code == 403
+    assert resp.status_code == 404
     # The UI uses its Director credential for a generic read.
     resp = await client.get(f"/api/v1/agent-mail/messages/{root.id}/thread",
                             headers={"X-Synth-City-Operator-Token": "test-director-key"})

@@ -19,6 +19,7 @@ from app.models.database import (
     FactoryContextKey,
     GithubWorkItem,
     GithubWorkspace,
+    MailTeamMember,
     TeamGithubScope,
 )
 from app.utils import peer_process
@@ -42,6 +43,8 @@ _TEAM_QUERIES = {
     .where(GithubWorkspace.id == _TARGET_ID),
     "slot": _PRESET.join(AgentTeamSlot, AgentTeamSlot.preset_id == AgentTeamPreset.id)
     .where(AgentTeamSlot.id == _TARGET_ID),
+    "member": _PRESET.join(MailTeamMember, MailTeamMember.team_preset_id == AgentTeamPreset.id)
+    .where(MailTeamMember.id == _TARGET_ID),
     "campaign": _CAMPAIGN_TEAM.where(Campaign.id == _TARGET_ID),
     "design_finding": _CAMPAIGN_TEAM
     .join(CampaignDesignReview, CampaignDesignReview.campaign_id == Campaign.id)

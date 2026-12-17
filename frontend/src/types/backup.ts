@@ -99,6 +99,16 @@ export interface RestoreOptions {
   skip_plugins?: boolean;
   skip_skills?: boolean;
   skip_mcp_servers?: boolean;
+  confirmation_token?: string;
+}
+
+export interface BackupConfirmation {
+  token: string;
+  actions: {
+    kind: "hook" | "mcp" | "npm" | "pip" | "plugin";
+    name: string;
+    command?: string | null;
+  }[];
 }
 
 export interface DependencyInstallStatus {
@@ -151,6 +161,7 @@ export interface RestoreResult {
   dry_run: boolean;
   dependency_results: DependencyInstallStatus[];
   manual_steps: string[];
+  confirmation_required?: BackupConfirmation | null;
 }
 
 export interface DependencyInstallRequest {
@@ -159,6 +170,7 @@ export interface DependencyInstallRequest {
   install_plugins?: boolean;
   skill_names?: string[];
   plugin_names?: string[];
+  confirmation_token?: string;
 }
 
 export interface DependencyInstallResult {
@@ -167,6 +179,7 @@ export interface DependencyInstallResult {
   installed: DependencyInstallStatus[];
   failed: DependencyInstallStatus[];
   logs: string;
+  confirmation_required?: BackupConfirmation | null;
 }
 
 export interface ValidationResponse {

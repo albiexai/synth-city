@@ -1,8 +1,11 @@
 """C9 release inputs and current product copy are explicit release requirements."""
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import tomllib
 
 import pytest
@@ -29,6 +32,59 @@ def test_all_application_version_fields_match_the_release_version():
     from app.config import Settings
     assert Settings().app_version == version
     assert Settings().app_name == "Albiex Synth City"
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("drift", [None, "pubspec", "dart"])
+def test_android_release_sources_match_version(tmp_path, monkeypatch, drift):
+    app = tmp_path / "clients/mobile"
+    (app / "lib").mkdir(parents=True)
+    (tmp_path / "VERSION").write_text("9.8.7\n")
+    pubspec = "9.8.6" if drift == "pubspec" else "9.8.7"
+    dart = "9.8.6" if drift == "dart" else "9.8.7"
+    (app / "pubspec.yaml").write_text(f"version: {pubspec}+1234\n")
+    (app / "lib/app_version.g.dart").write_text(f"const appVersion = '{dart}+1234';\n")
+
+    spec = importlib.util.spec_from_file_location(
+        "release_apk", ROOT / "clients/mobile/tool/release_apk.py")
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
+    monkeypatch.setattr(release, "ROOT", tmp_path)
+    monkeypatch.setattr(release, "APP", app)
+    if drift is None:
+        assert release.check_sources() == ("9.8.7", 1234)
+    else:
+        with pytest.raises(release.ReleaseError, match="differs"):
+            release.check_sources()
+
+
+def _assert_tui_release_version(tui, version):
+    release = subprocess.run(
+        ["make", "-n", "release", "VERSION=0.0.1"], cwd=tui,
+        capture_output=True, text=True, timeout=20, check=True,
+    )
+    versions = re.findall(r"-X main\.version=([^\s']+)", release.stdout)
+    assert versions == [version] * 4, "TUI release linker version differs from VERSION"
+
+
+@pytest.mark.invariant
+def test_tui_release_binds_all_linker_versions_and_rejects_drift(tmp_path):
+    tui = tmp_path / "clients/synth"
+    tui.mkdir(parents=True)
+    (tmp_path / "VERSION").write_text("9.8.7\n")
+    makefile = tui / "Makefile"
+    shutil.copyfile(ROOT / "clients/synth/Makefile", makefile)
+    _assert_tui_release_version(tui, "9.8.7")
+
+    build = subprocess.run(
+        ["make", "-n", "build", "VERSION=dev-fixture"], cwd=tui,
+        capture_output=True, text=True, timeout=20, check=True,
+    )
+    assert "-X main.version=dev-fixture" in build.stdout
+
+    makefile.write_text(makefile.read_text().replace("main.version=$(VERSION)", "main.version=0.0.1"))
+    with pytest.raises(AssertionError, match="differs"):
+        _assert_tui_release_version(tui, "9.8.7")
 
 
 @pytest.mark.invariant

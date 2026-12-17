@@ -1,17 +1,18 @@
 """Recorded maintenance recovery requires operator authentication."""
 import asyncio
+from datetime import datetime, timezone
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import operator_audit_actor, operator_write_context, require_operator
-from app.api.v1.read_authority import require_user_or_legacy_operator
+from app.api.v1.deps import operator_audit_actor, operator_write_context, require_operator, route_principal
+from app.api.v1.read_authority import ActorReadIdentity, require_user_or_legacy_operator
 from app.database import get_db
 from app.models.api_model import format_utc_time
-from app.models.database import GithubAcceptedSourceImport, GithubMaintenanceEvent, GithubOwnerObservationPause, GithubWorkItem, TeamGithubScope
+from app.models.database import GithubAcceptedSourceImport, GithubMaintenanceEvent, GithubOwnerObservationPause, GithubWorkItem, TeamGithubScope, UserSession
 from app.models.schemas import FinalizeMergedRequest, TerminalRevisionReconcileRequest
 from app.services.github_terminal_revision_service import (
     finalize_merged_item, finalize_merged_preview, reconcile_terminal_revision, terminal_revision_report,
@@ -25,6 +26,9 @@ from app.services.github_end_stopped_item_service import EndStoppedItemRequest, 
 from app.services.owner_observation_pause import resume_observation_pause
 from app.services.maintenance_operations import digest
 from app.services.principal import Principal
+from app.services.supervisor_caller import resolve_supervisor_caller
+from app.services.team_directors_service import serialize_policy_write
+from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity, signin_enabled
 from typing import Literal
 
 router = APIRouter()
@@ -58,14 +62,66 @@ async def context(db, preset_id, item_id):
     return item, scope
 
 
+async def check_recovery_caller(
+    db: AsyncSession, request: Request, principal: Principal, preset_id: int,
+    *, allow_admin_without_directorship: bool = False,
+) -> None:
+    from app.services.supervisor_ownership import is_active_admin, is_active_team_director
+
+    if principal.credential == "supervisor_pane":
+        caller = await resolve_supervisor_caller(request, db, fresh=True)
+        if caller is None or (caller.actor_id, caller.owner_user_id) != (principal.supervisor_actor_id, principal.user_id):
+            raise HTTPException(403, detail="supervisor_pane_not_bound")
+        if not await is_active_admin(db, caller.owner_user_id):
+            raise HTTPException(403, detail={"code": "admin_required"})
+        if preset_id not in caller.teams:
+            raise HTTPException(403, detail="supervisor_team_not_acting")
+        return
+    if principal.credential == "emergency_key":
+        await require_operator(request.headers.get("x-synth-city-operator-token"))
+        return
+    # Per-session revocation takes the session row, independently of the team policy lock.
+    await db.scalar(select(UserSession.id).where(UserSession.id == principal.session_id).with_for_update())
+    token = request.headers.get(USER_SESSION_HEADER, "")
+    identity = await resolve_session_identity(db, token, datetime.now(timezone.utc), touch=False)
+    if not signin_enabled() or identity is None:
+        raise HTTPException(401, detail="user_session_invalid")
+    user, session_id = identity
+    await db.refresh(user, attribute_names=["role"])
+    if (user.id, session_id, user.role) != (principal.user_id, principal.session_id, principal.role):
+        raise HTTPException(401, detail="user_session_invalid")
+    if allow_admin_without_directorship and user.role == "admin":
+        return
+    if not await is_active_team_director(db, preset_id, user.id):
+        raise HTTPException(403, detail={"code": "not_team_director"})
+
+
 @router.post("/presets/{preset_id}/work-items/{item_id}/end-stopped")
 async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedItemRequest,
-                            response: Response, db: AsyncSession = Depends(get_db),
+                            http_request: Request, response: Response, db: AsyncSession = Depends(get_db),
                             write_context: dict | None = Depends(operator_write_context)):
     response.headers["Cache-Control"] = "no-store"
     item, scope = await context(db, preset_id, item_id)
+    principal = route_principal(http_request)
+    authorized = False
+
+    async def settlement_authority() -> None:
+        nonlocal authorized
+        if authorized:
+            return  # The first fence holds these locks until the settlement commits.
+        await serialize_policy_write(db)
+        team_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope.id))
+        if team_id != preset_id:
+            raise ValueError("end_stopped_item_context_changed")
+        await check_recovery_caller(db, http_request, principal, preset_id, allow_admin_without_directorship=True)
+        authorized = True
+
     try:
-        return await end_stopped_item(db, item, scope, request, actor=operator_audit_actor(write_context))
+        return await end_stopped_item(db, item, scope, request, actor=operator_audit_actor(write_context),
+                                      before_commit=settlement_authority)
+    except HTTPException:
+        await db.rollback()
+        raise
     except ValueError as exc:
         await db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -79,7 +135,7 @@ async def terminal_revisions(preset_id: int, response: Response,
                              identity=Depends(require_user_or_legacy_operator), db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     report = await terminal_revision_report(db, preset_id)
-    if isinstance(identity, Principal) and identity.role == "member":
+    if isinstance(identity, ActorReadIdentity) or isinstance(identity, Principal) and identity.role == "member":
         for revision in report["revisions"]:
             revision.pop("context_sha256")
             revision["details_redacted"] = True
@@ -202,6 +258,7 @@ async def integration_outcome(preset_id: int, item_id: int, request: Integration
         )
         if request.outcome=="needs_coordination":
             claim=claim.values(dispatch_status="escalated",escalation_reason="integration_update_conflict",
+                recovery_escalated_at=datetime.now(timezone.utc).replace(tzinfo=None),
                 status_note="The accepted integration update needs coordination. Preserve the owner, commits, conflicts, approval and finite budgets.")
         else:
             claim=claim.values(updated_at=GithubWorkItem.updated_at)

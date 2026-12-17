@@ -2,10 +2,15 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { AccountPreview } from './AccountPreview'
-import { claimBootstrap, failureMessage, undoBootstrapClaim, type FactoryUser } from './api'
+import { claimBootstrap, failureMessage, undoBootstrapClaim, userHistoryDate, type FactoryUser } from './api'
 import { useAccountPreview } from './useAccountPreview'
 
-export function BootstrapClaimCard({ user, onSaved }: { user: FactoryUser; onSaved: () => void }) {
+export function BootstrapClaimCard({ user, claimedAt, canManage, onSaved }: {
+  user: FactoryUser
+  claimedAt: string | null
+  canManage: boolean
+  onSaved: () => void
+}) {
   const { login, account, pending, error, changeLogin, check, save } = useAccountPreview()
   const [undoing, setUndoing] = useState(false)
   const [undoError, setUndoError] = useState<string | null>(null)
@@ -31,17 +36,21 @@ export function BootstrapClaimCard({ user, onSaved }: { user: FactoryUser; onSav
           <p className="min-w-0 break-words text-sm">
             <strong>Claimed {user.github_login}</strong>
             {user.github_user_id !== null && <span className="text-muted-foreground"> (account {user.github_user_id})</span>}
+            <span className="text-muted-foreground">
+              {claimedAt ? <> on <time dateTime={claimedAt}>{userHistoryDate(claimedAt)}</time></> : ' · Claim date unavailable'}
+            </span>
           </p>
-          <Button variant="outline" type="button" disabled={undoing} onClick={() => void undo()}>
+          {canManage && <Button variant="outline" type="button" disabled={undoing} onClick={() => void undo()}>
             {undoing ? 'Undoing…' : 'Undo claim'}
-          </Button>
+          </Button>}
         </div>
-        <p className="text-sm text-muted-foreground">Undoing the claim unlinks the account and signs it out everywhere.</p>
+        {canManage && <p className="text-sm text-muted-foreground">Undoing the claim unlinks the account and signs it out everywhere.</p>}
         {undoError && <p role="alert" className="text-sm text-destructive">{undoError}</p>}
       </section>
     )
   }
 
+  if (!canManage) return null
   return (
     <section aria-labelledby="bootstrap-claim-title" className="space-y-4 rounded-lg border bg-card p-4 md:p-5">
       <div>

@@ -112,6 +112,10 @@ Defaults!<the agent tmux command> !use_pty
 
 Use the full path of the command that the controller runs through `sudo`. Do not turn `use_pty` off for all commands. Albiex Synth City does not change `sudoers`. The operator does.
 
+The factory's one command-scoped `agent-tmux` rule also covers its Supervisor socket. The wrapper selects that sibling socket for managed Supervisor operations and refuses to shut down either live server. Legacy bridge terminals use the ordinary server.
+
+sudo-rs accepts this rule but omits it from `sudo -n -l`, so Installation Health checks whether the wrapper receives the controller's terminal by running a read-only probe through the same grant.
+
 Why. The relay terminal is the controlling terminal of the attach process. With `use_pty`, `sudo` then allocates its own pty and must hand it to the agent user, which needs the `CAP_CHOWN` capability. A service that runs with a limited capability set (no `CAP_CHOWN` and no `CAP_KILL`) cannot do that. `sudo` stops with `unable to allocate pty: Operation not permitted`, and the lane shows the message that names `!use_pty`. Without `use_pty` there is no second pty. The command runs on the relay terminal directly, and the kernel resize reaches it without a signal that `sudo` would have to relay.
 
 ### Checking a setup

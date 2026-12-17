@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"synth.local/client/internal/agentterm"
 	"synth.local/client/internal/factory"
@@ -35,10 +35,7 @@ type agentDetached struct {
 }
 
 func (m *model) pickAgent() tea.Cmd {
-	work := m.selected.work
-	if m.inspect != nil {
-		work = m.inspect.work
-	}
+	work := m.shown()
 	team := m.query.Team
 	if m.follow {
 		team = work.TeamID

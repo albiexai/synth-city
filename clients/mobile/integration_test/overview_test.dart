@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:synth_mobile/app_version.g.dart';
 import 'package:synth_mobile/main.dart' as app;
 import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
 
@@ -69,6 +70,7 @@ void main() {
       'queued',
       'split',
       'waiting',
+      'deferred',
       'finished',
       if ((counts['unknown'] ?? 0) > 0) 'unknown',
     ]) {
@@ -77,8 +79,33 @@ void main() {
       expect(tester.widget<Text>(value).data, '${counts[category] ?? 0}');
     }
     await tester.ensureVisible(find.byKey(const ValueKey('tile-total')));
+    expect(find.text('All time · No active campaign'), findsOneWidget);
     expect(find.text('View all ${counts['total']}'), findsOneWidget);
     expect(find.byKey(const ValueKey('nav-overview')), findsOneWidget);
+
+    const version = String.fromEnvironment('EXPECTED_VERSION');
+    expect(version, isNotEmpty);
+    await tester.tap(find.byTooltip('More options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('About'));
+    await tester.pumpAndSettle();
+    expect(find.text('App version $appVersion'), findsOneWidget);
+    expect(find.text('Controller version $version'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    final deferred = find.byKey(const ValueKey('tile-deferred'));
+    await tester.ensureVisible(deferred);
+    await tester.pumpAndSettle();
+    await tester.tap(deferred.hitTestable());
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('work-category')),
+        matching: find.text('Deferred'),
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('open a counted category, read its live item and return to it', (
@@ -180,11 +207,25 @@ void main() {
       await tester.pumpAndSettle();
       final boundName = teams.singleWhere((team) => team['id'] == bound)['name'] as String;
       expect(find.widgetWithText(AppBar, boundName), findsOneWidget);
+
+      // The route can settle before the team summary arrives.
+      // All Supervisor fields share one timeout.
+      final summaryWait = Stopwatch()..start();
+      Future<void> waitForField(Finder field) async {
+        const timeout = Duration(seconds: 10);
+        const step = Duration(milliseconds: 100);
+        while (field.evaluate().isEmpty) {
+          final remaining = timeout - summaryWait.elapsed;
+          if (remaining <= Duration.zero) break;
+          await tester.pump(remaining < step ? remaining : step);
+        }
+      }
+
+      await waitForField(find.text(supervisor['name'] as String));
       expect(find.text(supervisor['name'] as String), findsOneWidget);
-      expect(
-        find.textContaining('Actor #${supervisor['actor_id']}'),
-        findsOneWidget,
-      );
+      final actor = find.textContaining('Actor #${supervisor['actor_id']}');
+      await waitForField(actor);
+      expect(actor, findsOneWidget);
       final expectedStatus = switch (supervisor['status']) {
         'healthy' => 'Check-in: Healthy',
         'late' => 'Check-in: Late',
@@ -193,6 +234,7 @@ void main() {
           'Unexpected bound Supervisor status from the disposable seed',
         ),
       };
+      await waitForField(find.text(expectedStatus));
       expect(find.text(expectedStatus), findsOneWidget);
       final context = tester.element(find.text(expectedStatus));
       for (final field in ['checked_at', 'next_check_at']) {
@@ -202,12 +244,15 @@ void main() {
         final hours = offset.inHours.abs().toString().padLeft(2, '0');
         final minutes = (offset.inMinutes.abs() % 60).toString().padLeft(2, '0');
         final zone = "UTC${offset.isNegative ? '-' : '+'}$hours:$minutes";
-        expect(find.byTooltip('$local $zone'), findsOneWidget);
+        final tooltip = find.byTooltip('$local $zone');
+        await waitForField(tooltip);
+        expect(tooltip, findsOneWidget);
       }
-      expect(
-        find.text(supervisor['note'] as String? ?? 'No report provided'),
-        findsOneWidget,
+      final report = find.text(
+        supervisor['note'] as String? ?? 'No report provided',
       );
+      await waitForField(report);
+      expect(report, findsOneWidget);
       final members = find.text('Team members');
       await tester.ensureVisible(members);
       await tester.tap(members);

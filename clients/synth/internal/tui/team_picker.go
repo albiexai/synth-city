@@ -5,10 +5,9 @@ import (
 	"fmt"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"synth.local/client/internal/factory"
-	"synth.local/client/internal/observe"
 )
 
 // The filter picker includes “All teams”; Supervisor observation requires one team.
@@ -106,13 +105,18 @@ func (m *model) teamKey(key string) tea.Cmd {
 		if p.forSupervisor {
 			return m.openSupervisor(team)
 		}
-		if m.query.Team != team.ID {
-			m.query.Team, m.teamName = team.ID, team.Name
-			m.pages, m.events, m.attention = nil, observe.Feed{}, sample{}
-			return m.changePage("", sample{})
-		}
+		return m.applyTeamFilter(team)
 	}
 	return nil
+}
+
+// applyTeamFilter narrows the workboard to one team, for the picker and the Teams view.
+func (m *model) applyTeamFilter(team factory.Team) tea.Cmd {
+	if m.query.Team == team.ID {
+		return nil
+	}
+	m.query.Team, m.teamName = team.ID, team.Name
+	return m.switchScope(false)
 }
 
 func renderPicker(s screen, p ink) string {
@@ -122,7 +126,7 @@ func renderPicker(s screen, p ink) string {
 	if picker.forSupervisor {
 		title = "Supervisor · Choose a team"
 	}
-	lines := []string{section(p, title, w)}
+	lines := []string{screenTitle(p, title, w)}
 	if h == 1 {
 		return lines[0]
 	}

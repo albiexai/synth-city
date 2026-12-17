@@ -41,13 +41,14 @@ import { autonomousLeaderSlotId } from './leaderSlot'
 import { fetchCCSessions } from '@/features/cc-bridge/api'
 import type { AgentSession } from '@/features/cc-bridge/types'
 import { TeamMemberPicker } from './TeamMemberPicker'
-import { useAdminReadAccess } from '@/features/auth/usePermissions'
+import { useAdminReadAccess, useDirectorCredential } from '@/features/auth/usePermissions'
 import { ReadOnlyNotice } from './ReadOnlyNotice'
 import { runTeamActionWithCredential, useTeamAction } from './teamActionPermissions'
 import { TeamHeader } from './TeamHeader'
 import { TeamDirectorsPanel } from './TeamDirectorsPanel'
 import { useTeamDirectors } from './useTeamDirectors'
 import { EditTeamPanel, TeamWorkSettingsEditor } from './EditTeamPanel'
+import { MemberQueues, QUEUE_NOTE } from './MemberQueue'
 import { TeamMemberRow } from './TeamMemberRow'
 import { TeamProgress } from './TeamProgress'
 import { PROVIDER_IDS, isHiddenByDefault, memberItems, sessionItems, sessionKey, sessionsToSlots, usableSessions } from './teamSources'
@@ -61,6 +62,7 @@ import type {
   AgentTeamSlotInput,
   GithubWorkItem,
   SlotLaunchOptions,
+  SupervisorAddress,
   TeamGithubScope,
 } from '@/types/agentTeams'
 import type { AgentProviderId, ProviderLaunchOptionsResponse } from '@/types/providers'
@@ -74,6 +76,7 @@ import {
   fetchAgentTeamPresets,
   fetchGithubWorkItems,
   fetchTeamGithubScopes,
+  fetchTeamSupervisor,
   fetchTeamWorkSettings,
   launchAgentTeam,
   planAgentTeamLaunch,
@@ -95,9 +98,12 @@ import { TeamSummaryCard } from './TeamSummaryCard'
 import { useAgentActivity } from './useAgentActivity'
 import { setOperatorToken } from './operatorAuth'
 import { type DirectorCredential, storedCredential } from '@/lib/authHeaders'
+import { CharterField, CharterTemplateSources } from '@/features/factory/CharterField'
+import { charterTemplateValues } from '@/features/factory/charterTemplates'
+import { VERIFIER_ROLE } from '@/features/factory/autoMergeReadiness'
 
 type PresetDialogState = 'new' | 'from-mail' | 'from-bridge' | null
-type SlotDialogState = { mode: 'add' | 'edit'; slot?: AgentTeamSlot } | null
+type SlotDialogState = { mode: 'add' | 'edit'; presetId: number; slot?: AgentTeamSlot } | null
 type LaunchOptionsByProvider = Partial<Record<AgentProviderId, ProviderLaunchOptionsResponse>>
 
 const DEFAULT_SLOT_COLOR_VALUE = 'default'
@@ -419,23 +425,49 @@ function NewPresetDialog({
 
 function SlotDialog({
   state,
-  onOpenChange,
+  leaderSlotId,
+  onClose,
   onSave,
   launchOptionsByProvider,
 }: {
-  state: SlotDialogState
-  onOpenChange: (state: SlotDialogState) => void
+  state: NonNullable<SlotDialogState>
+  leaderSlotId: number | null
+  onClose: () => void
   onSave: (input: AgentTeamSlotInput) => Promise<void>
   launchOptionsByProvider: LaunchOptionsByProvider
 }) {
-  const [form, setForm] = useState<AgentTeamSlotInput>(emptySlot)
-  const [launchOptionsText, setLaunchOptionsText] = useState('{}')
-  const [areaLabelsText, setAreaLabelsText] = useState('')
+  const [form, setForm] = useState(() => state.slot ? slotToInput(state.slot) : emptySlot)
+  const [launchOptionsText, setLaunchOptionsText] = useState(() => JSON.stringify(form.launch_options ?? {}, null, 2))
+  const [areaLabelsText, setAreaLabelsText] = useState(() => (form.area_labels ?? []).join(', '))
   const [saving, setSaving] = useState(false)
-  const open = state !== null
+  const [templateScopes, setTemplateScopes] = useState<TeamGithubScope[]>([])
+  const [templateScopeId, setTemplateScopeId] = useState('')
+  const directorCredential = useDirectorCredential()
+  const credentialKind = directorCredential?.kind
+  const credentialToken = directorCredential?.token
+  const supervisorCredential = useMemo<DirectorCredential | null>(() =>
+    credentialKind && credentialToken ? { kind: credentialKind, token: credentialToken } : null,
+    [credentialKind, credentialToken],
+  )
+  const [supervisor, setSupervisor] = useState<{ credential: DirectorCredential; address: SupervisorAddress | null } | null>(null)
+  const templateScope = templateScopes.length === 1
+    ? templateScopes[0]
+    : templateScopes.find((scope) => String(scope.id) === templateScopeId)
+  const slotRole = form.role?.trim().toLowerCase()
+  const templateRole = (state.slot && state.slot.id === leaderSlotId) || slotRole === 'leader' ? 'leader'
+    : slotRole === VERIFIER_ROLE || slotRole === 'reviewer' ? 'reviewer' : 'builder'
+  const charterValues = charterTemplateValues({
+    baseRef: templateScope?.base_ref,
+    dispatchLabel: templateScope?.dispatch_label,
+    reviewHoldLabel: templateScope?.review_hold_label,
+    maxItemEffortMinutes: templateScope?.max_item_effort_minutes,
+    maxPlanEstimateMinutes: templateScope?.max_plan_estimate_minutes,
+    areaLabels: templateRole === 'builder' ? parseLabelList(areaLabelsText) : undefined,
+    supervisor: supervisor?.credential === supervisorCredential ? supervisor.address : undefined,
+  })
   const selectedProvider = form.provider as AgentProviderId
   const descriptor = launchOptionsByProvider[selectedProvider]
-  const savedMode = state?.slot && state.slot.provider === form.provider ? state.slot.launch_mode : undefined
+  const savedMode = state.slot && state.slot.provider === form.provider ? state.slot.launch_mode : undefined
   const modeOptions = useMemo(
     () => modeOptionsFor(form.provider, launchOptionsByProvider, savedMode),
     [form.provider, launchOptionsByProvider, savedMode]
@@ -443,23 +475,38 @@ function SlotDialog({
   const modeOptionsKey = modeOptions.join('|')
 
   useEffect(() => {
-    if (!state) return
-    const next = state.slot ? slotToInput(state.slot) : emptySlot
-    queueMicrotask(() => {
-      setForm(next)
-      setLaunchOptionsText(JSON.stringify(next.launch_options ?? {}, null, 2))
-      setAreaLabelsText((next.area_labels ?? []).join(', '))
-    })
-  }, [state])
+    const controller = new AbortController()
+    void fetchTeamGithubScopes(state.presetId, controller.signal).then(({ scopes }) => {
+      if (!controller.signal.aborted) setTemplateScopes(scopes.filter((scope) => scope.preset_id === state.presetId))
+    }, () => { /* Keep scope-dependent placeholders when the read is unavailable. */ })
+    return () => controller.abort()
+  }, [state.presetId])
+
+  useEffect(() => {
+    if (!supervisorCredential) return
+    const { kind, token } = supervisorCredential
+    const isCurrentCredential = () => {
+      const current = storedCredential()
+      return current?.kind === kind && current.token === token
+    }
+    if (!isCurrentCredential()) return
+    const controller = new AbortController()
+    void fetchTeamSupervisor(state.presetId, supervisorCredential, controller.signal).then(({ address }) => {
+      if (!controller.signal.aborted && isCurrentCredential()) {
+        setSupervisor({ credential: supervisorCredential, address: address ?? null })
+      }
+    }, () => { /* Keep the Supervisor placeholder when the protected read is unavailable. */ })
+    return () => controller.abort()
+  }, [state.presetId, supervisorCredential])
 
   const update = (patch: Partial<AgentTeamSlotInput>) => {
     setForm((current) => ({ ...current, ...patch }))
   }
 
   useEffect(() => {
-    if (!open || modeOptions.includes(form.launch_mode ?? 'plain')) return
+    if (modeOptions.includes(form.launch_mode ?? 'plain')) return
     queueMicrotask(() => update({ launch_mode: modeOptions[0] }))
-  }, [form.launch_mode, modeOptions, modeOptionsKey, open])
+  }, [form.launch_mode, modeOptions, modeOptionsKey])
 
   const updateLaunchOptions = (launch_options: SlotLaunchOptions) => {
     update({ launch_options })
@@ -474,7 +521,7 @@ function SlotDialog({
         area_labels: parseLabelList(areaLabelsText),
         launch_options: parseLaunchOptions(launchOptionsText),
       })
-      onOpenChange(null)
+      onClose()
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Failed to save slot')
     } finally {
@@ -483,10 +530,10 @@ function SlotDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => onOpenChange(next ? state : null)}>
+    <Dialog open onOpenChange={(next) => { if (!next) onClose() }}>
       <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{state?.mode === 'edit' ? 'Edit Slot' : 'Add Slot'}</DialogTitle>
+          <DialogTitle>{state.mode === 'edit' ? 'Edit Slot' : 'Add Slot'}</DialogTitle>
         </DialogHeader>
         <div className="grid gap-4 md:grid-cols-2">
           <div className="grid gap-2">
@@ -576,12 +623,23 @@ function SlotDialog({
             </Select>
           </div>
           <div className="grid gap-2 md:col-span-2">
-            <Label htmlFor="slot-charter">Charter</Label>
-            <Textarea
-              id="slot-charter"
-              value={form.charter ?? ''}
-              onChange={(event) => update({ charter: event.target.value })}
-            />
+            {templateScopes.length > 1 && (
+              <label className="grid gap-2 text-sm font-medium">
+                Repository scope for template
+                <select
+                  className="rounded-md border bg-background px-3 py-2"
+                  value={templateScopeId}
+                  onChange={(event) => setTemplateScopeId(event.target.value)}
+                >
+                  <option value="">Select a repository scope</option>
+                  {templateScopes.map((scope) => (
+                    <option key={scope.id} value={scope.id}>{scope.repo_owner}/{scope.repo_name} ({scope.dispatch_label})</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <CharterTemplateSources values={charterValues} />
+            <CharterField role={templateRole} values={charterValues} value={form.charter ?? ''} onChange={(charter) => update({ charter })} />
           </div>
           <div className="grid gap-4 rounded-lg border border-primary/30 bg-primary/5 p-4 md:col-span-2">
             <div>
@@ -699,7 +757,7 @@ function SlotDialog({
           </label>
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(null)}>Cancel</Button>
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
           <Button onClick={submit} disabled={saving || !form.display_name.trim() || !form.repo_path.trim()}>
             {saving ? 'Saving' : 'Save'}
           </Button>
@@ -1207,7 +1265,7 @@ export function AgentTeamsPage() {
   }
 
   const saveSlot = async (input: AgentTeamSlotInput) => {
-    if (!selectedPreset || !slotDialog || !director.isAllowed()) return
+    if (!selectedPreset || slotDialog?.presetId !== selectedPreset.id || !director.isAllowed()) return
     const normalizedInput = {
       ...input,
       position: input.position ?? undefined,
@@ -1509,7 +1567,7 @@ export function AgentTeamsPage() {
                     <h3 className="text-lg font-semibold">
                       Members <span className="text-sm font-normal text-muted-foreground">{selectedPreset.slots.length}</span>
                     </h3>
-                    <Button variant="outline" {...director.aria} onClick={() => director.run(() => setSlotDialog({ mode: 'add' }))}>
+                    <Button variant="outline" {...director.aria} onClick={() => director.run(() => setSlotDialog({ mode: 'add', presetId: selectedPreset.id }))}>
                       <Plus className="mr-2 h-4 w-4" />
                       Add member
                     </Button>
@@ -1521,12 +1579,14 @@ export function AgentTeamsPage() {
                   {selectedPreset.slots.length === 0 && (
                     <div className="rounded-lg border p-5 text-sm text-muted-foreground">No members in this team.</div>
                   )}
+                  <MemberQueues teamId={selectedPreset.id}>
                   <ul className="space-y-2">
                     {selectedPreset.slots.map((slot, index) => {
                       const isLeader = slot.id === autonomousLeaderSlotId(selectedPreset.leader_slot_id ?? null, selectedPreset.slots)
                       return (
                         <TeamMemberRow
                           key={slot.id}
+                          teamId={selectedPreset.id}
                           slot={slot}
                           isLeader={isLeader}
                           first={index === 0}
@@ -1535,7 +1595,7 @@ export function AgentTeamsPage() {
                           status={agentActivity.get(slot.id)?.agent_status}
                           actions={{
                             onLaunch: () => void openPlan([slot.id]),
-                            onEdit: () => setSlotDialog({ mode: 'edit', slot }),
+                            onEdit: () => setSlotDialog({ mode: 'edit', presetId: selectedPreset.id, slot }),
                             onSetLeader: !isLeader && slot.enabled && !selectedPreset.autonomy_enabled ? () => void assignLeader(slot) : null,
                             onMove: (direction) => void moveSlot(slot, direction),
                             onDelete: () => void removeSlot(slot),
@@ -1544,6 +1604,8 @@ export function AgentTeamsPage() {
                       )
                     })}
                   </ul>
+                  </MemberQueues>
+                  <p className="text-xs text-muted-foreground">{QUEUE_NOTE}</p>
                     <TeamProgress key={`progress-${selectedPreset.id}`} preset={selectedPreset} />
                     <details className="rounded-lg border">
                       <summary className="cursor-pointer px-4 py-2 text-sm font-medium">Team status</summary>
@@ -1579,12 +1641,16 @@ export function AgentTeamsPage() {
       </div>
 
       <NewPresetDialog mode={anyUser.allowed ? presetDialog : null} onOpenChange={setPresetDialog} onCreate={createPreset} />
-      <SlotDialog
-        state={director.allowed ? slotDialog : null}
-        onOpenChange={setSlotDialog}
-        onSave={saveSlot}
-        launchOptionsByProvider={canReadLaunchOptions ? launchOptionsByProvider : {}}
-      />
+      {director.allowed && selectedPreset && slotDialog?.presetId === selectedPreset.id && (
+        <SlotDialog
+          key={`${selectedPreset.id}:${slotDialog.slot?.id ?? 'new'}`}
+          state={slotDialog}
+          leaderSlotId={autonomousLeaderSlotId(selectedPreset.leader_slot_id ?? null, selectedPreset.slots)}
+          onClose={() => setSlotDialog((current) => current === slotDialog ? null : current)}
+          onSave={saveSlot}
+          launchOptionsByProvider={canReadLaunchOptions ? launchOptionsByProvider : {}}
+        />
+      )}
       <AgentTeamsHelpDialog open={helpOpen} onOpenChange={setHelpOpen} />
       <OperatorTokenDialog
         open={tokenDialogOpen}

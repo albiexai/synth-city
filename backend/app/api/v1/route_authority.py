@@ -20,7 +20,7 @@ except ImportError:
     iter_route_contexts = iter
 
 
-TargetKind = Literal["preset", "scope", "work_item", "campaign", "design_finding", "workspace", "slot", "pane"]
+TargetKind = Literal["preset", "scope", "work_item", "campaign", "design_finding", "workspace", "slot", "pane", "member"]
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,8 @@ class Authority:
     allow_admin_without_directorship: bool = False
     allow_user_session: bool = False
     allow_mail_session: bool = False
+    # Also record a refusal by the table guard in the route's own ledger ("mail_wake": mail_wake_attempts).
+    refusal_audit: Literal["mail_wake"] | None = None
 
 
 _SETTINGS = Authority("settings")
@@ -43,6 +45,14 @@ _EXTERNAL_ACTOR = Authority("agent", reason=_EXTERNAL_ACTOR_REASON, inline=True)
 # The entries are relative to the configured v1 mount. Keys exported below
 # match FastAPI's path_format, which omits converters such as :path.
 _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
+    ("POST", "/supervisor-sessions"): Authority("any_user"),
+    ("POST", "/supervisor-sessions/{session_id}/stop"): Authority("any_user"),
+    ("POST", "/supervisor-sessions/{session_id}/restart"): Authority("any_user"),
+    ("POST", "/supervisor-sessions/{session_id}/attachments"): Authority("any_user"),
+    ("DELETE", "/supervisor-sessions/{session_id}/attachments/{attachment_id}"): Authority("any_user"),
+    ("POST", "/supervisor-sessions/{session_id}/attachments/{attachment_id}/paste"): Authority("any_user"),
+    ("WEBSOCKET", "/supervisor-sessions/{session_id}/terminal"): Authority("any_user", inline=True),
+
     # user sessions
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
     ("GET", "/auth/me"): Authority("any_user"),
@@ -171,7 +181,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("PATCH", "/agent-mail/sessions/{session_id}/wake-participation"): Authority(
         "admin", reason="The route identifies a Mail session, not a supported team target.",
     ),
-    ("POST", "/agent-mail/members/{member_id}/queue-inbox-check"): Authority("agent_or_team_director", inline=True),
+    ("POST", "/agent-mail/members/{member_id}/queue-inbox-check"): Authority(
+        "agent_or_team_director", (("member", "member_id"),), refusal_audit="mail_wake",
+    ),
     ("POST", "/agent-mail/agent/register"): Authority(
         "open", reason="Initial agent registration precedes credential issuance; rebind and pane checks remain in the handler.",
     ),
@@ -349,6 +361,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
         "team_director", (("preset", "preset_id"),), confirm="START",
     ),
     ("PATCH", "/agent-teams/{preset_id}/campaign/start"): Authority("team_director", (("preset", "preset_id"),)),
+    ("PATCH", "/agent-teams/campaigns/{campaign_id}/selector"): Authority(
+        "team_director", (("campaign", "campaign_id"),), confirm="CORRECT",
+    ),
     ("GET", "/agent-teams/campaigns/{campaign_id}/finish"): Authority(
         "team_director", (("campaign", "campaign_id"),),
     ),
@@ -384,6 +399,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
 
     # factory
     ("POST", "/factory/setup-preflight"): Authority("admin"),
+    ("PUT", "/factory/supervisor"): Authority("admin", reason="Bind the factory Supervisor, the admin's own delegate."),
     ("POST", "/factory/review-acceptances"): Authority(
         "admin", reason="The work item is supplied in the body and has no route target.",
     ),
@@ -414,6 +430,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/external/agent-mail/actors"): Authority(
         "settings", allow_user_session=True,
         reason="A signed-in user can provision their own tab actor. Other registration uses settings authority.",
+    ),
+    ("PUT", "/external/agent-mail/actors/{actor_id}/owner"): Authority(
+        "admin", reason="Assign a Supervisor actor to a user.",
     ),
     ("POST", "/external/agent-mail/actors/{actor_id}/revoke"): Authority("admin"),
     ("POST", "/external/agent-mail/actors/{actor_id}/rotate"): Authority("admin"),
@@ -468,7 +487,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
 
     # factory maintenance
     ("POST", "/agent-teams/presets/{preset_id}/work-items/{item_id}/end-stopped"): Authority(
-        "admin", (("preset", "preset_id"), ("work_item", "item_id")),
+        "team_director", (("preset", "preset_id"), ("work_item", "item_id")), allow_admin_without_directorship=True,
     ),
     ("POST", "/agent-teams/presets/{preset_id}/work-items/{item_id}/terminal-revisions/{revision_id}/reconcile"): Authority(
         "admin", (("preset", "preset_id"), ("work_item", "item_id")),
@@ -484,6 +503,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ),
     ("POST", "/agent-teams/presets/{preset_id}/work-items/{item_id}/finalize-merged"): Authority(
         "admin", (("preset", "preset_id"), ("work_item", "item_id")),
+    ),
+    ("POST", "/agent-teams/presets/{preset_id}/work-items/{item_id}/recovery-merge"): Authority(
+        "team_director", (("preset", "preset_id"), ("work_item", "item_id")),
     ),
     ("POST", "/agent-teams/presets/{preset_id}/work-items/{item_id}/merge-accepted-delivery"): Authority(
         "admin", (("preset", "preset_id"), ("work_item", "item_id")),

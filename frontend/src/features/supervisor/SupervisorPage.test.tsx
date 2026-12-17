@@ -1,0 +1,413 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { resetFactoryReads } from '@/features/factory/reads'
+import type { Permissions } from '@/features/auth/usePermissions'
+import { SUPERVISOR_ERRORS } from './errors'
+import { LaunchDialog } from './LaunchDialog'
+import { SupervisorPage } from './SupervisorPage'
+import type { SupervisorSession, SupervisorSessionDetail } from './types'
+
+const auth = vi.hoisted(() => ({
+  mode: 'session' as Permissions['mode'], role: 'member' as Permissions['role'], canAct: (() => true) as Permissions['canAct'], whyNot: () => null, refresh: async () => undefined,
+}))
+vi.mock('@/features/auth/usePermissions', () => ({ usePermissions: () => auth }))
+vi.mock('./SupervisorTerminal', () => ({
+  SupervisorTerminal: ({ session }: { session: SupervisorSession }) => <div data-testid="supervisor-terminal">{session.my_role}</div>,
+}))
+
+const TEAMS = [{ id: 7, name: 'Core team' }, { id: 11, name: 'Docs team' }]
+const SCOPES: Record<number, { id: number; preset_id: number; repo_owner: string; repo_name: string }[]> = {
+  7: [{ id: 21, preset_id: 7, repo_owner: 'albiexai', repo_name: 'synth-city' }, { id: 22, preset_id: 7, repo_owner: 'albiexai', repo_name: 'tools' }],
+  11: [{ id: 31, preset_id: 11, repo_owner: 'albiexai', repo_name: 'docs' }],
+}
+// Fields the server must never put on the page: the fixture carries them so the page is shown not to render them.
+const SECRETS = { pane_id: '%77-pane', pane_pid: 424242, checkout_path: '/srv/checkouts/secret-dir', harness_session_id: 'hs-9f3a-secret', ticket: 'ticket-xyz-secret', token: 'tok-abc-secret' }
+
+function session(over: Partial<SupervisorSession> = {}): SupervisorSession {
+  return {
+    id: 5, actor_id: 9, owner_user_id: 1, preset_id: 7, scope_id: 21, provider: 'claude-code', model: 'opus-5.5', effort: null, state: 'running',
+    created_at: '2026-12-16T07:40:00Z', started_at: '2026-12-16T07:42:00Z', ended_at: null, end_reason: null, my_role: 'type', ...SECRETS, ...over,
+  } as SupervisorSession
+}
+type Call = { method: string; path: string; body: Record<string, unknown> | undefined }
+const json = (body: unknown, status = 200) => Response.json(body, { status })
+const refuse = (code: string, status = 409) => json({ detail: code }, status)
+
+/** The fake server. `rows` and `detail` can change between reads, as the factory's state does. */
+function serve(world: { rows: SupervisorSession[]; waiting?: boolean }, handler: (call: Call) => Response | Promise<Response> | undefined = () => undefined) {
+  const calls: Call[] = []
+  vi.stubGlobal('fetch', vi.fn(async (resource: string, options?: RequestInit) => {
+    const url = new URL(resource, 'http://localhost')
+    const call: Call = {
+      method: options?.method ?? 'GET', path: url.pathname.replace(/^\/api\/v1\//, ''),
+      body: typeof options?.body === 'string' ? JSON.parse(options.body) : undefined,
+    }
+    calls.push(call)
+    const answer = handler(call)
+    if (answer) return answer
+    if (call.path === 'supervisor-sessions' && call.method === 'GET') return json(world.rows)
+    if (/^supervisor-sessions\/\d+$/.test(call.path)) {
+      const row = world.rows.find((r) => `supervisor-sessions/${r.id}` === call.path)
+      const detail: SupervisorSessionDetail = { ...row!, waiting_input: world.waiting ? { reason: 'decision', since: '2026-12-16T08:00:00Z' } : null }
+      return json(detail)
+    }
+    if (call.path === 'agent-teams/presets') return json({ presets: TEAMS })
+    const scopes = /^agent-teams\/presets\/(\d+)\/github-scopes$/.exec(call.path)
+    if (scopes) return json({ scopes: SCOPES[Number(scopes[1])] })
+    if (/^providers\/[a-z-]+\/launch-options$/.test(call.path)) return json({ model_options: [{ value: 'opus-5.5', label: 'Opus 5.5' }, { value: 'sonnet-5.5', label: 'Sonnet 5.5' }] })
+    return json({})
+  }))
+  return calls
+}
+const writes = (calls: Call[]) => calls.filter((call) => call.method !== 'GET')
+
+function show() {
+  const actor = userEvent.setup()
+  render(<MemoryRouter initialEntries={['/supervisor']}><SupervisorPage /></MemoryRouter>)
+  return actor
+}
+
+beforeEach(() => { auth.mode = 'session'; auth.role = 'member'; auth.canAct = () => true })
+afterEach(() => {
+  cleanup()
+  resetFactoryReads()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+it('shows Launch when you have no Supervisor, and builds the request from the dialog', async () => {
+  const world = { rows: [] as SupervisorSession[] }
+  const calls = serve(world, (call) => call.method === 'POST' ? json(session()) : undefined)
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Launch your Supervisor' })
+  await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
+  await actor.selectOptions(within(dialog).getByLabelText('Harness'), 'Codex CLI')
+  await actor.selectOptions(await within(dialog).findByLabelText('Model'), 'Sonnet 5.5')
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+
+  await waitFor(() => expect(writes(calls)).toHaveLength(1))
+  expect(writes(calls)[0]).toEqual({
+    method: 'POST', path: 'supervisor-sessions', body: { preset_id: 11, scope_id: 31, provider: 'codex-cli', model: 'sonnet-5.5' },
+  })
+})
+
+it('sends one request when Launch is clicked twice quickly', async () => {
+  let release: (answer: Response) => void = () => undefined
+  const calls = serve({ rows: [] }, (call) => call.method === 'POST' ? new Promise<Response>((done) => { release = done }) : undefined)
+  const actor = show()
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  const dialog = await screen.findByRole('dialog')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+
+  await actor.dblClick(within(dialog).getByRole('button', { name: 'Launch' }))
+  expect(writes(calls)).toHaveLength(1)
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+  await act(async () => { release(json(session())) })
+})
+
+it('sends one request when two clicks land before the page draws the disabled button', async () => {
+  const calls = serve({ rows: [session({ state: 'lost' })] }, (call) => call.method === 'POST' ? new Response(null, { status: 409 }) : undefined)
+  show()
+  const again = await screen.findByRole('button', { name: 'Launch again' })
+
+  // Both clicks run inside one batch, so the first one has not yet disabled the button when the second arrives.
+  act(() => { fireEvent.click(again); fireEvent.click(again) })
+
+  await waitFor(() => expect(writes(calls)).toHaveLength(1))
+  await waitFor(() => expect(again).toBeEnabled())
+  expect(writes(calls)).toHaveLength(1)
+})
+
+const STATES: [string, Partial<SupervisorSession>, boolean, string, string[]][] = [
+  ['starting', { state: 'starting', started_at: null }, false, 'Starting', []],
+  ['running', {}, false, 'Running', ['Restart', 'Stop']],
+  ['waiting for input', {}, true, 'Waiting for input', ['Restart', 'Stop']],
+  ['stopping', { state: 'stopping' }, false, 'Stopping', []],
+  ['stopped', { state: 'stopped', ended_at: '2026-12-16T08:00:00Z' }, false, 'Stopped', ['Resume', 'Start fresh']],
+  ['lost', { state: 'lost' }, false, 'Lost', ['Launch again']],
+  ['failed', { state: 'failed', started_at: null }, false, 'Launch failed', ['Try again']],
+]
+it.each(STATES)('renders the %s state with its text and controls', async (_name, over, waiting, badge, controls) => {
+  serve({ rows: [session(over)], waiting })
+  show()
+
+  const card = await screen.findByRole('region', { name: 'Supervisor status: Your Supervisor' })
+  expect(within(card).getByText(badge)).toBeInTheDocument()
+  expect(within(card).getByText('Claude Code')).toBeInTheDocument()
+  expect(within(card).getByText('Core team')).toBeInTheDocument()
+  expect(within(card).getByText('You')).toBeInTheDocument()
+  expect(within(card).queryAllByRole('button').map((button) => button.textContent)).toEqual(controls)
+  if (over.state === 'lost') expect(within(card).getByText('The pane was lost; launch again.')).toBeInTheDocument()
+})
+
+it('shows the own Supervisor first and lets the user switch to a watch-only terminal', async () => {
+  serve({ rows: [
+    session({ id: 9, owner_user_id: 2, preset_id: 11, provider: 'codex-cli', my_role: 'watch' }),
+    session({ id: 4, state: 'stopped' }),
+    session({ id: 6 }),
+  ] })
+  const actor = show()
+
+  const card = await screen.findByRole('region', { name: 'Supervisor status: Your Supervisor' })
+  expect(within(card).getByText('Running')).toBeInTheDocument()
+  const list = screen.getByRole('region', { name: 'Supervisors you can watch' })
+  expect(within(list).getAllByRole('listitem')).toHaveLength(1)
+  expect(within(list).getByText('Docs team Supervisor')).toBeInTheDocument()
+  expect(within(list).getByText('Codex CLI · serves Docs team')).toBeInTheDocument()
+  expect(screen.getByTestId('supervisor-terminal')).toHaveTextContent('type')
+  const watch = within(list).getByRole('button', { name: 'Watch' })
+  expect(watch).toHaveAttribute('aria-pressed', 'false')
+  await actor.click(watch)
+  expect(watch).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByTestId('supervisor-terminal')).toHaveTextContent('watch')
+  await actor.click(watch)
+  expect(screen.getByTestId('supervisor-terminal')).toHaveTextContent('type')
+  expect(screen.queryByText('Another user')).toBeNull()
+})
+
+it('calls the stop and restart routes of the own session', async () => {
+  const world = { rows: [session()] }
+  const calls = serve(world, (call) => {
+    if (call.method !== 'POST') return undefined
+    if (call.path.endsWith('/stop')) world.rows = [session({ state: 'stopped' })]
+    return json(session())
+  })
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Restart' }))
+  await waitFor(() => expect(writes(calls)).toHaveLength(1))
+  await actor.click(await screen.findByRole('button', { name: 'Stop' }))
+  await waitFor(() => expect(writes(calls)).toHaveLength(2))
+  await actor.click(await screen.findByRole('button', { name: 'Start fresh' }))
+  await waitFor(() => expect(writes(calls)).toHaveLength(3))
+  await actor.click(await screen.findByRole('button', { name: 'Resume' }))
+  await waitFor(() => expect(writes(calls)).toHaveLength(4))
+
+  expect(writes(calls)).toEqual([
+    { method: 'POST', path: 'supervisor-sessions/5/restart', body: { mode: 'resume' } },
+    { method: 'POST', path: 'supervisor-sessions/5/stop', body: undefined },
+    { method: 'POST', path: 'supervisor-sessions/5/restart', body: { mode: 'plain' } },
+    { method: 'POST', path: 'supervisor-sessions/5/restart', body: { mode: 'resume' } },
+  ])
+})
+
+it('launches again with the same team, repository, harness and model', async () => {
+  const calls = serve({ rows: [session({ state: 'lost', model: null })] }, (call) => call.method === 'POST' ? json(session()) : undefined)
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch again' }))
+
+  await waitFor(() => expect(writes(calls)).toHaveLength(1))
+  expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, effort: null })
+})
+
+const CODES = Object.keys(SUPERVISOR_ERRORS).filter((code) => code !== 'external_supervisor_recent' && code !== 'supervisor_session_active')
+it.each(CODES)('maps the refusal %s to its fixed text and never shows the server text', async (code) => {
+  serve({ rows: [session()] }, (call) => call.method === 'POST' ? json({ detail: code, message: 'RAW SERVER TEXT' }, 409) : undefined)
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Stop' }))
+
+  const alert = await screen.findByRole('alert')
+  expect(alert).toHaveTextContent(SUPERVISOR_ERRORS[code].title)
+  if (SUPERVISOR_ERRORS[code].detail) expect(alert).toHaveTextContent(SUPERVISOR_ERRORS[code].detail)
+  expect(document.body.textContent).not.toContain('RAW SERVER TEXT')
+  expect(document.body.textContent).not.toContain(code)
+})
+
+it('offers Start fresh after a resume is refused, and sends the plain restart', async () => {
+  let first = true
+  const calls = serve({ rows: [session()] }, (call) => {
+    if (call.method !== 'POST') return undefined
+    if (first) { first = false; return refuse('supervisor_resume_unverified') }
+    return json(session())
+  })
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Restart' }))
+  const alert = await screen.findByRole('alert')
+  expect(alert).toHaveTextContent('The last conversation cannot be resumed')
+  await actor.click(within(alert).getByRole('button', { name: 'Start fresh' }))
+
+  await waitFor(() => expect(writes(calls)).toHaveLength(2))
+  expect(writes(calls).map((call) => call.body)).toEqual([{ mode: 'resume' }, { mode: 'plain' }])
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+})
+
+it('gives an unknown refusal code a generic text, not the code', async () => {
+  serve({ rows: [session()] }, (call) => call.method === 'POST' ? json({ detail: 'some_new_internal_code' }, 500) : undefined)
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Stop' }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('The request was refused')
+  expect(document.body.textContent).not.toContain('some_new_internal_code')
+})
+
+it('shows the running session when a launch is refused with supervisor_session_active', async () => {
+  const world = { rows: [] as SupervisorSession[] }
+  serve(world, (call) => {
+    if (call.method !== 'POST') return undefined
+    world.rows = [session()]
+    return refuse('supervisor_session_active')
+  })
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(screen.getByLabelText('Repository')).toHaveValue('21'))
+  await actor.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
+
+  expect(await screen.findByRole('region', { name: 'Supervisor status: Your Supervisor' })).toBeInTheDocument()
+  expect(screen.getByRole('alert')).toHaveTextContent('Your Supervisor is already running')
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('asks before it resends a launch with confirm_external_stopped after external_supervisor_recent', async () => {
+  const calls = serve({ rows: [] }, (call) => call.method !== 'POST' ? undefined
+    : call.body?.confirm_external_stopped ? json(session()) : refuse('external_supervisor_recent'))
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(screen.getByLabelText('Repository')).toHaveValue('21'))
+  await actor.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
+
+  const confirm = await screen.findByRole('alertdialog')
+  expect(confirm).toHaveTextContent('Another Supervisor checked in recently')
+  expect(writes(calls)).toHaveLength(1)
+  expect(writes(calls)[0].body).not.toHaveProperty('confirm_external_stopped')
+  await actor.click(within(confirm).getByRole('button', { name: 'I stopped it' }))
+
+  await waitFor(() => expect(writes(calls)).toHaveLength(2))
+  expect(writes(calls)[1].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, confirm_external_stopped: true })
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+})
+
+it('shows a refused launch inside the dialog and leaves it open', async () => {
+  serve({ rows: [] }, (call) => call.method === 'POST' ? refuse('team_has_other_supervisor') : undefined)
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(screen.getByLabelText('Repository')).toHaveValue('21'))
+  await actor.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
+
+  expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent('A team you chose has another Supervisor')
+})
+
+it('offers only the teams you direct, and says so when there is none', async () => {
+  auth.canAct = () => false
+  serve({ rows: [] })
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+
+  const dialog = await screen.findByRole('dialog')
+  expect(dialog).toHaveTextContent('You are not a Director of any team yet')
+  expect(within(dialog).queryByLabelText('Team')).toBeNull()
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+})
+
+const LATE: [string, () => Response][] = [['the state from before the Stop', () => json([session()])], ['an error', () => json({ detail: 'late' }, 500)]]
+it.each(LATE)('keeps the newer answer when a slower earlier read finishes after a Stop with %s', async (_name, late) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const world = { rows: [session()] }
+  let reads = 0
+  let release: (answer: Response) => void = () => undefined
+  const calls = serve(world, (call) => {
+    if (call.method === 'GET' && call.path === 'supervisor-sessions' && ++reads === 2) return new Promise<Response>((done) => { release = done })
+    if (call.method === 'POST') { world.rows = [session({ state: 'stopped' })]; return json(session({ state: 'stopped' })) }
+    return undefined
+  })
+  const actor = userEvent.setup()
+  render(<MemoryRouter initialEntries={['/supervisor']}><SupervisorPage /></MemoryRouter>)
+  await screen.findByRole('button', { name: 'Stop' })
+  // The second read, the 5 s poll, starts and waits.
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+  await waitFor(() => expect(reads).toBe(2))
+
+  await actor.click(screen.getByRole('button', { name: 'Stop' }))
+  expect(await screen.findByRole('button', { name: 'Resume' })).toBeInTheDocument()
+  // The old poll now answers with the state from before the Stop.
+  await act(async () => { release(late()) })
+
+  expect(writes(calls)).toHaveLength(1)
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
+  expect(screen.getByText('Stopped')).toBeInTheDocument()
+})
+
+it('lets you launch when the dialog opens before the only team has arrived', async () => {
+  let release: (answer: Response) => void = () => undefined
+  const calls = serve({ rows: [] }, (call) => {
+    if (call.path === 'agent-teams/presets') return new Promise<Response>((done) => { release = done })
+    return call.method === 'POST' ? json(session()) : undefined
+  })
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  const dialog = await screen.findByRole('dialog')
+  expect(dialog).toHaveTextContent('Reading your teams…')
+  expect(dialog).not.toHaveTextContent('You are not a Director')
+  await act(async () => { release(json({ presets: [TEAMS[0]] })) })
+
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(writes(calls)).toHaveLength(1))
+  expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
+})
+
+it('moves to the first listed team when the chosen one leaves the list', async () => {
+  serve({ rows: [] })
+  const onSubmit = vi.fn(async () => null)
+  const props = { loading: false, busy: false, onSubmit, onClose: () => undefined }
+  const actor = userEvent.setup()
+  const { rerender } = render(<LaunchDialog teams={TEAMS} {...props} />)
+  const dialog = await screen.findByRole('dialog')
+  await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
+
+  rerender(<LaunchDialog teams={[TEAMS[0]]} {...props} />)
+
+  expect(within(dialog).getByLabelText('Team')).toHaveValue('7')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
+})
+
+it('shows no token, ticket, pane id, process id, checkout path or harness session id', async () => {
+  serve({ rows: [session(), session({ id: 9, my_role: 'watch', owner_user_id: 2, preset_id: 11 })], waiting: true })
+  show()
+  await screen.findByRole('region', { name: 'Supervisors you can watch' })
+
+  const text = document.body.textContent ?? ''
+  for (const secret of Object.values(SECRETS)) expect(text).not.toContain(String(secret))
+})
+
+it('reads the sessions every 5 seconds while visible, and not while the tab is hidden', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const calls = serve({ rows: [session()] })
+  show()
+  const reads = () => calls.filter((call) => call.path === 'supervisor-sessions').length
+  await waitFor(() => expect(reads()).toBe(1))
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+  expect(reads()).toBe(2)
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+  expect(reads()).toBe(2)
+})
+
+it('says Supervisor sessions need sign-in when sign-in is off, and reads nothing', async () => {
+  auth.mode = 'signin_off'
+  auth.role = null
+  const calls = serve({ rows: [] })
+  show()
+
+  expect(await screen.findByRole('heading', { name: SUPERVISOR_ERRORS.supervisor_sessions_require_signin.title })).toBeInTheDocument()
+  expect(calls).toHaveLength(0)
+})

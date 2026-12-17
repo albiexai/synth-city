@@ -1,13 +1,18 @@
 package tui
 
 import (
+	"errors"
+	"flag"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"synth.local/client/internal/factory"
 )
@@ -32,17 +37,19 @@ func TestBoardKeepsSelectedIDVisibleAndShowsDetailOnlyOnDemand(t *testing.T) {
 		if a, b := strings.Index(v, s.Events[0]), strings.Index(v, s.Events[1]); a < 0 || b <= a {
 			t.Fatalf("newest observation must come first:\n%s", v)
 		}
-		if strings.Contains(v, "Director decision needed") || strings.Contains(v, "┃") {
+		if strings.Contains(v, "Director decision needed") || strings.Contains(v, "Details") {
 			t.Fatalf("unrequested detail pane:\n%s", v)
 		}
 	}
 	assertBoard()
 	s.Items[0], s.Items[53] = s.Items[53], s.Items[0]
 	assertBoard()
-	s.Inspect = true
+	s.Panes = paneSet{focus: focusList}
+	s.Panes.open[paneDetails] = true
+	s.Height = 30
 	v := render(s)
-	if !strings.Contains(v, "Details #54 · focused") || !strings.Contains(v, "┃") || !strings.Contains(v, "Director decision needed") || strings.Contains(v, "> #54") {
-		t.Fatalf("expected focused details beside a passive list:\n%s", v)
+	if !strings.Contains(v, "Details · work #54") || !strings.Contains(v, "Director decision needed") || !strings.Contains(v, "> #54") {
+		t.Fatalf("expected the Details pane under the list:\n%s", v)
 	}
 }
 
@@ -113,11 +120,42 @@ func TestViewNeverPrintsUntrustedControlsOrOverflows(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	bad := "開始\n\x1b[31mred\x1b[0m\x1b]2;spoof\a\u202eabc\u2066hidden\u2028next\t\r\u009b" + strings.Repeat("界👩‍💻e\u0301", 30)
 	w := factory.Work{ID: 123, Title: bad, Category: bad, Team: bad, Repository: bad, Owner: bad, Waiting: bad, Actor: bad, Status: bad, Session: bad}
-	s := screen{Selected: w.ID, Items: []factory.Work{w}, Detail: &w, Status: bad, Note: bad, Category: bad, TeamLabel: bad, Events: []string{bad}, Counts: map[string]int{"attention": 1}}
+	yes := true
+	teams := &teamsPanel{
+		roster: []factory.TeamPreset{{ID: 1, Name: bad, Description: bad, Autonomy: &yes}},
+		details: map[int64]*teamDetail{1: {
+			members: []factory.TeamMember{{Name: bad, Role: bad, Harness: bad, Model: bad, Effort: bad}},
+			summary: factory.TeamSummary{Supervisor: &factory.TeamSupervisor{Status: "absent", ActorID: 1, ActorName: bad, Note: bad}},
+		}},
+	}
+	one := 1
+	campaigns := &campaignListPanel{readAt: time.Unix(0, 0), total: 1, next: &campaignPos{}, items: []factory.Campaign{{
+		ID: 1, Selector: "label:" + bad, TeamName: bad, Status: "finished", StartedAt: time.Unix(0, 0),
+		Merged: factory.CampaignMeasure{Value: &one, Reason: bad}, InScope: factory.CampaignMeasure{Reasons: []string{bad}},
+	}}}
+	retro := &campaignListPanel{items: campaigns.items, retro: &campaignRetro{campaign: campaigns.items[0], readAt: time.Unix(0, 0), err: errors.New(bad),
+		health: factory.CampaignHealth{Source: "frozen", AsOf: time.Unix(0, 0), Timed: &one, Items: &one, ItemTimeReason: bad, CostCoverage: "partial"},
+		pace:   &factory.CampaignPace{AuthorLabel: bad, Findings: []factory.PaceFinding{{Title: bad, Reading: bad, Figures: []factory.PaceFigure{{Label: bad, Value: bad, Unit: bad, Coverage: bad}}}}}}}
+	s := screen{Account: accountLabel(factory.Identity{Name: bad, Role: bad}), SignInNeeded: true, Host: plain(bad), Selected: w.ID, Items: []factory.Work{w}, Detail: &w, Status: bad, Note: bad, Category: bad, TeamLabel: bad, Events: []string{bad}, Counts: map[string]int{"attention": 1}}
 	for _, size := range [][2]int{{0, 8}, {40, 0}, {1, 1}, {2, 10}, {12, 5}, {32, 16}, {80, 24}, {100, 12}, {183, 55}} {
 		s.Width, s.Height = size[0], size[1]
-		for _, mode := range []string{"board", "inspection", "follow", "help", "picker"} {
-			s.picker = nil
+		for _, mode := range []string{"board", "inspection", "follow", "help", "picker", "teams", "campaigns", "retrospective", "signin_code", "signin_failed"} {
+			s.picker, s.teams, s.campaignList, s.signIn = nil, nil, nil, nil
+			if mode == "signin_code" {
+				s.signIn = &signInPanel{phase: "code", challenge: factory.Challenge{Code: bad}, expiresAt: time.Unix(1<<30, 0)}
+			}
+			if mode == "signin_failed" {
+				s.signIn = &signInPanel{phase: "failed", reason: bad}
+			}
+			if mode == "campaigns" {
+				s.campaignList = campaigns
+			}
+			if mode == "retrospective" {
+				s.campaignList = retro
+			}
+			if mode == "teams" {
+				s.teams = teams
+			}
 			if mode == "picker" {
 				s.picker = &teamPicker{teams: []factory.Team{{ID: 1, Name: bad}}, row: 1}
 			}
@@ -187,9 +225,9 @@ func TestHiddenFeedReclaimsRowsAndRetainsChanges(t *testing.T) {
 		work[i] = factory.Work{ID: int64(i + 1), Title: "Visible task", Category: "queued"}
 	}
 	sendPage(m, epoch, work...)
-	before := m.View()
+	before := m.view()
 	m.key("v", epoch)
-	hidden := m.View()
+	hidden := m.view()
 	if !strings.Contains(before, "Observed changes") || strings.Contains(hidden, "Observed changes") ||
 		strings.Count(hidden, "Visible task") <= strings.Count(before, "Visible task") {
 		t.Fatal("hiding the feed did not give its rows back to the workboard")
@@ -198,11 +236,12 @@ func TestHiddenFeedReclaimsRowsAndRetainsChanges(t *testing.T) {
 	updated[0].Category = "active"
 	sendPage(m, epoch, updated...)
 	m.key("enter", epoch)
-	if strings.Contains(m.View(), "Observed changes") {
+	if strings.Contains(m.view(), "Observed changes") {
 		t.Fatal("opening details reset the hidden preference")
 	}
 	m.key("v", epoch)
-	if v := m.View(); !strings.Contains(v, "Observed changes") || !strings.Contains(v, "queued → active") {
+	m.height = 40 // the panes keep the strip away below 30 rows
+	if v := m.view(); !strings.Contains(v, "Observed changes") || !strings.Contains(v, "queued → active") {
 		t.Fatalf("showing the feed lost the transition observed while hidden:\n%s", v)
 	}
 }
@@ -218,5 +257,86 @@ func TestIssueShortcutDiscoverableInBoardInspectAndFollow(t *testing.T) {
 		if v := render(s); !strings.Contains(v, "Read GitHub issue") {
 			t.Fatalf("missing issue shortcut in help:\n%s", v)
 		}
+	}
+}
+
+var update = flag.Bool("update", false, "rewrite the golden files in testdata")
+
+// detailsOpen is a pane set with only Details open and the list focused.
+func detailsOpen() paneSet {
+	s := paneSet{focus: focusList}
+	s.open[paneDetails] = true
+	return s
+}
+
+// workDetailWithPRScreen is the input of the work_detail_with_pr golden.
+func workDetailWithPRScreen() screen {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	work := factory.Work{ID: 91, GitHubOwner: "team", GitHubRepo: "project", IssueNumber: 720, Title: "Build index", Category: "active", Status: "running", Team: "Core", Repository: "team/project", Session: "bound", PR: 731}
+	return screen{Width: 130, Height: 20, Now: now, Selected: work.ID, Items: []factory.Work{work}, Detail: &work, DetailAt: now.Add(-3 * time.Minute), Panes: detailsOpen()}
+}
+
+func TestWorkDetailGolden(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	base := factory.Work{ID: 91, GitHubOwner: "team", GitHubRepo: "project", IssueNumber: 720, Title: "Build index", Category: "active", Status: "running", Team: "Core", Repository: "team/project", Session: "bound"}
+	withPR := base
+	withPR.PR = 731
+	pathHold := withPR
+	pathHold.Category = "review"
+	pathHold.Actor = "controller"
+	pathHold.Waiting = "The PR base SHA could not be read. The controller will recheck on its next poll."
+	for _, tc := range []struct {
+		name string
+		work factory.Work
+		at   time.Time
+	}{
+		{"work_detail_with_pr", withPR, now.Add(-3 * time.Minute)},
+		{"work_detail_without_pr", base, time.Time{}},
+		{"work_detail_initial_path_hold", pathHold, now.Add(-3 * time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := screen{Width: 130, Height: 20, Now: now, Selected: tc.work.ID, Items: []factory.Work{tc.work}, Detail: &tc.work, DetailAt: tc.at, Panes: detailsOpen()}
+			assertGolden(t, tc.name, render(s))
+		})
+	}
+}
+
+// assertGolden compares a render with testdata/<name>.golden. The -update flag rewrites the file.
+func assertGolden(t *testing.T, name, got string) {
+	t.Helper()
+	path := filepath.Join("testdata", name+".golden")
+	if *update {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil || string(want) != got {
+		t.Fatalf("%s differs from the render (run go test -update):\n%s", path, got)
+	}
+}
+
+func TestObservedLabelAge(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		ago  time.Duration
+		want string
+	}{
+		{-time.Minute, "observed just now"},
+		{30 * time.Second, "observed just now"},
+		{3*time.Minute + 59*time.Second, "observed 3 min ago"},
+		{5 * time.Hour, "observed 5 h ago"},
+		{49 * time.Hour, "observed 2 d ago"},
+	} {
+		if got := observedLabel(now.Add(-tc.ago), now); got != tc.want {
+			t.Errorf("age %v: %q, want %q", tc.ago, got, tc.want)
+		}
+	}
+	if got := observedLabel(time.Time{}, now); got != "observed unknown" {
+		t.Errorf("missing observation: %q", got)
 	}
 }

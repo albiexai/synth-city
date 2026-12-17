@@ -4,7 +4,7 @@ import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -12,12 +12,15 @@ from sqlalchemy.exc import OperationalError
 from starlette.routing import Route
 from mcp_shim.environment_warning import warn_legacy_environment
 
+from app.api.v1.mobile_session_authority import MobileSessionAuthority
 from app.api.v1.read_authority import (
     API_DOCUMENTATION_PATHS, protect_api_documentation, require_read_authority,
 )
 from app.api.v1.router import router as api_v1_router
 from app.config import settings
 from app.database import AsyncSessionLocal, engine, init_db
+from app.services.access_revocation import revocation_sweep
+from app.services.supervisor_sessions.reconcile import reconcile_supervisor_sessions
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_offline import warn_ignored_github_api_base
@@ -30,6 +33,7 @@ from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
+from app.services.supervisor_caller import supervisor_header_gate
 from app.services.user_sessions import missing_signin_settings, signin_enabled
 
 logger = logging.getLogger(__name__)
@@ -90,6 +94,7 @@ async def lifespan(app: FastAPI):
             logger.warning("Test instance: dispatch scheduler and relay cleanup are off")
             await test_instance_campaign_poller.start()
         else:
+            await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
             try:
                 await github_dispatch_scheduler.start()
             except Exception:
@@ -98,6 +103,7 @@ async def lifespan(app: FastAPI):
             from app.services.cc_bridge.pty_relay import cleanup_orphaned_relays
             cleanup_orphaned_relays()
             await cleanup.enter_async_context(installation_runner_lifespan())
+            await cleanup.enter_async_context(revocation_sweep())
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 
@@ -122,12 +128,14 @@ app.add_middleware(
     allow_methods=settings.cors_methods,
     allow_headers=settings.cors_headers,
 )
+app.add_middleware(MobileSessionAuthority, api_prefix=settings.api_v1_prefix)
 
 # Include API routers
-app.include_router(api_v1_router, prefix=settings.api_v1_prefix, dependencies=[Depends(require_read_authority)])
+app.include_router(api_v1_router, prefix=settings.api_v1_prefix,
+                   dependencies=[Depends(supervisor_header_gate), Depends(require_read_authority)])
 
 
-@app.get("/health", dependencies=[Depends(require_read_authority)])
+@app.get("/health", dependencies=[Depends(supervisor_header_gate), Depends(require_read_authority)])
 async def health():
     """Health check endpoint."""
     if signin_enabled():
@@ -156,6 +164,7 @@ REVALIDATE = "no-cache"
 
 class FrontendFiles(StaticFiles):
     async def get_response(self, path, scope):
+        await supervisor_header_gate(Request(scope))
         response = await super().get_response(path, scope)
         if path.lstrip("/").startswith("assets/"):
             response.headers["Cache-Control"] = HASHED_ASSET_CACHE
@@ -202,7 +211,7 @@ if os.path.exists(frontend_path):
     app.mount("/", FrontendFiles(directory=frontend_path, html=True), name="frontend")
     app.add_exception_handler(404, spa_not_found_exception_handler)
 else:
-    @app.get("/")
+    @app.get("/", dependencies=[Depends(supervisor_header_gate)])
     async def root():
         """Root endpoint fallback when frontend is not built."""
         return {

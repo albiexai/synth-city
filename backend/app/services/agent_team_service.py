@@ -50,6 +50,7 @@ from app.models.schemas import (
 from app.services import agent_mail_install_service, opencode_version
 from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.agent_bridge.spawn import spawn_session
+from app.services.supervisor_sessions.tmux import is_supervisor_session
 from app.services.agent_config_client import (
     AgentConfigBusy, AgentConfigError, prepare_workspace_trust_via_helper, resolve_claude_checkout, uses_agent_config,
 )
@@ -575,6 +576,8 @@ class AgentTeamService:
             raise TeamDeletionConflictError(blockers)
 
     async def _delete_quiescent_preset(self, db: AsyncSession, preset: AgentTeamPreset) -> None:
+        from app.services.operations_health_service import resolve_uncovered_notices
+
         preset_id = preset.id
         slots = await self._slots_for_preset(db, preset_id)
         slot_ids = [slot.id for slot in slots]
@@ -595,6 +598,7 @@ class AgentTeamService:
         await db.execute(delete(AgentTeamLaunch).where(AgentTeamLaunch.preset_id == preset_id))
         await db.execute(delete(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset_id))
         await db.execute(delete(TeamDirector).where(TeamDirector.preset_id == preset_id))
+        await resolve_uncovered_notices(db, preset_id)
         await db.delete(preset)
         await db.commit()
 
@@ -1180,6 +1184,8 @@ class AgentTeamService:
     ) -> AgentTeamLaunchResultItem:
         if plan_item.action in {"reuse", "adopt"}:
             matching = plan_item.matching_session or {}
+            if is_supervisor_session(matching):
+                raise PlanConflictError("Supervisor panes are not eligible for team adoption")
             pane_pid = matching.get("pid")
             stat = read_proc_stat(int(pane_pid)) if pane_pid is not None else None
             if stat is None or stat[1] != matching.get("pane_proc_start"):
@@ -1745,7 +1751,7 @@ class AgentTeamService:
         eligible = [
             session
             for session in discovered
-            if not self._session_owned_by_other_slot(
+            if not is_supervisor_session(session) and not self._session_owned_by_other_slot(
                 session,
                 slot,
                 attached_sessions,

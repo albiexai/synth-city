@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"synth.local/client/internal/factory"
 )
 
@@ -65,7 +65,7 @@ func (m *model) closeInbox() {
 	}
 	m.inbox = nil
 }
-func (m *model) inboxKey(k string) tea.Cmd {
+func (m *model) inboxKey(k string, now time.Time) tea.Cmd {
 	p := m.inbox
 	switch k {
 	case "esc", "n":
@@ -90,7 +90,7 @@ func (m *model) inboxKey(k string) tea.Cmd {
 				return m.pickAgentFor(r.TeamID, r.SlotID)
 			}
 			if r.WorkID > 0 {
-				return m.open(inspection{id: r.WorkID})
+				return m.jumpFromPanel(sample{work: factory.Work{ID: r.WorkID}}, now)
 			}
 		}
 	}

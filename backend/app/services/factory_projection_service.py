@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import dataclasses
 import json
 import re
 from collections import defaultdict
@@ -23,17 +24,23 @@ from app.models import factory_schemas as wire
 from app.services import campaign_progress_service as campaign_progress
 from app.services import campaign_record_service as campaigns
 from app.services.factory_audit_service import current_context_key
+from app.services.factory_verifying_wait import SUMMARIES as VERIFYING_SUMMARIES
+from app.services.factory_verifying_wait import explain_verifying, load_active_head_reviews, load_verifying_facts, observed_head
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
-from app.services.agent_team_campaign_service import agent_team_campaign_service
+from app.services.agent_team_campaign_service import BacklogIssue, agent_team_campaign_service
 from app.services.github_client import github_client
 from app.services.github_coordination_service import hold_code
+from app.services.github_dispatch_difficulty import difficulty_from_labels, tier_allows_difficulty
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
-from app.services.github_dispatch_service import ESCALATION_REASONS
+from app.services.github_dispatch_service import ESCALATION_REASONS, _eligible_owner_condition, reserved_work_condition
 from app.services.github_plan_refusal_service import current_plan_refusal_id
 from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
+from app.services.github_watcher_service import _blocked_admission_numbers, matches_milestone_route, milestone_routes
 from app.services.github_work_item_disposition_service import disposition_condition
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
+from app.services.github_workspace_readiness import work_item_workspace_wait_reason
+from app.services.initial_path_wait import InitialPathReason, initial_path_reason
 from app.services.providers import get_providers
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
@@ -58,7 +65,26 @@ REASON_SUMMARIES = {
     "runtime_not_observed": "Runtime availability has not been observed.",
     "job_not_scheduled": "Repository intake is not scheduled.",
     "intake_eligible": "Configured intake is available; work eligibility still applies.",
-    "work_queued": "Waiting for dispatch.", "checks_running": "Checks are being verified.",
+    "work_queued": "Waiting for dispatch.",
+    "pr_draft": "The pull request is a draft. The owner must mark it ready.",
+    "pr_readiness_unavailable": "Pull request readiness could not be verified.",
+    "independent_review_hold": "The pull request is held for independent review.",
+    "review_hold_unavailable": "The review hold state could not be verified.",
+    "independent_acceptance_required": "A current independent reviewer must accept the candidate commit.",
+    "required_check_missing": "One or more configured required checks are missing on the candidate commit.",
+    "required_check_unsuccessful": "One or more configured required checks still need a successful result.",
+    "required_checks_inconclusive": "A required check was inconclusive and still needs a successful result.",
+    "required_ci_unreadable": "Required GitHub check evidence could not be read.",
+    "ci_observation_deferred": "The required check observation could not be completed. The controller will check again.",
+    "initial_paths_inconclusive": "The path comparison is inconclusive. The controller will recheck. "
+                                  "If it persists, the Leader should ask the Supervisor to investigate.",
+    "initial_paths_out_of_scope": "The candidate changes paths outside the approved plan.",
+    "merge_checks_pending": "GitHub checks or commit statuses are still pending for this merge.",
+    "merge_checks_stalled": "GitHub checks exceeded the configured automatic merge wait.",
+    "auto_merge_retry_pending": "The last automatic merge attempt failed temporarily. The controller will try again.",
+    "auto_merge_retries_exhausted": "Automatic merge exhausted its retries. A human must review the merge failure.",
+    "auto_merge_cap_reached": "The repository has reached its daily automatic merge limit.",
+    "auto_merge_pending": "Waiting for the controller to evaluate automatic merge.",
     "owner_ack_required": "Waiting for the assigned owner to acknowledge the plan.",
     "work_assigned": "Work is assigned to the owner.", "human_review": "Ready for human review.",
     "abandoned_by_operator": "Operator requested stop. Retry may remain available.",
@@ -77,6 +103,27 @@ REASON_SUMMARIES = {
     "workspace_lease_required": "Recovery requires the current workspace lease.",
     "continuation_budget_exhausted": "The existing continuation budget is exhausted.",
 }
+REASON_SUMMARIES.update(VERIFYING_SUMMARIES)
+REASON_SUMMARIES.update({reason.code: reason.summary for reason in InitialPathReason})
+
+# These prefixes are written by the verification poll. Return only fixed summaries,
+# since the remainder can contain check names, paths, or GitHub error details.
+_VERIFICATION_WAIT_PREFIXES = (
+    (("PR draft state could not be read", "PR readiness could not be read"), "unknown", "pr_readiness_unavailable"),
+    (("Review hold labels could not be read", "Review hold label is invalid"), "unknown", "review_hold_unavailable"),
+    (("Waiting for reviewer acceptance", "Reviewer requires changes at head", "Head changed since acceptance",
+      "The acceptance at head"), "human", "independent_acceptance_required"),
+    (("GitHub checks inconclusive:",), "unknown", "required_checks_inconclusive"),
+    (("GitHub checks are unavailable",), "unknown", "required_ci_unreadable"),
+    (("Required CI observation was deferred.",), "unknown", "ci_observation_deferred"),
+    (("initial_paths_inconclusive:",), "controller", "initial_paths_inconclusive"),
+    (("initial_paths_out_of_scope:",), "leader", "initial_paths_out_of_scope"),
+    (("Auto-merge waiting for checks",), "unknown", "merge_checks_pending"),
+    (("Auto-merge blocked: GitHub checks stalled",), "human", "merge_checks_stalled"),
+    (("Transient merge failure",), "unknown", "auto_merge_retry_pending"),
+    (("Auto-merge retry budget exhausted",), "human", "auto_merge_retries_exhausted"),
+    (("Auto-merge budget exhausted",), "human", "auto_merge_cap_reached"),
+)
 # #1181: the dispatcher's own list, so the projection never falls behind it.
 KNOWN_ESCALATIONS = ESCALATION_REASONS
 
@@ -362,7 +409,48 @@ def association(slot, member, sessions, bindings, retired, now):
                                        member_id=member.id, session_id=current.id))
 
 
-def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None):
+def _verification_wait(item, legacy, *, auto_merge):
+    note = item.status_note or ""
+    if legacy.required_ci_unreadable is not None:
+        return "unknown", "required_ci_unreadable"
+    if note.startswith(f"PR #{item.pr_number} is draft."):
+        return "owner", "pr_draft"
+    if note.startswith(f"PR #{item.pr_number} is held for independent review."):
+        return "human", "independent_review_hold"
+    if note.startswith("Required GitHub checks blocked: "):
+        blockers = note.removeprefix("Required GitHub checks blocked: ")
+        blockers = blockers.partition(" Non-blocking GitHub check failures (")[0]
+        missing = any(check.endswith(": missing") for check in blockers.split("; "))
+        return "unknown", "required_check_missing" if missing else "required_check_unsuccessful"
+    path_reason = initial_path_reason(note)
+    if path_reason is not None:
+        return path_reason.actor, path_reason.code
+    for prefixes, actor, code in _VERIFICATION_WAIT_PREFIXES:
+        if note.startswith(prefixes):
+            return actor, code
+    if item.dispatch_status == "verifying":
+        # The legacy projection prepends only a current-head readiness note.
+        path_reason = initial_path_reason((legacy.status_note or "").partition("\n")[0])
+        if path_reason is not None:
+            return path_reason.actor, path_reason.code
+        return "unknown", "checks_running"
+    if auto_merge and note.startswith(f"PR #{item.pr_number} is ready for review."):
+        return "unknown", "auto_merge_pending"
+    return "human", "human_review"
+
+
+# The note-based answers of a verifying item that the stored facts replace (#2140). Holds, merge and path states keep theirs.
+_REPLACED_BY_FACTS = frozenset({"checks_running", "pr_draft", "independent_acceptance_required", "required_check_missing",
+                                "required_check_unsuccessful", "required_checks_inconclusive"})
+
+
+_CHECK_NOTE_CODES = frozenset({"required_check_missing", "required_check_unsuccessful", "required_checks_inconclusive"})
+_MISSING_EVIDENCE = frozenset({"no_head_recorded", "checks_not_observed", "no_required_checks_recorded",
+                               "checks_observation_stale", "checks_incomplete", "checks_unreadable", "checks_not_reported"})
+
+
+def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, auto_merge=False,
+            workspace_wait_counts: tuple[int, int] | None = None, verifying_facts=None, now=None):
     status = item.dispatch_status
     if display_state is not None:
         if display_state.kind == "split" and display_state.ready_to_end:
@@ -385,12 +473,24 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
     elif legacy.pending_approval_status == "pending":
         actor, code = "leader", "approval_pending"
     elif status == "pending":
+        if workspace_wait_counts is not None and legacy.workspace_wait_reason == "no_free_workspace":
+            disabled, leased = workspace_wait_counts
+            return wire.WaitingActor(
+                actor="unknown",
+                reason_code="queued_no_workspace",
+                summary=f"No dispatch workspace is available. The pool has {disabled} disabled and {leased} leased.",
+            )
         actor, code = "unknown", "work_queued"
-    elif status == "verifying":
-        actor, code = "unknown", "checks_running"
+    elif status in ("verifying", "ready_for_review"):
+        actor, code = _verification_wait(item, legacy, auto_merge=auto_merge)
+        if status == "verifying" and verifying_facts is not None and code in _REPLACED_BY_FACTS:
+            explained = explain_verifying(verifying_facts, now)
+            # Missing check evidence: the stored note of the poll is more specific than "no head" or "not observed".
+            if not (code in _CHECK_NOTE_CODES and explained.actor == "unknown" and explained.reason_code in _MISSING_EVIDENCE):
+                return explained
     elif status == "dispatched":
         actor, code = "owner", "owner_ack_required" if item.ack_received_at is None else "work_assigned"
-    elif status in ("ready_for_review", "awaiting_human_review"):
+    elif status == "awaiting_human_review":
         actor, code = "human", "human_review"
     else:
         actor, code = "unknown", "unknown"
@@ -435,6 +535,30 @@ async def _owner_queue_positions(db, slot_ids):
             for position, row in enumerate(sorted(queue, key=dispatch_order_key), 1)}
 
 
+async def _workspace_wait_counts(db: AsyncSession, scope_ids: set[int]) -> dict[int, tuple[int, int]]:
+    if not scope_ids:
+        return {}
+    workspace = GithubWorkspace
+    available = func.count(case((
+        workspace.enabled.is_(True) & workspace.leased_item_id.is_(None), 1,
+    )))
+    rows = await db.execute(
+        select(
+            workspace.scope_id,
+            func.count(case((workspace.enabled.is_(False) & workspace.leased_item_id.is_(None), 1))),
+            func.count(workspace.leased_item_id),
+        )
+        .where(
+            workspace.scope_id.in_(scope_ids),
+            workspace.kind != "primary",
+            workspace.dispatchable.is_(True),
+        )
+        .group_by(workspace.scope_id)
+        .having(available == 0)
+    )
+    return {scope_id: (disabled, leased) for scope_id, disabled, leased in rows}
+
+
 async def work_projections(db, rows, now, owner_positions=None):
     from app.services.agent_status_service import agent_status_service
     if not rows:
@@ -475,7 +599,28 @@ async def work_projections(db, rows, now, owner_positions=None):
     providers = {p.id: p.display_name for p in get_providers()}
     result = []
     hold, recovery_attempt = stopped_attempt_policy(hold_code())
+    workspace_wait_scopes = {
+        scope.id: (scope, team) for item, scope, team in rows
+        if hold is None and authority[item.id].display_state is None
+        and work_item_workspace_wait_reason(item) == "no_free_workspace"
+    }
+    workspace_waits = {}
+    if workspace_wait_scopes:
+        runtime = observe_runtime()
+        workspace_waits = await _workspace_wait_counts(db, {
+            scope_id for scope_id, (scope, team) in workspace_wait_scopes.items()
+            if intake(scope, team, runtime).state == "eligible"
+        })
     routing_time = naive_utc(utc_now())
+    observed_heads = {item.id: observed_head(item) for item, _, _ in rows}
+    head_reviews = await load_active_head_reviews(db, [
+        item.id for item, _, _ in rows
+        if item.dispatch_status == "verifying" or (
+            item.pr_number is not None and item.dispatch_nonce and observed_heads[item.id]
+            and item.attempt_phase != "diagnostic"
+        )
+    ])
+    verifying_facts = await load_verifying_facts(db, rows, routing_time, head_reviews=head_reviews)
     for item, scope, team in rows:
         auth = authority[item.id]
         workspace, refusal = bindings_by_item.get(item.id, (None, None))
@@ -526,6 +671,17 @@ async def work_projections(db, rows, now, owner_positions=None):
             safe["last_verified_sha"] = None
         queue_order = owner_positions.get(item.id)
         identity = github_identity(scope)
+        review_facts = []
+        head = observed_heads[item.id]
+        if head and item.attempt_phase != "diagnostic":
+            for review in head_reviews.get(item.id, ()):
+                if (review.dispatch_nonce, review.pr_number, review.head_sha) != (item.dispatch_nonce, item.pr_number, head):
+                    continue
+                reviewer = members_by_id.get(review.reviewer_member_id)
+                review_facts.append(wire.WorkHeadReview(
+                    review_kind=review.review_kind, verdict=review.verdict, reviewer_member_id=review.reviewer_member_id,
+                    reviewer_name=reviewer.display_name if reviewer and reviewer.team_preset_id == team.id else None,
+                ))
         result.append(wire.WorkProjection(
             item=wire.SafeWorkItem(**safe), team=wire.TeamReference(id=team.id, name=team.name),
             repository=wire.WorkRepository(scope_id=scope.id, github=identity,
@@ -537,7 +693,12 @@ async def work_projections(db, rows, now, owner_positions=None):
                 name=slot.display_name, configured_provider=slot.provider, provider_label=providers.get(slot.provider)) if slot else None,
             approver=wire.ApproverReference(slot_id=leader_slot.id, member_id=leader_member.id if leader_member else None,
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
-            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state),
+            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state,
+                            auto_merge=scope.merge_policy == "auto",
+                            workspace_wait_counts=workspace_waits.get(scope.id),
+                            verifying_facts=dataclasses.replace(verifying_facts[item.id], owner_name=slot.display_name if slot else None)
+                            if item.id in verifying_facts else None, now=routing_time),
+            review_facts=review_facts,
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
                                   max_approval_rounds=scope.max_approval_rounds, continuation_enabled=scope.continuation_enabled),
@@ -596,12 +757,14 @@ def _board_rank(sort: str):
     return None
 
 
-async def work_list(db, filters, limit, cursor):
+async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None = None):
     await validate_filters(db, filters)
     query = work_query(filters)
+    if team_ids is not None:  # a Supervisor's read (S3c): only its teams, before counts and pagination
+        query = query.where(AgentTeamPreset.id.in_(sorted(team_ids)))
     campaign = None
     if filters.campaign_id is not None:
-        team_id, selected, campaign = await _campaign_work_scope(db, filters)
+        team_id, selected, campaign = await _campaign_work_scope(db, filters, team_ids)
         repository = func.lower(TeamGithubScope.repo_owner + "/" + TeamGithubScope.repo_name)
         query = query.where(AgentTeamPreset.id == team_id,
                             tuple_(repository, GithubWorkItem.issue_number).in_(sorted(selected)))
@@ -650,9 +813,10 @@ async def work_list(db, filters, limit, cursor):
         counts=selected_counts, items=await work_projections(db, rows, now, owner_positions), campaign=campaign)
 
 
-async def _campaign_work_scope(db, filters: wire.WorkFilters):
+async def _campaign_work_scope(db, filters: wire.WorkFilters, team_ids: frozenset[int] | None):
     campaign = await db.get(Campaign, filters.campaign_id)
-    if campaign is None or await current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key:
+    if (campaign is None or (team_ids is not None and campaign.preset_id not in team_ids)
+            or await current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key):
         raise FactoryReadError("resource_not_found", 404)
     scope = await db.get(TeamGithubScope, filters.scope_id) if filters.scope_id is not None else None
     owner = await db.get(AgentTeamSlot, filters.owner_slot_id) if filters.owner_slot_id is not None else None
@@ -661,12 +825,13 @@ async def _campaign_work_scope(db, filters: wire.WorkFilters):
             or (owner is not None and owner.preset_id != team)):
         raise FactoryReadError("invalid_filter", 422)
 
-    repositories = {f"{owner}/{name}".lower() for owner, name in (await db.execute(
+    scopes = (await db.scalars(
         repository_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id))
-        .with_only_columns(TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()}
+        .order_by(TeamGithubScope.id)
+    )).all()
+    repositories = {f"{scope.repo_owner}/{scope.repo_name}".lower(): scope for scope in reversed(scopes)}
     backlog = await agent_team_campaign_service.campaign_backlog(db, campaign, filters.scope_id)
     if backlog is not None:
-        states = {key: issue.state for key, issue in backlog.items()}
         state_reasons = {key: issue.state_reason for key, issue in backlog.items()}
     else:
         # A cold read or a historical link may have no live observation. Use the existing selector reader.
@@ -676,9 +841,13 @@ async def _campaign_work_scope(db, filters: wire.WorkFilters):
         if membership.unavailable or any(not row.complete and row.repo.lower() in repositories
                                          for row in membership.repositories):
             raise FactoryReadError("projection_failed", 500)
-        states = {(member.repo.lower(), member.issue_number): member.state for member in membership.members
-                  if member.repo.lower() in repositories}
+        backlog = {}
+        for member in membership.members:
+            key = (member.repo.lower(), member.issue_number)
+            details = membership.issue_details.get(key, campaigns.CampaignIssueDetails())
+            backlog[key] = BacklogIssue(member.state, member.title, details.labels, milestone=details.milestone)
         state_reasons = membership.state_reasons
+    states = {key: issue.state for key, issue in backlog.items() if key[0] in repositories}
     if filters.provider is not None:
         owned = work_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id, provider=filters.provider))
         keys = {(f"{owner}/{name}".lower(), issue) for owner, name, issue in (await db.execute(
@@ -692,9 +861,78 @@ async def _campaign_work_scope(db, filters: wire.WorkFilters):
     selected = progress.in_scope
     if filters.category == "finished":
         selected |= progress.closed_without_delivery
+    not_started = None
+    if filters.category in ("all", "open") and filters.owner_slot_id is None and filters.provider is None:
+        not_started = await _not_started_issues(db, filters, team, repositories, backlog)
     return team, selected, wire.WorkCampaign(
         id=campaign.id, selector=campaign.selector,
-        in_scope=None if progress.uncertain else len(progress.in_scope), done=len(progress.done))
+        in_scope=None if progress.uncertain else len(progress.in_scope), done=len(progress.done), not_started=not_started)
+
+
+async def _not_started_issues(
+    db: AsyncSession, filters: wire.WorkFilters, team: int,
+    repositories: dict[str, TeamGithubScope], backlog: dict[campaign_progress.IssueKey, BacklogIssue],
+) -> list[wire.WorkNotStartedIssue]:
+    candidates = {key: issue for key, issue in backlog.items()
+                  if key[0] in repositories and issue.state == "open" and filters.issue_number in (None, key[1])}
+    if not candidates:
+        return []
+    repo_key = func.lower(TeamGithubScope.repo_owner + "/" + TeamGithubScope.repo_name)
+    tracked = await db.execute(
+        select(repo_key, GithubWorkItem.issue_number).join(TeamGithubScope)
+        .where(TeamGithubScope.preset_id == team,
+               tuple_(repo_key, GithubWorkItem.issue_number).in_(sorted(candidates)))
+    )
+    tracked_keys = {(repo, number) for repo, number in tracked}
+    untracked = defaultdict(list)
+    for repo, number in sorted(candidates.keys() - tracked_keys):
+        untracked[repo].append((number, candidates[repo, number]))
+    if not untracked:
+        return []
+
+    builders = (await db.scalars(select(AgentTeamSlot).where(
+        AgentTeamSlot.preset_id == team, AgentTeamSlot.enabled.is_(True), _eligible_owner_condition(team)))).all()
+    slot_ids = [slot.id for slot in builders]
+    reserved = await db.execute(select(
+        GithubWorkItem.owner_slot_id, GithubWorkItem.handoff_target_slot_id, GithubWorkItem.handoff_state,
+    ).where(reserved_work_condition(), or_(
+        GithubWorkItem.owner_slot_id.in_(slot_ids), GithubWorkItem.handoff_target_slot_id.in_(slot_ids),
+    )))
+    busy = set()
+    for owner_slot_id, target_slot_id, handoff_state in reserved:
+        busy.add(owner_slot_id)
+        if handoff_state == "pending":
+            busy.add(target_slot_id)
+
+    rows = []
+    for repo, issues in untracked.items():
+        scope = repositories[repo]
+        routes = await milestone_routes(db, scope)
+        blocked = await _blocked_admission_numbers(db, scope, [number for number, _ in issues])
+        for number, issue in issues:
+            reason, lanes = _not_started_reason(issue, scope, routes, number in blocked, builders, busy)
+            rows.append(wire.WorkNotStartedIssue(
+                issue_number=number, title=issue.title, labels=list(issue.labels), reason=reason, lanes=lanes,
+                repository=wire.GithubIdentity(owner=scope.repo_owner, name=scope.repo_name),
+            ))
+    return rows
+
+
+def _not_started_reason(issue, scope, routes, blocked, builders, busy):
+    if not scope.enabled or blocked or not matches_milestone_route(routes, scope.preset_id, issue.milestone):
+        return "scope_filtered", []
+    if scope.design_label in issue.labels:
+        return "design_label", []
+    if scope.dispatch_label not in issue.labels:
+        return "dispatch_label_missing", []
+    labels = set(issue.labels)
+    difficulty = difficulty_from_labels(labels)
+    routed = {slot.id: labels.intersection(slot.area_labels or ()) for slot in builders
+              if tier_allows_difficulty(slot.capability_tier, difficulty)}
+    matched = {slot_id: lanes for slot_id, lanes in routed.items() if lanes}
+    if matched and matched.keys() <= busy:
+        return "waiting_for_builder", sorted(set().union(*matched.values()))
+    return "ready", []
 
 
 async def work_detail(db, item_id):

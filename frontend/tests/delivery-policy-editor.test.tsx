@@ -1,10 +1,11 @@
 import { MemoryRouter } from 'react-router-dom'
-import { act, cleanup, render as renderUi, screen, within } from '@testing-library/react'
+import { act, cleanup, render as renderUi, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RepositorySettings } from '../src/features/agent-teams/RepositorySettings'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { fetchDeliveryPolicyHistory, updateTeamGithubDeliveryPolicy } from '../src/features/agent-teams/api'
+import * as permissions from '../src/features/auth/usePermissions'
 import { ApiHttpError } from '../src/lib/api'
 import type { DeliveryPolicy, DeliveryPolicyEvent, TeamGithubScope } from '../src/types/agentTeams'
 
@@ -246,6 +247,7 @@ describe('a policy that changed on the server', () => { // invariant
     await user.click(field('Caller inventory required'))
     await type(user, field('Reason'), 'Conflict')
     await user.click(save())
+    expect(await screen.findByText('The policy changed on the server, so nothing was saved. Discard your changes to use the current policy.')).toBeInTheDocument()
     expect(await screen.findByText(/The server refused the save because the policy changed/)).toBeInTheDocument()
     expect(screen.getByText(/revision 4 is out of date/)).toBeInTheDocument()
     expect(field('Broad checks')).toBeDisabled()
@@ -258,6 +260,17 @@ describe('a policy that changed on the server', () => { // invariant
     expect(save()).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Discard my changes' }))
     expect(field('Regression proof required')).toBeChecked()
+  })
+
+  it('gives the same recovery instructions when saving required checks meets a conflict', async () => {
+    vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new ApiHttpError('delivery_policy_revision_changed', 409))
+    const { user } = await openEditor()
+    await openOther(user, 'Edit required checks')
+    await type(user, field('Check 1 name'), 'Updated unit tests')
+    await type(user, field('Reason'), 'Conflict')
+    await user.click(save())
+    expect(await screen.findByText('The policy changed on the server, so nothing was saved. Discard your changes to use the current policy.')).toBeInTheDocument()
+    expect(save()).toBeDisabled()
   })
 
   it('shows another error without a lock', async () => {
@@ -278,7 +291,9 @@ describe('a policy that changed on the server', () => { // invariant
     await type(user, field('Reason'), 'Slow')
     await user.click(save())
     await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit delivery policy for example/project' }))
+    const trigger = screen.getByRole('button', { name: 'Edit delivery policy for example/project' })
+    await waitFor(() => expect(trigger).toHaveFocus())
+    await user.click(trigger)
     await screen.findByText('History')
     await user.click(field('Regression proof required')) // a draft on revision 4
     await act(async () => resolve({ scope_id: 2, revision: 5, policy: policy({ caller_inventory_required: true }) }))
@@ -329,6 +344,50 @@ describe('the history', () => { // invariant
     expect(screen.getByText('The history is not available.')).toBeInTheDocument()
     expect(screen.queryByText('No changes recorded yet.')).not.toBeInTheDocument()
     expect(field('Broad checks')).toBeEnabled()
+  })
+
+  it.each(['Edit delivery policy', 'Edit required checks'])('replaces a history error without clearing save feedback in %s', async (editor) => {
+    let canReadHistory = true
+    const usePermissions = permissions.usePermissions
+    const permissionRead = vi.spyOn(permissions, 'usePermissions').mockImplementation(() => {
+      const current = usePermissions()
+      return {
+        ...current,
+        whyNot: (holder, presetId) => holder === 'admin' && !canReadHistory ? 'History access is unavailable.' : current.whyNot(holder, presetId),
+      }
+    })
+    try {
+      const user = userEvent.setup()
+      const refresh = vi.fn().mockResolvedValue(undefined)
+      const rendered = render(view({}, refresh))
+      const setHistoryAccess = (allowed: boolean) => {
+        canReadHistory = allowed
+        rendered.rerender(view({}, refresh))
+      }
+      vi.mocked(fetchDeliveryPolicyHistory).mockRejectedValueOnce(new Error('Temporary read failure'))
+      await user.click(screen.getByRole('button', { name: `${editor} for example/project` }))
+      const historyError = 'Could not read the history: Temporary read failure'
+      expect(await screen.findByText(historyError)).toBeInTheDocument()
+      setHistoryAccess(false)
+      setHistoryAccess(true)
+      expect(await screen.findByText('Set up')).toBeInTheDocument()
+      expect(screen.queryByText(historyError)).not.toBeInTheDocument()
+
+      vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValueOnce(new ApiHttpError('delivery_policy_revision_changed', 409))
+      if (editor === 'Edit delivery policy') await user.click(field('Caller inventory required'))
+      else await type(user, field('Check 1 name'), 'Updated unit tests')
+      await type(user, field('Reason'), 'Conflict after history recovery')
+      await user.click(save())
+      const conflict = 'The policy changed on the server, so nothing was saved. Discard your changes to use the current policy.'
+      expect(await screen.findByText(conflict)).toBeInTheDocument()
+      setHistoryAccess(false)
+      vi.mocked(fetchDeliveryPolicyHistory).mockResolvedValueOnce({ events: [event(8, 5, {}, { reason: 'Read again after the conflict' })] })
+      setHistoryAccess(true)
+      expect(await screen.findByText('Read again after the conflict')).toBeInTheDocument()
+      expect(screen.getByText(conflict)).toBeInTheDocument()
+    } finally {
+      permissionRead.mockRestore()
+    }
   })
 })
 

@@ -6,11 +6,15 @@ class _Shell extends StatefulWidget {
     required this.controller,
     required this.client,
     required this.changeController,
+    required this.checkSignIn,
+    required this.backToFactories,
   });
 
   final OverviewController controller;
   final FactoryClient client;
-  final Future<void> Function(BuildContext) changeController;
+  final VoidCallback changeController;
+  final bool backToFactories;
+  final VoidCallback checkSignIn;
 
   @override
   State<_Shell> createState() => _ShellState();
@@ -32,6 +36,13 @@ class _ShellState extends State<_Shell> {
   int? workCampaign;
   late final origin = widget.controller.origin;
   bool get denied => widget.controller.status == OverviewStatus.signInRequired;
+
+  @override
+  void initState() {
+    super.initState();
+    // Read once per selection. The dashboard can load independently.
+    if (!denied) unawaited(widget.controller.readVersion());
+  }
 
   void select(int next) {
     if (next == tab || denied) return;
@@ -64,7 +75,7 @@ class _ShellState extends State<_Shell> {
     if (mounted && owner == tab) overview();
   }
 
-  Future<void> changeController() => widget.changeController(context);
+  void changeController() => widget.changeController();
 
   void about() {
     final controller = widget.controller;
@@ -76,6 +87,7 @@ class _ShellState extends State<_Shell> {
           builder: (_, _) => AboutScreen(
             origin: controller.origin,
             factoryName: controller.factoryName,
+            controllerVersion: controller.version.label,
           ),
         ),
       ),
@@ -139,6 +151,7 @@ class _ShellState extends State<_Shell> {
                   onSignInRequired: controller.onSignInRequired,
                 ),
                 changeController: changeController,
+                checkSignIn: widget.checkSignIn,
               ),
             ),
           ),
@@ -206,9 +219,15 @@ class _ShellState extends State<_Shell> {
   Widget build(BuildContext context) {
     final shellRoute = ModalRoute.of(context)!;
     return PopScope<Object?>(
-      canPop: tab == 0,
+      canPop: tab == 0 && !widget.backToFactories,
       onPopInvokedWithResult: (popped, _) {
-        if (!popped && tab != 0) back();
+        if (popped) return;
+        if (tab != 0) {
+          back();
+        } else if (widget.backToFactories &&
+            !(navigators[0].currentState?.canPop() ?? false)) {
+          changeController();
+        }
       },
       child: ShellActions(
         changeController: changeController,

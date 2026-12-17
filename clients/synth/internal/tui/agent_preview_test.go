@@ -40,28 +40,28 @@ func TestPreviewFocusScrollRefreshAndLateResult(t *testing.T) {
 		}
 	}
 	m.receivePreview(v)
-	if got := m.View(); !strings.Contains(got, "one") || strings.Contains(got, "six") {
+	if got := m.view(); !strings.Contains(got, "one") || strings.Contains(got, "six") {
 		t.Fatal(got)
 	}
 	m.key("pgdown", epoch)
-	if got := m.View(); strings.Contains(got, "one") || !strings.Contains(got, "six") {
+	if got := m.view(); strings.Contains(got, "one") || !strings.Contains(got, "six") {
 		t.Fatal(got)
 	}
 	reader.err = errors.New("offline")
 	m.receivePreview(m.key("r", epoch)().(previewResult))
-	if got := m.View(); !strings.Contains(got, "Preview failed") || strings.Contains(got, "six") {
+	if got := m.view(); !strings.Contains(got, "Preview failed") || strings.Contains(got, "six") {
 		t.Fatal(got)
 	}
 	late := m.key("r", epoch)().(previewResult)
 	m.key("esc", epoch)
-	if reader.ctx.Err() != context.Canceled || !strings.Contains(m.View(), "> B") {
+	if reader.ctx.Err() != context.Canceled || !strings.Contains(m.view(), "> B") {
 		t.Fatal("preview did not return to selected row")
 	}
 	reader.err = nil
 	reader.text = "new snapshot"
 	m.receivePreview(m.key("v", epoch)().(previewResult))
 	m.receivePreview(late)
-	if got := m.View(); !strings.Contains(got, "new snapshot") || strings.Contains(got, "offline") {
+	if got := m.view(); !strings.Contains(got, "new snapshot") || strings.Contains(got, "offline") {
 		t.Fatal(got)
 	}
 }
@@ -73,15 +73,15 @@ func TestScopedPickerRequiresUniqueSelectionAndPreservesRefresh(t *testing.T) {
 	b := factory.AgentPane{Pane: "%2", TeamID: 8, SlotID: 1, Name: "Beta"}
 	c.panes = []factory.AgentPane{a, b}
 	m.receiveAgents(m.pickAgentFor(8, 1)().(agentResult))
-	if !strings.Contains(m.View(), "choose manually") || m.key("enter", epoch) != nil || m.key("v", epoch) != nil {
-		t.Fatal(m.View())
+	if !strings.Contains(m.view(), "choose manually") || m.key("enter", epoch) != nil || m.key("v", epoch) != nil {
+		t.Fatal(m.view())
 	}
 	m.key("down", epoch)
 	m.key("down", epoch)
 	c.panes = []factory.AgentPane{b, a}
 	m.receiveAgents(m.key("r", epoch)().(agentResult))
-	if c.panesTeam != 8 || !strings.Contains(m.View(), "> Beta") {
-		t.Fatal(m.View())
+	if c.panesTeam != 8 || !strings.Contains(m.view(), "> Beta") {
+		t.Fatal(m.view())
 	}
 	due := m.agentRefreshDue()
 	if due.Sub(m.agents.refreshed).Seconds() != 10 {
@@ -91,12 +91,12 @@ func TestScopedPickerRequiresUniqueSelectionAndPreservesRefresh(t *testing.T) {
 	result.err = errors.New("unavailable")
 	result.panes = nil
 	m.receiveAgents(result)
-	if got := m.View(); !strings.Contains(got, "> Beta") || !strings.Contains(got, "unavailable") {
+	if got := m.view(); !strings.Contains(got, "> Beta") || !strings.Contains(got, "unavailable") {
 		t.Fatal(got)
 	}
 	c.panes = []factory.AgentPane{a}
 	m.receiveAgents(m.refreshAgents()().(agentResult))
-	if m.key("w", epoch) != nil || !strings.Contains(m.View(), "choose manually") {
+	if m.key("w", epoch) != nil || !strings.Contains(m.view(), "choose manually") {
 		t.Fatal("refresh silently retargeted selection")
 	}
 }

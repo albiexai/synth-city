@@ -22,6 +22,42 @@ export interface GithubAccount {
   created_at: string | null
 }
 
+interface UserHistoryCursor {
+  id: number
+  removed_at: string
+}
+
+export interface RemovedUser extends UserHistoryCursor {
+  github_login: string | null
+  display_name: string
+  role: UserRole
+  removed_by: string | null
+}
+
+export interface UserHistory {
+  removed: RemovedUser[]
+  next_page: UserHistoryCursor | null
+  bootstrap_claim: {
+    github_login: string
+    github_user_id: number | null
+    claimed_at: string | null
+  } | null
+}
+
+const historyDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' })
+
+export function userHistoryDate(value: string) {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? 'Unavailable' : historyDateFormat.format(date)
+}
+
+export function listUserHistory(signal: AbortSignal, before: UserHistoryCursor | null): Promise<UserHistory> {
+  const query = before ? new URLSearchParams({
+    before_removed_at: before.removed_at, before_id: String(before.id),
+  }) : null
+  return apiClient(`users/history${query ? `?${query}` : ''}`, { signal, cache: 'no-store' })
+}
+
 export function listUsers(signal: AbortSignal): Promise<FactoryUser[]> {
   return apiClient('users', { signal, cache: 'no-store' })
 }

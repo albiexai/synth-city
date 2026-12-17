@@ -1,16 +1,19 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'blue_hour.dart';
 import 'brand.dart';
 import 'campaigns_screen.dart';
-import 'controller_picker.dart';
+import 'device_sign_in.dart';
+import 'factories_screen.dart';
 import 'factory_client.dart';
 import 'navigation_controls.dart';
 import 'overview_controller.dart';
 import 'overview_dashboard.dart';
 import 'recent_controllers.dart';
+import 'session_store.dart';
 import 'teams_screen.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart';
@@ -28,103 +31,294 @@ class SynthMobile extends StatefulWidget {
   State<SynthMobile> createState() => _SynthMobileState();
 }
 
+enum _Access { checking, factories, blocked, signIn, signedIn, anonymous }
+
 class _SynthMobileState extends State<SynthMobile> {
-  late final OverviewController controller;
-  late final FactoryClient client;
+  static const sessions = SessionStore();
+  static final loopback = Uri.parse('http://127.0.0.1:18765');
+  late final recents = RecentControllers(client: client);
   final navigator = GlobalKey<NavigatorState>();
-  late Uri origin;
-  bool restored = false;
+  late final FactoryClient client = widget.client ?? FactoryClient();
+  late final controller = OverviewController(
+    client,
+    loopback,
+    clock: client.now,
+  )..addListener(_sessionChanged);
+  Uri get origin => controller.origin;
+  int selection = 0;
+  _Access access = _Access.checking;
+  String? problem;
+  String? instanceId;
+  bool rememberAnonymous = false;
   bool denied = false;
-  final recents = RecentControllers();
-  Uri? pendingShortcut;
-  bool savedWithoutName = false;
+  bool phoneSignIn = false;
 
   @override
   void initState() {
     super.initState();
-    client = widget.client ?? FactoryClient();
     unawaited(_restoreController());
   }
 
   Future<void> _restoreController() async {
-    // VisibleRefresh starts on the shell's first frame. Resolve the saved
-    // origin before mounting it so loopback never gets a speculative read.
     await recents.load();
     if (!mounted) return;
-    origin =
-        recents.entries.firstOrNull?.origin ??
-        Uri.parse('http://127.0.0.1:18765');
-    controller = OverviewController(client, origin, clock: client.now)
-      ..addListener(_sessionChanged);
-    setState(() => restored = true);
-  }
-
-  Future<void> changeController(BuildContext context) async {
-    final next = await showDialog<Uri>(
-      context: context,
-      animationStyle: MediaQuery.disableAnimationsOf(context)
-          ? AnimationStyle.noAnimation
-          : null,
-      builder: (_) => ControllerPicker(
-        current: origin,
-        recents: recents,
-        onForget: (forgotten) {
-          if (pendingShortcut == forgotten) pendingShortcut = null;
-        },
-      ),
-    );
-    if (!mounted || next == null) return;
-    pendingShortcut = next;
-    savedWithoutName = false;
-    if (next != controller.origin) {
-      controller.selectOrigin(next);
-    } else {
-      _rememberSuccessfulSelection();
-    }
-  }
-
-  // Identity and Overview arrive independently. A public name alone is not a
-  // successful connection; a late name may only label this explicit selection.
-  void _rememberSuccessfulSelection() {
-    if (pendingShortcut != controller.origin ||
-        controller.status != OverviewStatus.current)
+    if (recents.entries.length > 1 ||
+        (recents.entries.isEmpty && !FactoryClient.allowsRead(loopback))) {
+      _showFactories();
       return;
-    final name = controller.factoryName;
-    if (name == null && savedWithoutName) return;
-    if (name == null) {
-      savedWithoutName = true;
-    } else {
-      pendingShortcut = null;
     }
-    unawaited(recents.remember(controller.origin, name));
+    await _select(recents.entries.firstOrNull?.origin ?? loopback);
+  }
+
+  void _showFactories() {
+    _reset(loopback);
+    setState(() => access = _Access.factories);
+  }
+
+  Future<void> _expireSession(Uri target) async {
+    await recents.expire(target);
+    if (recents.storageFailed) throw PlatformException(code: 'storage');
+  }
+
+  // Invalidate all old route callbacks before awaiting any new identity read.
+  void _reset(Uri next) {
+    selection++;
+    client.selectAccess((_) => throw const SignInRequired());
+    access = _Access.checking;
+    instanceId = null;
+    problem = null;
+    denied = false;
+    rememberAnonymous = false;
+    controller.selectOrigin(next, reconnect: true);
+    setState(() {});
+  }
+
+  void _block(String message) => setState(() {
+    problem = message;
+    access = _Access.blocked;
+  });
+
+  // An absent or incomplete sign-in endpoint does not prove a release number.
+  Future<void> _signInProblem(int current, String reason) async {
+    final version = await client.controllerVersion(origin);
+    if (!mounted || current != selection) return;
+    final notice = version.notice;
+    _block(notice == null ? reason : '${notice.message}\n\n$reason');
+  }
+
+  Future<void> _select(
+    Uri next, {
+    bool explicit = false,
+    bool checkSignIn = false,
+  }) async {
+    _reset(next);
+    final current = selection;
+    if (!FactoryClient.allowsRead(next)) {
+      _block('Choose a factory to continue.');
+      return;
+    }
+    try {
+      final saved = await sessions.read(next);
+      if (!mounted || current != selection) return;
+      // Preserve the anonymous debug-loopback journey, without a speculative
+      // status read or a fallback to it for any HTTPS factory.
+      if (next.scheme == 'http' && saved == null && !checkSignIn) {
+        client.selectAccess((uri) {
+          if (uri != next) throw const SignInRequired();
+          return null;
+        });
+        rememberAnonymous = explicit;
+        setState(() => access = _Access.anonymous);
+        return;
+      }
+      final status = await client.authStatus(next);
+      if (!mounted || current != selection) return;
+      if (status == null) {
+        await _signInProblem(current, 'This factory does not report phone sign-in support.');
+      } else if (!status.enabled) {
+        await _signInProblem(
+          current,
+          'This factory has sign-in off. The app connects only to factories with sign-in.',
+        );
+      } else {
+        final knownId = recents.entries
+            .where((e) => e.origin == next)
+            .firstOrNull
+            ?.instanceId;
+        if (knownId != null && knownId != status.instanceId) {
+          _block('This address now points to a different factory.');
+          return;
+        }
+        instanceId = status.instanceId;
+        phoneSignIn = status.deviceFlow;
+        if (saved != null) {
+          try {
+            await _confirm(saved, current, restore: true);
+            return;
+          } on SignInRequired {
+            await _expireSession(next);
+            if (!mounted || current != selection) return;
+          } on FactoryIdentityMismatch {
+            await _expireSession(next);
+            if (mounted && current == selection) {
+              _block('This is not the factory the code described');
+            }
+            return;
+          }
+        }
+        if (!status.deviceFlow) {
+          _block('Sign-in from a phone is not enabled');
+        } else {
+          setState(() => access = _Access.signIn);
+        }
+      }
+    } on Exception catch (error) {
+      if (!mounted || current != selection) return;
+      if (error is FormatException) {
+        await _signInProblem(current, 'This app cannot verify phone sign-in for this factory.');
+        return;
+      }
+      _block(switch (error) {
+        PlatformException() || MissingPluginException() =>
+          'Unlock this phone to use secure session storage.',
+        ReadForbidden() => 'Not allowed',
+        FactoryRateLimited() => 'Rate limited. Try again later.',
+        SignInRequired() => 'Sign in needed',
+        _ => 'Not reachable from this network',
+      });
+    }
+  }
+
+  Future<void> _confirm(
+    PhoneSession candidate,
+    int current, {
+    bool restore = false,
+  }) async {
+    if (!mounted || current != selection || candidate.origin != origin) return;
+    final identity = await client.authMe(candidate);
+    if (!mounted || current != selection) return;
+    if (identity.instanceId == null || identity.instanceId != instanceId) {
+      // Start revocation with the rejected candidate, not the active session.
+      // A slow or unreachable issuer must not delay the mismatch screen.
+      unawaited(
+        client.signOut(candidate).onError<FactoryReadException>((_, _) {}),
+      );
+      throw const FactoryIdentityMismatch();
+    }
+    // Never persist an unverified session, even if the app dies mid-check.
+    if (!restore) await sessions.write(candidate);
+    if (!mounted || current != selection) return;
+    final name = identity.name ?? origin.host;
+    denied = false;
+    controller.selectOrigin(
+      origin,
+      reconnect: true,
+      verifiedName: name,
+      verifiedVersion: identity.version,
+    );
+    client.selectAccess((uri) {
+      if (uri != candidate.origin) throw const SignInRequired();
+      return candidate;
+    }, onUnauthorized: controller.onSignInRequired);
+    await recents.remember(origin, name, instanceId: identity.instanceId);
+    if (mounted && current == selection)
+      setState(() => access = _Access.signedIn);
+  }
+
+  Future<void> _expire() async {
+    final current = selection;
+    client.selectAccess((_) => throw const SignInRequired());
+    setState(() => access = _Access.checking);
+    try {
+      await _expireSession(origin);
+      if (!mounted || current != selection) return;
+      if (phoneSignIn) {
+        setState(() => access = _Access.signIn);
+      } else {
+        _block('Sign-in from a phone is not enabled');
+      }
+    } on Exception {
+      if (mounted && current == selection)
+        _block('Could not clear this session. Unlock the phone and try again.');
+    }
   }
 
   void _sessionChanged() {
-    final nextDenied = controller.status == OverviewStatus.signInRequired;
-    if (nextDenied && !denied) {
-      pendingShortcut = null;
-      unawaited(recents.forget(controller.origin));
-    } else {
-      _rememberSuccessfulSelection();
+    if (controller.status == OverviewStatus.signInRequired && !denied) {
+      // Drop every observation and close any overlay, including a terminal.
+      navigator.currentState?.popUntil((route) => route.isFirst);
+      denied = true;
+      if (access == _Access.signedIn) {
+        unawaited(_expire());
+      } else {
+        setState(() => rememberAnonymous = false);
+      }
+    } else if (rememberAnonymous &&
+        controller.status == OverviewStatus.current) {
+      if (controller.factoryName != null) rememberAnonymous = false;
+      unawaited(recents.remember(origin, controller.factoryName));
     }
-    if (origin == controller.origin && denied == nextDenied) return;
-    // Close global overlays as well as discarding every tab's saved routes.
-    navigator.currentState?.popUntil((route) => route.isFirst);
-    setState(() {
-      origin = controller.origin;
-      denied = nextDenied;
-    });
   }
 
   @override
   void dispose() {
-    if (restored) {
-      controller.dispose(); // Owns the client once initialized.
-    } else {
-      client.close();
-    }
+    controller.dispose();
     recents.dispose();
     super.dispose();
+  }
+
+  Widget _home(BuildContext context) {
+    final current = selection;
+    return switch (access) {
+      _Access.factories => FactoriesScreen(
+        recents: recents,
+        client: client,
+        onOpen: (next) => _select(next, explicit: true),
+      ),
+      _Access.checking => const Scaffold(
+        body: Center(child: SquareMark(size: 96)),
+      ),
+      _Access.signIn => DeviceSignIn(
+        key: ValueKey(current),
+        client: client,
+        origin: origin,
+        onSession: (candidate) => _confirm(candidate, current),
+        changeController: _showFactories,
+      ),
+      _Access.blocked => Scaffold(
+        appBar: AppBar(title: const Text('Connect to a factory')),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              if (FactoryClient.allowsRead(origin)) ...[
+                Text(origin.origin, textDirection: TextDirection.ltr),
+                const SizedBox(height: 16),
+              ],
+              Text(problem!, style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 24),
+              FilledButton(
+                onPressed: _showFactories,
+                child: const Text('Factories'),
+              ),
+              if (FactoryClient.allowsRead(origin))
+                TextButton(
+                  onPressed: () => _select(origin),
+                  child: const Text('Retry'),
+                ),
+            ],
+          ),
+        ),
+      ),
+      _Access.signedIn || _Access.anonymous => _Shell(
+        key: ValueKey((current, denied)),
+        controller: controller,
+        client: client,
+        changeController: _showFactories,
+        backToFactories: recents.entries.length > 1,
+        checkSignIn: () => _select(origin, checkSignIn: true),
+      ),
+    };
   }
 
   @override
@@ -146,13 +340,6 @@ class _SynthMobileState extends State<SynthMobile> {
             child: child!,
           )
         : child!,
-    home: restored
-        ? _Shell(
-            key: ValueKey((origin, denied)),
-            controller: controller,
-            client: client,
-            changeController: changeController,
-          )
-        : const Scaffold(body: Center(child: SquareMark(size: 96))),
+    home: Builder(builder: _home),
   );
 }

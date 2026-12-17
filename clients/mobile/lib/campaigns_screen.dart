@@ -93,7 +93,7 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
                     title: 'Sign-in required',
                     message:
                         'This controller requires sign-in to read campaigns.',
-                    action: 'Change controller',
+                    action: 'Factories',
                     primaryAction: true,
                     onAction: ShellActions.of(context)?.changeController,
                   )

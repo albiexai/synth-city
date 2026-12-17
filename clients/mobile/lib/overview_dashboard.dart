@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'attention_preview.dart';
 import 'blue_hour.dart';
 import 'campaign_headline.dart';
+import 'campaign_title.dart';
 import 'overview_status_strip.dart';
 import 'overview_controller.dart';
 import 'read_components.dart';
@@ -20,19 +21,22 @@ class OverviewDashboard extends StatelessWidget {
     required this.openCampaign,
     required this.openItem,
     required this.changeController,
+    this.checkSignIn,
   });
 
   final OverviewController controller;
-  final ValueChanged<String> openWork;
+  final void Function(String category, {int? campaignId}) openWork;
   final ValueChanged<int> openCampaign;
   final ValueChanged<int> openItem;
   final VoidCallback changeController;
+  final VoidCallback? checkSignIn;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: controller,
     builder: (context, _) {
       final observation = controller.observation;
+      final notice = controller.version.notice;
       final lastRead = controller.lastRead;
       final wait = controller.retryIn();
       final limited = wait > Duration.zero;
@@ -65,6 +69,15 @@ class OverviewDashboard extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
               children: [
                 if (observation != null && lastRead != null) ...[
+                  if (notice != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: ReadNotice(
+                        icon: Icons.info_outline,
+                        title: notice.title,
+                        message: notice.message,
+                      ),
+                    ),
                   ReadAgeClock(
                     time: lastRead,
                     observedAt: observation.generatedAt,
@@ -138,27 +151,7 @@ class OverviewDashboard extends StatelessWidget {
                     if (controller.discovery == CampaignDiscovery.unavailable)
                       const Text('Campaign progress unavailable'),
                   ],
-                  _SectionHeading(
-                    'Work',
-                    action: TextButton(
-                      key: const ValueKey('tile-total'),
-                      onPressed: () => openWork('all'),
-                      style: TextButton.styleFrom(
-                        foregroundColor: Theme.of(context).colorScheme.primary,
-                        minimumSize: const Size(48, 48),
-                      ),
-                      child: Text('View all ${observation.counts['total']}'),
-                    ),
-                  ),
-                  _CountGrid(
-                    categories: [
-                      'active', 'queued', 'split', 'waiting', 'finished',
-                      if (observation.counts['unknown']! > 0) 'unknown',
-                    ],
-                    counts: observation.counts,
-                    openWork: openWork,
-                    maxColumns: 3,
-                  ),
+                  ..._workSection(context),
                 ] else ...[
                   if (rateMessage != null && controller.status != OverviewStatus.signInRequired)
                     Padding(
@@ -179,11 +172,20 @@ class OverviewDashboard extends StatelessWidget {
                         icon: Icons.lock_outline,
                         title: 'Sign-in required',
                         message:
-                            'This factory requires sign-in. The Android preview does not support sign-in yet.',
-                        action: 'Change controller',
-                        onAction: changeController,
+                            'Check the factory address to sign in with GitHub.',
+                        action: checkSignIn == null ? 'Factories' : 'Check sign-in',
+                        onAction: checkSignIn ?? changeController,
                         primaryAction: true,
                       ),
+                      OverviewStatus.unavailable when notice != null && !limited =>
+                        ReadNotice(
+                          icon: Icons.info_outline,
+                          title: notice.title,
+                          message: notice.message,
+                          action: 'Retry',
+                          onAction: canRefresh ? refresh : null,
+                          primaryAction: true,
+                        ),
                       _ => ReadNotice(
                         icon: Icons.cloud_off_outlined,
                         title: 'Overview unavailable',
@@ -203,6 +205,70 @@ class OverviewDashboard extends StatelessWidget {
       );
     },
   );
+
+  List<Widget> _workSection(BuildContext context) {
+    final counts = controller.workCounts;
+    final campaign = controller.workCampaign;
+    final allTime = controller.allTime;
+    final selected = allTime ? null : campaign;
+    void open(String category) => openWork(category, campaignId: selected?.id);
+
+    return [
+      _SectionHeading(
+        selected == null ? 'Work' : 'Work · ${CampaignTitle(selected.selector).name}',
+        action: counts == null
+            ? null
+            : TextButton(
+                key: const ValueKey('tile-total'),
+                onPressed: () => open('all'),
+                style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(context).colorScheme.primary,
+                  minimumSize: const Size(48, 48),
+                ),
+                child: Text('View all ${counts['total']}'),
+              ),
+      ),
+      switch (controller.workScope) {
+        OverviewWorkScope.loading => const Text('Checking campaign scope…'),
+        OverviewWorkScope.noCampaign => const Text('All time · No active campaign'),
+        OverviewWorkScope.multiple => const Text('All time · Multiple active campaigns'),
+        OverviewWorkScope.unknown => allTime
+            ? const Text('All time · Campaign scope unknown')
+            : Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton(
+                  onPressed: () => controller.selectAllTime(true),
+                  child: const Text('Show all time'),
+                ),
+              ),
+        OverviewWorkScope.campaign => Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            for (final (label, value) in [('This campaign', false), ('All time', true)])
+              ChoiceChip(
+                label: Text(label),
+                selected: allTime == value,
+                onSelected: (_) => controller.selectAllTime(value),
+              ),
+          ],
+        ),
+      },
+      const SizedBox(height: 8),
+      if (counts != null)
+        _CountGrid(
+          categories: [
+            'active', 'queued', 'split', 'waiting', 'deferred', 'finished',
+            if (counts['unknown']! > 0) 'unknown',
+          ],
+          counts: counts,
+          openWork: open,
+          maxColumns: 3,
+        )
+      else if (controller.workScope != OverviewWorkScope.loading)
+        const Text('Campaign work counts unknown'),
+    ];
+  }
 }
 
 class _SectionHeading extends StatelessWidget {

@@ -29,6 +29,26 @@ pytestmark = pytest.mark.invariant
 
 
 @pytest.mark.asyncio
+async def test_design_followup_destination_upgrade_preserves_existing_uncertain_rows():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql(
+                "CREATE TABLE campaign_design_findings (id INTEGER PRIMARY KEY, publication VARCHAR NOT NULL)"
+            )
+            await conn.exec_driver_sql("INSERT INTO campaign_design_findings VALUES (1, 'uncertain')")
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+                result = await conn.exec_driver_sql(
+                    "SELECT publication, publication_destination FROM campaign_design_findings WHERE id = 1"
+                )
+                assert result.one() == ("uncertain", None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_hot_lookup_indexes_upgrade_and_are_idempotent():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     observed = datetime(2026, 11, 30, 12)
@@ -192,6 +212,40 @@ async def test_handoff_deadline_migration_preserves_existing_pending_handoff():
             assert (await conn.execute(text(
                 "SELECT handoff_state, handoff_expires_at FROM github_work_items WHERE issue_number=7"
             ))).one() == ("pending", None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recovery_escalation_timestamp_migration_keeps_legacy_items():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.commit()
+            async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+                preset = AgentTeamPreset(name="Existing team")
+                session.add(preset)
+                await session.flush()
+                scope = TeamGithubScope(
+                    preset_id=preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/r",
+                )
+                session.add(scope)
+                await session.flush()
+                session.add(GithubWorkItem(
+                    scope_id=scope.id, issue_number=7, issue_title="Existing escalation",
+                    issue_url="url", github_updated_at=datetime.utcnow(),
+                    dispatch_status="escalated", escalation_reason="plan_blocked",
+                ))
+                await session.commit()
+            await conn.execute(text("ALTER TABLE github_work_items DROP COLUMN recovery_escalated_at"))
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text(
+                "SELECT dispatch_status, escalation_reason, recovery_escalated_at "
+                "FROM github_work_items WHERE issue_number=7"
+            ))).one() == ("escalated", "plan_blocked", None)
     finally:
         await engine.dispose()
 
@@ -1312,7 +1366,7 @@ async def test_legacy_scope_defaults_preserve_custom_settings_on_repeat_migratio
 
 
 @pytest.mark.asyncio
-async def test_review_cause_migration_preserves_legacy_verdicts_and_snapshots_on_repeat():
+async def test_review_migration_preserves_legacy_verdicts_kinds_and_snapshots_on_repeat():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
@@ -1325,15 +1379,22 @@ async def test_review_cause_migration_preserves_legacy_verdicts_and_snapshots_on
                 await conn.execute(text(f"INSERT INTO {table} VALUES (1, 7, 'changes_required')"))
             await _run_sqlite_compat_migrations(conn)
             assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == (None,)
+            kinds = text("SELECT review_kind FROM github_head_reviews ORDER BY id")
+            assert (await conn.execute(kinds)).scalars().all() == ["general"]
+            await conn.execute(text(
+                "INSERT INTO github_head_reviews (id, work_item_id, verdict, review_kind) VALUES (2, 8, 'accepted', 'security')"
+            ))
+            await conn.execute(text("INSERT INTO github_head_reviews (id, work_item_id, verdict) VALUES (3, 9, 'accepted')"))
             await conn.execute(text("UPDATE team_github_scopes SET review_causes='[\"Test gap\"]'"))
             for table in tables:
-                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table} WHERE id=1")
                 assert (await conn.execute(query)).one() == ("changes_required", None, None, None, None)
                 await conn.execute(text(f"UPDATE {table} SET cause='Test gap', cause_options='[\"Test gap\"]'"))
             await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(kinds)).scalars().all() == ["general", "security", "general"]
             assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == ('["Test gap"]',)
             for table in tables:
-                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table} WHERE id=1")
                 assert (await conn.execute(query)).one() == ("changes_required", "Test gap", '["Test gap"]', None, None)
     finally:
         await engine.dispose()
@@ -2260,14 +2321,18 @@ async def test_supervisor_binding_version_column_migrates_existing_teams_and_rep
             await conn.run_sync(Base.metadata.create_all)
             await conn.execute(text("ALTER TABLE agent_team_presets DROP COLUMN supervisor_binding_version"))
             await conn.execute(text("ALTER TABLE agent_team_presets DROP COLUMN supervisor_last_run_id"))
+            await conn.execute(text("ALTER TABLE agent_team_presets DROP COLUMN supervisor_checkin_via"))
             await conn.execute(text("INSERT INTO agent_team_presets (name, description, created_at, updated_at, autonomy_enabled) "
                                     "VALUES ('Existing', 'Keep this team.', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)"))
             for _ in range(2):
                 await _run_sqlite_compat_migrations(conn)
                 columns = {row[1] for row in (await conn.execute(text("PRAGMA table_info(agent_team_presets)"))).all()}
                 assert "supervisor_binding_version" in columns
-                row = (await conn.execute(text("SELECT description, supervisor_binding_version, supervisor_last_run_id FROM agent_team_presets"))).one()
-                assert tuple(row) == ("Keep this team.", 0, None)
+                row = (await conn.execute(text(
+                    "SELECT description, supervisor_binding_version, supervisor_last_run_id, "
+                    "supervisor_checkin_via FROM agent_team_presets"
+                ))).one()
+                assert tuple(row) == ("Keep this team.", 0, None, "token")
             info = {row[1]: row for row in (await conn.execute(text("PRAGMA table_info(agent_team_presets)"))).all()}
             assert info["supervisor_binding_version"][3] == 1 and info["supervisor_binding_version"][4] == "0"  # NOT NULL, DEFAULT 0
             await conn.execute(text("UPDATE agent_team_presets SET supervisor_binding_version = 4"))
@@ -2428,5 +2493,147 @@ async def test_users_and_directors_schema_on_a_pre_step_one_database():
                 await conn.execute(text("""INSERT INTO factory_users
                     (display_name, role, is_bootstrap, created_at)
                     VALUES ('Invalid fixture', 'owner', 0, CURRENT_TIMESTAMP)"""))
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_owner_column_is_nullable_indexed_and_preserves_old_rows():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql(
+                "CREATE TABLE mail_external_actors (id INTEGER PRIMARY KEY, actor_key VARCHAR, "
+                "display_name VARCHAR, kind VARCHAR, token_hash VARCHAR, created_at DATETIME)"
+            )
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.exec_driver_sql(
+                "INSERT INTO mail_external_actors (actor_key, display_name, kind, token_hash, created_at) "
+                "VALUES ('legacy', 'Legacy', 'external_tool', 'synthetic-digest', CURRENT_TIMESTAMP)"
+            )
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.exec_driver_sql("SELECT owner_user_id FROM mail_external_actors")).one() == (None,)
+            indexes = (await conn.exec_driver_sql("PRAGMA index_list(mail_external_actors)")).all()
+            assert any(row[1] == "ix_mail_external_actors_owner_user_id" for row in indexes)
+            foreign_keys = (await conn.exec_driver_sql("PRAGMA foreign_key_list(mail_external_actors)")).all()
+            assert any(row[2:5] == ("factory_users", "owner_user_id", "id") and row[6] == "SET NULL"
+                       for row in foreign_keys)
+    finally:
+        await engine.dispose()
+
+
+async def seed_supervisor_owner_upgrade(conn, one_user):
+    from app.models.database import TeamDirector
+
+    await conn.run_sync(Base.metadata.create_all)
+    await conn.execute(FactoryUser.__table__.insert(), [
+        {"id": 1, "display_name": "Sole Director", "role": "admin", "is_bootstrap": True,
+         "removed_at": None},
+        {"id": 2, "display_name": "Other Director", "role": "member", "is_bootstrap": False,
+         "removed_at": datetime(2026, 12, 12) if one_user else None},
+    ])
+    actor_rows = [
+        (1, "shared", False, None, None), (2, "ambiguous", False, None, None),
+        (3, "historical", True, None, None), (4, "browser", True, 1, 0),
+        (5, "unused", False, None, None), (6, "uncovered-team", False, None, None),
+        (7, "partly-uncovered", False, None, None),
+    ]
+    await conn.execute(MailExternalActor.__table__.insert(), [
+        {"id": actor_id, "actor_key": key, "display_name": key, "token_hash": "synthetic-digest",
+         "was_bound_as_supervisor": historical, "browser_user_id": browser_user, "browser_admission": admission}
+        for actor_id, key, historical, browser_user, admission in actor_rows
+    ])
+    await conn.execute(AgentTeamPreset.__table__.insert(), [
+        {"id": team_id, "name": f"Fixture team {team_id}", "supervisor_actor_id": actor_id}
+        for team_id, actor_id in enumerate((1, 1, 2, 2, 6, 7, 7), 1)
+    ])
+    await conn.execute(TeamDirector.__table__.insert(), [
+        {"preset_id": team_id, "user_id": user_id}
+        for team_id, user_id in ((1, 1), (2, 1), (3, 1), (4, 2), (6, 1))
+    ])
+    await conn.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_user", [True, False])
+async def test_upgrade_assigns_only_unambiguous_supervisor_owners_and_runs_once(one_user):
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await seed_supervisor_owner_upgrade(conn, one_user)
+            await _run_sqlite_compat_migrations(conn)
+            owners = (await conn.execute(select(MailExternalActor.owner_user_id).order_by(MailExternalActor.id))).scalars().all()
+            expected = [1, 1, 1, None, None, 1, 1] if one_user else [1, None, None, None, None, None, None]
+            assert owners == expected
+
+            await conn.execute(MailExternalActor.__table__.update().where(MailExternalActor.id == 1)
+                               .values(owner_user_id=None))
+            await conn.commit()
+            await _run_sqlite_compat_migrations(conn)
+            assert await conn.scalar(select(MailExternalActor.owner_user_id).where(MailExternalActor.id == 1)) is None
+            assert await conn.scalar(text("SELECT count(*) FROM deck_compat_migrations "
+                                          "WHERE name = 'v46_supervisor_owner_assignment'")) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="A bound team without a Director prevents ownership assignment.")
+async def test_upgrade_every_team_has_a_director_guard_removal(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import Select
+
+    from app.services.supervisor_ownership import assign_owners_on_upgrade
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await seed_supervisor_owner_upgrade(conn, one_user=False)
+            captured = []
+            original_having = Select.having
+
+            def without_every_team_predicate(statement, same_director, _every_team_has_director):
+                candidate = original_having(statement, same_director)
+                captured.append(candidate)
+                return candidate
+
+            monkeypatch.setattr(Select, "having", without_every_team_predicate)
+            # Run the real candidate read against the fixtures. Substitute every write in the migration.
+            result = SimpleNamespace(first=lambda: ("v46_supervisor_owner_assignment",), rowcount=0)
+            inert_conn = SimpleNamespace(dialect=conn.dialect, scalars=conn.scalars, execute=AsyncMock(return_value=result))
+            await assign_owners_on_upgrade(inert_conn)
+            if len(captured) != 1:
+                pytest.fail("The fixture did not reach the migration eligibility query.")
+            eligible = (await conn.execute(captured[0])).scalars().all()
+            if 1 not in eligible:
+                pytest.fail("The fixture did not retain the eligible Supervisor.")
+            assert 7 not in eligible
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_writer_reservations_arrive_with_their_live_writer_index():
+    """#2374: a database from before S5a-2 gains the reservation table and its one-live-writer index at startup."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("DROP TABLE supervisor_writer_reservations"))
+            for _ in range(2):  # startup: create missing tables, then the compat migrations; twice is a no-op
+                await conn.run_sync(Base.metadata.create_all)
+                await _run_sqlite_compat_migrations(conn)
+            ddl = await conn.scalar(text("SELECT sql FROM sqlite_master WHERE name='uix_supervisor_writer_live'"))
+            assert "UNIQUE" in ddl and "WHERE released_at IS NULL" in ddl
+            row = ("INSERT INTO supervisor_writer_reservations (supervisor_session_id, holder_kind, holder_ref, "
+                   "acquired_at, heartbeat_at, released_at) VALUES (7, 'terminal', :ref, CURRENT_TIMESTAMP, "
+                   "CURRENT_TIMESTAMP, :released)")
+            await conn.execute(text(row), {"ref": "old", "released": datetime(2026, 12, 16)})
+            await conn.execute(text(row), {"ref": "live", "released": None})
+            with pytest.raises(IntegrityError):
+                await conn.execute(text(row), {"ref": "second-live", "released": None})
     finally:
         await engine.dispose()

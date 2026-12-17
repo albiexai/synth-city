@@ -8,7 +8,9 @@ import pytest
 from sqlalchemy import select, update
 
 from app.database import Base
-from app.models.database import AgentTeamPreset, AgentTeamSlot, Campaign, FactoryContextKey, GithubWorkItem, TeamGithubScope
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, Campaign, FactoryContextKey, GithubWorkItem, GithubWorkspace, TeamGithubScope,
+)
 from app.models import factory_schemas as wire
 from app.services import factory_projection_service as projection
 from app.services import shared_read_cache as cache_module
@@ -16,6 +18,7 @@ from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_audit_service import context_key_for
 from app.services.github_dispatch_priority import dispatch_order_key
 from app.services.github_plan_refusal_service import record_plan_refusal
+from app.services.initial_path_wait import InitialPathReason
 
 NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
 PRIVATE = "synthetic-private-forbidden"
@@ -78,25 +81,34 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
         db.add_all([campaign, scope])
         await db.flush()
         scope_id, campaign_id = scope.id, campaign.id
+        builder = AgentTeamSlot(preset_id=team_id, display_name="Data builder", provider="codex-cli",
+                                repo_id="acme/tool", repo_name="Tool", repo_path="/fake/tool",
+                                area_labels=["lane:data"])
+        db.add(builder)
+        await db.flush()
+        builder_id = builder.id
         db.add_all([
             GithubWorkItem(scope_id=scope_id, issue_number=number, issue_title=f"Work {number}",
                            issue_url=f"https://github.com/acme/tool/issues/{number}", github_updated_at=now,
-                           dispatch_status=status)
-            for number, status in enumerate(["merged", "completed", "pending", *(["cancelled"] * 10)], 901)
+                           dispatch_status=status, owner_slot_id=builder_id if number == 903 else None)
+            for number, status in enumerate(["merged", "completed", "dispatched", *(["cancelled"] * 10)], 901)
         ])
         # Another team can watch the same GitHub repository and issue.
         foreign = TeamGithubScope(preset_id=factory_store.ids.teams[1], repo_owner="acme", repo_name="tool",
                                   repo_path="/fake/foreign-tool")
         db.add(foreign)
         await db.flush()
-        db.add(GithubWorkItem(scope_id=foreign.id, issue_number=903, issue_title="Other team",
-                              issue_url="https://github.com/acme/tool/issues/903", github_updated_at=now,
-                              dispatch_status="pending"))
+        db.add_all([
+            GithubWorkItem(scope_id=foreign.id, issue_number=number, issue_title="Other team",
+                           issue_url=f"https://github.com/acme/tool/issues/{number}", github_updated_at=now,
+                           dispatch_status="pending")
+            for number in (903, 9054)
+        ])
         await db.commit()
     params = {"campaign_id": campaign_id, "limit": 1}
     page = await get_ok(factory_client, "work-items", **params)
     assert page["total"] == page["counts"]["total"] == 3
-    assert page["campaign"] == {"id": campaign_id, "selector": selector, "in_scope": 3, "done": 2}
+    assert page["campaign"] == {"id": campaign_id, "selector": selector, "in_scope": 3, "done": 2, "not_started": []}
     assert page["items"][0]["team"]["id"] == team_id
     assert (label if selector.startswith("label:") else milestone).await_count == 1
     rest = await get_ok(factory_client, "work-items", campaign_id=campaign_id, cursor=page["next_cursor"])
@@ -115,15 +127,57 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
         response = await factory_client.get("/api/v1/factory/work-items", params=filters)
         assert response.status_code == status and response.json()["detail"]["code"] == code
 
-    issues.append({"number": 9050, "title": "Not tracked", "state": "open", "labels": []})
+    for number, labels, state in [
+        (9050, [], "open"),
+        (9051, ["albiex-synth-city-design"], "open"),
+        (9052, ["albiex-synth-city-ready", "lane:data"], "open"),
+        (9053, ["albiex-synth-city-ready"], "open"),
+        (9054, ["albiex-synth-city-ready"], "open"),
+        (9055, [], "closed"),
+    ]:
+        issues.append({"number": number, "title": f"Not tracked {number}", "state": state,
+                       "labels": [{"name": label} for label in labels]})
+    scope_params = {"campaign_id": campaign_id, "team_id": team_id, "scope_id": scope_id}
+    issue_read = label if selector.startswith("label:") else milestone
+    reads_before = issue_read.await_count
+    cold = await get_ok(factory_client, "work-items", **scope_params)
+    assert issue_read.await_count == reads_before + 1
+    assert cold["total"] == 3 and cold["campaign"]["in_scope"] == 8
+    rows = cold["campaign"]["not_started"]
+    assert {row["issue_number"]: row["reason"] for row in rows} == {
+        9050: "dispatch_label_missing",
+        9051: "design_label",
+        9052: "waiting_for_builder",
+        9053: "ready",
+        9054: "scope_filtered",
+    }
+    assert rows[2] == {
+        "issue_number": 9052, "title": "Not tracked 9052", "repository": {"owner": "Acme", "name": "Tool"},
+        "labels": ["albiex-synth-city-ready", "lane:data"], "reason": "waiting_for_builder", "lanes": ["lane:data"],
+    }
     async with factory_store.maker() as db:
         await observed.refresh_scope(db, await db.get(TeamGithubScope, scope_id), projection.github_client)
         summary = await observed.summary(db, team_id)
-        assert summary.done_count == 2 and summary.not_started_count == 1
+        assert summary.done_count == 2 and summary.not_started_count == 5
+    reads_before = issue_read.await_count
     expire_shared_reads()
-    warm = await get_ok(factory_client, "work-items", campaign_id=campaign_id, team_id=team_id, scope_id=scope_id)
-    assert warm["total"] == 3 and warm["campaign"]["in_scope"] == 4
+    warm = await get_ok(factory_client, "work-items", **scope_params)
+    assert warm["total"] == 3 and warm["campaign"]["in_scope"] == 8
     assert warm["campaign"]["done"] == summary.done_count
+    assert warm["campaign"]["not_started"] == rows
+    active = await get_ok(factory_client, "work-items", **scope_params, category="open")
+    assert active["total"] == 1 and active["campaign"]["not_started"] == rows
+    issue_only = await get_ok(factory_client, "work-items", **scope_params, issue_number=9052)
+    assert issue_only["total"] == 0 and issue_only["campaign"]["not_started"] == [rows[2]]
+    for filters in [{"category": "finished"}, {"owner_slot_id": builder_id}, {"provider": "codex-cli"}]:
+        hidden = await get_ok(factory_client, "work-items", **scope_params, **filters)
+        assert "not_started" not in hidden["campaign"]
+    async with factory_store.maker() as db:
+        with pytest.raises(projection.FactoryReadError) as forbidden:
+            await projection.work_list(db, wire.WorkFilters(campaign_id=campaign_id), 50, None,
+                                       frozenset({factory_store.ids.teams[1]}))
+        assert forbidden.value.status == 404
+    assert issue_read.await_count == reads_before
     async with factory_store.maker() as db:
         await db.execute(update(FactoryContextKey).where(FactoryContextKey.context_key == key).values(retired_at=now))
         await db.commit()
@@ -158,6 +212,146 @@ async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_c
     expire_shared_reads()
     cleared = (await get_ok(factory_client, f"work-items/{item_id}"))["work_item"]["item"]
     assert cleared["required_ci_unreadable"] is None and cleared["checks_unavailable_since"] is None
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("status", "note", "actor", "code", "summary"), [
+    ("verifying", "PR #42 is draft. The owner must mark it ready.", "owner", "pr_draft",
+     "The pull request is a draft. The owner must mark it ready."),
+    ("verifying", f"Required GitHub checks blocked: {PRIVATE}: missing", "unknown", "required_check_missing",
+     "One or more configured required checks are missing on the candidate commit."),
+    ("verifying", f"GitHub checks inconclusive: {PRIVATE} (cancelled). Required CI remains blocked.", "unknown",
+     "required_checks_inconclusive", "A required check was inconclusive and still needs a successful result."),
+    ("verifying", f"GitHub checks are unavailable; will poll again: {PRIVATE}", "unknown", "required_ci_unreadable",
+     "Required GitHub check evidence could not be read."),
+    ("verifying", "Required CI observation was deferred. The controller will check again.", "unknown",
+     "ci_observation_deferred", "The required check observation could not be completed. The controller will check again."),
+    ("ready_for_review", f"PR #42 is held for independent review. Hold label: {PRIVATE}.", "human",
+     "independent_review_hold", "The pull request is held for independent review."),
+    ("ready_for_review", f"initial_paths_inconclusive: {PRIVATE}", "controller", "initial_paths_inconclusive",
+     "The path comparison is inconclusive. The controller will recheck. "
+     "If it persists, the Leader should ask the Supervisor to investigate."),
+    *(("ready_for_review", reason.note, reason.actor, reason.code, reason.summary) for reason in InitialPathReason),
+    ("ready_for_review", "PR #42 is ready for review.", "unknown", "auto_merge_pending",
+     "Waiting for the controller to evaluate automatic merge."),
+    ("ready_for_review", f"Transient merge failure: {PRIVATE}", "unknown", "auto_merge_retry_pending",
+     "The last automatic merge attempt failed temporarily. The controller will try again."),
+    ("ready_for_review", f"Auto-merge retry budget exhausted after transient merge failure: {PRIVATE}", "human",
+     "auto_merge_retries_exhausted", "Automatic merge exhausted its retries. A human must review the merge failure."),
+    ("verifying", PRIVATE, "unknown", "no_head_recorded", "No verification head is recorded yet."),
+])
+async def test_work_projects_safe_verification_and_merge_waits(
+    factory_client, factory_store, status, note, actor, code, summary,
+):
+    item_id = factory_store.ids.by_status["verifying"]
+    async with factory_store.maker() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        item.pr_number = 42
+        item.dispatch_status = status
+        item.status_note = note
+        scope_id, issue_number = item.scope_id, item.issue_number
+        scope = await db.get(TeamGithubScope, scope_id)
+        scope.merge_policy = "auto"
+        await db.commit()
+
+    detail = await get_ok(factory_client, f"work-items/{item_id}")
+    expected = {"actor": actor, "reason_code": code, "summary": summary}
+    listing = await get_ok(factory_client, "work-items", scope_id=scope_id, issue_number=issue_number)
+    row = next(row for row in listing["items"] if row["item"]["id"] == item_id)
+    for shown in (detail["work_item"]["waiting"], row["waiting"]):
+        assert {key: value for key, value in shown.items() if key != "name"} == expected
+        assert (shown["name"] is not None) == (actor == "owner")  # #2140: only an owner action is named here
+    assert PRIVATE not in json.dumps(detail) and PRIVATE not in json.dumps(listing)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("current_head", [True, False])
+async def test_work_uses_an_inconclusive_registration_note_only_for_the_current_head(
+    factory_client, factory_store, current_head,
+):
+    item_id = factory_store.ids.by_status["verifying"]
+    async with factory_store.maker() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        item.pr_number = 42
+        item.verification_head_sha = "a" * 40
+        item.status_note = "GitHub checks are still running."
+        item.initial_paths_readiness = {
+            "head": item.verification_head_sha if current_head else "b" * 40,
+            "note": InitialPathReason.INITIAL_PATHS_PR_CHANGED.note,
+            "comparison": None,
+        }
+        await db.commit()
+    waiting = (await get_ok(factory_client, f"work-items/{item_id}"))["work_item"]["waiting"]
+    if current_head:
+        assert waiting == {"actor": "controller", "reason_code": "initial_paths_pr_changed", "name": None,
+                           "summary": "The PR changed during the comparison. The controller will recheck on its next poll."}
+    else:
+        assert waiting["reason_code"] != "initial_paths_pr_changed"
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("pool", "pending_reason", "workspace_reason", "paused", "expected"), [
+    (("disabled", "disabled"), "queued_no_workspace", "no_free_workspace", False, (2, 0)),
+    (("leased", "leased"), "queued_no_workspace", "no_free_workspace", False, (0, 2)),
+    (("disabled_leased",), "queued_no_workspace", "no_free_workspace", False, (0, 1)),
+    (("disabled", "leased", "leased"), "queued_no_workspace", None, False, (1, 2)),
+    (("disabled", "leased", "free"), "queued_no_workspace", "no_free_workspace", False, None),
+    (("disabled", "leased"), "queued_slot_busy", "no_free_workspace", False, None),
+    (("disabled", "leased"), "queued_no_workspace", "workspace_missing", False, None),
+    (("disabled", "leased"), "queued_no_workspace", "no_free_workspace", True, None),
+    ((), "queued_no_workspace", "no_free_workspace", False, None),
+])
+async def test_work_projects_scope_workspace_wait_in_list_and_detail(
+    factory_client, factory_store, pool, pending_reason, workspace_reason, paused, expected,
+):
+    item_id = factory_store.ids.by_status["pending"]
+    async with factory_store.maker() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        item.pending_reason = pending_reason
+        item.workspace_wait_reason = workspace_reason
+        scope_id, issue_number = item.scope_id, item.issue_number
+        scope = await db.get(TeamGithubScope, scope_id)
+        team = await db.get(AgentTeamPreset, scope.preset_id)
+        team.dispatch_paused = paused
+        for index, state in enumerate(pool):
+            lease = None
+            if state in {"leased", "disabled_leased"}:
+                holder = GithubWorkItem(
+                    scope_id=scope_id, issue_number=1000 + index, issue_title="Workspace holder",
+                    issue_url="https://example.test/holder", github_updated_at=datetime.utcnow(),
+                    dispatch_status="dispatched",
+                )
+                db.add(holder)
+                await db.flush()
+                lease = holder.id
+            db.add(GithubWorkspace(
+                scope_id=scope_id, path=f"/private/{PRIVATE}-{index}",
+                enabled=state not in {"disabled", "disabled_leased"}, leased_item_id=lease,
+                lease_token=PRIVATE if lease else None,
+            ))
+        foreign_scope = next(value for value in factory_store.ids.scopes if value != scope_id)
+        db.add_all([
+            GithubWorkspace(scope_id=foreign_scope, path=f"/private/{PRIVATE}-other"),
+            GithubWorkspace(scope_id=scope_id, path=f"/private/{PRIVATE}-primary", kind="primary"),
+            GithubWorkspace(scope_id=scope_id, path=f"/private/{PRIVATE}-manual", dispatchable=False),
+        ])
+        await db.commit()
+
+    if expected is None:
+        waiting = {"actor": "unknown", "reason_code": "work_queued", "summary": "Waiting for dispatch.", "name": None}
+    else:
+        disabled, leased = expected
+        waiting = {
+            "actor": "unknown",
+            "reason_code": "queued_no_workspace",
+            "summary": f"No dispatch workspace is available. The pool has {disabled} disabled and {leased} leased.",
+            "name": None,
+        }
+    detail = await get_ok(factory_client, f"work-items/{item_id}")
+    listing = await get_ok(factory_client, "work-items", scope_id=scope_id, issue_number=issue_number)
+    assert detail["work_item"]["waiting"] == waiting
+    assert [row["waiting"] for row in listing["items"]] == [waiting]
+    assert PRIVATE not in json.dumps(detail) and PRIVATE not in json.dumps(listing)
 
 
 @pytest.mark.invariant
@@ -677,9 +871,10 @@ async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_clie
         assert len(response["items"]) == limit
         measured.append(len(factory_store.statements))
     # Only the hundred-row fixture page has pending items with owner queues (one read) and cancelled items,
-    # whose deferral is read in one query (#1937). Neither read grows with the number of rows.
-    assert measured[1] == measured[0] + 2
-    assert measured[1] <= 14
+    # whose deferral is read in one query (#1937). Neither read grows with the number of rows. A page with verifying
+    # items also reads their check watches and head reviews in one query each (#2140).
+    assert measured[1] == measured[0] + 4
+    assert measured[1] <= 16
     record_property("query_counts_one_hundred", measured)
 
 

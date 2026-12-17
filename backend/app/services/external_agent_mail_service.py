@@ -13,7 +13,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.database import FactoryUser, MailExternalActor, MailMessage, MailTeamMember, UserSession
+from app.models.database import (
+    FactoryUser, GithubWorkItem, MailExternalActor, MailMessage, MailReceipt, MailTeamMember, TeamGithubScope, UserSession,
+)
 from app.models.schemas import (
     ExternalAgentMailContextRequest,
     ExternalAgentMailDeliveryRecipient,
@@ -28,10 +30,11 @@ from app.models.schemas import (
     MailThreadResponse,
     TeamListResponse,
 )
-from app.services import decision_wait_service as decision_waits
+from app.services import access_revocation, decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service
 from app.services.sqlite_busy_retry import retry_when_busy
+from app.services.supervisor_ownership import lock_owned_actor, teams_acting
 from app.services.team_directors_service import (
     BROWSER_ACTOR_CAPACITY_RETIREMENT,
     BROWSER_ACTOR_LIVE_LIMIT,
@@ -57,6 +60,14 @@ class ExternalAgentMailCredentialError(ValueError):
     def __init__(self, code: str, status_code: int) -> None:
         super().__init__(code)
         self.status_code = status_code
+
+
+class ExternalThreadUnavailable(PermissionError):
+    """The actor cannot access the requested thread."""
+
+
+class ExternalThreadMissing(ValueError):
+    """The requested thread does not exist."""
 
 
 class ExternalAgentMailRateLimitError(ValueError):
@@ -105,6 +116,19 @@ class ExternalAgentMailService:
 
     async def actor_id_for_key(self, db: AsyncSession, key: str) -> int | None:
         return await db.scalar(select(MailExternalActor.id).where(MailExternalActor.actor_key == key.strip()))
+
+    async def stage_owned_actor(self, db: AsyncSession, *, owner_user_id: int) -> MailExternalActor:
+        """Stage a managed actor in the caller's transaction without issuing a credential."""
+        actor = MailExternalActor(
+            actor_key=f"managed-supervisor-{secrets.token_hex(16)}",
+            display_name="Managed Supervisor",
+            kind="supervisor",
+            owner_user_id=owner_user_id,
+            token_hash=self._hash_token(secrets.token_urlsafe(32)),
+        )
+        db.add(actor)
+        await db.flush()
+        return actor
 
     async def create_actor(
         self, db: AsyncSession, request: MailExternalActorCreate,
@@ -276,6 +300,7 @@ class ExternalAgentMailService:
         # Allocation, revocation and the audit record commit together.
         try:
             response = await retry_when_busy(db, change, route="external_actor_credential")
+            access_revocation.recheck_after_commit(db)
             await db.commit()
         except Exception:
             await db.rollback()
@@ -436,6 +461,19 @@ class ExternalAgentMailService:
             payload=payload,
         )
 
+    async def _lookup_thread(
+        self, db: AsyncSession, actor: MailExternalActor, message_id: int,
+    ) -> MailThreadResponse:
+        # Distinguish lookup failures from errors during a send or a wait.
+        try:
+            return await self.thread(db, actor, message_id)
+        except PermissionError as exc:
+            raise ExternalThreadUnavailable(str(exc)) from exc
+        except ValueError as exc:
+            if str(exc) != f"Message {message_id} not found":
+                raise
+            raise ExternalThreadMissing(str(exc)) from exc
+
     async def reply_in_thread(
         self,
         db: AsyncSession,
@@ -444,13 +482,15 @@ class ExternalAgentMailService:
         request: ExternalAgentMailMessageRequest,
     ) -> ExternalAgentMailSendResponse:
         try:
-            await self.thread(db, actor, root_id)
+            await self._lookup_thread(db, actor, root_id)
         except (PermissionError, ValueError, OverflowError) as exc:
             if isinstance(exc, PermissionError) and not signin_enabled():
                 raise
             send_scope = await agent_mail_service.lock_actor_send_scope(db, actor.id)
             await db.rollback()
             if send_scope is not None:
+                if isinstance(exc, (ExternalThreadUnavailable, ExternalThreadMissing)):
+                    raise ExternalThreadUnavailable(send_scope.refusal_code) from None
                 raise ActorSendScopeError(send_scope.refusal_code) from None
             raise
         return await self.send_message(
@@ -477,7 +517,28 @@ class ExternalAgentMailService:
             await require_supervisor_thread(db, actor, thread.root)
         else:
             self._require_actor_owns_thread(thread, actor)
+            owned_teams = await teams_acting(db, actor.id)
+            if owned_teams is not None:
+                thread_teams = await self._thread_teams(db, thread.root)
+                if not thread_teams or not thread_teams <= owned_teams:
+                    raise PermissionError("supervisor_actor_not_bound")
         return thread
+
+    async def _thread_teams(self, db: AsyncSession, root) -> set[int | None]:
+        if root.audience_type in {"team_preset", "work_item"}:
+            target_id = agent_mail_service._positive_audience_integer(root.audience_id)
+            if root.audience_type == "team_preset":
+                return {target_id}
+            return {await db.scalar(select(TeamGithubScope.preset_id).join(
+                GithubWorkItem, GithubWorkItem.scope_id == TeamGithubScope.id,
+            ).where(GithubWorkItem.id == target_id))}
+        if root.recipient_member_id is not None:
+            return {await db.scalar(select(MailTeamMember.team_preset_id).where(
+                MailTeamMember.id == root.recipient_member_id,
+            ))}
+        return set(await db.scalars(select(MailTeamMember.team_preset_id).join(
+            MailReceipt, MailReceipt.member_id == MailTeamMember.id,
+        ).where(MailReceipt.message_id == root.id).distinct()))
 
     async def request_status(
         self,
@@ -485,7 +546,7 @@ class ExternalAgentMailService:
         actor: MailExternalActor,
         message_id: int,
     ) -> ExternalAgentMailRequestStatus:
-        thread = await self.thread(db, actor, message_id)
+        thread = await self._lookup_thread(db, actor, message_id)
         root = thread.root
         if root.kind not in {"context_request", "handoff"}:
             raise ValueError("Message is not a request")
@@ -513,6 +574,7 @@ class ExternalAgentMailService:
     ) -> ExternalAgentMailRequestStatus:
         timeout = max(0, min(timeout_seconds, EXTERNAL_WAIT_MAX_SECONDS))
         deadline = datetime.utcnow() + timedelta(seconds=timeout)
+        credential_digest = actor.token_hash
         status = await self.request_status(db, actor, message_id)
         while (
             status.request_status == "pending"
@@ -522,8 +584,10 @@ class ExternalAgentMailService:
         ):
             # Do not pin a DB transaction/connection while long-polling.
             await db.rollback()
-            db.expire_all()
             await asyncio.sleep(EXTERNAL_WAIT_POLL_SECONDS)
+            await db.refresh(actor)
+            if actor.revoked_at is not None or not hmac.compare_digest(actor.token_hash, credential_digest):
+                raise PermissionError("external_actor_credential_changed")
             status = await self.request_status(db, actor, message_id)
         return status
 
@@ -540,10 +604,16 @@ class ExternalAgentMailService:
             raise ValueError("External actors can only acknowledge requests they created")
         if root.kind not in {"context_request", "handoff"}:
             raise ValueError("Message is not a request")
-        if root.request_status == "answered":
-            root.request_status = "acknowledged"
-            await db.commit()
-        return await self.request_status(db, actor, message_id)
+        try:
+            if root.request_status == "answered":
+                await lock_owned_actor(db, actor.id)
+                await self.thread(db, actor, message_id)
+                root.request_status = "acknowledged"
+                await db.commit()
+            return await self.request_status(db, actor, message_id)
+        except PermissionError as exc:
+            # This legacy endpoint reports request permission errors as bad requests.
+            raise ValueError(str(exc)) from exc
 
     async def acknowledge_actor_request(
         self,
@@ -555,6 +625,7 @@ class ExternalAgentMailService:
         from app.services.agent_team_supervisor_service import is_supervisor_message
 
         # Apply the same actor access gate before any request state change.
+        await lock_owned_actor(db, actor.id)
         thread = await self.thread(db, actor, message_id)
         root = await db.get(MailMessage, thread.root.id)
         if root.kind not in {"context_request", "handoff"}:

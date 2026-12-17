@@ -91,11 +91,14 @@ def make_repo(root: Path, name: str) -> Path:
 
 def preset(s: Seeder, preset_id: int, name: str, description: str, *, autonomy: bool,
            leader_slot: int | None) -> None:
+    columns = {name for name, _, _ in s.columns("agent_team_presets")}
+    checkin = {"supervisor_checkin_via": "token"} if "supervisor_checkin_via" in columns else {}
     s.insert(
         "agent_team_presets", id=preset_id, name=name, description=description,
         created_by="e2e-seed", created_at=at(days=20), updated_at=at(days=1),
         autonomy_enabled=int(autonomy), dispatch_paused=0,
         leader_slot_id=leader_slot, supervisor_binding_version=0,
+        **checkin,
     )
 
 
@@ -677,6 +680,9 @@ def seed_native_settings(root: Path) -> None:
                     "id": "0d2a5dee-0fc6-4df8-9114-edc47cc705fa",
                     "type": "command",
                     "command": "printf 'Check generated docs\\n'",
+                }, {
+                    "type": "command",
+                    "command": "printf 'Review handwritten docs\\n'",
                 }],
             }],
         },

@@ -19,7 +19,6 @@ from app.services.github_app_auth_service import github_app_auth_service
 from app.services.github_dispatch_service import (
     DISPATCH_STATUSES,
     ESCALATION_REASONS,
-    PENDING_REASONS,
     github_dispatch_service,
 )
 from app.services.github_verification_service import github_verification_service
@@ -27,6 +26,21 @@ from app.services.github_verification_service import github_verification_service
 from tests.agent_teams.test_github_verification_service import _database as _test_database
 
 APP_ROOT = Path(__file__).resolve().parents[2] / "app"
+# The queue reasons that production writes to pending_reason. Only these tests read the set; the test of the written
+# literals below checks that production still writes every one.
+PENDING_REASONS = frozenset(
+    {
+        "dispatch_paused",
+        "queued_repo_cap",
+        "queued_low_memory",
+        "queued_slot_busy",
+        "queued_ambiguous_sessions",
+        "queued_no_workspace",
+        "queued_auth_mode_unresolved",
+        "no_eligible_owner",
+        "difficulty_above_tier",
+    }
+)
 EXPECTED_DISPATCH_STATUSES = frozenset(
     {
         "pending",

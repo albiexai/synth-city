@@ -1,5 +1,6 @@
 """Check the mounted read policy with synthetic credentials and isolated data."""
 
+import asyncio
 import re
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -14,7 +15,8 @@ from httpx import ASGITransport, AsyncClient, MockTransport
 from starlette.routing import Route
 
 from app import database
-from app.api.v1 import agent_mail, auth_github, factory, read_authority
+from app.api.v1 import agent_mail, agent_teams, auth_github, factory, read_authority
+from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.config import config_service
 from app.api.v1.mcp import oauth_service
 from app.api.v1.read_authority import API_DOCUMENTATION_PATHS, READ_AUTHORITY
@@ -22,17 +24,18 @@ from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, MailAgentSession, MailExternalActor,
-    MailMessage, MailTeamMember, SigninAttempt,
+    AgentTeamPreset, FactoryAuditEvent, FactoryUser, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession,
+    MailExternalActor, MailMessage, MailTeamMember, SigninAttempt, TeamDirector,
 )
 from app.services import agent_mail_install_service, github_device_signin, github_signin
 from app.services.agent_mail_service import agent_mail_service
 from app.services.backup_service import BackupService
+from app.services.bridge_terminal_tokens import ActorTicketPrincipal, MailTicketPrincipal, TerminalTokenStore
 from app.services.codex_config_service import CodexConfigService
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.github_client import GithubUserProfile, github_client
 from app.services.providers import launch_options
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.factory.test_factory_context_keys import add_team, record
 from tests.test_bridge_terminal_authority import discovered as discovered
@@ -44,7 +47,7 @@ from tests.users.test_single_user_probe import _record_external_effects
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import previewed_user as previewed_user
 from tests.users.test_user_sessions import signin_config as signin_config
-from tests.users.test_users_api import OPERATOR, refusal
+from tests.users.test_users_api import OPERATOR, refusal, seed_user
 from tests.users.test_users_api import user_store as user_store
 
 pytestmark = pytest.mark.invariant
@@ -218,6 +221,9 @@ def test_read_and_existing_authority_tables_do_not_overlap():
 
 @pytest_asyncio.fixture
 async def read_client(user_store, signin_config, monkeypatch):
+    from app.services.agent_bridge import terminal_access
+
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "deck")
     monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -242,6 +248,103 @@ async def mail_headers(user_store):
             team_preset_id=98,
         ))
     return {"X-Synth-City-Session-Token": token}
+
+
+@pytest.mark.asyncio
+async def test_user_history_requires_admin_and_does_not_initialize_bootstrap(
+    read_client, user_store, signin_config, mail_headers,
+):
+    path = f"{API}/users/history"
+    assert refusal(await read_client.get(path)) == (401, "signin_required")
+    assert refusal(await read_client.get(path, headers=mail_headers)) == (401, "signin_required")
+    assert refusal(await read_client.get(path, headers={"X-Synth-City-Supervisor-Session": "synthetic-ticket"})) == (
+        403, "supervisor_route_not_allowed",
+    )
+    _, _, member = await issue_session(user_store, "history-member")
+    _, _, admin = await issue_session(user_store, "history-admin", role="admin")
+    assert refusal(await read_client.get(path, headers=member)) == (403, "admin_required")
+    for headers in (admin, OPERATOR):
+        response = await read_client.get(path, headers=headers)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert response.json() == {"removed": [], "next_page": None, "bootstrap_claim": None}
+
+    signin_config.github_oauth_client_id = ""
+    assert refusal(await read_client.get(path)) == (401, "operator_token_required")
+    assert (await read_client.get(path, headers=OPERATOR)).status_code == 200
+    async with user_store() as db:
+        assert (await db.scalars(select(FactoryUser.id).where(FactoryUser.is_bootstrap.is_(True)))).all() == []
+        assert (await db.scalars(select(FactoryAuditEvent.id))).all() == []
+
+
+@pytest.mark.asyncio
+async def test_removed_user_history_bounds_pages_and_uses_only_current_unambiguous_audit(read_client, user_store):
+    admin_id, _, admin = await issue_session(user_store, "recorded-remover", role="admin")
+    removal = datetime(2026, 12, 4, 12)
+    async with user_store.begin() as db:
+        older = await seed_user(db, "older")
+        ambiguous = await seed_user(db, "ambiguous")
+        recorded = await seed_user(db, "recorded", role="admin")
+        active = await seed_user(db, "still-active")
+        older.removed_at = removal - timedelta(days=1)
+        ambiguous.removed_at = recorded.removed_at = removal
+        for user, when, source, credential, reference in [
+            (recorded, removal - timedelta(days=1), "user_management", "emergency_key", "shared-operator-credential"),
+            (recorded, removal + timedelta(seconds=1), "user_management", "session", f"user:{admin_id}"),
+            (recorded, removal + timedelta(seconds=2), "different_source", "emergency_key", "shared-operator-credential"),
+            (ambiguous, removal + timedelta(seconds=1), "user_management", "session", f"user:{admin_id}"),
+            (ambiguous, removal + timedelta(seconds=2), "user_management", "emergency_key", "shared-operator-credential"),
+        ]:
+            db.add(FactoryAuditEvent(
+                occurred_at=when, event_kind="policy_change", source=source, action_outcome="applied",
+                actor_kind="operator", actor_user_id=admin_id, actor_credential=credential, actor_reference=reference,
+                sanitized_reason=f"Removed user {user.id}.",
+            ))
+
+    path = f"{API}/users/history"
+    first = await read_client.get(path, params={"limit": 1}, headers=admin)
+    assert first.status_code == 200
+    row, = first.json()["removed"]
+    assert row == {"id": recorded.id, "github_login": "recorded", "display_name": "recorded", "role": "admin",
+                   "removed_at": "2026-12-04T12:00:00Z", "removed_by": "recorded-remover"}
+    cursor = first.json()["next_page"]
+    older_page = await read_client.get(path, params={
+        "limit": 2, "before_id": cursor["id"], "before_removed_at": cursor["removed_at"],
+    }, headers=admin)
+    assert older_page.status_code == 200 and older_page.json()["next_page"] is None
+    assert [(entry["id"], entry["removed_by"]) for entry in older_page.json()["removed"]] == [
+        (ambiguous.id, None), (older.id, None),
+    ]
+    assert refusal(await read_client.get(path, params={"before_id": recorded.id}, headers=admin)) == (
+        422, "invalid_history_cursor",
+    )
+    assert (await read_client.get(path, params={"limit": 101}, headers=admin)).status_code == 422
+    directory = (await read_client.get(f"{API}/users", headers=admin)).json()
+    assert {entry["id"] for entry in directory} == {admin_id, active.id}
+
+
+@pytest.mark.asyncio
+async def test_user_history_reports_real_removal_and_current_bootstrap_claim(read_client, user_store, signin_config):
+    signin_config.github_oauth_client_id = ""
+    async with user_store.begin() as db:
+        member = await seed_user(db, "remove-me")
+        await seed_user(db, "legacy-claim", "admin", bootstrap=True)
+    path = f"{API}/users/history"
+    claim_path = f"{API}/users/bootstrap/claim"
+    history = await read_client.get(path, headers=OPERATOR)
+    assert history.json()["bootstrap_claim"] == {
+        "github_login": "legacy-claim", "github_user_id": None, "claimed_at": None,
+    }
+    assert (await read_client.delete(f"{API}/users/{member.id}", headers=OPERATOR)).status_code == 204
+    assert (await read_client.delete(claim_path, headers=OPERATOR)).status_code == 204
+    unclaimed = (await read_client.get(path, headers=OPERATOR)).json()
+    assert unclaimed["bootstrap_claim"] is None
+    assert unclaimed["removed"][0]["removed_by"] == "Emergency key"
+    assert (await read_client.post(claim_path, headers=OPERATOR, json={"github_login": "new-claim"})).status_code == 200
+    current = (await read_client.get(path, headers=OPERATOR)).json()["bootstrap_claim"]
+    assert current["github_login"] == "new-claim"
+    async with user_store() as db:
+        event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.sanitized_reason.like("Claimed bootstrap user %.")))
+    assert datetime.fromisoformat(current["claimed_at"]) == event.occurred_at.replace(tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio
@@ -478,7 +581,8 @@ async def test_public_liveness_and_protected_reads(read_client, user_store, sign
         assert refusal(await read_client.get(path)) == (401, "signin_required")
         assert (await read_client.head(path)).status_code == 401
         assert (await read_client.get(path, headers=member)).status_code == 200
-    assert (await read_client.get("/health")).json()["status"] == "running"
+    # #2402: the public probe names no version with sign-in on; signed-in clients read it from /auth/me.
+    assert (await read_client.get("/health")).json() == {"status": "running"}
 
     def unexpected_database():
         pytest.fail("The documentation read gate opened a database without a session")
@@ -497,7 +601,7 @@ async def test_anonymous_read_401_everywhere_but_public(read_client):
     effects = []
     with _record_external_effects(effects):
         for (method, path), authority in READ_AUTHORITY.items():
-            if authority in {"user", "admin", "agent_or_user"}:
+            if authority in {"user", "admin", "admin_or_team_director", "agent_or_user"}:
                 response = await read_client.request(method, re.sub(r"\{[^}]+\}", "0", path))
                 assert response.status_code == 401, (method, path, response.status_code)
     assert effects == []
@@ -614,7 +718,9 @@ async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(
         await _assert_device_checks(read_client, user_store, monkeypatch)
         status = await read_client.get(f"{API}/auth/status")
         assert status.status_code == 200
-        assert status.json() == {"signin_enabled": True, "device_flow_enabled": True}
+        assert status.json() == {
+            "signin_enabled": True, "device_flow_enabled": True, "instance_id": status.json()["instance_id"],
+        }
     assert effects == []
 
 
@@ -672,6 +778,9 @@ async def test_readonly_ticket_needs_signin_when_on(bridge, purpose, read_client
     if purpose == "readonly":
         assert refusal(await read_client.get(path, params=params, headers=member)) == (403, "admin_required")
         _, member = await watch.director_session()
+    else:
+        assert refusal(await read_client.get(path, params=params, headers=member)) == (403, "admin_required")
+        _, _, member = await issue_session(user_store, "attachment-admin", role="admin")
     response = await read_client.get(path, params=params, headers=member)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
@@ -679,7 +788,15 @@ async def test_readonly_ticket_needs_signin_when_on(bridge, purpose, read_client
 
 
 @pytest.mark.asyncio
-async def test_shim_ticket_with_mail_session_still_works(read_client, mail_headers, monkeypatch):
+async def test_shim_ticket_with_mail_session_still_works(read_client, user_store, mail_headers, monkeypatch):
+    async with user_store.begin() as db:
+        session = await db.scalar(select(MailAgentSession).where(MailAgentSession.session_key == "read-fixture"))
+        session.tmux_target, session.pane_id = "own-pane", "%7"
+        session.pid = session.bound_pane_pid = 12
+        session.bound_pane_proc_start = "34"
+    store = TerminalTokenStore()
+    monkeypatch.setattr(agent_bridge, "_terminal_tokens", store)
+
     async def target_team(db, targets, params):
         assert targets == (("pane", "target"),)
         return {"own-pane": 98, "other-pane": 99}.get(params["target"])
@@ -688,10 +805,42 @@ async def test_shim_ticket_with_mail_session_still_works(read_client, mail_heade
     path = f"{API}/agent-bridge/token"
     response = await read_client.get(path, params={"target": "own-pane", "purpose": "attachment"}, headers=mail_headers)
     assert response.status_code == 200
+    assert store._tokens[response.json()["token"]].principal == MailTicketPrincipal(session.member_id, session.id, "%7", 12, "34")
     response = await read_client.get(path, params={"target": "other-pane", "purpose": "attachment"}, headers=mail_headers)
     assert refusal(response) == (403, "not_team_member")
     response = await read_client.get(path, params={"target": "own-pane", "purpose": "readonly"}, headers=mail_headers)
     assert refusal(response) == (401, "signin_required")
+
+
+@pytest.mark.asyncio
+async def test_bound_actor_attachment_ticket_retains_actor_and_team(read_client, user_store, monkeypatch):
+    await add_team(user_store, 1, "Actor attachment team")
+    credential = "synthetic-attachment-actor-key"
+    async with user_store.begin() as db:
+        actor = MailExternalActor(actor_key="attachment-actor", display_name="Attachment actor",
+                                  token_hash=external_agent_mail_service._hash_token(credential))
+        db.add(actor)
+        await db.flush()
+        (await db.get(AgentTeamPreset, 1)).supervisor_actor_id = actor.id
+    store = TerminalTokenStore()
+    monkeypatch.setattr(agent_bridge, "_terminal_tokens", store)
+
+    async def fixture_team(_db, _kind, target):
+        return 1 if target == "own-pane" else 2
+
+    async def target_team(db, targets, params):
+        assert targets == (("pane", "target"),)
+        return await fixture_team(db, "pane", params["target"])
+
+    monkeypatch.setattr(read_authority, "team_for_route", target_team)
+    monkeypatch.setattr(agent_bridge, "team_for", fixture_team)
+    headers = {"Authorization": f"Bearer {credential}"}
+    path = f"{API}/agent-bridge/token"
+    response = await read_client.get(path, params={"target": "own-pane", "purpose": "attachment"}, headers=headers)
+    assert response.status_code == 200
+    assert store._tokens[response.json()["token"]].principal == ActorTicketPrincipal(actor.id, 1)
+    denied = await read_client.get(path, params={"target": "other-pane", "purpose": "attachment"}, headers=headers)
+    assert refusal(denied) == (403, "not_team_member")
 
 
 @pytest.mark.asyncio
@@ -825,3 +974,184 @@ async def test_mail_install_reads_accept_only_admin_or_key(
     assert refusal(await read_client.get(url, headers=admin)) == (401, "operator_token_required")
     assert refusal(await read_client.get(url, headers=WRONG_KEY)) == (401, "operator_token_invalid")
     assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
+
+
+WORKSPACE_READINESS_PATH = "/agent-teams/github-scopes/{scope_id}/workspaces/readiness"
+
+
+def _assert_workspace_readiness_scope_rule(targets):
+    assert READ_AUTHORITY[("GET", API + WORKSPACE_READINESS_PATH)] == "admin_or_team_director"
+    assert targets.get(WORKSPACE_READINESS_PATH) == (("scope", "scope_id"),)
+
+
+def test_workspace_readiness_is_bound_to_the_route_scope():
+    _assert_workspace_readiness_scope_rule(read_authority._DIRECTOR_READ_TARGETS)
+
+
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The readiness policy must name its scope target.")
+def test_workspace_readiness_team_target_removal():
+    targets = dict(read_authority._DIRECTOR_READ_TARGETS)
+    targets.pop(WORKSPACE_READINESS_PATH)
+    _assert_workspace_readiness_scope_rule(targets)
+
+
+def workspace_readiness(scope_id):
+    return API + WORKSPACE_READINESS_PATH.format(scope_id=scope_id)
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_director_admission_and_redaction(read_client, user_store, mail_headers):
+    await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
+    await add_team(user_store, 2, "Other team", scope=(22, "fixture", "other"))
+    director_id, _, director = await issue_session(user_store, "workspace-director")
+    _, _, member = await issue_session(user_store, "workspace-member")
+    _, _, admin = await issue_session(user_store, "workspace-admin", role="admin")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+        db.add_all([
+            GithubWorkspace(id=101, scope_id=11, path="/fixture/private-checkout", enabled=False),
+            GithubWorkspace(id=202, scope_id=22, path="/fixture/other-checkout", enabled=False),
+        ])
+
+    response = await read_client.get(workspace_readiness(11), headers=director)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {"scope_id": 11, "workspaces": [{
+        "workspace_id": 101, "path": None, "kind": "worktree", "state": "blocked",
+        "reason": "workspace_disabled", "leased_issue_number": None,
+    }], "waiting_items": []}
+    for scope_id in (22, 33):
+        assert refusal(await read_client.get(workspace_readiness(scope_id), headers=director)) == (
+            403, "not_team_director",
+        )
+    assert refusal(await read_client.get(workspace_readiness(11), headers=member)) == (403, "not_team_director")
+    for headers in ({}, mail_headers):
+        assert (await read_client.get(workspace_readiness(11), headers=headers)).status_code == 401
+    for path in ("activation-readiness", "workspaces"):
+        assert refusal(await read_client.get(f"{API}/agent-teams/github-scopes/11/{path}", headers=director)) == (
+            403, "admin_required",
+        )
+    for headers in (admin, OPERATOR):
+        result = await read_client.get(workspace_readiness(22), headers=headers)
+        assert result.status_code == 200
+        assert result.json()["workspaces"][0]["path"] == "/fixture/other-checkout"
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_rechecks_grant_after_observation(read_client, user_store, monkeypatch):
+    await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
+    director_id, _, director = await issue_session(user_store, "workspace-revoked-director")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+
+    observe = agent_teams.read_workspace_readiness
+
+    async def revoke_during_read(db, scope, *, director_view):
+        result = await observe(db, scope, director_view=director_view)
+        async with user_store.begin() as other:
+            await other.execute(delete(TeamDirector).where(TeamDirector.preset_id == 1, TeamDirector.user_id == director_id))
+        return result
+
+    monkeypatch.setattr(agent_teams, "read_workspace_readiness", revoke_during_read)
+    assert refusal(await read_client.get(workspace_readiness(11), headers=director)) == (403, "not_team_director")
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_legacy_response_has_original_headers(read_client, user_store, signin_config):
+    signin_config.github_oauth_client_secret = ""
+    await add_team(user_store, 1, "Legacy team", scope=(11, "fixture", "legacy"))
+    response = await read_client.get(workspace_readiness(11), headers=OPERATOR)
+    assert response.status_code == 200
+    assert "Cache-Control" not in response.headers
+    assert response.json() == {"scope_id": 11, "workspaces": [], "waiting_items": []}
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_director_route_reports_overflow(read_client, user_store):
+    await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
+    director_id, _, director = await issue_session(user_store, "workspace-overflow-director")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+        db.add_all([
+            GithubWorkItem(scope_id=11, issue_number=number, issue_title="Waiting",
+                           issue_url="https://example.test/issues", github_updated_at=datetime.utcnow(),
+                           dispatch_status="pending", pending_reason="queued_no_workspace")
+            for number in range(1, 66)
+        ])
+    assert refusal(await read_client.get(workspace_readiness(11), headers=director)) == (
+        409, "workspace_readiness_limit",
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_readiness_director_route_times_out_and_reaps_probe(read_client, user_store, monkeypatch, tmp_path):
+    await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
+    director_id, _, director = await issue_session(user_store, "workspace-timeout-director")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+        db.add(GithubWorkspace(scope_id=11, path=str(tmp_path.resolve()), enabled=True, dispatchable=True))
+
+    actions = []
+
+    async def communicate():
+        actions.append("observe")
+        await asyncio.Future()
+
+    async def wait():
+        actions.append("wait")
+
+    async def create_process(*args, **kwargs):
+        return SimpleNamespace(communicate=communicate, kill=lambda: actions.append("kill"), wait=wait)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+    monkeypatch.setattr(agent_teams, "_DIRECTOR_WORKSPACE_READ_TIMEOUT_SECONDS", 0.3)
+    result = await asyncio.wait_for(read_client.get(workspace_readiness(11), headers=director), timeout=3)
+    assert refusal(result) == (503, "workspace_readiness_timeout")
+    assert actions == ["observe", "kill", "wait"]
+
+
+@pytest.mark.asyncio
+async def test_supervisor_status_requires_a_director_of_the_team_or_admin(read_client, user_store):
+    await add_team(user_store, 1, "Directed team")
+    await add_team(user_store, 2, "Other team")
+    director_id, _, director = await issue_session(user_store, "supervisor-status-director")
+    _, _, admin = await issue_session(user_store, "supervisor-status-admin", role="admin")
+    async with user_store.begin() as db:
+        db.add(TeamDirector(preset_id=1, user_id=director_id))
+
+    def status(team):
+        return f"{API}/agent-teams/presets/{team}/supervisor"
+
+    assert (await read_client.get(status(1), headers=director)).status_code == 200
+    denied = await read_client.get(status(2), headers=director)
+    assert denied.status_code == 403 and denied.json()["detail"]["code"] == "not_team_director"
+    assert (await read_client.get(status(2), headers=admin)).status_code == 200
+    assert (await read_client.get(status(2), headers=OPERATOR)).status_code == 200
+    assert (await read_client.get(status(1))).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_supervisor_status_still_requires_the_legacy_key(read_client, user_store, signin_config):
+    signin_config.github_oauth_client_secret = ""
+    await add_team(user_store, 1, "Legacy team")
+    url = f"{API}/agent-teams/presets/1/supervisor"
+    assert (await read_client.get(url)).status_code == 401
+    assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Supervisor status must check the target team.")
+async def test_supervisor_status_team_guard_removal(read_client, user_store, monkeypatch):
+    await add_team(user_store, 1, "Inert team")
+    _, _, member = await issue_session(user_store, "supervisor-status-member")
+    monkeypatch.setattr(read_authority, "is_active_team_director", _allow_inert_supervisor_read)
+    response = await read_client.get(f"{API}/agent-teams/presets/1/supervisor", headers=member)
+    if response.status_code != 200:
+        pytest.fail("The inert Supervisor status fixture was not read.")
+    assert response.status_code == 403
+
+
+async def _allow_inert_supervisor_read(_db, _team_id, _user_id):
+    return True

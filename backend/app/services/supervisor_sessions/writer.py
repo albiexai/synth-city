@@ -1,0 +1,181 @@
+"""One writer at a time per Supervisor pane, and the audit of terminal access. Never records console contents."""
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Literal
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.database import SupervisorSession, SupervisorWriterReservation as Reservation
+from app.services import factory_audit_service as audit
+
+WRITER_HEARTBEAT_SECONDS = 15
+WRITER_TIMEOUT_SECONDS = 60
+WRITER_LOST = {"type": "writer_lost"}
+
+HolderKind = Literal["terminal", "paste", "emergency"]
+ReleaseReason = Literal["detach", "disconnect", "revoked", "timeout", "done", "session_ended", "break_glass"]
+TerminalMode = Literal["type", "watch"]
+_HOLDER_TEXT = {"terminal": "the owner's terminal", "paste": "a paste", "emergency": "break-glass"}
+
+
+class WriterBusy(Exception):
+    status = 409
+    code = "supervisor_writer_busy"
+
+    def __init__(self, holder: str):
+        super().__init__(holder)
+        # Who holds the pane, in words. Never an id, a reference or a user.
+        self.holder = holder
+
+
+class WriterLost(Exception):
+    """The caller no longer holds the reservation. Its input was dropped."""
+
+
+@dataclass(frozen=True)
+class Acquired:
+    reservation: Reservation
+    # Holders whose reservation ended here. The caller tells each one WRITER_LOST.
+    displaced: tuple[str, ...]
+
+
+def _expired_before(now: datetime) -> datetime:
+    return now - timedelta(seconds=WRITER_TIMEOUT_SECONDS)
+
+
+async def _session(db: AsyncSession, session_id: int) -> SupervisorSession | None:
+    return await db.get(SupervisorSession, session_id)
+
+
+async def _audit_writer(
+    db: AsyncSession, event: str, session: SupervisorSession | None, actor: dict[str, Any], *, holder_kind: str,
+    reason: str | None = None, user_id: int | None = None,
+) -> None:
+    await audit.record_event(
+        db, event_kind=f"supervisor_writer.{event}", source="supervisor_sessions", occurred_at=datetime.utcnow(),
+        actor=actor, team_preset_id=session.preset_id if session else None,
+        scope_id=session.scope_id if session else None, sanitized_reason=reason,
+        after_values={"supervisor_session_id": session.id if session else None, "holder_kind": holder_kind,
+                      "user_id": user_id},
+    )
+
+
+async def _end_live(
+    db: AsyncSession, session_id: int, now: datetime, reason: ReleaseReason, *, expired_only: bool,
+) -> list[tuple[str, str, int | None]]:
+    """End the live reservation in one conditional UPDATE and return (holder_kind, holder_ref, user_id)."""
+    condition = [Reservation.supervisor_session_id == session_id, Reservation.released_at.is_(None)]
+    if expired_only:
+        condition.append(Reservation.heartbeat_at < _expired_before(now))
+    rows = await db.execute(
+        update(Reservation).where(*condition).values(released_at=now, release_reason=reason)
+        .returning(Reservation.holder_kind, Reservation.holder_ref, Reservation.user_id)
+        .execution_options(synchronize_session=False)
+    )
+    return [tuple(row) for row in rows.all()]
+
+
+async def acquire(
+    db: AsyncSession, *, session_id: int, holder_kind: HolderKind, holder_ref: str, user_id: int | None,
+    now: datetime, actor: dict[str, Any],
+) -> Acquired:
+    """Take the pane's writer reservation in one transaction, or raise ``WriterBusy``.
+
+    A reservation without a heartbeat for ``WRITER_TIMEOUT_SECONDS`` is released first. The emergency key
+    preempts any live holder (``break_glass``); the takeover is audited and the old holder is displaced.
+    """
+    session = await _session(db, session_id)
+    ended = [(*row, "timeout") for row in await _end_live(db, session_id, now, "timeout", expired_only=True)]
+    if holder_kind == "emergency":
+        ended += [(*row, "break_glass") for row in await _end_live(db, session_id, now, "break_glass", expired_only=False)]
+    reservation = Reservation(supervisor_session_id=session_id, holder_kind=holder_kind, holder_ref=holder_ref,
+                              user_id=user_id, acquired_at=now, heartbeat_at=now)
+    try:
+        async with db.begin_nested():
+            db.add(reservation)
+    except IntegrityError:
+        live = await db.scalar(select(Reservation.holder_kind).where(
+            Reservation.supervisor_session_id == session_id, Reservation.released_at.is_(None)))
+        await db.rollback()
+        raise WriterBusy(_HOLDER_TEXT.get(live, "another writer")) from None
+    for kind, _ref, old_user, reason in ended:
+        await _audit_writer(db, "release", session, actor, holder_kind=kind, reason=reason, user_id=old_user)
+    await _audit_writer(db, "acquire", session, actor, holder_kind=holder_kind,
+                        reason="break_glass" if holder_kind == "emergency" else None, user_id=user_id)
+    await db.commit()
+    return Acquired(reservation, tuple(ref for _kind, ref, _user, _reason in ended))
+
+
+async def hold(db: AsyncSession, reservation_id: int, *, holder_ref: str, now: datetime) -> bool:
+    """Renew the reservation in one statement. False when it was released, expired or taken over."""
+    result = await db.execute(
+        update(Reservation).where(
+            Reservation.id == reservation_id, Reservation.holder_ref == holder_ref,
+            Reservation.released_at.is_(None), Reservation.heartbeat_at >= _expired_before(now),
+        ).values(heartbeat_at=now).execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    return result.rowcount == 1
+
+
+async def release(
+    db: AsyncSession, reservation_id: int, *, holder_ref: str, reason: ReleaseReason, now: datetime,
+    actor: dict[str, Any],
+) -> None:
+    row = (await db.execute(
+        update(Reservation).where(
+            Reservation.id == reservation_id, Reservation.holder_ref == holder_ref, Reservation.released_at.is_(None),
+        ).values(released_at=now, release_reason=reason)
+        .returning(Reservation.supervisor_session_id, Reservation.holder_kind, Reservation.user_id)
+        .execution_options(synchronize_session=False)
+    )).one_or_none()
+    if row is not None:
+        await _audit_writer(db, "release", await _session(db, row[0]), actor, holder_kind=row[1], reason=reason,
+                            user_id=row[2])
+    await db.commit()
+
+
+async def release_for_session(
+    db: AsyncSession, session: SupervisorSession, *, now: datetime, actor: dict[str, Any],
+) -> None:
+    """End the session's live writer with ``session_ended`` inside the caller's transaction."""
+    for kind, _ref, user_id in await _end_live(db, session.id, now, "session_ended", expired_only=False):
+        await _audit_writer(db, "release", session, actor, holder_kind=kind, reason="session_ended", user_id=user_id)
+
+
+async def send_as_writer(
+    db: AsyncSession, reservation_id: int, *, holder_ref: str, data: bytes, send: Callable[[bytes], Awaitable[None]],
+    now: datetime,
+) -> None:
+    """The only write path into a Supervisor pane: renew the reservation, then send. Raises ``WriterLost``."""
+    if not await hold(db, reservation_id, holder_ref=holder_ref, now=now):
+        raise WriterLost()
+    await send(data)
+
+
+async def audit_attach(
+    db: AsyncSession, session: SupervisorSession, actor: dict[str, Any], *, user_id: int | None, mode: TerminalMode,
+    break_glass: bool,
+) -> None:
+    await audit.record_event(
+        db, event_kind="supervisor_terminal.attach", source="supervisor_sessions", occurred_at=datetime.utcnow(),
+        actor=actor, team_preset_id=session.preset_id, scope_id=session.scope_id,
+        after_values={"supervisor_session_id": session.id, "user_id": user_id, "terminal_mode": mode,
+                      "break_glass": break_glass},
+    )
+
+
+async def audit_detach(
+    db: AsyncSession, session: SupervisorSession, actor: dict[str, Any], *, user_id: int | None,
+    duration_seconds: float, reason: str,
+) -> None:
+    await audit.record_event(
+        db, event_kind="supervisor_terminal.detach", source="supervisor_sessions", occurred_at=datetime.utcnow(),
+        actor=actor, team_preset_id=session.preset_id, scope_id=session.scope_id, sanitized_reason=reason,
+        after_values={"supervisor_session_id": session.id, "user_id": user_id,
+                      "duration_seconds": round(duration_seconds, 1)},
+    )

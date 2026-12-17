@@ -17,10 +17,12 @@ from app.config import settings
 from app.database import get_db
 from app.models.database import AgentTeamPreset, MailAgentSession
 from app.services.principal import Principal, resolve_principal, validate_supplied_operator_key
+from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller, supervisor_header_gate
+from app.services.supervisor_ownership import is_active_team_director
 from app.services.team_targets import team_for_route
 from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 
-ReadAuthority = Literal["public", "user", "admin", "agent_or_user", "ticket"]
+ReadAuthority = Literal["public", "user", "admin", "admin_or_team_director", "agent_or_user", "ticket"]
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,52 @@ _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
     "/agent-teams/presets/{preset_id}/github-work-items": (("preset", "preset_id"),),
     "/agent-teams/presets/{preset_id}/human-actions": (("preset", "preset_id"),),
     "/agent-teams/presets/{preset_id}/summary": (("preset", "preset_id"),),
+}
+
+_DIRECTOR_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
+    "/agent-teams/github-scopes/{scope_id}/workspaces/readiness": (("scope", "scope_id"),),
+    "/agent-teams/presets/{preset_id}/supervisor": (("preset", "preset_id"),),
+    # S3c part B: the two redacted projections a Supervisor reads (#2442).
+    "/agent-teams/presets/{preset_id}/supervisor-view/workspaces": (("preset", "preset_id"),),
+    "/agent-teams/presets/{preset_id}/work-items/{item_id}/supervisor-view/acceptance": (
+        ("preset", "preset_id"), ("work_item", "item_id")),
+}
+
+# S3c: what a managed Supervisor may read, only for the teams it acts for. A target names the resource whose team
+# must be one of them; a "filter" list is filtered to those teams in its handler, before pagination.
+_PRESET: tuple[tuple[TargetKind, str], ...] = (("preset", "preset_id"),)
+_SCOPE: tuple[tuple[TargetKind, str], ...] = (("scope", "scope_id"),)
+_WORK_ITEM: tuple[tuple[TargetKind, str], ...] = (("work_item", "item_id"),)
+_CAMPAIGN: tuple[tuple[TargetKind, str], ...] = (("campaign", "campaign_id"),)
+_SUPERVISOR_LIST_FILTERS: tuple[tuple[str, TargetKind], ...] = (
+    ("team_id", "preset"), ("scope_id", "scope"), ("campaign_id", "campaign"), ("owner_slot_id", "slot"),
+)
+SUPERVISOR_READS: dict[tuple[str, str], tuple[tuple[TargetKind, str], ...] | Literal["filter"]] = {
+    ("GET", settings.api_v1_prefix + path): targets
+    for path, targets in (
+        ("/agent-teams/presets/{preset_id}", _PRESET),
+        ("/agent-teams/presets/{preset_id}/activity", _PRESET),
+        ("/agent-teams/presets/{preset_id}/directors", _PRESET),
+        ("/agent-teams/presets/{preset_id}/github-scopes", _PRESET),
+        ("/agent-teams/presets/{preset_id}/terminal-revisions", _PRESET),
+        ("/agent-teams/presets/{preset_id}/supervisor", _PRESET),
+        ("/agent-teams/presets/{preset_id}/supervisor-view/workspaces", _PRESET),
+        ("/agent-teams/presets/{preset_id}/work-items/{item_id}/supervisor-view/acceptance",
+         (("preset", "preset_id"), ("work_item", "item_id"))),
+        ("/agent-teams/github-scopes/{scope_id}/coordination", _SCOPE),
+        ("/agent-teams/github-scopes/{scope_id}/settings", _SCOPE),
+        ("/factory/repositories/{scope_id}", _SCOPE),
+        ("/agent-teams/github-work-items/{item_id}/progress", _WORK_ITEM),
+        ("/agent-teams/github-work-items/{item_id}/approval-requests", _WORK_ITEM),
+        ("/factory/work-items/{item_id}", _WORK_ITEM),
+        ("/agent-teams/campaigns/{campaign_id}/asks", _CAMPAIGN),
+        ("/agent-teams/campaigns/{campaign_id}/pace-summary", _CAMPAIGN),
+        ("/factory/campaigns/{campaign_id}/snapshot", _CAMPAIGN),
+        ("/factory/campaigns/{campaign_id}/health", _CAMPAIGN),
+        ("/factory/campaigns/{campaign_id}/bottlenecks", _CAMPAIGN),
+        ("/factory/work-items", "filter"),
+        ("/factory/campaigns", "filter"),
+    )
 }
 
 # Explicit inventory: adding a read requires deciding who can use it. The
@@ -91,6 +139,9 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/providers",
         "/providers/{provider_id}/operations",
         "/status",
+        "/supervisor-sessions",
+        "/supervisor-sessions/{session_id}",
+        "/supervisor-sessions/{session_id}/attachments",
         "/users",
     ),
     "admin": (
@@ -102,8 +153,6 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/agent-teams/github-scopes/{scope_id}/activation-readiness",
         "/agent-teams/github-scopes/{scope_id}/delivery-policy/history",
         "/agent-teams/github-scopes/{scope_id}/workspaces",
-        "/agent-teams/github-scopes/{scope_id}/workspaces/readiness",
-        "/agent-teams/presets/{preset_id}/supervisor",
         "/agent-teams/presets/{preset_id}/work-items/{item_id}/accepted-source-imports",
         "/agent-teams/presets/{preset_id}/work-items/{item_id}/observation-pauses",
         "/agent-teams/presets/{preset_id}/work-settings",
@@ -135,12 +184,15 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/context/active",
         "/context/{project_folder}/{session_id}",
         "/external/agent-mail/actors",
+        "/external/agent-mail/actors/unowned-supervisors",
         "/factory/context-keys",
+        "/factory/supervisor",
         "/harness-scope",
         "/health/memory-diagnostics",
         "/hooks",
         "/hooks/{event}",
         "/installation/checks",
+        "/installation/connect-phone",
         "/installation/fixes/{action_id}",
         "/installation/settings",
         "/mcp/approval-settings",
@@ -198,7 +250,9 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/usage/sessions",
         "/usage/summary",
         "/users/github/{login}",
+        "/users/history",
     ),
+    "admin_or_team_director": tuple(_DIRECTOR_READ_TARGETS),
     "agent_or_user": (
         *_SHIM_READ_TARGETS,
         "/agent-mail/authentication-status",
@@ -213,6 +267,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
     ),
     "ticket": (
         "/agent-bridge/sessions/{target}/attachments",
+        "/supervisor-sessions/{session_id}/terminal-ticket",
     ),
 }
 
@@ -262,6 +317,11 @@ def read_team_scope(request: Request | None) -> frozenset[int] | None:
     return getattr(request.state, "read_authority_team_ids", None)
 
 
+def is_supervisor_read(request: Request | None) -> bool:
+    """True only for a read the gate admitted from SUPERVISOR_READS for a managed Supervisor."""
+    return request is not None and getattr(request.state, "supervisor_read", False) is True
+
+
 def is_admin_read_session(request: Request | None) -> bool:
     if request is None or request.method not in _READ_METHODS:
         return False
@@ -272,13 +332,15 @@ def is_admin_read_session(request: Request | None) -> bool:
 async def require_user_or_legacy_operator(
     request: Request,
     x_synth_city_operator_token: str | None = Header(default=None),
-) -> Principal | Literal["emergency_key"] | None:
-    """Use the app-authenticated user for switched reads, or the old key check."""
+) -> Principal | ActorReadIdentity | Literal["emergency_key"] | None:
+    """Use the app-authenticated user for switched reads, a Supervisor read the gate admitted, or the old key check."""
     if not signin_enabled():
         await require_operator(x_synth_city_operator_token)
         return None
     identity = read_identity(request)
     if isinstance(identity, Principal) or identity == "emergency_key":
+        return identity
+    if isinstance(identity, ActorReadIdentity) and is_supervisor_read(request):
         return identity
     raise HTTPException(401, detail="signin_required")
 
@@ -308,18 +370,24 @@ async def _authenticate_read(
 
 async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity | None) -> ReadIdentity:
     from app.api.v1.external_agent_mail import external_actor
+    from app.services.supervisor_ownership import teams_acting
 
     is_mail = isinstance(identity, MailAgentSession)
     identity_team = identity.team_preset_id if is_mail else None
     team_ids = frozenset({identity_team}) if identity_team is not None else frozenset()
     async with _read_db(request) as db:
         authorization = request.headers.get("authorization")
-        if authorization is not None:
-            actor = await external_actor(authorization, db)
+        if authorization is not None or SESSION_HEADER in request.headers:
+            actor = await external_actor(request, authorization, db)
             actor_id = actor.id
-            actor_teams = frozenset(await db.scalars(
-                select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
-            ))
+            caller = getattr(request.state, "supervisor_caller", None)
+            if caller is not None:
+                actor_teams = caller.teams
+            else:
+                owned_teams = await teams_acting(db, actor_id)
+                actor_teams = frozenset(owned_teams if owned_teams is not None else await db.scalars(
+                    select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
+                ))
             if is_mail:
                 team_ids &= actor_teams
             else:
@@ -343,10 +411,34 @@ async def _scope_shim_read(request: Request, path: str, identity: ReadIdentity |
     return identity
 
 
-async def authorize_attachment_ticket(request: Request) -> None:
+async def _supervisor_read(request: Request, targets: tuple[tuple[TargetKind, str], ...] | Literal["filter"]) -> None:
+    """Admit a listed read for a managed Supervisor, only on a team it acts for now."""
+    async with _read_db(request) as db:
+        # The header is present here, so this resolves the pane or refuses (S3b); it never returns None.
+        caller = await resolve_supervisor_caller(request, db)
+        params = dict(request.query_params)
+        params.update(request.path_params)
+        if targets != "filter":
+            if await team_for_route(db, targets, params) not in caller.teams:
+                raise HTTPException(403, detail="supervisor_team_not_acting")
+        else:
+            # Each resource filter must name one of its teams before the list resolves it, so another team's
+            # campaign, scope or slot is never read and a missing one answers the same as a forbidden one.
+            # A repeated parameter checks its last value, which is also the one the list uses.
+            for parameter, kind in _SUPERVISOR_LIST_FILTERS:
+                if parameter in request.query_params and (
+                    await team_for_route(db, ((kind, parameter),), params) not in caller.teams
+                ):
+                    raise HTTPException(403, detail="supervisor_team_not_acting")
+    request.state.read_authority_team_ids = caller.teams
+    request.state.read_authority_identity = ActorReadIdentity(caller.actor_id, caller.teams)
+    request.state.supervisor_read = True
+
+
+async def authorize_attachment_ticket(request: Request) -> ReadIdentity:
     """Use the mounted read identity or authenticate a standalone request."""
-    if read_identity(request) is None:
-        await _authenticate_read(request, allow_mail=False)
+    identity = read_identity(request)
+    return identity if identity is not None else await _authenticate_read(request, allow_mail=False)
 
 
 async def _enforce_read_authority(request: Request, path: str) -> None:
@@ -356,14 +448,20 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
     authority = READ_AUTHORITY.get(key)
     if authority is None:
         raise HTTPException(500, detail="Read authority is not configured")
+    if SESSION_HEADER in request.headers and key in SUPERVISOR_READS:
+        # The Supervisor's own grant replaces the user check; its teams never exceed its owner's.
+        await _supervisor_read(request, SUPERVISOR_READS[key])
+        return
     if authority in {"public", "ticket"}:
         # Ticket handlers verify their exact target and ticket purpose inline.
         return
-    if (
-        path in _EXTERNAL_ACTOR_READS
-        and request.headers.get("authorization")
-        and USER_SESSION_HEADER not in request.headers
-        and _OPERATOR_HEADER not in request.headers
+    via_supervisor = SESSION_HEADER in request.headers
+    if path in _EXTERNAL_ACTOR_READS and (
+        via_supervisor or (
+            request.headers.get("authorization")
+            and USER_SESSION_HEADER not in request.headers
+            and _OPERATOR_HEADER not in request.headers
+        )
     ):
         # These routes already authenticate an actor and restrict its reads.
         # The existing actor dependency, not the header itself, grants access.
@@ -375,8 +473,10 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
     shim_read = allow_agent and path in _MOUNTED_SHIM_TARGETS
     actor_only = (
         shim_read
-        and "authorization" in request.headers
-        and not any(header in request.headers for header in (_MAIL_HEADER, _OPERATOR_HEADER, USER_SESSION_HEADER))
+        and (via_supervisor or (
+            "authorization" in request.headers
+            and not any(header in request.headers for header in (_MAIL_HEADER, _OPERATOR_HEADER, USER_SESSION_HEADER))
+        ))
     )
     identity = None if actor_only else await _authenticate_read(request, allow_mail=allow_agent)
     if shim_read and (actor_only or isinstance(identity, MailAgentSession)):
@@ -384,6 +484,12 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
     if authority == "admin" and identity != "emergency_key":
         if not isinstance(identity, Principal) or identity.role != "admin":
             raise HTTPException(403, detail={"code": "admin_required"})
+    if authority == "admin_or_team_director" and isinstance(identity, Principal) and identity.role != "admin":
+        targets = _DIRECTOR_READ_TARGETS[path.removeprefix(settings.api_v1_prefix)]
+        async with _read_db(request) as db:
+            team_id = await team_for_route(db, targets, request.path_params)
+            if team_id is None or not await is_active_team_director(db, team_id, identity.user_id):
+                raise HTTPException(403, detail={"code": "not_team_director"})
     request.state.read_authority_identity = identity
 
 
@@ -391,7 +497,8 @@ async def require_read_authority(connection: HTTPConnection) -> None:
     """Apply the sign-in read gate once to the effective app route."""
     if not isinstance(connection, Request) or not signin_enabled():
         return
-    await validate_supplied_operator_key(connection.headers.get(_OPERATOR_HEADER))
+    if SESSION_HEADER not in connection.headers:
+        await validate_supplied_operator_key(connection.headers.get(_OPERATOR_HEADER))
     if connection.method in _READ_METHODS:
         route = connection.scope.get("fastapi", {}).get("effective_route_context") or connection.scope["route"]
         await _enforce_read_authority(connection, route.path_format)
@@ -400,6 +507,7 @@ async def require_read_authority(connection: HTTPConnection) -> None:
 def protect_api_documentation(route: Route) -> Route:
     """Keep FastAPI's built-in docs responses behind the same read gate."""
     async def protected(request: Request) -> Response:
+        await supervisor_header_gate(request)
         if signin_enabled():
             await validate_supplied_operator_key(request.headers.get(_OPERATOR_HEADER))
             await _enforce_read_authority(request, route.path_format)

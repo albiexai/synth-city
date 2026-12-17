@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"synth.local/client/internal/factory"
 )
@@ -29,9 +29,9 @@ func TestControllerIdentityInHeader(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := New(context.Background(), c, factory.Query{}, 0, time.Second, tc.override)
+		m := New(context.Background(), c, factory.Query{}, 0, time.Second, tc.override, "dev")
 		m, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 20})
-		line, _, _ := strings.Cut(m.View(), "\n")
+		line, _, _ := strings.Cut(m.(*model).view(), "\n")
 		if !strings.HasPrefix(line, "SYNTH CITY · "+tc.want+" ") || !strings.Contains(line, "Connecting") {
 			t.Errorf("%s: %q", tc.server, line)
 		}

@@ -17,6 +17,13 @@ from mcp.server.fastmcp import FastMCP
 DECK_URL = os.environ.get("SYNTH_CITY_URL", "http://127.0.0.1:8000").rstrip("/")
 # Managed runs use the existing actor identity with a report-only grant. Never register a slot session.
 _MANAGED_RUN = os.environ.get("SYNTH_CITY_SUPERVISOR_RUN_ID")
+_SUPERVISOR_SESSION = os.environ.get("SYNTH_CITY_SUPERVISOR_SESSION_ID")
+_SUPERVISOR_HEADER = "X-Synth-City-Supervisor-Session"
+_SUPERVISOR_PREFIXES = {"agent-mail", "agent-teams", "external/agent-mail"}
+_CREDENTIAL_HEADERS = {
+    "authorization", "cookie", "x-synth-city-operator-token", "x-synth-city-user-session",
+    "x-synth-city-session-token", "x-synth-city-terminal-token", _SUPERVISOR_HEADER.lower(),
+}
 PROVIDER = os.environ.get("SYNTH_CITY_PROVIDER", "unknown")
 _EXTENSION_PROVIDERS = {"pi-cli", "omp-cli"}
 DECK_API = f"{DECK_URL}/api/v1"
@@ -36,7 +43,7 @@ class _UpgradeSafeFastMCP(FastMCP):
         # tools/call dispatch centrally, including tools without registration.
         if _UPGRADE_PROBE:
             return {"ok": False, "error": {"code": "upgrade_probe_read_only"}}
-        if _MANAGED_RUN and name != "synth_city_supervisor_checkin":
+        if _MANAGED_RUN and not _actor_mode() and name != "synth_city_supervisor_checkin":
             return {"ok": False, "error": {"code": "supervisor_reporting_only"}}
         return await super().call_tool(name, arguments)
 
@@ -78,11 +85,18 @@ def _unreachable_result(message: str) -> dict:
     }
 
 
+_PROGRESS_CONTEXT_REASONS = frozenset({
+    "no_context", "nonce_changed", "owner_changed", "revision_changed",
+    "generation_changed", "status_changed", "terminal_mismatch",
+})
+
+
 def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
     response = exc.response
     message = response.text
     block_code = None
     detail_code = None
+    reason = None
     try:
         body = response.json()
         detail = body.get("detail") if isinstance(body, dict) else body
@@ -90,6 +104,8 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
             message = detail
             if detail.replace("_", "").isalnum():
                 detail_code = detail
+            if detail == "progress_context_unavailable" and response.status_code == 409 and isinstance(body, dict):
+                reason = body.get("reason")
         elif isinstance(detail, dict):
             message = str(detail.get("message") or detail)
             block_code = detail.get("block_code")
@@ -105,6 +121,8 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
     }
     if block_code:
         error["block_code"] = block_code
+    if isinstance(reason, str) and reason in _PROGRESS_CONTEXT_REASONS:
+        error["reason"] = reason
     if detail_code in {"campaign_summary_path_unknown", "campaign_summary_figure_unknown",
                        "campaign_summary_figure_mismatch"} and isinstance(detail, dict):
         error["figures"] = detail.get("figures", [])
@@ -116,7 +134,8 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
 
 async def _bounded_http_request(method: str, url: str, budget: float, timeout, kwargs) -> httpx.Response:
     async with asyncio.timeout(budget):
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        client_options = {"trust_env": False} if _actor_mode() else {}
+        async with httpx.AsyncClient(timeout=timeout, **client_options) as client:
             return await client.request(method, url, **kwargs)
 
 
@@ -138,6 +157,17 @@ def _run_bounded_http_request(method: str, url: str, budget: float, timeout, kwa
     return results[0]
 
 
+def _actor_mode() -> bool:
+    return _SUPERVISOR_SESSION is not None
+
+
+def _pane_headers(api_prefix: str, headers) -> dict:
+    clean = {name: value for name, value in (headers or {}).items() if name.lower() not in _CREDENTIAL_HEADERS}
+    if api_prefix in _SUPERVISOR_PREFIXES:
+        clean[_SUPERVISOR_HEADER] = _SUPERVISOR_SESSION
+    return clean
+
+
 def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> dict:
     if _state.get("closing") and path != "/agent/close":
         return {"ok": False, "error": {"code": "mail_generation_closing"}}
@@ -145,14 +175,20 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
     if now < _state.get("offline_until", 0.0):
         return _unreachable_result(_state.get("last_error") or "Albiex Synth City is unavailable.")
     normalized_path = path if path.startswith("/") else f"/{path}"
-    url = f"{DECK_API}/{api_prefix.strip('/')}{normalized_path}"
-    session_token = _state.get("capability_token")
+    api_prefix = api_prefix.strip("/")
+    url = f"{DECK_API}/{api_prefix}{normalized_path}"
+    actor_mode = _actor_mode()
+    session_token = None if actor_mode else _state.get("capability_token")
     actor_token = (
         os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
-        if method.upper() == "GET" and api_prefix in {"agent-mail", "agent-teams", "agent-bridge"}
+        if not actor_mode and method.upper() == "GET" and api_prefix in {"agent-mail", "agent-teams", "agent-bridge"}
         else None
     )
-    if session_token or actor_token:
+    if actor_mode:
+        kwargs["headers"] = _pane_headers(api_prefix, kwargs.get("headers"))
+        kwargs.pop("auth", None)
+        kwargs.pop("cookies", None)
+    elif session_token or actor_token:
         headers = dict(kwargs.pop("headers", {}) or {})
         if session_token:
             headers["X-Synth-City-Session-Token"] = session_token
@@ -168,6 +204,8 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
         return {"ok": False, "error": {"code": "mail_startup_expired"}}
     try:
         timeout = kwargs.pop("timeout", DECK_HTTP_TIMEOUT)
+        if actor_mode and budget is None:
+            kwargs["trust_env"] = False
         response = (
             _run_bounded_http_request(method, url, budget, timeout, kwargs)
             if budget is not None else httpx.request(method, url, timeout=timeout, **kwargs)
@@ -205,6 +243,17 @@ def _team_request(method: str, path: str, **kwargs) -> dict:
     return _synth_city_request(method, "agent-teams", path, **kwargs)
 
 
+def _actor_request(method: str, path: str, **kwargs) -> dict:
+    return _synth_city_request(method, "external/agent-mail", path, **kwargs)
+
+
+def _actor_send(path: str, payload: dict, result_key: str = "message_id") -> dict:
+    result = _actor_request("POST", path, json=payload)
+    if not result["ok"]:
+        return result
+    return {"ok": True, result_key: result["data"]["message"]["id"]}
+
+
 def _redact_actor_credential(value: Any, credential: str) -> Any:
     if isinstance(value, str):
         return value.replace(credential, "[redacted]")
@@ -222,6 +271,8 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
     Only the bound external actor can call this tool. The promise grants no authority.
     The controller derives health. The next check must be within 24 hours."""
     payload = {"preset_id": preset_id, "next_check_at": next_check_at, "note": note}
+    if _actor_mode():
+        return _actor_request("POST", "/supervisor-checkin", json=payload)
     if _MANAGED_RUN:
         from pathlib import Path
         try:
@@ -300,6 +351,8 @@ def _ensure_registered() -> dict:
     # cannot turn this startup probe into a synthetic authenticated session.
     if _UPGRADE_PROBE:
         return {"ok": False, "error": {"code": "upgrade_probe_read_only"}}
+    if _actor_mode():
+        return {"ok": False, "error": {"code": "supervisor_member_tool_unavailable"}}
     outer_deadline = getattr(_request_budget, "deadline", None)
     if outer_deadline is None:
         _register_lock.acquire()
@@ -450,6 +503,9 @@ def synth_city_whoami() -> dict:
 
 
 def _whoami() -> dict:
+    if _actor_mode():
+        result = _actor_request("GET", "/actors/me")
+        return {"ok": True, "me": result["data"]} if result["ok"] else result
     err = _guard()
     if err:
         return err
@@ -467,6 +523,9 @@ def _whoami() -> dict:
 def synth_city_list_team() -> dict:
     """List all local Agent Mail participants Albiex Synth City knows about, including member
     ids, display names, roles, repos, team slots, charters, and live statuses."""
+    if _actor_mode():
+        result = _actor_request("GET", "/members")
+        return {"ok": True, "members": result["data"]["members"]} if result["ok"] else result
     err = _guard()
     if err:
         return err
@@ -497,8 +556,11 @@ def synth_city_list_team() -> dict:
 @mcp.tool()
 def synth_city_check_inbox(unread_only: bool = True, limit: int = 20) -> dict:
     """Read your Agent Mail inbox, including messages, context requests, handoffs, and
-    answers. Returned messages are marked read. Check before major work and after
-    finishing a task."""
+    answers. Member inbox reads mark messages as read. Managed Supervisors read the
+    external actor inbox, which has no unread-only filter."""
+    if _actor_mode():
+        result = _actor_request("GET", "/supervisor-inbox", params={"limit": limit})
+        return {"ok": True, "messages": result["data"]} if result["ok"] else result
     err = _guard()
     if err:
         return err
@@ -520,6 +582,12 @@ def synth_city_send_message(to_member_id: Optional[int] = None, body: str = "", 
     For handoffs use synth_city_create_handoff. Supervisor messages grant no authority."""
     if (to_member_id is None) == (to_supervisor_actor_id is None):
         return {"ok": False, "error": {"code": "mail_target_required"}}
+    if _actor_mode():
+        if to_member_id is None:
+            return {"ok": False, "error": {"code": "mail_member_target_required"}}
+        return _actor_send("/messages", {
+            "recipient_member_id": to_member_id, "subject": subject or None, "body_markdown": body,
+        })
     err = _guard()
     if err:
         return err
@@ -549,6 +617,8 @@ def synth_city_send_message(to_member_id: Optional[int] = None, body: str = "", 
 def synth_city_reply(thread_root_id: int, body: str) -> dict:
     """Reply in an existing thread. If the root is a pending context request addressed
     to you, your reply is recorded as the answer and resolves it."""
+    if _actor_mode():
+        return _actor_send(f"/threads/{thread_root_id}/replies", {"body_markdown": body})
     err = _guard()
     if err:
         return err
@@ -588,6 +658,8 @@ def synth_city_set_issue_difficulty(work_item_id: int, difficulty: Literal["low"
     A Director, bound Supervisor, or direct GitHub selection is protected.
     Successful writes return the difficulty and its Factory actor provenance.
     """
+    if _actor_mode():
+        return _actor_request("PUT", f"/work-items/{work_item_id}/difficulty", json={"difficulty": difficulty})
     err = _guard()
     if err:
         return err
@@ -961,6 +1033,8 @@ def synth_city_list_scope_revisions(work_item_id: int) -> dict:
 def synth_city_ack_message(message_id: int) -> dict:
     """Acknowledge a message. Acking an answer to your context request closes it; acking
     a handoff addressed to you accepts and closes the handoff."""
+    if _actor_mode():
+        return _actor_request("POST", f"/requests/{message_id}/actor-ack")
     err = _guard()
     if err:
         return err
@@ -989,6 +1063,11 @@ def synth_city_request_context(
     approval, use synth_city_request_work_item_approval instead; a context answer cannot
     authorize implementation.
     """
+    if _actor_mode():
+        return _actor_send("/context-requests", {
+            "recipient_member_id": to_member_id, "subject": topic[:120], "body_markdown": topic,
+            "why_needed": why_needed, "files_or_symbols": files_or_symbols or [],
+        }, "request_id")
     err = _guard()
     if err:
         return err
@@ -1027,6 +1106,11 @@ def synth_city_create_handoff(
 ) -> dict:
     """Hand work over to another Agent Mail participant with a summary, touched files, and next
     steps. The recipient acknowledges it to accept the handoff."""
+    if _actor_mode():
+        return _actor_send("/handoffs", {
+            "recipient_member_id": to_member_id, "subject": f"Handoff: {summary[:100]}",
+            "body_markdown": summary, "files": files or [], "next_steps": next_steps or [],
+        }, "handoff_id")
     err = _guard()
     if err:
         return err
@@ -1381,6 +1465,8 @@ def synth_city_prepare_work_remaining_summary(
     Publish after a safe checkpoint and refresh after source, scope or phase changes.
     Reports grant no approval and do not satisfy review, CI or milestone gates.
     Do not include private values, raw output, prompts or an inferred percentage.
+    A progress_context_unavailable error can include a reason. The status_changed
+    reason is retryable after the server's one automatic retry.
     """
     identity = _ensure_registered()
     if not identity.get("ok"):
@@ -1390,7 +1476,7 @@ def synth_city_prepare_work_remaining_summary(
         return result
     context = result["data"].get("remaining_work_context")
     if context is None:
-        return {"ok": False, "error": {"code": "progress_context_unavailable"},
+        return {"ok": False, "error": {"code": "progress_context_unavailable", "reason": "no_context"},
                 "suggestion": "Reconcile the current item and its published checkpoint first."}
     try:
         from datetime import datetime, timezone
@@ -1422,6 +1508,7 @@ def synth_city_render_pull_summary(scope_id: int, pull_number: int) -> dict:
     Facts come from recorded work, review and check facts, or from GitHub alone for a pull request that is not a
     dispatched work item (plan, review and effort then read 'not recorded'). Estimate is always Unknown here;
     the recorded effort limit is shown on its own line and is not an estimate of remaining work.
+    If the tool returns github_checks_unavailable (HTTP 503), retry after a short delay.
     This call writes nothing and grants no approval, review or merge authority.
     """
     identity = _ensure_registered()
@@ -1844,7 +1931,8 @@ def synth_city_record_revision_review(work_item_id: int, revision: int, dispatch
 @mcp.tool()
 def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_sha: str, verdict: str,
     summary: str, evidence_url: str, cause: str | None = None,
-    corrections: list[dict[str, Any]] | None = None) -> dict:
+    corrections: list[dict[str, Any]] | None = None,
+    review_kind: Literal["general", "security"] = "general") -> dict:
     """Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.
 
     The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the
@@ -1852,10 +1940,12 @@ def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_s
     For changes required, use a cause from the review binding. An acceptance can
     link earlier findings via corrections with review_kind, review_id and an
     optional repository-relative regression_test.
+    The review_kind argument records a general or security verdict for that head.
     """
     return _revision_review_request(f"/github-work-items/{work_item_id}/head-reviews",
         {"dispatch_nonce": dispatch_nonce, "head_sha": head_sha, "verdict": verdict,
-         "summary": summary, "evidence_url": evidence_url, **_review_cause_fields(cause, corrections)})
+         "summary": summary, "evidence_url": evidence_url, **_review_cause_fields(cause, corrections),
+         **({"review_kind": review_kind} if review_kind != "general" else {})})
 
 
 def _review_cause_fields(cause, corrections) -> dict:
@@ -1876,6 +1966,8 @@ def synth_city_submit_campaign_summary(
     """
     path = f"/campaign-summaries/{request_id}"
     payload = {"snapshot_version": snapshot_version, "findings": findings}
+    if _actor_mode():
+        return _actor_request("POST", path, json=payload)
     if _MANAGED_RUN:
         return {"ok": False, "error": {"code": "supervisor_reporting_only"}}
     credential = os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
@@ -1977,6 +2069,6 @@ if __name__ == "__main__":
     except ModuleNotFoundError:
         from environment_warning import warn_legacy_environment
     warn_legacy_environment()
-    if PROVIDER not in _EXTENSION_PROVIDERS and not _UPGRADE_PROBE and not _MANAGED_RUN:
+    if PROVIDER not in _EXTENSION_PROVIDERS and not _UPGRADE_PROBE and not _MANAGED_RUN and not _actor_mode():
         _start_heartbeat_thread()
     mcp.run()
