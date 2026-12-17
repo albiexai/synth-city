@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -107,13 +108,23 @@ func TestAgentPaneClearsOnSelectionChange(t *testing.T) {
 	}
 }
 
+// boardTick delivers a board read through Update, as the program does, and then the commands it starts.
+// The interval is short so that the timer Update schedules does not hold the test.
+func boardTick(m *model) {
+	m.interval = time.Millisecond
+	m.start(board)
+	_, cmd := m.Update(result{resource: board, ticket: m.reads[board].ticket, page: page(m.page.Items...)})
+	deliverAgent(m, cmd)
+}
+
 func TestAgentPaneDiscoversOncePerSelection(t *testing.T) {
 	m, s := agentBoard(t, 2)
-	settleAgent(m)
-	deliverAgent(m, m.agentTick())
-	deliverAgent(m, m.agentTick())
-	if s.panesCalls != 1 || len(s.tailCalls) != 3 {
-		t.Fatalf("three ticks on one item made %d discoveries and %d reads", s.panesCalls, len(s.tailCalls))
+	settleAgent(m) // finds the agent, and reads its output once
+	for range 3 {
+		boardTick(m)
+	}
+	if s.panesCalls != 1 || len(s.tailCalls) != 4 {
+		t.Fatalf("three board reads on one item made %d discoveries and %d output reads, want 1 and 4", s.panesCalls, len(s.tailCalls))
 	}
 	// A read that is still running is not started twice.
 	cmd := m.agentTick()
@@ -124,10 +135,10 @@ func TestAgentPaneDiscoversOncePerSelection(t *testing.T) {
 	// A frozen board and a closed pane read nothing.
 	before := len(s.tailCalls)
 	m.frozen = true
-	deliverAgent(m, m.agentTick())
+	boardTick(m)
 	m.frozen = false
 	m.key("L", epoch)
-	deliverAgent(m, m.agentTick())
+	boardTick(m)
 	if len(s.tailCalls) != before || s.panesCalls != 1 {
 		t.Fatalf("a frozen board or a closed pane read (%d reads, %d discoveries)", len(s.tailCalls), s.panesCalls)
 	}
@@ -135,7 +146,7 @@ func TestAgentPaneDiscoversOncePerSelection(t *testing.T) {
 	m.key("L", epoch)
 	m.key("shift+down", epoch)
 	settleAgent(m)
-	deliverAgent(m, m.agentTick())
+	boardTick(m)
 	if s.panesCalls != 2 {
 		t.Fatalf("a new selection made %d discoveries in all", s.panesCalls)
 	}
