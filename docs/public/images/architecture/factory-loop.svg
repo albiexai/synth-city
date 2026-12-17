@@ -84,9 +84,9 @@
 <text x="285" y="447" font-size="15.5" fill="#57534e">marked on item</text>
 
 <rect x="522" y="372" width="214" height="86" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="2"/>
-<text x="534" y="400" font-size="17" font-weight="700" fill="#1e293b">Deferred</text>
+<text x="534" y="400" font-size="17" font-weight="700" fill="#1e293b">Not merged</text>
 <text x="534" y="427" font-size="16" font-weight="600" fill="#334155">cancelled · deferred</text>
-<text x="534" y="447" font-size="15.5" fill="#57534e">ended out of scope</text>
+<text x="534" y="447" font-size="15.5" fill="#57534e">closed, or moved out of scope</text>
 
 <!-- Finished -> Campaign snapshot & retrospective -->
 <line x1="24" y1="484" x2="736" y2="484" stroke="#d6d3d1" stroke-width="1.5"/>
