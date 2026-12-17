@@ -1,9 +1,9 @@
 # Client Previews (TUI and Android)
 
-Alongside the primary React web UI, Albiex Synth City **v4.5** ships two preview clients in `clients/`:
+Alongside the primary React web UI, Albiex Synth City **v4.6** ships two preview clients in `clients/`:
 
 - **`clients/synth`** — a Go terminal UI (TUI) and CLI for watching workboards, checking campaign progress and Supervisor reports, reading GitHub issues, and attaching to live agent terminals.
-- **`clients/mobile`** — an Android-first Flutter prototype for read-only factory monitoring and read-only live terminal viewing against a disposable controller.
+- **`clients/mobile`** — an Android-first Flutter app for read-only factory monitoring and read-only live terminal viewing. It signs in to v4.6 factories with sign-in on, over HTTPS.
 
 ::: info Preview status
 Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. With [sign-in](/guide/users-and-team-directors) on, factory reads require a signed-in user. The TUI signs in with GitHub (`I`; `O` signs out) and then sends your session. The Android preview signs in with the GitHub device flow and keeps one read-only phone session for each factory. It needs Synth City 4.6 or later and HTTPS for a real factory, and it has no Director key field. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
@@ -70,10 +70,10 @@ See [`clients/synth/README.md`](https://github.com/albiexai/synth-city/blob/mast
 
 ## Android Preview (`clients/mobile`)
 
-`clients/mobile` is an Android-first Flutter prototype (**iOS is not configured**) for read-only factory observation.
+`clients/mobile` is an Android-first Flutter app (**iOS is not configured**) for read-only factory observation.
 
-::: warning Use a disposable controller with the Android preview
-The Android preview has **no Director key input and no factory write actions**. It signs in with the GitHub device flow and keeps a read-only phone session for each factory, encrypted with the Android Keystore. Point it at a disposable local test controller over `adb reverse` — never expose a live controller on your LAN or weaken Android's cleartext network policy.
+::: info Connecting the Android app
+The Android app has **no Director key input and no factory write actions**. It signs in with the GitHub device flow and keeps a read-only phone session for each factory, encrypted with the Android Keystore. A real factory needs v4.6 or later, HTTPS and sign-in on; add it by scanning the QR code under **Installation → Settings in force**. For development, a debug build can read a disposable local test controller anonymously over `adb reverse`, as below. Never expose a live controller on your LAN or weaken Android's cleartext network policy.
 :::
 
 ### Prerequisites and quick run

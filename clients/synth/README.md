@@ -64,6 +64,16 @@ synth work show ID [--json]
 
 Flags may appear before or after the subcommand (for example `synth --server http://127.0.0.1:8000 work list --json`).
 
+### Sign in
+
+With sign-in on, `synth` uses a GitHub session for each factory.
+
+1. Run `synth sign in`, or press `I` on the workboard.
+2. Open the address it prints and enter the code it shows.
+3. Approve with an admitted GitHub account.
+
+The session is kept in `$XDG_CONFIG_HOME/synth/sessions.json` (default `~/.config/synth/sessions.json`) with permissions `0600`, for that controller only. With a session, the client never sends `SYNTH_CITY_OPERATOR_TOKEN`, and says once that it ignores it. `synth sign out`, or `O`, signs out.
+
 ### Remember and switch factories
 
 With saved factories, `synth` and `synth watch` start in **Factories**.
@@ -141,7 +151,7 @@ With no active campaign, the board shows all time and explains why. If the board
 | `/` | Search across pages by GitHub issue number within the current team, campaign and category filters |
 | `[` / `]` | Previous / next workboard page |
 | `n` | Open **Needs you** for the current team filter (`Enter` opens the referenced work item, agent list, or Supervisor panel) |
-| `S` (`Shift+s`) | Observe a team's Supervisor check-ins and last report (read-only; requires `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback) |
+| `S` (`Shift+s`) | Open the team's **Supervisor**: check-ins and last report, and for its owner Watch, Type, Launch, Stop, Restart and Reconnect (with sign-in on, uses your session; with sign-in off, requires `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback) |
 | `H` | Open the **Overview**: the controller's counts and each active campaign's progress (see below) |
 | `p` | View active campaign progress by team (`r` refreshes) |
 | `v` | Hide / show **Observed Changes** (hidden changes are still recorded) |
@@ -215,8 +225,9 @@ A controller older than 4.5 has no Overview route. The screen then says `Overvie
 
 ## Security and credentials
 
-- **Director key (`SYNTH_CITY_OPERATOR_TOKEN`):** Required only for read-only **Supervisor observation (`S`)** and **interactive terminal attachment (`w`)**. Sent in `X-Synth-City-Operator-Token`. (Note: the backend itself reads `OPERATOR_TOKEN` from `backend/.env`.)
+- **Sign-in session:** With sign-in on, every request carries your session in `X-Synth-City-User-Session`, and the Director key is never sent. See [Sign in](#sign-in).
+- **Director key (`SYNTH_CITY_OPERATOR_TOKEN`):** With sign-in off, required only for **Supervisor observation (`S`)** and **interactive terminal attachment (`w`)**. Sent in `X-Synth-City-Operator-Token`. (Note: the backend itself reads `OPERATOR_TOKEN` from `backend/.env`.)
 - **HTTPS or loopback guard:** `synth` refuses to send `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to any non-loopback host (`operator credentials require HTTPS or a loopback controller`). Use HTTPS or an SSH loopback tunnel (`ssh -L 8000:127.0.0.1:8000 ...` with `--server-name`).
-- **Terminal tokens:** For interactive terminal attachment, `SYNTH_CITY_OPERATOR_TOKEN` is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant.
+- **Terminal tokens:** For interactive terminal attachment, the credential (your session, or `SYNTH_CITY_OPERATOR_TOKEN` with sign-in off) is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant.
 - **GitHub issue credentials:** Reading private GitHub issues and pull request files (`i`, `D`) calls `api.github.com` directly using your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com`. Those credentials are never sent to the Synth City controller, and the controller's Director key is never sent to GitHub.
 - **Transport hardening:** `synth` does not follow HTTP redirects, caps Factory controller responses at 8 MiB (GitHub API responses at 1 MiB), and neutralizes untrusted terminal control and bidi sequences before rendering TUI views, GitHub issues, and pane previews (live attached terminals stream raw PTY output and reset terminal modes on detach).
