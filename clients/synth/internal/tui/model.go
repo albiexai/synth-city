@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"synth.local/client/internal/agentterm"
 	"synth.local/client/internal/factory"
@@ -919,6 +920,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case tea.BackgroundColorMsg:
 		setBackground(msg.IsDark())
+	case tea.ColorProfileMsg:
+		setColourProfile(lipgloss.Complete(msg.Profile))
 	case tea.PasteMsg:
 		if m.search != nil && !m.overlayHidden {
 			m.search.typeText(msg.Content)
