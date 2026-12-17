@@ -84,10 +84,11 @@ func (m *model) timeNow() time.Time {
 func (m *model) followIssue() tea.Cmd {
 	issueNew, issueWait := m.followIssuePane()
 	prNew, prWait := m.followPR()
-	if issueNew || prNew {
+	agentNew, agentWait := m.followAgent()
+	if issueNew || prNew || agentNew {
 		m.ticket++
 	}
-	if issueWait || prWait {
+	if issueWait || prWait || agentWait {
 		return m.settle()
 	}
 	return nil
@@ -133,6 +134,17 @@ func sameIssue(a, b factory.Work) bool {
 	return a.ID == b.ID && a.GitHubOwner == b.GitHubOwner && a.GitHubRepo == b.GitHubRepo && a.IssueNumber == b.IssueNumber
 }
 
+// joinCmds runs two commands. It returns one of them as it is when the other is nil.
+func joinCmds(a, b tea.Cmd) tea.Cmd {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	}
+	return tea.Batch(a, b)
+}
+
 func (m *model) settle() tea.Cmd {
 	ticket := m.ticket
 	return tea.Tick(settleDelay, func(time.Time) tea.Msg { return settleMsg{ticket} })
@@ -150,6 +162,9 @@ func (m *model) settled(msg settleMsg) tea.Cmd {
 	}
 	if v := m.ppane; v != nil && v.cancel == nil && v.pending {
 		cmds = append(cmds, m.fetchPR(v))
+	}
+	if v := m.apane; v != nil && v.cancelFind == nil && v.pending {
+		cmds = append(cmds, m.findAgents(v))
 	}
 	switch len(cmds) {
 	case 0:
@@ -225,13 +240,15 @@ func (m *model) closePane(k paneKind) {
 		m.dropIssuePane()
 	case panePR:
 		m.dropPRPane()
+	case paneAgent:
+		m.dropAgentPane()
 	}
 }
 
 // resumeIssue starts the read that a freeze held back.
 func (m *model) resumeIssue() tea.Cmd {
 	waiting := func(pending bool, cancel context.CancelFunc) bool { return pending && cancel == nil }
-	if v, p := m.ipane, m.ppane; (v != nil && waiting(v.pending, v.cancel)) || (p != nil && waiting(p.pending, p.cancel)) {
+	if v, p, a := m.ipane, m.ppane, m.apane; (v != nil && waiting(v.pending, v.cancel)) || (p != nil && waiting(p.pending, p.cancel)) || (a != nil && waiting(a.pending, a.cancelFind)) {
 		return m.settle()
 	}
 	return nil

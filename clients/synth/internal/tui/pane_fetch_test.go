@@ -495,8 +495,8 @@ func TestOpeningFromAnotherPaneShowsTheNewPane(t *testing.T) {
 // terminal size, on a fresh board that has those panes open.
 func paneStates(t *testing.T, fn func(name string, m *model, open []paneKind, focus int, full bool, height int)) {
 	t.Helper()
-	kinds := []paneKind{paneDetails, paneIssue, panePR}
-	keyOf := map[paneKind]string{paneDetails: "d", paneIssue: "i", panePR: "D"}
+	kinds := []paneKind{paneDetails, paneIssue, panePR, paneAgent}
+	keyOf := map[paneKind]string{paneDetails: "d", paneIssue: "i", panePR: "D", paneAgent: "L"}
 	for _, size := range [][2]int{{80, 18}, {80, 24}, {80, 45}, {160, 18}, {160, 24}, {160, 45}} {
 		for mask := range 1 << len(kinds) { // which panes are open
 			var open []paneKind
@@ -535,8 +535,8 @@ func boxed(view, title string) bool {
 // opened must be drawn, and must have focus when it was opened from another pane. A pane
 // that was closed leaves the previous open pane, or the list, drawn.
 func TestOpeningAndClosingSweep(t *testing.T) {
-	titles := map[paneKind]string{paneDetails: "Details · work #101", paneIssue: "Reading issue #1…", panePR: "Reading PR #201…"}
-	for key, target := range map[string]paneKind{"d": paneDetails, "enter": paneDetails, "i": paneIssue, "D": panePR} {
+	titles := map[paneKind]string{paneDetails: "Details · work #101", paneIssue: "Reading issue #1…", panePR: "Reading PR #201…", paneAgent: "Agent"}
+	for key, target := range map[string]paneKind{"d": paneDetails, "enter": paneDetails, "i": paneIssue, "D": panePR, "L": paneAgent} {
 		paneStates(t, func(name string, m *model, open []paneKind, focus int, full bool, height int) {
 			name += " key " + key
 			m.key(key, epoch)

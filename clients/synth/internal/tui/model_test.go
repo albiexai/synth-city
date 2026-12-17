@@ -29,6 +29,12 @@ type script struct {
 	searchNumber  int64
 	panes         []factory.AgentPane
 	panesTeam     int64
+	panesCalls    int
+	tailCalls     []string
+	tailText      string
+	tailFor       map[string]string
+	tailErr       error
+	tailErrFor    map[string]error
 	roster        []factory.TeamPreset
 	listPages     []factory.CampaignPage
 	listQueries   []factory.CampaignQuery
@@ -94,11 +100,27 @@ func (s *script) SearchIssue(ctx context.Context, q factory.Query, n int64) ([]f
 }
 func (s *script) AgentPanes(ctx context.Context, team int64) ([]factory.AgentPane, error) {
 	s.lastCtx, s.panesTeam = ctx, team
+	s.panesCalls++
 	return s.panes, nil
 }
 
 func (s *script) Inbox(context.Context, int64) (factory.Inbox, error)            { return factory.Inbox{}, nil }
 func (s *script) PreviewPane(context.Context, factory.AgentPane) (string, error) { return "", nil }
+
+// PreviewPaneTail answers with the text for the pane, else tailText, and counts the calls.
+func (s *script) PreviewPaneTail(_ context.Context, pane factory.AgentPane) (string, error) {
+	s.tailCalls = append(s.tailCalls, pane.Pane)
+	if err, ok := s.tailErrFor[pane.Pane]; ok {
+		return "", err
+	}
+	if s.tailErr != nil {
+		return "", s.tailErr
+	}
+	if text, ok := s.tailFor[pane.Pane]; ok {
+		return text, nil
+	}
+	return s.tailText, nil
+}
 func (s *script) Supervisor(ctx context.Context, team int64) (factory.SupervisorObservation, error) {
 	s.lastCtx = ctx
 	return factory.SupervisorObservation{Status: "none"}, nil
