@@ -15,14 +15,14 @@ Albiex Synth City loads backend settings from process environment variables and 
 
 ## Backend settings (`backend/app/config.py`)
 
-All 66 `Settings` fields in v4.5 are grouped below.
+All 68 `Settings` fields in v4.6 are grouped below.
 
 ### Application, API, and CORS
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
 | `APP_NAME` | `str` | `"Albiex Synth City"` | FastAPI title and `name` field on `/health` and fallback `/` |
-| `APP_VERSION` | `str` | `"4.5.0"` | FastAPI version and `version` field on `/health` and fallback `/` |
+| `APP_VERSION` | `str` | `"4.6.0"` | FastAPI version and `version` field on `/health` and fallback `/` |
 | `DEBUG` | `bool` | `false` | Enables SQLAlchemy SQL statement logging (`echo=DEBUG`); bound parameter values stay redacted (`hide_parameters=True`) |
 | `API_V1_PREFIX` | `str` | `"/api/v1"` | URL prefix for all v1 API routes |
 | `CORS_ORIGINS` | `list[str]` | `["http://localhost:5173", "http://127.0.0.1:5173"]` | Allowed CORS origins; also used for `ui` vs `api` audit attribution when checking the browser `Origin` header |
@@ -97,7 +97,9 @@ Sign-in is off by default. It turns on only when `GITHUB_OAUTH_CLIENT_ID`, `GITH
 | `GITHUB_DEVICE_FLOW_ENABLED` | `bool` | `false` | Enables device-code sign-in for clients. Has no effect while sign-in is off |
 | `SYNTH_CITY_PUBLIC_URL` | `str` | `""` | Public base URL of the factory; the OAuth callback is `<SYNTH_CITY_PUBLIC_URL>/auth/callback` |
 | `USER_SESSION_IDLE_MINUTES` | `int` | `720` | `>= 15`; a user session expires after this much inactivity. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes early |
-| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours |
+| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS` |
+| `MOBILE_SESSION_MAX_HOURS` | `int` | `720` | `>= 1`; absolute lifetime of a read-only mobile session (30 days) |
+| `MOBILE_SESSION_IDLE_MINUTES` | `int` | `10080` | `>= 15`; a mobile session expires after this much inactivity (seven days) |
 
 ### GitHub integration and autonomous dispatch
 
