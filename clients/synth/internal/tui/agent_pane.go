@@ -18,7 +18,8 @@ type agentPane struct {
 	work                     factory.Work
 	pending, unread, noOwner bool // pending: the agents are not found yet
 	cancelFind, cancelTail   context.CancelFunc
-	found                    bool // exactly one agent owns the item
+	findSeq                  uint64 // the discovery that counts: an answer to an older one is dropped
+	found                    bool   // exactly one agent owns the item
 	match                    factory.AgentPane
 	matches                  int
 	err                      error
@@ -32,14 +33,16 @@ type agentPane struct {
 // agentFound is the answer of the agent discovery. agentTail is the answer of an output read.
 type agentFound struct {
 	pane  *agentPane
+	seq   uint64
 	panes []factory.AgentPane
 	err   error
 }
 
 type agentTail struct {
-	pane *agentPane
-	text string
-	err  error
+	pane  *agentPane
+	match factory.AgentPane // the agent that was read
+	text  string
+	err   error
 }
 
 // ownerPane finds the agent that owns an item. It finds none unless the item has a team and an
@@ -93,19 +96,23 @@ func (m *model) followAgent() (changed, settle bool) {
 }
 
 func (m *model) findAgents(v *agentPane) tea.Cmd {
+	if v.cancelFind != nil {
+		v.cancelFind() // one discovery at a time
+	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	v.cancelFind = cancel
-	team, client := v.work.TeamID, m.client
+	v.findSeq++
+	seq, team, client := v.findSeq, v.work.TeamID, m.client
 	return func() tea.Msg {
 		panes, err := client.AgentPanes(ctx, team)
-		return agentFound{v, panes, err}
+		return agentFound{v, seq, panes, err}
 	}
 }
 
 // receiveAgentFound keeps the answer only for the pane on screen. With one owner, it starts reading its output.
 func (m *model) receiveAgentFound(msg agentFound) tea.Cmd {
 	v := msg.pane
-	if v != m.apane {
+	if v != m.apane || msg.seq != v.findSeq {
 		return nil
 	}
 	if v.cancelFind != nil {
@@ -115,8 +122,13 @@ func (m *model) receiveAgentFound(msg agentFound) tea.Cmd {
 	if msg.err != nil {
 		return nil
 	}
+	old := v.match
 	v.match, v.matches = ownerPane(msg.panes, v.work)
 	v.found = v.matches == 1
+	if !v.found || v.match.Pane != old.Pane || v.match.Target != old.Target {
+		// No agent, several agents, or another agent than before (it was relaunched): the old text is not this agent's.
+		v.text, v.has, v.lines, v.width, v.follow = "", false, nil, 0, true
+	}
 	if !v.found {
 		return nil
 	}
@@ -132,15 +144,15 @@ func (m *model) readTail(v *agentPane) tea.Cmd {
 	pane, client := v.match, m.client
 	return func() tea.Msg {
 		text, err := client.PreviewPaneTail(ctx, pane)
-		return agentTail{v, text, err}
+		return agentTail{v, pane, text, err}
 	}
 }
 
 // receiveAgentTail keeps the output only for the pane on screen, so that output of another item never shows.
 func (m *model) receiveAgentTail(msg agentTail) {
 	v := msg.pane
-	if v != m.apane {
-		return
+	if v != m.apane || !v.found || msg.match.Pane != v.match.Pane || msg.match.Target != v.match.Target {
+		return // the pane moved on, or the agent it read is not the one it shows
 	}
 	if v.cancelTail != nil {
 		v.cancelTail()
@@ -213,18 +225,15 @@ func (m *model) agentPaneKey(key string, now time.Time) (tea.Cmd, bool) {
 		return nil, false
 	}
 	if key == "r" {
-		switch {
-		case v.cancelFind != nil || v.cancelTail != nil:
+		if v.cancelFind != nil || v.cancelTail != nil { // a read is running
 			return nil, true
-		case !v.found && v.matches == 0 && v.err != nil: // the agents could not be found: look again
-			v.pending, v.err = true, nil
-			return m.findAgents(v), true
-		case v.found:
-			return m.readTail(v), true
 		}
-		return nil, false
+		// Look for the agents again before reading: the agent may have been relaunched, or may
+		// have started since. No read runs until the discovery answers, and one press makes one discovery.
+		v.pending, v.err, v.found = true, nil, false
+		return m.findAgents(v), true
 	}
-	if !v.found || !v.has {
+	if !v.found || !v.has || v.err != nil {
 		return nil, false
 	}
 	w, h := m.paneInner(paneAgent, now)

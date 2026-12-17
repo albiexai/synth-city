@@ -329,3 +329,102 @@ func TestAgentPaneGoldens(t *testing.T) {
 		})
 	}
 }
+
+// An agent that is relaunched gets a new terminal. r must look for the agents again, before it reads.
+func TestAgentPaneRetryRediscoversARelaunchedAgent(t *testing.T) {
+	m, s := agentBoard(t, 1)
+	s.tailFor = map[string]string{"%1": "output of the first agent", "%7": "output of the relaunched agent"}
+	settleAgent(m)
+	if v := m.view(); !strings.Contains(v, "output of the first agent") {
+		t.Fatalf("the first output is not shown:\n%s", v)
+	}
+	// The old terminal is gone: its read fails, and the pane says so, with no scroll keys.
+	s.tailErrFor = map[string]error{"%1": errors.New("Factory HTTP 404")}
+	deliverAgent(m, m.agentTick())
+	v := m.view()
+	if !strings.Contains(v, "Factory HTTP 404") || !strings.Contains(v, "r retry") || strings.Contains(v, "↑/↓ scroll") || !strings.Contains(v, "r refresh") {
+		t.Fatalf("a failed read does not show the error, a retry and a footer without scroll keys:\n%s", v)
+	}
+	// The agent is relaunched in the same slot. r finds it before it reads.
+	s.panes[0].Pane = "%7"
+	discoveries, reads := s.panesCalls, len(s.tailCalls)
+	tail := m.receiveAgentFound(mustCmd(t, m, "r")().(agentFound))
+	if v := m.view(); strings.Contains(v, "first agent") || !strings.Contains(v, "Reading agent output…") {
+		t.Fatalf("the old agent's text stays once another agent is found:\n%s", v)
+	}
+	deliverAgent(m, tail)
+	if s.panesCalls != discoveries+1 || len(s.tailCalls) != reads+1 || s.tailCalls[len(s.tailCalls)-1] != "%7" {
+		t.Fatalf("r made %d discoveries and read %v, want one discovery and a read of %%7", s.panesCalls-discoveries, s.tailCalls[reads:])
+	}
+	if v := m.view(); !strings.Contains(v, "output of the relaunched agent") || strings.Contains(v, "first agent") || strings.Contains(v, "404") {
+		t.Fatalf("the relaunched agent is not shown, or the old one is:\n%s", v)
+	}
+	// Each press makes one discovery, even when the same agent answers.
+	discoveries = s.panesCalls
+	deliverAgent(m, mustCmd(t, m, "r"))
+	deliverAgent(m, mustCmd(t, m, "r"))
+	if s.panesCalls != discoveries+2 {
+		t.Fatalf("two presses made %d discoveries", s.panesCalls-discoveries)
+	}
+}
+
+func TestAgentPaneRetryHandlesAnAbsentAndAnAmbiguousAgent(t *testing.T) {
+	m, s := agentBoard(t, 1)
+	s.tailFor = map[string]string{"%1": "output of the first agent"}
+	settleAgent(m)
+	// The agent is gone: no agent, and the old text goes.
+	panes := s.panes
+	s.panes = nil
+	deliverAgent(m, mustCmd(t, m, "r"))
+	v := m.view()
+	if !strings.Contains(v, "No agent terminal for this item") || strings.Contains(v, "first agent") || !strings.Contains(v, "r refresh") {
+		t.Fatalf("an absent agent leaves its text, or no way to look again:\n%s", v)
+	}
+	// Two agents in the slot: ambiguous, and nothing is read.
+	reads := len(s.tailCalls)
+	s.panes = append(append([]factory.AgentPane{}, panes...), factory.AgentPane{Pane: "%9", Name: "Twin", TeamID: 3, SlotID: 11})
+	deliverAgent(m, mustCmd(t, m, "r"))
+	if v := m.view(); !strings.Contains(v, "Several agents match; press m to choose") || len(s.tailCalls) != reads {
+		t.Fatalf("an ambiguous agent is read (%v):\n%s", s.tailCalls[reads:], v)
+	}
+	// The agent starts again: the next r finds it.
+	s.panes = panes
+	deliverAgent(m, mustCmd(t, m, "r"))
+	if v := m.view(); !strings.Contains(v, "output of the first agent") {
+		t.Fatalf("r did not find an agent that started later:\n%s", v)
+	}
+}
+
+func TestAgentPaneDropsStaleDiscoveryAndDuplicateRetry(t *testing.T) {
+	m, s := agentBoard(t, 1)
+	settleAgent(m)
+	v := m.apane
+	// A second discovery makes the first one's answer stale.
+	first, second := m.findAgents(v), m.findAgents(v)
+	stale, fresh := first().(agentFound), second().(agentFound)
+	if cmd := m.receiveAgentFound(agentFound{stale.pane, stale.seq, []factory.AgentPane{{Pane: "%5", TeamID: 3, SlotID: 11}}, nil}); cmd != nil || v.match.Pane == "%5" {
+		t.Fatal("a stale discovery answer was used")
+	}
+	deliverAgent(m, m.receiveAgentFound(fresh)) // the current answer is used, and its read follows
+	if v.cancelFind != nil || v.cancelTail != nil || !v.found {
+		t.Fatal("the current discovery's answer was not used")
+	}
+	// A second press while a discovery runs makes no second discovery.
+	calls := s.panesCalls
+	cmd := mustCmd(t, m, "r")
+	if again := m.key("r", epoch); again != nil {
+		t.Fatal("r started a second discovery while one was running")
+	}
+	deliverAgent(m, cmd)
+	if s.panesCalls != calls+1 {
+		t.Fatalf("the presses made %d discoveries", s.panesCalls-calls)
+	}
+	// A late read of the old agent is dropped once another agent is found.
+	s.panes = []factory.AgentPane{{Pane: "%8", Name: "New", TeamID: 3, SlotID: 11}}
+	s.tailFor = map[string]string{"%8": "new agent text"}
+	deliverAgent(m, mustCmd(t, m, "r"))
+	m.receiveAgentTail(agentTail{v, factory.AgentPane{Pane: "%1"}, "text of the old terminal", nil})
+	if view := m.view(); strings.Contains(view, "old terminal") || !strings.Contains(view, "new agent text") {
+		t.Fatalf("a late read of the old agent was shown:\n%s", view)
+	}
+}

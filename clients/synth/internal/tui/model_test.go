@@ -34,6 +34,7 @@ type script struct {
 	tailText      string
 	tailFor       map[string]string
 	tailErr       error
+	tailErrFor    map[string]error
 	roster        []factory.TeamPreset
 	listPages     []factory.CampaignPage
 	listQueries   []factory.CampaignQuery
@@ -109,6 +110,9 @@ func (s *script) PreviewPane(context.Context, factory.AgentPane) (string, error)
 // PreviewPaneTail answers with the text for the pane, else tailText, and counts the calls.
 func (s *script) PreviewPaneTail(_ context.Context, pane factory.AgentPane) (string, error) {
 	s.tailCalls = append(s.tailCalls, pane.Pane)
+	if err, ok := s.tailErrFor[pane.Pane]; ok {
+		return "", err
+	}
 	if s.tailErr != nil {
 		return "", s.tailErr
 	}

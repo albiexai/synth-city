@@ -614,7 +614,7 @@ func keyStrip(s screen, p ink) string {
 	ag := s.AgentPane
 	agentFocus := s.Panes.focus == int(paneAgent) && s.Panes.open[paneAgent] && ag != nil
 	agentKeys := agentFocus && !ag.noOwner && !ag.unread
-	agentTakesR := agentKeys && (ag.found || ag.err != nil || ag.cancelFind != nil)
+	agentTakesR := agentKeys // r looks for the agent again, and reads its output
 	issueHint := "i issue"
 	if s.Panes.open[paneIssue] {
 		issueHint = "i hide issue"
@@ -666,12 +666,12 @@ func keyStrip(s screen, p ink) string {
 			hints = append(hints, "o open files")
 		} else if agentFocus {
 			hints = nil
-			if agentKeys && ag.found && ag.has {
+			if agentKeys && ag.found && ag.has && ag.err == nil {
 				hints = []string{"↑/↓ scroll", "PgUp/PgDn page"}
 			}
 			hints = append(hints, "Tab next", "Shift+↑/↓ item")
-			if agentKeys && ag.cancelFind == nil && ag.cancelTail == nil && (ag.found || ag.err != nil) {
-				hints = append(hints, "r refresh") // r reads the output again, or looks for the agent again
+			if agentKeys && ag.cancelFind == nil && ag.cancelTail == nil {
+				hints = append(hints, "r refresh") // r looks for the agent again, then reads its output
 			}
 			hints = append(hints, "m choose agent")
 		} else if s.Panes.focus == int(paneIssue) || s.Panes.focus == int(panePR) { // nothing to read: the pane takes no reading keys
