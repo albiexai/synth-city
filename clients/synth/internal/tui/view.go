@@ -235,7 +235,7 @@ func render(s screen) string {
 	var body []string
 	switch {
 	case s.Help:
-		body = helpRows(s, p)
+		body = helpWindow(helpRows(s, p), s.HelpScroll, f.body, p, s.Width)
 	case s.Follow || s.Inspect:
 		body, _ = detailRows(s, p, s.Width, f.body)
 	case len(s.Panes.visible()) > 0:
@@ -619,6 +619,13 @@ func keyStrip(s screen, p ink) string {
 	if s.Panes.open[paneIssue] {
 		issueHint = "i hide issue"
 	}
+	prHint, agentHint := "D PR", "L agent"
+	if s.Panes.open[panePR] {
+		prHint = "D hide PR"
+	}
+	if s.Panes.open[paneAgent] {
+		agentHint = "L hide agent"
+	}
 	hasPR := s.Detail != nil && s.Detail.PR > 0
 	feedHint := "v hide changes"
 	if s.FeedHidden {
@@ -627,6 +634,9 @@ func keyStrip(s screen, p ink) string {
 	switch {
 	case s.Help:
 		hints = []string{"? close", "Esc back"}
+		if _, limit := helpLayout(len(helpRows(s, false)), compose(s, false).body); limit > 0 { // the help is cut off: it scrolls
+			hints = []string{"↑/↓ scroll", "PgUp/PgDn page", "? close", "Esc back"}
+		}
 	case s.Follow:
 		hints = []string{"i issue", "m agents", feedHint, "p campaigns", "o browser", "y copy URL"}
 		if hasPR {
@@ -693,7 +703,7 @@ func keyStrip(s screen, p ink) string {
 		if s.Panes.open[paneDetails] {
 			details = "d hide details"
 		}
-		hints = []string{details, "n needs you", issueHint, "/ find", "m agents", "S Supervisor", feedHint}
+		hints = []string{details, "n needs you", issueHint, prHint, agentHint, "/ find", "m agents", "S Supervisor", feedHint}
 		if s.BoardScope != "" {
 			hints = append([]string{"w scope"}, hints...)
 		}
@@ -737,6 +747,25 @@ func keyStrip(s screen, p ink) string {
 	return commandBar(p, strip.String(), s.Width)
 }
 
+// helpLayout says how many help rows show in h rows, and how far the help can scroll. When the help
+// is longer than the body, the last row is a marker, so a cut-off help always says so.
+func helpLayout(total, h int) (text, limit int) {
+	if total <= h || h < 2 {
+		return min(total, h), 0
+	}
+	return h - 1, total - (h - 1)
+}
+
+// helpWindow is the part of the help that shows, with a marker on the last row when it is cut off.
+func helpWindow(rows []string, offset, h int, p ink, w int) []string {
+	text, limit := helpLayout(len(rows), h)
+	if limit == 0 {
+		return rows[:text]
+	}
+	offset = min(max(offset, 0), limit)
+	return append(append([]string{}, rows[offset:offset+text]...), p.apply(quiet, clip(moreMarker(offset, limit), w)))
+}
+
 func helpRows(s screen, p ink) []string {
 	var rows []string
 	if v := s.Versions; v.TUI != "" {
@@ -777,11 +806,19 @@ func helpRows(s screen, p ink) []string {
 	if !s.Follow {
 		rows = append(rows, section(p, "Panes", s.Width))
 		bind("d  Enter", "Show / hide the Details pane")
+		bind("i", "Show / hide the Issue pane")
+		bind("D", "Show / hide the PR pane")
+		bind("L", "Show / hide the Agent pane")
 		bind("Tab", "Move focus: list, then the open panes")
 		bind("Shift+Tab", "Move focus the other way")
 		bind("Shift+↑/↓", "Select another item from any pane")
 		bind("f", "Fill the screen with the focused pane; f or Esc returns")
-		bind("↑/↓ PgUp/Dn", "Scroll the focused pane")
+		bind("Esc", "Close the focused pane; with none focused, the first open one")
+		bind("Details", "↑/↓ j/k PgUp/PgDn Home/End g/G scroll")
+		bind("Issue", "c comments · [ ] pages · r reload · scroll keys, Space")
+		bind("PR", ". next file · , previous file · o open files · r reload · scroll")
+		bind("Agent", "r look for the agent again and read it · m choose agent · scroll")
+		bind("List keys", "/ c s t w [ ] and Space act on the board only when the list has focus")
 	}
 	bind("r", "Refresh now")
 	bind("Space", "Freeze / resume polling")

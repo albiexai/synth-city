@@ -9,9 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Compatibility
+
+- The 4.5.0 terminal client cannot read a controller that has a work item in the `deferred` category. It shows `incompatible Factory response: invalid work projection`. Update the terminal client together with the controller. The 4.6 client shows `deferred` and other new categories ([#2511](https://github.com/albiexai/synth-city/issues/2511)).
+
 ### Added
 
 - **Connect a phone.** On the Settings in force tab of the Installation page, an admin sees a QR code and the same text. The Android app reads it to add this factory. The page shows it only when sign-in is on, the GitHub device flow is on and the public URL is HTTPS. The code holds the public URL and the factory id, and no secret.
+- The terminal client has **panes** that follow the selected item: Details (`d` or `Enter`), the GitHub issue (`i`), the pull request's files and diff (`D`), and the newest output of the item's agent (`L`). `Tab`, `Shift+Tab` and `Shift+↑`/`↓` move focus and the item, `f` fills the screen with a pane, and `Esc` closes it. A pane waits 250 ms for the selection to stop, and GitHub answers are kept for 5 minutes. The Agent pane only reads. It shows what the controller's preview returns, and `r` looks for the agent again. Below 100 columns one pane shows at a time. `?` help and the list's footer show the pane keys, and the help scrolls when it is longer than the screen. See the [client README](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md#panes).
 - The terminal client has an **Overview** screen (`H`). It shows the controller's counts, how current they are, and each active campaign's progress, like the Android Overview. A count opens the workboard for all teams with that category, and Esc returns to the Overview. A controller older than 4.5 shows `Overview needs 4.5 or later`.
 - Each release attaches the `synth` terminal client for Linux and macOS, on amd64 and arm64, with a `synth-SHA256SUMS` checksum file. The release workflow tests the client before it publishes. The release notes say how to check a download.
 

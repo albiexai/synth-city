@@ -38,6 +38,7 @@ type screen struct {
 	IssuePane                              *issueReader // what the Issue pane shows, when it is open
 	PRPane                                 *prPane      // what the PR pane shows, when it is open
 	AgentPane                              *agentPane   // what the Agent pane shows, when it is open
+	HelpScroll                             int          // how far the help is scrolled
 	Pinned                                 bool         // the pane shows an item that is not on this page, read by ID
 	// DetailNote replaces the pinned item's facts while nothing is known about it:
 	// the by-ID read is still running (DetailFail false) or it failed. DetailErr is a
@@ -200,6 +201,8 @@ type model struct {
 	ipane  *issueReader
 	ppane  *prPane
 	apane  *agentPane
+	// helpScroll is how far the help is scrolled. It is zero whenever the help closes.
+	helpScroll int
 	// overlayHidden hides Needs you or find while a jump from it shows the board.
 	overlayHidden bool
 
@@ -516,11 +519,14 @@ func (m *model) back(now time.Time) tea.Cmd {
 		m.reads[item].reset()
 		if !rp.details { // Details was closed before the jump: it is closed again
 			m.closeDetails()
-			return nil
 		}
-		m.panes.full = rp.full
-		if rp.focus == focusList || m.panes.open[rp.focus] { // focus returns to where the jump left it
+		// The focus and the full screen that the jump left come back, when their pane is still open.
+		if rp.focus == focusList || m.panes.open[rp.focus] {
 			m.panes.focus = rp.focus
+		}
+		m.panes.full = rp.full && len(m.panes.visible()) > 0
+		if !rp.details {
+			return nil
 		}
 		return m.syncPin(now, true)
 	}
@@ -677,13 +683,11 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 	}
 	if key == "?" {
 		m.help = !m.help
+		m.helpScroll = 0
 		return nil
 	}
 	if m.help {
-		if key == "esc" {
-			m.help = false
-		}
-		return nil
+		return m.helpKey(key, now)
 	}
 	if !m.follow {
 		if cmd, used := m.paneGlobal(key, now); used {
@@ -1105,7 +1109,7 @@ func (m *model) displayRead() (*readState, time.Time) {
 func (m *model) screen(now time.Time) screen {
 	r, seen := m.displayRead()
 	s := screen{Width: m.width, Height: m.height, Items: m.page.Items, Counts: m.page.Counts, Total: m.page.Total, Selected: m.selected.work.ID,
-		Inspect: m.follow, Follow: m.follow, Panes: m.panes, Pinned: m.pinned != nil, Frozen: m.frozen, Loading: r.cancel != nil, Help: m.help,
+		Inspect: m.follow, Follow: m.follow, Panes: m.panes, Pinned: m.pinned != nil, Frozen: m.frozen, Loading: r.cancel != nil, Help: m.help, HelpScroll: m.helpScroll,
 		Category: m.query.Category, Note: m.note, Events: m.events.Entries(), HasNext: m.page.NextCursor != "", HasPrev: len(m.pages) > 0}
 	s.Now = now
 	s.supervisor = m.supervisor
@@ -1206,3 +1210,29 @@ func (m *model) View() tea.View {
 }
 
 func (m *model) view() string { return render(m.screen(time.Now())) }
+
+// helpKey handles a key while the help is open. Esc closes it, and the scroll keys move it when it is cut off.
+func (m *model) helpKey(key string, now time.Time) tea.Cmd {
+	s := m.screen(now)
+	text, limit := helpLayout(len(helpRows(s, false)), compose(s, false).body)
+	at := &m.helpScroll
+	*at = min(max(*at, 0), limit) // the help may have got shorter, or the terminal taller, since it was drawn
+	switch key {
+	case "esc":
+		m.help, m.helpScroll = false, 0
+	case "up", "k":
+		*at--
+	case "down", "j":
+		*at++
+	case "pgup":
+		*at -= max(1, text-1)
+	case "pgdown", " ":
+		*at += max(1, text-1)
+	case "home", "g":
+		*at = 0
+	case "end", "G":
+		*at = limit
+	}
+	*at = min(max(*at, 0), limit)
+	return nil
+}

@@ -6,7 +6,7 @@ Alongside the primary React web UI, Albiex Synth City **v4.5** ships two preview
 - **`clients/mobile`** — an Android-first Flutter prototype for read-only factory monitoring and read-only live terminal viewing against a disposable controller.
 
 ::: info Preview status
-Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. Neither client signs in as a factory user yet: the TUI sends only the operator key, and the Android preview sends no credential. With [sign-in](/guide/users-and-team-directors) on, factory reads require a signed-in user, so both clients are refused. Use them against a controller with sign-in off. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
+Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. With [sign-in](/guide/users-and-team-directors) on, factory reads require a signed-in user. The TUI signs in with GitHub (`I`; `O` signs out) and then sends your session. The Android preview signs in with the GitHub device flow and keeps one read-only phone session for each factory. It needs Synth City 4.6 or later and HTTPS for a real factory, and it has no Director key field. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
 :::
 
 ## Go TUI and CLI (`clients/synth`)
@@ -24,7 +24,7 @@ make build      # outputs static binary at clients/synth/dist/synth
 make test       # runs go test ./...
 ```
 
-`make release` builds `dist/synth-linux-amd64`, `dist/synth-linux-arm64`, and `dist/SHA256SUMS` locally.
+`make release` builds `dist/synth-{linux,darwin}-{amd64,arm64}` and `dist/SHA256SUMS` locally.
 
 ### Commands
 
@@ -51,11 +51,12 @@ Key flags:
 
 Press `?` inside `synth` for the live keyboard legend:
 
-- **Workboard & detail:** `↑`/`↓` (`j`/`k`) to move/scroll, `Enter` to open detail, `d` to hide/recall detail, `t` to filter by team, `c` to cycle category, `s` to cycle sort (`updated` → `status` → `priority`), `/` to search across pages by GitHub issue number, `[` / `]` to paginate, `a` to jump to latest attention, `v` to toggle **Observed Changes**, `Space` to freeze/resume polling, and `r` to refresh.
+- **Workboard & detail:** `↑`/`↓` (`j`/`k`) to move the selection or scroll the focused pane, `Enter` or `d` to show/hide the Details pane, `t` to filter by team, `c` to cycle category, `s` to cycle sort (`updated` → `status` → `priority`), `/` to search across pages by GitHub issue number, `[` / `]` to paginate, `a` to jump to latest attention, `v` to toggle **Observed Changes**, `Space` to freeze/resume polling, and `r` to refresh.
 - **Needs you (`n`):** Team-scoped action list; `Enter` jumps directly to the referenced work item, agent pane picker, or Supervisor panel.
 - **Campaign progress (`p`):** Active campaign progress by team (`r` refreshes).
 - **Supervisor (`S` / `Shift+s`):** Read-only view of a team's Supervisor check-ins and last report (`GET /api/v1/agent-teams/presets/{id}/supervisor`). Requires `SYNTH_CITY_OPERATOR_TOKEN` and an HTTPS or loopback controller.
-- **GitHub issue reader (`i`, `o`, `y`):** Reads the linked GitHub issue directly from `api.github.com` (`c` toggles comments, `[`/`]` pages comments, `o` opens in browser, `y` copies URL). Private issues use your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com` — never the controller's Director key.
+- **Panes (`d`, `i`, `D`, `L`):** Four panes open under the list and follow the selected item: Details (`d` or `Enter`), the Issue (`i`), the pull request's files and diff (`D`), and the newest output of the item's agent (`L`). `Tab` and `Shift+Tab` move focus, `Shift+↑`/`↓` change the item from any pane, `f` fills the screen with the focused pane, `Esc` closes it, and `r` reloads the Issue and PR panes (in the PR pane, `.` and `,` pick a file). In the Agent pane `r` looks for the agent again. In the list and in Details, `r` refreshes the board, and `/`, `c`, `s`, `t`, `w`, `[`, `]` and `Space` act on the board only when the list has focus (the Issue pane uses `c`, `[` and `]` for its comments, and `Space` pages down in the Issue, PR and Agent panes). GitHub answers are kept for 5 minutes. The Agent pane only reads: it shows what the controller's preview returns, and `r` looks for the agent again. Below 100 columns one pane shows at a time. See the [client README](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md#panes).
+- **GitHub issue reader (`i`, `o`, `y`):** Reads the linked GitHub issue directly from `api.github.com` (in the Issue pane, `c` toggles comments, `[`/`]` pages comments, `o` opens in browser, `y` copies URL). Private issues use your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com` — never the controller's Director key.
 - **Live agent terminals (`m`):** Lists live agent panes for the current scope. Press `v` for a non-attaching preview (`Esc` returns), `Enter` to attach **read-only**, or `w` to attach **interactively** (requires `SYNTH_CITY_OPERATOR_TOKEN` + HTTPS or loopback). Press `Ctrl-]` to detach back to the agent list.
 
 ### Security boundary (`clients/synth`)
@@ -72,7 +73,7 @@ See [`clients/synth/README.md`](https://github.com/albiexai/synth-city/blob/mast
 `clients/mobile` is an Android-first Flutter prototype (**iOS is not configured**) for read-only factory observation.
 
 ::: warning Use a disposable controller with the Android preview
-The Android preview has **no Director key input, no sign-in flow, no credential storage, and no write actions**. Point it at a disposable local test controller over `adb reverse` — never expose a live controller on your LAN or weaken Android's cleartext network policy.
+The Android preview has **no Director key input and no factory write actions**. It signs in with the GitHub device flow and keeps a read-only phone session for each factory, encrypted with the Android Keystore. Point it at a disposable local test controller over `adb reverse` — never expose a live controller on your LAN or weaken Android's cleartext network policy.
 :::
 
 ### Prerequisites and quick run
@@ -112,8 +113,8 @@ The bottom navigation bar switches between four read-only tabs while preserving 
 
 - **Cleartext policy:** Release builds forbid all cleartext HTTP (`cleartextTrafficPermitted="false"`). Debug builds allow cleartext HTTP **only** for `127.0.0.1` (`android/app/src/debug/res/xml/network_security_config.xml`); any other host requires HTTPS with a trusted certificate.
 - **Screen protection:** From the first live terminal watch until the Android activity is destroyed, the app sets Android `FLAG_SECURE` to block screenshots and Recents previews.
-- **Recent controllers:** Up to 8 recently connected origins (and factory names) are saved locally in Android's `noBackupFilesDir` (excluded from Android backups). No credentials or observations are stored.
-- **Auth and rate limits:** A `401` clears displayed observations, removes the affected saved shortcut, and shows **Sign-in required** without retrying. A `429` pauses reads across all screens for that factory for `Retry-After` (defaulting to 1 minute if missing/invalid, capped at 1 hour).
+- **Saved factories:** Up to 8 factories are saved locally with their address, identity, sign-in state and timestamps, in storage that Android excludes from backup. Each factory's read-only session is kept apart from the others, encrypted with the Android Keystore on an unlocked Android 9 or later device, and is also excluded from backup. Removing a factory tries to sign out at its address first. Work counts and observations are not stored.
+- **Auth and rate limits:** A `401` clears the affected factory's session and the displayed observations, and asks you to sign in again, without retrying. A `429` pauses reads across all screens for that factory for `Retry-After` (defaulting to 1 minute if missing/invalid, capped at 1 hour).
 
 See [`clients/mobile/README.md`](https://github.com/albiexai/synth-city/blob/master/clients/mobile/README.md) for emulator verification and brand/token regeneration scripts.
 
