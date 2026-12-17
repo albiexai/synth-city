@@ -91,7 +91,7 @@ Lock down the file and restart the controller:
 chmod 600 backend/.env
 ```
 
-Optionally set `SYNTH_CITY_INSTANCE_NAME` in the backend process environment so the header displays a clear name for this server. See [Environment variables and configuration](/reference/environment-variables#github-sign-in-and-user-sessions).
+Optionally set `SYNTH_CITY_INSTANCE_NAME` so the header displays a clear name for this server. Set it in the backend process environment (for example the service unit), not in `backend/.env`: the settings loader rejects keys it does not know, and the controller will not start. See [Environment variables and configuration — Instance identity](/reference/environment-variables#instance-identity). For the sign-in settings, see [GitHub sign-in and user sessions](/reference/environment-variables#github-sign-in-and-user-sessions).
 
 ### 5. Verify health and claim the first admin
 
