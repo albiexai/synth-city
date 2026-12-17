@@ -619,6 +619,13 @@ func keyStrip(s screen, p ink) string {
 	if s.Panes.open[paneIssue] {
 		issueHint = "i hide issue"
 	}
+	prHint, agentHint := "D PR", "L agent"
+	if s.Panes.open[panePR] {
+		prHint = "D hide PR"
+	}
+	if s.Panes.open[paneAgent] {
+		agentHint = "L hide agent"
+	}
 	hasPR := s.Detail != nil && s.Detail.PR > 0
 	feedHint := "v hide changes"
 	if s.FeedHidden {
@@ -693,7 +700,7 @@ func keyStrip(s screen, p ink) string {
 		if s.Panes.open[paneDetails] {
 			details = "d hide details"
 		}
-		hints = []string{details, "n needs you", issueHint, "/ find", "m agents", "S Supervisor", feedHint}
+		hints = []string{details, "n needs you", issueHint, prHint, agentHint, "/ find", "m agents", "S Supervisor", feedHint}
 		if s.BoardScope != "" {
 			hints = append([]string{"w scope"}, hints...)
 		}
@@ -777,11 +784,18 @@ func helpRows(s screen, p ink) []string {
 	if !s.Follow {
 		rows = append(rows, section(p, "Panes", s.Width))
 		bind("d  Enter", "Show / hide the Details pane")
+		bind("i", "Show / hide the Issue pane")
+		bind("D", "Show / hide the PR pane")
+		bind("L", "Show / hide the Agent pane")
 		bind("Tab", "Move focus: list, then the open panes")
 		bind("Shift+Tab", "Move focus the other way")
 		bind("Shift+↑/↓", "Select another item from any pane")
 		bind("f", "Fill the screen with the focused pane; f or Esc returns")
-		bind("↑/↓ PgUp/Dn", "Scroll the focused pane")
+		bind("Esc", "Close the focused pane; with none focused, the first open one")
+		bind("Details pane", "↑/↓ j/k PgUp/PgDn Home/End g/G scroll")
+		bind("Issue pane", "c comments · [ ] pages · r reload · scroll keys, Space")
+		bind("PR pane", ". next file · , previous file · o open files · r reload · scroll")
+		bind("Agent pane", "r look for the agent again and read it · m choose agent · scroll")
 	}
 	bind("r", "Refresh now")
 	bind("Space", "Freeze / resume polling")

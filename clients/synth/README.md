@@ -130,8 +130,8 @@ With no active campaign, the board shows all time and explains why. If the board
 | Key | Action |
 |---|---|
 | `↑`/`↓` or `j`/`k` | Select work item on the board, or scroll detail panel |
-| `Enter` | Open details for the selected work item |
-| `d` | Hide details or recall the last detail panel |
+| `Enter` | Show or hide the Details pane for the selected work item (see [Panes](#panes)) |
+| `d` | Show or hide the Details pane |
 | `Esc` | Return to the previous view |
 | `a` | Jump to the latest attention item |
 | `t` | Filter board by team |
@@ -145,7 +145,12 @@ With no active campaign, the board shows all time and explains why. If the board
 | `H` | Open the **Overview**: the controller's counts and each active campaign's progress (see below) |
 | `p` | View active campaign progress by team (`r` refreshes) |
 | `v` | Hide / show **Observed Changes** (hidden changes are still recorded) |
-| `i` | Read the selected item's GitHub issue (`c` toggles comments, `[`/`]` pages comments, `r` refreshes, `o` opens in browser, `y` copies URL, `Esc`/`i` closes) |
+| `i` | Show or hide the Issue pane: the selected item's GitHub issue (`c` toggles comments, `[`/`]` pages comments, `r` reloads, `o` opens in browser, `y` copies URL). In `synth watch`, `i` opens the issue full screen (`Esc`/`i` closes) |
+| `D` | Show or hide the PR pane: the pull request's files and diff (`.`/`,` select a file, `o` opens the files page) |
+| `L` | Show or hide the Agent pane: the newest output of the item's agent (read-only; `r` looks for the agent again) |
+| `Tab` / `Shift+Tab` | Move focus through the list and the open panes |
+| `Shift+↑`/`↓` | Select another item from any pane |
+| `f` | Make the focused pane fill the screen; `f` or `Esc` returns |
 | `o` | Open the selected GitHub issue in your default browser |
 | `y` | Copy the selected GitHub issue URL to your clipboard |
 | `m` | Open the live agent terminal picker |
@@ -153,6 +158,31 @@ With no active campaign, the board shows all time and explains why. If the board
 | `Space` | Freeze / resume automatic polling |
 | `?` | Show / hide keyboard help |
 | `q` / `Ctrl-C` | Quit |
+
+### Panes
+
+Press `d`, `i`, `D` or `L` on the board to open a pane under the list. Each pane shows one thing for the selected item, and follows the selection as you move.
+
+| Pane | Key | Shows |
+|---|---|---|
+| Details | `d` or `Enter` | The item's facts, as before |
+| Issue | `i` | The linked GitHub issue, and its comments with `c` |
+| PR | `D` | The pull request's files, and the diff of the selected file |
+| Agent | `L` | The newest output of the agent that owns the item |
+
+Opening a pane from the list leaves focus on the list. Opening it from another pane moves focus to the new pane.
+
+- **Layout.** The list takes the top of the screen, and the open panes sit side by side below it. Below 100 columns, one pane shows at a time, with a tab strip above it. Below 20 rows, one pane fills the whole body.
+- **Focus.** `Tab` and `Shift+Tab` move focus through the list and the open panes. `Shift+↑`/`↓` select another item from any pane, and focus stays where it is. The pane with focus has a thick border and a `▶` before its title, so it is clear without colour.
+- **Full screen.** `f` makes the focused pane, or the list, fill the screen. `f` or `Esc` returns. Below 20 rows a pane already fills the screen, so `f` does nothing there.
+- **Close.** `Esc` closes the focused pane. With the list focused, it closes the first open pane in the order Details, Issue, PR, Agent. After a jump (`a`, **Needs you** or find), `Esc` goes back to the earlier selection, focus and full screen.
+- **Scroll.** `↑`/`↓` (`j`/`k`), `PgUp`/`PgDn`, `Home`/`End` (`g`/`G`) scroll the focused pane. A pane that is cut off says `▲ more above` or `▼ more below`.
+- **Reads.** A pane waits 250 ms for the selection to stop, so holding `↓` reads only the item where you stop. GitHub answers for the Issue and PR panes are kept for 5 minutes, and an old entry shows with `refreshing` in the title. `r` reads the focused pane again. A GitHub rate limit stays on screen until the 5 minutes pass or you press `r`. Freezing the board (`Space`) holds the reads.
+- **PR pane.** `.` selects the next file and `,` the previous one. `o` opens the pull request's files page in your browser. The pane reads up to 100 files and says `Showing 100 of N files` for a larger pull request. A file with no diff, or a pull request that is too large, says so. Added and removed lines keep their `+` and `-`, so they read without colour.
+- **Agent pane.** The pane only reads: it never types into the agent. It shows what the controller's preview returns, the newest 512 lines at most, and says `[earlier output omitted]` when it cut. It finds the agent by the item's team and owner slot, and says `No agent terminal for this item` or `Several agents match; press m to choose` when it cannot. `r` looks for the agent again and then reads its output, so it finds an agent that was relaunched or started later. `m` opens the agent picker. The pane refreshes when the board refreshes.
+- **Follow mode.** `synth watch work ID` has no panes. Its `i` still opens the issue full screen.
+
+Colour is a second signal and never the only one. Failures are red, healthy and done states are green, running states are teal, and the words stay on screen. With `NO_COLOR` set, the screen has no colour and the focus marks, `+` and `-` still work. In a 256-colour terminal, such as tmux, error text is red in the dark and the light theme.
 
 ### Overview (`H`)
 
@@ -187,5 +217,5 @@ A controller older than 4.5 has no Overview route. The screen then says `Overvie
 - **Director key (`SYNTH_CITY_OPERATOR_TOKEN`):** Required only for read-only **Supervisor observation (`S`)** and **interactive terminal attachment (`w`)**. Sent in `X-Synth-City-Operator-Token`. (Note: the backend itself reads `OPERATOR_TOKEN` from `backend/.env`.)
 - **HTTPS or loopback guard:** `synth` refuses to send `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to any non-loopback host (`operator credentials require HTTPS or a loopback controller`). Use HTTPS or an SSH loopback tunnel (`ssh -L 8000:127.0.0.1:8000 ...` with `--server-name`).
 - **Terminal tokens:** For interactive terminal attachment, `SYNTH_CITY_OPERATOR_TOKEN` is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant.
-- **GitHub issue credentials:** Reading private GitHub issues (`i`) calls `api.github.com` directly using your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com`. Those credentials are never sent to the Synth City controller, and the controller's Director key is never sent to GitHub.
+- **GitHub issue credentials:** Reading private GitHub issues and pull request files (`i`, `D`) calls `api.github.com` directly using your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com`. Those credentials are never sent to the Synth City controller, and the controller's Director key is never sent to GitHub.
 - **Transport hardening:** `synth` does not follow HTTP redirects, caps Factory controller responses at 8 MiB (GitHub API responses at 1 MiB), and neutralizes untrusted terminal control and bidi sequences before rendering TUI views, GitHub issues, and pane previews (live attached terminals stream raw PTY output and reset terminal modes on detach).

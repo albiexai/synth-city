@@ -516,11 +516,14 @@ func (m *model) back(now time.Time) tea.Cmd {
 		m.reads[item].reset()
 		if !rp.details { // Details was closed before the jump: it is closed again
 			m.closeDetails()
-			return nil
 		}
-		m.panes.full = rp.full
-		if rp.focus == focusList || m.panes.open[rp.focus] { // focus returns to where the jump left it
+		// The focus and the full screen that the jump left come back, when their pane is still open.
+		if rp.focus == focusList || m.panes.open[rp.focus] {
 			m.panes.focus = rp.focus
+		}
+		m.panes.full = rp.full && len(m.panes.visible()) > 0
+		if !rp.details {
+			return nil
 		}
 		return m.syncPin(now, true)
 	}
