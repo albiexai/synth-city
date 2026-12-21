@@ -90,8 +90,15 @@ _folder_stat = os.stat
 def _first_blocked_folder(path: Path, agent: pwd.struct_passwd) -> tuple[Path, os.stat_result] | None:
     """The first folder on the path the agent user cannot traverse (#2568); OSError when one cannot be read."""
     groups = set(os.getgrouplist(agent.pw_name, agent.pw_gid))
-    target = path.resolve(strict=True)
-    for folder in (*reversed(target.parents), target):
+    absolute = path.absolute()
+    prefixes = (*reversed(absolute.parents), absolute)
+    # The agent's pipe opens the lexical path. Include those prefixes and the
+    # resolved ancestors of each prefix, including targets before a later link.
+    folders = dict.fromkeys(prefixes)
+    for prefix in prefixes:
+        target = prefix.resolve(strict=True)
+        folders.update(dict.fromkeys((*reversed(target.parents), target)))
+    for folder in folders:
         info = _folder_stat(folder)
         if info.st_uid == agent.pw_uid:
             allowed = info.st_mode & stat.S_IXUSR

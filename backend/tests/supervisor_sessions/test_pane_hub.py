@@ -703,14 +703,30 @@ async def test_closed_output_pipe_tells_subscribers_once(harness):
     assert await receive(second) == {"type": "output_unavailable", "reason": "pipe_closed"}
 
 
-@pytest.mark.parametrize(("case", "state"), [("reachable", "pass"), ("0700-parent", "fail"), ("unreadable", "unknown")])
+@pytest.mark.parametrize(("case", "state"), [
+    ("reachable", "pass"),
+    ("0700-parent", "fail"),
+    ("unreadable", "unknown"),
+    ("symlinked-reachable", "pass"),
+    ("symlinked-0700-parent", "fail"),
+    ("symlinked-0700-target-parent", "fail"),
+])
 async def test_layout_check_requires_agent_reach_to_the_stream_root(tmp_path, layout, monkeypatch, case, state):
     home = tmp_path / "controller-home"
     home.mkdir(mode=0o700)
-    home.chmod(0o700 if case == "0700-parent" else 0o710)
+    home.chmod(0o700 if case in {"0700-parent", "symlinked-0700-parent"} else 0o710)
     work = home / "work"
-    work.mkdir()
-    work.chmod(0o2770)
+    if case.startswith("symlinked-"):
+        target_parent = tmp_path / "target-home"
+        target_parent.mkdir()
+        target_parent.chmod(0o700 if case == "symlinked-0700-target-parent" else 0o710)
+        target = target_parent / "shared-work"
+        target.mkdir()
+        target.chmod(0o2770)
+        work.symlink_to(target, target_is_directory=True)
+    else:
+        work.mkdir()
+        work.chmod(0o2770)
     tmp_path.chmod(0o710)
     layout = layout.model_copy(update={
         "mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name, "work_root": work,
@@ -726,12 +742,26 @@ async def test_layout_check_requires_agent_reach_to_the_stream_root(tmp_path, la
     def folder_stat(folder):
         if case == "unreadable" and folder == inside.parent:
             raise PermissionError("fixture")
-        if folder.is_relative_to(inside):
+        if folder.is_relative_to(tmp_path.absolute()) or folder.is_relative_to(inside):
             return os.stat(folder)
         return SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFDIR | 0o755)
 
     monkeypatch.setattr(layout_checks, "_folder_stat", folder_stat)
     reading = await layout_checks._work_root(SimpleNamespace(layout=SimpleNamespace(layout=layout)))
-    assert reading.state == state
-    if case == "0700-parent":
-        assert reading.evidence["blocked_folder"] == str(home.resolve())
+    assert reading.state == state, f"Expected layout state {state}, got {reading.state}"
+    if case in {"0700-parent", "symlinked-0700-parent"}:
+        assert reading.evidence["blocked_folder"] == str(home.absolute())
+    elif case == "symlinked-0700-target-parent":
+        assert reading.evidence["blocked_folder"] == str(target_parent.resolve())
+
+
+@pytest.mark.removal_probe
+async def test_layout_reach_probe_requires_the_lexical_prefixes(tmp_path, layout, monkeypatch):
+    original = layout_checks._first_blocked_folder
+    # Resolving the input up front removes the lexical prefixes, as the old
+    # check did. The fixture has a reachable target and a blocked lexical parent.
+    monkeypatch.setattr(layout_checks, "_first_blocked_folder", lambda path, agent: original(path.resolve(strict=True), agent))
+    with pytest.raises(AssertionError, match="Expected layout state fail, got pass"):
+        await test_layout_check_requires_agent_reach_to_the_stream_root(
+            tmp_path, layout, monkeypatch, "symlinked-0700-parent", "fail",
+        )
