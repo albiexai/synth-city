@@ -710,6 +710,12 @@ async def test_closed_output_pipe_tells_subscribers_once(harness):
     ("symlinked-reachable", "pass"),
     ("symlinked-0700-parent", "fail"),
     ("symlinked-0700-target-parent", "fail"),
+    ("symlinked-chain-reachable", "pass"),
+    ("symlinked-chain-blocked", "fail"),
+    ("symlinked-parent-traversal-reachable", "pass"),
+    ("symlinked-parent-traversal-blocked", "fail"),
+    ("symlinked-readlink-error", "unknown"),
+    ("symlinked-readlink-loop", "unknown"),
 ])
 async def test_layout_check_requires_agent_reach_to_the_stream_root(tmp_path, layout, monkeypatch, case, state):
     home = tmp_path / "controller-home"
@@ -723,7 +729,19 @@ async def test_layout_check_requires_agent_reach_to_the_stream_root(tmp_path, la
         target = target_parent / "shared-work"
         target.mkdir()
         target.chmod(0o2770)
-        work.symlink_to(target, target_is_directory=True)
+        if case.startswith(("symlinked-chain-", "symlinked-parent-traversal-")):
+            intermediate = tmp_path / "intermediate"
+            intermediate.mkdir()
+            intermediate.chmod(0o700 if case.endswith("-blocked") else 0o710)
+            if case.startswith("symlinked-chain-"):
+                link = intermediate / "link"
+                link.symlink_to(target, target_is_directory=True)
+                work.symlink_to(link, target_is_directory=True)
+            else:
+                work.symlink_to(Path("..") / intermediate.name / ".." / target_parent.name / target.name,
+                                target_is_directory=True)
+        else:
+            work.symlink_to(target, target_is_directory=True)
     else:
         work.mkdir()
         work.chmod(0o2770)
@@ -747,12 +765,26 @@ async def test_layout_check_requires_agent_reach_to_the_stream_root(tmp_path, la
         return SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFDIR | 0o755)
 
     monkeypatch.setattr(layout_checks, "_folder_stat", folder_stat)
+    if case in {"symlinked-readlink-error", "symlinked-readlink-loop"}:
+        readlink = Path.readlink
+        fixture_link = home.resolve() / work.name
+
+        def fixture_readlink(folder):
+            if folder == fixture_link:
+                if case == "symlinked-readlink-error":
+                    raise PermissionError("fixture")
+                return Path(work.name)
+            return readlink(folder)
+
+        monkeypatch.setattr(Path, "readlink", fixture_readlink)
     reading = await layout_checks._work_root(SimpleNamespace(layout=SimpleNamespace(layout=layout)))
     assert reading.state == state, f"Expected layout state {state}, got {reading.state}"
     if case in {"0700-parent", "symlinked-0700-parent"}:
         assert reading.evidence["blocked_folder"] == str(home.absolute())
     elif case == "symlinked-0700-target-parent":
         assert reading.evidence["blocked_folder"] == str(target_parent.resolve())
+    elif case in {"symlinked-chain-blocked", "symlinked-parent-traversal-blocked"}:
+        assert reading.evidence["blocked_folder"] == str(intermediate.resolve())
 
 
 @pytest.mark.removal_probe

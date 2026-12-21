@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import errno
 import grp
 import os
 import pwd
@@ -91,13 +93,35 @@ def _first_blocked_folder(path: Path, agent: pwd.struct_passwd) -> tuple[Path, o
     """The first folder on the path the agent user cannot traverse (#2568); OSError when one cannot be read."""
     groups = set(os.getgrouplist(agent.pw_name, agent.pw_gid))
     absolute = path.absolute()
-    prefixes = (*reversed(absolute.parents), absolute)
-    # The agent's pipe opens the lexical path. Include those prefixes and the
-    # resolved ancestors of each prefix, including targets before a later link.
-    folders = dict.fromkeys(prefixes)
-    for prefix in prefixes:
-        target = prefix.resolve(strict=True)
-        folders.update(dict.fromkeys((*reversed(target.parents), target)))
+    current = Path(absolute.anchor)
+    pending = deque(absolute.parts[1:])
+    folders = {current: None}
+    links_followed = 0
+    # Follow the same directory components as the stream writer, retaining
+    # intermediate directories when expanding links or processing '..'.
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+        else:
+            candidate = current / part
+            info = candidate.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                links_followed += 1
+                if links_followed > 40:  # Linux pathname link traversal limit.
+                    raise OSError(errno.ELOOP, "Too many symbolic links", candidate)
+                target = candidate.readlink()
+                if target.is_absolute():
+                    current = Path(target.anchor)
+                    folders[current] = None
+                    pending.extendleft(reversed(target.parts[1:]))
+                else:
+                    pending.extendleft(reversed(target.parts))
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "Expected a directory", candidate)
+            current = candidate
+        folders[current] = None
     for folder in folders:
         info = _folder_stat(folder)
         if info.st_uid == agent.pw_uid:
