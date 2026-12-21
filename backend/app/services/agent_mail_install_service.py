@@ -34,6 +34,13 @@ mcp_service = MCPService()
 _supervisor_install_lock = asyncio.Lock()
 
 MCP_SERVER_NAME = "albiex-synth-city-mail"
+# The Mail shim reads the original names. Muse expands from separate launch-only
+# sources so existing pane hooks retain their context.
+TEAM_MAIL_SOURCE_ENV = {
+    "SYNTH_CITY_TEAM_PRESET_ID": "SYNTH_CITY_MAIL_TEAM_PRESET_ID",
+    "SYNTH_CITY_TEAM_SLOT_ID": "SYNTH_CITY_MAIL_TEAM_SLOT_ID",
+}
+TEAM_MAIL_ENV_NAMES = tuple(TEAM_MAIL_SOURCE_ENV)
 POST_TOOL_USE_MATCHER = "Edit|Write|MultiEdit|NotebookEdit"
 # The managed PreToolUse hook refuses questions and, while unread stop Mail waits, edits (#930).
 # The shim passes read-only Mail tools without asking Synth City.
@@ -934,9 +941,15 @@ def muse_hook_command(slug: str, base_url: str | None = None) -> str:
     return provider_hook_command("muse-cli", slug, base_url)
 
 
+def _team_mail_env_references() -> dict[str, str]:
+    # A missing source is valid when a harness starts outside a managed team.
+    return {name: "${" + source + ":-}" for name, source in TEAM_MAIL_SOURCE_ENV.items()}
+
+
 def _muse_mcp_entry(base_url: str | None = None) -> dict:
     return {"transport": "stdio", "command": sys.executable, "args": [shim_path()],
-            "env": {"SYNTH_CITY_URL": _url(base_url), "SYNTH_CITY_PROVIDER": "muse-cli"}}
+            "env": {"SYNTH_CITY_URL": _url(base_url), "SYNTH_CITY_PROVIDER": "muse-cli",
+                    **_team_mail_env_references()}}
 
 
 def _load_muse_settings() -> dict:
