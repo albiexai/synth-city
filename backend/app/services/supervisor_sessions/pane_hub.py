@@ -37,7 +37,8 @@ PANE_GONE_REASON = "supervisor_pane_gone"
 _REFUSAL = "S5_BOUND_PANE_REFUSED"
 _READ_BYTES = 64 * 1024
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_SESSION_NAME = re.compile(r"session-[0-9]+-[0-9a-f]{16}")
+# session-<id>-<16 hex> from 4.6.1, and the 4.6.0 mkdtemp form (8 of [a-z0-9_]) that an upgrade can find (#2568).
+_SESSION_NAME = re.compile(r"session-[0-9]+-(?:[0-9a-f]{16}|[a-z0-9_]{8})")
 _RENAME_NOREPLACE = 1
 logger = logging.getLogger(__name__)
 OUTPUT_UNAVAILABLE: dict[str, str | int] = {"type": "output_unavailable", "reason": "pipe_closed"}
@@ -203,7 +204,7 @@ def _remove_session(root: int, name: str, owner: int) -> bool:
     """Remove one stream session folder, only when it is exactly what the controller makes (#2568).
 
     A session is a non-symlink folder named session-<id>-<hex>, owned by the controller, holding nothing but the
-    controller's FIFO `output`. Anything else stays in place.
+    controller's FIFO `output`, or nothing at all after a stop between mkdir and mkfifo. Anything else stays in place.
     """
     if not _SESSION_NAME.fullmatch(name):
         return False
@@ -212,12 +213,14 @@ def _remove_session(root: int, name: str, owner: int) -> bool:
     except OSError:
         return False
     try:
-        if os.fstat(directory).st_uid != owner or os.listdir(directory) != ["output"]:
+        entries = os.listdir(directory)
+        if os.fstat(directory).st_uid != owner or entries not in ([], ["output"]):
             return False
-        output = os.stat("output", dir_fd=directory, follow_symlinks=False)
-        if not stat.S_ISFIFO(output.st_mode) or output.st_uid != owner:
-            return False
-        os.unlink("output", dir_fd=directory)
+        if entries:
+            output = os.stat("output", dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISFIFO(output.st_mode) or output.st_uid != owner:
+                return False
+            os.unlink("output", dir_fd=directory)
     finally:
         os.close(directory)
     os.rmdir(name, dir_fd=root)
@@ -272,12 +275,21 @@ class _Stream:
 
     @classmethod
     def open(cls, layout: InstallationLayout, session_id: int) -> "_Stream":
+        try:
+            return cls._open(layout, session_id)
+        except OSError as exc:
+            # The reason only, never a path: the stream folder is in a folder other accounts can name.
+            reason = exc.strerror or (exc.args[0] if exc.args and isinstance(exc.args[0], str) else type(exc).__name__)
+            logger.warning("Supervisor live output is unavailable: %s", reason)
+            raise
+
+    @classmethod
+    def _open(cls, layout: InstallationLayout, session_id: int) -> "_Stream":
         root, group = _open_stream_root(layout, create=True)
         owner = os.geteuid()
         try:
             # Only the controller writes here, so anything but session folders means this is not the stream folder.
             if any(not _SESSION_NAME.fullmatch(entry) for entry in os.listdir(root)):
-                logger.warning("Supervisor live output is unavailable: the stream folder holds unexpected entries")
                 raise OSError("Supervisor stream directory holds unexpected entries")
             name = f"session-{session_id}-{secrets.token_hex(8)}"
             os.mkdir(name, 0o700, dir_fd=root)

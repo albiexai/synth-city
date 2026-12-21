@@ -469,7 +469,7 @@ class _RootFstat:
 
 
 @pytest.mark.parametrize("field", ["st_mode", "st_uid", "st_gid"])
-async def test_existing_stream_root_requires_each_layout_property(layout, monkeypatch, field):
+async def test_existing_stream_root_requires_each_layout_property(layout, monkeypatch, caplog, field):
     layout = layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
     layout.work_root.chmod(0o2750)
     root = layout.supervisor_stream_dir
@@ -477,8 +477,9 @@ async def test_existing_stream_root_requires_each_layout_property(layout, monkey
     root.chmod(0o2750)
     # The check is made on the opened fd, so a swap after the check cannot change what is used (#2568).
     monkeypatch.setattr(pane_hub, "os", _RootFstat(root, field))
-    with pytest.raises(OSError, match="permissions"):
+    with caplog.at_level("WARNING", logger=pane_hub.logger.name), pytest.raises(OSError, match="permissions"):
         pane_hub._Stream.open(layout, 17)
+    assert "live output is unavailable: Supervisor stream directory permissions are invalid" in caplog.text
     monkeypatch.undo()
     # #2568 (d): a folder that does not match is refused and left exactly as it was.
     info = root.stat()
@@ -617,6 +618,8 @@ async def test_cleanup_removes_only_verified_session_folders(layout, tmp_path):
     other = root / "not-a-session"
     other.mkdir()
     os.mkfifo(other / "output")
+    empty_other = root / "also-not-a-session"
+    empty_other.mkdir()
     extra = root / "session-18-0123456789abcdef"
     extra.mkdir()
     os.mkfifo(extra / "output")
@@ -630,9 +633,24 @@ async def test_cleanup_removes_only_verified_session_folders(layout, tmp_path):
     link = root / "session-20-0123456789abcdef"
     link.symlink_to(outside, target_is_directory=True)
     await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
-    assert sorted(entry.name for entry in root.iterdir()) == sorted([other.name, extra.name, regular.name, link.name])
+    assert sorted(entry.name for entry in root.iterdir()) == sorted(
+        [other.name, empty_other.name, extra.name, regular.name, link.name])
     assert (extra / "note").read_bytes() == b"fixture" and (regular / "output").read_bytes() == b"fixture"
     assert link.is_symlink() and stat.S_ISFIFO((outside / "output").lstat().st_mode)
+
+
+async def test_cleanup_upgrades_from_4_6_0_session_folders(layout):
+    """#2568 (V2 1311): a stale 4.6.0 session (mkdtemp name) or an empty one must not block the terminal after upgrade."""
+    root = layout.supervisor_stream_dir
+    root.mkdir(mode=0o700)
+    legacy = root / "session-17-k3j_x8ab"
+    legacy.mkdir()
+    os.mkfifo(legacy / "output", 0o620)
+    empty = root / "session-18-0123456789abcdef"
+    empty.mkdir()
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    assert list(root.iterdir()) == []
+    pane_hub._Stream.open(layout, 17).close()
 
 
 async def test_closed_output_pipe_tells_subscribers_once(harness):
