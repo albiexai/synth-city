@@ -215,7 +215,7 @@ async def test_each_pane_condition_is_required_in_the_fake_table(harness, field,
 
 
 async def test_startup_removes_stale_directories_and_turns_off_matching_pipes(harness, layout, tmp_path):
-    directory = layout.supervisor_stream_dir / "session-old"
+    directory = layout.supervisor_stream_dir / "session-17-0123456789abcdef"
     layout.supervisor_stream_dir.mkdir(mode=0o700)
     directory.mkdir(mode=0o700)
     os.mkfifo(directory / "output")
@@ -258,7 +258,7 @@ async def test_reconciler_runs_stream_cleanup_at_startup(env, isolated_superviso
     monkeypatch.setattr(pane_hub, "SupervisorTmux", lambda: tmux)
     root = isolated_supervisor_stream_layout().layout.supervisor_stream_dir
     root.mkdir(mode=0o700)
-    stale = root / "session-old"
+    stale = root / "session-17-0123456789abcdef"
     stale.mkdir(mode=0o700)
     os.mkfifo(stale / "output")
     async with reconcile.reconcile_supervisor_sessions(env.sessions):
@@ -479,8 +479,10 @@ async def test_existing_stream_root_requires_each_layout_property(layout, monkey
     monkeypatch.setattr(pane_hub, "os", _RootFstat(root, field))
     with pytest.raises(OSError, match="permissions"):
         pane_hub._Stream.open(layout, 17)
-    assert list(root.iterdir()) == []
     monkeypatch.undo()
+    # #2568 (d): a folder that does not match is refused and left exactly as it was.
+    info = root.stat()
+    assert (stat.S_IMODE(info.st_mode), info.st_gid, list(root.iterdir())) == (0o2750, os.getegid(), [])
     lstat = Path.lstat
 
     def fixture_lstat(path):
@@ -530,6 +532,106 @@ async def test_swapped_stream_root_only_denies_output(layout, monkeypatch):
     finally:
         stream.close()
     assert list(moved.iterdir()) == []
+
+
+def _dedicated(layout):
+    return layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
+
+
+def _tree(folder):
+    """Mode, owner, group and bytes of every entry under a folder, keyed by relative path."""
+    entries = {}
+    for current, folders, files in os.walk(folder):
+        for name in ("", *folders, *files):
+            path = Path(current, name)
+            info = path.lstat()
+            data = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+            entries[str(path.relative_to(folder))] = (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, data)
+    return entries
+
+
+async def test_swapped_in_folder_with_contents_is_never_changed(layout):
+    """#2568 (V1 1309, V2 1310): a controller-owned folder renamed onto the stream root keeps everything it has."""
+    layout = _dedicated(layout)
+    root = layout.supervisor_stream_dir
+    root.mkdir(mode=0o750)
+    root.chmod(0o2750)
+    (root / "keep").write_bytes(b"fixture")
+    (root / "data").mkdir()
+    (root / "data" / "inner").write_bytes(b"inner")
+    before = _tree(root)
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    with pytest.raises(OSError, match="unexpected entries"):
+        pane_hub._Stream.open(layout, 17)
+    assert _tree(root) == before
+
+
+class _SwapDuringCreation:
+    """pane_hub's own ``os`` name, moving a controller-owned folder in while the root is created."""
+
+    def __init__(self, moment):
+        self._moment = moment
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def mkdir(self, path, mode=0o777, *, dir_fd=None):
+        os.mkdir(path, mode, dir_fd=dir_fd)
+        if not str(path).startswith(".supervisor-streams-new-"):
+            return
+        if self._moment == "before-open":
+            os.rename(path, "moved-by-agent", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.rename("controller-folder", path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            os.rename("controller-folder", ".supervisor-streams", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+@pytest.mark.parametrize("moment", ["after-creation", "before-open", "before-rename"])
+async def test_folder_swapped_in_during_creation_keeps_its_mode(layout, monkeypatch, moment):
+    """#2568: permissions change only on the folder this call created; anything swapped in is refused unchanged."""
+    layout = _dedicated(layout)
+    work, root = layout.work_root, layout.supervisor_stream_dir
+    foreign = work / "controller-folder"
+    foreign.mkdir()
+    foreign.chmod(0o755)
+    original = foreign.stat()
+    if moment == "after-creation":
+        await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+        root.rename(work / "moved-by-agent")
+        foreign.rename(root)
+    else:
+        monkeypatch.setattr(pane_hub, "os", _SwapDuringCreation(moment))
+    with pytest.raises(OSError):
+        await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    monkeypatch.undo()
+    [found] = [entry.stat() for entry in work.iterdir() if entry.stat().st_ino == original.st_ino]
+    assert (found.st_mode, found.st_uid, found.st_gid) == (original.st_mode, original.st_uid, original.st_gid)
+
+
+async def test_cleanup_removes_only_verified_session_folders(layout, tmp_path):
+    root = layout.supervisor_stream_dir
+    root.mkdir(mode=0o700)
+    session = root / "session-17-0123456789abcdef"
+    session.mkdir()
+    os.mkfifo(session / "output")
+    other = root / "not-a-session"
+    other.mkdir()
+    extra = root / "session-18-0123456789abcdef"
+    extra.mkdir()
+    os.mkfifo(extra / "output")
+    (extra / "note").write_bytes(b"fixture")
+    regular = root / "session-19-0123456789abcdef"
+    regular.mkdir()
+    (regular / "output").write_bytes(b"fixture")
+    outside = tmp_path / "outside-session"
+    outside.mkdir()
+    os.mkfifo(outside / "output")
+    link = root / "session-20-0123456789abcdef"
+    link.symlink_to(outside, target_is_directory=True)
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    assert sorted(entry.name for entry in root.iterdir()) == sorted([other.name, extra.name, regular.name, link.name])
+    assert (extra / "note").read_bytes() == b"fixture" and (regular / "output").read_bytes() == b"fixture"
+    assert link.is_symlink() and stat.S_ISFIFO((outside / "output").lstat().st_mode)
 
 
 async def test_closed_output_pipe_tells_subscribers_once(harness):

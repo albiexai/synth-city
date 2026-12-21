@@ -5,14 +5,17 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+import ctypes
+import errno
 import grp
 import json
+import logging
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
 import shlex
-import shutil
 import stat
 import time
 
@@ -34,6 +37,9 @@ PANE_GONE_REASON = "supervisor_pane_gone"
 _REFUSAL = "S5_BOUND_PANE_REFUSED"
 _READ_BYTES = 64 * 1024
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_SESSION_NAME = re.compile(r"session-[0-9]+-[0-9a-f]{16}")
+_RENAME_NOREPLACE = 1
+logger = logging.getLogger(__name__)
 OUTPUT_UNAVAILABLE: dict[str, str | int] = {"type": "output_unavailable", "reason": "pipe_closed"}
 
 Frame = bytes | dict[str, str | int]
@@ -104,39 +110,118 @@ def _stream_owner(layout: InstallationLayout) -> tuple[int, int | None]:
     return owner, group
 
 
+def _rename_noreplace(source: str, target: str, directory: int) -> None:
+    """Rename within one folder, never replacing an existing entry (renameat2 RENAME_NOREPLACE)."""
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is not None:
+        if renameat2(directory, os.fsencode(source), directory, os.fsencode(target), _RENAME_NOREPLACE) == 0:
+            return
+        code = ctypes.get_errno()
+        if code not in (errno.ENOSYS, errno.EINVAL):
+            raise OSError(code, os.strerror(code))
+    try:
+        os.stat(target, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        os.rename(source, target, src_dir_fd=directory, dst_dir_fd=directory)
+        return
+    raise FileExistsError(errno.EEXIST, "Supervisor stream directory appeared during creation")
+
+
+def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -> None:
+    """Create the root under a fresh random name and move it into place without replacing anything (#2568).
+
+    The parent can be writable by the agent user, so permissions change only on a folder that is still exactly what
+    this call's mkdir made: controller-owned, empty and 0700 (plus an inherited setgid bit). Any other folder is
+    refused unchanged.
+    """
+    for _ in range(8):
+        temporary = f"{name}-new-{secrets.token_hex(8)}"
+        try:
+            os.mkdir(temporary, 0o700, dir_fd=parent)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise OSError("Supervisor stream directory could not be created")
+    created = None
+    try:
+        directory = os.open(temporary, _DIRECTORY_FLAGS, dir_fd=parent)
+        try:
+            info = os.fstat(directory)
+            # A setgid parent passes its setgid bit to the new folder; nothing else may differ from mkdir's 0700.
+            if info.st_uid != owner or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o700 or os.listdir(directory):
+                raise OSError("Supervisor stream directory changed during creation")
+            created = (info.st_dev, info.st_ino)
+            if group is not None:
+                os.fchown(directory, -1, group)
+            os.fchmod(directory, 0o700 if group is None else 0o2750)
+        finally:
+            os.close(directory)
+        _rename_noreplace(temporary, name, parent)
+    except BaseException:
+        if created is not None:
+            # Remove only this call's own empty folder, never one put there by someone else.
+            with suppress(OSError):
+                info = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
+                if (info.st_dev, info.st_ino) == created:
+                    os.rmdir(temporary, dir_fd=parent)
+        raise
+
+
 def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int, int | None]:
     """Open the stream root once and check it on the fd (#2568).
 
-    In dedicated mode the root sits in the group-writable work root, so the agent user can rename or replace it.
-    Every later controller operation goes through this fd, so a swap can only deny live output.
+    In Dedicated mode the root sits in the group-writable work root, so the agent user can rename or replace it. An
+    existing folder is used only when it already has the expected owner, group and mode, and is never changed, so a
+    swap can only deny live output. Every later controller operation goes through this fd.
     """
     owner, group = _stream_owner(layout)
     path = layout.supervisor_stream_dir.absolute()
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        created = False
-        if create:
-            try:
-                os.mkdir(path.name, 0o700, dir_fd=parent)
-                created = True
-            except FileExistsError:
-                pass
-        root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
         try:
-            if created and group is not None:
-                os.fchown(root, -1, group)
-                os.fchmod(root, 0o2750)
+            root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
+        except FileNotFoundError:
+            if not create:
+                raise
+            with suppress(FileExistsError):
+                # Someone else's folder appeared at the name: it gets the same checks as any existing folder.
+                _create_stream_root(parent, path.name, owner, group)
+            root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
+        try:
             if not supervisor_stream_directory_matches(os.fstat(root), owner, group):
                 raise OSError("Supervisor stream directory permissions are invalid")
         except BaseException:
             os.close(root)
-            if created:
-                with suppress(OSError):
-                    os.rmdir(path.name, dir_fd=parent)
             raise
     finally:
         os.close(parent)
     return root, group
+
+
+def _remove_session(root: int, name: str, owner: int) -> bool:
+    """Remove one stream session folder, only when it is exactly what the controller makes (#2568).
+
+    A session is a non-symlink folder named session-<id>-<hex>, owned by the controller, holding nothing but the
+    controller's FIFO `output`. Anything else stays in place.
+    """
+    if not _SESSION_NAME.fullmatch(name):
+        return False
+    try:
+        directory = os.open(name, _DIRECTORY_FLAGS, dir_fd=root)
+    except OSError:
+        return False
+    try:
+        if os.fstat(directory).st_uid != owner or os.listdir(directory) != ["output"]:
+            return False
+        output = os.stat("output", dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISFIFO(output.st_mode) or output.st_uid != owner:
+            return False
+        os.unlink("output", dir_fd=directory)
+    finally:
+        os.close(directory)
+    os.rmdir(name, dir_fd=root)
+    return True
 
 
 def _open_fifo(name: str, directory: int, owner: int, flags: int = os.O_RDONLY) -> int:
@@ -188,13 +273,21 @@ class _Stream:
     @classmethod
     def open(cls, layout: InstallationLayout, session_id: int) -> "_Stream":
         root, group = _open_stream_root(layout, create=True)
+        owner = os.geteuid()
         try:
+            # Only the controller writes here, so anything but session folders means this is not the stream folder.
+            if any(not _SESSION_NAME.fullmatch(entry) for entry in os.listdir(root)):
+                logger.warning("Supervisor live output is unavailable: the stream folder holds unexpected entries")
+                raise OSError("Supervisor stream directory holds unexpected entries")
             name = f"session-{session_id}-{secrets.token_hex(8)}"
             os.mkdir(name, 0o700, dir_fd=root)
             try:
-                reader, keeper = _make_fifo(root, name, os.geteuid(), group)
+                reader, keeper = _make_fifo(root, name, owner, group)
             except BaseException:
-                shutil.rmtree(name, dir_fd=root)
+                with suppress(OSError):
+                    _remove_session(root, name, owner)
+                with suppress(OSError):
+                    os.rmdir(name, dir_fd=root)
                 raise
         except BaseException:
             os.close(root)
@@ -206,7 +299,7 @@ class _Stream:
         os.close(self.keeper)
         os.close(self.reader)
         try:
-            shutil.rmtree(self.name, dir_fd=self.root)
+            _remove_session(self.root, self.name, os.geteuid())
         finally:
             os.close(self.root)
 
@@ -543,8 +636,6 @@ async def cleanup_startup(
     records = tuple(records)
     if layout.mode == "quick_start" and not records and not layout.supervisor_stream_dir.exists():
         return
-    if not shutil.rmtree.avoids_symlink_attacks:
-        raise OSError("Supervisor stream cleanup needs a symlink-safe removal")
     root, _ = _open_stream_root(layout, create=True)
     try:
         tmux = tmux if tmux is not None else SupervisorTmux()
@@ -552,9 +643,9 @@ async def cleanup_startup(
         for record in records:
             with suppress(PaneGone):
                 await _Pane.from_record(record, tmux, probe).stop_pipe()
-        with os.scandir(root) as entries:
-            stale = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
-        for name in stale:
-            shutil.rmtree(name, dir_fd=root)
+        owner = os.geteuid()
+        kept = sum(not _remove_session(root, name, owner) for name in os.listdir(root))
+        if kept:
+            logger.warning("Supervisor stream cleanup left %d unexpected entries in place", kept)
     finally:
         os.close(root)
