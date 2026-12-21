@@ -22,6 +22,7 @@ from app.models.database import (
     MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope,
 )
 from app.services.agent_bridge import spawn
+from app.services.agent_config_client import AgentConfigBusy, AgentConfigError
 from app.services.principal import Principal
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
@@ -253,6 +254,53 @@ async def test_failed_spawn_restores_the_replaced_factory_binding(env):
         assert team.supervisor_actor_id == inherited_actor and team.supervisor_binding_source == "factory"
         assert row.state == "failed" and row.ended_at is not None
     assert env.spawner.kills == []
+
+
+_FAKE_SECRET, _FAKE_PATH = "FAKE-TOKEN-2564", "/srv/private/FAKE-PATH-2564"
+
+
+class _UntrustedCodeError(AgentConfigError):
+    code = f"agent_config_{_FAKE_SECRET}"
+
+
+def _step_failure(env, monkeypatch, step):
+    error = RuntimeError(f"failed at {_FAKE_PATH} with {_FAKE_SECRET}")
+    if step == "checkout":
+        env.checkout.side_effect = error
+    elif step.startswith("trust"):
+        def helper(provider, checkout):
+            raise AgentConfigBusy() if step == "trust_busy" else _UntrustedCodeError()
+        monkeypatch.setattr(service, "uses_agent_config", lambda provider: True)
+        monkeypatch.setattr(service, "prepare_workspace_trust_via_helper", helper)
+    elif step == "mail":
+        env.install_mail.side_effect = error
+    else:
+        env.spawner.failure = error
+
+
+@pytest.mark.parametrize("step, logged_step, exception, logged_code, failure_code", [
+    ("checkout", "checkout", "RuntimeError", "none", "supervisor_checkout_failed"),
+    ("trust_busy", "trust", "AgentConfigBusy", "agent_config_busy", "supervisor_trust_busy"),
+    ("trust_refused", "trust", "_UntrustedCodeError", "none", "supervisor_trust_refused"),
+    ("mail", "mail", "RuntimeError", "none", "supervisor_mail_unavailable"),
+    ("spawn", "spawn", "RuntimeError", "none", "supervisor_spawn_failed"),
+])
+@pytest.mark.asyncio
+async def test_failed_launch_step_is_logged_and_named(
+    env, monkeypatch, caplog, step, logged_step, exception, logged_code, failure_code,
+):
+    _step_failure(env, monkeypatch, step)
+    with caplog.at_level("WARNING", logger=service.logger.name):
+        with pytest.raises(service.SupervisorSessionError) as caught:
+            await _launch(env)
+    # `detail` stays the code older clients know; only the new field names the step.
+    assert (caught.value.code, caught.value.failure_code) == ("supervisor_launch_failed", failure_code)
+    [record] = [record for record in caplog.records if record.name == service.logger.name]
+    assert record.levelname == "WARNING"
+    message = record.getMessage()
+    assert f"step={logged_step} exception={exception} code={logged_code} " in message
+    assert f"failure_code={failure_code}" in message
+    assert _FAKE_SECRET not in caplog.text and _FAKE_PATH not in caplog.text and record.exc_info is None
 
 
 _AUTHORITY_CHANGES = (
@@ -515,6 +563,12 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(url, json=env.payload.model_dump(), headers=admin)
         assert response.status_code == 403 and response.json()["detail"] == "not_team_director"
+        env.install_mail.side_effect = RuntimeError("Test failure")
+        response = await client.post(url, json=env.payload.model_dump(), headers=owner)
+        assert response.status_code == 409 and response.json() == {
+            "detail": "supervisor_launch_failed", "failure_code": "supervisor_mail_unavailable",
+        }
+        env.install_mail.side_effect = None
         response = await client.post(url, json=env.payload.model_dump(), headers=owner)
         assert response.status_code == 201, response.text
         session_url = f"{url}/{response.json()['id']}"

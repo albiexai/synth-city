@@ -287,15 +287,22 @@ it('asks before it resends a launch with confirm_external_stopped after external
   await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
 })
 
-it('shows a refused launch inside the dialog and leaves it open', async () => {
-  serve({ rows: [] }, (call) => call.method === 'POST' ? refuse('team_has_other_supervisor') : undefined)
+// #2564: a failed launch step is named in failure_code; a step this page does not know keeps the detail text.
+const REFUSED_LAUNCHES: [string, object, string][] = [
+  ['a refusal', { detail: 'team_has_other_supervisor' }, 'A team you chose has another Supervisor'],
+  ['a failed launch step', { detail: 'supervisor_launch_failed', failure_code: 'supervisor_trust_busy' }, SUPERVISOR_ERRORS.supervisor_trust_busy.title],
+  ['an unknown launch step', { detail: 'supervisor_launch_failed', failure_code: 'supervisor_later_step' }, 'The Supervisor did not start'],
+  ['a specific code with its step', { detail: 'supervisor_checkout_mismatch', failure_code: 'supervisor_checkout_failed' }, SUPERVISOR_ERRORS.supervisor_checkout_mismatch.title],
+]
+it.each(REFUSED_LAUNCHES)('shows %s inside the dialog and leaves it open', async (_name, body, text) => {
+  serve({ rows: [] }, (call) => call.method === 'POST' ? json(body, 409) : undefined)
   const actor = show()
 
   await actor.click(await screen.findByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(screen.getByLabelText('Repository')).toHaveValue('21'))
   await actor.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
 
-  expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent('A team you chose has another Supervisor')
+  expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent(text)
 })
 
 it('offers only the teams you direct, and says so when there is none', async () => {
