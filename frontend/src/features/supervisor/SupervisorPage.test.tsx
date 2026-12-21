@@ -292,6 +292,7 @@ const REFUSED_LAUNCHES: [string, object, string][] = [
   ['a refusal', { detail: 'team_has_other_supervisor' }, 'A team you chose has another Supervisor'],
   ['a failed launch step', { detail: 'supervisor_launch_failed', failure_code: 'supervisor_trust_busy' }, SUPERVISOR_ERRORS.supervisor_trust_busy.title],
   ['an unknown launch step', { detail: 'supervisor_launch_failed', failure_code: 'supervisor_later_step' }, 'The Supervisor did not start'],
+  ['a specific code with its step', { detail: 'supervisor_checkout_mismatch', failure_code: 'supervisor_checkout_failed' }, SUPERVISOR_ERRORS.supervisor_checkout_mismatch.title],
 ]
 it.each(REFUSED_LAUNCHES)('shows %s inside the dialog and leaves it open', async (_name, body, text) => {
   serve({ rows: [] }, (call) => call.method === 'POST' ? json(body, 409) : undefined)

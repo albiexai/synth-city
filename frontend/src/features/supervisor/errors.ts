@@ -16,7 +16,7 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   supervisor_stop_pending: { title: 'The Supervisor is still stopping', detail: 'Wait a minute, then try again.' },
   supervisor_launch_failed: { title: 'The Supervisor did not start', detail: 'Try again. If it fails again, ask an admin to look at the factory.' },
   supervisor_checkout_failed: { title: 'The Supervisor’s copy of the repository could not be prepared', detail: 'Check that the team’s repository is reachable, then launch again. If it fails again, an admin can find the cause in the factory log.' },
-  supervisor_checkout_mismatch: { title: 'The Supervisor’s copy belongs to another repository', detail: 'An admin must remove the old Supervisor copy for this repository. Then launch again.' },
+  supervisor_checkout_mismatch: { title: 'The repository folder does not match the team’s GitHub repository', detail: 'An admin must check that the team’s repository folder is a clone of its GitHub repository. Then launch again.' },
   supervisor_trust_busy: { title: 'The agent’s settings are in use', detail: 'Other agents are using the harness settings. Wait a minute, then launch again. If it stays busy, ask an admin.' },
   supervisor_trust_refused: { title: 'The folder could not be trusted for the agent', detail: 'An admin must check the agent configuration helper on the factory. Then launch again.' },
   supervisor_mail_unavailable: { title: 'Agent Mail could not be set up for this harness', detail: 'Check that the harness is installed on the factory and the factory upgrade is complete. Then launch again, or choose another harness.' },
@@ -47,8 +47,10 @@ export const errorCode = (error: unknown): string | null =>
 
 /** The fixed text for any failure. A code the page does not know gets the fallback, never the server's text. */
 export function supervisorErrorText(error: unknown): ErrorText {
-  const step = error instanceof ApiHttpError ? error.failureCode : undefined
-  if (step !== undefined && Object.hasOwn(SUPERVISOR_ERRORS, step)) return SUPERVISOR_ERRORS[step]
   const code = errorCode(error)
+  // #2564: the failed launch step names the cause, unless the code itself is a more specific one this page knows.
+  const step = error instanceof ApiHttpError ? error.failureCode : undefined
+  const specific = code !== null && code !== 'supervisor_launch_failed' && Object.hasOwn(SUPERVISOR_ERRORS, code)
+  if (!specific && step !== undefined && Object.hasOwn(SUPERVISOR_ERRORS, step)) return SUPERVISOR_ERRORS[step]
   return code !== null && Object.hasOwn(SUPERVISOR_ERRORS, code) ? SUPERVISOR_ERRORS[code] : FALLBACK
 }
