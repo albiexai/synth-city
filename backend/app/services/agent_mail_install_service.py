@@ -34,8 +34,13 @@ mcp_service = MCPService()
 _supervisor_install_lock = asyncio.Lock()
 
 MCP_SERVER_NAME = "albiex-synth-city-mail"
-# Only these non-secret coordinates are consumed by the registration shim.
-TEAM_MAIL_ENV_NAMES = ("SYNTH_CITY_TEAM_PRESET_ID", "SYNTH_CITY_TEAM_SLOT_ID")
+# The Mail shim reads the original names. Muse expands from separate launch-only
+# sources so existing pane hooks retain their context.
+TEAM_MAIL_SOURCE_ENV = {
+    "SYNTH_CITY_TEAM_PRESET_ID": "SYNTH_CITY_MAIL_TEAM_PRESET_ID",
+    "SYNTH_CITY_TEAM_SLOT_ID": "SYNTH_CITY_MAIL_TEAM_SLOT_ID",
+}
+TEAM_MAIL_ENV_NAMES = tuple(TEAM_MAIL_SOURCE_ENV)
 POST_TOOL_USE_MATCHER = "Edit|Write|MultiEdit|NotebookEdit"
 # The managed PreToolUse hook refuses questions and, while unread stop Mail waits, edits (#930).
 # The shim passes read-only Mail tools without asking Synth City.
@@ -937,9 +942,8 @@ def muse_hook_command(slug: str, base_url: str | None = None) -> str:
 
 
 def _team_mail_env_references() -> dict[str, str]:
-    # Copilot and Muse expand values from the launching process. An ordinary
-    # launch has no team context, so allow each absent name to expand to empty.
-    return {name: "${" + name + ":-}" for name in TEAM_MAIL_ENV_NAMES}
+    # A missing source is valid when a harness starts outside a managed team.
+    return {name: "${" + source + ":-}" for name, source in TEAM_MAIL_SOURCE_ENV.items()}
 
 
 def _muse_mcp_entry(base_url: str | None = None) -> dict:
@@ -1384,15 +1388,6 @@ async def uninstall_codex(db: AsyncSession) -> AgentMailInstallStatus:
     return await get_install_status()
 
 
-def _copilot_mail_add_args(base_url: str | None, *, json_output: bool = False) -> list[str]:
-    args = ["add", "--env", f"SYNTH_CITY_URL={_url(base_url)}", "--env", "SYNTH_CITY_PROVIDER=copilot-cli"]
-    if json_output:
-        args.append("--json")
-    for name, reference in _team_mail_env_references().items():
-        args.extend(["--env", f"{name}={reference}"])
-    return [*args, MCP_SERVER_NAME, "--", sys.executable, shim_path()]
-
-
 async def apply_copilot_install(db: AsyncSession | None, base_url: str | None = None) -> AgentMailInstallStatus:
     _require_upgrade_complete("copilot-cli")
     executor = _copilot_executor()
@@ -1407,7 +1402,19 @@ async def apply_copilot_install(db: AsyncSession | None, base_url: str | None = 
             raise ValueError(f"copilot mcp remove failed: {(result.stderr or '')[:300]}")
         installed = False
     if not installed:
-        result = executor.execute("mcp", _copilot_mail_add_args(base_url, json_output=True), timeout=30)
+        args = [
+            "add",
+            "--env",
+            f"SYNTH_CITY_URL={_url(base_url)}",
+            "--env",
+            "SYNTH_CITY_PROVIDER=copilot-cli",
+            "--json",
+            MCP_SERVER_NAME,
+            "--",
+            sys.executable,
+            shim_path(),
+        ]
+        result = executor.execute("mcp", args, timeout=30)
         if result.exit_code != 0:
             raise ValueError(f"copilot mcp add failed: {(result.stderr or '')[:300]}")
     doc = {"version": 1, "hooks": {}}
@@ -1578,7 +1585,23 @@ def get_snippets() -> AgentMailSnippets:
         "- Use `synth_city_request_context` to ask another repo's agent a question, and\n"
         "  `synth_city_create_handoff` to hand work over.\n"
     )
-    copilot_command = shlex.join(["copilot", "mcp", *_copilot_mail_add_args(None)])
+    copilot_command = (
+        " ".join(
+            [
+                "copilot",
+                "mcp",
+                "add",
+                "--env",
+                shlex.quote(f"SYNTH_CITY_URL={synth_city_base_url()}"),
+                "--env",
+                "SYNTH_CITY_PROVIDER=copilot-cli",
+                MCP_SERVER_NAME,
+                "--",
+                shlex.quote(sys.executable),
+                shlex.quote(shim_path()),
+            ]
+        )
+    )
     copilot_hooks_json = json.dumps(
         {
             "version": 1,

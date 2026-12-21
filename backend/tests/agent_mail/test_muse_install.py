@@ -35,8 +35,8 @@ async def test_install_keeps_existing_servers_and_hooks_and_creates_a_versioned_
     expected_env = {
         "SYNTH_CITY_URL": svc.synth_city_base_url(),
         "SYNTH_CITY_PROVIDER": "muse-cli",
-        "SYNTH_CITY_TEAM_PRESET_ID": "${SYNTH_CITY_TEAM_PRESET_ID:-}",
-        "SYNTH_CITY_TEAM_SLOT_ID": "${SYNTH_CITY_TEAM_SLOT_ID:-}",
+        "SYNTH_CITY_TEAM_PRESET_ID": "${SYNTH_CITY_MAIL_TEAM_PRESET_ID:-}",
+        "SYNTH_CITY_TEAM_SLOT_ID": "${SYNTH_CITY_MAIL_TEAM_SLOT_ID:-}",
     }
     assert mail["env"] == expected_env
     assert other_hook in doc["hooks"]["SessionStart"]

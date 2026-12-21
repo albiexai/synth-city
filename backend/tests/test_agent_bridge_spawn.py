@@ -845,17 +845,31 @@ _TEAM_MAIL_FIXTURE_ENV = {
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize(("provider", "extra_env", "forwards"), [
+@pytest.mark.parametrize("signin_on", [False, True], ids=["sign-in-off", "sign-in-on"])
+@pytest.mark.parametrize(("provider", "extra_env", "complete_team"), [
     pytest.param("codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="codex-team"),
-    pytest.param("codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"}, False, id="slot-only"),
-    pytest.param("codex-cli", {"SYNTH_CITY_TEAM_PRESET_ID": "12"}, False, id="preset-only"),
-    pytest.param("copilot-cli", _TEAM_MAIL_FIXTURE_ENV, False, id="another-provider"),
+    pytest.param("codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"}, False, id="codex-slot-only"),
+    pytest.param("codex-cli", {"SYNTH_CITY_TEAM_PRESET_ID": "12"}, False, id="codex-preset-only"),
+    pytest.param("codex-cli", None, False, id="codex-ordinary"),
+    pytest.param("copilot-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="copilot-unchanged"),
+    pytest.param("muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="muse-team"),
+    pytest.param("muse-cli", {"SYNTH_CITY_TEAM_PRESET_ID": "12"}, False, id="muse-preset-only"),
+    pytest.param("muse-cli", None, False, id="muse-ordinary"),
+    pytest.param("claude-code", _TEAM_MAIL_FIXTURE_ENV, True, id="another-provider"),
 ])
-def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, forwards):
+def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, complete_team, signin_on):
+    from app.config import settings
     from app.services.agent_bridge import spawn
     from app.services.agent_mail_install_service import MCP_SERVER_NAME
     from app.services.providers.base import SpawnCommandOptions
+    from app.services.user_sessions import signin_enabled
 
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin_on else "")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
+    monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
+    monkeypatch.setattr(settings, "synth_city_public_url", "https://fixture.invalid")
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    assert signin_enabled() is signin_on
     calls = []
 
     def fake_run(args, **kwargs):
@@ -867,17 +881,27 @@ def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, forwa
                         extra_env=extra_env, workspace_trust_prepared=False)
     [tmux_argv] = calls
     command = shlex.split(tmux_argv[-1])
+    pane_env = _tmux_env(tmux_argv)
+    # The original pane environment is still available to the hooks.
+    for key, value in (extra_env or {}).items():
+        assert pane_env[key] == value
+    forwards = complete_team and signin_on
     overrides = [part for part in command if part.startswith(f"mcp_servers.{MCP_SERVER_NAME}.env_vars=")]
-    if forwards:
+    if provider == "codex-cli" and forwards:
         assert len(overrides) == 1
         override = tomllib.loads(overrides[0])["mcp_servers"][MCP_SERVER_NAME]
-        # Simulate the harness forwarding only selected names into the stdio child.
-        pane_env = _tmux_env(tmux_argv)
         passed_to_mcp = {name: pane_env[name] for name in override["env_vars"] if name in pane_env}
         assert passed_to_mcp == {"SYNTH_CITY_TEAM_PRESET_ID": "12", "SYNTH_CITY_TEAM_SLOT_ID": "34"}
         assert override == {"env_vars": ["SYNTH_CITY_TEAM_PRESET_ID", "SYNTH_CITY_TEAM_SLOT_ID"]}
     else:
         assert overrides == []
+
+    if provider == "muse-cli":
+        assert pane_env["SYNTH_CITY_MAIL_TEAM_PRESET_ID"] == ("12" if forwards else "")
+        assert pane_env["SYNTH_CITY_MAIL_TEAM_SLOT_ID"] == ("34" if forwards else "")
+    else:
+        assert "SYNTH_CITY_MAIL_TEAM_PRESET_ID" not in pane_env
+        assert "SYNTH_CITY_MAIL_TEAM_SLOT_ID" not in pane_env
 
 
 def test_ordinary_codex_launch_does_not_override_mail_inheritance(tmp_path, monkeypatch):
@@ -942,19 +966,30 @@ def test_codex_mail_invariant_detects_removed_environment_presence_guard(tmp_pat
 
 
 @pytest.mark.removal_probe
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Team Mail requires complete context and Codex-only forwarding.")
-@pytest.mark.parametrize(("condition", "replacement", "provider", "extra_env", "forwards"), [
-    pytest.param('elif provider.id == "codex-cli" and extra_env:', 'elif extra_env:',
-                 "copilot-cli", _TEAM_MAIL_FIXTURE_ENV, False, id="provider-guard"),
-    pytest.param('if all(extra_env.get(name) for name in TEAM_MAIL_ENV_NAMES):', 'if True:',
-                 "codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"}, False, id="complete-context-guard"),
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Team Mail requires sign-in, complete context and provider-specific forwarding.")
+@pytest.mark.parametrize(("condition", "replacement", "provider", "extra_env", "complete_team", "signin_on"), [
+    pytest.param('elif not supervisor and provider.id in {"codex-cli", "muse-cli"}:',
+                 'elif not supervisor:', "copilot-cli", _TEAM_MAIL_FIXTURE_ENV, True, True, id="provider-guard"),
+    pytest.param('mail_team_context = signin_enabled() and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
+                 'mail_team_context = signin_enabled()', "codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"},
+                 False, True, id="complete-context-guard"),
+    pytest.param('mail_team_context = signin_enabled() and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
+                 'mail_team_context = all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
+                 "codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, False, id="codex-signin-guard"),
+    pytest.param('mail_team_context = signin_enabled() and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
+                 'mail_team_context = all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
+                 "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, False, id="muse-signin-guard"),
+    pytest.param('if provider.id == "codex-cli":', 'if True:',
+                 "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, True, id="codex-provider-selection"),
     pytest.param('command[1:1] = ["--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(TEAM_MAIL_ENV_NAMES)}"]',
-                 'pass', "codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="forwarding-removed"),
+                 'pass', "codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, True, id="codex-forwarding-removed"),
+    pytest.param('team_env.get(name, "") if mail_team_context else ""', '""',
+                 "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, True, id="alias-forwarding-removed"),
 ])
 def test_codex_team_mail_invariant_detects_removed_forwarding(tmp_path, monkeypatch, condition, replacement,
-                                                             provider, extra_env, forwards):
+                                                             provider, extra_env, complete_team, signin_on):
     _replace_codex_forwarding_condition(monkeypatch, replacement, condition=condition)
-    test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, forwards)
+    test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, complete_team, signin_on)
 
 
 @pytest.mark.parametrize("extra_env", [

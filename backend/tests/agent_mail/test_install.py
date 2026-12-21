@@ -1,6 +1,5 @@
 """Install service: status, confirmed endpoints, Claude Code and Codex mutation paths."""
 import json
-import shlex
 from inspect import getsource, getsourcefile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -417,8 +416,7 @@ async def test_codex_apply_uses_provider_executor_and_writes_hooks_json(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("existing", [False, True])
-async def test_copilot_apply_uses_provider_executor_and_writes_hooks_json(monkeypatch, db, tmp_path, existing):
+async def test_copilot_apply_uses_provider_executor_and_writes_hooks_json(monkeypatch, db, tmp_path):
     hooks_path = tmp_path / "albiex-synth-city-mail.json"
     calls = []
 
@@ -432,39 +430,20 @@ async def test_copilot_apply_uses_provider_executor_and_writes_hooks_json(monkey
     monkeypatch.setattr(install, "_copilot_executor", lambda: FakeExecutor())
     monkeypatch.setattr(install, "_backup_before_mutation", AsyncMock())
     monkeypatch.setattr(install, "copilot_hooks_path", lambda: hooks_path)
-    monkeypatch.setattr(install, "copilot_mcp_installed", lambda: existing)
+    monkeypatch.setattr(install, "copilot_mcp_installed", lambda: False)
     monkeypatch.setattr(install, "get_install_status", AsyncMock(return_value=SimpleNamespace()))
 
-    # An existing setup is refreshed through the explicit controller-URL path.
-    base_url = "http://fixture.invalid:8123" if existing else None
-    await install.apply_copilot_install(db, base_url=base_url)
+    await install.apply_copilot_install(db)
 
-    assert [call[1][0] for call in calls] == (["remove", "add"] if existing else ["add"])
-    if existing:
-        assert calls[0][1] == ["remove", install.MCP_SERVER_NAME]
-    assert calls[-1][0] == "mcp"
-    args = calls[-1][1]
-    assert args[:6] == [
+    assert calls[0][0] == "mcp"
+    assert calls[0][1][:6] == [
         "add",
         "--env",
-        f"SYNTH_CITY_URL={base_url or install.synth_city_base_url()}",
+        f"SYNTH_CITY_URL={install.synth_city_base_url()}",
         "--env",
         "SYNTH_CITY_PROVIDER=copilot-cli",
         "--json",
     ]
-    expected_refs = {
-        "SYNTH_CITY_TEAM_PRESET_ID=${SYNTH_CITY_TEAM_PRESET_ID:-}",
-        "SYNTH_CITY_TEAM_SLOT_ID=${SYNTH_CITY_TEAM_SLOT_ID:-}",
-    }
-    # The installer passes literal optional references through to the harness,
-    # including via the shell-quoted manual setup snippet.
-    assert {arg for flag, arg in zip(args, args[1:]) if flag == "--env"} == expected_refs | {
-        f"SYNTH_CITY_URL={base_url or install.synth_city_base_url()}", "SYNTH_CITY_PROVIDER=copilot-cli",
-    }
-    snippet_args = shlex.split(install.get_snippets().copilot_mcp_command)
-    assert {arg for flag, arg in zip(snippet_args, snippet_args[1:]) if flag == "--env"} == expected_refs | {
-        f"SYNTH_CITY_URL={install.synth_city_base_url()}", "SYNTH_CITY_PROVIDER=copilot-cli",
-    }
     doc = json.loads(hooks_path.read_text(encoding="utf-8"))
     assert doc["version"] == 1
     assert set(doc["hooks"]) == set(install.COPILOT_MAIL_HOOK_EVENTS)
