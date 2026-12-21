@@ -1,6 +1,7 @@
 """Owner lifecycle, status and confined terminal for managed Supervisor sessions."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -55,6 +56,7 @@ def _launch_refusal(exc: service.SupervisorSessionError) -> JSONResponse:
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 _terminal_tickets = TerminalTokenStore(digest_keys=True)
 _terminal_purposes: dict[str, SupervisorTerminalPurpose] = {"watch": "supervisor_watch", "type": "supervisor_type"}
 _terminal_connections: dict[str, "_TerminalConnection"] = {}
@@ -303,7 +305,18 @@ class _TerminalConnection:
 
     def end(self, code: int, reason: str) -> None:
         if not self.ended.done():
+            if code == 1000 and not self.peer_closed:
+                # Only a client's normal detach can end normally. A controller
+                # or hub ending without that request needs a visible reason.
+                code, reason = 1011, "terminal_ended"
             self.ended.set_result((code, reason))
+
+    def peer_disconnected(self, code: int | None) -> None:
+        self.peer_closed = True
+        if code == 1000:
+            self.end(1000, "detach")
+        else:
+            self.end(1001, "disconnect")
 
     async def revoke(self, reason: str) -> None:
         self.end(access_revocation.AUTHORITY_ENDED, reason)
@@ -320,6 +333,7 @@ class _TerminalConnection:
     def writer_lost(self) -> None:
         if self.reservation is not None:
             self.clear_writer()
+            logger.info("Supervisor terminal typing displaced session=%s reason=writer_lost", self.session.id)
             self.offer(writer.WRITER_LOST)
 
     async def release(self, reason: writer.ReleaseReason) -> None:
@@ -398,7 +412,7 @@ class _TerminalConnection:
                 if done:
                     message = incoming.result()
                     if message["type"] == "websocket.disconnect":
-                        self.peer_closed = True
+                        self.peer_disconnected(message.get("code"))
                         return
                     incoming = asyncio.create_task(self.socket.receive())
                     text = message.get("text") or ""
@@ -445,6 +459,7 @@ class _TerminalConnection:
                                           mode=self.purpose, break_glass=self.principal.emergency_key)
                 await db.commit()
             attached = True
+            logger.info("Supervisor terminal attach session=%s mode=%s reason=attached", self.session.id, self.purpose)
             self.hub = pane_hub.get_pane_hub(self.session)
             self.subscriber = await self.hub.subscribe(self.id)
             subscribed = True
@@ -460,13 +475,14 @@ class _TerminalConnection:
                     await asyncio.gather(*tasks, return_exceptions=True)
         except pane_hub.PaneGone:
             self.end(pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
-        except WebSocketDisconnect:
-            self.peer_closed = True
+        except WebSocketDisconnect as error:
+            self.peer_disconnected(error.code)
         except (OSError, RuntimeError, SQLAlchemyError):
             self.end(1011, "terminal_error")
         finally:
-            self.end(1000, "terminal_ended")
+            self.end(1011, "terminal_ended")
             code, reason = self.ended.result()
+            logger.info("Supervisor terminal end session=%s code=%s reason=%s", self.session.id, code, reason)
             access_revocation.unregister(self.id)
             _terminal_connections.pop(self.id, None)
             with CancelScope(shield=True):
