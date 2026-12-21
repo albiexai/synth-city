@@ -38,6 +38,10 @@ class InstallationLayout(BaseModel):
 
     @property
     def supervisor_stream_dir(self) -> Path:
+        # #2568: in dedicated mode the agent user's tmux writes into this folder, so it lives in the shared work root.
+        # The controller's state folder has private parents the agent cannot traverse.
+        if self.mode == "dedicated":
+            return self.work_root / ".supervisor-streams"
         return self.state_dir / "supervisor-streams"
 
 

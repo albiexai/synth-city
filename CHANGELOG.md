@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The web Supervisor terminal shows live output in Dedicated mode.** The Supervisor stream folder moved from the controller's private state folder, which the agent user could not reach, to `work_root/.supervisor-streams`. The controller creates it at startup, so an upgraded factory needs no manual step; the old `supervisor-streams` folder under the state folder is no longer used and can be removed. Controller operations in the folder use file descriptors and never follow a symlink. `layout.work_root` now checks that the agent user can traverse every folder on the path, and the terminal says "Live output is unavailable" when the pane's output pipe stops ([#2568](https://github.com/albiexai/synth-city/issues/2568)).
+
 ## [4.6.0] - 2026-12-17
 
 Albiex Synth City 4.6.0 gives each Director a Supervisor of their own. A managed Supervisor runs in the factory like a team member. With sign-in on, its owner watches it and types into it from the web app or the terminal client, and it acts only on the teams it is bound to and its owner directs. The terminal client and the Android app now sign in and work on a factory where several people have accounts. With sign-in off, a factory keeps working as in 4.5.

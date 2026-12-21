@@ -10,10 +10,10 @@ import json
 import os
 from pathlib import Path
 import pwd
+import secrets
 import shlex
 import shutil
 import stat
-import tempfile
 import time
 
 from app.database import AsyncSessionLocal
@@ -33,6 +33,8 @@ PANE_GONE_CODE = 4404
 PANE_GONE_REASON = "supervisor_pane_gone"
 _REFUSAL = "S5_BOUND_PANE_REFUSED"
 _READ_BYTES = 64 * 1024
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+OUTPUT_UNAVAILABLE: dict[str, str | int] = {"type": "output_unavailable", "reason": "pipe_closed"}
 
 Frame = bytes | dict[str, str | int]
 
@@ -86,43 +88,62 @@ class Subscriber:
         self.replace({"type": "closed", "code": code, "reason": reason})
 
 
-def _stream_root(layout: InstallationLayout, *, create: bool) -> tuple[Path, int | None]:
-    root = layout.supervisor_stream_dir.absolute()
+def _stream_owner(layout: InstallationLayout) -> tuple[int, int | None]:
     owner = os.geteuid()
-    group = None
-    if layout.mode == "dedicated":
-        if not layout.shared_group:
-            raise OSError("Supervisor streams require the installation shared group")
+    if layout.mode != "dedicated":
+        return owner, None
+    if not layout.shared_group:
+        raise OSError("Supervisor streams require the installation shared group")
+    try:
+        controller = pwd.getpwnam(layout.controller_user)
+        group = grp.getgrnam(layout.shared_group).gr_gid
+    except KeyError as exc:
+        raise OSError("Supervisor stream accounts are unavailable") from exc
+    if controller.pw_uid != owner:
+        raise OSError("Supervisor stream owner must be the configured controller")
+    return owner, group
+
+
+def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int, int | None]:
+    """Open the stream root once and check it on the fd (#2568).
+
+    In dedicated mode the root sits in the group-writable work root, so the agent user can rename or replace it.
+    Every later controller operation goes through this fd, so a swap can only deny live output.
+    """
+    owner, group = _stream_owner(layout)
+    path = layout.supervisor_stream_dir.absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        created = False
+        if create:
+            try:
+                os.mkdir(path.name, 0o700, dir_fd=parent)
+                created = True
+            except FileExistsError:
+                pass
+        root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
         try:
-            controller = pwd.getpwnam(layout.controller_user)
-            group = grp.getgrnam(layout.shared_group).gr_gid
-        except KeyError as exc:
-            raise OSError("Supervisor stream accounts are unavailable") from exc
-        if controller.pw_uid != owner:
-            raise OSError("Supervisor stream owner must be the configured controller")
-    if create:
-        try:
-            root.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        else:
-            if group is not None:
-                try:
-                    os.chown(root, -1, group)
-                    root.chmod(0o2750)
-                except OSError:
-                    root.rmdir()
-                    raise
-    if not supervisor_stream_directory_matches(root.lstat(), owner, group):
-        raise OSError("Supervisor stream directory permissions are invalid")
+            if created and group is not None:
+                os.fchown(root, -1, group)
+                os.fchmod(root, 0o2750)
+            if not supervisor_stream_directory_matches(os.fstat(root), owner, group):
+                raise OSError("Supervisor stream directory permissions are invalid")
+        except BaseException:
+            os.close(root)
+            if created:
+                with suppress(OSError):
+                    os.rmdir(path.name, dir_fd=parent)
+            raise
+    finally:
+        os.close(parent)
     return root, group
 
 
-def _open_fifo(path: Path) -> int:
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+def _open_fifo(name: str, directory: int, owner: int, flags: int = os.O_RDONLY) -> int:
+    fd = os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISFIFO(info.st_mode) or info.st_uid != os.geteuid():
+        if not stat.S_ISFIFO(info.st_mode) or info.st_uid != owner:
             raise OSError("Supervisor stream is not a controller-owned FIFO")
     except BaseException:
         os.close(fd)
@@ -130,39 +151,64 @@ def _open_fifo(path: Path) -> int:
     return fd
 
 
+def _make_fifo(root: int, name: str, owner: int, group: int | None) -> tuple[int, int]:
+    """Create the session folder's FIFO through fds only, and open its read and keeper ends."""
+    directory = os.open(name, _DIRECTORY_FLAGS, dir_fd=root)
+    try:
+        if os.fstat(directory).st_uid != owner:
+            raise OSError("Supervisor stream folder is not controller-owned")
+        if group is not None:
+            os.fchown(directory, -1, group)
+            os.fchmod(directory, 0o2750)
+        os.mkfifo("output", 0o620, dir_fd=directory)
+        reader = _open_fifo("output", directory, owner)
+        try:
+            os.fchmod(reader, 0o620)
+            # Keep the read side open while tmux's pipe process starts.
+            keeper = _open_fifo("output", directory, owner, os.O_WRONLY)
+            if not os.path.samestat(os.fstat(reader), os.fstat(keeper)):
+                os.close(keeper)
+                raise OSError("Supervisor stream FIFO changed while it was opened")
+        except BaseException:
+            os.close(reader)
+            raise
+        return reader, keeper
+    finally:
+        os.close(directory)
+
+
 @dataclass(frozen=True)
 class _Stream:
     path: Path
+    root: int
+    name: str
     reader: int
     keeper: int
 
     @classmethod
     def open(cls, layout: InstallationLayout, session_id: int) -> "_Stream":
-        root, group = _stream_root(layout, create=True)
-        directory = Path(tempfile.mkdtemp(prefix=f"session-{session_id}-", dir=root))
-        path = directory / "output"
+        root, group = _open_stream_root(layout, create=True)
         try:
-            if group is not None:
-                os.chown(directory, -1, group)
-                directory.chmod(0o2750)
-            os.mkfifo(path, 0o620)
-            reader = _open_fifo(path)
+            name = f"session-{session_id}-{secrets.token_hex(8)}"
+            os.mkdir(name, 0o700, dir_fd=root)
             try:
-                os.fchmod(reader, 0o620)
-                # Keep the read side open while tmux's pipe process starts.
-                keeper = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                reader, keeper = _make_fifo(root, name, os.geteuid(), group)
             except BaseException:
-                os.close(reader)
+                shutil.rmtree(name, dir_fd=root)
                 raise
-            return cls(path, reader, keeper)
         except BaseException:
-            shutil.rmtree(directory)
+            os.close(root)
             raise
+        path = layout.supervisor_stream_dir.absolute() / name / "output"
+        return cls(path, root, name, reader, keeper)
 
     def close(self) -> None:
         os.close(self.keeper)
         os.close(self.reader)
-        shutil.rmtree(self.path.parent)
+        try:
+            shutil.rmtree(self.name, dir_fd=self.root)
+        finally:
+            os.close(self.root)
 
 
 @dataclass(frozen=True)
@@ -268,6 +314,7 @@ class PaneHub:
         self._tasks: tuple[asyncio.Task, ...] = ()
         self._lock = asyncio.Lock()
         self._closed = False
+        self._output_unavailable = False
 
     async def subscribe(self, conn_id: str) -> Subscriber:
         async with self._lock:
@@ -278,6 +325,7 @@ class PaneHub:
             try:
                 if self._stream is None:
                     self._stream = _Stream.open(self._layout, self._pane.bound.session_id)
+                    self._output_unavailable = False
                     await self._pane.replace_pipe(self._stream.path)
                 snapshot = await self._pane.snapshot()
             except PaneGone:
@@ -294,6 +342,8 @@ class PaneHub:
                     await self._stop_stream()
                 return subscriber
             self._subscribers[conn_id] = subscriber
+            if self._output_unavailable:
+                subscriber.offer(OUTPUT_UNAVAILABLE)
             if not self._tasks:
                 self._tasks = (asyncio.create_task(self._pump(self._stream)), asyncio.create_task(self._monitor()))
             return subscriber
@@ -369,7 +419,11 @@ class PaneHub:
                 await self._stop_stream()
                 return
             try:
-                await self._pane.display("#{pane_pid}")
+                pipe = (await self._pane.display("#{pane_pid} #{pane_pipe}")).split()[-1:]
+                # #2568: tmux closes the pipe when its process exits, for example when the agent cannot reach the FIFO.
+                if pipe == [b"0"] and not self._output_unavailable:
+                    self._output_unavailable = True
+                    await self._distribute(OUTPUT_UNAVAILABLE)
                 await self._distribute({"type": "ping"})
             except PaneGone:
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
@@ -489,12 +543,18 @@ async def cleanup_startup(
     records = tuple(records)
     if layout.mode == "quick_start" and not records and not layout.supervisor_stream_dir.exists():
         return
-    root, _ = _stream_root(layout, create=True)
-    tmux = tmux if tmux is not None else SupervisorTmux()
-    probe = probe if probe is not None else PaneProbe()
-    for record in records:
-        with suppress(PaneGone):
-            await _Pane.from_record(record, tmux, probe).stop_pipe()
-    for entry in root.iterdir():
-        if stat.S_ISDIR(entry.lstat().st_mode):
-            shutil.rmtree(entry)
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise OSError("Supervisor stream cleanup needs a symlink-safe removal")
+    root, _ = _open_stream_root(layout, create=True)
+    try:
+        tmux = tmux if tmux is not None else SupervisorTmux()
+        probe = probe if probe is not None else PaneProbe()
+        for record in records:
+            with suppress(PaneGone):
+                await _Pane.from_record(record, tmux, probe).stop_pipe()
+        with os.scandir(root) as entries:
+            stale = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+        for name in stale:
+            shutil.rmtree(name, dir_fd=root)
+    finally:
+        os.close(root)
