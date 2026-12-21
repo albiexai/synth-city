@@ -157,6 +157,47 @@ async def test_reservation_is_committed_before_any_spawn(env):
         }
 
 
+def _model_slot(env, slot_id, name, options, *, provider="codex-cli", preset_id=1, enabled=True):
+    return AgentTeamSlot(
+        id=slot_id, preset_id=preset_id, display_name=name, repo_id="repo", repo_path=str(env.path),
+        repo_name="test", provider=provider, enabled=enabled, launch_options=options,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default_options, expected_model, expected_effort", [
+    ({"model": "fixture-default", "reasoning_effort": "high"}, "fixture-default", "high"),
+    ({"platform": "bedrock", "bedrock_model": "fixture-bedrock"}, "fixture-bedrock", None),
+    ({"reasoning_effort": "medium"}, None, "medium"),
+])
+async def test_launch_options_describe_the_actual_first_enabled_slot(env, default_options, expected_model, expected_effort):
+    async with env.sessions() as db:
+        db.add_all([
+            _model_slot(env, 1, "Disabled", {"model": "fixture-disabled"}, enabled=False),
+            _model_slot(env, 2, "Default", {**default_options, "prompt": "internal fixture prompt", "aws_profile": "private-fixture-profile"}),
+            _model_slot(env, 3, "Builder", {"model": "fixture-other"}),
+            _model_slot(env, 4, "Reviewer", {"model": "fixture-other"}),
+            _model_slot(env, 5, "Different provider", {"model": "fixture-claude"}, provider="claude-code"),
+            _model_slot(env, 6, "Other team", {"model": "fixture-unrelated"}, preset_id=2),
+        ])
+        await db.commit()
+        preview = await service.launch_options(db, env.principal, 1, "codex-cli")
+        expected_choices = [{"model": "fixture-disabled", "slot_names": ["Disabled"]}]
+        if expected_model:
+            expected_choices.append({"model": expected_model, "slot_names": ["Default"]})
+        expected_choices.append({"model": "fixture-other", "slot_names": ["Builder", "Reviewer"]})
+        assert preview.model_dump() == {
+            "default_model": expected_model, "default_effort": expected_effort, "team_models": expected_choices,
+        }
+        empty = await service.launch_options(db, env.principal, 1, "claude-code")
+        assert empty.model_dump() == {
+            "default_model": "fixture-claude", "default_effort": None,
+            "team_models": [{"model": "fixture-claude", "slot_names": ["Different provider"]}],
+        }
+    row = await _launch(env)
+    assert (row.model, row.effort) == (expected_model, expected_effort)
+
+
 @pytest.mark.asyncio
 async def test_two_launches_reserve_once(env):
     reserved = asyncio.Event()
@@ -575,6 +616,23 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
     owner, admin, other = ({"X-Synth-City-User-Session": token} for token in tokens)
     url = "/api/v1/supervisor-sessions"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        launch_options_url = f"{url}/launch-options?preset_id=1&provider=codex-cli"
+        response = await client.get(launch_options_url, headers=owner)
+        assert response.status_code == 200 and response.json() == {
+            "default_model": None, "default_effort": None, "team_models": [],
+        }
+        async with env.sessions() as db:
+            db.add(_model_slot(env, 1, "Disabled", {"model": "fixture-disabled", "prompt": "internal fixture prompt"}, enabled=False))
+            await db.commit()
+        response = await client.get(launch_options_url, headers=owner)
+        assert response.status_code == 200 and response.json() == {
+            "default_model": None, "default_effort": None,
+            "team_models": [{"model": "fixture-disabled", "slot_names": ["Disabled"]}],
+        }
+        for headers in (admin, other):
+            response = await client.get(launch_options_url, headers=headers)
+            assert response.status_code == 403 and response.json()["detail"] == "not_team_director"
+        assert (await client.get(f"{url}/launch-options?preset_id=2&provider=codex-cli", headers=owner)).status_code == 403
         response = await client.post(url, json=env.payload.model_dump(), headers=admin)
         assert response.status_code == 403 and response.json()["detail"] == "not_team_director"
         env.install_mail.side_effect = RuntimeError("Test failure")
@@ -594,10 +652,11 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
         assert (await client.get(session_url, headers=other)).status_code == 404
         assert (await client.get(url, headers=other)).json() == []
         emergency = {"X-Synth-City-Operator-Token": signin_config.operator_token}
+        assert (await client.get(launch_options_url, headers=emergency)).status_code == 403
         assert (await client.get(url, headers=emergency)).status_code == 403
         assert (await client.post(url, headers=emergency, json=env.payload.model_dump())).status_code == 403
         signin_config.github_oauth_client_secret = ""
-        for method, path in (("GET", url), ("GET", session_url), ("POST", url)):
+        for method, path in (("GET", url), ("GET", session_url), ("GET", launch_options_url), ("POST", url)):
             response = await client.request(method, path, json=env.payload.model_dump())
             assert response.status_code == 409 and response.json()["detail"] == "supervisor_sessions_require_signin"
     assert len(env.spawner.calls) == 1

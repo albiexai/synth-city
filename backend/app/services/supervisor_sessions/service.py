@@ -57,6 +57,17 @@ class SupervisorLaunch(BaseModel):
     confirm_external_stopped: bool = False
 
 
+class SupervisorModelOption(BaseModel):
+    model: str
+    slot_names: list[str]
+
+
+class SupervisorLaunchOptions(BaseModel):
+    default_model: str | None
+    default_effort: str | None
+    team_models: list[SupervisorModelOption]
+
+
 class SupervisorRestart(BaseModel):
     mode: Literal["plain", "resume"]
 
@@ -189,12 +200,47 @@ async def _recheck_launch_context(
         raise SupervisorSessionError("supervisor_launch_context_changed")
 
 
+def _provider_slots(preset_id: int, provider: str):
+    return (
+        select(AgentTeamSlot)
+        .where(AgentTeamSlot.preset_id == preset_id, AgentTeamSlot.provider == provider)
+        .order_by(AgentTeamSlot.id)
+    )
+
+
+def _configured_model(options: dict) -> str | None:
+    model = options.get("model") or options.get("bedrock_model")
+    return model if isinstance(model, str) and model else None
+
+
+async def launch_options(
+    db: AsyncSession, principal: Principal, preset_id: int, provider: str,
+) -> SupervisorLaunchOptions:
+    if not await is_active_team_director(db, preset_id, principal.user_id):
+        raise SupervisorSessionError("not_team_director", 403)
+    rows = (await db.execute(_provider_slots(preset_id, provider).with_only_columns(
+        AgentTeamSlot.display_name, AgentTeamSlot.enabled, AgentTeamSlot.launch_options,
+    ))).all()
+    # The first enabled slot supplies defaults even if it has no configured model.
+    configured = next((options or {} for _, enabled, options in rows if enabled), {})
+    models: dict[str, list[str]] = {}
+    for name, _, options in rows:
+        model = _configured_model(options or {})
+        if model is not None:
+            models.setdefault(model, []).append(name)
+    effort = configured.get("reasoning_effort")
+    return SupervisorLaunchOptions(
+        default_model=_configured_model(configured),
+        default_effort=effort if isinstance(effort, str) and effort else None,
+        team_models=[SupervisorModelOption(model=model, slot_names=names) for model, names in models.items()],
+    )
+
+
 async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
     configured = await db.scalar(
-        select(AgentTeamSlot.launch_options)
-        .where(AgentTeamSlot.preset_id == record.preset_id, AgentTeamSlot.provider == record.provider,
-               AgentTeamSlot.enabled.is_(True))
-        .order_by(AgentTeamSlot.id)
+        _provider_slots(record.preset_id, record.provider)
+        .with_only_columns(AgentTeamSlot.launch_options)
+        .where(AgentTeamSlot.enabled.is_(True))
         .limit(1)
     ) or {}
     return SpawnCommandOptions(
