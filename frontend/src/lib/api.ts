@@ -160,6 +160,8 @@ interface StructuredApiErrorDetail {
 export interface ApiError {
   message?: string
   detail?: string | StructuredApiErrorDetail | Array<{ msg?: string }>
+  /** The failed Supervisor launch step (#2564), next to the `detail` code older pages read. */
+  failure_code?: string
 }
 
 const operatorErrorMessages: Record<string, string> = {
@@ -226,10 +228,11 @@ export class ApiHttpError extends Error {
   /** A plain string `detail`, such as `not_admitted`: the refusal code itself, before it becomes a message. */
   readonly detailCode?: string
   readonly detail?: ApiError['detail']
+  readonly failureCode?: string
 
   constructor(
     message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean,
-    detailCode?: string, detail?: ApiError['detail'],
+    detailCode?: string, detail?: ApiError['detail'], failureCode?: string,
   ) {
     super(message)
     this.name = 'ApiHttpError'
@@ -239,6 +242,7 @@ export class ApiHttpError extends Error {
     this.provenNonWrite = provenNonWrite
     this.detailCode = detailCode
     this.detail = detail
+    this.failureCode = failureCode
   }
 }
 
@@ -258,6 +262,7 @@ function httpError(response: Response, body: ApiError): ApiHttpError {
   return new ApiHttpError(
     apiErrorMessage(body), response.status, structured?.block_code, structured?.code, structured?.proven_non_write,
     typeof detail === 'string' ? detail : undefined, detail,
+    typeof body.failure_code === 'string' ? body.failure_code : undefined,
   )
 }
 

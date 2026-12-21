@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from anyio import CancelScope, move_on_after
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -44,6 +45,13 @@ def require_signin() -> None:
         service.require_signin()
     except service.SupervisorSessionError as exc:
         raise HTTPException(exc.status, detail=exc.code) from exc
+
+
+def _launch_refusal(exc: service.SupervisorSessionError) -> JSONResponse:
+    """`detail` stays the code older clients know; `failure_code` names the failed launch step (#2564)."""
+    if exc.failure_code is None:
+        raise HTTPException(exc.status, detail=exc.code) from exc
+    return JSONResponse({"detail": exc.code, "failure_code": exc.failure_code}, status_code=exc.status)
 
 
 router = APIRouter()
@@ -109,7 +117,7 @@ async def launch(payload: service.SupervisorLaunch, request: Request, db: AsyncS
     try:
         return await service.launch(db, principal, payload)
     except service.SupervisorSessionError as exc:
-        raise HTTPException(exc.status, detail=exc.code) from exc
+        return _launch_refusal(exc)
 
 
 async def _visible_sessions(request: Request, db: AsyncSession, query) -> list[tuple[SupervisorSession, str]]:
@@ -160,7 +168,7 @@ async def restart(
     try:
         return await service.restart(db, principal, session_id, payload)
     except service.SupervisorSessionError as exc:
-        raise HTTPException(exc.status, detail=exc.code) from exc
+        return _launch_refusal(exc)
 
 
 async def _attachment_session(
