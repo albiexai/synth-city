@@ -616,6 +616,7 @@ async def test_cleanup_removes_only_verified_session_folders(layout, tmp_path):
     os.mkfifo(session / "output")
     other = root / "not-a-session"
     other.mkdir()
+    os.mkfifo(other / "output")
     extra = root / "session-18-0123456789abcdef"
     extra.mkdir()
     os.mkfifo(extra / "output")
