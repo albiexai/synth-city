@@ -21,7 +21,9 @@ from app.services.agent_mail_install_service import ensure_supervisor_mail
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.agent_bridge import spawn
-from app.services.agent_config_client import prepare_workspace_trust_via_helper, uses_agent_config
+from app.services.agent_config_client import (
+    AgentConfigBusy, AgentConfigError, prepare_workspace_trust_via_helper, uses_agent_config,
+)
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.factory_supervisor import sync_factory_supervisor
 from app.services.github_workspace_service import GithubWorkspaceError, github_workspace_service
@@ -40,6 +42,10 @@ from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
 logger = logging.getLogger(__name__)
 _PENDING_REMOVALS = "supervisor_sessions.pending_removals"
 _removal_tasks: set[asyncio.Task[None]] = set()
+# Codes a launch failure may log. Any other code attribute could carry text from outside, so it is never logged.
+_LOGGABLE_CODES = frozenset({
+    "agent_config_busy", "agent_config_refused", "supervisor_checkout_failed", "supervisor_checkout_mismatch",
+})
 
 
 class SupervisorLaunch(BaseModel):
@@ -56,10 +62,12 @@ class SupervisorRestart(BaseModel):
 
 
 class SupervisorSessionError(ValueError):
-    def __init__(self, code: str, status: int = 409):
+    def __init__(self, code: str, status: int = 409, failure_code: str | None = None):
         super().__init__(code)
         self.code = code
         self.status = status
+        # The launch step that failed (#2564). Optional, so a client that reads only `detail` is unchanged.
+        self.failure_code = failure_code
 
 
 class Spawner(Protocol):
@@ -256,6 +264,23 @@ async def _cleanup_spawn(spawner: Spawner, name: str) -> bool:
         return False
 
 
+def _failure_code(step: str, exc: Exception) -> str | None:
+    if step == "trust":
+        return "supervisor_trust_busy" if isinstance(exc, AgentConfigBusy) else "supervisor_trust_refused"
+    return {
+        "checkout": "supervisor_checkout_failed", "mail": "supervisor_mail_unavailable", "spawn": "supervisor_spawn_failed",
+    }.get(step)
+
+
+def _loggable_code(exc: Exception) -> str:
+    code = None
+    if isinstance(exc, AgentConfigError):
+        code = exc.code
+    elif isinstance(exc, GithubWorkspaceError):
+        code = exc.block_code
+    return code if code in _LOGGABLE_CODES else "none"
+
+
 async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
     replacement_actor_id: int | None = None, resume_id: str | None = None, resume_checkout: str | None = None,
@@ -273,6 +298,7 @@ async def launch(
 
     session_id, name = record.id, record.tmux_session
     spawned = None
+    step = "checkout"
     try:
         scope_identity = _scope_identity(scope)
         checkout = await github_workspace_service.prepare_supervisor_checkout(
@@ -281,11 +307,14 @@ async def launch(
         if resume_id is not None and str(checkout) != resume_checkout:
             raise SupervisorSessionError("supervisor_resume_unverified")
         trust_prepared = None
+        step = "trust"
         if uses_agent_config(record.provider):
             trust_prepared = await asyncio.to_thread(
                 prepare_workspace_trust_via_helper, record.provider, str(checkout),
             )
+        step = "mail"
         await ensure_supervisor_mail(record.provider)
+        step = "recheck"
         # Recheck launch authority after the provider and checkout are prepared.
         await serialize_policy_write(db)
         await db.refresh(record)
@@ -293,6 +322,7 @@ async def launch(
             raise SupervisorSessionError("supervisor_launch_context_changed")
         await _recheck_launch_context(db, principal, request, record.actor_id, scope_identity)
         options = await _launch_options(db, record, str(checkout))
+        step = "spawn"
         spawned = await asyncio.to_thread(
             spawner.spawn_session, record.provider, options, session_name=name, supervisor=True,
             extra_env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": str(session_id)},
@@ -315,16 +345,24 @@ async def launch(
         else:
             definite = not (isinstance(exc, spawn.SpawnSessionError) and exc.outcome_uncertain)
         code = "supervisor_launch_failed"
+        failure_code = None
         if isinstance(exc, SupervisorSessionError):
             code = exc.code
-        elif isinstance(exc, GithubWorkspaceError):
-            code = exc.block_code
+        else:
+            failure_code = _failure_code(step, exc)
+            if isinstance(exc, GithubWorkspaceError):
+                code = exc.block_code
         if not definite:
-            code = "supervisor_launch_unconfirmed"
+            code, failure_code = "supervisor_launch_unconfirmed", None
+        # Only fixed names: the exception text can hold paths or secrets, so it is never logged.
+        logger.warning(
+            "Supervisor launch failed: session=%s step=%s exception=%s code=%s response=%s failure_code=%s",
+            session_id, step, type(exc).__qualname__, _loggable_code(exc), code, failure_code or "none",
+        )
         await _record_failure(db, session_id, version, actor, code, definite=definite)
         if isinstance(exc, SupervisorSessionError) and definite:
             raise
-        raise SupervisorSessionError(code) from None
+        raise SupervisorSessionError(code, failure_code=failure_code) from None
 
 
 class HarnessRecords:
