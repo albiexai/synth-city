@@ -21,6 +21,7 @@ const CLOSE_TEXT: Readonly<Record<number, string>> = {
 // #2568: the hub says when the pane's output pipe stopped, so the view does not freeze silently.
 const UNAVAILABLE_TEXT: Readonly<Record<string, string>> = {
   pipe_closed: 'The pane’s output pipe stopped. An admin can check the layout.work_root check on the Installation page.',
+  stream_folder_refused: 'The factory refused the Supervisor’s stream folder. An admin can find the folder and the reason in the controller log.',
 }
 
 export function SupervisorTerminal({ session, waiting }: { session: SupervisorSession; waiting: boolean }) {

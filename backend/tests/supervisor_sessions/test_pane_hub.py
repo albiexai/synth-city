@@ -477,9 +477,11 @@ async def test_existing_stream_root_requires_each_layout_property(layout, monkey
     root.chmod(0o2750)
     # The check is made on the opened fd, so a swap after the check cannot change what is used (#2568).
     monkeypatch.setattr(pane_hub, "os", _RootFstat(root, field))
-    with caplog.at_level("WARNING", logger=pane_hub.logger.name), pytest.raises(OSError, match="permissions"):
+    cause = {"st_mode": "has the wrong mode", "st_uid": "has the wrong owner", "st_gid": "has the wrong group"}[field]
+    with caplog.at_level("WARNING", logger=pane_hub.logger.name), pytest.raises(OSError, match=cause):
         pane_hub._Stream.open(layout, 17)
-    assert "live output is unavailable: Supervisor stream directory permissions are invalid" in caplog.text
+    # Supervisor decision on V2 1311: the controller log names the folder and the cause.
+    assert f"live output is unavailable for {root}: Supervisor stream directory {cause}" in caplog.text
     monkeypatch.undo()
     # #2568 (d): a folder that does not match is refused and left exactly as it was.
     info = root.stat()
@@ -609,6 +611,25 @@ async def test_folder_swapped_in_during_creation_keeps_its_mode(layout, monkeypa
     assert (found.st_mode, found.st_uid, found.st_gid) == (original.st_mode, original.st_uid, original.st_gid)
 
 
+async def test_empty_0700_folder_swapped_in_during_creation_becomes_the_root(layout, monkeypatch):
+    """Accepted residual (Supervisor decision on V2 1311): only an empty controller-owned 0700 folder can pass the
+    creation check. It becomes the stream root; nothing is read or deleted, and this call's own folder is untouched."""
+    layout = _dedicated(layout)
+    work, root = layout.work_root, layout.supervisor_stream_dir
+    foreign = work / "controller-folder"
+    foreign.mkdir()
+    foreign.chmod(0o700)
+    inode = foreign.stat().st_ino
+    monkeypatch.setattr(pane_hub, "os", _SwapDuringCreation("before-open"))
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    monkeypatch.undo()
+    info = root.stat()
+    assert (info.st_ino, stat.S_IMODE(info.st_mode), info.st_gid, list(root.iterdir())) == (
+        inode, 0o2750, os.getegid(), [])
+    own = (work / "moved-by-agent").stat()
+    assert (stat.S_IMODE(own.st_mode), list((work / "moved-by-agent").iterdir())) == (0o700, [])
+
+
 async def test_cleanup_removes_only_verified_session_folders(layout, tmp_path):
     root = layout.supervisor_stream_dir
     root.mkdir(mode=0o700)
@@ -640,17 +661,29 @@ async def test_cleanup_removes_only_verified_session_folders(layout, tmp_path):
 
 
 async def test_cleanup_upgrades_from_4_6_0_session_folders(layout):
-    """#2568 (V2 1311): a stale 4.6.0 session (mkdtemp name) or an empty one must not block the terminal after upgrade."""
+    """#2568 (V2 1311): a stale 4.6.0 session (mkdtemp name) must not block the terminal after an upgrade."""
     root = layout.supervisor_stream_dir
     root.mkdir(mode=0o700)
     legacy = root / "session-17-k3j_x8ab"
     legacy.mkdir()
     os.mkfifo(legacy / "output", 0o620)
-    empty = root / "session-18-0123456789abcdef"
-    empty.mkdir()
     await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
     assert list(root.iterdir()) == []
     pane_hub._Stream.open(layout, 17).close()
+
+
+async def test_refused_stream_folder_keeps_the_attach_and_says_why(harness, layout, caplog):
+    """Supervisor decision on V2 1311: a refused folder denies live output only, never the attach."""
+    layout.supervisor_stream_dir.mkdir(mode=0o700)
+    layout.supervisor_stream_dir.chmod(0o755)
+    with caplog.at_level("WARNING", logger=pane_hub.logger.name):
+        watcher = await harness.hub.subscribe("watcher")
+    assert b"fixture screen" in await receive(watcher)
+    assert await receive(watcher) == {"type": "output_unavailable", "reason": "stream_folder_refused"}
+    assert "has the wrong mode" in caplog.text and harness.tmux.attachments == 0
+    # With no stream there is no pipe, so the heartbeat must not add a pipe_closed frame.
+    await harness.hub._heartbeat()
+    assert await receive(watcher) == {"type": "ping"}
 
 
 async def test_closed_output_pipe_tells_subscribers_once(harness):

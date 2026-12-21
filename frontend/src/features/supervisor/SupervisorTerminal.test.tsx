@@ -225,8 +225,11 @@ it('says when live output is unavailable and reconnects on request', async () =>
     .toHaveTextContent('The pane’s output pipe stopped. An admin can check the layout.work_root check on the Installation page.')
   expect(screen.getByText('No live output')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
-  await socketAt(1)
+  const next = await socketAt(1)
   expect(screen.queryByText(/Live output is unavailable/)).toBeNull()
+  act(() => next.receive({ type: 'output_unavailable', reason: 'stream_folder_refused' }))
+  expect(screen.getByText(/Live output is unavailable/).closest('[role="status"]'))
+    .toHaveTextContent('The factory refused the Supervisor’s stream folder. An admin can find the folder and the reason in the controller log.')
 })
 
 it('keeps watcher input disabled and answers terminal pings', async () => {

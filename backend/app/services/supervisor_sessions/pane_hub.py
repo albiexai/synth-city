@@ -42,6 +42,7 @@ _SESSION_NAME = re.compile(r"session-[0-9]+-(?:[0-9a-f]{16}|[a-z0-9_]{8})")
 _RENAME_NOREPLACE = 1
 logger = logging.getLogger(__name__)
 OUTPUT_UNAVAILABLE: dict[str, str | int] = {"type": "output_unavailable", "reason": "pipe_closed"}
+STREAM_REFUSED: dict[str, str | int] = {"type": "output_unavailable", "reason": "stream_folder_refused"}
 
 Frame = bytes | dict[str, str | int]
 
@@ -169,6 +170,19 @@ def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -
         raise
 
 
+def _root_problem(info: os.stat_result, owner: int, group: int | None) -> str | None:
+    """Why an existing stream root is refused, named for the controller log; None when it matches."""
+    if not stat.S_ISDIR(info.st_mode):
+        return "is not a folder"
+    if info.st_uid != owner:
+        return "has the wrong owner"
+    if group is not None and info.st_gid != group:
+        return "has the wrong group"
+    if not supervisor_stream_directory_matches(info, owner, group):
+        return "has the wrong mode"
+    return None
+
+
 def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int, int | None]:
     """Open the stream root once and check it on the fd (#2568).
 
@@ -190,8 +204,9 @@ def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int,
                 _create_stream_root(parent, path.name, owner, group)
             root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
         try:
-            if not supervisor_stream_directory_matches(os.fstat(root), owner, group):
-                raise OSError("Supervisor stream directory permissions are invalid")
+            problem = _root_problem(os.fstat(root), owner, group)
+            if problem is not None:
+                raise OSError(f"Supervisor stream directory {problem}")
         except BaseException:
             os.close(root)
             raise
@@ -204,7 +219,7 @@ def _remove_session(root: int, name: str, owner: int) -> bool:
     """Remove one stream session folder, only when it is exactly what the controller makes (#2568).
 
     A session is a non-symlink folder named session-<id>-<hex>, owned by the controller, holding nothing but the
-    controller's FIFO `output`, or nothing at all after a stop between mkdir and mkfifo. Anything else stays in place.
+    controller's FIFO `output`. Anything else stays in place.
     """
     if not _SESSION_NAME.fullmatch(name):
         return False
@@ -213,14 +228,12 @@ def _remove_session(root: int, name: str, owner: int) -> bool:
     except OSError:
         return False
     try:
-        entries = os.listdir(directory)
-        if os.fstat(directory).st_uid != owner or entries not in ([], ["output"]):
+        if os.fstat(directory).st_uid != owner or os.listdir(directory) != ["output"]:
             return False
-        if entries:
-            output = os.stat("output", dir_fd=directory, follow_symlinks=False)
-            if not stat.S_ISFIFO(output.st_mode) or output.st_uid != owner:
-                return False
-            os.unlink("output", dir_fd=directory)
+        output = os.stat("output", dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISFIFO(output.st_mode) or output.st_uid != owner:
+            return False
+        os.unlink("output", dir_fd=directory)
     finally:
         os.close(directory)
     os.rmdir(name, dir_fd=root)
@@ -278,9 +291,9 @@ class _Stream:
         try:
             return cls._open(layout, session_id)
         except OSError as exc:
-            # The reason only, never a path: the stream folder is in a folder other accounts can name.
+            # The cause and the stream folder, which is inside the work root, so an admin can find and fix it.
             reason = exc.strerror or (exc.args[0] if exc.args and isinstance(exc.args[0], str) else type(exc).__name__)
-            logger.warning("Supervisor live output is unavailable: %s", reason)
+            logger.warning("Supervisor live output is unavailable for %s: %s", layout.supervisor_stream_dir, reason)
             raise
 
     @classmethod
@@ -419,7 +432,8 @@ class PaneHub:
         self._tasks: tuple[asyncio.Task, ...] = ()
         self._lock = asyncio.Lock()
         self._closed = False
-        self._output_unavailable = False
+        # The output_unavailable frame in force for this stream, if any (#2568).
+        self._unavailable: Frame | None = None
 
     async def subscribe(self, conn_id: str) -> Subscriber:
         async with self._lock:
@@ -427,11 +441,17 @@ class PaneHub:
                 raise PaneGone(PANE_GONE_REASON)
             if conn_id in self._subscribers:
                 return self._subscribers[conn_id]
+            opened = False
             try:
                 if self._stream is None:
-                    self._stream = _Stream.open(self._layout, self._pane.bound.session_id)
-                    self._output_unavailable = False
-                    await self._pane.replace_pipe(self._stream.path)
+                    try:
+                        stream = _Stream.open(self._layout, self._pane.bound.session_id)
+                    except OSError:
+                        # #2568: a refused stream folder denies live output only, never the attach or input.
+                        self._unavailable = STREAM_REFUSED
+                    else:
+                        self._stream, self._unavailable, opened = stream, None, True
+                        await self._pane.replace_pipe(stream.path)
                 snapshot = await self._pane.snapshot()
             except PaneGone:
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
@@ -447,10 +467,13 @@ class PaneHub:
                     await self._stop_stream()
                 return subscriber
             self._subscribers[conn_id] = subscriber
-            if self._output_unavailable:
-                subscriber.offer(OUTPUT_UNAVAILABLE)
+            if self._unavailable is not None:
+                subscriber.offer(self._unavailable)
             if not self._tasks:
-                self._tasks = (asyncio.create_task(self._pump(self._stream)), asyncio.create_task(self._monitor()))
+                self._tasks = (asyncio.create_task(self._monitor()),)
+                opened = self._stream is not None
+            if opened:
+                self._tasks += (asyncio.create_task(self._pump(self._stream)),)
             return subscriber
 
     async def unsubscribe(self, conn_id: str) -> None:
@@ -461,6 +484,7 @@ class PaneHub:
 
     async def _stop_stream(self) -> None:
         stream, self._stream = self._stream, None
+        self._unavailable = None
         for task in self._tasks:
             if task is not asyncio.current_task():
                 task.cancel()
@@ -526,8 +550,8 @@ class PaneHub:
             try:
                 pipe = (await self._pane.display("#{pane_pid} #{pane_pipe}")).split()[-1:]
                 # #2568: tmux closes the pipe when its process exits, for example when the agent cannot reach the FIFO.
-                if pipe == [b"0"] and not self._output_unavailable:
-                    self._output_unavailable = True
+                if pipe == [b"0"] and self._stream is not None and self._unavailable is None:
+                    self._unavailable = OUTPUT_UNAVAILABLE
                     await self._distribute(OUTPUT_UNAVAILABLE)
                 await self._distribute({"type": "ping"})
             except PaneGone:
