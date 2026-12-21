@@ -313,7 +313,9 @@ class _TerminalConnection:
 
     def peer_disconnected(self, code: int | None) -> None:
         self.peer_closed = True
-        if code == 1000:
+        # A browser can close normally without a status (reported as 1005),
+        # or send 1001 when leaving the page. These are peer-requested ends.
+        if code in (1000, 1001, 1005):
             self.end(1000, "detach")
         else:
             self.end(1001, "disconnect")

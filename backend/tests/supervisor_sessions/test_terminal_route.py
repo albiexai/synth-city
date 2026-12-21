@@ -102,7 +102,13 @@ async def current_writers(env):
         ))).all())
 
 
-@pytest.mark.parametrize(("close_code", "reason"), [(1000, "detach"), (1006, "disconnect")])
+@pytest.mark.parametrize(("close_code", "reason"), [
+    (1000, "detach"),
+    (1001, "detach"),
+    (1005, "detach"),
+    (1006, "disconnect"),
+    (1012, "disconnect"),
+])
 async def test_owner_types_only_in_writer_mode_and_disconnect_releases(env, terminal_client, close_code, reason):
     client, hub = terminal_client
     token = issue(client, headers(env), "type")
