@@ -64,6 +64,35 @@ def threshold(monkeypatch):
     monkeypatch.setattr(settings, "mail_request_unanswered_seconds", THRESHOLD)
 
 
+class _StallClock:
+    def __init__(self):
+        self.now = 100.0
+
+    def time(self):
+        return self.now
+
+    async def wait_for(self, awaitable, *, timeout):
+        deadline = self.now + timeout
+        result = await awaitable
+        if self.now >= deadline:
+            raise TimeoutError
+        return result
+
+
+@pytest.fixture
+def stall_clock(monkeypatch):
+    from app.services import agent_team_summary_service as summary_module
+    from app.services import mail_request_stall_service as stall_module
+
+    # Only the services' budget arithmetic uses virtual time. SQLite and the
+    # test event loop stay real; individual read hooks advance the clock.
+    clock = _StallClock()
+    virtual_asyncio = SimpleNamespace(get_running_loop=lambda: clock, wait_for=clock.wait_for)
+    monkeypatch.setattr(summary_module, "asyncio", virtual_asyncio)
+    monkeypatch.setattr(stall_module, "asyncio", virtual_asyncio)
+    return clock
+
+
 async def make_team(db, name="Stall", members=3):
     """A preset with one slot and one member per name L1, C1, R1, ..."""
     team = AgentTeamPreset(name=name, description="Stall visibility.")
@@ -606,23 +635,23 @@ async def test_a_slow_observation_times_out_into_an_incomplete_view(db):
     service.deadline_seconds = 0.05
 
     async def hang(*_args, **_kwargs):
-        await asyncio.sleep(5)
+        await asyncio.Event().wait()
 
     service._candidates = hang
     view = await observe(db, team, states(people), service=service)
     assert view.items == [] and view.reason == "stall_timeout" and not view.complete
 
 
-def slow_phases(service, states_by_slot, native=0.0, mail=0.0):
+def slow_phases(service, states_by_slot, clock, native=0.0, mail=0.0):
     """Only the two phases are slow; everything else is the real projection."""
     async def native_phase(db, preset_id):
-        await asyncio.sleep(native)
+        clock.now += native
         return states_by_slot, True, None
 
     original = service._observe
 
     async def mail_phase(*args):
-        await asyncio.sleep(mail)
+        clock.now += mail
         return await original(*args)
 
     service._native_states = native_phase
@@ -631,14 +660,15 @@ def slow_phases(service, states_by_slot, native=0.0, mail=0.0):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_native_and_mail_phases_share_one_deadline(db):
+async def test_native_and_mail_phases_share_one_deadline(db, stall_clock):
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
     service = MailRequestStallService()
-    service.deadline_seconds = 0.2
-    slow_phases(service, states(people), native=0.15, mail=0.15)
+    service.deadline_seconds = 0.25
+    slow_phases(service, states(people), stall_clock, native=0.1875, mail=0.1875)
     view = await service.projection(db, team.id)
+    assert stall_clock.now == 100.375  # Neither phase timed out before it ran.
     assert view.items == [] and view.reason == "stall_timeout" and not view.complete
 
 
@@ -675,20 +705,20 @@ async def test_three_busy_unaddressed_members_do_not_break_a_recipient_fence(db,
 
 
 @pytest.mark.asyncio
-async def test_two_phases_inside_the_budget_are_complete_and_listed(db):
+async def test_two_phases_inside_the_budget_are_complete_and_listed(db, stall_clock):
     team, people = await make_team(db)
     request = await add_request(db, people[0], people[1])
     await db.commit()
     service = MailRequestStallService()
-    service.deadline_seconds = 2.0
-    slow_phases(service, states(people), native=0.05, mail=0.05)
+    service.deadline_seconds = 0.25
+    slow_phases(service, states(people), stall_clock, native=0.0625, mail=0.0625)
     view = await service.projection(db, team.id)
     assert ids(view) == [request.id] and view.complete is True
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_an_exhausted_budget_before_the_mail_phase_is_incomplete_and_leaves_no_transaction(db):
+async def test_an_exhausted_budget_before_the_mail_phase_is_incomplete_and_leaves_no_transaction(db, stall_clock):
     from sqlalchemy import select
 
     team, people = await make_team(db)
@@ -697,9 +727,10 @@ async def test_an_exhausted_budget_before_the_mail_phase_is_incomplete_and_leave
     await db.execute(select(MailMessage.id).limit(1))
     assert db.in_transaction()
     service = MailRequestStallService()
-    service.deadline_seconds = 0.05
-    slow_phases(service, states(people), native=0.3, mail=0.0)
+    service.deadline_seconds = 0.125
+    slow_phases(service, states(people), stall_clock, native=0.25, mail=0.125)
     view = await service.projection(db, team.id)
+    assert stall_clock.now == 100.25  # The expired budget prevented the mail phase.
     assert view.items == [] and view.reason == "stall_timeout" and not view.complete
     assert not db.in_transaction()
 
@@ -1740,12 +1771,15 @@ async def test_order_is_deterministic_and_repeated_observations_are_identical(db
 
 # --- the real summary and the authenticated check-in ------------------------------------------
 
-def fake_native(monkeypatch, people, by_index=None, boom=False, delay=0.0):
+def fake_native(monkeypatch, people, by_index=None, boom=False, before_observation=None):
     by_index = by_index or {}
     owners = [(person.slot.id, person.id) for person in people]     # plain ids: ORM rows expire later
 
     async def observe_team(db, preset_id, **kwargs):
-        await asyncio.sleep(delay)
+        if before_observation is not None:
+            await before_observation()
+        else:
+            await asyncio.sleep(0)
         if kwargs.get("input_fence") is not None:
             kwargs["input_fence"].clear()
         return SimpleNamespace(
@@ -1838,13 +1872,13 @@ async def summary_for(db, monkeypatch, people, team, attention=None, **service_a
     return summary, asyncio.get_running_loop().time() - started
 
 
-def slow_stall_mail_phase(monkeypatch, seconds):
+def slow_stall_mail_phase(monkeypatch, clock, seconds):
     from app.services.mail_request_stall_service import mail_request_stall_service
 
     original = mail_request_stall_service._observe
 
     async def slow(*args):
-        await asyncio.sleep(seconds)
+        clock.now += seconds
         return await original(*args)
 
     monkeypatch.setattr(mail_request_stall_service, "_observe", slow)
@@ -1853,15 +1887,19 @@ def slow_stall_mail_phase(monkeypatch, seconds):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_summary_keeps_the_five_second_stall_budget_inside_its_eight_second_window(db, monkeypatch):
+async def test_the_summary_keeps_the_five_second_stall_budget_inside_its_eight_second_window(db, monkeypatch, stall_clock):
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
-    fake_native(monkeypatch, people, delay=0.15)
-    stall = slow_stall_mail_phase(monkeypatch, 0.15)
-    monkeypatch.setattr(stall, "deadline_seconds", 0.2)
+    async def advance_native():
+        stall_clock.now += 0.1875
+
+    fake_native(monkeypatch, people, before_observation=advance_native)
+    stall = slow_stall_mail_phase(monkeypatch, stall_clock, 0.1875)
+    monkeypatch.setattr(stall, "deadline_seconds", 0.25)
     summary, _elapsed = await summary_for(db, monkeypatch, people, team)    # the default eight-second window
     # The summary's own window is not exceeded, so it completes; the stall view is bounded by its own budget.
+    assert stall_clock.now == 100.375
     assert summary.coverage_complete is True
     view = summary.supervisor_observation.unanswered_requests
     assert view.items == [] and view.reason == "stall_timeout" and view.complete is False
@@ -1870,21 +1908,22 @@ async def test_the_summary_keeps_the_five_second_stall_budget_inside_its_eight_s
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_unrelated_summary_reads_do_not_spend_the_stall_budget(db, monkeypatch):
+async def test_unrelated_summary_reads_do_not_spend_the_stall_budget(db, monkeypatch, stall_clock):
     from app.services.mail_request_stall_service import mail_request_stall_service
 
     class SlowHumanActions(_Attention):
         async def summary(self, db, preset_id):
-            await asyncio.sleep(0.35)
+            stall_clock.now += 0.5  # More than the entire stall budget.
             return await super().summary(db, preset_id)
 
     team, people = await make_team(db)
     request = await add_request(db, people[0], people[1], age=THRESHOLD + 60)
     await db.commit()
     request_id = request.id
-    fake_native(monkeypatch, people, delay=0.01)
-    monkeypatch.setattr(mail_request_stall_service, "deadline_seconds", 0.3)
+    fake_native(monkeypatch, people)
+    monkeypatch.setattr(mail_request_stall_service, "deadline_seconds", 0.25)
     summary, _ = await summary_for(db, monkeypatch, people, team, attention=SlowHumanActions())
+    assert stall_clock.now == 100.5
     assert summary.coverage_complete
     view = summary.supervisor_observation.unanswered_requests
     assert view.complete and ids(view) == [request_id]
@@ -1900,7 +1939,7 @@ async def test_the_summary_native_await_itself_stops_at_the_stall_budget(db, mon
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
-    fake_native(monkeypatch, people, delay=2.0)
+    fake_native(monkeypatch, people, before_observation=asyncio.Event().wait)
     run_native_observation = activity_module.observe_team
     native_observation = None
     native_timeouts = []
@@ -1933,8 +1972,7 @@ async def test_the_summary_native_await_itself_stops_at_the_stall_budget(db, mon
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_an_earlier_summary_deadline_caps_the_stall_observation(db, monkeypatch):
-    from app.services import agent_team_summary_service as summary_module
+async def test_an_earlier_summary_deadline_caps_the_stall_observation(db, monkeypatch, stall_clock):
     from app.services import mail_request_stall_service as stall_module
 
     team, people = await make_team(db)
@@ -1942,20 +1980,10 @@ async def test_an_earlier_summary_deadline_caps_the_stall_observation(db, monkey
     await db.commit()
     fake_native(monkeypatch, people)
 
-    clock = SimpleNamespace(now=100.0)
-    loop = SimpleNamespace(time=lambda: clock.now)
-
-    async def wait_without_wall_timer(awaitable, *, timeout):
-        return await awaitable
-
-    # Keep pytest and SQLite on the real loop while both services use the same clock.
-    virtual_asyncio = SimpleNamespace(get_running_loop=lambda: loop, wait_for=wait_without_wall_timer)
-    monkeypatch.setattr(summary_module, "asyncio", virtual_asyncio)
-    monkeypatch.setattr(stall_module, "asyncio", virtual_asyncio)
     stall = stall_module.mail_request_stall_service
     monkeypatch.setattr(stall, "deadline_seconds", 5.0)
     observation_seconds = 0.5
-    summary_deadline = clock.now + observation_seconds
+    summary_deadline = stall_clock.now + observation_seconds
     capture_baseline, observe_stalls = stall.capture_baseline, stall.observe
 
     async def capture_capped_baseline(db, preset_id, deadline):
@@ -1965,14 +1993,12 @@ async def test_an_earlier_summary_deadline_caps_the_stall_observation(db, monkey
     class SlowAttention(_Attention):
         async def summary(self, *args, **kwargs):
             # Time spent outside the stall observation must still count against the summary deadline.
-            await asyncio.sleep(0.02)
-            clock.now += 0.125
+            stall_clock.now += 0.125
             return await super().summary(*args, **kwargs)
 
     async def observe_after_delay(*args, deadline, **kwargs):
         assert deadline == summary_deadline
-        await asyncio.sleep(0.02)
-        clock.now += 2.0
+        stall_clock.now += 2.0
         return await observe_stalls(*args, deadline=deadline, **kwargs)
 
     monkeypatch.setattr(stall, "capture_baseline", capture_capped_baseline)
