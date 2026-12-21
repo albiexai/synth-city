@@ -17,7 +17,7 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   supervisor_launch_failed: { title: 'The Supervisor did not start', detail: 'Try again. If it fails again, ask an admin to look at the factory.' },
   supervisor_checkout_failed: { title: 'The Supervisor’s copy of the repository could not be prepared', detail: 'Check that the team’s repository is reachable, then launch again. If it fails again, an admin can find the cause in the factory log.' },
   supervisor_checkout_mismatch: { title: 'The repository folder does not match the team’s GitHub repository', detail: 'An admin must check that the team’s repository folder is a clone of its GitHub repository. Then launch again.' },
-  supervisor_trust_busy: { title: 'The agent’s settings are in use', detail: 'Other agents are using the harness settings. Wait a minute, then launch again. If it stays busy, ask an admin.' },
+  supervisor_trust_busy: { title: 'Claude Code agents are running on this factory', detail: 'Stop them, or launch the Supervisor with Codex.' },
   supervisor_trust_refused: { title: 'The folder could not be trusted for the agent', detail: 'An admin must check the agent configuration helper on the factory. Then launch again.' },
   supervisor_mail_unavailable: { title: 'Agent Mail could not be set up for this harness', detail: 'Check that the harness is installed on the factory and the factory upgrade is complete. Then launch again, or choose another harness.' },
   supervisor_spawn_failed: { title: 'The Supervisor’s terminal did not start', detail: 'Launch again. If it fails again, an admin can find the cause in the factory log.' },

@@ -91,10 +91,11 @@ With sign-in on, Synth City refuses a request that has no valid session, comes f
 - **`4403 Invalid origin`:** The browser's `Origin` host did not match the backend's `Host` header or loopback (`localhost`, `127.0.0.1`, `[::1]`). Ensure your reverse proxy preserves the `Host` header.
 - **`4401 Invalid or expired token`:** Bridge tokens from `GET /api/v1/agent-bridge/token` are **single-use** and expire after **30 seconds**, and must match both `target` and `mode` (`readonly` vs `interactive`) in `Sec-WebSocket-Protocol: deck-terminal.{token}`. Request a fresh token before reconnecting.
 
-### `agent_config_refused` or `agent_config_busy` on team launch
+### `agent_config_refused` or `agent_config_busy` on team or Supervisor launch
 
 - **`agent_config_refused`:** When `TEAM_WORKSPACE_TRUST_HELPER_ENABLED=true`, Synth City failed to prepare workspace trust for `codex-cli` or `claude-code`. Check that `/etc/albiex-synth-city/agent-config.json` is root-owned, not group/world-writable, symlink-free, and valid JSON, and that the controller user's `NOPASSWD` sudoers entry matches `agent_config_helper_path`.
 - **`agent_config_busy`:** During `claude-code` workspace-trust preparation, a `claude` process is still running under the agent user (or `/proc` cannot be inspected to verify Claude Code is idle). Wait for active Claude Code sessions under the agent user to exit (or check `/proc` readability) and launch again to retry.
+- **Supervisor launch with Claude Code:** the Supervisor page says "Claude Code agents are running on this factory. Stop them, or launch the Supervisor with Codex." The launch prepares workspace trust for the Supervisor's checkout in the same way, so it is refused with `agent_config_busy` while any Claude Code team member runs under the agent user. The reverse also applies: a running Claude Code Supervisor makes the next team launch with a Claude Code member fail with `agent_config_busy`. Stop the Claude Code agents, or launch the Supervisor with Codex, which does not need this step. The API answers `409` with `detail` `supervisor_launch_failed` and `failure_code` `supervisor_trust_busy`, and the controller log has a `Supervisor launch failed` warning with `step=trust` and `code=agent_config_busy`.
 
 ## Harnesses and Agent Mail
 

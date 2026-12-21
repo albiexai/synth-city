@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 from inspect import getsource, getsourcefile
+import json
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,6 +16,7 @@ from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import read_authority
+from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.database import (
@@ -22,7 +24,9 @@ from app.models.database import (
     MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope,
 )
 from app.services.agent_bridge import spawn
+from app.services import agent_config_client
 from app.services.agent_config_client import AgentConfigBusy, AgentConfigError
+from app.services.agent_config_settings import AgentConfigSettings
 from app.services.principal import Principal
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
@@ -267,6 +271,15 @@ def _step_failure(env, monkeypatch, step):
     error = RuntimeError(f"failed at {_FAKE_PATH} with {_FAKE_SECRET}")
     if step == "checkout":
         env.checkout.side_effect = error
+    elif step == "trust_helper_busy":
+        # #2563: the real helper client, answering as the helper does while Claude Code runs under the agent user.
+        def run(argv, **kwargs):
+            assert json.loads(kwargs["input"]) == {"operation": "folder_trust", "provider": "claude-code", "folder": str(env.path)}
+            return subprocess.CompletedProcess(argv, 75, '{"ok": false, "error": "agent_config_busy"}\n', "")
+        monkeypatch.setattr(type(settings), "agent_config", property(lambda _: AgentConfigSettings()))
+        monkeypatch.setattr(agent_config_client.subprocess, "run", run)
+        monkeypatch.setattr(service, "uses_agent_config", lambda provider: provider == "claude-code")
+        env.payload = service.SupervisorLaunch(preset_id=1, scope_id=1, provider="claude-code")
     elif step.startswith("trust"):
         def helper(provider, checkout):
             raise AgentConfigBusy() if step == "trust_busy" else _UntrustedCodeError()
@@ -281,6 +294,7 @@ def _step_failure(env, monkeypatch, step):
 @pytest.mark.parametrize("step, logged_step, exception, logged_code, failure_code", [
     ("checkout", "checkout", "RuntimeError", "none", "supervisor_checkout_failed"),
     ("trust_busy", "trust", "AgentConfigBusy", "agent_config_busy", "supervisor_trust_busy"),
+    ("trust_helper_busy", "trust", "AgentConfigBusy", "agent_config_busy", "supervisor_trust_busy"),
     ("trust_refused", "trust", "_UntrustedCodeError", "none", "supervisor_trust_refused"),
     ("mail", "mail", "RuntimeError", "none", "supervisor_mail_unavailable"),
     ("spawn", "spawn", "RuntimeError", "none", "supervisor_spawn_failed"),
