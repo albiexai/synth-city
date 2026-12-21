@@ -61,8 +61,9 @@ function serve(world: { rows: SupervisorSession[]; waiting?: boolean }, handler:
       const query = new URLSearchParams(call.query)
       const prefix = `${query.get('preset_id')}-${query.get('provider')}`
       return json({ default_model: `${prefix}-default`, default_effort: 'high', team_models: [
-        { model: `${prefix}-default`, slot_names: ['Leader'] },
-        { model: `${prefix}-worker`, slot_names: ['Builder', 'Reviewer'] },
+        { model: `${prefix}-default`, slot_names: ['Leader'], selectable: true },
+        { model: `${prefix}-worker`, slot_names: ['Builder', 'Reviewer'], selectable: true },
+        { model: `${prefix}-other`, slot_names: ['Other platform'], selectable: false },
       ] })
     }
     if (/^providers\/[a-z-]+\/launch-options$/.test(call.path)) return json({ model_options: [{ value: 'gpt-5.5', label: 'Placeholder example' }] })
@@ -97,7 +98,9 @@ it('shows Launch when you have no Supervisor, and builds the request from the di
   await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
   await actor.selectOptions(within(dialog).getByLabelText('Harness'), 'Codex CLI')
   expect(await within(dialog).findByRole('option', { name: 'Team default: 11-codex-cli-default (high)' })).toBeInTheDocument()
+  expect(within(dialog).getByLabelText('Model')).toHaveAccessibleDescription("Team default follows the team's settings at launch. An explicit model is saved for Restart.")
   expect(within(dialog).getByRole('option', { name: '11-codex-cli-default (Leader)' })).toBeInTheDocument()
+  expect(within(dialog).getByRole('option', { name: '11-codex-cli-other (Other platform) — different launch configuration' })).toBeDisabled()
   expect(within(dialog).queryByRole('option', { name: 'Placeholder example' })).toBeNull()
   await actor.selectOptions(within(dialog).getByLabelText('Model'), '11-codex-cli-worker (Builder, Reviewer)')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
@@ -120,11 +123,26 @@ it('keeps the selected team and harness model options when an earlier read finis
   await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
   await actor.selectOptions(within(dialog).getByLabelText('Harness'), 'Codex CLI')
   expect(await within(dialog).findByRole('option', { name: 'Team default: 11-codex-cli-default (high)' })).toBeInTheDocument()
-  await act(async () => { release(json({ default_model: 'stale-model', default_effort: null, team_models: [{ model: 'stale-model', slot_names: ['Old'] }] })) })
+  await act(async () => { release(json({ default_model: 'stale-model', default_effort: null, team_models: [{ model: 'stale-model', slot_names: ['Old'], selectable: true }] })) })
   expect(within(dialog).queryByRole('option', { name: /stale-model/ })).toBeNull()
   expect(within(dialog).getByLabelText('Model')).toHaveValue('')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
   expect(onSubmit).toHaveBeenCalledWith({ preset_id: 11, scope_id: 31, provider: 'codex-cli', model: null })
+})
+
+it('keeps models from a different launch configuration visible but does not submit them', async () => {
+  serve({ rows: [] })
+  const actor = userEvent.setup()
+  const onSubmit = vi.fn(async () => null)
+  render(<LaunchDialog teams={TEAMS} loading={false} busy={false} onSubmit={onSubmit} onClose={() => undefined} />)
+  const dialog = screen.getByRole('dialog')
+  expect(await within(dialog).findByRole('option', { name: '7-claude-code-other (Other platform) — different launch configuration' })).toBeDisabled()
+  const model = within(dialog).getByLabelText('Model')
+  // An obsolete selection should also fall back to the default if the option becomes unavailable.
+  fireEvent.change(model, { target: { value: '7-claude-code-other' } })
+  expect(model).toHaveValue('')
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
 })
 
 it('clears an explicit model when the harness changes and its team options cannot be read', async () => {
@@ -338,6 +356,7 @@ it('asks before it resends a launch with confirm_external_stopped after external
 // #2564: a failed launch step is named in failure_code; a step this page does not know keeps the detail text.
 const REFUSED_LAUNCHES: [string, object, string][] = [
   ['a refusal', { detail: 'team_has_other_supervisor' }, 'A team you chose has another Supervisor'],
+  ['an incompatible model', { detail: 'supervisor_model_incompatible' }, SUPERVISOR_ERRORS.supervisor_model_incompatible.title],
   ['a failed launch step', { detail: 'supervisor_launch_failed', failure_code: 'supervisor_trust_busy' }, SUPERVISOR_ERRORS.supervisor_trust_busy.title],
   ['an unknown launch step', { detail: 'supervisor_launch_failed', failure_code: 'supervisor_later_step' }, 'The Supervisor did not start'],
   ['a specific code with its step', { detail: 'supervisor_checkout_mismatch', failure_code: 'supervisor_checkout_failed' }, SUPERVISOR_ERRORS.supervisor_checkout_mismatch.title],

@@ -36,7 +36,7 @@ export interface SupervisorLaunchRequest {
 export interface SupervisorLaunchOptions {
   default_model: string | null
   default_effort: string | null
-  team_models: { model: string; slot_names: string[] }[]
+  team_models: { model: string; slot_names: string[]; selectable: boolean }[]
 }
 
 export type RestartMode = 'resume' | 'plain'

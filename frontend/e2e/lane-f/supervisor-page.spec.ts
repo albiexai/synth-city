@@ -34,7 +34,9 @@ test('@active Supervisor launch shows the selected team and harness model choice
     const query = new URL(route.request().url()).searchParams
     const prefix = `${query.get('preset_id')}-${query.get('provider')}`
     return route.fulfill({ json: { default_model: `${prefix}-default`, default_effort: 'high', team_models: [
-      { model: `${prefix}-default`, slot_names: ['Leader'] }, { model: `${prefix}-worker`, slot_names: ['Builder', 'Reviewer'] },
+      { model: `${prefix}-default`, slot_names: ['Leader'], selectable: true },
+      { model: `${prefix}-worker`, slot_names: ['Builder', 'Reviewer'], selectable: true },
+      { model: `${prefix}-other`, slot_names: ['Other platform'], selectable: false },
     ] } })
   })
   await page.route('**/api/v1/providers/*/launch-options', (route) => route.fulfill({ json: {
@@ -53,6 +55,7 @@ test('@active Supervisor launch shows the selected team and harness model choice
   await dialog.getByRole('combobox', { name: /^Harness/ }).selectOption('codex-cli')
   await expect(dialog.getByRole('option', { name: 'Team default: 6-codex-cli-default (high)' })).toHaveCount(1)
   await expect(dialog.getByRole('option', { name: '6-codex-cli-worker (Builder, Reviewer)' })).toHaveCount(1)
+  await expect(dialog.getByRole('option', { name: '6-codex-cli-other (Other platform) — different launch configuration' })).toHaveJSProperty('disabled', true)
   await expect(dialog.getByRole('option', { name: /Placeholder example|5-claude-code-worker/ })).toHaveCount(0)
   await expect(model).toHaveValue('')
   const submitted = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/api/v1/supervisor-sessions'))

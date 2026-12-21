@@ -48,7 +48,7 @@ export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
   const launchOptions = useObservation<SupervisorLaunchOptions>(modelEndpoint, false)
   const options = launchOptions.error ? null : launchOptions.data
   const models = options?.team_models ?? []
-  const model = selectedModel?.endpoint === modelEndpoint && models.some((option) => option.model === selectedModel.value)
+  const model = selectedModel?.endpoint === modelEndpoint && models.some((option) => option.selectable && option.model === selectedModel.value)
     ? selectedModel.value : ''
   const ready = presetId !== null && chosenScope !== undefined
 
@@ -84,12 +84,15 @@ export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
                 {PROVIDERS.map((id) => <option key={id} value={id}>{PROVIDER_LABELS[id]}</option>)}
               </select>
             </label>
-            <label className="block">Model
-              <select className={FIELD} value={model} onChange={(event) => setSelectedModel({ endpoint: modelEndpoint, value: event.target.value })}>
-                <option value="">{defaultModelLabel(options, Boolean(launchOptions.error))}</option>
-                {models.map((option) => <option key={option.model} value={option.model}>{`${option.model} (${option.slot_names.join(', ')})`}</option>)}
-              </select>
-            </label>
+            <div>
+              <label className="block">Model
+                <select className={FIELD} value={model} aria-describedby="supervisor-model-help" onChange={(event) => setSelectedModel({ endpoint: modelEndpoint, value: event.target.value })}>
+                  <option value="">{defaultModelLabel(options, Boolean(launchOptions.error))}</option>
+                  {models.map((option) => <option key={option.model} value={option.model} disabled={!option.selectable}>{`${option.model} (${option.slot_names.join(', ')})${option.selectable ? '' : ' — different launch configuration'}`}</option>)}
+                </select>
+              </label>
+              <p id="supervisor-model-help" className="mt-1 text-xs font-normal text-muted-foreground">Team default follows the team's settings at launch. An explicit model is saved for Restart.</p>
+            </div>
           </div>
         )}
         {refusal && (

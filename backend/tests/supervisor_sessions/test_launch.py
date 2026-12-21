@@ -182,20 +182,108 @@ async def test_launch_options_describe_the_actual_first_enabled_slot(env, defaul
         ])
         await db.commit()
         preview = await service.launch_options(db, env.principal, 1, "codex-cli")
-        expected_choices = [{"model": "fixture-disabled", "slot_names": ["Disabled"]}]
+        compatible = default_options.get("platform") != "bedrock"
+        expected_choices = []
         if expected_model:
-            expected_choices.append({"model": expected_model, "slot_names": ["Default"]})
-        expected_choices.append({"model": "fixture-other", "slot_names": ["Builder", "Reviewer"]})
+            expected_choices.append({"model": expected_model, "slot_names": ["Default"], "selectable": True})
+        expected_choices.append({"model": "fixture-other", "slot_names": ["Builder", "Reviewer"], "selectable": compatible})
         assert preview.model_dump() == {
             "default_model": expected_model, "default_effort": expected_effort, "team_models": expected_choices,
         }
         empty = await service.launch_options(db, env.principal, 1, "claude-code")
         assert empty.model_dump() == {
             "default_model": "fixture-claude", "default_effort": None,
-            "team_models": [{"model": "fixture-claude", "slot_names": ["Different provider"]}],
+            "team_models": [{"model": "fixture-claude", "slot_names": ["Different provider"], "selectable": True}],
         }
     row = await _launch(env)
     assert (row.model, row.effort) == (expected_model, expected_effort)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["codex-cli", "claude-code"])
+async def test_launch_options_disable_models_with_incompatible_platform_settings(env, provider):
+    default = {"platform": "bedrock", "aws_region": "fixture-region", "aws_profile": "fixture-profile"}
+    async with env.sessions() as db:
+        db.add_all([
+            _model_slot(env, 1, "Default", {**default, "bedrock_model": "fixture-default"}, provider=provider),
+            _model_slot(env, 2, "Other platform", {"model": "fixture-other-platform"}, provider=provider),
+            _model_slot(env, 3, "Other region", {**default, "aws_region": "other-region", "bedrock_model": "fixture-other-region"}, provider=provider),
+            _model_slot(env, 4, "Other profile", {**default, "aws_profile": "other-profile", "bedrock_model": "fixture-other-profile"}, provider=provider),
+            _model_slot(env, 5, "Other platform duplicate", {"model": "fixture-shared"}, provider=provider),
+            _model_slot(env, 6, "Matching", {**default, "aws_region": " fixture-region ", "bedrock_model": "fixture-shared"}, provider=provider),
+            _model_slot(env, 7, "Disabled match", {**default, "bedrock_model": "fixture-other-platform"}, provider=provider, enabled=False),
+            _model_slot(env, 8, "Disabled only", {**default, "bedrock_model": "fixture-disabled"}, provider=provider, enabled=False),
+        ])
+        await db.commit()
+        preview = await service.launch_options(db, env.principal, 1, provider)
+    assert preview.model_dump() == {
+        "default_model": "fixture-default", "default_effort": None,
+        "team_models": [
+            {"model": "fixture-default", "slot_names": ["Default"], "selectable": True},
+            {"model": "fixture-other-platform", "slot_names": ["Other platform"], "selectable": False},
+            {"model": "fixture-other-region", "slot_names": ["Other region"], "selectable": False},
+            {"model": "fixture-other-profile", "slot_names": ["Other profile"], "selectable": False},
+            {"model": "fixture-shared", "slot_names": ["Other platform duplicate", "Matching"], "selectable": True},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model, accepted", [
+    ("fixture-matching", True), ("fixture-incompatible", False), ("fixture-shared", True),
+    ("fixture-disabled-match", True), ("fixture-disabled-mismatch", False), ("fixture-unknown", True),
+])
+async def test_explicit_launch_models_use_the_inherited_configuration(env, model, accepted):
+    async with env.sessions() as db:
+        db.add_all([
+            _model_slot(env, 1, "Default", {"model": "fixture-default"}),
+            _model_slot(env, 2, "Matching", {"model": "fixture-matching"}),
+            _model_slot(env, 3, "Other platform", {"platform": "bedrock", "bedrock_model": "fixture-incompatible"}),
+            _model_slot(env, 4, "Disabled duplicate", {"model": "fixture-incompatible"}, enabled=False),
+            _model_slot(env, 5, "Other platform duplicate", {"platform": "bedrock", "bedrock_model": "fixture-shared"}),
+            _model_slot(env, 6, "Matching duplicate", {"model": "fixture-shared"}),
+            _model_slot(env, 7, "Disabled compatible", {"model": "fixture-disabled-match"}, enabled=False),
+            _model_slot(env, 8, "Disabled incompatible", {"platform": "bedrock", "bedrock_model": "fixture-disabled-mismatch"}, enabled=False),
+        ])
+        await db.commit()
+    payload = env.payload.model_copy(update={"model": model})
+    if accepted:
+        row = await _launch(env, payload=payload)
+        assert row.model == model and len(env.spawner.calls) == 1
+    else:
+        with pytest.raises(service.SupervisorSessionError, match="^supervisor_model_incompatible$") as caught:
+            await _launch(env, payload=payload)
+        assert caught.value.status == 409
+        env.checkout.assert_not_awaited()
+        assert not env.spawner.calls
+        async with env.sessions() as db:
+            assert await db.scalar(select(func.count()).select_from(SupervisorSession)) == 0
+            assert await db.scalar(select(func.count()).select_from(MailExternalActor)) == 0
+
+
+@pytest.mark.asyncio
+async def test_launch_rechecks_model_compatibility_after_checkout(env):
+    async with env.sessions() as db:
+        db.add_all([
+            _model_slot(env, 1, "Default", {"model": "fixture-default"}),
+            _model_slot(env, 2, "Matching", {"model": "fixture-choice"}),
+        ])
+        await db.commit()
+
+    async def change_configuration(*args, **kwargs):
+        async with env.sessions() as db:
+            slot = await db.get(AgentTeamSlot, 2)
+            slot.launch_options = {"platform": "bedrock", "bedrock_model": "fixture-choice"}
+            await db.commit()
+        return env.path
+
+    env.checkout.side_effect = change_configuration
+    with pytest.raises(service.SupervisorSessionError, match="^supervisor_model_incompatible$"):
+        await _launch(env, payload=env.payload.model_copy(update={"model": "fixture-choice"}))
+    assert not env.spawner.calls
+    async with env.sessions() as db:
+        record = await db.scalar(select(SupervisorSession))
+        assert record.state == "failed" and record.end_reason == "supervisor_model_incompatible"
 
 
 @pytest.mark.asyncio
@@ -626,13 +714,21 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
             await db.commit()
         response = await client.get(launch_options_url, headers=owner)
         assert response.status_code == 200 and response.json() == {
-            "default_model": None, "default_effort": None,
-            "team_models": [{"model": "fixture-disabled", "slot_names": ["Disabled"]}],
+            "default_model": None, "default_effort": None, "team_models": [],
         }
         for headers in (admin, other):
             response = await client.get(launch_options_url, headers=headers)
             assert response.status_code == 403 and response.json()["detail"] == "not_team_director"
         assert (await client.get(f"{url}/launch-options?preset_id=2&provider=codex-cli", headers=owner)).status_code == 403
+        async with env.sessions() as db:
+            db.add_all([
+                _model_slot(env, 2, "Default", {"model": "fixture-default"}),
+                _model_slot(env, 3, "Other platform", {"platform": "bedrock", "bedrock_model": "fixture-incompatible"}),
+            ])
+            await db.commit()
+        response = await client.post(url, json={**env.payload.model_dump(), "model": "fixture-incompatible"}, headers=owner)
+        assert response.status_code == 409 and response.json() == {"detail": "supervisor_model_incompatible"}
+        assert not env.spawner.calls
         response = await client.post(url, json=env.payload.model_dump(), headers=admin)
         assert response.status_code == 403 and response.json()["detail"] == "not_team_director"
         env.install_mail.side_effect = RuntimeError("Test failure")
