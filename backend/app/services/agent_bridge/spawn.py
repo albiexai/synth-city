@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import shlex
@@ -163,6 +164,13 @@ def spawn_session(
         # Codex clears the stdio child's environment. Forward the name from this
         # managed launch without persisting the pane's session identifier.
         command[1:1] = ["--config", f'mcp_servers.{MCP_SERVER_NAME}.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]']
+    elif provider.id == "codex-cli" and extra_env:
+        from app.services.agent_mail_install_service import MCP_SERVER_NAME, TEAM_MAIL_ENV_NAMES
+
+        # Team launches carry both coordinates; pass only the names used by
+        # the Mail shim. Its registration still verifies the actual pane.
+        if all(extra_env.get(name) for name in TEAM_MAIL_ENV_NAMES):
+            command[1:1] = ["--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(TEAM_MAIL_ENV_NAMES)}"]
     provider_env = provider.build_spawn_env(options)
     if provider_env:
         extra_env = {**(extra_env or {}), **provider_env}

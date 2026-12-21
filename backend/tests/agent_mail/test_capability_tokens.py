@@ -743,6 +743,11 @@ async def test_first_registration_requires_bound_pane_with_signin_on(client, db,
     assert (response.status_code, response.json()["detail"]) == (409, "bind_pending")
     binding.slot_id = slot.id
     await db.commit()
+    # The Codex MCP child without the name forwarding lacks team context even
+    # when its pane is already correctly bound. The registration guard refuses it.
+    without_context = _body(slot.repo_path, provider=slot.provider)
+    response = await client.post(url, json=without_context)
+    assert (response.status_code, response.json()["detail"]) == (409, "bind_unverifiable")
     response = await client.post(url, json=body)
     assert response.status_code == 200
     assert response.json()["capability_token"]

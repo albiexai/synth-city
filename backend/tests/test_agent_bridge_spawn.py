@@ -836,6 +836,50 @@ def test_codex_supervisor_forwards_session_name_to_the_mail_entry(tmp_path, monk
     assert original.get("env_vars") == (["OTHER_FIXTURE"] if installed else None)
 
 
+_TEAM_MAIL_FIXTURE_ENV = {
+    "SYNTH_CITY_TEAM_PRESET_ID": "12",
+    "SYNTH_CITY_TEAM_SLOT_ID": "34",
+    "SYNTH_CITY_TEAM_SLOT_NAME": "Fixture builder",
+    "UNRELATED_FIXTURE_ENV": "fixture",
+}
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("provider", "extra_env", "forwards"), [
+    pytest.param("codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="codex-team"),
+    pytest.param("codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"}, False, id="slot-only"),
+    pytest.param("codex-cli", {"SYNTH_CITY_TEAM_PRESET_ID": "12"}, False, id="preset-only"),
+    pytest.param("copilot-cli", _TEAM_MAIL_FIXTURE_ENV, False, id="another-provider"),
+])
+def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, forwards):
+    from app.services.agent_bridge import spawn
+    from app.services.agent_mail_install_service import MCP_SERVER_NAME
+    from app.services.providers.base import SpawnCommandOptions
+
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=0, stdout="123|%4|0.0\n", stderr="")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    spawn.spawn_session(provider, SpawnCommandOptions(directory=str(tmp_path)),
+                        extra_env=extra_env, workspace_trust_prepared=False)
+    [tmux_argv] = calls
+    command = shlex.split(tmux_argv[-1])
+    overrides = [part for part in command if part.startswith(f"mcp_servers.{MCP_SERVER_NAME}.env_vars=")]
+    if forwards:
+        assert len(overrides) == 1
+        override = tomllib.loads(overrides[0])["mcp_servers"][MCP_SERVER_NAME]
+        # Simulate the harness forwarding only selected names into the stdio child.
+        pane_env = _tmux_env(tmux_argv)
+        passed_to_mcp = {name: pane_env[name] for name in override["env_vars"] if name in pane_env}
+        assert passed_to_mcp == {"SYNTH_CITY_TEAM_PRESET_ID": "12", "SYNTH_CITY_TEAM_SLOT_ID": "34"}
+        assert override == {"env_vars": ["SYNTH_CITY_TEAM_PRESET_ID", "SYNTH_CITY_TEAM_SLOT_ID"]}
+    else:
+        assert overrides == []
+
+
 def test_ordinary_codex_launch_does_not_override_mail_inheritance(tmp_path, monkeypatch):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
@@ -870,21 +914,21 @@ def test_managed_launch_without_an_environment_does_not_override_mail(tmp_path, 
     assert "env_vars" not in tmux_argv[-1]
 
 
-def _replace_codex_forwarding_condition(monkeypatch, replacement):
+def _replace_codex_forwarding_condition(monkeypatch, replacement, *,
+                                        condition='if supervisor and provider.id == "codex-cli" and extra_env:'):
     from app.services.agent_bridge import spawn
 
     original = spawn.spawn_session
     source = getsource(original)
-    condition = 'if supervisor and provider.id == "codex-cli" and extra_env:'
     if source.count(condition) != 1:
-        raise RuntimeError("could not isolate the managed Codex launch condition")
+        raise RuntimeError("could not isolate the Codex Mail forwarding probe")
     variant = dict(vars(spawn))
     exec(compile(source.replace(condition, replacement, 1), getsourcefile(original), "exec"), variant)
     monkeypatch.setattr(spawn, "spawn_session", variant["spawn_session"])
 
 
 @pytest.mark.removal_probe
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Only the managed Codex launch may override Mail inheritance.")
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="An ordinary Codex launch must not override Mail inheritance.")
 def test_codex_mail_invariant_detects_removed_managed_launch_guard(tmp_path, monkeypatch):
     _replace_codex_forwarding_condition(monkeypatch, 'if provider.id == "codex-cli" and extra_env:')
     test_ordinary_codex_launch_does_not_override_mail_inheritance(tmp_path, monkeypatch)
@@ -897,7 +941,27 @@ def test_codex_mail_invariant_detects_removed_environment_presence_guard(tmp_pat
     test_managed_launch_without_an_environment_does_not_override_mail(tmp_path, monkeypatch)
 
 
-def test_supervisor_spawn_only_accepts_a_session_id_in_extra_env(tmp_path, monkeypatch):
+@pytest.mark.removal_probe
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Team Mail requires complete context and Codex-only forwarding.")
+@pytest.mark.parametrize(("condition", "replacement", "provider", "extra_env", "forwards"), [
+    pytest.param('elif provider.id == "codex-cli" and extra_env:', 'elif extra_env:',
+                 "copilot-cli", _TEAM_MAIL_FIXTURE_ENV, False, id="provider-guard"),
+    pytest.param('if all(extra_env.get(name) for name in TEAM_MAIL_ENV_NAMES):', 'if True:',
+                 "codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"}, False, id="complete-context-guard"),
+    pytest.param('command[1:1] = ["--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(TEAM_MAIL_ENV_NAMES)}"]',
+                 'pass', "codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="forwarding-removed"),
+])
+def test_codex_team_mail_invariant_detects_removed_forwarding(tmp_path, monkeypatch, condition, replacement,
+                                                             provider, extra_env, forwards):
+    _replace_codex_forwarding_condition(monkeypatch, replacement, condition=condition)
+    test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, forwards)
+
+
+@pytest.mark.parametrize("extra_env", [
+    {"UNRECOGNIZED": "fixture"},
+    {**_TEAM_MAIL_FIXTURE_ENV, "SYNTH_CITY_SUPERVISOR_SESSION_ID": "56"},
+])
+def test_supervisor_spawn_only_accepts_a_session_id_in_extra_env(tmp_path, monkeypatch, extra_env):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
 
@@ -909,7 +973,7 @@ def test_supervisor_spawn_only_accepts_a_session_id_in_extra_env(tmp_path, monke
     monkeypatch.setattr(spawn.subprocess, "run", unexpected)
     with pytest.raises(ValueError, match="only a session ID"):
         spawn.spawn_session("codex-cli", options, session_name="synth-supervisor-1-2", supervisor=True,
-                            extra_env={"UNRECOGNIZED": "fixture"})
+                            extra_env=extra_env)
 
 
 @pytest.mark.parametrize(
