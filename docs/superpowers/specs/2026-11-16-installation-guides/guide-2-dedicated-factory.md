@@ -71,6 +71,8 @@ flowchart TB
 /home/synthctl/                      controller user
 ├── .local/state/synth-city/factory.db
 └── work/                            group synth-work, setgid
+    ├── .supervisor-streams/         live Supervisor terminal output; created by the controller,
+    │                                controller-owned, group synth-work, mode 2750
     ├── operations/HOLD.json         emergency stop file (if present, dispatch holds)
     └── <campaign>/
         ├── main/                    the primary clone of the watched repository
@@ -120,8 +122,11 @@ sudo groupadd synth-work
 sudo usermod -aG synth-work synthctl
 sudo usermod -aG synth-work synthagent
 sudo install -d -o synthctl -g synth-work -m 2770 /home/synthctl/work
+sudo chgrp synth-work /home/synthctl && sudo chmod 0710 /home/synthctl
 sudo chmod o-rwx /home/synthagent
 ```
+The agent user reaches `work/` through the controller's home, so the shared group needs traverse permission on it. `layout.work_root` checks every folder on the path to the Supervisor stream folder.
+
 Neither user needs a password or a login shell for daily use. You work through the browser, and `sudo -iu synthagent` when you must.
 </details>
 
