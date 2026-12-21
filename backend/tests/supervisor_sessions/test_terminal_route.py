@@ -102,7 +102,14 @@ async def current_writers(env):
         ))).all())
 
 
-async def test_owner_types_only_in_writer_mode_and_disconnect_releases(env, terminal_client):
+@pytest.mark.parametrize(("close_code", "reason"), [
+    (1000, "detach"),
+    (1001, "detach"),
+    (1005, "detach"),
+    (1006, "disconnect"),
+    (1012, "disconnect"),
+])
+async def test_owner_types_only_in_writer_mode_and_disconnect_releases(env, terminal_client, close_code, reason):
     client, hub = terminal_client
     token = issue(client, headers(env), "type")
     assert token not in routes._terminal_tickets._tokens
@@ -118,8 +125,14 @@ async def test_owner_types_only_in_writer_mode_and_disconnect_releases(env, term
         assert mode(socket, True) == {"type": "mode", "readOnly": True}
         assert await current_writers(env) == []
         assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        socket.close(code=close_code)
     assert await current_writers(env) == []
     assert hub.watchers == {}
+    async with env.sessions() as db:
+        detached = await db.scalar(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "supervisor_terminal.detach",
+        ))
+        assert detached is not None and detached.sanitized_reason == reason
 
 
 async def test_watch_ticket_cannot_enter_writer_mode(env, terminal_client):
@@ -152,6 +165,7 @@ async def test_busy_owner_tab_and_emergency_takeover(env, terminal_client):
     emergency = {"X-Synth-City-Operator-Token": env.signin.operator_token}
     with connect(client, issue(client, owner, "type"), "type") as first:
         first.receive_bytes()
+        first_subscriber = next(iter(hub.watchers.values()))
         assert mode(first, False) == {"type": "mode", "readOnly": False}
         with connect(client, issue(client, owner, "type"), "type") as second:
             second.receive_bytes()
@@ -162,6 +176,8 @@ async def test_busy_owner_tab_and_emergency_takeover(env, terminal_client):
             assert first.receive_json() == {"type": "writer_lost"}
             first.send_bytes(b"fixture discarded")
             assert mode(first, True) == {"type": "mode", "readOnly": True}
+            client.portal.call(first_subscriber.offer, b"fixture watch output")
+            assert first.receive_bytes() == b"fixture watch output"
             assert hub.writes == []
             assert [row.holder_kind for row in await current_writers(env)] == ["emergency"]
     assert await current_writers(env) == []
@@ -304,15 +320,34 @@ async def test_invalid_tickets_send_closed_without_a_subscription(env, terminal_
     assert hub.subscriptions == (1 if case == "replay" else 0)
 
 
-async def test_hub_closure_preserves_control_frame_order(env, terminal_client):
+@pytest.mark.parametrize(("code", "reason", "expected_code", "expected_reason"), [
+    (pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON, pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON),
+    (1000, "terminal_ended", 1011, "terminal_ended"),
+])
+async def test_hub_closure_preserves_control_frame_order(env, terminal_client, code, reason, expected_code, expected_reason):
     client, hub = terminal_client
     with connect(client, issue(client, headers(env), "type"), "type") as socket:
         socket.receive_bytes()
         assert mode(socket, False) == {"type": "mode", "readOnly": False}
         subscriber = next(iter(hub.watchers.values()))
-        client.portal.call(subscriber.close, pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
-        assert_closed(socket, pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
+        client.portal.call(subscriber.close, code, reason)
+        assert_closed(socket, expected_code, expected_reason)
     assert await current_writers(env) == [] and hub.watchers == {}
+
+
+async def test_unexpected_terminal_task_end_has_a_reason(env, terminal_client, monkeypatch):
+    client, hub = terminal_client
+    stop_reading = asyncio.Event()
+
+    async def finish_receive(_connection):
+        await stop_reading.wait()
+
+    monkeypatch.setattr(routes._TerminalConnection, "receive", finish_receive)
+    with connect(client, issue(client, headers(env))) as socket:
+        assert socket.receive_bytes() == b"fixture snapshot"
+        client.portal.call(stop_reading.set)
+        assert_closed(socket, 1011, "terminal_ended")
+    assert hub.watchers == {}
 
 
 async def test_ticket_role_and_mobile_limits(env, terminal_client):
