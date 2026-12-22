@@ -64,7 +64,7 @@ Private issues use your local GitHub credentials, not the controller's Director 
   --help         show this help
 
 Workboard: ↑/↓ select · Enter details · d hide/recall · Esc back · a latest attention · c category
-           i GitHub issue · t team · [/] page · Space freeze · r refresh · ? help · q quit
+           i GitHub issue · t team · [/] page · Space freeze · r refresh · ? help · q quit (asks)
 `
 
 type options struct {

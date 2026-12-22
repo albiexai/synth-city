@@ -192,6 +192,7 @@ func colourScreens(t *testing.T) []colourScreen {
 		{"overview_current", overviewCurrentScreen(t)},
 		{"campaigns_running", campaignsRunningScreen()},
 		{"work_detail_with_pr", workDetailWithPRScreen()},
+		{"quit_modal", screen{Width: 80, Height: 12, QuitAsk: true}},
 	}
 }
 
@@ -245,7 +246,7 @@ func TestFactoriesFooterUsesKeyStyle(t *testing.T) {
 	p := factoriesViewPicker()
 	withColour(t, true)
 	out := p.view()
-	for _, h := range []struct{ key, desc string }{{"a", "add"}, {"Enter", "open"}, {"q", "quit"}} {
+	for _, h := range []struct{ key, desc string }{{"a", "add"}, {"Enter", "open"}, {"q", "quit (asks)"}} {
 		if !strings.Contains(runFor(t, out, h.key).sgr, fgOf(keyStyle)) {
 			t.Fatalf("key %q is not in the key style", h.key)
 		}
