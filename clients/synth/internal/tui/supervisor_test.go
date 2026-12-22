@@ -401,9 +401,9 @@ func TestSupervisorTerminalEndingsSayWhy(t *testing.T) {
 		want string // empty: the screen says nothing
 	}{
 		{"detached with Ctrl-]", nil, ""},
-		{"ended normally", io.EOF, ""},
+		{"ended without being asked", io.EOF, "The Supervisor terminal ended unexpectedly."},
 		{"writer busy", factory.ErrWriterBusy, "Someone else is typing (another window or a paste)"},
-		{"writer lost", factory.ErrWriterLost, "Someone else took over typing"},
+		{"writer lost", factory.ErrWriterLost, "Someone else took over typing · press t to type again"},
 		{"signed out while typing", factory.ErrSignInNeeded, "Sign in needed"},
 		{"console gone", factory.ErrPaneGone, "The Supervisor terminal has ended"},
 		{"not allowed", factory.ErrNotAllowed, "Not allowed"},
@@ -436,6 +436,24 @@ func TestSupervisorTerminalEndingsSayWhy(t *testing.T) {
 	m.receiveSupervisor(supervisorResult{panel: old, detached: true, err: factory.ErrWriterLost}, epoch)
 	if m.supervisor.notice != "" {
 		t.Fatal("a closed screen's terminal changed the new screen")
+	}
+}
+
+// Another connection takes over typing: the terminal stayed open as a watcher, so Ctrl-] is not
+// silent, and nothing opens a typing terminal again by itself.
+func TestSupervisorLostTypingIsExplainedAndNeverReconnects(t *testing.T) {
+	if terminalEnd(nil, false) != nil || terminalEnd(nil, true) != factory.ErrWriterLost {
+		t.Fatal("Ctrl-] is silent only when typing was not taken over")
+	}
+	m, r := consoleModel(t, console(7, "type"))
+	m.supervisorKey("t")
+	m.supervisor.dial(t.Context())
+	m.receiveSupervisor(supervisorResult{panel: m.supervisor, detached: true, err: terminalEnd(nil, true)}, epoch)
+	if view := render(m.screen(epoch)); !strings.Contains(view, "Someone else took over typing · press t to type again") {
+		t.Fatalf("the screen does not say typing was taken over:\n%s", view)
+	}
+	if len(r.opened) != 1 || r.opened[0] != (openedTerminal{7, true}) {
+		t.Fatalf("a terminal opened by itself: %+v", r.opened)
 	}
 }
 
