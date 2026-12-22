@@ -323,8 +323,8 @@ func TestSupervisorWatchAndTypeDialTheOwnConsole(t *testing.T) {
 			t.Fatalf("%s dialled %+v", key, got)
 		}
 	}
-	if !strings.Contains(render(m.screen(epoch)), "w watch  t type") {
-		t.Fatal("help line lacks the new keys")
+	if !strings.Contains(render(m.screen(epoch)), "w watch  t type  Ctrl-] returns") {
+		t.Fatal("help line lacks the new keys or the way back")
 	}
 }
 
@@ -335,7 +335,7 @@ func TestSupervisorWatcherCannotType(t *testing.T) {
 		t.Fatal("a watcher's t opened a terminal")
 	}
 	view := render(m.screen(epoch))
-	if !strings.Contains(view, "Watch only · only the Supervisor's owner can type") || strings.Contains(view, "t type") || !strings.Contains(view, "w watch") {
+	if !strings.Contains(view, "Watch only · only the Supervisor's owner can type") || strings.Contains(view, "t type") || !strings.Contains(view, "w watch  Ctrl-] returns") {
 		t.Fatal(view)
 	}
 	assertGolden(t, "supervisor_watch_only", view)
