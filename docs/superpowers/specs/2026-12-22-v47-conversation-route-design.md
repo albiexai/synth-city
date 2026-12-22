@@ -1,6 +1,6 @@
 # The conversation route: talk to your Supervisor from Slack and WhatsApp (v4.7)
 
-Status: **draft, not approved.** It extends the "Slack bridge (v4.7)" section of [Directors and their Supervisors](2026-12-13-directors-and-their-supervisors-design.md). Items marked *proposed* have not been decided by the Director. Revision 2 answers an independent review of 2026-12-22; the Director settled its open questions the same day (decisions 11 to 14).
+Status: **ready for the Director's approval.** Reviewed twice on 2026-12-22. It extends the "Slack bridge (v4.7)" section of [Directors and their Supervisors](2026-12-13-directors-and-their-supervisors-design.md). Items marked *proposed* have not been decided by the Director. Revision 2 answers an independent review of 2026-12-22; the Director settled its open questions the same day (decisions 11 to 14).
 
 ## Intent
 
@@ -44,7 +44,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 ### Who may use it
 
 - **The route requires sign-in.** Without it, a Supervisor has no owner to link.
-- **Linking:** the signed-in web app shows a one-time code, and the owner sends it from the chat account. It works once, for 10 minutes, with a limited number of attempts. Senders who are not linked get no reply.
+- **Linking:** the signed-in web app shows a one-time code, and the owner sends it from the chat account. It works once, for 10 minutes, with a limited number of attempts. Senders who are not linked get no reply. A link names one Supervisor. A user normally has one, but the factory does not enforce that; if they own more, they choose one when linking.
 - **A link is a new kind of authority.** Today every write to a Supervisor's terminal needs a live user session. A chat message has none, so the link itself is checked, again at the moment of delivery: not revoked, the user not removed, the user owns this Supervisor, and the terminal is still the recorded one.
 - **A link does not expire.** The owner or an admin can remove it, and removing the user removes it at once. "Sign out everywhere" does not, and the screen says so.
 - Chat text is untrusted input. It gives the Supervisor no authority that it does not already have.
@@ -52,9 +52,9 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 ### Messages in
 
 - **Stored first, then delivered in order.** The route keeps a queue per Supervisor. An expired message does not block the next one.
-- **Never delivered twice.** A message is identified by its channel, account, chat and message id. If the factory stops in the middle of a delivery, the message is marked "may not have arrived" and the owner is told; it is not sent again.
+- **Never delivered twice.** A message is identified by its channel, account, chat and message id. If a delivery is interrupted for any reason (the factory stops, or the terminal is lost), the message is marked "may not have arrived" and the owner is told; it is not sent again.
 - **Each message records** its channel, its linked account, when it was sent, its content kind and how it was entered (typed, or voice from 4.8).
-- **States:** received, waiting, delivered, answered, failed or expired, with a reason. The owner is told when a message waits, fails or expires.
+- **States:** received, waiting, delivered, answered, may not have arrived, failed or expired, with a reason. The owner is told when a message waits, fails or expires.
 - **Text only in 4.7.** Images, voice notes, reactions and forwarded messages are not delivered, and the owner is told. Edits and deletions are ignored after delivery. The 2026-12-13 design turned Slack images into attachments; that is postponed.
 - **Limits** on message length, queue length and rate protect the Supervisor. The plan sets the numbers.
 
@@ -62,28 +62,32 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 
 | The Supervisor is | What happens |
 |---|---|
-| Ready, or working on something | Delivered now, with the time it was sent. A working harness reads it when it can, as when the owner types in the terminal. |
+| Showing an empty input line and no prompt | Delivered now, with the time it was sent. A working harness may show this too; it then reads the message when it can, as when the owner types in the terminal. |
 | Showing a question, permission, trust or sign-in prompt | Not delivered, because the text could answer the prompt. It waits, and the owner is told to open the terminal. |
-| Being typed into | It waits until there has been no keystroke for 60 seconds and the input line is empty. A terminal left open in Type mode does not block the chat. |
+| Being typed into | It waits until there has been no keystroke for 60 seconds. The message is then written under the owner's own reservation, as attachment paste does today, and Type mode stays on. |
+| Holding unsent text in its input line | It waits, and the owner is told that there is unsent text in the terminal. |
+| Held by the emergency key | It waits. |
+| Showing any other screen | It waits. |
 | Starting or stopping | It waits. |
 | Stopped, failed, lost or never started | It waits for the owner to start the Supervisor (decision 7). |
 | Started outside the factory | Refused with an explanation: the factory has no terminal to deliver to. |
 
 - **A waiting message expires after 20 minutes** (decided for a stopped Supervisor, *proposed* for the other cases). The time counts from when the owner sent it, so a message held up by a lost connection is not acted on late. It belongs to the owner's Supervisor, not to one session, so it survives a restart.
 - **Once delivered, a message cannot be taken back.** That is why it carries its sent time, and the Supervisor's charter says to ask again before acting on an old instruction.
-- **Recognising prompts needs work.** The factory recognises some prompts today, but not Claude Code's tool permission prompt, and an unrecognised screen looks the same as a working one. The spike below settles what is safe; until a screen is known to be safe, the message waits.
-- Delivery uses the existing confined input path with a new kind of writer reservation. Today a busy reservation is refused at once, so the queue is new work.
+- **The text goes in before Enter.** The factory checks the screen while no other input can be written, pastes the text as one block without Enter, reads the screen again, and presses Enter only if the text is in the input line. Otherwise the message is marked "may not have arrived". A prompt that appears between the last check and Enter could still be answered; that short moment is a known limit.
+- **Recognising screens needs work.** The factory recognises some prompts today, but not Claude Code's tool permission prompt, and it cannot tell a working harness from an idle one. The input spike records what each harness shows. If a harness hides its input line while it works, its messages wait.
+- Delivery uses the existing confined input path with a new kind of writer reservation. Today a busy reservation is refused at once, so the queue is new work, and so is recording the time of the last keystroke.
 
 ### Messages out
 
 - **The Supervisor replies with a factory tool.** It names the message it answers and its kind: progress, final answer or confirmation request. It cannot choose the destination; the route takes that from the link.
 - **A message the Supervisor starts itself** (decision 13) answers nothing, so it is marked as unprompted. It goes to the owner's chosen chat; with one linked chat, that is the one.
-- Long replies are split. A reply that cannot be sent is retried, then marked failed, and the Supervisor is told.
+- Long replies are split. A reply that cannot be sent is retried, then marked failed. The Supervisor sees this in the reply tool's result, never as pasted text.
 - If the factory is down, the connector tells a WhatsApp owner with a fixed text. On Slack nothing can answer, because Slack is part of the factory.
 
 ### The typed "yes"
 
-- The Supervisor sends a **confirmation request** with the exact action, and the route stores it. A "yes" counts only if it is the owner's next message in that chat, within 10 minutes, and no newer request exists. The Supervisor then receives "the owner confirmed request N" with the stored text. Any other "yes" arrives as ordinary text, marked as not a confirmation.
+- The Supervisor sends a **confirmation request** with the exact action, and the route stores it. A "yes" counts only if it is the owner's next message in that chat, within 10 minutes, and no newer request exists, checked again at delivery. The plan fixes the accepted words. The Supervisor then receives "the owner confirmed request N" with the stored text. Any other "yes" arrives as ordinary text, marked as not a confirmation. Before acting, the Supervisor reads the request's state with the reply tool, because text in its terminal proves nothing by itself.
 - The same record becomes the card in 4.8.
 - **It is a rule, not a barrier.** The factory already refuses its own Director-only actions, but it cannot stop a Supervisor from using GitHub directly. Anyone holding the owner's unlocked phone can also type "yes". The plan lists the reserved actions.
 
@@ -119,7 +123,7 @@ The message format is versioned and has room for a media reference and a transcr
   - authenticates to the factory with its own token, accepted only from the same machine, stored hashed, shown once, and replaceable. **The factory trusts the connector to say who sent a message**, so whoever holds this token can write as any owner linked through it;
   - is set up with a command on the factory's host, which shows the QR code;
   - keeps its WhatsApp session file readable by its own user only, because that file gives full access to the account. The host's administrator can still read it, so the docs advise the owner's own number only for someone who administers the host. They also warn against linking another bot that answers the same chat.
-- **Risk, stated in the docs:** this is WhatsApp's unofficial web route. WhatsApp can ban the number or break the connector at any time. WhatsApp is marked experimental, and Slack is the supported channel.
+- **Risk, stated in the docs:** this is WhatsApp's unofficial web route. WhatsApp can ban the number or break the connector at any time. It may also unlink the connector when the phone has been offline for a long time (to confirm in the spike). WhatsApp is marked experimental, and Slack is the supported channel.
 
 ## Slack
 
@@ -128,10 +132,10 @@ Slack keeps the 2026-12-13 choices: Socket Mode, and a token stored like other f
 ## Order of work
 
 1. The route and Slack.
-2. The phone's Supervisor controls, which need only the session routes.
+2. The phone's Supervisor controls, which do not depend on the route. They need the session routes, the restart of an ended session and the new write exemptions.
 3. The WhatsApp connector, after its spike.
 
 ## Before building
 
-- **Input spike:** in each supported harness, paste text and press Enter while it is idle, working, and at each kind of prompt. It passes when we can tell the unsafe screens apart and no message answers a prompt.
+- **Input spike:** in each supported harness, paste text and press Enter while it is idle, working, and at each kind of prompt. Include a prompt that appears during a delivery. It passes when we can tell the unsafe screens apart and no message answers a prompt, outside the known limit above.
 - **WhatsApp spike:** with a test number, link whatsmeow, exchange messages, restart, disconnect and reconnect. It passes when no message is lost or repeated and replayed history is dropped. Repeat it with an owner's own number: no reply is taken as input, also after a restart, and we learn whether replies notify the phone.
