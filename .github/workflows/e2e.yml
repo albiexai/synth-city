@@ -172,7 +172,7 @@ jobs:
         if: needs.e2e-scope.outputs.run_suites == 'true'
         working-directory: candidate/frontend
         run: npm ci
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         if: needs.e2e-scope.outputs.run_suites == 'true'
         with:
           # A failed-jobs rerun can still use successful reports from earlier attempts of this run.
