@@ -17,6 +17,8 @@ A Director can hold a text conversation with their own Supervisor from their pho
 7. **A stopped Supervisor is not started from chat** (2026-12-22). The route replies that the Supervisor is stopped and where to start it. The owner starts or resumes it from the Android app, the web app or the terminal client.
 8. **Conversations are kept for 30 days and only the owner can read them** (2026-12-22). Admins see that messages were sent and when, not their text.
 9. **The connector runs on the factory's host as its own system service** (2026-12-22). The factory shows whether it is connected and warns when it is not; it does not start or stop it.
+10. **WhatsApp works with the owner's own number or a separate one** (2026-12-22). The docs recommend a separate number.
+11. **One chat is tied to one Supervisor** (2026-12-22). On WhatsApp, the chat is the owner's chat with the factory's number, or their "message yourself" chat. On Slack, each Supervisor has its own channel. This changes the 2026-12-13 design's one channel per team.
 
 ## The phone: Supervisor controls (decided 2026-12-22)
 
@@ -49,7 +51,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 - **Why Go and whatsmeow:** the project already builds and releases a Go client; the connector ships as a single binary with no Node.js. [MeowCaller](https://github.com/purpshell/meowcaller), which places and answers WhatsApp calls, is built on whatsmeow, so the same connector may carry calls in 4.9. That is untested and gets a spike before the 4.9 design.
 - **Alternatives considered:** Baileys (TypeScript, MIT) does the same job but needs Node.js. OpenClaw's WhatsApp extension (MIT) depends on OpenClaw's plugin SDK throughout, so extracting it costs more than writing a small connector.
 - **Licences:** whatsmeow is MPL-2.0. It is used as an unmodified dependency; changes to its own files would have to be published. MeowCaller is MIT.
-- **Which number it uses** *(proposed)*: the connector links to a WhatsApp account as an extra device, by QR code. Both setups are supported:
+- **Which number it uses** (decision 10): the connector links to a WhatsApp account as an extra device, by QR code. Both setups are supported:
   - **The owner's own number.** The owner writes in WhatsApp's "message yourself" chat. No extra SIM is needed. The connector reads and writes only that chat, but its session file gives access to the owner's whole account, and a ban would hit the owner's own number. Only one person can use it, and only one factory should be linked to it, because every linked factory would see the same chat. Replies are marked as coming from the Supervisor. Whether the phone shows a notification for them is unknown and is tested in the spike.
   - **A separate number (recommended).** The factory is a normal contact. Several owners can use it, a ban does not touch anyone's own number, and calls in 4.9 are possible; a number cannot call itself.
 - **Behaviour** *(proposed, several points learned from OpenClaw)*:
@@ -60,10 +62,6 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
   - authenticates to the factory with its own token, which can do nothing but use the route;
   - keeps its WhatsApp session file readable by its own user only, because that file gives full access to the account.
 - **Risk, stated in the docs:** this is WhatsApp's unofficial web route. WhatsApp can ban the number or break the connector at any time. WhatsApp is marked experimental, and Slack is the supported channel.
-
-## Open point
-
-**Which Supervisor gets the message?** *Proposed:* one chat is tied to one Supervisor. On WhatsApp, the chat is the owner's chat with the factory's number, or their "message yourself" chat. On Slack, each Supervisor has its own channel. This changes the 2026-12-13 design's one channel per team.
 
 ## Before building
 
