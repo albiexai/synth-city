@@ -52,7 +52,7 @@ func setBackground(dark bool) {
 	danger = tone256("#A52C44", "#FF93A3", 160, 203, ansi.Red, ansi.BrightRed).Bold(true)
 	review = tone("#6940A0", "#CDA4FF")
 	ready = tone256("#15643F", "#8FE2A8", 28, 114, ansi.Green, ansi.BrightGreen)
-	link = tone("#81296D", "#F5ABEB")
+	link = tone16("#81296D", "#F5ABEB", ansi.Magenta, ansi.BrightMagenta)
 	changes = tone256("#884622", "#F3B38D", 130, 216, ansi.Yellow, ansi.BrightYellow)
 	rail = tone("#457582", "#557F90")
 	barBackground = lightDark("#E8E9FA", "#272C49")

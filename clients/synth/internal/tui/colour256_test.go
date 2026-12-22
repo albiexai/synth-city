@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"image/color"
+	"slices"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -57,7 +58,8 @@ func as16(c color.Color) ansi.BasicColor { return ansi.Convert16(c) }
 func TestTonesStayApartInLimitedColours(t *testing.T) {
 	keys := []string{"accent", "ready", "alert", "danger", "quiet"}
 	// In 256 colours every tone keeps its own colour. In 16 colours only the tones that the
-	// board asks the reader to tell apart (the keys) must, because 16 colours are too few for ten.
+	// board asks the reader to tell apart (the keys, and link, which must not look like danger) must,
+	// because 16 colours are too few for ten.
 	for _, p := range []struct {
 		name     string
 		set      func(*testing.T, bool)
@@ -66,7 +68,7 @@ func TestTonesStayApartInLimitedColours(t *testing.T) {
 		distinct []string
 	}{
 		{"256 colours", with256, func(c color.Color) color.Color { return as256(c) }, 150, nil},
-		{"16 colours", with16, func(c color.Color) color.Color { return as16(c) }, 128, keys},
+		{"16 colours", with16, func(c color.Color) color.Color { return as16(c) }, 128, append(slices.Clone(keys), "link")},
 	} {
 		for _, dark := range []bool{true, false} {
 			t.Run(p.name+"/"+map[bool]string{true: "dark", false: "light"}[dark], func(t *testing.T) {
