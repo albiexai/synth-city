@@ -45,15 +45,15 @@ func setColourProfile(pick lipgloss.CompleteFunc) {
 // setBackground rebuilds every package style for a dark or a light terminal.
 func setBackground(dark bool) {
 	darkBackground = dark
-	accent = tone("#00676D", "#62E2D6").Bold(true)
+	accent = tone16("#00676D", "#62E2D6", ansi.Cyan, ansi.BrightCyan).Bold(true)
 	heading = tone("#174B83", "#A4D4FF").Bold(true)
-	quiet = tone("#516274", "#9BAFC3")
-	alert = tone("#844900", "#FFC46B").Bold(true)
-	danger = tone256("#A52C44", "#FF93A3", 160, 203).Bold(true)
+	quiet = tone16("#516274", "#9BAFC3", ansi.Blue, ansi.BrightBlue)
+	alert = tone16("#844900", "#FFC46B", ansi.Yellow, ansi.BrightYellow).Bold(true)
+	danger = tone256("#A52C44", "#FF93A3", 160, 203, ansi.Red, ansi.BrightRed).Bold(true)
 	review = tone("#6940A0", "#CDA4FF")
-	ready = tone256("#15643F", "#8FE2A8", 28, 114)
+	ready = tone256("#15643F", "#8FE2A8", 28, 114, ansi.Green, ansi.BrightGreen)
 	link = tone("#81296D", "#F5ABEB")
-	changes = tone256("#884622", "#F3B38D", 130, 216)
+	changes = tone256("#884622", "#F3B38D", 130, 216, ansi.Yellow, ansi.BrightYellow)
 	rail = tone("#457582", "#557F90")
 	barBackground = lightDark("#E8E9FA", "#272C49")
 	command = tone("#353568", "#D5DCFF").Background(barBackground)
@@ -70,15 +70,25 @@ func lightDark(light, dark string) color.Color {
 	return lipgloss.LightDark(darkBackground)(lipgloss.Color(light), lipgloss.Color(dark))
 }
 
-// tone256 is tone with a chosen 256-colour value for each theme. The automatic
-// conversion turns some colours grey, or into another tone's colour, in a 256-colour
-// terminal: danger became grey, and in the light theme ready matched accent.
-func tone256(light, dark string, light256, dark256 int) lipgloss.Style {
-	hex, indexed := lightDark(light, dark), ansi.IndexedColor(dark256)
+// tone256 is tone with a chosen 256-colour and 16-colour value for each theme. The automatic
+// conversion turns some colours grey, or into another tone's colour: in 256 colours danger became
+// grey and in the light theme ready matched accent; in 16 colours danger became white or grey.
+func tone256(light, dark string, light256, dark256 int, light16, dark16 ansi.BasicColor) lipgloss.Style {
+	hex, indexed, basic := lightDark(light, dark), ansi.IndexedColor(dark256), dark16
 	if !darkBackground {
-		indexed = ansi.IndexedColor(light256)
+		indexed, basic = ansi.IndexedColor(light256), light16
 	}
-	return lipgloss.NewStyle().Foreground(colourPick(hex, indexed, hex))
+	return lipgloss.NewStyle().Foreground(colourPick(basic, indexed, hex))
+}
+
+// tone16 is tone with a chosen 16-colour value for each theme. A 256-colour terminal still
+// converts the full-colour value.
+func tone16(light, dark string, light16, dark16 ansi.BasicColor) lipgloss.Style {
+	hex, basic := lightDark(light, dark), dark16
+	if !darkBackground {
+		basic = light16
+	}
+	return lipgloss.NewStyle().Foreground(colourPick(basic, hex, hex))
 }
 
 func tone(light, dark string) lipgloss.Style {
