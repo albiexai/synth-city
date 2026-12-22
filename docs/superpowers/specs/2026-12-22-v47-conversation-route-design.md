@@ -1,6 +1,6 @@
 # The conversation route: talk to your Supervisor from Slack and WhatsApp (v4.7)
 
-Status: **draft, not approved.** It extends the "Slack bridge (v4.7)" section of [Directors and their Supervisors](2026-12-13-directors-and-their-supervisors-design.md). Items marked *proposed* have not been decided by the Director.
+Status: **draft, not approved.** It extends the "Slack bridge (v4.7)" section of [Directors and their Supervisors](2026-12-13-directors-and-their-supervisors-design.md). Items marked *proposed* have not been decided by the Director. Revision 2 answers an independent review of 2026-12-22; the questions it left for the Director are at the end.
 
 ## Intent
 
@@ -24,8 +24,9 @@ A Director can hold a text conversation with their own Supervisor from their pho
 
 Decision 7 needs the Android app to start a Supervisor, which was not planned before: the 2026-12-13 design gives the phone only typing in 4.7. The app gets the controls the terminal client already has for the owner: watch, type, launch, stop, restart (resume the last conversation or start fresh) and reconnect.
 
-- The controller already has these routes (`/api/v1/supervisor-sessions`). The new parts are the app's screens and the phone session's write exemptions, which today allow only sign-out.
-- The exemptions are limited to the signed-in user's own Supervisor. Every other phone write is still refused, which keeps the 2026-12-13 rule that the phone and the terminal client write only to the Supervisor session.
+- The controller already has these routes (`/api/v1/supervisor-sessions`). The new parts are a Supervisor-session client in the app (its terminal view today uses the bridge ticket, which refuses Supervisor panes), the launch form and the other screens, and the phone session's write exemptions, which today allow only sign-out.
+- **Restart after a crash.** Today restart refuses a `failed` or `lost` session, so the owner would have to fill in the whole launch form. 4.7 lets the owner restart an ended session with its recorded settings, once the factory has proved that the old process is gone.
+- The exemptions are limited to the signed-in user's own Supervisor. The exemption list matches paths only; ownership stays enforced in the session service. Every other phone write is still refused, which keeps the 2026-12-13 rule that the phone and the terminal client write only to the Supervisor session.
 - **Links, not copies.** The app does not show pull request diffs or issue text itself. Its GitHub links open the GitHub app, as they do today. This is a lasting difference from the terminal client, not a gap to close.
 
 ## Non-goals for 4.7
@@ -36,18 +37,69 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 
 ## The route (proposed)
 
-- **Every message has an id** from its channel. The same message is never delivered twice.
-- **Each message has a visible state:** received, waiting, delivered, replied, or failed or expired with a reason. The owner is told when a message waits or fails.
-- **Each message records where it came from:** the channel, the linked account, and whether it was forwarded.
-- **A reply names the message it answers.** A progress update is marked as different from a final answer.
-- **Delivery uses the existing confined input path** and takes the one-writer reservation. If someone is typing in the terminal, the message waits.
-- **Old messages expire** instead of being delivered late, so an old "go ahead" is never acted on hours afterwards. For a stopped Supervisor the limit is 20 minutes (decided 2026-12-22): the message is kept and delivered if the owner starts the Supervisor in that time, otherwise it expires and the owner is told to send it again. The same limit for a busy Supervisor is *proposed*. OpenClaw uses 20 minutes for messages it catches up on.
-- **Only the owner's linked account gets through.** Linking uses a one-time code from the signed-in web app. Unlinking, or removing the user, cuts it off at once.
-- Chat text is untrusted input to the factory. It gives the Supervisor no authority that it does not already have.
+### Who may use it
+
+- **The route requires sign-in.** Without it, a Supervisor has no owner to link.
+- **Linking:** the signed-in web app shows a one-time code, and the owner sends it from the chat account. It works once, for 10 minutes, with a limited number of attempts. Senders who are not linked get no reply.
+- **A link is a new kind of authority.** Today every write to a Supervisor's terminal needs a live user session. A chat message has none, so the link itself is checked, again at the moment of delivery: not revoked, the user not removed, the user owns this Supervisor, and the terminal is still the recorded one.
+- **A link does not expire.** The owner or an admin can remove it, and removing the user removes it at once. "Sign out everywhere" does not, and the screen says so.
+- Chat text is untrusted input. It gives the Supervisor no authority that it does not already have.
+
+### Messages in
+
+- **Stored first, then delivered in order.** The route keeps a queue per Supervisor. An expired message does not block the next one.
+- **Never delivered twice.** A message is identified by its channel, account, chat and message id. If the factory stops in the middle of a delivery, the message is marked "may not have arrived" and the owner is told; it is not sent again.
+- **Each message records** its channel, its linked account, when it was sent, its content kind and how it was entered (typed, or voice from 4.8).
+- **States:** received, waiting, delivered, answered, failed or expired, with a reason. The owner is told when a message waits, fails or expires.
+- **Text only in 4.7.** Images, voice notes, reactions and forwarded messages are not delivered, and the owner is told. Edits and deletions are ignored after delivery. The 2026-12-13 design turned Slack images into attachments; that is postponed.
+- **Limits** on message length, queue length and rate protect the Supervisor. The plan sets the numbers.
+
+### When a message is delivered
+
+| The Supervisor is | What happens |
+|---|---|
+| Ready, or working on something | Delivered now, with the time it was sent. A working harness reads it when it can, as when the owner types in the terminal. |
+| Showing a question, permission, trust or sign-in prompt | Not delivered, because the text could answer the prompt. It waits, and the owner is told to open the terminal. |
+| Being typed into | It waits until there has been no keystroke for 60 seconds and the input line is empty. A terminal left open in Type mode does not block the chat. |
+| Starting or stopping | It waits. |
+| Stopped, failed, lost or never started | It waits for the owner to start the Supervisor (decision 7). |
+| Started outside the factory | Refused with an explanation: the factory has no terminal to deliver to. |
+
+- **A waiting message expires after 20 minutes** (decided for a stopped Supervisor, *proposed* for the other cases). The time counts from when the owner sent it, so a message held up by a lost connection is not acted on late. It belongs to the owner's Supervisor, not to one session, so it survives a restart.
+- **Once delivered, a message cannot be taken back.** That is why it carries its sent time, and the Supervisor's charter says to ask again before acting on an old instruction.
+- **Recognising prompts needs work.** The factory recognises some prompts today, but not Claude Code's tool permission prompt, and an unrecognised screen looks the same as a working one. The spike below settles what is safe; until a screen is known to be safe, the message waits.
+- Delivery uses the existing confined input path with a new kind of writer reservation. Today a busy reservation is refused at once, so the queue is new work.
+
+### Messages out
+
+- **The Supervisor replies with a factory tool.** It names the message it answers and its kind: progress, final answer or confirmation request. It cannot choose the destination; the route takes that from the link.
+- Long replies are split. A reply that cannot be sent is retried, then marked failed, and the Supervisor is told.
+- If the factory is down, the connector tells a WhatsApp owner with a fixed text. On Slack nothing can answer, because Slack is part of the factory.
+
+### The typed "yes"
+
+- The Supervisor sends a **confirmation request** with the exact action, and the route stores it. A "yes" counts only if it is the owner's next message in that chat, within 10 minutes, and no newer request exists. The Supervisor then receives "the owner confirmed request N" with the stored text. Any other "yes" arrives as ordinary text, marked as not a confirmation.
+- The same record becomes the card in 4.8.
+- **It is a rule, not a barrier.** The factory already refuses its own Director-only actions, but it cannot stop a Supervisor from using GitHub directly. Anyone holding the owner's unlocked phone can also type "yes". The plan lists the reserved actions.
+
+### Who can read a conversation
+
+Decision 8 covers the copy that the factory stores. The text also exists in places the factory's 30-day limit does not reach, and the docs say so:
+
+- the Supervisor's terminal, which admins, and Directors of every team it serves, may watch;
+- the harness's own session files, under the shared agent account;
+- backups of the database, until they are deleted;
+- Slack or WhatsApp itself.
+
+Message text is never written to logs, the audit trail or Mail. The web app has no conversation view in 4.7; the owner reads the conversation in the chat app.
+
+### Ready for 4.8 and 4.9
+
+The message format is versioned and has room for a media reference and a transcription confidence. Calls are live streams and do not pass through the route; only what was said is recorded in it, as text.
 
 ## The WhatsApp connector
 
-- **What it does:** passes text messages between the owner's chat and the route. It has no model, makes no decisions and keeps no conversation history.
+- **What it does:** passes text messages between the owner's chat and the route. It has no model, makes no decisions and stores no message text. It does not request history from WhatsApp and never logs message bodies. Its library does store contacts and keys.
 - **Why Go and whatsmeow:** the project already builds and releases a Go client; the connector ships as a single binary with no Node.js. [MeowCaller](https://github.com/purpshell/meowcaller), which places and answers WhatsApp calls, is built on whatsmeow, so the same connector may carry calls in 4.9. That is untested and gets a spike before the 4.9 design.
 - **Alternatives considered:** Baileys (TypeScript, MIT) does the same job but needs Node.js. OpenClaw's WhatsApp extension (MIT) depends on OpenClaw's plugin SDK throughout, so extracting it costs more than writing a small connector.
 - **Licences:** whatsmeow is MPL-2.0. It is used as an unmodified dependency; changes to its own files would have to be published. MeowCaller is MIT.
@@ -58,12 +110,30 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
   - links by scanning a QR code;
   - reconnects by itself, waiting longer between attempts;
   - runs one connection per WhatsApp account;
-  - passes on messages from linked owners only, and drops groups, broadcasts, its own replies and replayed history. With the owner's own number, it passes on the "message yourself" chat only, and must tell the owner's messages from its own replies, since both come from the same account;
-  - authenticates to the factory with its own token, which can do nothing but use the route;
-  - keeps its WhatsApp session file readable by its own user only, because that file gives full access to the account.
+  - passes on messages from linked owners only, and drops groups, broadcasts, its own replies and replayed history. With the owner's own number, it passes on the "message yourself" chat only, and must tell the owner's messages from its own replies, since both come from the same account. It does this with the ids of the messages it sent, kept across restarts; a visible marker is not enough, and a mistake would make it answer itself;
+  - authenticates to the factory with its own token, accepted only from the same machine, stored hashed, shown once, and replaceable. **The factory trusts the connector to say who sent a message**, so whoever holds this token can write as any owner linked through it;
+  - is set up with a command on the factory's host, which shows the QR code;
+  - keeps its WhatsApp session file readable by its own user only, because that file gives full access to the account. The host's administrator can still read it, so the docs advise the owner's own number only for someone who administers the host. They also warn against linking another bot that answers the same chat.
 - **Risk, stated in the docs:** this is WhatsApp's unofficial web route. WhatsApp can ban the number or break the connector at any time. WhatsApp is marked experimental, and Slack is the supported channel.
+
+## Slack
+
+Slack keeps the 2026-12-13 choices: Socket Mode, and a token stored like other factory secrets, never in an environment, log or Mail. Messages from bots are ignored. Two things change: only the owner takes part in the conversation, where the earlier design let other Directors read the channel, and the place may be a direct message (question 2).
+
+## Order of work
+
+1. The route and Slack.
+2. The phone's Supervisor controls, which need only the session routes.
+3. The WhatsApp connector, after its spike.
 
 ## Before building
 
-- **Spike:** with a test number, link whatsmeow, exchange messages, restart, disconnect and reconnect. It passes when no message is lost or repeated and replayed history is dropped. Run it with the owner's own number too, and check whether replies notify the phone.
-- An independent review of this document, then the Director's approval.
+- **Input spike:** in each supported harness, paste text and press Enter while it is idle, working, and at each kind of prompt. It passes when we can tell the unsafe screens apart and no message answers a prompt.
+- **WhatsApp spike:** with a test number, link whatsmeow, exchange messages, restart, disconnect and reconnect. It passes when no message is lost or repeated and replayed history is dropped. Repeat it with an owner's own number: no reply is taken as input, also after a restart, and we learn whether replies notify the phone.
+
+## Questions for the Director
+
+1. **Admins and other Directors can watch the terminal**, where the conversation is visible. *Proposed:* keep this, and say it plainly in the web app when the owner links a chat.
+2. **Slack: a channel or a direct message?** *Proposed:* a direct message with the factory's Slack app. A user has at most one Supervisor in a factory, so it is still one chat for one Supervisor, and nobody else can be in it.
+3. **May the Supervisor write first**, for example when a release is ready or it needs a decision? *Proposed:* yes, to one chat the owner chooses, with a rate limit.
+4. **May 4.7 ship without WhatsApp** if the connector is late or its spike fails? *Proposed:* yes; it follows in a 4.7.x release. The owner's-own-number setup ships only if its part of the spike passes.
