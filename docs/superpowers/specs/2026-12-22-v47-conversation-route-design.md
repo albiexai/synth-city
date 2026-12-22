@@ -1,6 +1,6 @@
 # The conversation route: talk to your Supervisor from Slack and WhatsApp (v4.7)
 
-Status: **draft, not approved.** It extends the "Slack bridge (v4.7)" section of [Directors and their Supervisors](2026-12-13-directors-and-their-supervisors-design.md). Items marked *proposed* have not been decided by the Director. Revision 2 answers an independent review of 2026-12-22; the questions it left for the Director are at the end.
+Status: **draft, not approved.** It extends the "Slack bridge (v4.7)" section of [Directors and their Supervisors](2026-12-13-directors-and-their-supervisors-design.md). Items marked *proposed* have not been decided by the Director. Revision 2 answers an independent review of 2026-12-22; the Director settled its open questions the same day (decisions 11 to 14).
 
 ## Intent
 
@@ -18,7 +18,10 @@ A Director can hold a text conversation with their own Supervisor from their pho
 8. **Conversations are kept for 30 days and only the owner can read them** (2026-12-22). Admins see that messages were sent and when, not their text.
 9. **The connector runs on the factory's host as its own system service** (2026-12-22). The factory shows whether it is connected and warns when it is not; it does not start or stop it.
 10. **WhatsApp works with the owner's own number or a separate one** (2026-12-22). The docs recommend a separate number.
-11. **One chat is tied to one Supervisor** (2026-12-22). On WhatsApp, the chat is the owner's chat with the factory's number, or their "message yourself" chat. On Slack, each Supervisor has its own channel. This changes the 2026-12-13 design's one channel per team.
+11. **One chat is tied to one Supervisor** (2026-12-22). On WhatsApp, the chat is the owner's chat with the factory's number, or their "message yourself" chat. On Slack, it is the owner's direct message with the factory's Slack app: a user has at most one Supervisor in a factory. This replaces the 2026-12-13 design's one channel per team.
+12. **Watching the terminal stays as it is** (2026-12-22). Admins, and Directors of every team a Supervisor serves, may watch its terminal, where the conversation is visible. The web app says so when the owner links a chat.
+13. **The Supervisor may write first** (2026-12-22), for example when a release is ready or it needs a decision. It writes to one chat the owner chooses, with a rate limit.
+14. **4.7 may ship without WhatsApp** (2026-12-22) if the connector is late or its spike fails; it then follows in a 4.7.x release. The owner's-own-number setup ships only if its part of the spike passes.
 
 ## The phone: Supervisor controls (decided 2026-12-22)
 
@@ -34,6 +37,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 - Voice notes, calls, confirmation cards and push notifications.
 - Group chats, and messages from anyone but the Supervisor's owner.
 - The official WhatsApp Business API.
+- A "Take over this team" action, for when a team's Director goes away. It is wanted, but after 4.7 (Director, 2026-12-22). A chat link belongs to the owner's Supervisor and is never handed over, so nothing here stands in its way.
 
 ## The route (proposed)
 
@@ -73,6 +77,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 ### Messages out
 
 - **The Supervisor replies with a factory tool.** It names the message it answers and its kind: progress, final answer or confirmation request. It cannot choose the destination; the route takes that from the link.
+- **A message the Supervisor starts itself** (decision 13) answers nothing, so it is marked as unprompted. It goes to the owner's chosen chat; with one linked chat, that is the one.
 - Long replies are split. A reply that cannot be sent is retried, then marked failed, and the Supervisor is told.
 - If the factory is down, the connector tells a WhatsApp owner with a fixed text. On Slack nothing can answer, because Slack is part of the factory.
 
@@ -118,7 +123,7 @@ The message format is versioned and has room for a media reference and a transcr
 
 ## Slack
 
-Slack keeps the 2026-12-13 choices: Socket Mode, and a token stored like other factory secrets, never in an environment, log or Mail. Messages from bots are ignored. Two things change: only the owner takes part in the conversation, where the earlier design let other Directors read the channel, and the place may be a direct message (question 2).
+Slack keeps the 2026-12-13 choices: Socket Mode, and a token stored like other factory secrets, never in an environment, log or Mail. Messages from bots are ignored. Two things change: only the owner takes part in the conversation, where the earlier design let other Directors read a channel, and the conversation is a direct message with the factory's Slack app (decision 11). Messages to the app anywhere else are ignored. Two factories in one Slack workspace need two apps with different names.
 
 ## Order of work
 
@@ -130,10 +135,3 @@ Slack keeps the 2026-12-13 choices: Socket Mode, and a token stored like other f
 
 - **Input spike:** in each supported harness, paste text and press Enter while it is idle, working, and at each kind of prompt. It passes when we can tell the unsafe screens apart and no message answers a prompt.
 - **WhatsApp spike:** with a test number, link whatsmeow, exchange messages, restart, disconnect and reconnect. It passes when no message is lost or repeated and replayed history is dropped. Repeat it with an owner's own number: no reply is taken as input, also after a restart, and we learn whether replies notify the phone.
-
-## Questions for the Director
-
-1. **Admins and other Directors can watch the terminal**, where the conversation is visible. *Proposed:* keep this, and say it plainly in the web app when the owner links a chat.
-2. **Slack: a channel or a direct message?** *Proposed:* a direct message with the factory's Slack app. A user has at most one Supervisor in a factory, so it is still one chat for one Supervisor, and nobody else can be in it.
-3. **May the Supervisor write first**, for example when a release is ready or it needs a decision? *Proposed:* yes, to one chat the owner chooses, with a rate limit.
-4. **May 4.7 ship without WhatsApp** if the connector is late or its spike fails? *Proposed:* yes; it follows in a 4.7.x release. The owner's-own-number setup ships only if its part of the spike passes.
