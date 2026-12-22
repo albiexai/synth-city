@@ -770,7 +770,6 @@ func renderSupervisor(s screen, p ink) string {
 			if a.sessions[0].Role == "type" {
 				hints += "  t type"
 			}
-			hints += "  " + agentterm.DetachHint
 		}
 		if a.actions && a.listed && a.sessionsErr == nil && refusal(a.err) == "" {
 			switch {
@@ -782,6 +781,9 @@ func renderSupervisor(s screen, p ink) string {
 		}
 		if a.actions && a.listed && slices.ContainsFunc(a.sessions, func(c factory.SupervisorSession) bool { return c.ID == a.dialID }) {
 			hints += "  c reconnect" // only while the console it opened still runs
+		}
+		if len(a.sessions) > 0 {
+			hints += "  " + agentterm.DetachHint // last of the console keys, so a narrow terminal cuts this one
 		}
 	}
 	if len(rows) > page {
