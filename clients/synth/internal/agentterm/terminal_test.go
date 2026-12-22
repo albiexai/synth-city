@@ -25,6 +25,16 @@ func TestValidPane(t *testing.T) {
 	}
 }
 
+func TestPreambleClearsTheScreenAndSaysHowToLeave(t *testing.T) {
+	for _, interactive := range []bool{true, false} {
+		var out bytes.Buffer
+		preamble(&out, interactive)
+		if !bytes.HasPrefix(out.Bytes(), []byte("\x1b[2J\x1b[H")) || !bytes.Contains(out.Bytes(), []byte("Ctrl-] returns")) {
+			t.Errorf("interactive %v: preamble %q does not clear the screen and name Ctrl-]", interactive, out.String())
+		}
+	}
+}
+
 func TestInputUntilLocalDetach(t *testing.T) {
 	// Include bytes that a text transport or cooked tty would change.
 	prefix := []byte{0, '\r', '\n', 3, 0xfd}
