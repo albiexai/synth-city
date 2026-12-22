@@ -770,6 +770,7 @@ func renderSupervisor(s screen, p ink) string {
 			if a.sessions[0].Role == "type" {
 				hints += "  t type"
 			}
+			hints += "  " + agentterm.DetachHint
 		}
 		if a.actions && a.listed && a.sessionsErr == nil && refusal(a.err) == "" {
 			switch {
