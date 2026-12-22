@@ -1,6 +1,6 @@
 # Required sign-in (v4.7)
 
-Status: **draft, not approved.** Items marked *proposed* have not been decided by the Director. Revision 2 answers two independent reviews (2026-12-23); two questions for the Director are at the end. It builds on [the multi-user factory design](2026-12-04-multi-user-factory-design.md).
+Status: **ready for the Director's approval.** Items marked *proposed* have not been decided by the Director. Revision 2 answers two independent reviews (2026-12-23); the Director answered their two open questions the same day (decisions 4 and 5). It builds on [the multi-user factory design](2026-12-04-multi-user-factory-design.md).
 
 ## Intent
 
@@ -13,6 +13,8 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 1. **Sign-in is required from v4.7** (2026-12-15). Running without it is no longer supported.
 2. **Local sign-in comes first** (2026-12-22). A one-time link, opened on the factory's own computer, signs you in as the first admin. GitHub sign-in is still needed for other people, other computers and the Android app. Passwords and GitHub-only were rejected.
 3. **People choose whether to stay signed in** (2026-12-23), with a "Keep me signed in on this computer" box. For local sign-in it is ticked, for up to 30 days. For GitHub sign-in it is not ticked; ticked, it lasts up to 7 days, also when the factory is not used.
+4. **Agent teams and Agent Mail need Linux or WSL from v4.7** (2026-12-23). The factory can prove which agent sent a message only on Linux. Native macOS and Windows keep the configuration pages. The limits are documented and native macOS support is a backlog issue; 4.7 spends no time on it.
+5. **Agent Mail is for agents that belong to a team** (2026-12-23). An agent started outside a team no longer has Mail. A team's external Supervisor keeps it.
 
 ## Approaches considered for getting in before GitHub is set up
 
@@ -54,7 +56,7 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 
 ## Upgrading a factory that runs without sign-in *(proposed)*
 
-1. Teams, history and settings stay as they are, and the bootstrap admin keeps directing its teams.
+1. The release notes start with the platform and Mail changes (decisions 4 and 5). Teams, history and settings stay as they are, and the bootstrap admin keeps directing its teams.
 2. **The upgrade is done with nothing in flight.** Agents that were launched without sign-in lack the context that Mail then requires, so they are stopped, relaunched after the upgrade and checked. A check before the upgrade lists the agents and unfinished items that stand in the way.
 3. After that, dispatch, reviews and merges go on with nobody signed in.
 4. You sign in locally, and set up GitHub sign-in when you want it. Half-finished GitHub settings never switch GitHub sign-in on by themselves, and the Users page shows who would be let in.
@@ -87,6 +89,7 @@ Step 4 lands before the conversation route changes the same files.
 
 - Passwords, passkeys, other identity providers and organisation allowlists.
 - Public access without a private network.
+- Agent teams and Mail on native macOS and Windows, including a mode without the check. That mode was considered: it would keep part of the old behaviour and its tests, and needs a Mac to try it on.
 - Access tokens for scripts. A person's own administrative scripts may use the emergency key, as today. Supervisors may not (decision 9 of the 2026-12-13 design).
 - A new permission model: roles and Directors stay as they are.
 
@@ -98,8 +101,3 @@ Step 4 lands before the conversation route changes the same files.
 
 - **Spike:** local sign-in through the start script and the development server, WSL with a browser on Windows, an SSH tunnel, direct access from another computer, and a proxy on the same computer that announces itself. The first three work and the last two are refused.
 - **Agents:** for each supported harness, an upgrade of a copy with relaunched agents, and one item taken from dispatch to merge with nobody signed in.
-
-## Questions for the Director
-
-1. **Native macOS and Windows.** Sign-in needs proof of which agent sends a Mail message, and the factory can only get that proof on Linux. With sign-in required, team agents and Agent Mail stop working on native macOS and Windows; the configuration pages still work. *Proposed:* accept this for 4.7 and announce it. Linux and WSL are supported; macOS returns when it has its own proof.
-2. **Agents outside a team.** With sign-in, Mail works only for agents that belong to a team. A personal agent session that uses Mail without a team stops working. *Proposed:* accept this and announce it; the agent joins a team instead.
