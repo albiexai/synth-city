@@ -14,6 +14,14 @@ A Director can hold a text conversation with their own Supervisor from their pho
 4. **We ship our own WhatsApp connector** (2026-12-22). It is small, optional and open source. The interface is documented, so another program can take its place.
 5. **The connector is written in Go on [whatsmeow](https://github.com/tulir/whatsmeow)** (2026-12-22).
 6. **Confirmation cards wait for 4.8** (2026-12-22). In 4.7, before an action reserved for the Director, the Supervisor repeats exactly what it will do and the owner types "yes".
+7. **A stopped Supervisor is not started from chat** (preferred direction, 2026-12-22). The route replies that the Supervisor is stopped and where to start it. The owner starts or resumes it from the Android app, the web app or the terminal client.
+
+## The phone: Supervisor controls (proposed)
+
+Decision 7 needs the Android app to start a Supervisor, which was not planned before: the 2026-12-13 design gives the phone only typing in 4.7. The app gets the controls the terminal client already has for the owner: watch, type, launch, stop, restart (resume the last conversation or start fresh) and reconnect.
+
+- The controller already has these routes (`/api/v1/supervisor-sessions`). The new parts are the app's screens and the phone session's write exemptions, which today allow only sign-out.
+- The exemptions are limited to the signed-in user's own Supervisor. Every other phone write is still refused, which keeps the 2026-12-13 rule that the phone and the terminal client write only to the Supervisor session.
 
 ## Non-goals for 4.7
 
@@ -50,7 +58,7 @@ A Director can hold a text conversation with their own Supervisor from their pho
 
 ## Open questions
 
-1. What happens to a message when the Supervisor is stopped?
+1. Is a message sent while the Supervisor is stopped kept for its next start, within the age limit, or must the owner send it again?
 2. One owner with several Supervisors or factories: which one gets the message?
 3. How long is the conversation kept, and who can read it?
 4. Where does the connector run, and does the factory start and watch it?
