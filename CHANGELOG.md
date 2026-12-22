@@ -7,9 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+## [4.6.1] - 2026-12-22
+
+Albiex Synth City 4.6.1 fixes what the first factory-launched Supervisor trial found in 4.6.0. With sign-in on, Codex team members can use Agent Mail again. A Supervisor's live output reaches the web terminal and the terminal client without manual permission changes, and survives a controller restart on a dedicated factory. The launch dialog shows the team's real models and what the default resolves to, and a stopped Supervisor can be launched again with other settings. The terminal client never ends a Supervisor terminal silently, says how to leave one, and asks before `q` quits.
+
+- **Codex team members work with sign-in on.** Codex clears the environment of its Mail server, so the factory now passes the team context to it explicitly. Team launches only; sign-in-off behaviour is unchanged. [#2576](https://github.com/albiexai/synth-city/issues/2576)
+- **Live output reaches the Supervisor terminal.** On a dedicated factory, the stream folder now sits where the agent account can reach it. The controller never changes the permissions of a folder it did not create, and it cleans up only its own session folders. When the folder is refused, the terminal still connects and shows the reason. [#2568](https://github.com/albiexai/synth-city/issues/2568), [#2587](https://github.com/albiexai/synth-city/issues/2587)
+- **Supervisors survive a controller restart.** A dedicated factory can run the Supervisor tmux server as its own service, so upgrading or restarting the controller no longer ends managed Supervisors. [#2592](https://github.com/albiexai/synth-city/issues/2592)
+- **Clearer Supervisor launches.** A failed launch logs and names the failed step. A Claude Code launch that waits for the shared agent configuration says so. The launch dialog lists the team's models, marks the ones the launch can't use, and shows what "Team default" resolves to. A stopped Supervisor can be launched again with other settings. [#2564](https://github.com/albiexai/synth-city/issues/2564), [#2563](https://github.com/albiexai/synth-city/issues/2563), [#2565](https://github.com/albiexai/synth-city/issues/2565), [#2566](https://github.com/albiexai/synth-city/issues/2566)
+- **No silent terminal endings.** When a second client takes over typing, the first one stays open in watch mode and says who took over. Every other ending explains itself, in the web app and in the terminal client. [#2569](https://github.com/albiexai/synth-city/issues/2569), [#2574](https://github.com/albiexai/synth-city/issues/2574)
+
+### Upgrading from 4.6.0
+
+- **Dedicated factories with sign-in on:** install the new Supervisor tmux service, so managed Supervisors survive controller restarts. Stop managed Supervisors first. See [Keep managed Supervisors running across controller restarts](https://github.com/albiexai/synth-city/blob/v4.6.1/docs/guide/installation.md#keep-managed-supervisors-running-across-controller-restarts). Without the service, Supervisors work as in 4.6.0, and a controller restart still ends them.
+- If a dedicated factory added group traverse permissions to the controller's state folders as a 4.6.0 workaround for the Supervisor terminal, remove them: the stream folder no longer lives there.
+- Update the terminal client together with the controller. The 4.6.0 terminal client still works with a 4.6.1 controller, but it shows the harness's example models instead of the team's.
+
+### Supervisor stream folder, in detail
 
 - **The web Supervisor terminal shows live output in Dedicated mode.** The Supervisor stream folder moved from the controller's private state folder, which the agent user could not reach, to `work_root/.supervisor-streams`. The controller creates it at startup, so an upgraded factory needs no manual step; the old `supervisor-streams` folder under the state folder is no longer used and can be removed. The controller changes permissions only on a folder it has just created, uses an existing folder only when it already has the expected owner, group and mode, and at startup removes only its own session folders, including those left by 4.6.0. If another account swaps in or pre-creates the stream folder, the controller changes and deletes nothing: the Supervisor terminal still attaches and accepts input, live output is off and the terminal shows the reason (`stream_folder_refused`) until an admin removes the folder. The controller log names the cause and the folder's path, and is where an admin finds it. `layout.work_root` reports a generic permissions failure when that folder has the wrong owner, group or mode, but does not report unexpected entries in it. `layout.work_root` now checks that the agent user can traverse every folder on the path, and the terminal says "Live output is unavailable" when the pane's output pipe stops ([#2568](https://github.com/albiexai/synth-city/issues/2568)).
+
+### Known limits
+
+- A Restart that coincides with a change to the team's slot settings can stop the Supervisor and then refuse the relaunch. The page shows the reason; launch again from the Supervisor page. [#2565](https://github.com/albiexai/synth-city/issues/2565)
+- If another account tampers with the Supervisor stream folder, live output turns off and the terminal says why, until an admin removes the folder. The controller log names the folder. [#2568](https://github.com/albiexai/synth-city/issues/2568)
+
+### Terminal client (`synth`)
+
+- Error text is red in 16-colour terminals, in both themes. [#2548](https://github.com/albiexai/synth-city/issues/2548)
+- Supervisor consoles and agent panes say "Ctrl-] returns", and the action keys stay whole at 80 columns. [#2567](https://github.com/albiexai/synth-city/issues/2567), [#2597](https://github.com/albiexai/synth-city/issues/2597)
+- The Supervisor launch form shows the team's default model and effort, and the team's models. [#2575](https://github.com/albiexai/synth-city/issues/2575), [#2603](https://github.com/albiexai/synth-city/issues/2603)
+- `q` now asks "Quit synth?" before it quits, on the workboard and the Factories screen: `y` or `Enter` quits, and `n`, `Esc` or any other key stays. `Ctrl-C` still quits at once. In the `/` finder and the add-factory form, `q` works as before. [#2605](https://github.com/albiexai/synth-city/issues/2605), [#2608](https://github.com/albiexai/synth-city/issues/2608)
+- Link headings are magenta in 16-colour terminals, so they no longer look like errors in the light theme. [#2594](https://github.com/albiexai/synth-city/issues/2594)
+
+### Tests
+
+- The E2E Work navigation and the Mail stall-budget tests no longer depend on timing. [#2557](https://github.com/albiexai/synth-city/issues/2557), [#2545](https://github.com/albiexai/synth-city/issues/2545)
+
+### Documentation
+
+- Troubleshooting says that the busy check on the shared agent configuration applies only to Claude Code: a Codex Supervisor still has its workspace trust prepared, but is never refused as busy. [#2582](https://github.com/albiexai/synth-city/issues/2582)
 
 ## [4.6.0] - 2026-12-17
 
