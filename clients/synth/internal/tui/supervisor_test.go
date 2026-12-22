@@ -489,6 +489,7 @@ type actionScript struct {
 	failures []error
 	repos    []factory.SupervisorRepository
 	reposErr error
+	team     *factory.SupervisorOptions // what a controller that knows the team's settings gives for claude-code
 }
 
 func (r *actionScript) fail() error {
@@ -519,7 +520,10 @@ func (r *actionScript) SupervisorRepositories(context.Context, int64) ([]factory
 	return r.repos, r.reposErr
 }
 
-func (r *actionScript) SupervisorLaunchOptions(_ context.Context, harness string) (factory.SupervisorOptions, error) {
+func (r *actionScript) SupervisorLaunchOptions(_ context.Context, _ int64, harness string) (factory.SupervisorOptions, error) {
+	if r.team != nil && harness == "claude-code" {
+		return *r.team, nil
+	}
 	if harness == "codex-cli" {
 		return factory.SupervisorOptions{
 			Models:  []factory.SupervisorChoice{{Value: "gpt-x", Label: "GPT X"}},
@@ -598,6 +602,31 @@ func TestSupervisorLaunchFormSendsOneLaunch(t *testing.T) {
 	m.supervisorKey("x")
 	if strings.Contains(render(m.screen(epoch)), "launched") {
 		t.Fatal("the result stayed after a key")
+	}
+}
+
+// A controller that knows the team's settings: the first model choice says what it resolves to,
+// the team's models are listed with their slot names, and the fixed examples are not offered.
+func TestSupervisorLaunchFormShowsTheTeamDefaultAndModels(t *testing.T) {
+	m, r := actionModel(t)
+	r.team = &factory.SupervisorOptions{
+		Models:       []factory.SupervisorChoice{{Value: "gpt-6.1-terra", Label: "gpt-6.1-terra (CL1, CB2)"}},
+		DefaultModel: "gpt-6.1-terra", DefaultEffort: "high",
+	}
+	press(m, "L")
+	press(m, "down")
+	press(m, "down") // the Model field
+	if view := render(m.screen(epoch)); !strings.Contains(view, "Team default: gpt-6.1-terra (high)") {
+		t.Fatalf("the default is not named:\n%s", view)
+	}
+	press(m, "right")
+	view := render(m.screen(epoch))
+	if !strings.Contains(view, "gpt-6.1-terra (CL1, CB2)") || strings.Contains(view, "Sonnet") {
+		t.Fatalf("the team's models are not the choices:\n%s", view)
+	}
+	m.receiveSupervisor(m.supervisorKey("enter")().(supervisorResult), epoch)
+	if want := (factory.SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "claude-code", Model: "gpt-6.1-terra"}); len(r.launches) != 1 || r.launches[0] != want {
+		t.Fatalf("launches: %+v", r.launches)
 	}
 }
 
