@@ -1,7 +1,8 @@
 [Unit]
 Description=Isolated Albiex Synth City product factory
-After=network.target albiex-synth-city-product-tmux.service
+After=network.target albiex-synth-city-product-tmux.service albiex-synth-city-product-supervisor-tmux.service
 Requires=albiex-synth-city-product-tmux.service
+Wants=albiex-synth-city-product-supervisor-tmux.service
 [Service]
 Type=simple
 User=deckproductctl
