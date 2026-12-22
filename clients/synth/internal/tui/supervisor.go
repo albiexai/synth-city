@@ -499,6 +499,14 @@ func modelDefault(o factory.SupervisorOptions) string {
 	return "Harness default"
 }
 
+// effortDefault says what the first Effort choice resolves to. A launch with no effort uses the team's.
+func effortDefault(o factory.SupervisorOptions) string {
+	if o.DefaultEffort != "" {
+		return "Team default: " + plain(o.DefaultEffort)
+	}
+	return "Harness default"
+}
+
 func (f *launchForm) choices() factory.SupervisorOptions { return f.options[harnesses[f.harness]] }
 
 // count is how many values a field has. Model and effort also have the default.
@@ -762,7 +770,7 @@ func (f *launchForm) rows(a *supervisorPanel, add func(lipgloss.Style, string)) 
 		{"Repository", plain(f.repos[f.repo].Name)},
 		{"Harness", harnesses[f.harness]},
 		{"Model", pick(f.choices().Models, f.model, modelDefault(f.choices()))},
-		{"Effort", pick(f.choices().Efforts, f.effort, "Harness default")},
+		{"Effort", pick(f.choices().Efforts, f.effort, effortDefault(f.choices()))},
 	} {
 		mark, style := "  ", heading
 		if i == f.field {
