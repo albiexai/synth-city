@@ -1,6 +1,6 @@
 # The conversation route: talk to your Supervisor from Slack and WhatsApp (v4.7)
 
-Status: **draft, one question open for the Director (at the end).** It extends the "Slack bridge (v4.7)" section of [Directors and their Supervisors](2026-12-13-directors-and-their-supervisors-design.md). Items marked *proposed* have not been decided by the Director. Revision 3 answers three independent reviews by two different models (2026-12-22).
+Status: **approved by the Director on 2026-12-22.** It extends the "Slack bridge (v4.7)" section of [Directors and their Supervisors](2026-12-13-directors-and-their-supervisors-design.md). An implementation plan follows, with its own review. Revision 3 answers three independent reviews by two different models (2026-12-22).
 
 ## Intent
 
@@ -22,6 +22,7 @@ A Director can hold a text conversation with their own Supervisor from their pho
 12. **Watching the terminal stays as it is** (2026-12-22). Admins, and Directors of every team a Supervisor serves, may watch its terminal, where the conversation is visible. The web app says so when the owner links a chat.
 13. **The Supervisor may write first** (2026-12-22), for example when a release is ready or it needs a decision. It writes to one chat the owner chooses, with a rate limit.
 14. **4.7 may ship without WhatsApp** (2026-12-22) if the connector is late or its spike fails; it then follows in a 4.7.x release. The owner's-own-number setup ships only if its part of the spike passes.
+15. **Supervisor conversations are hidden from the web app's Sessions pages** (2026-12-22). The factory leaves the sessions of Supervisors it launched out of those pages, their summaries and their cache, for admins too.
 
 ## The phone: Supervisor controls (decided 2026-12-22)
 
@@ -40,7 +41,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 - The official WhatsApp Business API.
 - A "Take over this team" action, for when a team's Director goes away. It is wanted, but after 4.7 (Director, 2026-12-22). A chat link belongs to the owner's Supervisor and is never handed over, so nothing here stands in its way.
 
-## The route (proposed)
+## The route
 
 ### Who may use it
 
@@ -76,7 +77,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 | Stopped, failed, lost or never started | It waits for the owner to start the Supervisor (decision 7). |
 | Started outside the factory | Refused with an explanation: the factory has no terminal to deliver to. |
 
-- **A waiting message expires after 20 minutes** (decided for a stopped Supervisor, *proposed* for the other cases). The time counts from when the owner sent it, so a message held up by a lost connection is not acted on late. It belongs to the owner's Supervisor, not to one session, so it survives a restart.
+- **A waiting message expires after 20 minutes** (decided for a stopped Supervisor and approved for the other cases). The time counts from when the owner sent it, so a message held up by a lost connection is not acted on late. It belongs to the owner's Supervisor, not to one session, so it survives a restart.
 - **Once delivered, a message cannot be taken back.** That is why it carries its sent time, and the Supervisor's charter says to ask again before acting on an old instruction.
 - **One delivery is one uninterrupted operation.** From the first screen check to Enter, the factory holds back other input to that terminal; today it does so only for a single write. The owner's keystrokes and attachments in that moment are held and applied afterwards. The emergency key can interrupt it. Just before writing, the factory checks the link, the reservation and the expiry again.
 - **The text goes in as one block, then Enter.** Today's paste sends line breaks as they are, so a message with several lines could be submitted halfway. Chat uses the terminal's paste mode (bracketed paste) and removes control characters. The factory then reads the screen again and presses Enter only if the input line holds this text, including when the harness shows a long paste as a short label. Otherwise the message is marked "may not have arrived".
@@ -108,7 +109,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 Decision 8 covers the copy that the route stores: messages, replies and confirmation requests. The text also exists in places its 30-day limit does not reach, and the docs say so:
 
 - the Supervisor's terminal and its scrollback, which admins, and Directors of every team it serves, may watch;
-- the harness's own session files, under the shared agent account. Admins can read Claude Code sessions in the web app's Sessions pages when these files are in the home it shows, and the factory caches the start of each one (see the question at the end);
+- the harness's own session files, under the shared agent account. The web app's Sessions pages can show Claude Code sessions to admins today, and the factory caches the start of each one; 4.7 leaves Supervisor sessions out (decision 15). Root on the host can still read the files;
 - the company that runs the Supervisor's model;
 - backups of the database, until they are deleted;
 - Slack or WhatsApp itself.
@@ -130,7 +131,7 @@ Calls are live streams and do not pass through the route. Only finished sentence
 - **Which number it uses** (decision 10): the connector links to a WhatsApp account as an extra device, by QR code. Both setups are supported:
   - **The owner's own number.** The owner writes in WhatsApp's "message yourself" chat. No extra SIM is needed. The connector reads and writes only that chat, but its session file gives access to the owner's whole account, and a ban would hit the owner's own number. Only one person can use it, and only one factory should be linked to it, because every linked factory would see the same chat. Replies are marked as coming from the Supervisor. Whether the phone shows a notification for them is unknown and is tested in the spike.
   - **A separate number (recommended).** The factory is a normal contact. Several owners can use it, a ban does not touch anyone's own number, and calls in 4.9 are possible; a number cannot call itself.
-- **Behaviour** *(proposed, several points learned from OpenClaw)*:
+- **Behaviour** (several points learned from OpenClaw):
   - links by scanning a QR code;
   - reconnects by itself, waiting longer between attempts;
   - runs one connection per WhatsApp account;
@@ -157,7 +158,3 @@ Two things change from that design: only the owner takes part in the conversatio
 
 - **Input spike:** for each supported harness, deliver one-line, multi-line and long messages while it is idle, working and at each kind of prompt, with a prompt that appears during the delivery, and with text such as `/help`, `!ls` and control characters. A harness passes when we can tell its unsafe screens apart, nothing is submitted early, no harness command runs, and no message answers a prompt outside the known limit.
 - **WhatsApp spike:** with a test number, link whatsmeow, exchange messages, restart, disconnect and reconnect. It passes when no message is lost or repeated and replayed history is dropped. Repeat it with an owner's own number: no reply is taken as input, also after a crash just before or after sending; no other personal chat is passed on; and we learn whether replies notify the phone.
-
-## Question for the Director
-
-**Should admins keep reading a Supervisor's past conversation in the web app's Sessions pages?** Watching live is settled (decision 12). *Proposed:* no. The factory leaves the sessions of Supervisors it launched out of those pages, their summaries and their cache. Root on the host can still read the files.
